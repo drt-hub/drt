@@ -246,7 +246,7 @@ class KafkaDestination:
             KafkaError.UNSUPPORTED_SASL_MECHANISM,
             KafkaError.ILLEGAL_SASL_STATE,
         }:
-            raise RuntimeError(f"Kafka produer fatal error: {error}")
+            raise RuntimeError(f"Kafka producer fatal error: {error}")
 
     @staticmethod
     def _initialize_producer(
