@@ -58,6 +58,20 @@ class TestBuildContext:
         assert ctx["run_id"] is None
         assert ctx["sync_run_id"] is None
 
+    def test_backfill_context_adds_failed_bounds_without_row_data(self) -> None:
+        result = SyncResult(success=3, failed=1, errors=["destination failed"])
+        result.backfill = {
+            "failed_window": 1,
+            "failed_window_bounds": {"low": 3, "high": 6},
+            "final_checkpoint": "3",
+        }
+        ctx = build_context(sync_name="s", result=result, duration_s=1.0, started_at="t")
+        assert ctx["failed_window_low"] == 3
+        assert ctx["failed_window_high"] == 6
+        assert ctx["last_completed_checkpoint"] == "3"
+        assert "[3, 6)" in ctx["error"]
+        assert "record" not in ctx and "secret" not in repr(ctx)
+
 
 class TestSlackSender:
     @patch("urllib.request.urlopen")
@@ -256,6 +270,26 @@ class TestDispatchTargets:
         )
         assert ctx["run_id"] == "cli-2"
         assert ctx["sync_run_id"] == "sync-2"
+
+    def test_build_degraded_context_carries_failed_backfill_bounds(self) -> None:
+        from drt.alerts.conditions import TrippedCondition
+        from drt.alerts.dispatcher import build_degraded_context
+
+        result = SyncResult(success=3, failed=1)
+        result.backfill = {
+            "failed_window": 2,
+            "failed_window_bounds": {"low": 6, "high": 9},
+            "final_checkpoint": "6",
+        }
+        ctx = build_degraded_context(
+            sync_name="s",
+            result=result,
+            duration_s=1.0,
+            started_at="t",
+            tripped=[TrippedCondition("row_errors_pct", "gt", 1.0, 25.0)],
+        )
+        assert (ctx["failed_window_low"], ctx["failed_window_high"]) == (6, 9)
+        assert ctx["last_completed_checkpoint"] == "6"
 
 
 class TestOnDegradedCliSeam:

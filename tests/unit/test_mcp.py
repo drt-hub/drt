@@ -1255,7 +1255,7 @@ async def test_run_sync_limit_rejected_for_mirror_mode(tmp_path: Path, monkeypat
 @pytest.mark.parametrize(
     ("arguments", "expected"),
     [
-        ({"dry_run": True}, "dry_run"),
+        ({"dry_run": True, "compute_diff": True}, "compute_diff"),
         ({"limit": 1}, "limit"),
         ({"cursor_value": "10"}, "cursor_value"),
         ({"full_refresh": True}, "full_refresh"),
@@ -1267,7 +1267,7 @@ async def test_run_sync_refuses_backfill_incompatible_options_before_setup(
     arguments: dict[str, Any],
     expected: str,
 ) -> None:
-    """Slice-3 refusals happen before credentials, connectors, or state stores."""
+    """Unsafe backfill options refuse before credentials, connectors, or state stores."""
     _write_backfill_sync(project_dir)
 
     def unexpected(*_args: Any, **_kwargs: Any) -> Any:
@@ -1349,8 +1349,9 @@ async def test_run_sync_forwards_the_range_to_the_engine(
     _write_backfill_sync(project_dir)
     seen: dict[str, Any] = {}
 
-    def fake_engine(*_args: Any, **kwargs: Any) -> Any:
+    def fake_engine(*args: Any, **kwargs: Any) -> Any:
         seen.update(kwargs)
+        seen["dry_run"] = args[5]
         from drt.destinations.base import SyncResult
 
         result = SyncResult()
@@ -1378,11 +1379,13 @@ async def test_run_sync_forwards_the_range_to_the_engine(
         create_server(project_dir),
         "drt_run_sync",
         sync_name="backfill",
+        dry_run=True,
         backfill_start="3",
         backfill_end="9",
     )
 
     assert seen["backfill_start"] == "3" and seen["backfill_end"] == "9"
+    assert seen["dry_run"] is True
     assert seen["allow_backfill_execution"] is True
     assert result["backfill"]["ledger_bypassed"] is True
     assert result["windows"] == [{"low": 3, "high": 6}]

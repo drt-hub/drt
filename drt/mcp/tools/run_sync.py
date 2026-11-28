@@ -90,11 +90,11 @@ def run_sync(
             )
         }
     if sync.sync.backfill is not None:
-        if dry_run:
+        if dry_run and compute_diff:
             return {
                 "error": (
-                    "dry_run is not allowed with sync.backfill; window preview/diff "
-                    "support is not available yet."
+                    "compute_diff is not supported with sync.backfill; dry_run previews "
+                    "window bounds only, without querying source rows or the destination."
                 )
             }
         if limit is not None:

@@ -251,15 +251,36 @@ A backfill run adds two keys to its entry in `target/drt/run_results.json`, to
 
 - `backfill`: the plan summary — `requested_start`, `effective_start`, `ceiling`,
   `window`, `windows_planned`, `windows_completed`, `failed_window` (index or
-  `null`), `final_checkpoint`, and `ledger_bypassed`.
+  `null`), optional `failed_window_bounds`, `final_checkpoint`, and
+  `ledger_bypassed`.
 - `windows`: one object per attempted window — `index`, `low`, `high` (half-open),
   `rows_extracted`, `rows_synced`/`rows_failed`/`rows_skipped`, `status`
   (`success`/`failed`), `checkpoint` (`written`, `not_written` or `failed`) and
   `duration_seconds`.
 
-Both carry counts and bounds only, never row data or error text. If a window raises,
-the run is reported as a failed sync without these keys (the exception, not a result,
-reaches the CLI); use the checkpoint and `drt status` to see how far it got.
+Both carry counts and bounds only, never row data or error text. History stores one
+aggregate entry per CLI execution with the same `backfill` summary; it never stores
+the detailed `windows` list. Failure and degraded alerts likewise fire once per
+execution and include the failed half-open bounds plus the last completed checkpoint.
+
+## Previewing a window plan
+
+`drt run --dry-run` and MCP `drt_run_sync(dry_run=true)` list the ordered
+half-open windows without executing a source query, writing the destination, or
+advancing a checkpoint. This is a range plan, not a row-count or record diff:
+
+```bash
+drt run --select events_backfill --dry-run
+drt run --select events_backfill --dry-run --backfill-end 900000
+```
+
+Timestamp backfills can use the run's captured UTC instant as their automatic
+exclusive ceiling. A numeric preview must have configured `sync.backfill.end` or
+`--backfill-end`; deriving the automatic `MAX(cursor) + 1` ceiling would require a
+source query, so it is refused with a remediation message. `--dry-run --diff`,
+`drt plan`/`drt apply`, `--limit`, `--cursor-value`, and `--full-refresh` remain
+refused. `drt build --dry-run` also remains outside the supported backfill entry
+points; slices 5–6 own reviewed plan/apply and exact replay.
 
 ## Current limits
 
@@ -271,20 +292,20 @@ reaches the CLI); use the checkpoint and `drt status` to see how far it got.
   extraction.
 - `--limit`, `--cursor-value`, and `--full-refresh` cannot be combined with
   `sync.backfill`.
-- Slice 3 executes backfills only through `drt run` and MCP `drt_run_sync`.
+- Backfills execute only through `drt run` and MCP `drt_run_sync`.
   Library-default calls, `drt build`, `drt serve`, Airflow, Prefect, Dagster
   resources/assets/sensor-triggered runs, `drt test`, `drt plan`, `drt apply`,
   exact replay, and DLQ retry refuse before extraction.
-- Dry-run is not a backfill preview in slice 3: `drt run --dry-run`, MCP
-  `dry_run`, `drt build --dry-run`, `--diff`, and plan/apply do not query any
-  window. Dry-run/diff arrives with slice 4.
+- Bounds-only dry-run preview is supported through `drt run` and MCP as described
+  above. It never queries a window. Diff, build, plan/apply, retry, and exact
+  replay remain refused.
 - Range overrides are available as `--backfill-start` / `--backfill-end` (see
-  above). Dry-run/diff previews, window OTel spans and aggregate alert/history
-  wording remain later slices.
+  above), including for bounds-only preview.
 - Windows are deliberately sequential. `--threads` can run different syncs in
   parallel but never parallelizes windows inside one sync.
 - Calendar windows, adaptive sizing, split-on-timeout, and distributed leases
   are not v1 features. Keep runner clocks synchronized and use lag for late
   arrivals.
-- Window OTel spans, backfill-specific alert text and history summaries remain
-  slice 4 work.
+- Each planned or executed window emits a `drt.sync.backfill.window` OTel child
+  span. Executed-window extract/load spans nest beneath it. Attributes contain
+  bounds and aggregate counts only—never queries, row data, or error text.

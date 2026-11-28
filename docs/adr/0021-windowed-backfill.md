@@ -1,6 +1,7 @@
 # ADR 0021 — Windowed backfill for incremental syncs
 
-- **Status:** Accepted 2026-11-15 (owner approved all eight recommendations below).
+- **Status:** Accepted; implementation slices 1–4 complete 2026-11-28. Plan/apply
+  and exact replay remain slices 5–6.
 - **Issue:** [#758](https://github.com/drt-hub/drt/issues/758)
 - **Relates to:** [ADR 0005](0005-state-location-and-write-grants.md) (durable state),
   [ADR 0007](0007-protocol-stability-policy.md) (additive capability Protocols),

@@ -11,7 +11,7 @@ from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
 from typing import Any
-from unittest.mock import MagicMock
+from unittest.mock import MagicMock, patch
 from uuid import UUID
 
 import pytest
@@ -799,6 +799,9 @@ def test_failure_resumes_at_last_completed_window(tmp_path: Path) -> None:
         )
     assert state.value is not None
     assert state.value.last_cursor_value == "3"
+    assert len(history.entries) == 1
+    assert history.entries[0].backfill is not None
+    assert history.entries[0].backfill["failed_window_bounds"] == {"low": 3, "high": 6}
 
     result = run_sync(
         _sync(),
@@ -813,6 +816,36 @@ def test_failure_resumes_at_last_completed_window(tmp_path: Path) -> None:
     assert source.windows[-2:] == [(3, 6), (6, 9)]
     assert result.backfill is not None and result.backfill["windows_completed"] == 2
     assert len(history.entries) == 2
+
+
+@patch("drt.alerts.dispatch_alerts")
+def test_failure_alert_fires_once_with_failed_window_bounds_and_no_row_data(
+    dispatch: MagicMock, tmp_path: Path
+) -> None:
+    sync = _sync(end=9)
+    sync.alerts = MagicMock()
+    state = MemoryState()
+    source = WindowSource(
+        [{"cursor": value, "secret": f"row-secret-{value}"} for value in range(9)]
+    )
+
+    with pytest.raises(RuntimeError, match="injected window failure"):
+        run_sync(
+            sync,
+            source,
+            RecordingDestination(fail_call=2),
+            _profile(),
+            tmp_path,
+            observer=_observer(state),
+        )
+
+    dispatch.assert_called_once()
+    context = dispatch.call_args.args[2]
+    assert context["failed_window_index"] == 1
+    assert context["failed_window_low"] == 3
+    assert context["failed_window_high"] == 6
+    assert context["last_completed_checkpoint"] == "3"
+    assert "row-secret" not in repr(context)
 
 
 def test_mysql_backfill_retry_without_unique_index_is_refused_before_extraction(
@@ -1095,21 +1128,65 @@ def test_runs_only_reset_then_backfill_removal_still_refuses(
     assert source.extract_calls == 0
 
 
-def test_null_observer_and_dry_run_are_refused_before_extraction(tmp_path: Path) -> None:
+def test_null_observer_is_refused_before_extraction(tmp_path: Path) -> None:
     source = WindowSource([])
     with pytest.raises(RuntimeError, match="checkpoint-capable observer"):
         run_sync(_sync(), source, RecordingDestination(), _profile(), tmp_path)
     assert source.windows == []
 
-    with pytest.raises(ValueError, match="Dry-run execution does not support sync.backfill"):
+
+def test_dry_run_plans_windows_without_query_write_or_checkpoint(tmp_path: Path) -> None:
+    source = WindowSource([{"cursor": 1, "secret": "must-not-appear"}])
+    destination = RecordingDestination()
+    state = MemoryState()
+    history = RecordingHistory()
+
+    result = run_sync(
+        _sync(end=6),
+        source,
+        destination,
+        _profile(),
+        tmp_path,
+        dry_run=True,
+        observer=_observer(state),
+        history_manager=history,
+    )
+
+    assert source.extract_calls == 0
+    assert source.windows == []
+    assert destination.calls == []
+    assert state.saves == []
+    assert result.backfill is not None
+    assert result.backfill["windows_planned"] == 2
+    assert result.backfill["windows_completed"] == 0
+    assert [(w["low"], w["high"], w["status"]) for w in result.windows] == [
+        (0, 3, "planned"),
+        (3, 6, "planned"),
+    ]
+    assert "secret" not in repr(result.backfill) + repr(result.windows)
+    assert history.entries == []
+
+
+def test_numeric_dry_run_without_explicit_ceiling_is_refused_source_query_free(
+    tmp_path: Path,
+) -> None:
+    sync = _sync()
+    assert sync.sync.backfill is not None
+    sync.sync.backfill.end = None
+    source = WindowSource([])
+    state = MemoryState()
+
+    with pytest.raises(ValueError, match="needs --backfill-end.*source-query-free"):
         run_sync(
-            _sync(),
+            sync,
             source,
             RecordingDestination(),
             _profile(),
             tmp_path,
             dry_run=True,
+            observer=_observer(state),
         )
+    assert source.extract_calls == 0
     assert source.windows == []
 
 
@@ -2494,6 +2571,9 @@ def test_interrupted_backfill_history_and_state_are_partial(tmp_path: Path) -> N
     )
     assert result.interrupted
     assert history.entries[-1].status == "partial"
+    assert len(history.entries) == 1
+    assert history.entries[0].backfill == result.backfill
+    assert "windows" not in history.entries[0].to_json_dict()
     assert state.value is not None and state.value.status == "partial"
 
 

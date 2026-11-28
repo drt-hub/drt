@@ -78,6 +78,7 @@ from drt.cli._selection import (
 )
 from drt.cli.output import (
     console,
+    print_backfill_window_preview,
     print_dry_run_summary,
     print_error,
     print_row_errors,
@@ -410,7 +411,10 @@ def _run_one(
             )
         if not ctx.json_mode and not ctx.quiet:
             if ctx.dry_run:
-                print_dry_run_summary(sync, profile, result.success, dest)
+                if getattr(result, "backfill", None) is not None:
+                    print_backfill_window_preview(result)
+                else:
+                    print_dry_run_summary(sync, profile, result.success, dest)
                 if result_ddl:
                     from drt.cli.output import print_ddl_preview
 
@@ -874,7 +878,11 @@ def run(
         ),
     ),
     threads: int = typer.Option(1, "--threads", "-t", help="Parallel execution threads."),
-    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without writing data."),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Preview without writing data; sync.backfill lists bounds without querying rows.",
+    ),
     verbose: bool = typer.Option(False, "--verbose", help="Show row-level error details."),
     quiet: bool = typer.Option(
         False,
@@ -1217,6 +1225,13 @@ def run(
             print_error(
                 "--cursor-value is not allowed with sync.backfill; use --backfill-start and "
                 "--backfill-end to override the range: " + ", ".join(backfills)
+            )
+            raise typer.Exit(1)
+        if dry_run and diff and backfills:
+            print_error(
+                "--dry-run --diff is not supported with sync.backfill; the safe preview "
+                "lists window bounds only and never queries source rows or the destination: "
+                + ", ".join(backfills)
             )
             raise typer.Exit(1)
 
