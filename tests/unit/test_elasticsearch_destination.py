@@ -299,6 +299,8 @@ class TestErrorHandling:
             {"index": {"status": None}},
             {"index": {"status": True}},
             {"index": {"status": 301}},
+            {"delete": {"status": 200}},
+            {"index": {"status": 201}, "delete": {"status": 200}},
         ],
         ids=[
             "empty",
@@ -309,6 +311,8 @@ class TestErrorHandling:
             "none-status",
             "bool-status",
             "3xx",
+            "wrong-action",
+            "multi-action",
         ],
     )
     def test_malformed_item_result_is_a_row_failure_not_success(
@@ -322,6 +326,16 @@ class TestErrorHandling:
 
         assert (result.success, result.failed) == (1, 1)
         assert result.row_errors[0].batch_index == 1
+
+    def test_surplus_bulk_results_fail_the_whole_chunk(self, httpserver: HTTPServer) -> None:
+        httpserver.expect_request("/_bulk", method="POST").respond_with_json(
+            {"errors": False, "items": [{"index": {"status": 201}} for _ in range(3)]}
+        )
+        config = _config(httpserver.url_for(""))
+        result = ElasticsearchDestination().load([{"id": 1}, {"id": 2}], config, _options())
+
+        assert (result.success, result.failed) == (0, 2)
+        assert "3 results for 2 documents" in result.row_errors[0].error_message
 
 
 # ---------------------------------------------------------------------------

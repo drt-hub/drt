@@ -137,7 +137,9 @@ class ElasticsearchDestination:
                     continue
 
                 # HTTP 200 — but individual docs may still have failed.
-                stop = self._record_item_results(response, chunk, result, sync_options)
+                stop = self._record_item_results(
+                    response, chunk, result, sync_options, config.op_type
+                )
                 if stop:
                     _mark_unattempted(result, chunks[chunk_number + 1 :])
                     break
@@ -150,6 +152,7 @@ class ElasticsearchDestination:
         chunk: list[tuple[int, dict[str, Any]]],
         result: SyncResult,
         sync_options: SyncOptions,
+        op_type: str,
     ) -> bool:
         """Map per-document bulk results back to source rows.
 
@@ -163,6 +166,18 @@ class ElasticsearchDestination:
         # failed individually (and honour on_error) instead of silently advancing state.
         if not isinstance(items, list):
             items = []
+        if len(items) > len(chunk):
+            # More results than documents: the response does not describe this request,
+            # so no row can be credited from it.
+            for index, record in chunk:
+                _add_row_error(
+                    result,
+                    index,
+                    record,
+                    None,
+                    f"bulk response returned {len(items)} results for {len(chunk)} documents",
+                )
+            return sync_options.on_error == "fail"
 
         any_failed = False
         for item_number, (index, record) in enumerate(chunk):
@@ -179,7 +194,8 @@ class ElasticsearchDestination:
                 any_failed = True
                 continue
             item = items[item_number]
-            outcome = next(iter(item.values()), None) if isinstance(item, dict) else None
+            # Exactly one outcome, keyed by the action that was submitted.
+            outcome = item[op_type] if isinstance(item, dict) and list(item) == [op_type] else None
             status = outcome.get("status") if isinstance(outcome, dict) else None
             error = outcome.get("error") if isinstance(outcome, dict) else None
             # Success needs positive evidence: a mapping outcome with a numeric 2xx
