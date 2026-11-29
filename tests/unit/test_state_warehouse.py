@@ -59,6 +59,29 @@ def _undefined_table_conn() -> MagicMock:
 
 
 class TestPostgresWarehouseStateStore:
+    def test_undefined_marker_error_is_the_only_legacy_fallback(self) -> None:
+        from drt.state.warehouse import _is_undefined_cursor_boundary
+
+        assert _is_undefined_cursor_boundary(
+            psycopg2.errors.UndefinedColumn('column "cursor_boundary" does not exist')
+        )
+        assert not _is_undefined_cursor_boundary(
+            psycopg2.errors.UndefinedColumn('column "some_other_column" does not exist')
+        )
+
+    def test_other_undefined_column_error_is_reraised(self) -> None:
+        conn = _mock_conn()
+        error = psycopg2.errors.UndefinedColumn('column "some_other_column" does not exist')
+        conn.cursor.return_value.execute.side_effect = error
+
+        with (
+            patch("drt.state.warehouse._connect", return_value=conn),
+            pytest.raises(psycopg2.errors.UndefinedColumn, match="some_other_column"),
+        ):
+            PostgresWarehouseStateStore(_profile()).get_last_sync("s")
+
+        conn.rollback.assert_not_called()
+
     def test_get_last_sync_returns_none_before_any_table_exists(self) -> None:
         conn = _undefined_table_conn()
         with patch("drt.state.warehouse._connect", return_value=conn):
@@ -307,6 +330,23 @@ class TestPostgresWarehouseHistoryStore:
         assert entries[0].guards == guards
         selects = [s for s, _ in conn.cursor.return_value.statements if "ORDER BY" in s]
         assert selects and "sync_run_id, guards" in selects[0]
+
+    def test_read_breaks_started_at_ties_by_run_id_before_limit(self) -> None:
+        row_b = ("s", "t0", "t1", 1.5, "success", 2, 0, [], None, False, "run-b", "sr-b")
+        row_a = ("s", "t0", "t1", 1.5, "success", 1, 0, [], None, False, "run-a", "sr-a")
+        for sync_name in ("s", None):
+            conn = self._history_conn(self._BASE_COLUMNS, rows=[row_b, row_a])
+            with patch("drt.state.warehouse._connect", return_value=conn):
+                entries = PostgresWarehouseHistoryStore(_profile()).read(sync_name, limit=2)
+
+            assert [entry.run_id for entry in entries] == ["run-b", "run-a"]
+            select = next(
+                sql for sql, _ in conn.cursor.return_value.statements if "ORDER BY" in sql
+            )
+            assert (
+                "ORDER BY started_at DESC, run_id DESC NULLS LAST, "
+                "sync_run_id DESC NULLS LAST LIMIT" in select
+            )
 
     def test_read_never_alters_the_schema_and_omits_a_missing_column(self) -> None:
         row = ("s", "t0", "t1", 1.5, "success", 3, 0, [], None, False, "r", "sr")
@@ -613,6 +653,39 @@ class TestPostgresWarehouseIdempotencyLedger:
         must never propagate and fail an otherwise-successful sync."""
         with patch("drt.state.warehouse._connect", side_effect=RuntimeError("boom")):
             PostgresWarehouseIdempotencyLedger(_profile()).mark_delivered("s", ["k1"], "t")
+
+    def test_renew_delivered_upserts_and_refreshes_conflicting_keys(self) -> None:
+        conn = _mock_conn()
+        with (
+            patch("drt.state.warehouse._connect", return_value=conn),
+            patch("drt.sources.postgres.PostgresSource.ensure_managed_schema"),
+            patch("drt.sources.postgres.PostgresSource.managed_table_exists", return_value=False),
+        ):
+            PostgresWarehouseIdempotencyLedger(_profile()).renew_delivered(
+                "s", ["old", "new"], "2026-11-27T00:00:00+00:00"
+            )
+
+        executemany = conn.cursor.return_value.executemany.call_args
+        assert executemany.args[1] == [
+            ("s", "old", "2026-11-27T00:00:00+00:00"),
+            ("s", "new", "2026-11-27T00:00:00+00:00"),
+        ]
+        sql = str(executemany.args[0])
+        assert "ON CONFLICT (sync_name, idempotency_key) DO UPDATE" in sql
+        assert "SET delivered_at = EXCLUDED.delivered_at" in sql
+        assert conn.commit.call_count >= 1
+
+    def test_renew_delivered_is_a_noop_for_empty_keys(self) -> None:
+        with patch("drt.state.warehouse._connect") as connect:
+            PostgresWarehouseIdempotencyLedger(_profile()).renew_delivered("s", [], "t")
+        connect.assert_not_called()
+
+    def test_renew_delivered_propagates_connection_failure(self) -> None:
+        with (
+            patch("drt.state.warehouse._connect", side_effect=RuntimeError("boom")),
+            pytest.raises(RuntimeError, match="boom"),
+        ):
+            PostgresWarehouseIdempotencyLedger(_profile()).renew_delivered("s", ["k1"], "t")
 
     def test_prune_returns_zero_before_any_table_exists(self) -> None:
         conn = _undefined_table_conn()

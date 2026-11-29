@@ -81,16 +81,6 @@ from drt.config.destinations_storage import (
     S3DestinationConfig,
 )
 from drt.config.duration import parse_duration
-from drt.templates.renderer import validate_template_syntax
-
-# Temporary slice-1 safety gate. Config/schema support lands before bounded
-# extraction and durable checkpoints; accepting it for execution now would
-# silently run an ordinary unbounded incremental sync. ADR 0021 slice 3 removes
-# this constant and its checks when execution becomes safe.
-BACKFILL_EXECUTION_ENABLED = False
-BACKFILL_NOT_EXECUTABLE_ERROR = (
-    "sync.backfill is accepted by the schema but not executable yet (ADR 0021 slices 2-3)"
-)
 
 _DURATION_JSON_PATTERN = (
     r"^(?:\s*0*[1-9]\d*\s*[smhdw]\s*|\s*0*[1-9]\d*\s+"
@@ -131,6 +121,8 @@ class BackfillConfig(BaseModel):
         cls, core_schema: Any, handler: GetJsonSchemaHandler
     ) -> JsonSchemaValue:
         """Describe the two valid arithmetic families instead of loose unions."""
+        from drt.engine.backfill import MAX_INT64, MIN_INT64
+
         schema = handler(core_schema)
         for key in ("additionalProperties", "properties", "required", "type"):
             schema.pop(key, None)
@@ -162,9 +154,20 @@ class BackfillConfig(BaseModel):
                 "additionalProperties": False,
                 "properties": {
                     "window": {"type": "integer", "exclusiveMinimum": 0},
-                    "start": {"type": "integer"},
+                    "start": {
+                        "type": "integer",
+                        "minimum": MIN_INT64,
+                        "maximum": MAX_INT64,
+                    },
                     "end": {
-                        "anyOf": [{"type": "integer"}, {"type": "null"}],
+                        "anyOf": [
+                            {
+                                "type": "integer",
+                                "minimum": MIN_INT64,
+                                "maximum": MAX_INT64,
+                            },
+                            {"type": "null"},
+                        ],
                         "default": None,
                     },
                 },
@@ -215,6 +218,9 @@ class BackfillConfig(BaseModel):
                 raise ValueError(
                     "sync.backfill.end must be an integer when sync.backfill.window is integer."
                 )
+            canonicalize_bound(self.start, field_name="sync.backfill.start")
+            if self.end is not None:
+                canonicalize_bound(self.end, field_name="sync.backfill.end")
             if self.end is not None and self.start >= self.end:
                 raise ValueError(
                     "sync.backfill.start must be less than sync.backfill.end (exclusive)."
@@ -711,6 +717,11 @@ class SyncOptions(BaseModel):
                 "sync.backfill cannot be combined with watermark.default_value; "
                 "sync.backfill.start is the first-run bound."
             )
+        if self.cursor_field is not None and "." in self.cursor_field:
+            raise ValueError(
+                "nested cursor paths are not supported for windowed backfill; "
+                "expose the field as a top-level column in the model."
+            )
         # TODO(ADR 0021 slice 4): reject CLI --limit with sync.backfill. The
         # config model cannot see invocation flags, and slice 4 owns that CLI
         # range/option validation.
@@ -749,6 +760,9 @@ class SyncOptions(BaseModel):
         ``on_error``. An empty field name is rejected too: it would produce a
         record key of ``""`` that no destination can address.
         """
+        if self.computed_fields:
+            from drt.templates.renderer import validate_template_syntax
+
         for name, template in (self.computed_fields or {}).items():
             if not name.strip():
                 raise ValueError("computed_fields keys must be non-empty field names.")
@@ -857,12 +871,6 @@ class SyncOptions(BaseModel):
                 "path (mode: full / upsert / incremental)."
             )
         return self
-
-
-def ensure_backfill_executable(options: SyncOptions) -> None:
-    """Fail closed until bounded extraction/checkpoint slices are implemented."""
-    if options.backfill is not None and not BACKFILL_EXECUTION_ENABLED:
-        raise ValueError(BACKFILL_NOT_EXECUTABLE_ERROR)
 
 
 class RowCountTest(BaseModel):

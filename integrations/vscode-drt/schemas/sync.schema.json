@@ -503,11 +503,15 @@
               "type": "integer"
             },
             "start": {
+              "maximum": 9223372036854775807,
+              "minimum": -9223372036854775808,
               "type": "integer"
             },
             "end": {
               "anyOf": [
                 {
+                  "maximum": 9223372036854775807,
+                  "minimum": -9223372036854775808,
                   "type": "integer"
                 },
                 {
@@ -1241,6 +1245,11 @@
           "title": "Embeds",
           "type": "boolean"
         },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
         "retry": {
           "anyOf": [
             {
@@ -1731,6 +1740,11 @@
         "auth": {
           "$ref": "#/$defs/BearerAuth"
         },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
         "retry": {
           "anyOf": [
             {
@@ -2039,11 +2053,6 @@
         },
         "object_type": {
           "default": "contacts",
-          "enum": [
-            "contacts",
-            "deals",
-            "companies"
-          ],
           "title": "Object Type",
           "type": "string"
         },
@@ -2066,6 +2075,11 @@
         },
         "auth": {
           "$ref": "#/$defs/BearerAuth"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
         },
         "retry": {
           "anyOf": [
@@ -2132,6 +2146,11 @@
         "properties_template": {
           "title": "Properties Template",
           "type": "string"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
         },
         "retry": {
           "anyOf": [
@@ -2204,6 +2223,11 @@
           "default": "issue_id",
           "title": "Issue Id Field",
           "type": "string"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
         },
         "retry": {
           "anyOf": [
@@ -2582,6 +2606,11 @@
           "title": "Backfill",
           "type": "boolean"
         },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
         "retry": {
           "anyOf": [
             {
@@ -2672,6 +2701,11 @@
         },
         "auth": {
           "$ref": "#/$defs/BearerAuth"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
         },
         "retry": {
           "anyOf": [
@@ -3564,6 +3598,11 @@
         "auth": {
           "$ref": "#/$defs/BearerAuth"
         },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
         "retry": {
           "anyOf": [
             {
@@ -3861,6 +3900,11 @@
           ],
           "title": "Match Field",
           "type": "string"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
         },
         "retry": {
           "anyOf": [
@@ -4267,6 +4311,11 @@
           ],
           "default": null,
           "title": "Pagination"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
         },
         "retry": {
           "anyOf": [
@@ -4768,6 +4817,11 @@
         "auth": {
           "$ref": "#/$defs/BearerAuth"
         },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
         "retry": {
           "anyOf": [
             {
@@ -4894,6 +4948,11 @@
         "block_kit": {
           "default": false,
           "title": "Block Kit",
+          "type": "boolean"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
           "type": "boolean"
         },
         "retry": {
@@ -5807,6 +5866,11 @@
           "title": "Adaptive Card",
           "type": "boolean"
         },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
+        },
         "retry": {
           "anyOf": [
             {
@@ -5914,6 +5978,11 @@
         "message_template": {
           "title": "Message Template",
           "type": "string"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
         },
         "retry": {
           "anyOf": [
@@ -6279,6 +6348,11 @@
           ],
           "default": null,
           "title": "Custom Fields Template"
+        },
+        "retry_creates": {
+          "default": false,
+          "title": "Retry Creates",
+          "type": "boolean"
         },
         "retry": {
           "anyOf": [

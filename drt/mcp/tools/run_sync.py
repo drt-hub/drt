@@ -30,11 +30,14 @@ def run_sync(
     vars: dict[str, Any] | None = None,
     force_guards: bool = False,
     approved_by: str | None = None,
+    backfill_start: str | None = None,
+    backfill_end: str | None = None,
 ) -> dict[str, Any]:
-    from drt.cli._helpers import resolve_profile_name
+    from drt.cli._helpers import get_watermark_storage, resolve_profile_name
     from drt.cli.main import _get_destination, _get_source
-    from drt.config.credentials import load_profile
+    from drt.config.credentials import load_profile, resolve_profile_paths
     from drt.config.parser import project_vars as resolve_project_vars
+    from drt.engine.observer import CompositeObserver, DlqObserver, StatePersistingObserver
     from drt.engine.sync import run_sync as engine_run_sync
     from drt.state.factory import build_state_bundle
 
@@ -62,8 +65,15 @@ def run_sync(
     if limit is not None and limit < 1:
         return {"error": "limit must be a positive integer."}
 
+    range_override = backfill_start is not None or backfill_end is not None
+    if range_override and cursor_value is not None:
+        return {"error": "backfill_start/backfill_end and cursor_value are mutually exclusive."}
+    if range_override and full_refresh:
+        return {"error": "backfill_start/backfill_end and full_refresh are mutually exclusive."}
+    if range_override and limit is not None:
+        return {"error": "backfill_start/backfill_end and limit are mutually exclusive."}
+
     project = ctx.load_project()
-    profile = load_profile(resolve_profile_name(profile_name, project.profile))
 
     # vars: `vars:` block < DRT_VAR_* < this call's `vars` (#870/#783) — same
     # precedence `drt run --vars` resolves, minus the string-parsing step
@@ -72,6 +82,37 @@ def run_sync(
     sync = ctx.find_sync(sync_name, vars=resolved_vars, manifest_path=manifest_path)
     if sync is None:
         return {"error": f"No sync named '{sync_name}' found."}
+    if range_override and sync.sync.backfill is None:
+        return {
+            "error": (
+                "backfill_start/backfill_end are only valid for a sync with sync.backfill; "
+                f"'{sync_name}' has none."
+            )
+        }
+    if sync.sync.backfill is not None:
+        if dry_run:
+            return {
+                "error": (
+                    "dry_run is not allowed with sync.backfill; window preview/diff "
+                    "support is not available yet."
+                )
+            }
+        if limit is not None:
+            return {
+                "error": (
+                    "limit is not allowed with sync.backfill because a sampled window "
+                    "cannot be checkpointed as complete."
+                )
+            }
+        if cursor_value is not None:
+            return {
+                "error": (
+                    "cursor_value is not allowed with sync.backfill; use backfill_start "
+                    "and backfill_end to override the range."
+                )
+            }
+        if full_refresh:
+            return {"error": "full_refresh is not allowed with sync.backfill."}
 
     if limit is not None and sync.sync.mode in ("mirror", "replace"):
         # Same guard as `drt run --limit` (#774): a sampled mirror would
@@ -84,10 +125,15 @@ def run_sync(
             )
         }
 
+    profile = resolve_profile_paths(
+        load_profile(resolve_profile_name(profile_name, project.profile)),
+        ctx.project_dir,
+    )
     source = _get_source(profile)
     dest = _get_destination(sync)
     bundle = build_state_bundle(project, ctx.project_dir)
     state_mgr = bundle.state
+    watermark_storage = get_watermark_storage(sync, ctx.project_dir)
 
     if full_refresh and not dry_run:
         # Clear both watermark sources, mirroring `drt run --full-refresh`.
@@ -99,13 +145,14 @@ def run_sync(
         # preview, and a stored watermark is data — clearing it for real
         # under dry_run=True contradicted that contract (same bug as the
         # CLI's `drt run --full-refresh --dry-run`, fixed alongside this).
-        from drt.cli._helpers import get_watermark_storage
-
-        storage = get_watermark_storage(sync, ctx.project_dir)
-        if storage is not None:
-            storage.delete(sync_name)
+        if watermark_storage is not None:
+            watermark_storage.delete(sync_name)
         state_mgr.reset(sync_name)
 
+    checkpoint_observer = StatePersistingObserver(state_mgr, watermark_storage)
+    observers: list[Any] = [checkpoint_observer]
+    if sync.sync.dlq is not None and sync.sync.dlq.enabled:
+        observers.append(DlqObserver(bundle.dlq, max_records=sync.sync.dlq.max_records))
     try:
         result = engine_run_sync(
             sync,
@@ -115,6 +162,8 @@ def run_sync(
             ctx.project_dir,
             dry_run,
             state_mgr,
+            observer=CompositeObserver(observers, checkpoint_observer=checkpoint_observer),
+            watermark_storage=watermark_storage,
             cursor_value_override=(cursor_value if sync.sync.mode == "incremental" else None),
             compute_diff=compute_diff,
             diff_limit=diff_limit,
@@ -125,6 +174,10 @@ def run_sync(
             audit_fields=project.state.audit_trail.fields,
             audit_retain_days=project.state.audit_trail.retain_days or 30,
             force_guards=force_guards,
+            full_refresh=full_refresh,
+            allow_backfill_execution=True,
+            backfill_start=backfill_start,
+            backfill_end=backfill_end,
         )
     except Exception as exc:
         from drt.engine.guards import GuardTripped, guards_outcome_of
@@ -154,6 +207,9 @@ def run_sync(
     guards_outcome = getattr(result, "guards", None)
     if guards_outcome is not None:
         response["guards"] = guards_outcome
+    if result.backfill is not None:
+        response["backfill"] = dict(result.backfill)
+        response["windows"] = [dict(window) for window in result.windows]
     if force_guards:
         response["approved_by"] = approver
     diff_value = getattr(result, "diff", None)

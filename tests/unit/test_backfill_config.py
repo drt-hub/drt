@@ -1,4 +1,4 @@
-"""Config validation and slice-1 execution guard for ADR 0021 backfills."""
+"""Config validation and execution preflight for ADR 0021 backfills."""
 
 from __future__ import annotations
 
@@ -69,6 +69,20 @@ def test_timestamp_backfill_accepts_compact_and_long_durations(window: str) -> N
 def test_numeric_backfill_accepts_exact_integers_and_optional_end() -> None:
     assert BackfillConfig(window=100_000, start=0).end is None
     assert BackfillConfig(window=10, start=-20, end=5).end == 5
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        {"window": 10, "start": -(2**63) - 1},
+        {"window": 10, "start": 0, "end": 2**63},
+    ],
+)
+def test_numeric_backfill_rejects_bounds_outside_signed_64_bit(
+    values: dict[str, object],
+) -> None:
+    with pytest.raises(ValidationError, match="signed 64-bit integer range"):
+        BackfillConfig.model_validate(values)
 
 
 def test_backfill_config_forbids_extra_fields() -> None:
@@ -185,6 +199,23 @@ def test_generated_schema_accepts_consistent_backfill_arithmetic(
     assert list(Draft7Validator(schema).iter_errors(config)) == []
 
 
+@pytest.mark.parametrize("bound", [-(2**63) - 1, 2**63])
+def test_generated_schema_rejects_integer_bounds_outside_signed_64_bit(bound: int) -> None:
+    schema = generate_sync_schema()
+    config = {
+        "name": "users",
+        "model": "select * from users",
+        "destination": {"type": "rest_api", "url": "https://example.com"},
+        "sync": {
+            "mode": "incremental",
+            "cursor_field": "id",
+            "backfill": {"window": 100, "start": bound},
+        },
+    }
+
+    assert list(Draft7Validator(schema).iter_errors(config))
+
+
 def test_generated_schema_documents_backfill_shapes_and_runtime_eligibility() -> None:
     backfill_schema = generate_sync_schema()["$defs"]["BackfillConfig"]
 
@@ -241,6 +272,11 @@ def test_backfill_rejects_non_iso_timestamps(field: str) -> None:
         BackfillConfig.model_validate(values)
 
 
+def test_backfill_rejects_sub_microsecond_timestamp_bound() -> None:
+    with pytest.raises(ValidationError, match="sub-microsecond bounds are not supported"):
+        BackfillConfig.model_validate({"window": "1d", "start": "2025-01-01T00:00:00.1234567Z"})
+
+
 @pytest.mark.parametrize(
     "values",
     [
@@ -289,6 +325,11 @@ def test_backfill_rejects_watermark_default_value() -> None:
         _options(watermark={"default_value": "2024-01-01T00:00:00Z"})
 
 
+def test_backfill_rejects_nested_cursor_path() -> None:
+    with pytest.raises(ValidationError, match="nested cursor paths are not supported"):
+        _options(cursor_field="payload.updated_at")
+
+
 def _sync() -> SyncConfig:
     return SyncConfig.model_validate(
         {
@@ -304,7 +345,7 @@ def _sync() -> SyncConfig:
     )
 
 
-def test_config_loader_reports_backfill_as_not_yet_executable(tmp_path: Path) -> None:
+def test_config_loader_accepts_executable_backfill(tmp_path: Path) -> None:
     syncs_dir = tmp_path / "syncs"
     syncs_dir.mkdir()
     (syncs_dir / "users.yml").write_text(
@@ -325,20 +366,20 @@ sync:
 
     result = load_syncs_safe(tmp_path)
 
-    assert result.syncs == []
-    assert result.errors == {
-        "users": [
-            "sync.backfill is accepted by the schema but not executable yet (ADR 0021 slices 2-3)"
-        ]
-    }
+    assert [sync.name for sync in result.syncs] == ["users"]
+    assert result.errors == {}
 
 
-def test_run_sync_guard_fails_before_any_engine_io(tmp_path: Path) -> None:
+def test_run_sync_requires_checkpoint_observer_before_any_engine_io(tmp_path: Path) -> None:
     with pytest.raises(
-        ValueError,
-        match=(
-            r"sync\.backfill is accepted by the schema but not executable yet "
-            r"\(ADR 0021 slices 2-3\)"
-        ),
+        RuntimeError,
+        match=r"checkpoint-capable observer",
     ):
-        run_sync(_sync(), object(), object(), object(), tmp_path)
+        run_sync(
+            _sync(),
+            object(),
+            object(),
+            object(),
+            tmp_path,
+            allow_backfill_execution=True,
+        )

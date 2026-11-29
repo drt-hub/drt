@@ -201,13 +201,15 @@ class KafkaDestination:
         if producer is None:
             return
         remaining = len(producer)
-        if remaining:
-            producer.purge()
-            producer.poll(0)
-        if len(producer):
-            raise RuntimeError("Kafka producer still has undelivered messages after cleanup.")
-        if not producer.close():
-            raise RuntimeError("Kafka producer close failed.")
+        try:
+            if remaining:
+                producer.purge()
+                producer.poll(0)
+            if len(producer):
+                raise RuntimeError("Kafka producer still has undelivered messages after cleanup.")
+        finally:
+            if not producer.close():
+                raise RuntimeError("Kafka producer close failed.")
         if remaining:
             raise RuntimeError(
                 "Kafka safety drain found unconfirmed messages after load(); "

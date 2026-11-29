@@ -97,6 +97,7 @@ class TestSlackDestination:
             type="slack",
             webhook_url=httpserver.url_for("/webhook"),
             message_template="hi",
+            retry_creates=True,
             retry=RetryConfig(
                 max_attempts=4,
                 initial_backoff=0.0,
@@ -233,6 +234,7 @@ class TestDiscordDestination:
             type="discord",
             webhook_url=httpserver.url_for("/webhook"),
             message_template="{{ row.msg }}",
+            retry_creates=True,
             retry=RetryConfig(
                 max_attempts=4, initial_backoff=0.0, backoff_multiplier=1.0, max_backoff=0.0
             ),
@@ -348,7 +350,9 @@ class TestHubSpotDestination:
 
         def handler(_request):  # type: ignore[no-untyped-def]
             call_count["n"] += 1
-            return Response('{"error": "busy"}', status=503)
+            # 429 is rejected before the create is processed, so it stays retryable
+            # (ADR 0023); a 503 on a create is delivery-unknown and is not replayed.
+            return Response('{"error": "busy"}', status=429)
 
         httpserver.expect_request("/crm/v3/objects/contacts").respond_with_handler(handler)
         config = HubSpotDestinationConfig(
@@ -652,7 +656,7 @@ class TestNotionDestination:
 
         def handler(_request):  # type: ignore[no-untyped-def]
             call_count["n"] += 1
-            return Response("Service Unavailable", status=503)
+            return Response("Too Many Requests", status=429)  # 429 stays retryable (ADR 0023)
 
         httpserver.expect_request("/v1/pages").respond_with_handler(handler)
         config = NotionDestinationConfig(
@@ -686,7 +690,7 @@ class TestNotionDestination:
 
         def handler(_request):  # type: ignore[no-untyped-def]
             call_count["n"] += 1
-            return Response("Service Unavailable", status=503)
+            return Response("Too Many Requests", status=429)  # 429 stays retryable (ADR 0023)
 
         httpserver.expect_request("/v1/pages").respond_with_handler(handler)
         config = NotionDestinationConfig(
@@ -713,7 +717,7 @@ class TestNotionDestination:
 
         def handler(_request):  # type: ignore[no-untyped-def]
             call_count["n"] += 1
-            return Response("Service Unavailable", status=503)
+            return Response("Too Many Requests", status=429)  # 429 stays retryable (ADR 0023)
 
         httpserver.expect_request("/v1/pages").respond_with_handler(handler)
         # destination.retry says 7 attempts; sync.retry says 2.

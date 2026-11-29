@@ -86,38 +86,47 @@ def successful_indices(record_batch: list[dict[str, Any]], result: SyncResult) -
     """Indices into ``record_batch`` this ``load()`` call actually reported
     success for, or an empty set when that can't be determined safely.
 
-    Every ``RowError.batch_index`` is excluded (a positive, per-row
-    failure signal). But some destinations skip a row *without* recording
-    a ``RowError`` — ``match_policy: update_only``/``create_only``'s
-    ``skipped_no_match`` (#757) is a bare counter with no per-row index at
-    all. Treating "not in row_errors" as "therefore delivered" would
-    wrongly mark a skipped-no-match row as successfully delivered (caught
-    in Codex review on #1100, which shares this helper): a real, silent
-    compliance/idempotency-ledger false positive, since a skip is neither
-    a failure nor a delivery. So whenever this batch reports *any* skip
-    (``result.skipped``, which ``skipped_no_match`` is a documented subset
-    of), this returns an empty set rather than guess — fail closed, not
-    open: missing one batch's dedup/audit protection is a far smaller cost
-    than permanently marking a never-delivered record as delivered.
+    Every ``RowError.batch_index`` and attributed ``result.unattempted``
+    index is excluded. A skip without per-record attribution — including
+    ``skipped_no_match`` (#757) — still makes the whole result fail closed:
+    treating "not in row_errors" as "therefore delivered" could permanently
+    mark a never-delivered record in the idempotency ledger. Exact
+    ``unattempted`` attribution is the one safe exception because the
+    remaining positions can be checked against ``result.success``.
 
     Shared by ``run_sync()``'s per-batch ``mark_delivered``/audit-log write
     and ``drt retry``'s ``replay_dead_letters()`` (#1118, caught in Codex
     review on #1126 for the same reason #1100 caught it here first) — both
     need the same "which of these did the destination confirm" computation.
     """
-    if result.skipped > 0:
+    if result.total != len(record_batch) or result.skipped_no_match > 0:
         return set()
     failed_indices = {
         err.batch_index for err in result.row_errors if 0 <= err.batch_index < len(record_batch)
     }
-    return {i for i in range(len(record_batch)) if i not in failed_indices}
+    unattempted_indices = set(result.unattempted)
+    if result.skipped > 0 and (
+        len(unattempted_indices) != len(result.unattempted)
+        or len(unattempted_indices) != result.skipped
+        or any(i < 0 or i >= len(record_batch) for i in unattempted_indices)
+        or not unattempted_indices.isdisjoint(failed_indices)
+    ):
+        return set()
+    successful = [
+        i
+        for i in range(len(record_batch))
+        if i not in failed_indices and i not in unattempted_indices
+    ]
+    if len(successful) != result.success:
+        return set()
+    return set(successful)
 
 
 @runtime_checkable
 class IdempotencyLedger(Protocol):
     """Optional warehouse capability: dedup records by a caller-computed key.
 
-    Stability: New in #1099 — not yet frozen (see ADR 0007).
+    Stability: Stable (frozen at v1.0, see ADR 0007).
 
     All three methods key on ``sync_name`` — two projects sharing one
     connection profile and managed schema (and a matching sync name) would
@@ -156,5 +165,27 @@ class IdempotencyLedger(Protocol):
         history does (unlike history, an unbounded ledger isn't just noisy,
         it's a per-row-forever table), so the engine calls this alongside
         ``history_manager.prune`` at the end of every non-dry-run sync.
+        """
+        ...
+
+
+@runtime_checkable
+class RenewingIdempotencyLedger(Protocol):
+    """Additive capability for refreshing an existing delivery mark.
+
+    ``IdempotencyLedger`` is frozen under ADR 0007, so operator replay renewal
+    cannot add a parameter to ``mark_delivered``. Implementations that expose
+    this capability insert missing keys and update ``delivered_at`` for keys
+    already present. The engine uses it only after an acknowledged explicit
+    backfill range replay; ordinary delivery keeps the base Protocol's
+    duplicate-mark-is-a-no-op contract.
+    """
+
+    def renew_delivered(self, sync_name: str, keys: Collection[str], delivered_at: str) -> None:
+        """Insert missing keys and refresh existing keys' delivery time.
+
+        Unlike ordinary best-effort marks, renewal must propagate a failure:
+        the engine cannot safely prune or complete an operator replay after an
+        old key failed to receive a new retention timestamp.
         """
         ...

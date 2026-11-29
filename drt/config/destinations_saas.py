@@ -80,6 +80,8 @@ class RestApiDestinationConfig(DescribableConfig):
     error_path: str | None = None
     auth: AuthConfig | None = None
     pagination: PaginationConfig | None = None
+    # Blind POST replay is an explicit duplicate-risk opt-in (ADR 0023).
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
     # Retry-safety for fire-and-forget destinations (#897): a Jinja template
@@ -155,6 +157,8 @@ class SlackDestinationConfig(DescribableConfig):
     message_template: str = "{{ row }}"
     # If True, treat message_template as a Block Kit JSON payload
     block_kit: bool = False
+    # Incoming-webhook messages have no documented replay key (ADR 0023).
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
     # (#897) Accepted but a no-op: Slack Incoming Webhooks have no native
@@ -191,6 +195,8 @@ class TwilioDestinationConfig(DescribableConfig):
 
     # Jinja2 template → SMS body
     message_template: str
+    # Classic Messages API creates have no documented replay key (ADR 0023).
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
     # (#897) Accepted but a no-op: Twilio's `I-Twilio-Idempotency-Token` is
@@ -235,6 +241,8 @@ class DiscordDestinationConfig(DescribableConfig):
     message_template: str = "{{ row }}"
     # If True, treat message_template as a JSON payload with embeds
     embeds: bool = False
+    # Webhook message creates have no documented replay key (ADR 0023).
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
     # (#897) Accepted but a no-op: no documented native idempotency mechanism
@@ -262,6 +270,8 @@ class GitHubActionsDestinationConfig(DescribableConfig):
     # Example: '{"environment": "{{ row.env }}", "version": "{{ row.version }}"}'
     inputs_template: str | None = None
     auth: BearerAuth = Field(default_factory=lambda: BearerAuth(type="bearer"))
+    # workflow_dispatch has no documented replay key; a replay can start a second run (ADR 0023).
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
     # (#897) Accepted but a no-op: `workflow_dispatch` has no idempotency
@@ -297,13 +307,16 @@ class GoogleSheetsDestinationConfig(DescribableConfig):
 class HubSpotDestinationConfig(DescribableConfig):
     _detail_is_public = True  # object identity only (#696) — safe for hosted docs
     type: Literal["hubspot"]
-    object_type: Literal["contacts", "deals", "companies"] = "contacts"
+    # Standard names or a custom object's fully qualified name / object type ID.
+    object_type: str = "contacts"
     # Property used as upsert key (contacts → email, deals → dealname, etc.)
     id_property: str = "email"
     # Jinja2 template → JSON object of HubSpot properties
     # Example: '{"email": "{{ row.email }}", "firstname": "{{ row.name }}"}'
     properties_template: str | None = None
     auth: BearerAuth = Field(default_factory=lambda: BearerAuth(type="bearer"))
+    # Blind replay after create reconciliation misses is an explicit duplicate-risk opt-in.
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
 
@@ -334,6 +347,8 @@ class PipedriveDestinationConfig(DescribableConfig):
     base_url: str | None = None
     object: Literal["person"] = "person"  # organization / deal come in follow-up PRs
     match_field: Literal["email", "name", "phone"] = "email"
+    # Blind replay after create reconciliation misses is an explicit duplicate-risk opt-in.
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
 
@@ -377,6 +392,8 @@ class ZendeskDestinationConfig(DescribableConfig):
     object: Literal["user", "organization"] = "user"
     id_field: str | None = None
     custom_fields_template: str | None = None
+    # Rows without an identity (id / external_id / user email) are blind creates (ADR 0023).
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
 
@@ -512,6 +529,9 @@ class KlaviyoDestinationConfig(BaseModel):
     # for events that already happened. The event still counts toward
     # metrics/segmentation -- only flow triggering is suppressed.
     backfill: bool = False
+    # Blind replay after a profile-create or list-membership reconciliation miss is an
+    # explicit duplicate-risk opt-in. Native profile-import upserts do not need this.
+    retry_creates: bool = False
     retry: RetryConfig | None = None
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
 
@@ -659,6 +679,8 @@ class IntercomDestinationConfig(DescribableConfig):
     # Jinja2 JSON template for contact payload
     properties_template: str
 
+    # Blind replay after create reconciliation misses is an explicit duplicate-risk opt-in.
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
 
@@ -682,6 +704,8 @@ class SendGridDestinationConfig(BaseModel):
     to_email_field: str = "email"
     list_ids: list[str] | None = None
     auth: BearerAuth = Field(default_factory=lambda: BearerAuth(type="bearer"))
+    # Mail Send has no documented replay key; batch_id is not dedup (ADR 0023).
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
     # (#897) Accepted but a no-op: SendGrid v3 `mail/send` has no
@@ -713,6 +737,8 @@ class LinearDestinationConfig(BaseModel):
     label_ids: list[str] = []
     assignee_id: str | None = None
     auth: BearerAuth = Field(default_factory=lambda: BearerAuth(type="bearer"))
+    # issueCreate has no verified replay key; a replay can create a second issue (ADR 0023).
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
     # (#897) Accepted but a no-op: Linear's GraphQL API documents no
@@ -743,6 +769,8 @@ class TeamsDestinationConfig(DescribableConfig):
     message_template: str = "{{ row }}"
     # If True, treat message_template as an Adaptive Card JSON payload
     adaptive_card: bool = False
+    # Incoming-webhook messages have no documented replay key (ADR 0023).
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
     # (#897) Accepted but a no-op: Microsoft's own community threads describe
@@ -771,6 +799,8 @@ class JiraDestinationConfig(BaseModel):
     summary_template: str
     description_template: str
     issue_id_field: str = "issue_id"  # row key that indicates update mode
+    # POST /rest/api/3/issue has no documented replay key (ADR 0023).
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
     # (#897) Accepted but a no-op: Jira Cloud's create-issue endpoint has no
@@ -829,6 +859,8 @@ class NotionDestinationConfig(DescribableConfig):
     # Example: see https://developers.notion.com/reference/post-page for template format
     properties_template: str | None = None
     auth: BearerAuth = Field(default_factory=lambda: BearerAuth(type="bearer"))
+    # Page creation has no documented replay key (ADR 0023).
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
     # (#897) Accepted but a no-op: Notion always creates a new page (no
@@ -978,7 +1010,10 @@ class MetaConversionsDestinationConfig(BaseModel):
     @model_validator(mode="after")
     def _check_event_id_field(self) -> MetaConversionsDestinationConfig:
         if self.event_id_field is None:
-            raise ValueError("event_id_field is required to deduplicate retried conversions.")
+            raise ValueError(
+                "event_id_field is required: Meta deduplicates events by event_name + event_id "
+                "(documented between the browser Pixel and the server API)."
+            )
         return self
 
     @field_validator("event_time_field", mode="before")

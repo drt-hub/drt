@@ -21,14 +21,21 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
+import os
+import tempfile
 import threading
 import uuid
+from base64 import b64encode
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import asdict, dataclass, field
-from datetime import datetime, timezone
+from datetime import date, datetime, time, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
-from typing import Any, Protocol, runtime_checkable
+from typing import Any, Protocol, cast, runtime_checkable
+from uuid import UUID
 
+from drt.state._atomic import _fsync_parent_directory
 from drt.state._filelock import advisory_lock
 
 
@@ -78,6 +85,130 @@ class DeadLetter:
     # data — a reminder to route JSONL reads through the decoders, not this
     # constructor default.
     id: str = field(default_factory=lambda: uuid.uuid4().hex)
+
+
+def backfill_dead_letter_id(
+    sync_name: str,
+    canonical_row_cursor: str | int | None,
+    stable_identity: Mapping[str, Any],
+) -> str:
+    """Return the stable identity of one failed row in a backfill.
+
+    A window may be delivered and DLQ-flushed before its checkpoint write
+    fails.  Retrying that uncheckpointed window must update the existing dead
+    letter, not append a second retryable copy of the same row. The identity is
+    deliberately separate from the persisted post-transform record: injected
+    run metadata changes on retry and must not create a new queue entry. The
+    row's canonical cursor is stable across both checkpoint retries and an
+    operator replay whose window alignment changed. ``None`` is reserved for a
+    source-contract row whose cursor was missing, with ``stable_identity`` then
+    providing its deterministic fallback.
+    """
+    payload = json.dumps(
+        _type_tagged_canonical_value(
+            {
+                "sync_name": sync_name,
+                "row_cursor": {
+                    "value": canonical_row_cursor,
+                    "family": (
+                        "integer"
+                        if isinstance(canonical_row_cursor, int)
+                        else "timestamp"
+                        if isinstance(canonical_row_cursor, str)
+                        else "missing"
+                    ),
+                },
+                "identity": stable_identity,
+            }
+        ),
+        ensure_ascii=False,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
+
+
+def _type_tagged_canonical_value(value: Any) -> list[Any]:
+    """Encode a DLQ identity without Python/JSON scalar coercion collisions."""
+    if value is None:
+        return ["none"]
+    if type(value) is bool:
+        return ["bool", value]
+    if type(value) is int:
+        return ["int", str(value)]
+    if type(value) is float:
+        if math.isnan(value):
+            encoded_float = "nan"
+        elif math.isinf(value):
+            encoded_float = "+inf" if value > 0 else "-inf"
+        else:
+            encoded_float = value.hex()
+        return ["float", encoded_float]
+    if type(value) is str:
+        return ["str", value]
+    if isinstance(value, datetime):
+        return ["datetime", value.isoformat()]
+    if isinstance(value, date):
+        return ["date", value.isoformat()]
+    if isinstance(value, time):
+        return ["time", value.isoformat()]
+    if isinstance(value, timedelta):
+        return ["timedelta", str(value.days), str(value.seconds), str(value.microseconds)]
+    if isinstance(value, Decimal):
+        return ["decimal", str(value)]
+    if isinstance(value, UUID):
+        return ["uuid", str(value)]
+    if isinstance(value, (bytes, bytearray, memoryview)):
+        return ["bytes", b64encode(bytes(value)).decode("ascii")]
+    if isinstance(value, Mapping):
+        items = [
+            [_type_tagged_canonical_value(key), _type_tagged_canonical_value(item)]
+            for key, item in value.items()
+        ]
+        items.sort(key=lambda item: json.dumps(item[0], ensure_ascii=False, separators=(",", ":")))
+        return ["mapping", items]
+    if isinstance(value, list):
+        return ["list", [_type_tagged_canonical_value(item) for item in value]]
+    if isinstance(value, tuple):
+        return ["tuple", [_type_tagged_canonical_value(item) for item in value]]
+    if isinstance(value, (set, frozenset)):
+        items = [_type_tagged_canonical_value(item) for item in value]
+        items.sort(key=lambda item: json.dumps(item, ensure_ascii=False, separators=(",", ":")))
+        return ["frozenset" if isinstance(value, frozenset) else "set", items]
+    raise TypeError(
+        "Backfill DLQ identity cannot canonically serialize a value of type "
+        f"{type(value).__name__!r}; cast it in the model or configure a unique "
+        "destination.upsert_key."
+    )
+
+
+def validate_keyless_backfill_identities(
+    sync_name: str,
+    records: list[dict[str, Any]],
+    row_cursors: list[str | int | None],
+    *,
+    low: str | int,
+    high: str | int,
+    seen_ids: set[str],
+    row_ordinal: int,
+) -> int:
+    """Reject a repeated keyless deterministic DLQ id before its batch write."""
+    for record_index, (record, row_cursor) in enumerate(zip(records, row_cursors, strict=True)):
+        entry_id = backfill_dead_letter_id(
+            sync_name,
+            row_cursor,
+            {"pre_metadata_record": record},
+        )
+        if entry_id in seen_ids:
+            duplicate_ordinal = row_ordinal + record_index + 1
+            raise ValueError(
+                f"Windowed backfill sync {sync_name!r} cannot preserve two keyless "
+                f"dead letters: deterministic DLQ identity first repeats at destination "
+                f"row ordinal {duplicate_ordinal} for window [{low!r}, {high!r}). "
+                "Configure a unique destination.upsert_key or deduplicate the model; "
+                "refusing the destination write and checkpoint."
+            )
+        seen_ids.add(entry_id)
+    return row_ordinal + len(records)
 
 
 def _decode_dead_letter_line_with_origin(raw_line: str) -> tuple[DeadLetter, bool]:
@@ -224,6 +355,70 @@ class DlqBackend(Protocol):
         ...
 
 
+class DlqCapacityExceeded(RuntimeError):
+    """A strict window append would evict an unreplayed dead letter."""
+
+
+class _StrictDlqBackend(Protocol):
+    def _append_strict(
+        self,
+        sync_name: str,
+        entries: list[DeadLetter],
+        *,
+        max_records: int = 10_000,
+        incoming_ids: Collection[str] | None = None,
+    ) -> int: ...
+
+
+def prepare_strict_dlq_append(
+    sync_name: str,
+    existing_ids: Collection[str],
+    existing_depth: int,
+    entries: list[DeadLetter],
+    *,
+    max_records: int,
+    incoming_ids: Collection[str] | None = None,
+) -> list[DeadLetter]:
+    """Deduplicate one strict append and reject only prospective new IDs.
+
+    The caller must invoke this after its fresh read and inside the same
+    lock/transaction/retry attempt as the write. Replacing a deterministic
+    backfill dead-letter ID consumes no additional capacity.
+    """
+    deduped = {entry.id: entry for entry in entries}
+    candidate_ids = set(deduped) if incoming_ids is None else set(incoming_ids)
+    additions = candidate_ids.difference(existing_ids)
+    prospective_depth = existing_depth + len(additions)
+    if max_records > 0 and prospective_depth > max_records:
+        raise DlqCapacityExceeded(
+            f"DLQ capacity for '{sync_name}' would exceed dlq.max_records "
+            f"({existing_depth} existing + {len(additions)} new current-window IDs "
+            f"> {max_records}); raise dlq.max_records or drain the queue via "
+            f"`drt retry {sync_name}`"
+        )
+    return list(deduped.values())
+
+
+def append_strict_non_evicting(
+    store: DlqBackend,
+    sync_name: str,
+    entries: list[DeadLetter],
+    *,
+    max_records: int,
+    current_window_ids: Collection[str] | None = None,
+) -> int:
+    """Durably ID-merge one window, failing instead of evicting old entries."""
+    strict_append = getattr(store, "_append_strict", None)
+    if not callable(strict_append):
+        raise RuntimeError(f"{type(store).__name__} does not support durable DLQ append")
+    return cast(_StrictDlqBackend, store)._append_strict(
+        sync_name,
+        entries,
+        max_records=max_records,
+        incoming_ids=current_window_ids,
+    )
+
+
 class LocalDlqStore:
     """Append / read / replace dead-letter entries under ``.drt/dlq/``.
 
@@ -256,6 +451,41 @@ class LocalDlqStore:
 
     # -- writes -------------------------------------------------------------
 
+    def _merge_lines(self, path: Path, entries: list[DeadLetter], max_records: int) -> list[str]:
+        # Persist unique ids (#1147) before the FIFO cap can evict an
+        # earlier twin; otherwise the survivor is renumbered on the next
+        # read and a concurrent retry's confirmed id hits it.
+        lines = materialize_dead_letter_lines(self._read_raw(path))
+        pending = {entry.id: entry for entry in entries}
+        merged: list[str] = []
+        for line in lines:
+            try:
+                existing_id = json.loads(line).get("id")
+            except (json.JSONDecodeError, AttributeError):
+                existing_id = None
+            replacement = pending.pop(existing_id, None)
+            merged.append(json.dumps(asdict(replacement)) if replacement is not None else line)
+        merged.extend(json.dumps(asdict(entry)) for entry in pending.values())
+        if max_records > 0 and len(merged) > max_records:
+            return merged[-max_records:]
+        return merged
+
+    @staticmethod
+    def _write_lines_strict(path: Path, lines: list[str]) -> None:
+        """Durably replace one queue using a same-directory temporary file."""
+        fd, temporary_name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+        temporary_path = Path(temporary_name)
+        try:
+            with os.fdopen(fd, "w") as handle:
+                handle.write("\n".join(lines) + "\n")
+                handle.flush()
+                os.fsync(handle.fileno())
+            os.replace(temporary_path, path)
+            _fsync_parent_directory(path)
+        except BaseException:
+            temporary_path.unlink(missing_ok=True)
+            raise
+
     def append(
         self,
         sync_name: str,
@@ -275,14 +505,44 @@ class LocalDlqStore:
         with advisory_lock(path):
             with self._lock:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                # Persist unique ids (#1147) before the FIFO cap can evict an
-                # earlier twin; otherwise the survivor is renumbered on the
-                # next read and a concurrent retry's confirmed id hits it.
-                lines = materialize_dead_letter_lines(self._read_raw(path))
-                lines.extend(json.dumps(asdict(e)) for e in entries)
-                if max_records > 0 and len(lines) > max_records:
-                    lines = lines[-max_records:]
+                lines = self._merge_lines(path, entries, max_records)
                 path.write_text("\n".join(lines) + "\n")
+                return len(lines)
+
+    def _append_strict(
+        self,
+        sync_name: str,
+        entries: list[DeadLetter],
+        *,
+        max_records: int = 10_000,
+        incoming_ids: Collection[str] | None = None,
+    ) -> int:
+        """Durably append or raise before a backfill window checkpoint."""
+        if not entries:
+            return self.depth(sync_name)
+        path = self._path(sync_name)
+        with advisory_lock(path):
+            with self._lock:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                existing_lines = materialize_dead_letter_lines(self._read_raw(path))
+                existing_ids: set[str] = set()
+                for line in existing_lines:
+                    try:
+                        existing_id = json.loads(line).get("id")
+                    except (json.JSONDecodeError, AttributeError):
+                        continue
+                    if isinstance(existing_id, str):
+                        existing_ids.add(existing_id)
+                strict_entries = prepare_strict_dlq_append(
+                    sync_name,
+                    existing_ids,
+                    len(existing_lines),
+                    entries,
+                    max_records=max_records,
+                    incoming_ids=incoming_ids,
+                )
+                lines = self._merge_lines(path, strict_entries, 0)
+                self._write_lines_strict(path, lines)
                 return len(lines)
 
     def replace(self, sync_name: str, entries: list[DeadLetter]) -> None:

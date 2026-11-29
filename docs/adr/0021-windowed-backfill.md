@@ -506,6 +506,112 @@ exclusive completed boundaries.
 | 5 | Plan/apply | Version the plan document, seal window bounds and pre-plan checkpoint, aggregate guards, refuse drift/moved progress, and execute verified windows sequentially. |
 | 6 | Exact replay and end-to-end coverage | Group encrypted payload rows by window, checkpoint sealed highs only after successful groups, preserve ordinary exact behavior, and add local-SQL plus one live cloud-warehouse resume smoke test. |
 
+## Amendment 2026-11-17 (slice 2 review)
+
+The maintainer delegated the following eight slice-2 review decisions. They
+refine bounded extraction without enabling execution: the slice-1
+`BACKFILL_EXECUTION_ENABLED = False` gate remains in force.
+
+1. **Timestamp bounds are UTC instants, not session-local strings.** The
+   contract is: **a timestamp cursor column is compared as a UTC instant; naive
+   columns are assumed to hold UTC**. PostgreSQL/Redshift use `TIMESTAMPTZ`,
+   Snowflake uses `TO_TIMESTAMP_TZ`, BigQuery and Databricks use their explicit
+   `TIMESTAMP` instant literals, SQL Server uses `datetimeoffset`, ClickHouse
+   uses UTC `toDateTime64`, and DuckDB/Delta Lake/Iceberg use a UTC
+   `TIMESTAMPTZ` bound with epoch comparison so both aware and naive cursor
+   values are session-independent. MySQL switches the windowed connection to
+   UTC because its timestamp literals cannot carry an instant independently;
+   SQLite compares canonical UTC text and has no session time zone.
+2. **Timestamp precision stops at microseconds.** Bounds with more than six
+   fractional digits are rejected instead of being silently truncated by the
+   Python timestamp parser.
+3. **REST range parameters own distinct request keys.** `start_param` and
+   `end_param` must be non-empty, contain no surrounding whitespace, differ
+   from each other, and not collide with pagination request parameters. Offset
+   pagination reserves `offset_param` and `limit_param`; cursor pagination
+   reserves `cursor_param` and `limit_param`; link-header pagination reserves
+   no query parameter. Profile loading validates this, and `extract_window`
+   repeats it defensively for directly constructed profiles.
+4. **Dotted cursor fields are paths.** Every dot-separated segment is quoted
+   independently in both the window predicate and numeric `MAX` query, matching
+   the legacy incremental path-expression behavior. Row validation traverses
+   the same nested path.
+5. **Derived-table wrapping preserves statement boundaries.** The resolved
+   model is placed on its own lines inside parentheses, trailing whitespace and
+   one trailing statement semicolon are removed, and multiple statements are
+   rejected. Windowed local-model resolution preserves the file's final newline
+   until this wrapping step, so a trailing `--` comment cannot consume the outer
+   predicate. SQL Server models whose first token after comments is `WITH` are
+   rejected with guidance to move the CTE into a view or subquery. A top-level
+   trailing `ORDER BY` is also a SQL Server derived-table limitation; authors
+   must remove it or move the ordered query behind a view/subquery unless they
+   rewrite it into a form SQL Server permits in a derived table.
+6. **Numeric bounds are signed 64-bit integers.** Configured and runtime bounds
+   outside `[-2^63, 2^63-1]` are rejected. If an automatic `MAX(cursor) + 1`
+   ceiling would exceed that range, extraction fails with guidance to set an
+   explicit `backfill.end`.
+7. **Legacy template detection is syntax-aware.** Parsed Jinja undeclared-name
+   analysis detects filtered expressions and control-flow references to
+   `cursor_value` or `watermark` without treating plain words in SQL comments
+   or string literals as templates. Invalid Jinja falls back to the previous
+   exact-token regex and therefore fails closed; exact-token behavior for local
+   `ref()` model files is retained.
+8. **Runtime Protocol presence is insufficient.**
+   `WindowedIncrementalSource` remains `runtime_checkable`, whose native check
+   proves only that the attribute is present. Engine capability checks use
+   `is_window_capable(source)`, which also verifies required positional
+   `query`, `profile`, `low`, and `high` parameters and permits additional
+   parameters only when they have defaults.
+
+### Round 2
+
+The maintainer delegated these follow-up decisions after the second review;
+where they differ, they supersede the first-round entries above:
+
+1. **Every windowed SQL connection with session time-zone state is pinned to
+   UTC.** The timestamp contract is now explicit: the cursor is a UTC instant,
+   naive timestamp columns contain UTC, and the connection used for windowed
+   extraction runs in a UTC session. PostgreSQL/Redshift run `SET TIME ZONE
+   'UTC'`; Snowflake runs `ALTER SESSION SET TIMEZONE='UTC'`; Databricks runs
+   `SET TIME ZONE 'UTC'`; DuckDB and its Delta Lake/Iceberg adapters run `SET
+   TimeZone='UTC'`; ClickHouse sends `session_timezone='UTC'`; MySQL retains
+   its existing UTC session setup. Legacy incremental connections are not
+   changed. SQL Server has no equivalent session setting and BigQuery
+   timestamps are always UTC. BigQuery `DATETIME` cursor columns are not
+   supported for v1 backfills because the resolver cannot know the column type
+   safely; cast the cursor to `TIMESTAMP` in the model. SQLite bounds use
+   lexically sortable `YYYY-MM-DD HH:MM:SS[.ffffff]` UTC text, and stored text
+   must use that same format (no `datetime(column)` normalization, preserving
+   index use). SQL Server binds use `datetime2(7)` constants so indexed
+   `datetime`/`datetime2` columns are not implicitly converted; a
+   `datetimeoffset` column converts the constant.
+2. **Nested cursor paths are unsupported in v1 windowed backfill.** Config
+   validation and the resolver reject dotted `cursor_field` values with
+   guidance to expose a top-level model column. Window predicates and numeric
+   ceiling queries quote one identifier. Legacy incremental behavior is
+   unchanged. To remain consistent with that legacy unquoted expression,
+   PostgreSQL/Redshift still fold configured names to lowercase and Snowflake
+   to uppercase before quoting; other dialects preserve configured case.
+3. **REST link-header pagination is rejected for windowed extraction.** A
+   followed link can silently omit both bounds, so v1 accepts only no
+   pagination, offset pagination, or cursor pagination for bounded REST reads.
+4. **Pagination parameter names are internally distinct.** Offset
+   `offset_param`/`limit_param` and cursor `cursor_param`/`limit_param` are
+   validated for every use, not only backfill. Comparisons are case-sensitive,
+   matching HTTP query parameter names.
+5. **The derived-model normalizer no longer parses statement semicolons.** It
+   removes trailing whitespace, trailing line comments and at most one final
+   semicolon. Other semicolons remain inside the derived table and therefore
+   fail closed as database syntax errors. Empty/comment-only models are
+   rejected. SQL Server's common leading `;WITH` form receives the same CTE
+   guidance error as leading `WITH`.
+6. **Malformed Jinja fails closed.** When parsing fails, drt scans `{{ ... }}`
+   and `{% ... %}` block bodies for the names `cursor_value` or `watermark` and
+   rejects the model rather than wrapping unresolved legacy cursor logic.
+7. **Window capabilities must be synchronous.** `is_window_capable` rejects
+   coroutine functions and async generators in addition to validating the
+   required synchronous signature.
+
 ## Decisions (owner-approved 2026-11-15)
 
 The maintainer accepted the recommended answer to every question below. They are
@@ -539,3 +645,415 @@ normative; the implementation PRs follow them.
    incremental after the first catch-up?** Recommended: persistent, with an
    exclusive-boundary marker and an explicit transition command. A silent change
    to legacy `cursor > watermark` can skip a row exactly equal to the saved high.
+
+## Amendment 2026-11-18 (slice 3 review)
+
+The maintainer delegated and approved the following adversarial-review
+decisions for slice 3. They supersede earlier text where the staged rollout is
+narrower than the final ADR design.
+
+1. **Execution is caller-opt-in and fail-closed.** `run_sync()` defaults
+   `allow_backfill_execution` to false. Only `drt run` and MCP
+   `drt_run_sync` opt in. Library calls, `drt build`, `drt serve`,
+   Airflow/Prefect, Dagster resources/assets/sensor-triggered runs, `drt test`,
+   plan/apply, retry, and exact replay refuse before extraction.
+2. **Dry-run is refused in slice 3.** CLI `--dry-run`, MCP `dry_run`, and
+   `build --dry-run` never query windows. Window preview/diff support remains
+   slice 4 work.
+3. **Source range violations are fatal to the window.** Out-of-range,
+   missing, and null cursors leave the window uncheckpointed regardless of
+   `on_error`; `on_error: skip` applies only to destination row failures.
+4. **One observer acknowledges checkpoints.** A composite designates exactly
+   one validated synchronous checkpoint observer. Its return value is
+   authoritative. Other and registered observers receive window events only;
+   they never receive checkpoint calls, avoiding cross-thread checkpoint
+   interleaving through shared extras.
+5. **Resume reads and writes are coupled.** The checkpoint capability reads
+   the resume cursor and boundary from the same StateStore/watermark pair it
+   writes. Supplying `StatePersistingObserver(store, None)` is sufficient even
+   when `state_manager=None`; a capability unable to read its own store is
+   refused.
+6. **Warehouse legacy fallback is narrow.** BigQuery falls back only for its
+   400 `invalidQuery` undefined-name error, Snowflake only for ProgrammingError
+   904/SQLSTATE 42000 invalid identifier, and Databricks only for SQLSTATE
+   42703/`UNRESOLVED_COLUMN`, all specifically naming `cursor_boundary`.
+   Authentication, permission, network, and transient failures propagate.
+7. **Outcome cardinality is a checkpoint invariant.** A window fails if a
+   load result does not report exactly one success/failed/skipped outcome per
+   submitted row, or staged finalization does not account for every staged
+   row. Under-reporting rows are never marked delivered in the idempotency
+   ledger.
+8. **DLQ persistence precedes checkpointing.** The DLQ buffer is flushed at
+   every window boundary. An append failure is fatal and the checkpoint is
+   not written; the unconditional end-of-run flush remains best-effort cleanup.
+9. **Staged partial success preserves skip semantics.** When finalization
+   reports pinpointed failures, `on_error: skip` records/DLQs them and may
+   checkpoint a fully consumed window; `on_error: fail` leaves it resumable.
+10. **Destination success means durable target acceptance.** For backfill,
+    `SyncResult.success` cannot mean merely queued locally. The additive
+    `PendingFlushCapable.flush_pending()` hook lets async destinations wait for
+    acknowledgement before every checkpoint; failure aborts the window.
+    `reset_write_state` remains best-effort cleanup, never acknowledgement.
+11. **Interrupted unfinished work is partial.** Cooperative cancellation with
+    remaining windows records `partial`, is selected by `drt run --failed`,
+    and triggers failure alerts without moving the safe checkpoint.
+12. **The cursor and exclusive marker are one checkpoint.** `drt state reset
+    --runs` clears run metadata but retains `last_cursor_value` and
+    `cursor_boundary` together. `--watermark` clears both. Hand-editing state
+    files is unsupported; use the command.
+13. **Local rewrites are atomic and corruption fails closed.** Local
+    `state.json` and `watermarks.json` writes use a same-directory temporary
+    file, file fsync, `os.replace`, and directory fsync. Missing files remain
+    normal first-run state. Corrupt JSON cannot be interpreted as an empty
+    checkpoint by a backfill.
+14. **Same-sync concurrency is unsupported.** Never-regress remains a
+    read/compare/write guard, not a distributed CAS. Operators and schedulers
+    must provide single-flight execution for a backfill sync; `drt serve`
+    already coalesces same-sync triggers. Do not run an older drt version
+    against state written by backfill; older behavior is backend-dependent and
+    may discard or reinterpret the additive marker. A local best-effort lease
+    is deferred rather than pretending to solve remote/concurrent execution.
+15. **Lag versus ledger retention is visible.** A timestamp
+    `watermark.lag` greater than the enabled ledger's seven-day retention emits
+    a run-start warning because pruned overlap keys may be delivered again.
+16. **Documentation names the rollout boundary.** Connector, MCP, LLM,
+    changelog, guide, and skill text must state the supported entry points,
+    recovery steps, and unsupported dry-run/diff/plan/limit/build/serve/
+    orchestrator combinations.
+17. **Tests are entry-point and failure-injection based.** Coverage inventories
+    every production `run_sync` call and exercises each invariant above,
+    including the executable SQLite three-window resume path.
+
+Slice 4 still owns `run_results.json` `windows[]`, window OTel spans, alert
+wording, aggregate history backfill summaries, and CLI
+`--backfill-start`/`--backfill-end`. This amendment does not pull them forward.
+
+## Amendment 2026-11-19 (slice 3 round 3)
+
+The maintainer delegated the following round-3 decisions after two further
+adversarial reviews. They refine and supersede the slice-3 amendment where
+necessary.
+
+1. **Pending acknowledgement precedes delivery bookkeeping.** For a
+   `PendingFlushCapable` destination, successful batch keys and compliance
+   audit entries remain in memory for the current window. The engine calls
+   `flush_pending()` first, and writes the idempotency ledger and compliance
+   delivery log only after that acknowledgement succeeds. A failed flush
+   therefore leaves no false delivered key; retry re-sends the row. A
+   destination without this capability retains the established per-batch
+   ledger/audit behavior.
+2. **Destination support is an explicit, conservative allowlist.** The frozen
+   `Destination` Protocol is unchanged. An additive
+   `WindowedBackfillCapable.backfill_unsupported_reason(config)` declaration
+   admits a destination configuration; absence means unsupported for both
+   built-ins and plugins. `drt validate` and the engine before extraction both
+   refuse with the destination type, reason, and support list. The v1 proven
+   set is PostgreSQL and MySQL with a non-empty `upsert_key`, plus Snowflake,
+   Databricks, and BigQuery in keyed `merge` mode. PostgreSQL/MySQL writes are
+   synchronous keyed upserts; the three warehouse MERGE paths are synchronous
+   and keyed. Their append/insert variants are not admitted.
+3. **Every other built-in is excluded until proven.** ClickHouse remains an
+   insert path: its `upsert_key` is informational and server-side insert
+   deduplication depends on table settings drt neither verifies nor configures.
+   Salesforce Bulk is excluded because its current failure correlation always
+   uses `batch_index=0`. File, JSON/JSONL/CSV, Parquet, Google Sheets, object
+   storage, and staged-upload destinations are excluded because overwrite,
+   first-write, append, or staged-promotion behavior is unsafe to replay as a
+   window transaction. Elasticsearch and all remaining API/message
+   destinations are conservatively excluded because keyed synchronous replay
+   has not been proven for every operation; blind POST/create and notification
+   delivery can duplicate. The complete built-in matrix is maintained in
+   `docs/guides/windowed-backfill.md`; a registry inventory test makes a new
+   destination default to unsupported.
+4. **MCP matches CLI safety composition.** `drt_run_sync` installs a
+   `DlqObserver` when `sync.dlq.enabled` so `on_error: skip` cannot checkpoint
+   past an unpersisted failed row. MCP returns structured `{"error": ...}`
+   refusals for `dry_run`, `limit`, `cursor_value`, and `full_refresh` on a
+   backfill before credentials, connectors, or state are instantiated.
+5. **The downgrade marker is read through the owning capability.** When the
+   engine has no direct `state_manager` but the designated checkpoint observer
+   owns state, a non-backfill run reads `cursor_boundary` through
+   `read_window_checkpoint()`. An `exclusive` marker still refuses legacy `>`
+   execution before extraction.
+6. **Backfill DLQ identity is deterministic and append is idempotent.** A
+   backfill dead letter id hashes the sync name, canonical row cursor, and
+   stable row identity. Local, object-store, and warehouse DLQ appends
+   replace/upsert an existing id rather than append a duplicate. A checkpoint
+   failure followed by a window retry therefore leaves one retryable entry.
+   Non-backfill dead letters keep their legacy random UUID identity.
+7. **A committed atomic replacement never reports failure afterward.** Local
+   atomic JSON writes still fsync the file, replace it, and attempt the POSIX
+   directory fsync. Directory open/fsync/close errors after `os.replace` are
+   tolerated because Windows and some filesystems do not support that operation
+   and the replacement has already committed.
+8. **`state reset --runs` preserves only exclusive checkpoints.** The command
+   retains `(last_cursor_value, cursor_boundary)` only when the boundary is
+   exactly `exclusive`. A legacy state whose boundary is absent follows the
+   pre-backfill behavior: its run entry and fallback watermark are removed.
+9. **Only the DLQ can block a boundary flush.** Registered and other composite
+   observers receive window lifecycle events but are never called through
+   `flush_window`; a same-named method cannot veto checkpoint progress. The
+   designated `DlqObserver` alone performs the required strict pre-checkpoint
+   flush.
+10. **Warehouse legacy-column fallback remains error-specific.** PostgreSQL
+    falls back only for `psycopg2.errors.UndefinedColumn` (SQLSTATE 42703) whose
+    diagnostic names `cursor_boundary`. BigQuery, Snowflake, and Databricks
+    retain the slice-3 review's equivalent code/classification and marker-name
+    checks. An undefined different column, permission error, auth failure, or
+    transient failure propagates.
+11. **`--cursor-value` is not the windowed-backfill interface.** README, CLI,
+    LLM context, and generated skills call it a legacy/ad-hoc one-bound recovery
+    override and state that a sync declaring `sync.backfill` refuses it.
+
+## Amendment 2026-11-21 (slice 3 round 6)
+
+**A strict backfill DLQ flush never evicts.** Before mutating any local,
+object-store, or warehouse DLQ, drt compares the existing depth plus all
+current-window failures with a finite `dlq.max_records`. An overflow fails the
+window before its checkpoint and leaves the queue unchanged; the operator must
+raise the cap or drain the queue with `drt retry`. The ordinary non-backfill
+append contract remains FIFO-capped.
+
+## Amendment 2026-11-21 (slice 3 round 7)
+
+**Every destination-facing upsert-key component must be present and non-NULL.**
+The shared backfill engine validates this after payload transforms and before a
+window batch reaches any `WindowedBackfillCapable` destination. A violation
+names the sync, key column, and half-open window, aborts the write, and leaves
+the window uncheckpointed; this is required because SQL uniqueness and `MERGE`
+equality generally treat NULL keys as distinct, making replay duplicate rows.
+
+## Amendment 2026-11-22 (slice 3 round 8)
+
+**Destination-facing upsert keys must also be unique within each window.** The
+shared engine incrementally tracks keys across all streamed batches in the
+current window and rejects the first repeat before its batch is written. The
+error names the sync, key columns, half-open window, and the repeat's one-based
+destination-row ordinal, but never includes raw key values. The window remains
+uncheckpointed, so any earlier keyed batches are safe to replay.
+
+Tracking retains only a 16-byte BLAKE2b digest per row, plus Python set/object
+overhead; records and raw keys are not buffered. The canonical digest input is
+type-tagged for the admitted exact integer and string domains, and composite
+components retain their order. A digest collision fails closed as a duplicate.
+The set resets after every window.
+Operators whose window cardinality makes this memory cost too high must dedupe
+the model on `destination.upsert_key` or shrink `sync.backfill.window`.
+
+## Amendment 2026-11-22 (slice 3 round 9)
+
+**The engine key digest is only a within-window guard under a
+destination-exact equality contract.** It deliberately does not emulate SQL
+coercion, collation, or custom operator classes. Destination-facing key values
+must already use the target key's type, and the target equality relation must
+not equate two values that the type-tagged digest distinguishes.
+
+| Destination | Engine key values | Key-equality stance |
+|---|---|---|
+| PostgreSQL | Exact Python `int` (never `bool`) or `str` only. | Default deterministic, type-native equality is admitted. `citext`, nondeterministic ICU collations, and custom equality/operator classes are outside the v1 contract and must not be used for a backfill key. |
+| MySQL | Exact Python `int` only. | Integer keys only in v1 (`TINYINT` through `BIGINT`, signed or unsigned). Every string and other domain is refused. PAD SPACE and NO PAD collation behavior, fixed-width padding, and MySQL coercion remain outside the contract. Use an integer surrogate key if the model does not already have an integer key. The existing full-column PRIMARY/UNIQUE and NOT NULL proof still applies. |
+| Snowflake | Exact Python `int` (never `bool`) or `str` only. | Only uncollated, target-typed key columns are in contract. Snowflake collated columns or collated MERGE expressions are outside v1. |
+| BigQuery | Exact Python `int` (never `bool`) or `str` only. | Only the default binary string equality and target-typed scalar keys are in contract. A key with `COLLATE`, including `und:ci`, is outside v1. |
+| Databricks | Exact Python `int` (never `bool`) or `str` only. | Only uncollated/default `UTF8_BINARY`, target-typed keys are in contract. `UTF8_LCASE` and other non-binary collations are outside v1. |
+
+The shared engine enforces this value domain after payload transforms and before
+each batch write. It rejects `float` (including NaN, infinity, and signed zero),
+`Decimal`, `bool`, date/time, UUID, bytes, subclasses, and every other type.
+Datetime precision/timezone normalization, UUID textual form/case, and binary
+padding are not proved exact across all five destinations, so they are refused
+rather than representation-canonicalized. The error identifies the sync, key
+column, window, and type but never the value, and directs the operator to cast
+the key to an integer or string in model SQL or use an integer surrogate key.
+
+MySQL has a runtime schema preflight because string collation and padding rules,
+binary padding, and value coercion violate this contract. The other four stances are explicit v1
+schema contracts; adding metadata preflights for their opt-in/custom collation
+features is additive future hardening, not permission for those features now.
+
+**Strict DLQ capacity applies after deterministic-ID merge.** A boundary flush
+reads current IDs and checks capacity inside the backend's locked,
+transactional, or fresh-state write attempt. Incoming IDs already present are
+replacements and add zero depth. Only genuinely new current-window IDs count
+toward `dlq.max_records`; overflow still fails before mutation, never evicts,
+and leaves the checkpoint unchanged. This supersedes round 6's raw
+“existing depth plus all failures” wording.
+
+## Amendment 2026-11-22 (slice 3 round 10)
+
+**Every non-checkpointing window exit uses the same strict DLQ flush.** Row
+failure, interruption, extraction or validation exceptions, and contract
+violations all attempt a non-evicting flush before leaving the window. A flush
+failure is recorded alongside the original window failure rather than replacing
+it, and no checkpoint is written. Backfill cleanup is explicitly marked so
+`DlqObserver.on_sync_ended()` can never fall back to the ordinary FIFO-capped
+append; a full queue therefore remains byte-for-byte unchanged until the
+operator raises `dlq.max_records` or drains it with `drt retry`.
+
+## Amendment 2026-11-23 (slice 3 round 12)
+
+**Backfill key values use a narrow engine-enforced domain.** Float and decimal
+representations are not canonicalized: SQL equality collapses values such as
+`0.0`/`-0.0` and differently scaled equal decimals that the former digest kept
+distinct. All five admitted destinations now share the exact `int` (excluding
+`bool`) and `str` engine domain recorded in the key-equality inventory above;
+MySQL remains integer-only. Date/time, UUID, and bytes are also refused because
+their precision, normalization, textual form, or padding is not trivially exact
+across every destination. A violation fails before its batch write and leaves
+the window uncheckpointed.
+
+## Amendment 2026-11-23 (slice 3 round 13)
+
+**Backfill keys cannot contain run-varying or unproved derived columns.** Before
+extraction, the shared engine compares the destination-facing upsert key with
+the targets of `metadata_columns.synced_at`, `metadata_columns.run_id`, and any
+future `metadata_columns.sync_run_id`. An overlap is refused because a retry
+injects a new value and would turn the same logical row into a new destination
+key. Computed-field outputs are also refused as key components: templates can
+read only the source row, but drt cannot statically prove that an arbitrary
+template remains stable across extraction retries. Computed field names are
+resolved through the one-pass `field_mappings` rename before comparison.
+
+**Backfill DLQ IDs use stable identity, not the delivered payload.** For keyed
+rows the hash input is only the sync name, canonical row cursor, and validated,
+destination-facing, type-tagged upsert key. A keyless capability uses the row
+cursor plus destination-shaped record captured before engine metadata
+injection. The DLQ continues to persist the final delivered payload, but
+changing `run_id` or `synced_at` on retry now replaces the prior ID across
+local, object-store, and warehouse strict-append implementations instead of
+consuming capacity.
+
+This changes deterministic IDs produced by earlier commits on this unreleased
+slice only. Mainline accepts backfill configuration but keeps execution
+disabled, so no released queue can contain these IDs and no compatibility shim
+is required.
+
+## Amendment 2026-11-23 (slice 3 round 14)
+
+**Backfill DLQ identity excludes both window bounds.** An open-ended backfill
+snapshots its ceiling per run, and an operator replay may deliberately shift
+the low/high alignment. The deterministic ID therefore hashes the sync name,
+the row's own cursor canonicalized in the backfill family, and either the
+validated type-tagged destination upsert key or the pre-metadata record
+fallback. A key that legitimately reappears after its cursor changes remains
+distinct, while the same row is stable across checkpoint retries, later
+open-ended ceilings, and shifted operator ranges. As with round 13, this
+replaces only deterministic IDs from unreleased slice-3 commits and requires no
+migration.
+
+## Amendment 2026-11-26 (slice 4, part 1: CLI range overrides)
+
+The CLI/MCP range flags from section 5 are implemented ahead of the rest of
+slice 4 (window OTel spans, aggregate history/alerts, per-window run results and
+dry-run previews stay open).
+
+1. **Names and inputs.** `drt run --backfill-start/--backfill-end` and MCP
+   `drt_run_sync(backfill_start, backfill_end)`. Values are text; a numeric
+   backfill parses integers, a timestamp backfill canonicalizes ISO-8601 instants
+   to naive UTC. A value of the other kind is refused, as is a start that is not
+   strictly before the end.
+2. **Stricter than the ADR text on selection.** Section 5 says the flags are
+   accepted when exactly one selected sync has `sync.backfill`. The
+   implementation requires **exactly one selected sync in total**, and it must
+   declare `sync.backfill`. A second, non-backfill sync in the selection would
+   otherwise silently ignore the flags, which is the same hazard the rule exists
+   to prevent.
+3. **Precedence and safety are unchanged.** CLI start, then the durable checkpoint
+   (with lag), then configured start; lag does not apply to a CLI start. A start
+   below the checkpoint is a bounded replay and the checkpoint is never moved
+   backwards (pinned by tests that replay below a completed checkpoint). A CLI end
+   replaces the configured/automatic ceiling, including the numeric ceiling
+   snapshot query.
+4. **Mutual exclusions.** `--cursor-value`, `--full-refresh` and `--limit` are
+   refused together with either flag, in the CLI and in MCP, before any connector
+   or state store is created. The engine independently refuses the flags for a sync
+   without `sync.backfill` and for callers that did not opt in to backfill
+   execution.
+5. **Reporting.** A run started from a CLI start reports
+   `watermark_source: "cli"` and the effective start in `result.backfill`.
+
+### Slice 4, part 2: run results
+
+`run_results.json` (and `--output json`) entries for a backfill sync carry `backfill`
+(the plan summary) and `windows[]` (one object per attempted window with bounds, row
+counts, outcome and checkpoint state). A run that raises reports no window detail,
+because the CLI receives the exception rather than the result; the durable checkpoint
+remains the source of truth for progress. Window OTel spans, aggregate history/alert
+wording and dry-run previews are still open.
+
+## Amendment 2026-11-27 (slice 4 adversarial review)
+
+Four fail-closed refinements supersede the affected earlier wording:
+
+1. **One typed checkpoint maximum is written to both stores.** Before mutating
+   StateStore or WatermarkStorage, `checkpoint_window` canonicalizes the proposed
+   high and both stored values in the high bound's family. Integer comparison is
+   exact (including values above `2^53`); timestamp comparison parses naive values
+   as UTC and offset-bearing values as instants. The canonical maximum is the
+   checkpoint in both stores. A stored value that cannot be parsed in that family
+   aborts before either write.
+2. **An explicit range is an operator replay, not a deduplicated resume.** If
+   either CLI/MCP range bound is supplied, the engine bypasses the idempotency
+   ledger's `already_delivered` filter for every selected window. It still calls
+   `mark_delivered` after acknowledged success. Ordinary resumes, including a
+   retry after checkpoint failure, retain the filter. The backfill summary exposes
+   this as `ledger_bypassed`; CLI/run-results and MCP return the same summary.
+3. **Range validation sees the final CLI selection.** `--select`, state selectors,
+   `--exclude`, and `--failed` are all applied before range cardinality is checked,
+   and the check occurs before every healthy zero-selection exit. Zero or multiple
+   final syncs are errors. The exclusions with `--cursor-value`, `--full-refresh`,
+   and `--limit` are checked even when the final selection is empty or multiple.
+   MCP names one sync directly and already performs these exclusions before
+   connector/state construction, so no selection-order change is applicable there.
+4. **DLQ identity follows the row, not the window plan.** The deterministic hash
+   now contains the sync name, canonical destination key (or the existing
+   pre-metadata keyless fallback), and the row's own cursor canonicalized in the
+   backfill family. Neither low nor high is included. The same failed key therefore
+   replaces one entry across checkpoint retries, later open-ended ceilings, and
+   explicitly shifted replay windows, while distinct cursor occurrences remain
+   distinct. As in rounds 13/14, this changes only unreleased backfill IDs and needs
+   no migration.
+
+## Amendment 2026-11-27 (slice 4 round-2 review)
+
+Two fail-closed refinements supersede the affected round-1 wording:
+
+1. **Operator replay renews ledger retention time.** The frozen
+   `IdempotencyLedger` Protocol keeps `mark_delivered` unchanged. A separate
+   additive `RenewingIdempotencyLedger` capability inserts a missing key or
+   updates an existing key's `delivered_at` after acknowledged operator-replay
+   delivery. PostgreSQL implements this with `ON CONFLICT ... DO UPDATE`; it is
+   the only ledger backend currently exposed by `drt/state` (the other state
+   dialects reject `state.idempotency`). Ordinary runs retain `mark_delivered`'s
+   duplicate no-op. An explicit range with a configured ledger and resolvable
+   key refuses before extraction if renewal is unavailable. Renewal errors
+   propagate and a failed operator replay skips ledger pruning, so an old key
+   cannot be deleted on the failure path. A successful renewal precedes the
+   normal seven-day prune, preventing the next lagged resume from redelivering
+   the replayed row.
+2. **Keyless DLQ fallback identity is typed and collision-intolerant.** The hash
+   input now uses a canonical recursive encoding with explicit tags for null,
+   boolean, integer, float, string, datetime/date/time, duration, decimal, UUID,
+   bytes, mappings, and collection shapes; `default=str` is no longer part of
+   deterministic identity. Unsupported fallback values refuse rather than being
+   stringified. For a keyless backfill capability, the engine tracks these IDs
+   across streamed batches in one window and rejects the first repeat before its
+   batch reaches the destination. The operator must configure a unique
+   destination key or deduplicate the model. Keyed destinations retain their
+   existing destination-upsert-key validation and identity path.
+
+## Amendment 2026-11-27 (slice 4 round-3 review)
+
+Two further fail-closed refinements supersede the affected round-2 wording:
+
+1. **Delivery audit is independent of strict ledger renewal.** After a target
+   acknowledges delivery, drt captures a renewal failure, still attempts the
+   compliance audit write with the same `delivered_at`, and then re-raises the
+   original renewal error. The window remains uncheckpointed and operator-replay
+   ledger pruning remains suppressed. The same ordering applies after a
+   `PendingFlushCapable` destination acknowledges its deferred writes.
+2. **Source-contract rows share the window-wide keyless collision guard.** Before
+   missing, null, or out-of-range cursor failures can emit deterministic fallback
+   dead letters, drt checks their IDs against the same per-window set used by
+   destination failures, including IDs seen in earlier streamed batches. A repeat
+   raises the existing unique-key/deduplication error before any DLQ append, so a
+   strict backend cannot coalesce two reported failures into one retryable row.

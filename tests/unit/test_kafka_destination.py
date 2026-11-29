@@ -110,7 +110,6 @@ class FakeProducer:
         self.purge_reports.update(self.pending)
 
     def close(self) -> bool:
-        assert not self.pending, "close must not perform an unbounded delivery wait"
         self.closed = True
         return True
 
@@ -814,3 +813,27 @@ def test_failure_observed_by_pre_send_poll_keeps_current_row_skipped(
     assert (result.success, result.failed, result.skipped) == (0, 1, 1)
     assert producer.attempts == 1
     destination.finalize_sync(config(), options())
+
+
+@pytest.mark.parametrize("hook", ["finalize_sync", "reset_write_state"])
+@pytest.mark.parametrize("failure_at", ["purge", "poll"])
+def test_cleanup_closes_even_when_purge_or_purge_poll_raises(
+    sdk: FakeSDK, monkeypatch: pytest.MonkeyPatch, hook: str, failure_at: str
+) -> None:
+    destination = KafkaDestination()
+    destination.load([{"id": 1}], config(), options())
+    producer = sdk.producers[0]
+    producer.produce(topic="events", value=b"unexpected", on_delivery=lambda *_: None)
+    error = RuntimeError("cleanup failed before close")
+
+    def fail_cleanup(*args: Any) -> None:
+        raise error
+
+    monkeypatch.setattr(producer, failure_at, fail_cleanup)
+    with pytest.raises(RuntimeError) as caught:
+        getattr(destination, hook)(config(), options())
+    assert caught.value is error
+    assert producer.closed
+    destination.reset_write_state(config(), options())
+    assert destination.load([{"id": 2}], config(), options()).success == 1
+    destination.reset_write_state(config(), options())

@@ -6,6 +6,8 @@ These tests are skipped automatically when fastmcp is not installed.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -62,6 +64,27 @@ def server(project_dir: Path) -> FastMCP:
     return create_server(project_dir)
 
 
+def _write_backfill_sync(project_dir: Path, *, dlq: bool = False) -> None:
+    dlq_config = "  on_error: skip\n  dlq:\n    enabled: true\n    max_records: 25\n" if dlq else ""
+    (project_dir / "syncs" / "backfill.yml").write_text(
+        "name: backfill\n"
+        "model: SELECT id FROM events\n"
+        "sync:\n"
+        "  mode: incremental\n"
+        "  cursor_field: id\n"
+        "  backfill:\n"
+        "    window: 10\n"
+        "    start: 0\n"
+        f"{dlq_config}"
+        "destination:\n"
+        "  type: postgres\n"
+        "  host: localhost\n"
+        "  dbname: test\n"
+        "  table: events\n"
+        "  upsert_key: [id]\n"
+    )
+
+
 # ---------------------------------------------------------------------------
 # Server creation
 # ---------------------------------------------------------------------------
@@ -87,6 +110,31 @@ async def test_server_has_expected_tools() -> None:
         "drt_get_schema",
     }
     assert expected <= tool_names
+
+
+@pytest.mark.asyncio
+async def test_every_registered_tool_enters_project_secrets_scope(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The registration choke point scopes every tool, including future ones."""
+
+    class ScopeEntered(Exception):
+        pass
+
+    canonical = tmp_path.resolve()
+
+    @contextmanager
+    def stop_on_scope(project_dir: Path) -> Iterator[None]:
+        assert project_dir == canonical
+        raise ScopeEntered
+        yield
+
+    monkeypatch.setattr("drt.mcp.server.secrets_project_dir", stop_on_scope)
+    tools = await create_server(tmp_path)._local_provider._list_tools()
+
+    for tool in tools:
+        with pytest.raises(ScopeEntered):
+            tool.fn()
 
 
 # ---------------------------------------------------------------------------
@@ -1203,6 +1251,179 @@ async def test_run_sync_limit_rejected_for_mirror_mode(tmp_path: Path, monkeypat
     assert "mirror" in result["error"]
 
 
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ({"dry_run": True}, "dry_run"),
+        ({"limit": 1}, "limit"),
+        ({"cursor_value": "10"}, "cursor_value"),
+        ({"full_refresh": True}, "full_refresh"),
+    ],
+)
+async def test_run_sync_refuses_backfill_incompatible_options_before_setup(
+    project_dir: Path,
+    monkeypatch: Any,
+    arguments: dict[str, Any],
+    expected: str,
+) -> None:
+    """Slice-3 refusals happen before credentials, connectors, or state stores."""
+    _write_backfill_sync(project_dir)
+
+    def unexpected(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("runtime setup must not run for a refused backfill")
+
+    monkeypatch.setattr("drt.config.credentials.load_profile", unexpected)
+    monkeypatch.setattr("drt.cli.main._get_source", unexpected)
+    monkeypatch.setattr("drt.cli.main._get_destination", unexpected)
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", unexpected)
+
+    result = await call(
+        create_server(project_dir),
+        "drt_run_sync",
+        sync_name="backfill",
+        **arguments,
+    )
+
+    assert expected in result["error"]
+    assert "sync.backfill" in result["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("arguments", "expected"),
+    [
+        ({"backfill_start": "3", "cursor_value": "10"}, "cursor_value"),
+        ({"backfill_end": "9", "full_refresh": True}, "full_refresh"),
+        ({"backfill_start": "3", "limit": 1}, "limit"),
+    ],
+)
+async def test_run_sync_range_override_exclusions_fail_before_setup(
+    project_dir: Path,
+    monkeypatch: Any,
+    arguments: dict[str, Any],
+    expected: str,
+) -> None:
+    """backfill_start/backfill_end are exclusive with the other overrides (ADR 0021 s5)."""
+    _write_backfill_sync(project_dir)
+
+    def unexpected(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("runtime setup must not run for a refused range override")
+
+    monkeypatch.setattr("drt.config.credentials.load_profile", unexpected)
+    monkeypatch.setattr("drt.cli.main._get_source", unexpected)
+    monkeypatch.setattr("drt.cli.main._get_destination", unexpected)
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", unexpected)
+
+    result = await call(
+        create_server(project_dir), "drt_run_sync", sync_name="backfill", **arguments
+    )
+
+    assert "mutually exclusive" in result["error"]
+    assert expected in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_run_sync_range_override_requires_a_backfill_sync(
+    project_dir: Path, monkeypatch: Any
+) -> None:
+    def unexpected(*_args: Any, **_kwargs: Any) -> Any:
+        raise AssertionError("runtime setup must not run for a refused range override")
+
+    monkeypatch.setattr("drt.config.credentials.load_profile", unexpected)
+    monkeypatch.setattr("drt.cli.main._get_source", unexpected)
+
+    syncs = sorted(path.stem for path in (project_dir / "syncs").glob("*.yml"))
+    assert syncs, "the fixture project must contain at least one sync"
+    result = await call(
+        create_server(project_dir), "drt_run_sync", sync_name=syncs[0], backfill_start="1"
+    )
+
+    assert "only valid for a sync with sync.backfill" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_run_sync_forwards_the_range_to_the_engine(
+    project_dir: Path, monkeypatch: Any
+) -> None:
+    _write_backfill_sync(project_dir)
+    seen: dict[str, Any] = {}
+
+    def fake_engine(*_args: Any, **kwargs: Any) -> Any:
+        seen.update(kwargs)
+        from drt.destinations.base import SyncResult
+
+        result = SyncResult()
+        result.backfill = {"ledger_bypassed": True}
+        result.windows = [{"low": 3, "high": 6}]
+        return result
+
+    class _Bundle:
+        state = object()
+        dlq = object()
+        ledger = None
+        audit_trail = None
+
+    monkeypatch.setattr("drt.config.credentials.load_profile", lambda _name: object())
+    monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: object())
+    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: object())
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", lambda *_a, **_k: _Bundle())
+    monkeypatch.setattr("drt.cli._helpers.get_watermark_storage", lambda *_a, **_k: None)
+    monkeypatch.setattr("drt.engine.sync.run_sync", fake_engine)
+    monkeypatch.setattr(
+        "drt.config.credentials.resolve_profile_paths", lambda profile, _dir: profile
+    )
+
+    result = await call(
+        create_server(project_dir),
+        "drt_run_sync",
+        sync_name="backfill",
+        backfill_start="3",
+        backfill_end="9",
+    )
+
+    assert seen["backfill_start"] == "3" and seen["backfill_end"] == "9"
+    assert seen["allow_backfill_execution"] is True
+    assert result["backfill"]["ledger_bypassed"] is True
+    assert result["windows"] == [{"low": 3, "high": 6}]
+
+
+@pytest.mark.asyncio
+async def test_run_sync_backfill_with_skip_wires_dlq_observer(
+    project_dir: Path, monkeypatch: Any
+) -> None:
+    """MCP must persist pinpointed skipped rows just like the CLI composition."""
+    from drt.config.parser import load_project
+    from drt.engine.sync import SyncResult
+    from drt.state.dlq import DeadLetter
+    from drt.state.factory import build_state_bundle
+
+    _write_backfill_sync(project_dir, dlq=True)
+
+    def fake_run_sync(*_args: Any, **kwargs: Any) -> SyncResult:
+        observer = kwargs["observer"]
+        observer.on_records_failed(
+            "backfill",
+            [DeadLetter(record={"id": 7}, error_message="destination rejected row")],
+        )
+        observer.on_sync_ended("backfill")
+        result = SyncResult()
+        result.failed = 1
+        result.skipped = 1
+        return result
+
+    monkeypatch.setattr("drt.engine.sync.run_sync", fake_run_sync)
+    monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: object())
+    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: object())
+    monkeypatch.setattr("drt.config.credentials.load_profile", lambda _name: object())
+
+    result = await call(create_server(project_dir), "drt_run_sync", sync_name="backfill")
+
+    queue = build_state_bundle(load_project(project_dir), project_dir)
+    assert result["failed"] == 1
+    assert queue.dlq.read("backfill")[0].record == {"id": 7}
+
+
 # ---------------------------------------------------------------------------
 # drt_doctor — environment diagnostics (mirrors `drt doctor` CLI)
 # ---------------------------------------------------------------------------
@@ -1531,6 +1752,48 @@ async def test_test_profile_connection_error(server: FastMCP, monkeypatch: Any) 
     assert "connection refused" in result["error"]
 
 
+@pytest.mark.asyncio
+async def test_test_profile_resolves_secrets_from_server_project_not_cwd(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.config.credentials import resolve_env
+
+    project = tmp_path / "project"
+    cwd = tmp_path / "cwd"
+    fake_home = tmp_path / "home"
+    for path in (project, cwd, fake_home / ".drt"):
+        path.mkdir(parents=True)
+    (project / ".drt").mkdir()
+    (cwd / ".drt").mkdir()
+    (project / ".drt" / "secrets.toml").write_text('[sources]\nMCP_PASSWORD = "project-secret"\n')
+    (cwd / ".drt" / "secrets.toml").write_text('[sources]\nMCP_PASSWORD = "wrong-cwd-secret"\n')
+    (fake_home / ".drt" / "profiles.yml").write_text(
+        "default:\n"
+        "  type: postgres\n"
+        "  host: localhost\n"
+        "  dbname: analytics\n"
+        "  user: drt\n"
+        "  password_env: MCP_PASSWORD\n"
+    )
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.delenv("MCP_PASSWORD", raising=False)
+    monkeypatch.chdir(cwd)
+    seen: list[str | None] = []
+
+    def get_source(_profile: Any) -> Any:
+        def test_connection(profile: Any) -> bool:
+            seen.append(resolve_env(profile.password, profile.password_env))
+            return True
+
+        return type("Source", (), {"test_connection": staticmethod(test_connection)})()
+
+    monkeypatch.setattr("drt.connectors.registry.get_source", get_source)
+    result = await call(create_server(project), "drt_test_profile", name="default")
+
+    assert result == {"name": "default", "type": "postgres", "ok": True}
+    assert seen == ["project-secret"]
+
+
 # ---------------------------------------------------------------------------
 # drt_run_sync — cursor_value / profile_name overrides (#718)
 # ---------------------------------------------------------------------------
@@ -1708,6 +1971,71 @@ async def test_state_reset_watermark_level(server: FastMCP, project_dir: Path) -
 
 
 @pytest.mark.asyncio
+async def test_state_reset_runs_preserves_exclusive_checkpoint_pair(
+    server: FastMCP, project_dir: Path
+) -> None:
+    from drt.state.manager import StateManager, SyncState
+
+    manager = StateManager(project_dir)
+    manager.save_sync(
+        SyncState(
+            "notify",
+            "2026-01-01T00:00:00Z",
+            42,
+            "partial",
+            last_cursor_value="30",
+            cursor_boundary="exclusive",
+        )
+    )
+
+    await call(server, "drt_state_reset", sync_name="notify", runs=True)
+
+    state = manager.get_last_sync("notify")
+    assert state is not None
+    assert (state.last_cursor_value, state.cursor_boundary) == ("30", "exclusive")
+    assert (state.last_run_at, state.records_synced, state.status) == ("", 0, "success")
+
+
+@pytest.mark.asyncio
+async def test_state_reset_watermark_clears_storage_and_fallback_pair(
+    project_dir: Path,
+) -> None:
+    from drt.state.manager import StateManager, SyncState
+    from drt.state.watermark import LocalWatermarkStorage
+
+    sync_path = project_dir / "syncs" / "notify.yml"
+    sync_path.write_text(
+        sync_path.read_text()
+        + "sync:\n"
+        + "  mode: incremental\n"
+        + "  cursor_field: id\n"
+        + "  watermark:\n"
+        + "    storage: local\n"
+    )
+    manager = StateManager(project_dir)
+    manager.save_sync(
+        SyncState(
+            "notify",
+            "2026-01-01T00:00:00Z",
+            42,
+            "partial",
+            last_cursor_value="30",
+            cursor_boundary="exclusive",
+        )
+    )
+    storage = LocalWatermarkStorage(project_dir)
+    storage.save("notify", "30")
+    server = create_server(project_dir)
+
+    await call(server, "drt_state_reset", sync_name="notify", watermark=True)
+
+    state = manager.get_last_sync("notify")
+    assert storage.get("notify") is None
+    assert state is not None
+    assert (state.last_cursor_value, state.cursor_boundary) == (None, None)
+
+
+@pytest.mark.asyncio
 async def test_state_reset_tracked_mirror_warns(server: FastMCP, project_dir: Path) -> None:
     """An agent has no help text, so the re-baseline consequence has to be in
     the response itself (#686)."""
@@ -1812,3 +2140,268 @@ async def test_run_sync_full_refresh_real_run_clears_watermark(
     await call(srv, "drt_run_sync", sync_name="notify", dry_run=False, full_refresh=True)
 
     storage.delete.assert_called_once_with("notify")
+
+
+@pytest.mark.asyncio
+async def test_non_cwd_real_sqlite_profile_resolves_against_project_dir(
+    tmp_path_factory: Any, monkeypatch: Any
+) -> None:
+    """#1243: relative SQLite database paths resolve against project_dir, not cwd."""
+    import sqlite3
+
+    import yaml
+
+    from drt.config.credentials import SQLiteProfile
+
+    proj = tmp_path_factory.mktemp("sqlite_proj")
+    elsewhere = tmp_path_factory.mktemp("elsewhere_cwd")
+    (proj / "data").mkdir()
+    db_path = proj / "data" / "warehouse.sqlite"
+    conn = sqlite3.connect(db_path)
+    conn.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, email TEXT)")
+    conn.execute("INSERT INTO users (id, email) VALUES (1, 'ada@example.com')")
+    conn.commit()
+    conn.close()
+
+    (proj / "drt_project.yml").write_text(
+        yaml.dump({"name": "sqlite-non-cwd", "version": "0.1", "profile": "local"})
+    )
+    (proj / "syncs").mkdir()
+    (proj / "syncs" / "users_out.yml").write_text(
+        yaml.dump(
+            {
+                "name": "users_out",
+                "model": "SELECT id, email FROM users",
+                "destination": {
+                    "type": "rest_api",
+                    "url": "https://example.invalid/hook",
+                },
+                "sync": {"mode": "full"},
+            }
+        )
+    )
+
+    monkeypatch.setattr(
+        "drt.config.credentials.load_profile",
+        lambda _name: SQLiteProfile(type="sqlite", database="data/warehouse.sqlite"),
+    )
+    monkeypatch.chdir(elsewhere)
+
+    srv = create_server(proj)
+
+    tested = await call(srv, "drt_test_profile", name="local")
+    assert tested == {"name": "local", "type": "sqlite", "ok": True}
+
+    run_res = await call(srv, "drt_run_sync", sync_name="users_out", dry_run=True)
+    assert run_res["success"] == 1
+    assert run_res["failed"] == 0
+    assert not (elsewhere / "data").exists()
+
+
+@pytest.mark.asyncio
+async def test_plan_apply_reads_relative_sqlite_from_project(
+    project_dir: Path, tmp_path_factory: pytest.TempPathFactory, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Plan, replan and apply read the real SQLite source outside the process cwd."""
+    import sqlite3
+
+    import yaml
+
+    from drt.cli import _plan_runner
+    from drt.cli.commands import run as run_cmd
+    from drt.config.credentials import SQLiteProfile
+    from drt.destinations.base import SyncResult
+    from drt.engine.diff import DiffResult
+
+    db_path = project_dir / "data" / "warehouse.sqlite"
+    db_path.parent.mkdir()
+    with sqlite3.connect(db_path) as conn:
+        conn.execute("CREATE TABLE users (id INTEGER, name TEXT)")
+        conn.execute("INSERT INTO users VALUES (1, 'Ada')")
+
+    (project_dir / "syncs" / "notify.yml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "notify",
+                "model": "SELECT id, name FROM users",
+                "destination": {
+                    "type": "postgres",
+                    "host": "localhost",
+                    "dbname": "d",
+                    "user": "u",
+                    "password": "p",
+                    "table": "users",
+                    "upsert_key": ["id"],
+                },
+                "sync": {"mode": "upsert"},
+            }
+        )
+    )
+    writes: list[dict[str, Any]] = []
+
+    class LocalDestination:
+        def load(self, records: list[dict[str, Any]], *_args: Any) -> SyncResult:
+            writes.extend(records)
+            return SyncResult(success=len(records))
+
+    def local_diff(records: list[dict[str, Any]], *_args: Any, **_kwargs: Any) -> DiffResult:
+        return DiffResult(added=records, total_source_rows=len(records))
+
+    monkeypatch.setattr(
+        "drt.config.credentials.load_profile",
+        lambda _name: SQLiteProfile(type="sqlite", database="data/warehouse.sqlite"),
+    )
+    monkeypatch.setattr(_plan_runner, "get_destination", lambda _sync: LocalDestination())
+    monkeypatch.setattr(run_cmd, "get_destination", lambda _sync: LocalDestination())
+    monkeypatch.setattr("drt.engine.diff.compute_diff", local_diff)
+    elsewhere = tmp_path_factory.mktemp("plan_apply_cwd")
+    monkeypatch.chdir(elsewhere)
+
+    srv = create_server(project_dir)
+    planned = await call(srv, "drt_plan", sync_name="notify")
+    assert planned["available"] and planned["summary"]["create"] == 1, planned
+    assert writes == []
+    applied = await call(srv, "drt_apply", plan_id=planned["plan_id"], approved_by="reviewer")
+    assert applied["applied"] is True, applied
+    assert writes == [{"id": 1, "name": "Ada"}]
+    assert not (elsewhere / "data").exists()
+
+
+@pytest.mark.asyncio
+async def test_non_cwd_duckdb_profile_resolves_against_project_dir(
+    tmp_path_factory: Any, monkeypatch: Any
+) -> None:
+    """#1243: relative DuckDB database paths resolve against project_dir, not cwd."""
+    duckdb = pytest.importorskip("duckdb")
+    import yaml
+
+    from drt.config.credentials import DuckDBProfile
+
+    proj = tmp_path_factory.mktemp("duckdb_proj")
+    elsewhere = tmp_path_factory.mktemp("elsewhere_cwd")
+    (proj / "data").mkdir()
+    db_path = proj / "data" / "warehouse.duckdb"
+    conn = duckdb.connect(str(db_path))
+    conn.execute("CREATE TABLE users (id INTEGER, email VARCHAR)")
+    conn.execute("INSERT INTO users VALUES (1, 'ada@example.com')")
+    conn.close()
+
+    (proj / "drt_project.yml").write_text(
+        yaml.dump({"name": "duckdb-non-cwd", "version": "0.1", "profile": "local"})
+    )
+    (proj / "syncs").mkdir()
+    (proj / "syncs" / "users_out.yml").write_text(
+        yaml.dump(
+            {
+                "name": "users_out",
+                "model": "SELECT id, email FROM users",
+                "destination": {
+                    "type": "rest_api",
+                    "url": "https://example.invalid/hook",
+                },
+                "sync": {"mode": "full"},
+            }
+        )
+    )
+
+    monkeypatch.setattr(
+        "drt.config.credentials.load_profile",
+        lambda _name: DuckDBProfile(type="duckdb", database="data/warehouse.duckdb"),
+    )
+    monkeypatch.chdir(elsewhere)
+
+    srv = create_server(proj)
+
+    tested = await call(srv, "drt_test_profile", name="local")
+    assert tested == {"name": "local", "type": "duckdb", "ok": True}
+
+    run_res = await call(srv, "drt_run_sync", sync_name="users_out", dry_run=True)
+    assert run_res["success"] == 1
+    assert run_res["failed"] == 0
+    assert not (elsewhere / "data").exists()
+
+
+def test_resolve_profile_paths_preserves_absolute_memory_and_file_uri(
+    tmp_path: Path,
+) -> None:
+    """#1243: absolute paths, :memory:, and file: URIs stay untouched."""
+    from drt.config.credentials import SQLiteProfile, resolve_profile_paths
+
+    abs_db = str((tmp_path / "abs.sqlite").resolve())
+    assert (
+        resolve_profile_paths(SQLiteProfile(type="sqlite", database=abs_db), tmp_path).database
+        == abs_db
+    )
+    assert (
+        resolve_profile_paths(SQLiteProfile(type="sqlite", database=":memory:"), tmp_path).database
+        == ":memory:"
+    )
+    for uri in ("file:data.sqlite?mode=ro", "file:../outside.sqlite?mode=rw"):
+        assert (
+            resolve_profile_paths(SQLiteProfile(type="sqlite", database=uri), tmp_path).database
+            == uri
+        )
+
+
+@pytest.mark.parametrize(
+    "database",
+    [
+        "md:analytics",
+        "motherduck:analytics",
+        "s3://bucket/db.duckdb",
+        "https://host/db",
+        "gcs://bucket/db",
+        "azure://container/db",
+    ],
+)
+def test_resolve_profile_paths_preserves_duckdb_connection_schemes(
+    tmp_path: Path, database: str
+) -> None:
+    from drt.config.credentials import DuckDBProfile, resolve_profile_paths
+
+    profile = DuckDBProfile(type="duckdb", database=database)
+    assert resolve_profile_paths(profile, tmp_path) is profile
+
+
+def test_resolve_profile_paths_canonicalises_noncanonical_project_dir(tmp_path: Path) -> None:
+    from drt.config.credentials import SQLiteProfile, resolve_profile_paths
+
+    project = tmp_path / "project"
+    project.mkdir()
+    profile = SQLiteProfile(type="sqlite", database="data/db.sqlite")
+    resolved = resolve_profile_paths(profile, project / ".." / "project")
+    assert resolved.database == str(project / "data" / "db.sqlite")
+    with pytest.raises(ValueError, match="escapes project directory"):
+        resolve_profile_paths(
+            SQLiteProfile(type="sqlite", database="../outside.sqlite"), project / ".." / "project"
+        )
+
+
+def test_resolve_profile_paths_rejects_parent_escape(tmp_path: Path) -> None:
+    """#1243: relative paths with '..' escaping project_dir are rejected."""
+    from drt.config.credentials import SQLiteProfile, resolve_profile_paths
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    with pytest.raises(ValueError, match="escapes project directory"):
+        resolve_profile_paths(SQLiteProfile(type="sqlite", database="../outside.sqlite"), proj)
+
+
+def test_resolve_profile_paths_rejects_symlink_escape(tmp_path: Path) -> None:
+    """#1243: relative symlinks pointing outside project_dir are rejected."""
+    from drt.config.credentials import SQLiteProfile, resolve_profile_paths
+
+    proj = tmp_path / "proj"
+    proj.mkdir()
+    outside = tmp_path / "outside.sqlite"
+    outside.write_bytes(b"")
+    link = proj / "link.sqlite"
+    try:
+        link.symlink_to(outside)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("symlink creation requires developer mode or admin on Windows")
+        raise
+
+    with pytest.raises(ValueError, match="escapes project directory"):
+        resolve_profile_paths(SQLiteProfile(type="sqlite", database="link.sqlite"), proj)
