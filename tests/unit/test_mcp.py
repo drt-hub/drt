@@ -1491,6 +1491,76 @@ async def test_run_sync_real_engine_writes_one_aggregate_history_and_one_degrade
 
 
 @pytest.mark.asyncio
+async def test_run_sync_ordinary_run_writes_no_history_and_dispatches_no_degraded_alert(
+    project_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+    from unittest.mock import MagicMock
+
+    import yaml
+
+    from drt.config.credentials import SQLiteProfile
+    from drt.config.models import DestinationConfig, SyncOptions
+    from drt.config.parser import load_project
+    from drt.destinations.base import SyncResult
+    from drt.state.factory import build_state_bundle
+
+    database = project_dir / "ordinary.sqlite"
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE events (id INTEGER PRIMARY KEY)")
+        connection.execute("INSERT INTO events VALUES (1)")
+    (project_dir / "drt_project.yml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "test-project",
+                "profile": "default",
+                "history": {"retention_days": 17},
+            }
+        )
+    )
+    (project_dir / "syncs" / "notify.yml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "notify",
+                "model": "SELECT id FROM events",
+                "alerts": {
+                    "on_degraded": {
+                        "channels": [{"type": "webhook", "url": "https://example.test"}],
+                        "conditions": {"rows_extracted": {"gt": 0}},
+                    }
+                },
+                "destination": {"type": "rest_api", "url": "https://example.test/hook"},
+            }
+        )
+    )
+
+    class SuccessfulDestination:
+        def load(
+            self,
+            records: list[dict[str, Any]],
+            config: DestinationConfig,
+            sync_options: SyncOptions,
+        ) -> SyncResult:
+            return SyncResult(success=len(records))
+
+    send = MagicMock()
+    monkeypatch.setattr(
+        "drt.config.credentials.load_profile",
+        lambda _name: SQLiteProfile(type="sqlite", database=str(database)),
+    )
+    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: SuccessfulDestination())
+    monkeypatch.setattr("drt.alerts.dispatcher.send_webhook_alert", send)
+
+    response = await call(create_server(project_dir), "drt_run_sync", sync_name="notify")
+
+    history = build_state_bundle(load_project(project_dir), project_dir).history.read("notify")
+    assert response["success"] == 1
+    assert "conditions_tripped" not in response
+    assert history == []
+    send.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_run_sync_real_engine_failure_returns_sanitized_window_metadata(
     project_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1517,6 +1587,7 @@ async def test_run_sync_real_engine_failure_returns_sanitized_window_metadata(
                 "sync": {
                     "mode": "incremental",
                     "cursor_field": "id",
+                    "batch_size": 1,
                     "backfill": {"window": 2, "start": 0, "end": 4},
                 },
                 "destination": {
@@ -1545,15 +1616,32 @@ async def test_run_sync_real_engine_failure_returns_sanitized_window_metadata(
             sync_options: SyncOptions,
         ) -> SyncResult:
             self.calls += 1
-            if self.calls == 2:
+            if self.calls == 4:
                 raise RuntimeError("destination unavailable")
             return SyncResult(success=len(records))
+
+    class MultiBatchSource:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def extract(
+            self,
+            query: str,
+            profile: SQLiteProfile,
+            *,
+            query_tags: dict[str, str] | None = None,
+        ) -> Iterator[dict[str, Any]]:
+            low = self.calls * 2
+            self.calls += 1
+            yield {"id": low, "payload": f"row-secret-{low}"}
+            yield {"id": low + 1, "payload": f"row-secret-{low + 1}"}
 
     destination = ExplodingDestination()
     monkeypatch.setattr(
         "drt.config.credentials.load_profile",
         lambda _name: SQLiteProfile(type="sqlite", database=str(database)),
     )
+    monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: MultiBatchSource())
     monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: destination)
 
     response = await call(create_server(project_dir), "drt_run_sync", sync_name="backfill")
@@ -1561,9 +1649,14 @@ async def test_run_sync_real_engine_failure_returns_sanitized_window_metadata(
     assert response["failed"] == 1
     assert response["sync_run_id"]
     assert response["rows_extracted"] == 4
-    assert response["rows_synced"] == 2
+    assert response["rows_synced"] == 3
     assert response["backfill"]["failed_window_bounds"] == {"low": 2, "high": 4}
     assert [window["status"] for window in response["windows"]] == ["success", "failed"]
+    failed_window = response["windows"][1]
+    assert failed_window["rows_extracted"] == 2
+    assert failed_window["rows_synced"] == 1
+    assert failed_window["rows_failed"] == 0
+    assert failed_window["rows_skipped"] == 0
     assert all("error" not in window for window in response["windows"])
     assert "row-secret" not in repr(response["backfill"]) + repr(response["windows"])
 

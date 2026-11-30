@@ -169,7 +169,11 @@ def run_sync(
             observer=CompositeObserver(observers, checkpoint_observer=checkpoint_observer),
             watermark_storage=watermark_storage,
             cursor_value_override=(cursor_value if sync.sync.mode == "incremental" else None),
-            history_manager=bundle.history if project.history.enabled else None,
+            history_manager=(
+                bundle.history
+                if sync.sync.backfill is not None and project.history.enabled
+                else None
+            ),
             history_retention_days=project.history.retention_days,
             compute_diff=compute_diff,
             diff_limit=diff_limit,
@@ -222,19 +226,20 @@ def run_sync(
     if result.backfill is not None:
         response["backfill"] = dict(result.backfill)
         response["windows"] = [dict(window) for window in result.windows]
-    from drt.alerts import complete_degraded_alerts
+    if sync.sync.backfill is not None:
+        from drt.alerts import complete_degraded_alerts
 
-    conditions_tripped = complete_degraded_alerts(
-        sync_name=sync.name,
-        alerts=sync.alerts,
-        result=result,
-        dlq_store=bundle.dlq,
-        duration_s=round(time.monotonic() - t0, 2),
-        started_at=started_at,
-        dry_run=dry_run,
-    )
-    if conditions_tripped:
-        response["conditions_tripped"] = conditions_tripped
+        conditions_tripped = complete_degraded_alerts(
+            sync_name=sync.name,
+            alerts=sync.alerts,
+            result=result,
+            dlq_store=bundle.dlq,
+            duration_s=round(time.monotonic() - t0, 2),
+            started_at=started_at,
+            dry_run=dry_run,
+        )
+        if conditions_tripped:
+            response["conditions_tripped"] = conditions_tripped
     if force_guards:
         response["approved_by"] = approver
     diff_value = getattr(result, "diff", None)

@@ -1149,8 +1149,7 @@ def _run_backfill_body(
     cli_start, cli_end = parse_cli_range(configured_start, backfill_start, backfill_end)
     operator_replay = cli_start is not None or cli_end is not None
     if (
-        not dry_run
-        and operator_replay
+        operator_replay
         and idempotency_ledger is not None
         and resolve_idempotency_key_template(sync) is not None
         and not isinstance(idempotency_ledger, RenewingIdempotencyLedger)
@@ -1177,7 +1176,7 @@ def _run_backfill_body(
         )
         watermark_lag = str(sync.sync.watermark.lag)
 
-    if not dry_run and not is_sql_source_profile(profile) and not is_window_capable(source):
+    if not is_sql_source_profile(profile) and not is_window_capable(source):
         raise NotImplementedError(
             f"sync.backfill is not supported by {type(source).__name__}; non-SQL sources "
             "must implement synchronous extract_window(query, profile, low, high)."
@@ -1340,6 +1339,9 @@ def _run_backfill_body(
                     "low": low,
                     "high": high,
                     "rows_extracted": window_result.rows_extracted,
+                    "rows_synced": window_result.success,
+                    "rows_failed": window_result.failed,
+                    "rows_skipped": window_result.skipped,
                     "status": "failed",
                     "checkpoint": "not_written",
                     "duration_seconds": round(time.perf_counter() - window_started_at, 3),

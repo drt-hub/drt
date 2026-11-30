@@ -1208,6 +1208,39 @@ def test_dry_run_refuses_destination_without_backfill_capability_without_queries
     assert destination.validation_calls == 0
 
 
+def test_dry_run_refuses_legacy_non_sql_source_without_queries(tmp_path: Path) -> None:
+    class LegacySource:
+        def __init__(self) -> None:
+            self.extract_calls = 0
+
+        def extract(
+            self,
+            query: str,
+            profile: RestApiProfile,
+            *,
+            query_tags: dict[str, str] | None = None,
+        ) -> Iterator[dict[str, Any]]:
+            self.extract_calls += 1
+            yield from ()
+
+    source = LegacySource()
+    destination = RecordingDestination()
+
+    with pytest.raises(NotImplementedError, match="must implement synchronous extract_window"):
+        run_sync(
+            _sync(end=3),
+            source,
+            destination,
+            _profile(),
+            tmp_path,
+            dry_run=True,
+            observer=_observer(MemoryState()),
+        )
+
+    assert source.extract_calls == 0
+    assert destination.calls == []
+
+
 def test_numeric_dry_run_without_explicit_ceiling_is_refused_source_query_free(
     tmp_path: Path,
 ) -> None:
@@ -2899,6 +2932,42 @@ def test_operator_replay_refuses_ledger_without_renewal_before_extraction(
             backfill_end=3,
         )
 
+    assert source.windows == []
+    assert destination.calls == []
+
+
+def test_dry_run_operator_replay_refuses_ledger_without_renewal_without_queries(
+    tmp_path: Path,
+) -> None:
+    class LegacyLedger:
+        def already_delivered(self, sync_name: str, keys: set[str]) -> set[str]:
+            return set()
+
+        def mark_delivered(self, sync_name: str, keys: list[str], delivered_at: str) -> None:
+            return None
+
+        def prune(self, sync_name: str, retention_days: int) -> int:
+            return 0
+
+    sync = _sync(end=3)
+    sync.sync.idempotency_key = "{{ row.cursor }}"
+    source = WindowSource([{"cursor": 1}])
+    destination = RecordingDestination()
+
+    with pytest.raises(RuntimeError, match="renew_delivered capability"):
+        _run_range(
+            tmp_path,
+            MemoryState(),
+            source,
+            sync=sync,
+            destination=destination,
+            dry_run=True,
+            idempotency_ledger=LegacyLedger(),
+            backfill_start=0,
+            backfill_end=3,
+        )
+
+    assert source.extract_calls == 0
     assert source.windows == []
     assert destination.calls == []
 

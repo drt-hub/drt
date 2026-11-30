@@ -596,7 +596,7 @@ def test_raised_backfill_window_keeps_sanitized_metadata_in_json_and_artifact(
                 "sync": {
                     "mode": "incremental",
                     "cursor_field": "id",
-                    "batch_size": 100,
+                    "batch_size": 1,
                     "backfill": {"window": 2, "start": 0, "end": 4},
                 },
             }
@@ -618,7 +618,7 @@ def test_raised_backfill_window_keeps_sanitized_metadata_in_json_and_artifact(
             sync_options: SyncOptions,
         ) -> SyncResult:
             self.calls += 1
-            if self.calls == 2:
+            if self.calls == 4:
                 raise RuntimeError("destination unavailable")
             return SyncResult(success=len(records))
 
@@ -635,14 +635,19 @@ def test_raised_backfill_window_keeps_sanitized_metadata_in_json_and_artifact(
     for entry in (printed, artifact):
         assert entry["sync_run_id"]
         assert entry["rows_extracted"] == 4
-        assert entry["rows_synced"] == 2
+        assert entry["rows_synced"] == 3
         assert entry["rows_failed"] == 0
         assert entry["rows_skipped"] == 0
         assert entry["backfill"]["windows_completed"] == 1
         assert entry["backfill"]["failed_window_bounds"] == {"low": 2, "high": 4}
         assert [window["status"] for window in entry["windows"]] == ["success", "failed"]
-        assert entry["windows"][1]["checkpoint"] == "not_written"
-        assert "error" not in entry["windows"][1]
+        failed_window = entry["windows"][1]
+        assert failed_window["rows_extracted"] == 2
+        assert failed_window["rows_synced"] == 1
+        assert failed_window["rows_failed"] == 0
+        assert failed_window["rows_skipped"] == 0
+        assert failed_window["checkpoint"] == "not_written"
+        assert "error" not in failed_window
         assert "row-secret" not in repr(entry["backfill"]) + repr(entry["windows"])
     assert printed["error"] == "destination unavailable"
     assert "error" not in artifact
