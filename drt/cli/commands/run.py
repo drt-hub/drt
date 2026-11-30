@@ -1061,6 +1061,14 @@ def run(
         print_error(str(e))
         raise typer.Exit(1)
 
+    from drt.config.hooks import ensure_hook_configuration
+
+    try:
+        ensure_hook_configuration(project, syncs, source_type=getattr(profile, "type", ""))
+    except ValueError as e:
+        print_error(str(e))
+        raise typer.Exit(1)
+
     # #778: hoisted here, before any exit path below (including the no-op
     # "nothing to run" exits), and wrapped in try/finally so *every* one of
     # them writes a run_results.json -- previously only the final

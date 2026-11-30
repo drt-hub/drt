@@ -196,6 +196,13 @@ def validate(
         if manifest_path is None
         else load_syncs_safe(Path("."), manifest_path=manifest_path)
     )
+    from drt.config.hooks import project_hook_validation_errors
+
+    hook_errors = project_hook_validation_errors(Path("."), result.syncs)
+    if hook_errors:
+        invalid_names = set(hook_errors) - {"drt_project"}
+        result.syncs = [sync for sync in result.syncs if sync.name not in invalid_names]
+        result.errors.update(hook_errors)
     backfill_destination_errors = _reject_unsafe_backfill_destinations(result.syncs)
     if backfill_destination_errors:
         result.syncs = [
@@ -243,13 +250,21 @@ def validate(
             error_names = set(result.errors)
         else:
             error_names = _match_error_keys(result.errors, select) if select else set(result.errors)
+            if "drt_project" in result.errors:
+                # Project hooks wrap every selected sync, so a project-level
+                # hook error cannot be filtered away by selecting one sync.
+                error_names.add("drt_project")
         for token in exclude or ():
             error_names = {k for k in error_names if not _fnmatch_token(k, token)}
         result.syncs = selected
         result.errors = {k: v for k, v in result.errors.items() if k in error_names}
         result.deprecations = {k: v for k, v in result.deprecations.items() if k in selected_names}
         result.warnings = {k: v for k, v in result.warnings.items() if k in selected_names}
-        secret_findings = [f for f in secret_findings if f.sync_name in selected_names]
+        secret_findings = [
+            f
+            for f in secret_findings
+            if f.sync_name in selected_names or f.sync_name == "drt_project"
+        ]
         idempotency_findings = [f for f in idempotency_findings if f.sync_name in selected_names]
         if not result.syncs and not result.errors:
             if is_state_only_select(select):
@@ -309,6 +324,18 @@ def validate(
                 }
             )
 
+        emitted_names = {entry["name"] for entry in results_json}
+        for name, findings in secret_warnings_by_sync.items():
+            if name not in emitted_names:
+                results_json.append(
+                    {
+                        "name": name,
+                        "valid": not strict,
+                        "warnings": [finding.to_dict() for finding in findings],
+                        **({"errors": [finding.message for finding in findings]} if strict else {}),
+                    }
+                )
+
         print(
             json.dumps(
                 {"results": results_json},
@@ -359,6 +386,14 @@ def validate(
 
     for name, errors in result.errors.items():
         print_validation_error(name, errors)
+
+    if not strict:
+        sync_names = {sync.name for sync in result.syncs}
+        for name, findings in secret_warnings_by_sync.items():
+            if name in sync_names:
+                continue
+            for finding in findings:
+                console.print(f"[yellow]WARNING[/yellow] {name}: {finding.message}")
 
     if strict:
         strict_warning_names = set(secret_warnings_by_sync) | set(result.warnings)

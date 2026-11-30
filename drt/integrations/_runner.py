@@ -105,6 +105,9 @@ def _run_drt_sync_scoped(
         raise ValueError(f"No sync named '{sync_name}' found in {pdir}")
 
     sync = matched[0]
+    from drt.config.hooks import ensure_hook_configuration
+
+    ensure_hook_configuration(project, [sync], source_type=prof.type)
     source = _get_source(prof)
     dest = _get_destination(sync)
     # Always build the bundle — even when the caller supplies their own

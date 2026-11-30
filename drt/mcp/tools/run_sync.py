@@ -129,6 +129,12 @@ def run_sync(
         load_profile(resolve_profile_name(profile_name, project.profile)),
         ctx.project_dir,
     )
+    from drt.config.hooks import ensure_hook_configuration
+
+    try:
+        ensure_hook_configuration(project, [sync], source_type=getattr(profile, "type", ""))
+    except ValueError as exc:
+        return {"error": str(exc)}
     source = _get_source(profile)
     dest = _get_destination(sync)
     bundle = build_state_bundle(project, ctx.project_dir)

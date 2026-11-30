@@ -1,0 +1,430 @@
+"""Behavioral coverage for ADR 0022 PR 1 (configuration only)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+from typer.testing import CliRunner
+
+from drt.cli.main import app
+from drt.config.hooks import (
+    DESTINATION_HOOK_TYPES,
+    SOURCE_HOOK_TYPES,
+    HookStatement,
+    configured_hook_phases,
+    hook_config_digest,
+    hook_validation_errors,
+    render_hook_sql,
+)
+from drt.config.models import ProjectConfig, SyncConfig
+from drt.config.parser import load_project, load_syncs
+from drt.config.profiles import RestApiProfile
+from drt.config.secrets import find_hardcoded_secrets
+from drt.docs.builder import build_manifest, collect_sync_yaml_texts
+from drt.engine.sync import run_sync
+from drt.mcp._context import McpContext
+from drt.mcp.tools.validate import validate as mcp_validate
+
+
+def _sync(*, hooks: dict | None = None, destination_type: str = "rest_api") -> SyncConfig:
+    destinations = {
+        "rest_api": {"type": "rest_api", "url": "https://example.test"},
+        "postgres": {
+            "type": "postgres",
+            "host": "localhost",
+            "dbname": "drt",
+            "table": "users",
+            "upsert_key": ["id"],
+        },
+    }
+    data: dict = {
+        "name": "users",
+        "model": "SELECT 1",
+        "destination": destinations[destination_type],
+    }
+    if hooks is not None:
+        data["sync"] = {"hooks": hooks}
+    return SyncConfig.model_validate(data)
+
+
+@pytest.mark.parametrize(
+    "statement",
+    [
+        "SELECT 1",
+        {"sql": ""},
+        {"sql": "   \n"},
+        {"sql": "SELECT {{"},
+        {"sql": "SELECT 1", "timeout": "0m"},
+        {"sql": "SELECT 1", "timeout": "61m"},
+        {"sql": "SELECT 1", "timeout": "1.5h"},
+        {"sql": "SELECT 1", "unknown": True},
+    ],
+)
+def test_hook_statement_rejects_invalid_shapes_and_bounds(statement: object) -> None:
+    with pytest.raises(ValidationError):
+        SyncConfig.model_validate(
+            {
+                "name": "bad",
+                "model": "SELECT 1",
+                "destination": {"type": "rest_api", "url": "https://example.test"},
+                "sync": {"hooks": {"pre_extract": [statement]}},
+            }
+        )
+
+
+def test_hook_defaults_and_duration_vocabulary() -> None:
+    compact = HookStatement(sql="SELECT 1")
+    long = HookStatement(sql="SELECT 1", timeout="1 hour")
+
+    assert compact.timeout == "5m"
+    assert compact.timeout_seconds == 300
+    assert long.timeout_seconds == 3600
+
+
+@pytest.mark.parametrize("phase", ["pre_extract", "post_load"])
+def test_empty_sync_hook_phase_is_rejected(phase: str) -> None:
+    with pytest.raises(ValidationError, match="at least 1 item"):
+        _sync(hooks={phase: []})
+
+
+@pytest.mark.parametrize("phase", ["on_run_start", "on_run_end"])
+def test_empty_project_hook_phase_is_rejected(phase: str) -> None:
+    with pytest.raises(ValidationError, match="at least 1 item"):
+        ProjectConfig.model_validate({"name": "demo", phase: []})
+
+
+def test_strict_phase_context_and_trusted_vars() -> None:
+    statement = HookStatement(
+        sql=(
+            "CALL x('{{ run_id }}', '{{ sync_name }}', "
+            "'{{ var(\"reviewed\") }}', {{ rows_synced }}, '{{ status }}')"
+        )
+    )
+
+    rendered = render_hook_sql(
+        statement,
+        "post_load",
+        run_id="run-1",
+        sync_name="users",
+        sync_run_id="sync-1",
+        rows_synced=4,
+        status="partial",
+        project_variables={"reviewed": "local"},
+    )
+
+    assert rendered == "CALL x('run-1', 'users', 'local', 4, 'partial')"
+    with pytest.raises(ValueError, match="sync_name.*undefined|undefined.*sync_name"):
+        render_hook_sql(
+            HookStatement(sql="SELECT '{{ sync_name }}'"),
+            "on_run_start",
+            run_id="run-1",
+            rows_synced=0,
+            status="running",
+        )
+
+
+def test_invocation_vars_do_not_rewrite_hook_sql(tmp_path: Path) -> None:
+    (tmp_path / "drt_project.yml").write_text(
+        "name: demo\nprofile: default\nvars:\n  reviewed: local\n"
+    )
+    (tmp_path / "syncs").mkdir()
+    (tmp_path / "syncs" / "users.yml").write_text(
+        """name: users
+model: SELECT '{{ var("reviewed") }}'
+destination: {type: rest_api, url: https://example.test}
+sync:
+  hooks:
+    pre_extract:
+      - sql: SELECT '{{ var("reviewed") }}'
+"""
+    )
+
+    (sync,) = load_syncs(tmp_path, vars={"reviewed": "mcp-controlled"})
+    assert '{{ var("reviewed") }}' in sync.model  # resolver owns model rendering
+    statement = sync.sync.hooks.pre_extract[0]  # type: ignore[union-attr]
+    assert statement.sql == "SELECT '{{ var(\"reviewed\") }}'"
+    assert (
+        render_hook_sql(
+            statement,
+            "pre_extract",
+            run_id="r",
+            sync_name="users",
+            sync_run_id="s",
+            rows_synced=0,
+            status="running",
+            project_variables=load_project(tmp_path).vars,
+        )
+        == "SELECT 'local'"
+    )
+
+
+def test_environment_expands_in_sync_and_project_hook_sql(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOOK_TABLE", "trusted_table")
+    monkeypatch.setenv("HOOK_TIMEOUT", "1m")
+    (tmp_path / "drt_project.yml").write_text(
+        "name: demo\nprofile: default\non_run_start:\n"
+        "  - sql: SELECT * FROM ${HOOK_TABLE}\n    timeout: ${HOOK_TIMEOUT}\n"
+    )
+    (tmp_path / "syncs").mkdir()
+    (tmp_path / "syncs" / "users.yml").write_text(
+        """name: users
+model: SELECT 1
+destination: {type: rest_api, url: https://example.test}
+sync:
+  hooks:
+    pre_extract:
+      - sql: SELECT * FROM ${HOOK_TABLE}
+"""
+    )
+
+    project = load_project(tmp_path)
+    (sync,) = load_syncs(tmp_path)
+    assert project.on_run_start[0].sql.endswith("trusted_table")  # type: ignore[index]
+    assert project.on_run_start[0].timeout == "1m"  # type: ignore[index]
+    assert sync.sync.hooks.pre_extract[0].sql.endswith("trusted_table")  # type: ignore[union-attr]
+
+
+def test_source_and_destination_capability_matrices_are_exact() -> None:
+    assert SOURCE_HOOK_TYPES == {
+        "bigquery",
+        "clickhouse",
+        "databricks",
+        "duckdb",
+        "mysql",
+        "postgres",
+        "redshift",
+        "snowflake",
+        "sqlite",
+        "sqlserver",
+    }
+    assert DESTINATION_HOOK_TYPES == {
+        "postgres",
+        "mysql",
+        "clickhouse",
+        "snowflake",
+        "databricks",
+    }
+
+
+@pytest.mark.parametrize("source_type", sorted(SOURCE_HOOK_TYPES))
+def test_all_supported_source_types_accept_pre_extract(source_type: str) -> None:
+    sync = _sync(hooks={"pre_extract": [{"sql": "SELECT 1"}]})
+    assert not hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type=source_type)
+
+
+@pytest.mark.parametrize("source_type", ["rest_api", "deltalake", "iceberg"])
+def test_non_sql_sources_name_phase_and_connector(source_type: str) -> None:
+    sync = _sync(hooks={"pre_extract": [{"sql": "SELECT 1"}]})
+    errors = hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type=source_type)
+    message = " ".join(errors["users"])
+    assert "pre_extract" in message
+    assert source_type in message
+
+
+def test_run_hook_validation_names_phase_and_source_connector() -> None:
+    project = ProjectConfig.model_validate({"name": "demo", "on_run_start": [{"sql": "SELECT 1"}]})
+    errors = hook_validation_errors(project, [_sync()], source_type="iceberg")
+    message = " ".join(errors["drt_project"])
+    assert "on_run_start" in message
+    assert "iceberg" in message
+
+
+def test_destination_validation_names_phase_and_connector() -> None:
+    sync = _sync(hooks={"post_load": [{"sql": "SELECT 1"}]})
+    errors = hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="postgres")
+    assert "post_load" in errors["users"][0]
+    assert "rest_api" in errors["users"][0]
+
+    supported = _sync(hooks={"post_load": [{"sql": "SELECT 1"}]}, destination_type="postgres")
+    assert not hook_validation_errors(
+        ProjectConfig(name="demo"), [supported], source_type="postgres"
+    )
+
+
+def test_direct_engine_call_repeats_capability_validation_before_connectors(
+    tmp_path: Path,
+) -> None:
+    sync = _sync(hooks={"pre_extract": [{"sql": "SELECT 1"}]})
+
+    with pytest.raises(ValueError, match=r"pre_extract.*rest_api"):
+        run_sync(
+            sync,
+            object(),  # type: ignore[arg-type]
+            object(),  # type: ignore[arg-type]
+            RestApiProfile(type="rest_api", url="https://example.test"),
+            tmp_path,
+        )
+
+
+def test_backfill_rejects_sync_and_project_hooks_naming_both_features() -> None:
+    with pytest.raises(ValidationError, match=r"sync\.backfill.*sync\.hooks"):
+        SyncConfig.model_validate(
+            {
+                "name": "users",
+                "model": "SELECT 1",
+                "destination": {"type": "rest_api", "url": "https://example.test"},
+                "sync": {
+                    "mode": "incremental",
+                    "cursor_field": "id",
+                    "backfill": {"window": 10, "start": 0},
+                    "hooks": {"pre_extract": [{"sql": "SELECT 1"}]},
+                },
+            }
+        )
+
+    backfill = SyncConfig.model_validate(
+        {
+            "name": "users",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.test"},
+            "sync": {
+                "mode": "incremental",
+                "cursor_field": "id",
+                "backfill": {"window": 10, "start": 0},
+            },
+        }
+    )
+    project = ProjectConfig.model_validate({"name": "demo", "on_run_start": [{"sql": "SELECT 1"}]})
+    message = " ".join(hook_validation_errors(project, [backfill], source_type="postgres")["users"])
+    assert "sync.backfill" in message
+    assert "on_run_start" in message
+
+
+def test_hook_fingerprint_is_keyed_and_stores_no_sql() -> None:
+    secret_sql = "CALL rotate('sk-live-do-not-publish')"
+    sync = _sync(hooks={"pre_extract": [{"sql": secret_sql}]})
+    project = ProjectConfig.model_validate({"name": "demo", "on_run_end": [{"sql": "SELECT 2"}]})
+
+    first = hook_config_digest(project, sync, key=b"one")
+    second = hook_config_digest(project, sync, key=b"two")
+
+    assert first is not None and first.startswith("hmac-sha256:")
+    assert first != second
+    assert secret_sql not in first
+    assert configured_hook_phases(project, sync) == (
+        "pre_extract",
+        "on_run_end",
+    )
+
+
+def test_plan_fingerprint_binds_project_hooks_without_sql(tmp_path: Path) -> None:
+    from drt.cli._plan_runner import sync_fingerprint
+
+    (tmp_path / "drt_project.yml").write_text("name: demo\nprofile: default\n")
+    (tmp_path / "syncs").mkdir()
+    (tmp_path / "syncs" / "users.yml").write_text(
+        "name: users\nmodel: SELECT 1\ndestination: {type: rest_api, url: https://example.test}\n"
+    )
+    (sync,) = load_syncs(tmp_path)
+    plain = ProjectConfig(name="demo")
+    hooked = ProjectConfig.model_validate(
+        {"name": "demo", "on_run_start": [{"sql": "CALL secret_proc()"}]}
+    )
+
+    before = sync_fingerprint(sync, tmp_path, project=plain, plan_key=b"plan-key")
+    after = sync_fingerprint(sync, tmp_path, project=hooked, plan_key=b"plan-key")
+
+    assert before != after
+    assert "secret_proc" not in after
+
+
+def test_secret_scanner_covers_sync_and_project_hook_sql(tmp_path: Path) -> None:
+    token_a = "ghp_" + "A" * 24
+    token_b = "sk-live-" + "B" * 24
+    (tmp_path / "drt_project.yml").write_text(
+        f"name: demo\non_run_start:\n  - sql: SELECT '{token_a}'\n"
+    )
+    (tmp_path / "syncs").mkdir()
+    (tmp_path / "syncs" / "users.yml").write_text(
+        f"""name: users
+model: SELECT 1
+destination: {{type: rest_api, url: https://example.test}}
+sync:
+  hooks:
+    pre_extract:
+      - sql: SELECT '{token_b}'
+"""
+    )
+
+    findings = find_hardcoded_secrets(tmp_path)
+    assert {(finding.sync_name, finding.path) for finding in findings} == {
+        ("drt_project", "on_run_start.[0].sql"),
+        ("users", "sync.hooks.pre_extract.[0].sql"),
+    }
+
+
+def test_cli_and_mcp_validate_report_the_same_capability_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOME", str(tmp_path))
+    (tmp_path / ".drt").mkdir()
+    (tmp_path / ".drt" / "profiles.yml").write_text(
+        "profiles:\n  default:\n    type: duckdb\n    database: ':memory:'\n"
+    )
+    (tmp_path / "drt_project.yml").write_text("name: demo\nprofile: default\n")
+    (tmp_path / "syncs").mkdir()
+    (tmp_path / "syncs" / "users.yml").write_text(
+        """name: users
+model: SELECT 1
+destination: {type: rest_api, url: https://example.test}
+sync:
+  hooks:
+    post_load:
+      - sql: SELECT 1
+"""
+    )
+    monkeypatch.chdir(tmp_path)
+
+    cli = CliRunner().invoke(app, ["validate"], catch_exceptions=False)
+    mcp = mcp_validate(McpContext(tmp_path))
+
+    assert cli.exit_code == 1
+    assert "post_load" in cli.output
+    assert "rest_api" in cli.output
+    assert "post_load" in " ".join(mcp["errors"]["users"])
+    assert "rest_api" in " ".join(mcp["errors"]["users"])
+
+
+def test_docs_structurally_omit_hook_sql_even_with_full_labels(tmp_path: Path) -> None:
+    secret_sql = "CALL publish('ghp_abcdefghijklmnopqrstuvwxyz123456')"
+    (tmp_path / "drt_project.yml").write_text(
+        "name: demo\nprofile: default\nsource: {type: postgres}\n"
+    )
+    (tmp_path / "syncs").mkdir()
+    (tmp_path / "syncs" / "users.yml").write_text(
+        f"""name: users
+model: SELECT 1
+destination:
+  type: rest_api
+  url: https://internal.example.test
+sync:
+  hooks:
+    pre_extract:
+      - sql: |
+          {secret_sql}
+"""
+    )
+
+    _path, text = collect_sync_yaml_texts(tmp_path)["users"]
+    assert "« hook SQL omitted »" in text
+    assert secret_sql not in text
+
+    manifest_json = json.dumps(build_manifest(tmp_path, full_labels=True).to_dict())
+    assert secret_sql not in manifest_json
+    assert "CALL publish" not in manifest_json
+
+
+def test_generated_schema_requires_object_statements_and_nonempty_phases() -> None:
+    from drt.config.schema import generate_project_schema, generate_sync_schema
+
+    sync_schema = json.dumps(generate_sync_schema())
+    project_schema = json.dumps(generate_project_schema())
+    assert "HookStatement" in sync_schema
+    assert '"minItems": 1' in sync_schema
+    assert "HookStatement" in project_schema
+    assert '"minItems": 1' in project_schema

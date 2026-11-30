@@ -34,9 +34,15 @@ def validate(
         _group_secret_findings,
         _run_connection_test,
     )
+    from drt.config.hooks import project_hook_validation_errors
     from drt.config.secrets import find_hardcoded_secrets
 
     result = ctx.load_syncs_safe(manifest_path=manifest_path)
+    hook_errors = project_hook_validation_errors(ctx.project_dir, result.syncs)
+    if hook_errors:
+        invalid_names = set(hook_errors) - {"drt_project"}
+        result.syncs = [sync for sync in result.syncs if sync.name not in invalid_names]
+        result.errors.update(hook_errors)
     secret_findings = find_hardcoded_secrets(ctx.project_dir)
     secret_warnings_by_sync = _group_secret_findings(secret_findings)
     idempotency_findings = _find_ineffective_native_idempotency_keys(result.syncs)
@@ -79,6 +85,15 @@ def validate(
         error_warnings = [f.message for f in secret_warnings_by_sync.get(name, [])]
         if error_warnings:
             warnings[name] = error_warnings
+
+    represented = {sync.name for sync in result.syncs} | set(result.errors)
+    for name, findings in secret_warnings_by_sync.items():
+        if name in represented:
+            continue
+        messages = [finding.message for finding in findings]
+        warnings[name] = messages
+        if strict:
+            errors[name] = messages
 
     response: dict[str, Any] = {"valid": valid, "errors": errors}
     if warnings:

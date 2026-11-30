@@ -39,6 +39,11 @@ query_tagging:            # optional: cost-attribution query tagging (#768)
   enabled: true           # default: true — every query gets an SQL comment/label; false disables
   extra:                  # optional: merged into every tag payload
     team: growth
+on_run_start:             # CONFIG ACCEPTED/VALIDATED, BUT NOT EXECUTED YET (ADR 0022 PR 1)
+  - sql: "CALL begin_run('{{ run_id }}')"
+    timeout: 5m           # optional; positive per-statement duration, max 1h
+on_run_end:               # same strict, ordered, non-empty object-list shape
+  - sql: "CALL finish_run('{{ run_id }}', '{{ status }}')"
 ```
 
 With the local backend, history is stored under `.drt/history/<sync_name>.jsonl` (one file per sync, JSONL format).
@@ -294,6 +299,13 @@ sync:                       # optional: all fields have defaults
     window: 1d              # positive duration for timestamp cursors, positive int for numeric
     start: "2025-01-01T00:00:00Z" # required first-run lower bound
     end: "2025-04-01T00:00:00Z"   # optional fixed exclusive ceiling
+  hooks:                    # CONFIG ACCEPTED/VALIDATED, BUT NOT EXECUTED YET (ADR 0022 PR 1)
+    pre_extract:            # source hook; ordered, non-empty object list
+      - sql: "CALL refresh_stage('{{ sync_name }}', '{{ run_id }}')"
+        timeout: 5m         # optional; default 5m, positive, maximum 1h
+    post_load:              # destination hook; same strict object shape
+      - sql: "CALL publish({{ rows_synced }})"
+        timeout: 2m
   watermark:                # optional: remote watermark storage for stateless environments
     storage: local          # "local" (default) | "gcs" | "bigquery"
     bucket: my-bucket       # GCS only
@@ -417,6 +429,11 @@ test, plan/apply, exact replay, and retry are refused. Same-sync concurrent runs
 and downgrading drt against backfill-written state are unsupported. Use `drt
 state reset`, never hand-edit state; `--runs` retains the cursor/boundary pair
 and `--watermark` clears both. See `docs/guides/windowed-backfill.md`.
+
+`sync.hooks` cannot be combined with `sync.backfill`. Hook SQL is preserved for
+strict phase-aware rendering and is not affected by CLI/MCP invocation vars.
+The configuration and validation surface is present, but hooks are **not yet
+executed** in this release. See `docs/guides/sync-hooks.md`.
 
 ### Write policy (`sync.write_policy`, #1238)
 

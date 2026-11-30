@@ -21,6 +21,8 @@ from pydantic import (
 )
 from pydantic.json_schema import JsonSchemaValue
 
+from drt.config.hooks import HookStatement
+
 LITERAL_CREDENTIAL_KEY = "literal"
 """Rate-limit identity for a config that inlines its credential (#769).
 
@@ -469,6 +471,8 @@ class ProjectConfig(BaseModel):
     # see drt.config.vars for the precedence chain.
     vars: dict[str, Any] = Field(default_factory=dict)
     query_tagging: QueryTaggingConfig = Field(default_factory=QueryTaggingConfig)
+    on_run_start: list[HookStatement] | None = Field(default=None, min_length=1)
+    on_run_end: list[HookStatement] | None = Field(default=None, min_length=1)
 
 
 class LookupConfig(BaseModel):

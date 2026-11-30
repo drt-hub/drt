@@ -227,6 +227,20 @@ def load_project(project_dir: Path = Path(".")) -> ProjectConfig:
         )
     with config_path.open() as f:
         data = yaml.safe_load(f)
+    # Project hook fields share sync-hook trust semantics: ${ENV_VAR} is trusted
+    # deployment configuration, while SQL Jinja remains untouched for the
+    # strict phase-aware renderer. Existing project fields keep their behavior.
+    if isinstance(data, dict):
+        for phase in ("on_run_start", "on_run_end"):
+            statements = data.get(phase)
+            if isinstance(statements, list):
+                for statement in statements:
+                    if not isinstance(statement, dict):
+                        continue
+                    for field_name in ("sql", "timeout"):
+                        field_value = statement.get(field_name)
+                        if isinstance(field_value, str):
+                            statement[field_name] = _expand_env_vars_in_str(field_value)
     project = ProjectConfig.model_validate(data)
 
     # Enterprise audit extension point (#299, ADR 0008) — ADR 0008 names
@@ -252,10 +266,21 @@ def expand_sync_vars(data: Any, variables: dict[str, Any]) -> Any:
     """
     if not isinstance(data, dict):
         return expand_vars(data, variables)
-    return {
-        key: value if key == "model" else expand_vars(value, variables)
-        for key, value in data.items()
-    }
+    expanded: dict[Any, Any] = {}
+    for key, value in data.items():
+        if key == "model":
+            expanded[key] = value
+            continue
+        if key == "sync" and isinstance(value, dict) and "hooks" in value:
+            sync_value = dict(value)
+            # Hook SQL (and its timeout policy) is locally authored executable
+            # configuration.  Invocation vars must never rewrite it.  ${ENV}
+            # has already expanded in the preceding parser pass.
+            hooks = sync_value.pop("hooks")
+            expanded[key] = {**expand_vars(sync_value, variables), "hooks": hooks}
+            continue
+        expanded[key] = expand_vars(value, variables)
+    return expanded
 
 
 def project_vars(

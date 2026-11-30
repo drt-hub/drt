@@ -1,0 +1,420 @@
+"""Configuration, rendering, and validation for SQL hooks (ADR 0022, PR 1).
+
+This module deliberately contains no execution code.  Hook SQL stays as an
+authored template until a later lifecycle slice calls :func:`render_hook_sql`.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import hmac
+import json
+from collections.abc import Mapping, Sequence
+from datetime import timedelta
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal
+
+from jinja2 import BaseLoader, Environment, StrictUndefined, select_autoescape
+from jinja2.exceptions import TemplateError, TemplateSyntaxError
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from drt.config.duration import parse_duration
+from drt.config.vars import ENV_VAR_PREFIX, env_vars
+
+if TYPE_CHECKING:
+    from drt.config.base import ProjectConfig
+    from drt.config.sync_options import SyncConfig
+
+HookPhase = Literal["pre_extract", "post_load", "on_run_start", "on_run_end"]
+HookStatus = Literal["running", "success", "partial", "failed", "interrupted"]
+
+DEFAULT_HOOK_TIMEOUT = "5m"
+MAX_HOOK_TIMEOUT = timedelta(hours=1)
+_DURATION_JSON_PATTERN = (
+    r"^(?:\s*0*[1-9]\d*\s*[smhdw]\s*|\s*0*[1-9]\d*\s+"
+    r"(?:[dD][aA][yY]|[hH][oO][uU][rR]|[mM][iI][nN][uU][tT][eE]|"
+    r"[sS][eE][cC][oO][nN][dD]|[wW][eE][eE][kK])(?:[sS])?\s*)$"
+)
+
+SOURCE_HOOK_TYPES = frozenset(
+    {
+        "bigquery",
+        "clickhouse",
+        "databricks",
+        "duckdb",
+        "mysql",
+        "postgres",
+        "redshift",
+        "snowflake",
+        "sqlite",
+        "sqlserver",
+    }
+)
+DESTINATION_HOOK_TYPES = frozenset({"postgres", "mysql", "clickhouse", "snowflake", "databricks"})
+
+
+class HookStatement(BaseModel):
+    """One ordered SQL statement in a hook phase."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    sql: str = Field(min_length=1, json_schema_extra={"pattern": r"\S"})
+    timeout: str = Field(
+        default=DEFAULT_HOOK_TIMEOUT,
+        pattern=_DURATION_JSON_PATTERN,
+        description="Positive per-statement duration, at most 1 hour.",
+    )
+
+    @field_validator("sql")
+    @classmethod
+    def _non_blank_sql(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("hook sql must be non-blank.")
+        try:
+            Environment(loader=BaseLoader()).parse(value)
+        except TemplateSyntaxError as exc:
+            raise ValueError(
+                f"hook SQL template syntax error: {exc.message} (line {exc.lineno})."
+            ) from exc
+        return value
+
+    @field_validator("timeout")
+    @classmethod
+    def _valid_timeout(cls, value: str) -> str:
+        duration = parse_duration(value, field_name="hook timeout")
+        if duration > MAX_HOOK_TIMEOUT:
+            raise ValueError("hook timeout must be at most 1 hour.")
+        return value
+
+    @property
+    def timeout_seconds(self) -> float:
+        """Parsed timeout for future connector executors."""
+        return parse_duration(self.timeout, field_name="hook timeout").total_seconds()
+
+
+class SyncHooksConfig(BaseModel):
+    """Per-sync source and destination hook phases."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    pre_extract: list[HookStatement] | None = Field(default=None, min_length=1)
+    post_load: list[HookStatement] | None = Field(default=None, min_length=1)
+
+
+def _trusted_var(variables: Mapping[str, Any]) -> Any:
+    missing = object()
+
+    def var(name: str, default: Any = missing) -> Any:
+        if name in variables:
+            return variables[name]
+        if default is not missing:
+            return default
+        raise ValueError(
+            f"Undefined hook var {name!r} and no default given. Define it under `vars:` "
+            f"in drt_project.yml, set {ENV_VAR_PREFIX}{name.upper()}=<value>, or supply "
+            f"a default: {{{{ var('{name}', 'fallback') }}}}. Invocation vars are not "
+            "available to hooks."
+        )
+
+    return var
+
+
+def _hook_environment(project_variables: Mapping[str, Any] | None) -> Environment:
+    """Build the deliberately small, strict hook template environment."""
+    trusted_variables = dict(project_variables or {})
+    trusted_variables.update(env_vars())
+    environment = Environment(
+        loader=BaseLoader(),
+        undefined=StrictUndefined,
+        autoescape=select_autoescape(default_for_string=False, default=False),
+    )
+    environment.globals["var"] = _trusted_var(trusted_variables)
+    return environment
+
+
+def hook_template_context(
+    phase: HookPhase,
+    *,
+    run_id: str,
+    rows_synced: int,
+    status: HookStatus,
+    sync_name: str | None = None,
+    sync_run_id: str | None = None,
+) -> dict[str, Any]:
+    """Return the exact phase-aware context from ADR 0022 section 4."""
+    expected_statuses: dict[HookPhase, frozenset[str]] = {
+        "on_run_start": frozenset({"running"}),
+        "pre_extract": frozenset({"running"}),
+        "post_load": frozenset({"success", "partial"}),
+        "on_run_end": frozenset({"success", "partial", "failed", "interrupted"}),
+    }
+    if status not in expected_statuses[phase]:
+        allowed = ", ".join(sorted(expected_statuses[phase]))
+        raise ValueError(f"hook phase {phase!r} requires status in {{{allowed}}}, got {status!r}.")
+    if rows_synced < 0:
+        raise ValueError("hook rows_synced must be non-negative.")
+
+    context: dict[str, Any] = {
+        "run_id": run_id,
+        "rows_synced": rows_synced,
+        "status": status,
+    }
+    if phase in {"pre_extract", "post_load"}:
+        if not sync_name or not sync_run_id:
+            raise ValueError(f"hook phase {phase!r} requires sync_name and sync_run_id.")
+        context.update(sync_name=sync_name, sync_run_id=sync_run_id)
+    return context
+
+
+def render_hook_sql(
+    statement: HookStatement,
+    phase: HookPhase,
+    *,
+    run_id: str,
+    rows_synced: int,
+    status: HookStatus,
+    project_variables: Mapping[str, Any] | None = None,
+    sync_name: str | None = None,
+    sync_run_id: str | None = None,
+) -> str:
+    """Render hook SQL strictly without accepting invocation-provided vars."""
+    context = hook_template_context(
+        phase,
+        run_id=run_id,
+        rows_synced=rows_synced,
+        status=status,
+        sync_name=sync_name,
+        sync_run_id=sync_run_id,
+    )
+    try:
+        return _hook_environment(project_variables).from_string(statement.sql).render(**context)
+    except (TemplateError, ValueError) as exc:
+        raise ValueError(f"{phase} hook template error: {exc}") from exc
+
+
+def _phase_statements(
+    project: ProjectConfig, sync: SyncConfig
+) -> list[tuple[HookPhase, Sequence[HookStatement]]]:
+    phases: list[tuple[HookPhase, Sequence[HookStatement]]] = []
+    if project.on_run_start:
+        phases.append(("on_run_start", project.on_run_start))
+    if project.on_run_end:
+        phases.append(("on_run_end", project.on_run_end))
+    if sync.sync.hooks is not None:
+        if sync.sync.hooks.pre_extract:
+            phases.append(("pre_extract", sync.sync.hooks.pre_extract))
+        if sync.sync.hooks.post_load:
+            phases.append(("post_load", sync.sync.hooks.post_load))
+    return phases
+
+
+def hooks_configured(project: ProjectConfig, syncs: Sequence[SyncConfig]) -> bool:
+    return bool(
+        project.on_run_start
+        or project.on_run_end
+        or any(isinstance(getattr(sync.sync, "hooks", None), SyncHooksConfig) for sync in syncs)
+    )
+
+
+def hook_validation_errors(
+    project: ProjectConfig,
+    syncs: Sequence[SyncConfig],
+    *,
+    source_type: str,
+) -> dict[str, list[str]]:
+    """Validate hook templates, connector eligibility, and backfill conflicts.
+
+    The mapping shape plugs directly into CLI/MCP validation diagnostics.  It
+    performs no connector construction and cannot execute SQL.
+    """
+    errors: dict[str, list[str]] = {}
+    run_phases: list[HookPhase] = []
+    if project.on_run_start:
+        run_phases.append("on_run_start")
+    if project.on_run_end:
+        run_phases.append("on_run_end")
+    if run_phases and source_type not in SOURCE_HOOK_TYPES:
+        for phase in run_phases:
+            errors.setdefault("drt_project", []).append(
+                f"{phase} hook is not supported for source connector {source_type!r}."
+            )
+
+    for sync in syncs:
+        hooks = sync.sync.hooks
+        sync_errors = sync_hook_capability_errors(sync, source_type=source_type)
+        if sync.sync.backfill is not None and hooks is not None:
+            sync_errors.append(
+                "sync.backfill cannot be combined with sync.hooks in hook v1; "
+                "both features require incompatible checkpoint ordering."
+            )
+        if sync.sync.backfill is not None and run_phases:
+            sync_errors.append(
+                "sync.backfill cannot be combined with project run-level hooks "
+                f"({', '.join(run_phases)}) in hook v1."
+            )
+
+        for phase, statements in _phase_statements(project, sync):
+            # Project phases are reported once under drt_project below.
+            if phase in {"on_run_start", "on_run_end"}:
+                continue
+            status: HookStatus = "running" if phase == "pre_extract" else "success"
+            for index, statement in enumerate(statements, start=1):
+                try:
+                    render_hook_sql(
+                        statement,
+                        phase,
+                        run_id="validation-run-id",
+                        rows_synced=0,
+                        status=status,
+                        project_variables=project.vars,
+                        sync_name=sync.name,
+                        sync_run_id="validation-sync-run-id",
+                    )
+                except ValueError as exc:
+                    sync_errors.append(f"sync.hooks.{phase}[{index}]: {exc}")
+        if sync_errors:
+            errors[sync.name] = sync_errors
+
+    project_phases: tuple[
+        tuple[HookPhase, list[HookStatement] | None],
+        tuple[HookPhase, list[HookStatement] | None],
+    ] = (
+        ("on_run_start", project.on_run_start),
+        ("on_run_end", project.on_run_end),
+    )
+    for project_phase, project_statements in project_phases:
+        if not project_statements:
+            continue
+        project_status: HookStatus = "running" if project_phase == "on_run_start" else "success"
+        for index, statement in enumerate(project_statements, start=1):
+            try:
+                render_hook_sql(
+                    statement,
+                    project_phase,
+                    run_id="validation-run-id",
+                    rows_synced=0,
+                    status=project_status,
+                    project_variables=project.vars,
+                )
+            except ValueError as exc:
+                errors.setdefault("drt_project", []).append(f"{project_phase}[{index}]: {exc}")
+    return errors
+
+
+def sync_hook_capability_errors(sync: SyncConfig, *, source_type: str) -> list[str]:
+    """Connector errors available to direct single-sync library callers."""
+    hooks = sync.sync.hooks
+    if hooks is None:
+        return []
+    errors: list[str] = []
+    if hooks.pre_extract and source_type not in SOURCE_HOOK_TYPES:
+        errors.append(
+            f"sync.hooks.pre_extract is not supported for source connector {source_type!r}."
+        )
+    destination_type = str(sync.destination.type)
+    if hooks.post_load and destination_type not in DESTINATION_HOOK_TYPES:
+        errors.append(
+            f"sync.hooks.post_load is not supported for destination connector {destination_type!r}."
+        )
+    return errors
+
+
+def ensure_sync_hook_capabilities(sync: SyncConfig, *, source_type: str) -> None:
+    """Fail before connector calls when a direct library call is unsupported."""
+    errors = sync_hook_capability_errors(sync, source_type=source_type)
+    if errors:
+        raise ValueError("Invalid hook configuration: " + "; ".join(errors))
+
+
+def ensure_hook_configuration(
+    project: ProjectConfig,
+    syncs: Sequence[SyncConfig],
+    *,
+    source_type: str,
+) -> None:
+    """Raise before an invocation when any configured hook is invalid."""
+    errors = hook_validation_errors(project, syncs, source_type=source_type)
+    if not errors:
+        return
+    details = "; ".join(
+        f"{name}: {message}" for name, messages in errors.items() for message in messages
+    )
+    raise ValueError(f"Invalid hook configuration: {details}")
+
+
+def project_hook_validation_errors(
+    project_dir: Path,
+    syncs: Sequence[SyncConfig],
+) -> dict[str, list[str]]:
+    """Load project/profile context and return hook diagnostics for tooling."""
+    from pydantic import ValidationError
+
+    from drt.config.credentials import load_profile
+    from drt.config.parser import load_project
+
+    try:
+        project = load_project(project_dir)
+    except FileNotFoundError as exc:
+        if any(isinstance(getattr(sync.sync, "hooks", None), SyncHooksConfig) for sync in syncs):
+            return {"drt_project": [f"sync.hooks requires drt_project.yml: {exc}"]}
+        return {}
+    except ValidationError as exc:
+        messages = []
+        for error in exc.errors(include_input=False, include_url=False):
+            location = " → ".join(str(part) for part in error["loc"]) or "(root)"
+            messages.append(f"{location}: {error['msg']}")
+        return {"drt_project": messages}
+    except ValueError as exc:
+        return {"drt_project": [str(exc)]}
+
+    if not hooks_configured(project, syncs):
+        return {}
+    needs_source_profile = bool(
+        project.on_run_start
+        or project.on_run_end
+        or any(
+            isinstance((hooks := getattr(sync.sync, "hooks", None)), SyncHooksConfig)
+            and hooks.pre_extract
+            for sync in syncs
+        )
+    )
+    if not needs_source_profile:
+        return hook_validation_errors(project, syncs, source_type="")
+    try:
+        profile = load_profile(project.profile)
+    except (FileNotFoundError, KeyError, ValueError) as exc:
+        return {
+            "drt_project": [
+                f"Hook capability validation requires the configured source profile: {exc}"
+            ]
+        }
+    return hook_validation_errors(project, syncs, source_type=profile.type)
+
+
+def hook_config_digest(
+    project: ProjectConfig,
+    sync: SyncConfig,
+    *,
+    key: bytes,
+) -> str | None:
+    """Return a keyed digest of hook config, never SQL or rendered values."""
+    phases = {
+        phase: [statement.model_dump(mode="json") for statement in statements]
+        for phase, statements in _phase_statements(project, sync)
+    }
+    if not phases:
+        return None
+    encoded = json.dumps(phases, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return "hmac-sha256:" + hmac.new(key, encoded, hashlib.sha256).hexdigest()
+
+
+def configured_hook_phases(project: ProjectConfig, sync: SyncConfig) -> tuple[HookPhase, ...]:
+    """Safe plan/reporting metadata: phase names only, in lifecycle order."""
+    configured = {phase for phase, _statements in _phase_statements(project, sync)}
+    lifecycle_order: tuple[HookPhase, ...] = (
+        "on_run_start",
+        "pre_extract",
+        "post_load",
+        "on_run_end",
+    )
+    return tuple(phase for phase in lifecycle_order if phase in configured)

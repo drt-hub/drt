@@ -646,6 +646,7 @@ _REDACTION = "'« redacted »'"
 # `key: value` pairs inside a one-line flow mapping, e.g. `meta: {owner: A, owner_email: b@c}`.
 _FLOW_PAIR_RE = re.compile(r"([A-Za-z0-9_.\-]+)(\s*:\s*)([^,{}\[\]]+)")
 _MAX_YAML_BYTES = 64 * 1024  # a sync definition beyond this is pathological
+_HOOK_SQL_OMISSION = "« hook SQL omitted »"
 
 
 def _mask_flow_pair(match: re.Match[str]) -> str:
@@ -685,6 +686,36 @@ def _redact_sensitive_yaml(raw: str) -> tuple[str, bool]:
         else:
             out.append(line)
     return "\n".join(out), redacted
+
+
+def _omit_hook_sql(raw: str, parsed: dict[str, Any]) -> tuple[str, bool]:
+    """Structurally remove sync hook SQL before it reaches any docs renderer.
+
+    Re-serializing only hook-bearing files is intentional: line redaction
+    cannot safely cover block scalars, flow mappings, anchors, or aliases.
+    """
+    import copy
+
+    import yaml
+
+    sync = parsed.get("sync")
+    hooks = sync.get("hooks") if isinstance(sync, dict) else None
+    if not isinstance(hooks, dict):
+        return raw, False
+    safe = copy.deepcopy(parsed)
+    safe_hooks = safe["sync"]["hooks"]
+    omitted = False
+    for phase in ("pre_extract", "post_load"):
+        statements = safe_hooks.get(phase)
+        if not isinstance(statements, list):
+            continue
+        for statement in statements:
+            if isinstance(statement, dict) and "sql" in statement:
+                statement["sql"] = _HOOK_SQL_OMISSION
+                omitted = True
+    if not omitted:
+        return raw, False
+    return yaml.safe_dump(safe, sort_keys=False, allow_unicode=True), True
 
 
 def collect_sync_yaml_texts(project_dir: Path = Path(".")) -> dict[str, tuple[str, str]]:
@@ -728,12 +759,14 @@ def collect_sync_yaml_texts(project_dir: Path = Path(".")) -> dict[str, tuple[st
         if not (isinstance(name, str) and name):
             continue
 
-        display = raw.rstrip("\n")
+        display, hook_sql_omitted = _omit_hook_sql(raw, parsed)
+        display = display.rstrip("\n")
         encoded = display.encode("utf-8")
         if len(encoded) > _MAX_YAML_BYTES:
             display = encoded[:_MAX_YAML_BYTES].decode("utf-8", "ignore").rstrip()
             display += f"\n# … truncated by drt docs (file exceeds {_MAX_YAML_BYTES // 1024} KiB)"
         display, redacted = _redact_sensitive_yaml(display)
+        redacted = redacted or hook_sql_omitted
         # Belt and braces: the line rules cannot see every YAML shape (anchors, block
         # scalars, odd flow layouts), so the owner's e-mail address is also removed by value.
         meta_block = parsed.get("meta")

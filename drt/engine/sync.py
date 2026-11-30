@@ -20,6 +20,7 @@ from typing import Any, Literal
 from drt._identifiers import new_run_id as new_correlation_id
 from drt.config.base import QueryTaggingConfig
 from drt.config.duration import parse_duration
+from drt.config.hooks import ensure_sync_hook_capabilities
 from drt.config.models import LookupConfig, SyncConfig
 from drt.config.profiles import ProfileConfigLike
 from drt.config.query_tags import build_query_tags, new_run_id, render_comment_header
@@ -509,6 +510,8 @@ def run_sync(
         Aggregated SyncResult across all batches, with ``run_id`` and
         ``sync_run_id`` stamped on it.
     """
+    if sync.sync.hooks is not None:
+        ensure_sync_hook_capabilities(sync, source_type=profile.type)
     if observer is None:
         observer = NullObserver()
     backfill = sync.sync.backfill

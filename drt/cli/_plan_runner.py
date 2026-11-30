@@ -48,12 +48,32 @@ class PlanContext:
     payload_records: list[dict[str, Any]] | None = None
 
 
-def sync_fingerprint(sync: SyncConfig, project_dir: Path = Path(".")) -> str:
-    """Hash of the sync file *and* the model SQL it references (#772's fingerprint)."""
+def sync_fingerprint(
+    sync: SyncConfig,
+    project_dir: Path = Path("."),
+    *,
+    project: Any | None = None,
+    plan_key: bytes | None = None,
+) -> str:
+    """Hash config without ever storing hook SQL in the plan artifact."""
     from drt.config.fingerprint import resolved_sync_fingerprint
+    from drt.config.hooks import configured_hook_phases, hook_config_digest
 
     from_files = resolved_sync_fingerprint(sync, project_dir)
-    return f"sha256:{from_files}" if from_files else config_hash(sync)
+    base = f"sha256:{from_files}" if from_files else config_hash(sync)
+    if project is None or plan_key is None:
+        return base
+    hook_digest = hook_config_digest(project, sync, key=plan_key)
+    if hook_digest is None:
+        return base
+    return hash_value(
+        {
+            "config": base,
+            "hook_digest": hook_digest,
+            "hook_phases": configured_hook_phases(project, sync),
+        },
+        plan_key,
+    )
 
 
 def load_plan_key(project_dir: Path = Path(".")) -> bytes:
@@ -185,6 +205,12 @@ def compute_plan(
             f"Sync name '{sync_name}' is defined more than once; sync names must be unique."
         )
     sync = matches[0]
+    from drt.config.hooks import ensure_hook_configuration
+
+    try:
+        ensure_hook_configuration(project, [sync], source_type=getattr(profile, "type", ""))
+    except ValueError as exc:
+        raise PlanCliError(str(exc)) from exc
 
     blocker = unsupported_reason(sync)
     state_bundle = build_state_bundle(project, project_dir)
@@ -255,7 +281,7 @@ def compute_plan(
         sync_mode=sync.sync.mode,
         match_policy=sync.sync.match_policy,
         destination=getattr(destination, "describe_safe", lambda: str(destination.type))(),
-        config_fingerprint=sync_fingerprint(sync, project_dir),
+        config_fingerprint=sync_fingerprint(sync, project_dir, project=project, plan_key=plan_key),
         environment_fingerprint=environment_fingerprint(sync, project_vars, profile, plan_key),
         plan_key=plan_key,
         drt_version=__version__,
@@ -326,6 +352,12 @@ def compute_plan_from_records(
             f"Sync name '{sync_name}' is defined more than once; sync names must be unique."
         )
     sync = matches[0]
+    from drt.config.hooks import ensure_hook_configuration
+
+    try:
+        ensure_hook_configuration(project, [sync], source_type=getattr(profile, "type", ""))
+    except ValueError as exc:
+        raise PlanCliError(str(exc)) from exc
     from drt.engine.contract import declared_destination_types
 
     sync.sync._source_column_types = declared_destination_types(
@@ -373,7 +405,7 @@ def compute_plan_from_records(
         sync_mode=sync.sync.mode,
         match_policy=sync.sync.match_policy,
         destination=getattr(destination, "describe_safe", lambda: str(destination.type))(),
-        config_fingerprint=sync_fingerprint(sync, project_dir),
+        config_fingerprint=sync_fingerprint(sync, project_dir, project=project, plan_key=plan_key),
         environment_fingerprint=environment_fingerprint(sync, project_vars, profile, plan_key),
         plan_key=plan_key,
         drt_version=__version__,
