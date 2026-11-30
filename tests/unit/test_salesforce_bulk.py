@@ -13,7 +13,17 @@ from drt.config.models import (
     SalesforceBulkDestinationConfig,
     SyncOptions,
 )
-from drt.destinations.salesforce_bulk import SalesforceBulkDestination
+from drt.destinations.base import MatchPolicyCapable
+from drt.destinations.salesforce_bulk import (
+    SalesforceBulkDestination,
+    _authenticate,
+    _build_external_id_query,
+    _job_id,
+    _partition_match_policy_records,
+    _record_query_match,
+    _soql_string_literal,
+    _soql_value_chunks,
+)
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -48,8 +58,35 @@ def _make_response(status_code: int, json_body: dict | None = None, text: str = 
     resp = MagicMock(spec=httpx.Response)
     resp.status_code = status_code
     resp.text = text
+    resp.headers = {}
     resp.json.return_value = json_body or {}
     return resp
+
+
+def _query_results(text: str, locator: str = "null") -> MagicMock:
+    response = _make_response(200, text=text)
+    response.headers = {"Sforce-Locator": locator}
+    return response
+
+
+def _completed_job(processed: int, failed: int = 0) -> MagicMock:
+    return _make_response(
+        200,
+        {
+            "state": "JobComplete",
+            "numberRecordsProcessed": processed,
+            "numberRecordsFailed": failed,
+        },
+    )
+
+
+def _match_options(policy: str) -> SyncOptions:
+    return SyncOptions(
+        batch_size=100,
+        match_policy=policy,
+        rate_limit=RateLimitConfig(requests_per_second=1000),
+        on_error="skip",
+    )
 
 
 def _set_sf_env(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -558,3 +595,498 @@ def test_status_poll_acquires_rate_limiter_per_check(
     assert result.success == 1
     resolve_limiter.assert_called_once()
     assert limiter.acquire.call_count == 2
+
+
+# ---------------------------------------------------------------------------
+# #757: match_policy preflight — Bulk Query then one narrowed ingest job
+# ---------------------------------------------------------------------------
+
+
+def test_salesforce_bulk_declares_match_policy_capability() -> None:
+    destination = SalesforceBulkDestination()
+
+    assert isinstance(destination, MatchPolicyCapable)
+    assert destination.supported_match_policies() == frozenset(
+        {"upsert", "update_only", "create_only"}
+    )
+
+
+@pytest.mark.parametrize(
+    ("policy", "query_rows", "expected_operation", "expected_csv", "expected_skipped"),
+    [
+        (
+            "update_only",
+            "Id,External_Id__c\n003,existing\n",
+            "update",
+            "External_Id__c,Name,Id\nexisting,Ada,003\n",
+            1,
+        ),
+        (
+            "create_only",
+            "Id,External_Id__c\n003,existing\n",
+            "insert",
+            "External_Id__c,Name\nmissing,Bea\n",
+            1,
+        ),
+    ],
+)
+def test_match_policy_partitions_rows_before_the_ingest_job(
+    monkeypatch: pytest.MonkeyPatch,
+    policy: str,
+    query_rows: str,
+    expected_operation: str,
+    expected_csv: str,
+    expected_skipped: int,
+) -> None:
+    _set_sf_env(monkeypatch)
+    destination = SalesforceBulkDestination()
+    destination.stage(
+        [
+            {"External_Id__c": "existing", "Name": "Ada"},
+            {"External_Id__c": "missing", "Name": "Bea"},
+        ],
+        _config(),
+        _match_options(policy),
+    )
+    client = MagicMock()
+    client.post.side_effect = [
+        _make_response(200, {"access_token": "tok123"}),
+        _make_response(200, {"id": "query001"}),
+        _make_response(200, {"id": "ingest001"}),
+    ]
+    client.get.side_effect = [
+        _completed_job(0),
+        _query_results(query_rows),
+        _completed_job(1),
+    ]
+    client.put.return_value = _make_response(201, {})
+    client.patch.return_value = _make_response(200, {})
+
+    with patch("httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = client
+        result = destination.finalize(_config(), _match_options(policy))
+
+    query_payload = client.post.call_args_list[1].kwargs["json"]
+    ingest_payload = client.post.call_args_list[2].kwargs["json"]
+    assert query_payload == {
+        "operation": "query",
+        "query": (
+            "SELECT Id, External_Id__c FROM Contact WHERE External_Id__c IN ('existing', 'missing')"
+        ),
+        "contentType": "CSV",
+    }
+    assert ingest_payload["operation"] == expected_operation
+    assert "externalIdFieldName" not in ingest_payload
+    assert client.put.call_args.kwargs["content"].decode("utf-8") == expected_csv
+    assert (result.rows_extracted, result.success, result.skipped, result.skipped_no_match) == (
+        2,
+        1,
+        expected_skipped,
+        expected_skipped,
+    )
+
+
+@pytest.mark.parametrize(
+    ("policy", "query_rows"),
+    [
+        ("update_only", "Id,External_Id__c\n"),
+        ("create_only", "Id,External_Id__c\n003,existing\n"),
+    ],
+)
+def test_match_policy_all_skips_does_not_create_an_ingest_job(
+    monkeypatch: pytest.MonkeyPatch, policy: str, query_rows: str
+) -> None:
+    _set_sf_env(monkeypatch)
+    destination = SalesforceBulkDestination()
+    destination.stage(
+        [{"External_Id__c": "existing", "Name": "Ada"}], _config(), _match_options(policy)
+    )
+    client = MagicMock()
+    client.post.side_effect = [
+        _make_response(200, {"access_token": "tok123"}),
+        _make_response(200, {"id": "query001"}),
+    ]
+    client.get.side_effect = [_completed_job(0), _query_results(query_rows)]
+
+    with patch("httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = client
+        result = destination.finalize(_config(), _match_options(policy))
+
+    assert result.rows_extracted == 1
+    assert result.success == 0
+    assert result.skipped == result.skipped_no_match == 1
+    assert client.post.call_count == 2  # auth + query; no ingest job
+    client.put.assert_not_called()
+    client.patch.assert_not_called()
+    assert destination._records == []
+
+
+def test_match_policy_reads_every_query_result_page_before_partitioning(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_sf_env(monkeypatch)
+    destination = SalesforceBulkDestination()
+    destination.stage(
+        [
+            {"External_Id__c": "first", "Name": "Ada"},
+            {"External_Id__c": "second", "Name": "Bea"},
+        ],
+        _config(),
+        _match_options("create_only"),
+    )
+    client = MagicMock()
+    client.post.side_effect = [
+        _make_response(200, {"access_token": "tok123"}),
+        _make_response(200, {"id": "query001"}),
+    ]
+    client.get.side_effect = [
+        _completed_job(0),
+        _query_results("Id,External_Id__c\n001,first\n", locator="next-page"),
+        _query_results("Id,External_Id__c\n002,second\n"),
+    ]
+
+    with patch("httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = client
+        result = destination.finalize(_config(), _match_options("create_only"))
+
+    assert result.skipped == result.skipped_no_match == 2
+    assert client.get.call_args_list[2].kwargs["params"] == {"locator": "next-page"}
+    client.put.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("query_response", "message"),
+    [
+        (
+            _query_results("Id,External_Id__c\n001,existing\n", locator=""),
+            "repeated a result locator",
+        ),
+        (_make_response(200, {"id": "query001"}), "omitted the Sforce-Locator"),
+    ],
+)
+def test_match_policy_refuses_incomplete_query_results(
+    monkeypatch: pytest.MonkeyPatch,
+    query_response: MagicMock,
+    message: str,
+) -> None:
+    _set_sf_env(monkeypatch)
+    destination = SalesforceBulkDestination()
+    destination.stage(
+        [{"External_Id__c": "existing", "Name": "Ada"}],
+        _config(),
+        _match_options("update_only"),
+    )
+    client = MagicMock()
+    client.post.side_effect = [
+        _make_response(200, {"access_token": "tok123"}),
+        _make_response(200, {"id": "query001"}),
+    ]
+    client.get.side_effect = [_completed_job(0), query_response, query_response]
+
+    with patch("httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = client
+        with pytest.raises(ValueError, match=message):
+            destination.finalize(_config(), _match_options("update_only"))
+
+    client.put.assert_not_called()
+
+
+def test_match_policy_rejects_query_job_creation_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_sf_env(monkeypatch)
+    destination = SalesforceBulkDestination()
+    destination.stage(
+        [{"External_Id__c": "existing", "Name": "Ada"}],
+        _config(),
+        _match_options("update_only"),
+    )
+    client = MagicMock()
+    client.post.side_effect = [
+        _make_response(200, {"access_token": "tok123"}),
+        _make_response(400, text="bad SOQL"),
+    ]
+
+    with patch("httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = client
+        with pytest.raises(RuntimeError, match="match-policy query job"):
+            destination.finalize(_config(), _match_options("update_only"))
+
+    client.get.assert_not_called()
+
+
+def test_match_policy_query_matches_case_variant_to_unambiguous_input(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_sf_env(monkeypatch)
+    destination = SalesforceBulkDestination()
+    destination.stage(
+        [{"External_Id__c": "customer-a", "Name": "Ada"}],
+        _config(),
+        _match_options("update_only"),
+    )
+    client = MagicMock()
+    client.post.side_effect = [
+        _make_response(200, {"access_token": "tok123"}),
+        _make_response(200, {"id": "query001"}),
+        _make_response(200, {"id": "ingest001"}),
+    ]
+    client.get.side_effect = [
+        _completed_job(0),
+        _query_results("Id,External_Id__c\n003,CUSTOMER-A\n"),
+        _completed_job(1),
+    ]
+    client.put.return_value = _make_response(201, {})
+    client.patch.return_value = _make_response(200, {})
+
+    with patch("httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = client
+        result = destination.finalize(_config(), _match_options("update_only"))
+
+    assert result.success == 1
+    assert client.put.call_args.kwargs["content"].decode("utf-8") == (
+        "External_Id__c,Name,Id\ncustomer-a,Ada,003\n"
+    )
+
+
+def test_match_policy_rejects_ambiguous_target_external_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_sf_env(monkeypatch)
+    destination = SalesforceBulkDestination()
+    destination.stage(
+        [{"External_Id__c": "duplicate", "Name": "Ada"}],
+        _config(),
+        _match_options("update_only"),
+    )
+    client = MagicMock()
+    client.post.side_effect = [
+        _make_response(200, {"access_token": "tok123"}),
+        _make_response(200, {"id": "query001"}),
+    ]
+    client.get.side_effect = [
+        _completed_job(0),
+        _query_results("Id,External_Id__c\n001,duplicate\n002,duplicate\n"),
+    ]
+
+    with patch("httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = client
+        with pytest.raises(ValueError, match="multiple records"):
+            destination.finalize(_config(), _match_options("update_only"))
+
+    client.put.assert_not_called()
+
+
+def test_match_policy_requires_upsert_operation_before_authentication() -> None:
+    destination = SalesforceBulkDestination()
+    config = _config().model_copy(update={"operation": "insert"})
+    destination.stage(
+        [{"External_Id__c": "new", "Name": "Ada"}], config, _match_options("create_only")
+    )
+
+    with patch("httpx.Client") as client_cls:
+        with pytest.raises(ValueError, match="operation: upsert"):
+            destination.finalize(config, _match_options("create_only"))
+
+    client_cls.assert_not_called()
+
+
+def test_create_only_requires_a_writable_custom_external_id_before_authentication() -> None:
+    destination = SalesforceBulkDestination()
+    config = _config().model_copy(update={"external_id_field": "Id"})
+    destination.stage([{"Id": "003x"}], config, _match_options("create_only"))
+
+    with patch("httpx.Client") as client_cls:
+        with pytest.raises(ValueError, match="writable custom external_id_field"):
+            destination.finalize(config, _match_options("create_only"))
+
+    client_cls.assert_not_called()
+
+
+def test_match_policy_rejects_missing_external_id_before_authentication() -> None:
+    destination = SalesforceBulkDestination()
+    destination.stage([{"Name": "Ada"}], _config(), _match_options("update_only"))
+
+    with patch("httpx.Client") as client_cls:
+        with pytest.raises(ValueError, match="non-empty 'External_Id__c'"):
+            destination.finalize(_config(), _match_options("update_only"))
+
+    client_cls.assert_not_called()
+
+
+def test_match_policy_rejects_case_ambiguous_external_ids_before_authentication() -> None:
+    destination = SalesforceBulkDestination()
+    destination.stage(
+        [
+            {"External_Id__c": "customer-a"},
+            {"External_Id__c": "CUSTOMER-A"},
+        ],
+        _config(),
+        _match_options("update_only"),
+    )
+
+    with patch("httpx.Client") as client_cls:
+        with pytest.raises(ValueError, match="differ only by case"):
+            destination.finalize(_config(), _match_options("update_only"))
+
+    client_cls.assert_not_called()
+
+
+def test_match_policy_escapes_soql_literals_and_chunks_by_rendered_length(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    values = ["one", "O'Reilly", r"path\\name"]
+    query = _build_external_id_query("Contact", "External_Id__c", ("O'Reilly", r"path\\name"))
+    assert query.endswith("IN ('O\\'Reilly', 'path\\\\\\\\name')")
+
+    one_value_limit = max(
+        len(_build_external_id_query("Contact", "External_Id__c", (value,))) for value in values
+    )
+    monkeypatch.setattr("drt.destinations.salesforce_bulk._MAX_SOQL_QUERY_CHARS", one_value_limit)
+    chunks = _soql_value_chunks(values, "Contact", "External_Id__c")
+
+    assert chunks == [("one",), ("O'Reilly",), (r"path\\name",)]
+    assert all(
+        len(_build_external_id_query("Contact", "External_Id__c", chunk)) <= one_value_limit
+        for chunk in chunks
+    )
+
+
+def test_match_policy_refuses_invalid_identifiers_and_unsafe_query_values() -> None:
+    destination = SalesforceBulkDestination()
+    invalid_config = _config().model_copy(update={"object_name": "Contact WHERE Name = 'x'"})
+    destination.stage(
+        [{"External_Id__c": "customer-a"}], invalid_config, _match_options("update_only")
+    )
+
+    with pytest.raises(ValueError, match="object_name must be a Salesforce API identifier"):
+        destination.finalize(invalid_config, _match_options("update_only"))
+
+    with pytest.raises(ValueError, match="control characters"):
+        _soql_string_literal("customer\n-a")
+
+
+def test_match_policy_refuses_an_external_id_that_cannot_fit_a_safe_query(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("drt.destinations.salesforce_bulk._MAX_SOQL_QUERY_CHARS", 10)
+
+    with pytest.raises(ValueError, match="too long"):
+        _soql_value_chunks(["customer-a"], "Contact", "External_Id__c")
+
+
+def test_match_policy_refuses_an_unexpected_or_ambiguous_query_result() -> None:
+    with pytest.raises(ValueError, match="cannot be matched"):
+        _record_query_match(
+            {},
+            {"customer-a"},
+            {"customer-a": ["customer-a"]},
+            {"Id": "003", "External_Id__c": "different"},
+            "External_Id__c",
+        )
+
+    with pytest.raises(ValueError, match="Unsupported Salesforce match policy"):
+        _partition_match_policy_records(
+            [{"External_Id__c": "customer-a"}],
+            "External_Id__c",
+            "unexpected",
+            {},
+        )
+
+
+@pytest.mark.parametrize(
+    ("job_status", "upload_status", "close_status", "message"),
+    [
+        (400, None, None, "Failed to create Salesforce job"),
+        (200, 400, None, "Failed to upload Salesforce CSV"),
+        (200, 201, 400, "Failed to close Salesforce job"),
+    ],
+)
+def test_ingest_job_rejects_failures_at_every_write_step(
+    job_status: int,
+    upload_status: int | None,
+    close_status: int | None,
+    message: str,
+) -> None:
+    destination = SalesforceBulkDestination()
+    client = MagicMock()
+    client.post.return_value = _make_response(job_status, {"id": "ingest001"})
+    if upload_status is not None:
+        client.put.return_value = _make_response(upload_status)
+    if close_status is not None:
+        client.patch.return_value = _make_response(close_status)
+
+    with pytest.raises(RuntimeError, match=message):
+        destination._run_ingest_job(
+            client,
+            "https://test.salesforce.com",
+            {"Authorization": "Bearer token"},
+            _config(),
+            [{"External_Id__c": "customer-a"}],
+            "insert",
+            RetryConfig(),
+            MagicMock(),
+        )
+
+
+def test_salesforce_helpers_fail_closed_for_malformed_api_responses(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_sf_env(monkeypatch)
+    auth_client = MagicMock()
+    auth_client.post.return_value = _make_response(401, text="unauthorized")
+    with pytest.raises(RuntimeError, match="Salesforce auth failed"):
+        _authenticate(auth_client, _config(), "https://test.salesforce.com")
+
+    auth_client.post.return_value = _make_response(200, {})
+    with pytest.raises(ValueError, match="missing access_token"):
+        _authenticate(auth_client, _config(), "https://test.salesforce.com")
+
+    with pytest.raises(ValueError, match="response is missing id"):
+        _job_id(_make_response(200, {}), "query")
+
+    with pytest.raises(ValueError, match="missing Id"):
+        _record_query_match(
+            {},
+            {"customer-a"},
+            {"customer-a": ["customer-a"]},
+            {"External_Id__c": "customer-a"},
+            "External_Id__c",
+        )
+
+
+def test_status_poll_rejects_timeout_and_non_object_status(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    config = _config().model_copy(update={"poll_timeout_seconds": 1})
+    client = MagicMock()
+
+    timeout_clock = iter([0.0, 1.0])
+    monkeypatch.setattr(
+        "drt.destinations.salesforce_bulk.time.monotonic", lambda: next(timeout_clock)
+    )
+    with pytest.raises(TimeoutError, match="query job did not complete within 1s"):
+        SalesforceBulkDestination._wait_for_job(
+            client,
+            "https://test.salesforce.com/query",
+            {},
+            config,
+            RetryConfig(),
+            MagicMock(),
+            "query",
+        )
+
+    bad_status = _make_response(200)
+    bad_status.json.return_value = []
+    client.get.return_value = bad_status
+    monkeypatch.setattr("drt.destinations.salesforce_bulk.time.monotonic", lambda: 0.0)
+    with pytest.raises(ValueError, match="status is not a JSON object"):
+        SalesforceBulkDestination._wait_for_job(
+            client,
+            "https://test.salesforce.com/query",
+            {},
+            config,
+            RetryConfig(),
+            MagicMock(),
+            "query",
+        )
