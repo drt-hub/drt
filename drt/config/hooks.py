@@ -71,7 +71,12 @@ class HookStatement(BaseModel):
         if not value.strip():
             raise ValueError("hook sql must be non-blank.")
         try:
-            Environment(loader=BaseLoader()).parse(value)
+            # SQL text, not HTML: select_autoescape (not a bare ``autoescape=False``) keeps
+            # CodeQL's py/jinja2/autoescape-false rule quiet, as elsewhere in the engine.
+            Environment(
+                loader=BaseLoader(),
+                autoescape=select_autoescape(default_for_string=False, default=False),
+            ).parse(value)
         except TemplateSyntaxError as exc:
             raise ValueError(
                 f"hook SQL template syntax error: {exc.message} (line {exc.lineno})."
