@@ -976,10 +976,10 @@ dry-run previews stay open).
 
 `run_results.json` (and `--output json`) entries for a backfill sync carry `backfill`
 (the plan summary) and `windows[]` (one object per attempted window with bounds, row
-counts, outcome and checkpoint state). A run that raises reports no window detail,
-because the CLI receives the exception rather than the result; the durable checkpoint
-remains the source of truth for progress. Window OTel spans, aggregate history/alert
-wording and dry-run previews are still open.
+counts, outcome and checkpoint state). A raised window carries the same sanitized
+bounds/count/status metadata on the exception so the CLI and MCP can serialize it;
+the durable checkpoint remains the source of truth for resume. Window OTel spans,
+aggregate history/alert wording and dry-run previews are still open.
 
 ## Amendment 2026-11-27 (slice 4 adversarial review)
 

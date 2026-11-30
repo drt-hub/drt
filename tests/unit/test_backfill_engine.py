@@ -1167,6 +1167,47 @@ def test_dry_run_plans_windows_without_query_write_or_checkpoint(tmp_path: Path)
     assert history.entries == []
 
 
+def test_dry_run_refuses_destination_without_backfill_capability_without_queries(
+    tmp_path: Path,
+) -> None:
+    class QueryCountingDestination:
+        def __init__(self) -> None:
+            self.load_calls = 0
+            self.validation_calls = 0
+
+        def load(
+            self,
+            records: list[dict[str, Any]],
+            config: DestinationConfig,
+            sync_options: SyncOptions,
+        ) -> SyncResult:
+            self.load_calls += 1
+            return SyncResult(success=len(records))
+
+        def validate_backfill_target(self, config: DestinationConfig) -> None:
+            self.validation_calls += 1
+
+    source = WindowSource([{"cursor": 1}])
+    destination = QueryCountingDestination()
+    state = MemoryState()
+
+    with pytest.raises(ValueError, match="WindowedBackfillCapable"):
+        run_sync(
+            _sync(end=6),
+            source,
+            destination,
+            _profile(),
+            tmp_path,
+            dry_run=True,
+            observer=_observer(state),
+        )
+
+    assert source.extract_calls == 0
+    assert source.windows == []
+    assert destination.load_calls == 0
+    assert destination.validation_calls == 0
+
+
 def test_numeric_dry_run_without_explicit_ceiling_is_refused_source_query_free(
     tmp_path: Path,
 ) -> None:

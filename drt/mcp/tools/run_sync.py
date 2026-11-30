@@ -10,6 +10,8 @@ lookup happens fresh on every call.
 
 from __future__ import annotations
 
+import time
+from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -153,6 +155,8 @@ def run_sync(
     observers: list[Any] = [checkpoint_observer]
     if sync.sync.dlq is not None and sync.sync.dlq.enabled:
         observers.append(DlqObserver(bundle.dlq, max_records=sync.sync.dlq.max_records))
+    started_at = datetime.now(timezone.utc).isoformat()
+    t0 = time.monotonic()
     try:
         result = engine_run_sync(
             sync,
@@ -165,6 +169,8 @@ def run_sync(
             observer=CompositeObserver(observers, checkpoint_observer=checkpoint_observer),
             watermark_storage=watermark_storage,
             cursor_value_override=(cursor_value if sync.sync.mode == "incremental" else None),
+            history_manager=bundle.history if project.history.enabled else None,
+            history_retention_days=project.history.retention_days,
             compute_diff=compute_diff,
             diff_limit=diff_limit,
             extract_limit=limit,
@@ -181,17 +187,23 @@ def run_sync(
         )
     except Exception as exc:
         from drt.engine.guards import GuardTripped, guards_outcome_of
+        from drt.engine.sync import backfill_failure_metadata
 
-        if not isinstance(exc, GuardTripped):
+        failure_metadata = backfill_failure_metadata(exc)
+        if not isinstance(exc, GuardTripped) and failure_metadata is None:
             raise
-        return {
+        failure_response: dict[str, Any] = {
             "sync_name": sync_name,
             "dry_run": dry_run,
             "success": 0,
             "failed": 1,
             "errors": [str(exc)],
-            "guards": guards_outcome_of(exc),
         }
+        if isinstance(exc, GuardTripped):
+            failure_response["guards"] = guards_outcome_of(exc)
+        if failure_metadata is not None:
+            failure_response.update(failure_metadata)
+        return failure_response
 
     response: dict[str, Any] = {
         "sync_name": sync_name,
@@ -210,6 +222,19 @@ def run_sync(
     if result.backfill is not None:
         response["backfill"] = dict(result.backfill)
         response["windows"] = [dict(window) for window in result.windows]
+    from drt.alerts import complete_degraded_alerts
+
+    conditions_tripped = complete_degraded_alerts(
+        sync_name=sync.name,
+        alerts=sync.alerts,
+        result=result,
+        dlq_store=bundle.dlq,
+        duration_s=round(time.monotonic() - t0, 2),
+        started_at=started_at,
+        dry_run=dry_run,
+    )
+    if conditions_tripped:
+        response["conditions_tripped"] = conditions_tripped
     if force_guards:
         response["approved_by"] = approver
     diff_value = getattr(result, "diff", None)

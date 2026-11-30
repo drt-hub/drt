@@ -118,7 +118,9 @@ unsupported until their implementation opts in and proves the same contract.
 
 Unknown built-ins and newly installed plugins are excluded by default. The
 runtime refusal names the destination type, its reason, and the declared
-support list.
+support list. Dry-run preview performs this structural, non-I/O capability
+check too, but does not run connector-specific target validation that would
+query the destination.
 
 Every extracted row must also produce a non-NULL value for every configured
 `destination.upsert_key` column after field mappings, computed fields, and
@@ -257,6 +259,14 @@ A backfill run adds two keys to its entry in `target/drt/run_results.json`, to
   `rows_extracted`, `rows_synced`/`rows_failed`/`rows_skipped`, `status`
   (`success`/`failed`), `checkpoint` (`written`, `not_written` or `failed`) and
   `duration_seconds`.
+
+If a destination raises while a window is running, the CLI JSON,
+`run_results.json`, and MCP response retain the same completed and failed window
+records plus `sync_run_id` and aggregate processed counts. This failure metadata
+is restricted to bounds, counts, status and checkpoint state; it never includes
+row data or connector error text. MCP uses the configured history backend and
+retention just like `drt run`, and both entry points evaluate `on_degraded` once
+against the aggregate result rather than once per window.
 
 Both carry counts and bounds only, never row data or error text. History stores one
 aggregate entry per CLI execution with the same `backfill` summary; it never stores

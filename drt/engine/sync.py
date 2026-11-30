@@ -105,6 +105,63 @@ from drt.state.watermark import WatermarkStorage
 
 _INT_CURSOR_PATTERN = re.compile(r"-?\d+")
 
+_BACKFILL_FAILURE_SUMMARY_FIELDS = (
+    "requested_start",
+    "effective_start",
+    "ceiling",
+    "window",
+    "windows_planned",
+    "windows_completed",
+    "failed_window",
+    "failed_window_bounds",
+    "final_checkpoint",
+    "ledger_bypassed",
+)
+_BACKFILL_FAILURE_WINDOW_FIELDS = (
+    "index",
+    "low",
+    "high",
+    "rows_extracted",
+    "rows_synced",
+    "rows_failed",
+    "rows_skipped",
+    "status",
+    "checkpoint",
+    "duration_seconds",
+)
+
+
+def _attach_backfill_failure_metadata(exc: BaseException, result: SyncResult) -> None:
+    """Carry only bounds, counts, status, and correlation through a raise."""
+    if result.backfill is None:
+        return
+    metadata: dict[str, Any] = {
+        "sync_run_id": result.sync_run_id,
+        "rows_extracted": result.rows_extracted,
+        "rows_synced": result.success,
+        "rows_failed": result.failed,
+        "rows_skipped": result.skipped,
+        "backfill": {
+            key: result.backfill[key]
+            for key in _BACKFILL_FAILURE_SUMMARY_FIELDS
+            if key in result.backfill
+        },
+        "windows": [
+            {key: window[key] for key in _BACKFILL_FAILURE_WINDOW_FIELDS if key in window}
+            for window in result.windows
+        ],
+    }
+    try:
+        setattr(exc, "_drt_backfill_failure", metadata)
+    except Exception:  # noqa: BLE001 — metadata must never replace the original failure
+        pass
+
+
+def backfill_failure_metadata(exc: BaseException) -> dict[str, Any] | None:
+    """Return sanitized structured metadata attached to a raised backfill."""
+    metadata = getattr(exc, "_drt_backfill_failure", None)
+    return metadata if isinstance(metadata, dict) else None
+
 
 def _apply_watermark_lag(value: str, lag: str | int) -> str:
     """Return ``value`` shifted back by ``lag`` for the extraction predicate (#759).
@@ -555,8 +612,8 @@ def run_sync(
                 "sync.backfill requires one designated checkpoint-capable observer; "
                 "compose StatePersistingObserver with CompositeObserver before extraction."
             )
+        ensure_windowed_backfill_destination(destination, sync.destination)
         if not dry_run:
-            ensure_windowed_backfill_destination(destination, sync.destination)
             validate_backfill_target = getattr(destination, "validate_backfill_target", None)
             if callable(validate_backfill_target):
                 validate_backfill_target(sync.destination)
@@ -688,6 +745,8 @@ def run_sync(
                 )
             except BaseException as exc:
                 raised = exc
+                if backfill is not None:
+                    _attach_backfill_failure_metadata(exc, total_result)
                 run_span.record_exception(exc)
                 run_span.set_status(build_status(ok=False, description=str(exc)))
                 raise

@@ -1361,6 +1361,7 @@ async def test_run_sync_forwards_the_range_to_the_engine(
 
     class _Bundle:
         state = object()
+        history = object()
         dlq = object()
         ledger = None
         audit_trail = None
@@ -1389,6 +1390,182 @@ async def test_run_sync_forwards_the_range_to_the_engine(
     assert seen["allow_backfill_execution"] is True
     assert result["backfill"]["ledger_bypassed"] is True
     assert result["windows"] == [{"low": 3, "high": 6}]
+
+
+@pytest.mark.asyncio
+async def test_run_sync_real_engine_writes_one_aggregate_history_and_one_degraded_alert(
+    project_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+    from unittest.mock import MagicMock
+
+    import yaml
+
+    from drt.config.credentials import SQLiteProfile
+    from drt.config.models import DestinationConfig, SyncOptions
+    from drt.config.parser import load_project
+    from drt.destinations.base import SyncResult
+    from drt.state.factory import build_state_bundle
+    from drt.state.history import LocalHistoryManager
+
+    database = project_dir / "events.sqlite"
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE events (id INTEGER PRIMARY KEY)")
+        connection.executemany("INSERT INTO events VALUES (?)", [(value,) for value in range(20)])
+    (project_dir / "drt_project.yml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "test-project",
+                "profile": "default",
+                "history": {"retention_days": 17},
+            }
+        )
+    )
+    (project_dir / "syncs" / "backfill.yml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "backfill",
+                "model": "SELECT id FROM events",
+                "alerts": {
+                    "on_degraded": {
+                        "channels": [{"type": "webhook", "url": "https://example.test"}],
+                        "conditions": {"rows_extracted": {"gt": 0}},
+                    }
+                },
+                "sync": {
+                    "mode": "incremental",
+                    "cursor_field": "id",
+                    "backfill": {"window": 10, "start": 0, "end": 20},
+                },
+                "destination": {
+                    "type": "postgres",
+                    "host": "localhost",
+                    "dbname": "test",
+                    "table": "events",
+                    "upsert_key": ["id"],
+                },
+            }
+        )
+    )
+
+    class SuccessfulDestination:
+        @classmethod
+        def backfill_unsupported_reason(cls, config: DestinationConfig) -> str | None:
+            return None
+
+        def load(
+            self,
+            records: list[dict[str, Any]],
+            config: DestinationConfig,
+            sync_options: SyncOptions,
+        ) -> SyncResult:
+            return SyncResult(success=len(records))
+
+    send = MagicMock()
+    prune_calls: list[tuple[str, int]] = []
+    real_prune = LocalHistoryManager.prune
+
+    def record_prune(self: LocalHistoryManager, sync_name: str, retention_days: int) -> int:
+        prune_calls.append((sync_name, retention_days))
+        return real_prune(self, sync_name, retention_days)
+
+    monkeypatch.setattr(
+        "drt.config.credentials.load_profile",
+        lambda _name: SQLiteProfile(type="sqlite", database=str(database)),
+    )
+    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: SuccessfulDestination())
+    monkeypatch.setattr("drt.alerts.dispatcher.send_webhook_alert", send)
+    monkeypatch.setattr(LocalHistoryManager, "prune", record_prune)
+
+    response = await call(create_server(project_dir), "drt_run_sync", sync_name="backfill")
+
+    history = build_state_bundle(load_project(project_dir), project_dir).history.read("backfill")
+    assert response["success"] == 20
+    assert len(response["windows"]) == 2
+    assert [item["metric"] for item in response["conditions_tripped"]] == ["rows_extracted"]
+    assert len(history) == 1
+    assert history[0].backfill is not None
+    assert history[0].backfill["windows_completed"] == 2
+    assert prune_calls == [("backfill", 17)]
+    send.assert_called_once()
+
+
+@pytest.mark.asyncio
+async def test_run_sync_real_engine_failure_returns_sanitized_window_metadata(
+    project_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import sqlite3
+
+    import yaml
+
+    from drt.config.credentials import SQLiteProfile
+    from drt.config.models import DestinationConfig, SyncOptions
+    from drt.destinations.base import SyncResult
+
+    database = project_dir / "events.sqlite"
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, payload TEXT)")
+        connection.executemany(
+            "INSERT INTO events VALUES (?, ?)",
+            [(value, f"row-secret-{value}") for value in range(4)],
+        )
+    (project_dir / "syncs" / "backfill.yml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "backfill",
+                "model": "SELECT id, payload FROM events",
+                "sync": {
+                    "mode": "incremental",
+                    "cursor_field": "id",
+                    "backfill": {"window": 2, "start": 0, "end": 4},
+                },
+                "destination": {
+                    "type": "postgres",
+                    "host": "localhost",
+                    "dbname": "test",
+                    "table": "events",
+                    "upsert_key": ["id"],
+                },
+            }
+        )
+    )
+
+    class ExplodingDestination:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        @classmethod
+        def backfill_unsupported_reason(cls, config: DestinationConfig) -> str | None:
+            return None
+
+        def load(
+            self,
+            records: list[dict[str, Any]],
+            config: DestinationConfig,
+            sync_options: SyncOptions,
+        ) -> SyncResult:
+            self.calls += 1
+            if self.calls == 2:
+                raise RuntimeError("destination unavailable")
+            return SyncResult(success=len(records))
+
+    destination = ExplodingDestination()
+    monkeypatch.setattr(
+        "drt.config.credentials.load_profile",
+        lambda _name: SQLiteProfile(type="sqlite", database=str(database)),
+    )
+    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: destination)
+
+    response = await call(create_server(project_dir), "drt_run_sync", sync_name="backfill")
+
+    assert response["failed"] == 1
+    assert response["sync_run_id"]
+    assert response["rows_extracted"] == 4
+    assert response["rows_synced"] == 2
+    assert response["backfill"]["failed_window_bounds"] == {"low": 2, "high": 4}
+    assert [window["status"] for window in response["windows"]] == ["success", "failed"]
+    assert all("error" not in window for window in response["windows"])
+    assert "row-secret" not in repr(response["backfill"]) + repr(response["windows"])
 
 
 @pytest.mark.asyncio
