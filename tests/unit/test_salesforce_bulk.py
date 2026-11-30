@@ -6,6 +6,7 @@ from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
+from pytest_httpserver import HTTPServer
 
 from drt.config.models import (
     RateLimitConfig,
@@ -683,6 +684,81 @@ def test_match_policy_partitions_rows_before_the_ingest_job(
         1,
         expected_skipped,
         expected_skipped,
+    )
+
+
+def test_update_only_bulk_query_and_ingest_lifecycle_uses_real_http(
+    httpserver: HTTPServer,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Exercise the policy flow through HTTP rather than a mocked client."""
+    _set_sf_env(monkeypatch)
+    query = "SELECT Id, External_Id__c FROM Contact WHERE External_Id__c IN ('existing', 'missing')"
+    base_url = httpserver.url_for("").rstrip("/")
+
+    httpserver.expect_ordered_request("/services/oauth2/token", method="POST").respond_with_json(
+        {"access_token": "tok123"}
+    )
+    httpserver.expect_ordered_request(
+        "/services/data/v58.0/jobs/query",
+        method="POST",
+        json={"operation": "query", "query": query, "contentType": "CSV"},
+    ).respond_with_json({"id": "query001"})
+    httpserver.expect_ordered_request(
+        "/services/data/v58.0/jobs/query/query001", method="GET"
+    ).respond_with_json({"state": "JobComplete"})
+    httpserver.expect_ordered_request(
+        "/services/data/v58.0/jobs/query/query001/results", method="GET"
+    ).respond_with_data(
+        "Id,External_Id__c\n003,existing\n",
+        headers={"Sforce-Locator": "null"},
+        content_type="text/csv",
+    )
+    httpserver.expect_ordered_request(
+        "/services/data/v58.0/jobs/ingest",
+        method="POST",
+        json={
+            "object": "Contact",
+            "operation": "update",
+            "contentType": "CSV",
+            "lineEnding": "LF",
+        },
+    ).respond_with_json({"id": "ingest001"})
+    httpserver.expect_ordered_request(
+        "/services/data/v58.0/jobs/ingest/ingest001/batches",
+        method="PUT",
+        data="External_Id__c,Name,Id\nexisting,Ada,003\n",
+    ).respond_with_data(status=201)
+    httpserver.expect_ordered_request(
+        "/services/data/v58.0/jobs/ingest/ingest001",
+        method="PATCH",
+        json={"state": "UploadComplete"},
+    ).respond_with_json({})
+    httpserver.expect_ordered_request(
+        "/services/data/v58.0/jobs/ingest/ingest001", method="GET"
+    ).respond_with_json(
+        {"state": "JobComplete", "numberRecordsProcessed": 1, "numberRecordsFailed": 0}
+    )
+
+    destination = SalesforceBulkDestination()
+    config = _config(base_url)
+    options = _match_options("update_only")
+    destination.stage(
+        [
+            {"External_Id__c": "existing", "Name": "Ada"},
+            {"External_Id__c": "missing", "Name": "Bea"},
+        ],
+        config,
+        options,
+    )
+
+    result = destination.finalize(config, options)
+
+    assert (result.rows_extracted, result.success, result.skipped, result.skipped_no_match) == (
+        2,
+        1,
+        1,
+        1,
     )
 
 
