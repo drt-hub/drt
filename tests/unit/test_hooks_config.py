@@ -14,9 +14,13 @@ from drt.config.hooks import (
     DESTINATION_HOOK_TYPES,
     SOURCE_HOOK_TYPES,
     HookStatement,
+    SyncHooksConfig,
     configured_hook_phases,
+    ensure_hook_configuration,
     hook_config_digest,
+    hook_template_context,
     hook_validation_errors,
+    project_hook_validation_errors,
     render_hook_sql,
 )
 from drt.config.models import ProjectConfig, SyncConfig
@@ -123,6 +127,87 @@ def test_strict_phase_context_and_trusted_vars() -> None:
             run_id="run-1",
             rows_synced=0,
             status="running",
+        )
+
+
+def test_hook_vars_use_defaults_and_missing_vars_name_the_phase_and_remedy() -> None:
+    statement = HookStatement(sql='SELECT \'{{ var("optional", "fallback") }}\'')
+
+    assert (
+        render_hook_sql(
+            statement,
+            "on_run_start",
+            run_id="run-1",
+            rows_synced=0,
+            status="running",
+        )
+        == "SELECT 'fallback'"
+    )
+
+    with pytest.raises(ValueError) as exc_info:
+        render_hook_sql(
+            HookStatement(sql="SELECT '{{ var(\"required\") }}'"),
+            "on_run_end",
+            run_id="run-1",
+            rows_synced=0,
+            status="success",
+        )
+
+    assert str(exc_info.value) == (
+        "on_run_end hook template error: Undefined hook var 'required' and no default given. "
+        "Define it under `vars:` in drt_project.yml, set DRT_VAR_REQUIRED=<value>, or supply "
+        "a default: {{ var('required', 'fallback') }}. Invocation vars are not available to "
+        "hooks."
+    )
+
+
+@pytest.mark.parametrize(
+    ("phase", "status", "expected"),
+    [
+        (
+            "pre_extract",
+            "success",
+            "hook phase 'pre_extract' requires status in {running}, got 'success'.",
+        ),
+        (
+            "on_run_end",
+            "running",
+            "hook phase 'on_run_end' requires status in {failed, interrupted, partial, success}, "
+            "got 'running'.",
+        ),
+    ],
+)
+def test_hook_context_rejects_statuses_invalid_for_the_named_phase(
+    phase: str, status: str, expected: str
+) -> None:
+    with pytest.raises(ValueError) as exc_info:
+        hook_template_context(  # type: ignore[arg-type]
+            phase,
+            run_id="run-1",
+            rows_synced=0,
+            status=status,  # type: ignore[arg-type]
+            sync_name="users",
+            sync_run_id="sync-1",
+        )
+
+    assert str(exc_info.value) == expected
+
+
+def test_hook_context_rejects_negative_rows_and_missing_sync_identity() -> None:
+    with pytest.raises(ValueError) as negative_rows:
+        hook_template_context("on_run_start", run_id="run-1", rows_synced=-1, status="running")
+    assert str(negative_rows.value) == "hook rows_synced must be non-negative."
+
+    for phase, status in (("pre_extract", "running"), ("post_load", "success")):
+        with pytest.raises(ValueError) as missing_identity:
+            hook_template_context(  # type: ignore[arg-type]
+                phase,
+                run_id="run-1",
+                rows_synced=0,
+                status=status,  # type: ignore[arg-type]
+            )
+        assert str(missing_identity.value) == (
+            f"hook phase '{phase}' requires sync_name and sync_run_id."
         )
 
 
@@ -234,6 +319,16 @@ def test_run_hook_validation_names_phase_and_source_connector() -> None:
     assert "iceberg" in message
 
 
+def test_run_end_hook_validation_names_phase_and_source_connector() -> None:
+    project = ProjectConfig.model_validate({"name": "demo", "on_run_end": [{"sql": "SELECT 1"}]})
+
+    errors = hook_validation_errors(project, [_sync()], source_type="rest_api")
+
+    assert errors == {
+        "drt_project": ["on_run_end hook is not supported for source connector 'rest_api'."]
+    }
+
+
 def test_destination_validation_names_phase_and_connector() -> None:
     sync = _sync(hooks={"post_load": [{"sql": "SELECT 1"}]})
     errors = hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="postgres")
@@ -293,6 +388,112 @@ def test_backfill_rejects_sync_and_project_hooks_naming_both_features() -> None:
     message = " ".join(hook_validation_errors(project, [backfill], source_type="postgres")["users"])
     assert "sync.backfill" in message
     assert "on_run_start" in message
+
+
+def test_hook_validation_defensively_rejects_backfill_with_sync_hooks() -> None:
+    sync = SyncConfig.model_validate(
+        {
+            "name": "users",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.test"},
+            "sync": {
+                "mode": "incremental",
+                "cursor_field": "id",
+                "backfill": {"window": 10, "start": 0},
+            },
+        }
+    )
+    sync.sync.hooks = SyncHooksConfig(pre_extract=[HookStatement(sql="SELECT 1")])
+
+    errors = hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="postgres")
+
+    assert errors["users"] == [
+        "sync.backfill cannot be combined with sync.hooks in hook v1; both features require "
+        "incompatible checkpoint ordering."
+    ]
+
+
+def test_hook_validation_returns_phase_indexed_template_errors() -> None:
+    project = ProjectConfig.model_validate(
+        {
+            "name": "demo",
+            "on_run_end": [{"sql": "SELECT '{{ var(\"project_missing\") }}'"}],
+        }
+    )
+    sync = _sync(hooks={"pre_extract": [{"sql": "SELECT '{{ var(\"sync_missing\") }}'"}]})
+
+    errors = hook_validation_errors(project, [sync], source_type="postgres")
+
+    assert errors["users"][0].startswith(
+        "sync.hooks.pre_extract[1]: pre_extract hook template error: Undefined hook var "
+        "'sync_missing'"
+    )
+    assert errors["drt_project"][0].startswith(
+        "on_run_end[1]: on_run_end hook template error: Undefined hook var 'project_missing'"
+    )
+
+
+def test_ensure_hook_configuration_raises_named_phase_and_connector_errors() -> None:
+    project = ProjectConfig.model_validate({"name": "demo", "on_run_start": [{"sql": "SELECT 1"}]})
+    sync = _sync(hooks={"post_load": [{"sql": "SELECT 1"}]})
+
+    with pytest.raises(ValueError) as exc_info:
+        ensure_hook_configuration(project, [sync], source_type="rest_api")
+
+    assert str(exc_info.value) == (
+        "Invalid hook configuration: drt_project: on_run_start hook is not supported for source "
+        "connector 'rest_api'.; users: sync.hooks.post_load is not supported for destination "
+        "connector 'rest_api'."
+    )
+
+
+def test_project_hook_validation_requires_project_for_sync_hooks(tmp_path: Path) -> None:
+    errors = project_hook_validation_errors(
+        tmp_path,
+        [_sync(hooks={"post_load": [{"sql": "SELECT 1"}]})],
+    )
+
+    assert errors == {
+        "drt_project": [
+            f"sync.hooks requires drt_project.yml: drt_project.yml not found in {tmp_path}. "
+            "Run `drt init` first."
+        ]
+    }
+
+
+def test_project_hook_validation_formats_project_schema_errors(tmp_path: Path) -> None:
+    (tmp_path / "drt_project.yml").write_text("name: demo\non_run_start: []\n")
+
+    errors = project_hook_validation_errors(tmp_path, [])
+
+    assert errors == {
+        "drt_project": ["on_run_start: List should have at least 1 item after validation, not 0"]
+    }
+
+
+def test_project_hook_validation_returns_project_value_errors(tmp_path: Path) -> None:
+    (tmp_path / "drt_project.yml").write_text(
+        "name: demo\non_run_start:\n  - sql: SELECT '${MISSING_HOOK_ENV}'\n"
+    )
+
+    errors = project_hook_validation_errors(tmp_path, [])
+
+    assert errors == {"drt_project": ["Environment variable ${MISSING_HOOK_ENV} is not set"]}
+
+
+def test_project_hook_validation_requires_configured_source_profile(tmp_path: Path) -> None:
+    (tmp_path / "drt_project.yml").write_text(
+        "name: demo\nprofile: missing\non_run_start:\n  - sql: SELECT 1\n"
+    )
+
+    errors = project_hook_validation_errors(tmp_path, [])
+
+    assert list(errors) == ["drt_project"]
+    assert len(errors["drt_project"]) == 1
+    assert errors["drt_project"][0].startswith(
+        "Hook capability validation requires the configured source profile:"
+    )
+    assert "missing" in errors["drt_project"][0]
 
 
 def test_hook_fingerprint_is_keyed_and_stores_no_sql() -> None:
@@ -388,6 +589,30 @@ sync:
     assert "rest_api" in cli.output
     assert "post_load" in " ".join(mcp["errors"]["users"])
     assert "rest_api" in " ".join(mcp["errors"]["users"])
+
+
+def test_mcp_validate_strict_promotes_project_hook_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.config.profiles import DuckDBProfile
+
+    monkeypatch.setattr(
+        "drt.config.credentials.load_profile",
+        lambda _name: DuckDBProfile(type="duckdb", database=":memory:"),
+    )
+    (tmp_path / "drt_project.yml").write_text(
+        "name: demo\non_run_start:\n  - sql: SELECT 'ghp_" + "D" * 24 + "'\n"
+    )
+    (tmp_path / "syncs").mkdir()
+    (tmp_path / "syncs" / "users.yml").write_text(
+        "name: users\nmodel: SELECT 1\ndestination: {type: rest_api, url: https://example.test}\n"
+    )
+
+    response = mcp_validate(McpContext(tmp_path), strict=True)
+
+    assert response["warnings"]["drt_project"] == response["errors"]["drt_project"]
+    assert "on_run_start.[0].sql" in response["errors"]["drt_project"][0]
+    assert "hardcoded secret" in response["errors"]["drt_project"][0]
 
 
 def test_docs_structurally_omit_hook_sql_even_with_full_labels(tmp_path: Path) -> None:

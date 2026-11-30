@@ -71,6 +71,104 @@ def test_validate_select_nonexistent_sync_exits_1(empty_project: Path) -> None:
     assert "No sync named 'nonexistent_sync' found." in result.output
 
 
+@pytest.mark.parametrize(
+    ("name", "token", "matches"),
+    [
+        ("broken_sync", "*", True),
+        ("broken_sync", "all", True),
+        ("broken_sync", "tag:finance", False),
+        ("broken_sync", "broken_*", True),
+        ("broken_sync", "other_*", False),
+    ],
+)
+def test_error_key_selector_matching_uses_only_bare_names_and_globs(
+    name: str, token: str, matches: bool
+) -> None:
+    from drt.cli.commands.validate import _fnmatch_token
+
+    assert _fnmatch_token(name, token) is matches
+
+
+def test_validate_selects_a_broken_sync_by_its_error_key(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    syncs_dir = tmp_path / "syncs"
+    syncs_dir.mkdir()
+    (syncs_dir / "broken.yml").write_text("name: broken\nmodel: SELECT 1\n")
+
+    result = runner.invoke(app, ["validate", "--select", "broken", "--output", "json"])
+
+    assert result.exit_code == 1
+    payload = json.loads(result.output)
+    assert [entry["name"] for entry in payload["results"]] == ["broken"]
+    assert payload["results"][0]["valid"] is False
+    assert any("destination" in message for message in payload["results"][0]["errors"])
+
+
+def test_validate_selection_keeps_project_hook_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "drt_project.yml").write_text("name: demo\non_run_start: []\n")
+    syncs_dir = tmp_path / "syncs"
+    syncs_dir.mkdir()
+    (syncs_dir / "selected.yml").write_text(
+        yaml.dump(
+            {
+                "name": "selected",
+                "model": "SELECT 1",
+                "destination": {"type": "rest_api", "url": "https://example.test"},
+            }
+        )
+    )
+
+    result = runner.invoke(app, ["validate", "--select", "selected", "--output", "json"])
+
+    assert result.exit_code == 1
+    payload = json.loads(result.output)
+    by_name = {entry["name"]: entry for entry in payload["results"]}
+    assert by_name["selected"]["valid"] is True
+    assert by_name["drt_project"]["valid"] is False
+    assert "on_run_start" in " ".join(by_name["drt_project"]["errors"])
+
+
+def test_validate_exclude_filters_broken_sync_error_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    syncs_dir = tmp_path / "syncs"
+    syncs_dir.mkdir()
+    for name in ("excluded_broken", "reported_broken"):
+        (syncs_dir / f"{name}.yml").write_text(f"name: {name}\nmodel: SELECT 1\n")
+
+    result = runner.invoke(
+        app,
+        [
+            "validate",
+            "--select",
+            "*",
+            "--exclude",
+            "excluded_*",
+            "--output",
+            "json",
+        ],
+    )
+
+    assert result.exit_code == 1
+    payload = json.loads(result.output)
+    assert [entry["name"] for entry in payload["results"]] == ["reported_broken"]
+
+
+def test_validate_reports_when_exclude_removes_every_non_state_selection(
+    project_with_sync: Path,
+) -> None:
+    result = runner.invoke(app, ["validate", "--select", "*", "--exclude", "*"])
+
+    assert result.exit_code == 1
+    assert "Selection matched no syncs (after --exclude)." in result.output
+
+
 def test_validate_emit_schema_text_mode_writes_files(project_with_sync: Path) -> None:
     """``--emit-schema`` (text mode) writes schemas under .drt/schemas/."""
     result = runner.invoke(app, ["validate", "--emit-schema"])
@@ -221,3 +319,94 @@ def test_validate_select_state_modified_still_reports_a_changed_broken_sync(
     assert "changed_broken" in by_name, payload
     assert by_name["changed_broken"]["valid"] is False
     assert "changed_valid" in by_name
+
+
+def test_validate_json_strict_promotes_warnings_and_includes_connection_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    syncs_dir = tmp_path / "syncs"
+    syncs_dir.mkdir()
+    (syncs_dir / "secret.yml").write_text(
+        yaml.dump(
+            {
+                "name": "secret",
+                "model": "SELECT 1",
+                "destination": {
+                    "type": "rest_api",
+                    "url": "https://example.test",
+                    "auth": {"type": "bearer", "token": "sk-" + "a" * 32},
+                },
+            }
+        )
+    )
+
+    result = runner.invoke(
+        app,
+        ["validate", "--output", "json", "--strict", "--check-connection"],
+    )
+
+    assert result.exit_code == 1
+    (entry,) = json.loads(result.output)["results"]
+    assert entry["name"] == "secret"
+    assert entry["valid"] is False
+    assert "hardcoded secret" in entry["errors"][0]
+    assert entry["connection_test"] == {"success": None, "error": None, "skipped": True}
+
+
+def test_validate_json_reports_parse_errors_with_their_secret_warning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    syncs_dir = tmp_path / "syncs"
+    syncs_dir.mkdir()
+    (syncs_dir / "broken.yml").write_text(
+        "name: broken\nmodel: SELECT 1\napi_key: sk-" + "b" * 32 + "\n"
+    )
+
+    result = runner.invoke(app, ["validate", "--output", "json"])
+
+    assert result.exit_code == 1
+    (entry,) = json.loads(result.output)["results"]
+    assert entry["name"] == "broken"
+    assert entry["valid"] is False
+    assert any("destination" in message for message in entry["errors"])
+    assert entry["warnings"][0]["path"] == "api_key"
+    assert "hardcoded secret" in entry["warnings"][0]["message"]
+
+
+def test_validate_reports_project_hook_secret_not_owned_by_a_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.config.profiles import DuckDBProfile
+
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "drt.config.credentials.load_profile",
+        lambda _name: DuckDBProfile(type="duckdb", database=":memory:"),
+    )
+    (tmp_path / "drt_project.yml").write_text(
+        "name: demo\non_run_start:\n  - sql: SELECT 'ghp_" + "C" * 24 + "'\n"
+    )
+    syncs_dir = tmp_path / "syncs"
+    syncs_dir.mkdir()
+    (syncs_dir / "selected.yml").write_text(
+        yaml.dump(
+            {
+                "name": "selected",
+                "model": "SELECT 1",
+                "destination": {"type": "rest_api", "url": "https://example.test"},
+            }
+        )
+    )
+
+    json_result = runner.invoke(app, ["validate", "--output", "json"])
+    text_result = runner.invoke(app, ["validate"])
+
+    assert json_result.exit_code == 0
+    by_name = {entry["name"]: entry for entry in json.loads(json_result.output)["results"]}
+    assert by_name["drt_project"]["valid"] is True
+    assert by_name["drt_project"]["warnings"][0]["path"] == "on_run_start.[0].sql"
+    assert text_result.exit_code == 0
+    assert "WARNING drt_project:" in text_result.output
+    assert "on_run_start.[0].sql" in text_result.output
