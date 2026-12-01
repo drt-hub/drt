@@ -66,6 +66,68 @@ class ConfigValidationError(ValueError):
     """Boundary-safe schema failure with expanded configuration omitted."""
 
 
+def _yaml_error_message(path: Path, exc: yaml.YAMLError) -> str:
+    """Return a content-free YAML diagnostic for a loader boundary.
+
+    PyYAML's exception string includes source snippets, including hook SQL.
+    Only the file name and parser-provided location are safe to expose.
+    """
+    message = f"{path.name}: invalid YAML"
+    mark = getattr(exc, "problem_mark", None)
+    if mark is not None:
+        message += f" at line {mark.line + 1}, column {mark.column + 1}"
+    return message
+
+
+def _expand_hook_env_vars(data: Any, *, prefix: str) -> Any:
+    """Expand hook ``${ENV}`` values without disclosing missing names."""
+    if not isinstance(data, dict):
+        return expand_env_vars(data)
+    expanded = dict(data)
+    for phase, statements in data.items():
+        if not isinstance(statements, list):
+            try:
+                expanded[phase] = expand_env_vars(statements)
+            except ValueError:
+                location = f"{prefix}.{phase}" if prefix else str(phase)
+                raise ValueError(
+                    f"{location}[1]: an environment variable referenced by the hook is not set"
+                ) from None
+            continue
+        expanded_statements = []
+        for index, statement in enumerate(statements, start=1):
+            try:
+                expanded_statements.append(expand_env_vars(statement))
+            except ValueError:
+                location = f"{prefix}.{phase}" if prefix else str(phase)
+                raise ValueError(
+                    f"{location}[{index}]: an environment variable referenced "
+                    "by the hook is not set"
+                ) from None
+        expanded[phase] = expanded_statements
+    return expanded
+
+
+def _expand_sync_env_vars(data: Any) -> Any:
+    """Expand sync YAML, applying content-free diagnostics inside hooks."""
+    if not isinstance(data, dict):
+        return expand_env_vars(data)
+    expanded = dict(data)
+    sync = data.get("sync")
+    if isinstance(sync, dict) and "hooks" in sync:
+        sync_without_hooks = {key: value for key, value in sync.items() if key != "hooks"}
+        expanded["sync"] = {
+            **expand_env_vars(sync_without_hooks),
+            "hooks": _expand_hook_env_vars(sync["hooks"], prefix="sync.hooks"),
+        }
+    for key, value in data.items():
+        if key != "sync":
+            expanded[key] = expand_env_vars(value)
+        elif not isinstance(sync, dict) or "hooks" not in sync:
+            expanded[key] = expand_env_vars(value)
+    return expanded
+
+
 def _manifest_path(project_dir: Path, manifest_path: Path | None) -> Path:
     if manifest_path is None:
         return project_dir / "target" / "manifest.json"
@@ -245,22 +307,18 @@ def load_project(project_dir: Path = Path(".")) -> ProjectConfig:
         raise FileNotFoundError(
             f"drt_project.yml not found in {project_dir}. Run `drt init` first."
         )
-    with config_path.open() as f:
-        data = yaml.safe_load(f)
+    try:
+        with config_path.open() as f:
+            data = yaml.safe_load(f)
+    except yaml.YAMLError as exc:
+        raise ConfigValidationError(_yaml_error_message(config_path, exc)) from None
     # Project hook fields share sync-hook trust semantics: ${ENV_VAR} is trusted
     # deployment configuration, while SQL Jinja remains untouched for the
     # strict phase-aware renderer. Existing project fields keep their behavior.
     if isinstance(data, dict):
         for phase in ("on_run_start", "on_run_end"):
-            statements = data.get(phase)
-            if isinstance(statements, list):
-                for statement in statements:
-                    if not isinstance(statement, dict):
-                        continue
-                    for field_name in ("sql", "timeout"):
-                        field_value = statement.get(field_name)
-                        if isinstance(field_value, str):
-                            statement[field_name] = _expand_env_vars_in_str(field_value)
+            if phase in data:
+                data[phase] = _expand_hook_env_vars({phase: data[phase]}, prefix="")[phase]
     try:
         project = ProjectConfig.model_validate(data)
     except ValidationError as exc:
@@ -341,9 +399,12 @@ def load_syncs(
     syncs = []
     manifest_cache: ManifestCache = {}
     for path in sorted(syncs_dir.glob("*.yml")):
-        with path.open() as f:
-            data = yaml.safe_load(f)
-        data = expand_env_vars(data)
+        try:
+            with path.open() as f:
+                data = yaml.safe_load(f)
+        except yaml.YAMLError as exc:
+            raise ConfigValidationError(_yaml_error_message(path, exc)) from None
+        data = _expand_sync_env_vars(data)
         data = expand_sync_vars(data, resolved)
         try:
             sync = SyncConfig.model_validate(data)
@@ -378,10 +439,10 @@ def load_syncs_safe(
     result = SyncLoadResult()
     manifest_cache: ManifestCache = {}
     for path in sorted(syncs_dir.glob("*.yml")):
-        with path.open() as f:
-            data = yaml.safe_load(f)
         try:
-            data = expand_env_vars(data)
+            with path.open() as f:
+                data = yaml.safe_load(f)
+            data = _expand_sync_env_vars(data)
             data = expand_sync_vars(data, resolved)
             # Check for deprecated keys before validation
             deprecations = _check_deprecated_keys(data)
@@ -400,6 +461,8 @@ def load_syncs_safe(
             if dbt_warning is not None:
                 result.warnings.setdefault(sync.name, []).append(dbt_warning)
             result.syncs.append(sync)
+        except yaml.YAMLError as exc:
+            result.errors[path.stem] = [_yaml_error_message(path, exc)]
         except (ValidationError, ValueError) as e:
             if isinstance(e, ValidationError):
                 result.errors[path.stem] = _format_validation_errors(e)

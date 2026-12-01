@@ -613,7 +613,90 @@ def test_project_hook_validation_returns_project_value_errors(tmp_path: Path) ->
 
     errors = project_hook_validation_errors(tmp_path, [])
 
-    assert errors == {"drt_project": ["Environment variable ${MISSING_HOOK_ENV} is not set"]}
+    assert errors == {
+        "drt_project": [
+            "on_run_start[1]: an environment variable referenced by the hook is not set"
+        ]
+    }
+    assert "MISSING_HOOK_ENV" not in str(errors)
+
+
+@pytest.mark.parametrize("target", ["sync", "project"])
+def test_malformed_hook_yaml_is_content_free_at_cli_mcp_and_strict_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    credential = "ghp_" + "Y" * 24
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "syncs").mkdir()
+    project_yaml = "name: demo\nprofile: default\n"
+    sync_yaml = (
+        "name: users\nmodel: SELECT 1\ndestination: {type: rest_api, url: https://example.test}\n"
+    )
+    if target == "project":
+        project_yaml += f"on_run_start:\n  - sql: SELECT '{credential}'\n    broken: [\n"
+    else:
+        sync_yaml += (
+            "sync:\n"
+            "  hooks:\n"
+            "    pre_extract:\n"
+            f"      - sql: SELECT '{credential}'\n"
+            "        broken: [\n"
+        )
+    (tmp_path / "drt_project.yml").write_text(project_yaml)
+    (tmp_path / "syncs" / "users.yml").write_text(sync_yaml)
+
+    cli = CliRunner().invoke(app, ["validate", "--output", "json"])
+    mcp = mcp_validate(McpContext(tmp_path))
+    strict_loader = load_project if target == "project" else load_syncs
+    with pytest.raises(ValueError) as exc_info:
+        strict_loader(tmp_path)
+
+    combined = cli.output + json.dumps(mcp) + str(exc_info.value)
+    filename = "drt_project.yml" if target == "project" else "users.yml"
+    error_key = "drt_project" if target == "project" else "users"
+    assert cli.exit_code == 1
+    assert error_key in mcp["errors"]
+    assert filename in combined
+    assert "invalid YAML" in combined
+    assert "line" in combined and "column" in combined
+    assert credential not in combined
+    assert "sql: SELECT" not in combined
+    assert exc_info.value.__cause__ is None
+
+
+@pytest.mark.parametrize(
+    ("target", "expected_location"),
+    [("sync", "sync.hooks.pre_extract[1]"), ("project", "on_run_start[1]")],
+)
+def test_unset_credential_shaped_hook_env_is_redacted_in_cli_and_mcp(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+    expected_location: str,
+) -> None:
+    variable = "GHP_CREDENTIAL_SHAPED_HOOK_VARIABLE"
+    monkeypatch.delenv(variable, raising=False)
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "syncs").mkdir()
+    project_yaml = "name: demo\nprofile: default\n"
+    sync_yaml = (
+        "name: users\nmodel: SELECT 1\ndestination: {type: rest_api, url: https://example.test}\n"
+    )
+    if target == "project":
+        project_yaml += f"on_run_start:\n  - sql: SELECT '${{{variable}}}'\n"
+    else:
+        sync_yaml += f"sync:\n  hooks:\n    pre_extract:\n      - sql: SELECT '${{{variable}}}'\n"
+    (tmp_path / "drt_project.yml").write_text(project_yaml)
+    (tmp_path / "syncs" / "users.yml").write_text(sync_yaml)
+
+    cli = CliRunner().invoke(app, ["validate", "--output", "json"])
+    mcp = mcp_validate(McpContext(tmp_path))
+    combined = cli.output + json.dumps(mcp)
+
+    assert cli.exit_code == 1
+    assert expected_location in combined
+    assert "an environment variable referenced by the hook is not set" in combined
+    assert variable not in combined
 
 
 def test_offline_validation_skips_source_connector_checks_without_a_profile(

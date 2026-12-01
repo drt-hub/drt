@@ -33,8 +33,8 @@ def validate(
     """
     from drt.cli._selection import SelectionError, select_syncs
     from drt.cli.commands.validate import (
+        _filter_validation_errors,
         _find_ineffective_native_idempotency_keys,
-        _fnmatch_token,
         _group_secret_findings,
         _match_error_keys,
         _reject_unsafe_backfill_destinations,
@@ -44,6 +44,7 @@ def validate(
     from drt.config.secrets import find_hardcoded_secrets
 
     result = ctx.load_syncs_safe(manifest_path=manifest_path)
+    unparseable_names = set(result.errors)
     parseable_syncs = list(result.syncs)
     hook_errors = project_hook_validation_errors(ctx.project_dir, parseable_syncs)
     invalid_names: set[str] = set()
@@ -54,6 +55,7 @@ def validate(
     if backfill_errors:
         invalid_names.update(backfill_errors)
         result.errors.update(backfill_errors)
+    parseable_invalid_names = set(invalid_names)
 
     selected = parseable_syncs
     if select or exclude:
@@ -65,21 +67,15 @@ def validate(
                 return {"valid": [], "errors": {"selection": [str(exc)]}}
             selected = []
         selected_names = {sync.name for sync in selected}
-        error_names = {name for name in result.errors if name in selected_names}
-        error_names.update(
-            _match_error_keys(result.errors, select or []) if select else result.errors
+        result.errors = _filter_validation_errors(
+            result.errors,
+            unparseable_names=unparseable_names,
+            parseable_invalid_names=parseable_invalid_names,
+            selected_names=selected_names,
+            select=select,
+            exclude=exclude,
+            state_selector_active=False,
         )
-        if "drt_project" in result.errors:
-            error_names.add("drt_project")
-        for token in exclude or ():
-            error_names = {
-                name
-                for name in error_names
-                if name == "drt_project" or not _fnmatch_token(name, token)
-            }
-        result.errors = {
-            name: messages for name, messages in result.errors.items() if name in error_names
-        }
         result.warnings = {
             name: messages for name, messages in result.warnings.items() if name in selected_names
         }

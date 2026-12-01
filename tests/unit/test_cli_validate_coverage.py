@@ -197,6 +197,45 @@ def test_validate_selects_hook_invalid_syncs_by_parseable_metadata_with_mcp_pari
     assert "invalid" in mcp["errors"]
 
 
+@pytest.mark.parametrize("exclude", ["tag:finance", "destination:rest_api"])
+def test_validate_excludes_hook_invalid_sync_by_parseable_metadata_with_mcp_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, exclude: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "drt_project.yml").write_text("name: demo\nprofile: missing\n")
+    syncs_dir = tmp_path / "syncs"
+    syncs_dir.mkdir()
+    (syncs_dir / "valid.yml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "valid",
+                "model": "SELECT 1",
+                "tags": ["operations"],
+                "destination": {"type": "file", "path": "valid.jsonl"},
+            }
+        )
+    )
+    (syncs_dir / "invalid.yml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "invalid",
+                "model": "SELECT 1",
+                "tags": ["finance"],
+                "destination": {"type": "rest_api", "url": "https://example.test"},
+                "sync": {"hooks": {"pre_extract": [{"sql": "SELECT '{{ undocumented_name }}'"}]}},
+            }
+        )
+    )
+
+    cli = runner.invoke(app, ["validate", "--exclude", exclude, "--output", "json"])
+    mcp = mcp_validate(McpContext(tmp_path), exclude=[exclude])
+
+    assert cli.exit_code == 0, cli.output
+    assert [entry["name"] for entry in json.loads(cli.output)["results"]] == ["valid"]
+    assert mcp["valid"] == ["valid"]
+    assert "invalid" not in mcp["errors"]
+
+
 def test_project_errors_cannot_be_removed_by_sync_exclusion_with_mcp_parity(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -311,6 +350,43 @@ def test_validate_select_state_modified_no_changes_is_a_clean_noop(
     )
 
     assert result.exit_code == 0, result.output
+
+
+def test_validate_state_modified_omits_unchanged_hook_invalid_sync(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Hook-invalid syncs parsed successfully, so state selectors can safely
+    filter them by the same fingerprint membership as valid syncs."""
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "drt_project.yml").write_text("name: demo\nprofile: default\n")
+    syncs_dir = tmp_path / "syncs"
+    syncs_dir.mkdir()
+    (syncs_dir / "unchanged_invalid.yml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "unchanged_invalid",
+                "model": "SELECT 1",
+                "destination": {"type": "rest_api", "url": "https://example.test"},
+                "sync": {"hooks": {"pre_extract": [{"sql": "SELECT '{{ undocumented_name }}'"}]}},
+            }
+        )
+    )
+    baseline = write_state_baseline(tmp_path)
+
+    result = runner.invoke(
+        app,
+        [
+            "validate",
+            "--select",
+            "state:modified",
+            "--state",
+            str(baseline),
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert "No syncs changed relative to the baseline" in result.output
+    assert "unchanged_invalid" not in result.output
 
 
 def test_validate_select_state_modified_still_reports_a_changed_broken_sync(
