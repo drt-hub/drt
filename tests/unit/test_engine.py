@@ -602,6 +602,53 @@ class FakeStagedDestination:
         return SyncResult(success=len(self.staged))
 
 
+class SkippingStagedDestination(FakeStagedDestination):
+    """Staged destination whose final decision excludes known rows normally."""
+
+    def __init__(self, successful: int, skipped_no_match: int) -> None:
+        super().__init__(fail=False)
+        self._successful = successful
+        self._skipped_no_match = skipped_no_match
+
+    def finalize(self, config: DestinationConfig, sync_options: SyncOptions) -> SyncResult:
+        assert len(self.staged) == self._successful + self._skipped_no_match
+        return SyncResult(
+            success=self._successful,
+            skipped=self._skipped_no_match,
+            skipped_no_match=self._skipped_no_match,
+        )
+
+
+def test_staged_finalize_preserves_partial_match_policy_skips(tmp_path: Path) -> None:
+    result = run_sync(
+        _make_sync(),
+        FakeSource([{"id": 1}, {"id": 2}]),
+        SkippingStagedDestination(successful=1, skipped_no_match=1),
+        _make_profile(),
+        tmp_path,
+    )
+
+    assert (result.rows_extracted, result.success, result.skipped, result.skipped_no_match) == (
+        2,
+        1,
+        1,
+        1,
+    )
+
+
+def test_staged_finalize_preserves_all_match_policy_skips(tmp_path: Path) -> None:
+    result = run_sync(
+        _make_sync(),
+        FakeSource([{"id": 1}, {"id": 2}]),
+        SkippingStagedDestination(successful=0, skipped_no_match=2),
+        _make_profile(),
+        tmp_path,
+    )
+
+    assert (result.rows_extracted, result.success, result.failed, result.skipped) == (2, 0, 0, 2)
+    assert result.skipped_no_match == 2
+
+
 def test_incremental_staged_finalize_failure_reverts_cursor(tmp_path: Path) -> None:
     """Regression test (#1074, staged path — caught in Codex review on
     #1083): the staged extraction loop has no per-batch break (stage() has

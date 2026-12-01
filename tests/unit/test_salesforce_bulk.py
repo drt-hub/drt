@@ -19,11 +19,14 @@ from drt.destinations.salesforce_bulk import (
     SalesforceBulkDestination,
     _authenticate,
     _build_external_id_query,
+    _failed_result_batch_index,
     _job_id,
+    _normalize_salesforce_id,
     _partition_match_policy_records,
     _record_query_match,
     _soql_string_literal,
     _soql_value_chunks,
+    _SubmittedRecord,
 )
 
 # ---------------------------------------------------------------------------
@@ -224,7 +227,7 @@ def test_finalize_with_failed_records(monkeypatch: pytest.MonkeyPatch) -> None:
 
     dest.stage([{"id": "1", "name": "Alice"}, {"id": "2", "name": "Bad"}], config, options)
 
-    failed_csv = "sf__Id,sf__Error,Name\n001,FIELD_ERROR,Bad\n"
+    failed_csv = "sf__Id,sf__Error,id,name\n002,FIELD_ERROR,2,Bad\n"
 
     mock_client = MagicMock()
     mock_client.post.side_effect = [
@@ -254,7 +257,31 @@ def test_finalize_with_failed_records(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert result.failed == 1
     assert len(result.row_errors) == 1
+    assert result.row_errors[0].batch_index == 1
     assert result.row_errors[0].error_message == "FIELD_ERROR"
+
+
+def test_finalize_refuses_incomplete_failed_results(monkeypatch: pytest.MonkeyPatch) -> None:
+    _set_sf_env(monkeypatch)
+    destination = SalesforceBulkDestination()
+    config = _config()
+    destination.stage([{"id": "1", "name": "Bad"}], config, _sync_options())
+    client = MagicMock()
+    client.post.side_effect = [
+        _make_response(200, {"access_token": "tok123"}),
+        _make_response(200, {"id": "job001"}),
+    ]
+    client.put.return_value = _make_response(201, {})
+    client.patch.return_value = _make_response(200, {})
+    client.get.side_effect = [
+        _completed_job(1, failed=1),
+        _query_results("sf__Id,sf__Error,id,name\n"),
+    ]
+
+    with patch("httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = client
+        with pytest.raises(RuntimeError, match="failed-results response count"):
+            destination.finalize(config, _sync_options())
 
 
 # ---------------------------------------------------------------------------
@@ -762,6 +789,63 @@ def test_update_only_bulk_query_and_ingest_lifecycle_uses_real_http(
     )
 
 
+def test_match_policy_failed_result_keeps_the_full_staged_record_index(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_sf_env(monkeypatch)
+    destination = SalesforceBulkDestination()
+    destination.stage(
+        [
+            {"External_Id__c": "missing", "Name": "Not sent"},
+            {"External_Id__c": "existing", "Name": "Bad"},
+        ],
+        _config(),
+        _match_options("update_only"),
+    )
+    client = MagicMock()
+    client.post.side_effect = [
+        _make_response(200, {"access_token": "tok123"}),
+        _make_response(200, {"id": "query001"}),
+        _make_response(200, {"id": "ingest001"}),
+    ]
+    client.get.side_effect = [
+        _completed_job(0),
+        _query_results("Id,External_Id__c\n003,existing\n"),
+        _completed_job(1, failed=1),
+        _query_results(
+            "sf__Id,sf__Error,External_Id__c,Name,Id\n003,FIELD_ERROR,existing,Bad,003\n"
+        ),
+    ]
+    client.put.return_value = _make_response(201, {})
+    client.patch.return_value = _make_response(200, {})
+
+    with patch("httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = client
+        result = destination.finalize(_config(), _match_options("update_only"))
+
+    assert result.failed == 1
+    assert result.skipped == result.skipped_no_match == 1
+    assert result.row_errors[0].batch_index == 1
+
+
+def test_failed_result_refuses_ambiguous_record_attribution() -> None:
+    submitted = [
+        _SubmittedRecord(2, {"External_Id__c": "duplicate", "Name": "Ada"}),
+        _SubmittedRecord(5, {"External_Id__c": "duplicate", "Name": "Ada"}),
+    ]
+
+    with pytest.raises(RuntimeError, match="cannot be unambiguously attributed"):
+        _failed_result_batch_index(
+            {
+                "sf__Id": "003",
+                "sf__Error": "FIELD_ERROR",
+                "External_Id__c": "duplicate",
+                "Name": "Ada",
+            },
+            submitted,
+        )
+
+
 @pytest.mark.parametrize(
     ("policy", "query_rows"),
     [
@@ -925,6 +1009,72 @@ def test_match_policy_query_matches_case_variant_to_unambiguous_input(
     )
 
 
+def test_update_only_normalizes_15_and_18_character_salesforce_ids(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_sf_env(monkeypatch)
+    identifier_15 = "001000000000001"
+    identifier_18 = _normalize_salesforce_id(identifier_15)
+    config = _config().model_copy(update={"external_id_field": "Id"})
+    destination = SalesforceBulkDestination()
+    destination.stage([{"Id": identifier_15, "Name": "Ada"}], config, _match_options("update_only"))
+    client = MagicMock()
+    client.post.side_effect = [
+        _make_response(200, {"access_token": "tok123"}),
+        _make_response(200, {"id": "query001"}),
+        _make_response(200, {"id": "ingest001"}),
+    ]
+    client.get.side_effect = [
+        _completed_job(0),
+        _query_results(f"Id\n{identifier_18}\n"),
+        _completed_job(1),
+    ]
+    client.put.return_value = _make_response(201, {})
+    client.patch.return_value = _make_response(200, {})
+
+    with patch("httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = client
+        result = destination.finalize(config, _match_options("update_only"))
+
+    assert result.success == 1
+    assert identifier_18 in client.post.call_args_list[1].kwargs["json"]["query"]
+    assert client.put.call_args.kwargs["content"].decode("utf-8") == (
+        f"Id,Name\n{identifier_18},Ada\n"
+    )
+
+
+def test_native_salesforce_id_aliases_are_rejected_before_authentication() -> None:
+    identifier_15 = "001000000000001"
+    config = _config().model_copy(update={"external_id_field": "Id"})
+    destination = SalesforceBulkDestination()
+    destination.stage(
+        [
+            {"Id": identifier_15},
+            {"Id": _normalize_salesforce_id(identifier_15)},
+        ],
+        config,
+        _match_options("update_only"),
+    )
+
+    with patch("httpx.Client") as client_cls:
+        with pytest.raises(ValueError, match="same Salesforce Id"):
+            destination.finalize(config, _match_options("update_only"))
+
+    client_cls.assert_not_called()
+
+
+def test_native_salesforce_id_normalization_validates_and_restores_case() -> None:
+    mixed_case_15 = "001A00000000001"
+    mixed_case_18 = _normalize_salesforce_id(mixed_case_15)
+
+    assert _normalize_salesforce_id(mixed_case_18.lower()) == mixed_case_18
+
+    with pytest.raises(ValueError, match="15 or 18 alphanumeric"):
+        _normalize_salesforce_id("not-an-id")
+    with pytest.raises(ValueError, match="invalid checksum suffix"):
+        _normalize_salesforce_id(mixed_case_15 + "666")
+
+
 def test_match_policy_rejects_ambiguous_target_external_ids(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -1028,6 +1178,16 @@ def test_match_policy_escapes_soql_literals_and_chunks_by_rendered_length(
     )
 
 
+def test_match_policy_soql_chunk_boundary_counts_the_full_separator() -> None:
+    values = [f"{index:04x}" for index in range(2_562)]
+    chunks = _soql_value_chunks(values, "Contact", "External_Id__c")
+    rendered = [_build_external_id_query("Contact", "External_Id__c", chunk) for chunk in chunks]
+
+    assert len(chunks) == 2
+    assert [value for chunk in chunks for value in chunk] == values
+    assert all(len(query) <= 18_000 for query in rendered)
+
+
 def test_match_policy_refuses_invalid_identifiers_and_unsafe_query_values() -> None:
     destination = SalesforceBulkDestination()
     invalid_config = _config().model_copy(update={"object_name": "Contact WHERE Name = 'x'"})
@@ -1098,7 +1258,7 @@ def test_ingest_job_rejects_failures_at_every_write_step(
             "https://test.salesforce.com",
             {"Authorization": "Bearer token"},
             _config(),
-            [{"External_Id__c": "customer-a"}],
+            [_SubmittedRecord(0, {"External_Id__c": "customer-a"})],
             "insert",
             RetryConfig(),
             MagicMock(),
@@ -1127,6 +1287,15 @@ def test_salesforce_helpers_fail_closed_for_malformed_api_responses(
             {"customer-a"},
             {"customer-a": ["customer-a"]},
             {"External_Id__c": "customer-a"},
+            "External_Id__c",
+        )
+
+    with pytest.raises(ValueError, match="missing Id"):
+        _record_query_match(
+            {},
+            {"customer-a"},
+            {"customer-a": ["customer-a"]},
+            {"Id": "003"},
             "External_Id__c",
         )
 

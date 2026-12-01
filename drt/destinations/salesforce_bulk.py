@@ -13,6 +13,7 @@ import csv
 import io
 import re
 import time
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -35,6 +36,16 @@ _API_VERSION = "v58.0"
 # to fit for every external-ID value length.
 _MAX_SOQL_QUERY_CHARS = 18_000
 _SOQL_IDENTIFIER_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]*$")
+_SALESFORCE_ID_RE = re.compile(r"^[A-Za-z0-9]{15}(?:[A-Za-z0-9]{3})?$")
+_SALESFORCE_ID_SUFFIX_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZ012345"
+
+
+@dataclass(frozen=True)
+class _SubmittedRecord:
+    """One ingest row together with its index in the full staged input."""
+
+    batch_index: int
+    record: dict[str, Any]
 
 
 class SalesforceBulkDestination:
@@ -97,7 +108,10 @@ class SalesforceBulkDestination:
             auth_headers = _authenticate(client, config, instance_url)
             skipped_no_match = 0
             if policy == "upsert":
-                records_to_write = self._records
+                records_to_write = [
+                    _SubmittedRecord(batch_index=index, record=record)
+                    for index, record in enumerate(self._records)
+                ]
                 operation = config.operation
             else:
                 existing = self._lookup_existing_ids(
@@ -237,7 +251,7 @@ class SalesforceBulkDestination:
         instance_url: str,
         auth_headers: dict[str, str],
         config: SalesforceBulkDestinationConfig,
-        records: list[dict[str, Any]],
+        records: list[_SubmittedRecord],
         operation: str,
         retry_config: RetryConfig,
         rate_limiter: RateLimiterBackend,
@@ -266,7 +280,7 @@ class SalesforceBulkDestination:
         upload_response = client.put(
             f"{instance_url}/services/data/{_API_VERSION}/jobs/ingest/{job_id}/batches",
             headers={**auth_headers, "Content-Type": "text/csv"},
-            content=_records_csv(records).encode("utf-8"),
+            content=_records_csv([submitted.record for submitted in records]).encode("utf-8"),
         )
         if upload_response.status_code != 201:
             raise RuntimeError(
@@ -304,10 +318,16 @@ class SalesforceBulkDestination:
                 headers=auth_headers,
             )
             failed_response.raise_for_status()
-            for row in csv.DictReader(io.StringIO(failed_response.text)):
+            failed_rows = list(csv.DictReader(io.StringIO(failed_response.text)))
+            if len(failed_rows) != records_failed:
+                raise RuntimeError(
+                    "Salesforce failed-results response count does not match the ingest job's "
+                    "reported failed count; refusing incomplete dead-letter attribution."
+                )
+            for row in failed_rows:
                 row_errors.append(
                     RowError(
-                        batch_index=0,
+                        batch_index=_failed_result_batch_index(row, records),
                         record_preview=str(row)[:200],
                         http_status=None,
                         error_message=row.get("sf__Error", "unknown error"),
@@ -443,6 +463,16 @@ def _external_id_values(records: list[dict[str, Any]], field_name: str, policy: 
                 f"Salesforce Bulk destination: sync.match_policy: {policy} requires every "
                 f"record to contain a non-empty {field_name!r} external ID (row {index + 1})."
             )
+        if field_name == "Id":
+            normalized = _normalize_salesforce_id(value)
+            if normalized in seen:
+                raise ValueError(
+                    "Salesforce Bulk destination: sync.match_policy cannot safely classify "
+                    "multiple staged rows for the same Salesforce Id."
+                )
+            seen.add(normalized)
+            values.append(normalized)
+            continue
         text = str(value)
         same_casefold = casefolded_values.get(text.casefold())
         if same_casefold is not None and same_casefold != text:
@@ -468,7 +498,7 @@ def _soql_value_chunks(
     current_length = len(query_prefix) + 1  # closing ')'
     for value in values:
         literal_length = len(_soql_string_literal(value))
-        addition = literal_length + (1 if current else 0)
+        addition = literal_length + (2 if current else 0)
         if current and current_length + addition > _MAX_SOQL_QUERY_CHARS:
             chunks.append(tuple(current))
             current = []
@@ -512,8 +542,16 @@ def _record_query_match(
     external_id_field: str,
 ) -> None:
     record_id = row.get("Id")
-    external_id = record_id if external_id_field == "Id" else row.get(external_id_field)
-    if not isinstance(record_id, str) or not record_id or not isinstance(external_id, str):
+    if not isinstance(record_id, str) or not record_id:
+        raise ValueError(
+            "Salesforce match-policy query result is missing Id or the configured external ID."
+        )
+    external_id = (
+        _normalize_salesforce_id(record_id)
+        if external_id_field == "Id"
+        else row.get(external_id_field)
+    )
+    if not isinstance(external_id, str):
         raise ValueError(
             "Salesforce match-policy query result is missing Id or the configured external ID."
         )
@@ -542,24 +580,105 @@ def _partition_match_policy_records(
     external_id_field: str,
     policy: str,
     existing: dict[str, str],
-) -> tuple[list[dict[str, Any]], int]:
+) -> tuple[list[_SubmittedRecord], int]:
     """Return writeable records and the count safely skipped by match policy."""
-    selected: list[dict[str, Any]] = []
+    selected: list[_SubmittedRecord] = []
     skipped = 0
-    for record in records:
-        destination_id = existing.get(str(record[external_id_field]))
+    for index, record in enumerate(records):
+        source_external_id = record[external_id_field]
+        key = (
+            _normalize_salesforce_id(source_external_id)
+            if external_id_field == "Id"
+            else str(source_external_id)
+        )
+        destination_id = existing.get(key)
         if policy == "update_only":
             if destination_id is None:
                 skipped += 1
                 continue
             # Salesforce's update job requires the internal Id. It is
             # authoritative over an accidental source-side Id column.
-            selected.append({**record, "Id": destination_id})
+            selected.append(_SubmittedRecord(index, {**record, "Id": destination_id}))
         elif policy == "create_only":
             if destination_id is not None:
                 skipped += 1
                 continue
-            selected.append(dict(record))
+            selected.append(_SubmittedRecord(index, dict(record)))
         else:  # Defensive: callers only reach this helper for non-default policies.
             raise ValueError(f"Unsupported Salesforce match policy {policy!r}.")
     return selected, skipped
+
+
+def _normalize_salesforce_id(value: Any) -> str:
+    """Return a canonical 18-character Salesforce record ID.
+
+    A 15-character ID is case-sensitive, while its three-character suffix
+    encodes that case in the 18-character form. Result files always use the
+    latter, so match-policy lookups must normalize before deduplicating or
+    joining source and Salesforce values.
+    """
+    text = str(value)
+    if not _SALESFORCE_ID_RE.fullmatch(text):
+        raise ValueError(
+            "Salesforce Bulk destination: native Id values used by sync.match_policy "
+            "must be 15 or 18 alphanumeric characters."
+        )
+    if len(text) == 15:
+        return text + _salesforce_id_suffix(text)
+
+    suffix = text[15:].upper()
+    if any(character not in _SALESFORCE_ID_SUFFIX_ALPHABET for character in suffix):
+        raise ValueError(
+            "Salesforce Bulk destination: native 18-character Id has an invalid checksum suffix."
+        )
+    prefix: list[str] = []
+    for index, character in enumerate(text[:15]):
+        mask = _SALESFORCE_ID_SUFFIX_ALPHABET.index(suffix[index // 5])
+        if character.isalpha():
+            prefix.append(character.upper() if mask & (1 << (index % 5)) else character.lower())
+        else:
+            prefix.append(character)
+    return "".join(prefix) + suffix
+
+
+def _salesforce_id_suffix(identifier: str) -> str:
+    suffix = ""
+    for offset in range(0, 15, 5):
+        mask = 0
+        for bit, character in enumerate(identifier[offset : offset + 5]):
+            if "A" <= character <= "Z":
+                mask |= 1 << bit
+        suffix += _SALESFORCE_ID_SUFFIX_ALPHABET[mask]
+    return suffix
+
+
+def _failed_result_batch_index(
+    row: dict[str | None, str | None], records: list[_SubmittedRecord]
+) -> int:
+    """Map a failed-result row to exactly one submitted source record.
+
+    Bulk API failed-results responses include the fields from the original CSV,
+    but they are not ordered like the upload. Comparing those fields prevents a
+    narrowed job from assigning an error to the wrong full staged row. A
+    missing or duplicate match is unsafe for the DLQ, so it deliberately fails
+    instead of inventing an index.
+    """
+    matches = [
+        submitted.batch_index
+        for submitted in records
+        if all(
+            field_name in row and row[field_name] == _csv_cell(value)
+            for field_name, value in submitted.record.items()
+        )
+    ]
+    if len(matches) != 1:
+        raise RuntimeError(
+            "Salesforce failed-results row cannot be unambiguously attributed to one "
+            "staged record; refusing to create a misdirected dead letter."
+        )
+    return matches[0]
+
+
+def _csv_cell(value: Any) -> str:
+    """Mirror ``csv.DictWriter``'s scalar representation for result matching."""
+    return "" if value is None else str(value)

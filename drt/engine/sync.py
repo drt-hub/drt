@@ -2345,6 +2345,8 @@ def _run_sync_body(
             )
         total_result.success += finalize_result.success
         total_result.failed += finalize_result.failed
+        total_result.skipped += finalize_result.skipped
+        total_result.skipped_no_match += finalize_result.skipped_no_match
         total_result.errors.extend(finalize_result.errors)
         total_result.row_errors.extend(getattr(finalize_result, "row_errors", []))
 
