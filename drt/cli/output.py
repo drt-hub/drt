@@ -92,6 +92,21 @@ def print_dry_run_summary(
             _print_row_count_diff(sync, destination, rows)
 
 
+def print_backfill_window_preview(result: SyncResult) -> None:
+    """Render a bounds-only, source-query-free ADR 0021 window plan."""
+    summary = result.backfill or {}
+    console.print("Backfill window plan (read-only; no source query or destination write):")
+    console.print(f"  Effective start: {summary.get('effective_start')}")
+    console.print(f"  Exclusive ceiling: {summary.get('ceiling')}")
+    console.print(f"  Window size: {summary.get('window')}")
+    console.print(f"  Windows planned: {summary.get('windows_planned', 0)}")
+    for window in result.windows:
+        console.print(
+            f"  [{window['index']}] [{window['low']}, {window['high']})",
+            markup=False,
+        )
+
+
 def _print_row_count_diff(sync: SyncConfig, destination: object, new_rows: int) -> None:
     """Print current vs new row count for replace mode.
 

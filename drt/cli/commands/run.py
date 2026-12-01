@@ -78,6 +78,7 @@ from drt.cli._selection import (
 )
 from drt.cli.output import (
     console,
+    print_backfill_window_preview,
     print_dry_run_summary,
     print_error,
     print_row_errors,
@@ -328,6 +329,11 @@ def _run_one(
                 forced_outcome = getattr(e, "_drt_guards", None)
                 if forced_outcome is not None:
                     entry["guards"] = forced_outcome
+            from drt.engine.sync import backfill_failure_metadata
+
+            failure_metadata = backfill_failure_metadata(e)
+            if failure_metadata is not None:
+                entry.update(failure_metadata)
             if ctx.log_json:
                 logging.error(
                     "sync_complete",
@@ -410,7 +416,10 @@ def _run_one(
             )
         if not ctx.json_mode and not ctx.quiet:
             if ctx.dry_run:
-                print_dry_run_summary(sync, profile, result.success, dest)
+                if getattr(result, "backfill", None) is not None:
+                    print_backfill_window_preview(result)
+                else:
+                    print_dry_run_summary(sync, profile, result.success, dest)
                 if result_ddl:
                     from drt.cli.output import print_ddl_preview
 
@@ -436,49 +445,22 @@ def _run_one(
                 print_diff_table(diff_value, sync.name)
 
         # Degraded-sync conditions (#784): evaluated here at the CLI seam — the
-        # one place with both the finished SyncResult and the DLQ store — so the
-        # engine (Rust boundary) stays untouched and `drt build` inherits this
-        # for free. Skipped on dry runs (nothing really ran). on_failure is
-        # unaffected; conditions are orthogonal degradation signals.
-        if not ctx.dry_run and sync.alerts is not None and sync.alerts.on_degraded is not None:
-            # Best-effort: a monitoring feature must never fail the run it
-            # monitors. The DLQ read (a filesystem op on .drt/dlq/) and dispatch
-            # are wrapped so a permission/OS error degrades to a logged warning
-            # rather than sinking an otherwise-successful sync — same posture as
-            # dispatch_targets, which already swallows per-channel send errors.
-            try:
-                from drt.alerts import (
-                    build_degraded_context,
-                    dispatch_targets,
-                    evaluate_conditions,
-                )
+        # one place with both the finished aggregate SyncResult and the DLQ
+        # store.  MCP uses the same completion helper, while the engine (Rust
+        # boundary) remains free of this I/O.
+        from drt.alerts import complete_degraded_alerts
 
-                dlq_depth = ctx.dlq_store.depth(sync.name)
-                tripped = evaluate_conditions(result, dlq_depth, sync.alerts.on_degraded.conditions)
-                if tripped:
-                    entry["conditions_tripped"] = [
-                        {
-                            "metric": t.metric,
-                            "operator": t.operator,
-                            "threshold": t.threshold,
-                            "actual": t.actual,
-                        }
-                        for t in tripped
-                    ]
-                    dispatch_targets(
-                        sync.alerts.on_degraded.channels,
-                        build_degraded_context(
-                            sync_name=sync.name,
-                            result=result,
-                            duration_s=elapsed,
-                            started_at=started_at,
-                            tripped=tripped,
-                        ),
-                    )
-            except Exception as exc:  # noqa: BLE001 — degraded eval must never fail the run
-                logging.getLogger(__name__).warning(
-                    "Degraded-condition evaluation failed for %r: %s", sync.name, exc
-                )
+        conditions_tripped = complete_degraded_alerts(
+            sync_name=sync.name,
+            alerts=sync.alerts,
+            result=result,
+            dlq_store=ctx.dlq_store,
+            duration_s=elapsed,
+            started_at=started_at,
+            dry_run=ctx.dry_run,
+        )
+        if conditions_tripped:
+            entry["conditions_tripped"] = conditions_tripped
 
         return_value = (
             sync.name,
@@ -874,7 +856,11 @@ def run(
         ),
     ),
     threads: int = typer.Option(1, "--threads", "-t", help="Parallel execution threads."),
-    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without writing data."),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Preview without writing data; sync.backfill lists bounds without querying rows.",
+    ),
     verbose: bool = typer.Option(False, "--verbose", help="Show row-level error details."),
     quiet: bool = typer.Option(
         False,
@@ -1217,6 +1203,13 @@ def run(
             print_error(
                 "--cursor-value is not allowed with sync.backfill; use --backfill-start and "
                 "--backfill-end to override the range: " + ", ".join(backfills)
+            )
+            raise typer.Exit(1)
+        if dry_run and diff and backfills:
+            print_error(
+                "--dry-run --diff is not supported with sync.backfill; the safe preview "
+                "lists window bounds only and never queries source rows or the destination: "
+                + ", ".join(backfills)
             )
             raise typer.Exit(1)
 

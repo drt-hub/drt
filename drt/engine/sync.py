@@ -105,6 +105,63 @@ from drt.state.watermark import WatermarkStorage
 
 _INT_CURSOR_PATTERN = re.compile(r"-?\d+")
 
+_BACKFILL_FAILURE_SUMMARY_FIELDS = (
+    "requested_start",
+    "effective_start",
+    "ceiling",
+    "window",
+    "windows_planned",
+    "windows_completed",
+    "failed_window",
+    "failed_window_bounds",
+    "final_checkpoint",
+    "ledger_bypassed",
+)
+_BACKFILL_FAILURE_WINDOW_FIELDS = (
+    "index",
+    "low",
+    "high",
+    "rows_extracted",
+    "rows_synced",
+    "rows_failed",
+    "rows_skipped",
+    "status",
+    "checkpoint",
+    "duration_seconds",
+)
+
+
+def _attach_backfill_failure_metadata(exc: BaseException, result: SyncResult) -> None:
+    """Carry only bounds, counts, status, and correlation through a raise."""
+    if result.backfill is None:
+        return
+    metadata: dict[str, Any] = {
+        "sync_run_id": result.sync_run_id,
+        "rows_extracted": result.rows_extracted,
+        "rows_synced": result.success,
+        "rows_failed": result.failed,
+        "rows_skipped": result.skipped,
+        "backfill": {
+            key: result.backfill[key]
+            for key in _BACKFILL_FAILURE_SUMMARY_FIELDS
+            if key in result.backfill
+        },
+        "windows": [
+            {key: window[key] for key in _BACKFILL_FAILURE_WINDOW_FIELDS if key in window}
+            for window in result.windows
+        ],
+    }
+    try:
+        setattr(exc, "_drt_backfill_failure", metadata)
+    except Exception:  # noqa: BLE001 — metadata must never replace the original failure
+        pass
+
+
+def backfill_failure_metadata(exc: BaseException) -> dict[str, Any] | None:
+    """Return sanitized structured metadata attached to a raised backfill."""
+    metadata = getattr(exc, "_drt_backfill_failure", None)
+    return metadata if isinstance(metadata, dict) else None
+
 
 def _apply_watermark_lag(value: str, lag: str | int) -> str:
     """Return ``value`` shifted back by ``lag`` for the extraction predicate (#759).
@@ -435,7 +492,9 @@ def run_sync(
         destination: Destination implementation (REST API, etc.).
         profile: Resolved source credentials.
         project_dir: Root of drt project (for ref() resolution).
-        dry_run: If True, extract but do not call destination.load().
+        dry_run: If True, ordinary syncs extract without calling
+            ``destination.load()``. A ``sync.backfill`` returns only its
+            source-query-free window plan and does not checkpoint.
         state_manager: Source of truth for cursor reads (incremental sync
             watermark fallback chain). State PERSISTENCE no longer happens
             inside the engine — pass a ``StatePersistingObserver`` via
@@ -523,11 +582,6 @@ def run_sync(
                 "sync.backfill execution is disabled for this entry point in ADR 0021 "
                 "slice 3; use `drt run` or MCP `drt_run_sync`."
             )
-        if dry_run:
-            raise ValueError(
-                "Dry-run execution does not support sync.backfill in ADR 0021 slice 3; "
-                "window previews arrive in slice 4."
-            )
         if extract_limit is not None:
             raise ValueError(
                 "--limit is not allowed with sync.backfill because a sampled window "
@@ -542,7 +596,12 @@ def run_sync(
             raise ValueError("--full-refresh is not allowed with sync.backfill.")
         if exact:
             raise ValueError("Exact replay does not support sync.backfill yet (ADR 0021 slice 6).")
-        if compute_diff or sync.sync._planning:
+        if compute_diff:
+            raise ValueError(
+                "--dry-run --diff is not supported for sync.backfill; slice 4 previews "
+                "window bounds only, without querying source rows or the destination."
+            )
+        if sync.sync._planning:
             raise ValueError(
                 "drt plan/apply does not support sync.backfill yet (ADR 0021 slices 5-6)."
             )
@@ -555,9 +614,10 @@ def run_sync(
                 "compose StatePersistingObserver with CompositeObserver before extraction."
             )
         ensure_windowed_backfill_destination(destination, sync.destination)
-        validate_backfill_target = getattr(destination, "validate_backfill_target", None)
-        if callable(validate_backfill_target):
-            validate_backfill_target(sync.destination)
+        if not dry_run:
+            validate_backfill_target = getattr(destination, "validate_backfill_target", None)
+            if callable(validate_backfill_target):
+                validate_backfill_target(sync.destination)
     else:
         previous_boundary: str | None = None
         if state_manager is not None:
@@ -686,6 +746,8 @@ def run_sync(
                 )
             except BaseException as exc:
                 raised = exc
+                if backfill is not None:
+                    _attach_backfill_failure_metadata(exc, total_result)
                 run_span.record_exception(exc)
                 run_span.set_status(build_status(ok=False, description=str(exc)))
                 raise
@@ -772,6 +834,11 @@ def run_sync(
                         approved_by=approved_by,
                         exact=exact,
                         ddl=sync.sync._executed_ddl or None,
+                        backfill=(
+                            dict(total_result.backfill)
+                            if total_result.backfill is not None
+                            else None
+                        ),
                     )
                 )
                 history_manager.prune(sync.name, history_retention_days)
@@ -1004,6 +1071,35 @@ def _record_confirmed_delivery(
         raise ledger_error
 
 
+def _set_backfill_window_span_attributes(
+    span: Any,
+    *,
+    index: int,
+    low: BackfillBound,
+    high: BackfillBound,
+    result: SyncResult,
+) -> None:
+    """Attach only operational bounds/counts to a window span.
+
+    In particular, error strings, row values, cursor-field names, and rendered
+    source queries never cross this observability boundary.
+    """
+    span.set_attribute("backfill.window.index", index)
+    span.set_attribute("backfill.window.low", low)
+    span.set_attribute("backfill.window.high", high)
+    span.set_attribute("backfill.window.rows_extracted", result.rows_extracted)
+    span.set_attribute("backfill.window.rows_synced", result.success)
+    span.set_attribute("backfill.window.rows_failed", result.failed)
+    span.set_attribute("backfill.window.rows_skipped", result.skipped)
+
+
+def _mark_failed_backfill_window(
+    summary: dict[str, Any], index: int, low: BackfillBound, high: BackfillBound
+) -> None:
+    summary["failed_window"] = index
+    summary["failed_window_bounds"] = {"low": low, "high": high}
+
+
 def _run_backfill_body(
     *,
     sync: SyncConfig,
@@ -1087,11 +1183,30 @@ def _run_backfill_body(
             "must implement synchronous extract_window(query, profile, low, high)."
         )
 
+    summary: dict[str, Any] = {
+        "requested_start": configured_start,
+        "effective_start": effective_start,
+        "ceiling": None,
+        "window": config.window,
+        "windows_planned": 0,
+        "windows_completed": 0,
+        "failed_window": None,
+        "final_checkpoint": stored,
+        "ledger_bypassed": operator_replay,
+    }
+    total_result.backfill = summary
+
     if cli_end is not None:
         ceiling: BackfillBound | None = cli_end
     elif config.end is not None:
         ceiling = canonicalize_bound(config.end, field_name="sync.backfill.end")
     elif isinstance(config.window, int):
+        if dry_run:
+            raise ValueError(
+                "A numeric sync.backfill dry-run needs --backfill-end or configured "
+                "sync.backfill.end; discovering an automatic ceiling would query the source, "
+                "but window-plan preview is source-query-free."
+            )
         resolved_model = resolve_model_ref(
             sync.model,
             project_dir,
@@ -1113,30 +1228,67 @@ def _run_backfill_body(
         list(plan_windows(effective_start, ceiling, config.window)) if ceiling is not None else []
     )
     final_checkpoint = stored
-    summary: dict[str, Any] = {
-        "requested_start": configured_start,
-        "effective_start": effective_start,
-        "ceiling": ceiling,
-        "window": config.window,
-        "windows_planned": len(windows),
-        "windows_completed": 0,
-        "failed_window": None,
-        "final_checkpoint": final_checkpoint,
-        "ledger_bypassed": operator_replay,
-    }
-    total_result.backfill = summary
+    summary["ceiling"] = ceiling
+    summary["windows_planned"] = len(windows)
     total_result.watermark_source = (
         "cli" if cli_start is not None else ("storage" if stored is not None else "config")
     )
     total_result.cursor_value_used = _stringify_cursor_value(effective_start)
     total_result.watermark_lag = watermark_lag
 
+    if dry_run:
+        for index, bounds in enumerate(windows):
+            low, high = bounds
+            window_result = SyncResult(
+                run_id=total_result.run_id,
+                sync_run_id=total_result.sync_run_id,
+                dry_run=True,
+            )
+            with tracer.start_as_current_span(
+                "drt.sync.backfill.window",
+                record_exception=False,
+                set_status_on_exception=False,
+            ) as window_span:
+                _window_event(observer, "window_started", sync.name, index, low, high)
+                _set_backfill_window_span_attributes(
+                    window_span, index=index, low=low, high=high, result=window_result
+                )
+                window_span.set_status(build_status(ok=True))
+                _window_event(
+                    observer,
+                    "window_completed",
+                    sync.name,
+                    index,
+                    low,
+                    high,
+                    window_result,
+                )
+            total_result.windows.append(
+                {
+                    "index": index,
+                    "low": low,
+                    "high": high,
+                    "rows_extracted": 0,
+                    "rows_synced": 0,
+                    "rows_failed": 0,
+                    "rows_skipped": 0,
+                    "status": "planned",
+                    "checkpoint": "not_written",
+                    "duration_seconds": 0.0,
+                }
+            )
+        total_result.duration_seconds = round(time.perf_counter() - t0, 3)
+        observer.on_sync_completed(
+            sync.name, total_result, started_at, final_checkpoint, cursor_field
+        )
+        return total_result
+
     for index, bounds in enumerate(windows):
         low, high = bounds
         if stop_event is not None and stop_event.is_set():
             total_result.interrupted = True
             observer.on_interrupted(sync.name, 0)
-            summary["failed_window"] = index
+            _mark_failed_backfill_window(summary, index, low, high)
             _flush_uncheckpointed_window(observer, sync.name, total_result, original_error=None)
             break
 
@@ -1147,112 +1299,130 @@ def _run_backfill_body(
             sync_run_id=total_result.sync_run_id,
             dry_run=dry_run,
         )
-        try:
-            _run_sync_body(
-                sync=sync,
-                source=source,
-                destination=destination,
-                profile=profile,
-                project_dir=project_dir,
-                dry_run=dry_run,
-                state_manager=state_manager,
-                watermark_storage=watermark_storage,
-                cursor_value_override=None,
-                stop_event=stop_event,
-                compute_diff=False,
-                diff_limit=diff_limit,
-                started_at=started_at,
-                t0=window_started_at,
-                total_result=window_result,
-                observer=observer,
-                tracer=tracer,
-                vars=vars,
-                query_tagging=query_tagging,
-                idempotency_ledger=idempotency_ledger,
-                audit_trail=audit_trail,
-                audit_fields=audit_fields,
-                window_bounds=bounds,
-                bypass_idempotency_filter=operator_replay,
-                renew_idempotency_marks=operator_replay,
-                notify_completion=False,
-            )
-        except BaseException as exc:
+        with tracer.start_as_current_span(
+            "drt.sync.backfill.window",
+            record_exception=False,
+            set_status_on_exception=False,
+        ) as window_span:
+            try:
+                _run_sync_body(
+                    sync=sync,
+                    source=source,
+                    destination=destination,
+                    profile=profile,
+                    project_dir=project_dir,
+                    dry_run=dry_run,
+                    state_manager=state_manager,
+                    watermark_storage=watermark_storage,
+                    cursor_value_override=None,
+                    stop_event=stop_event,
+                    compute_diff=False,
+                    diff_limit=diff_limit,
+                    started_at=started_at,
+                    t0=window_started_at,
+                    total_result=window_result,
+                    observer=observer,
+                    tracer=tracer,
+                    vars=vars,
+                    query_tagging=query_tagging,
+                    idempotency_ledger=idempotency_ledger,
+                    audit_trail=audit_trail,
+                    audit_fields=audit_fields,
+                    window_bounds=bounds,
+                    bypass_idempotency_filter=operator_replay,
+                    renew_idempotency_marks=operator_replay,
+                    notify_completion=False,
+                )
+            except BaseException as exc:
+                _accumulate_result(total_result, window_result)
+                detail = {
+                    "index": index,
+                    "low": low,
+                    "high": high,
+                    "rows_extracted": window_result.rows_extracted,
+                    "rows_synced": window_result.success,
+                    "rows_failed": window_result.failed,
+                    "rows_skipped": window_result.skipped,
+                    "status": "failed",
+                    "checkpoint": "not_written",
+                    "duration_seconds": round(time.perf_counter() - window_started_at, 3),
+                }
+                total_result.windows.append(detail)
+                _mark_failed_backfill_window(summary, index, low, high)
+                _set_backfill_window_span_attributes(
+                    window_span, index=index, low=low, high=high, result=window_result
+                )
+                window_span.set_status(build_status(ok=False))
+                _window_event(observer, "window_failed", sync.name, index, low, high, exc)
+                _flush_uncheckpointed_window(observer, sync.name, total_result, original_error=exc)
+                raise
+
             _accumulate_result(total_result, window_result)
+            window_succeeded = window_result._stream_consumed and not window_result.interrupted
+            if sync.sync.on_error == "fail" and window_result.failed:
+                window_succeeded = False
+
             detail = {
                 "index": index,
                 "low": low,
                 "high": high,
                 "rows_extracted": window_result.rows_extracted,
-                "status": "failed",
+                "rows_synced": window_result.success,
+                "rows_failed": window_result.failed,
+                "rows_skipped": window_result.skipped,
+                "status": "success" if window_succeeded else "failed",
                 "checkpoint": "not_written",
                 "duration_seconds": round(time.perf_counter() - window_started_at, 3),
             }
             total_result.windows.append(detail)
-            summary["failed_window"] = index
-            _window_event(observer, "window_failed", sync.name, index, low, high, exc)
-            _flush_uncheckpointed_window(observer, sync.name, total_result, original_error=exc)
-            raise
-
-        _accumulate_result(total_result, window_result)
-        window_succeeded = window_result._stream_consumed and not window_result.interrupted
-        if sync.sync.on_error == "fail" and window_result.failed:
-            window_succeeded = False
-
-        detail = {
-            "index": index,
-            "low": low,
-            "high": high,
-            "rows_extracted": window_result.rows_extracted,
-            "rows_synced": window_result.success,
-            "rows_failed": window_result.failed,
-            "rows_skipped": window_result.skipped,
-            "status": "success" if window_succeeded else "failed",
-            "checkpoint": "not_written",
-            "duration_seconds": round(time.perf_counter() - window_started_at, 3),
-        }
-        total_result.windows.append(detail)
-        if not window_succeeded:
-            summary["failed_window"] = index
-            _window_event(observer, "window_failed", sync.name, index, low, high, None)
-            _flush_uncheckpointed_window(observer, sync.name, total_result, original_error=None)
-            break
-
-        try:
-            boundary_flusher = getattr(observer, "flush_window", None)
-            if callable(boundary_flusher):
-                boundary_flusher(sync.name)
-            if isinstance(destination, PendingFlushCapable):
-                with _stage_ctx("destination"):
-                    destination.flush_pending()
-                delivered_at = datetime.now(timezone.utc).isoformat()
-                _record_confirmed_delivery(
-                    idempotency_ledger=idempotency_ledger,
-                    audit_trail=audit_trail,
-                    sync_name=sync.name,
-                    run_id=total_result.run_id,
-                    sync_run_id=total_result.sync_run_id,
-                    destination_type=sync.destination.type,
-                    delivered_keys=window_result._deferred_ledger_keys,
-                    audit_entries=window_result._deferred_audit_entries,
-                    delivered_at=delivered_at,
-                    renew_idempotency_marks=operator_replay,
-                )
-            checkpoint_writer = getattr(observer, "checkpoint_window", None)
-            if not callable(checkpoint_writer):
-                raise RuntimeError("The designated checkpoint observer is unavailable.")
-            final_checkpoint = checkpoint_writer(
-                sync.name, started_at, total_result, cursor_field, high
+            _set_backfill_window_span_attributes(
+                window_span, index=index, low=low, high=high, result=window_result
             )
-        except BaseException as exc:
-            detail["status"] = "failed"
-            detail["checkpoint"] = "failed"
-            summary["failed_window"] = index
-            _window_event(observer, "window_failed", sync.name, index, low, high, exc)
-            raise
-        detail["checkpoint"] = "written"
-        summary["final_checkpoint"] = final_checkpoint
-        summary["windows_completed"] = int(summary["windows_completed"]) + 1
-        _window_event(observer, "window_completed", sync.name, index, low, high, window_result)
+            if not window_succeeded:
+                _mark_failed_backfill_window(summary, index, low, high)
+                window_span.set_status(build_status(ok=False))
+                _window_event(observer, "window_failed", sync.name, index, low, high, None)
+                _flush_uncheckpointed_window(observer, sync.name, total_result, original_error=None)
+                break
+
+            try:
+                boundary_flusher = getattr(observer, "flush_window", None)
+                if callable(boundary_flusher):
+                    boundary_flusher(sync.name)
+                if isinstance(destination, PendingFlushCapable):
+                    with _stage_ctx("destination"):
+                        destination.flush_pending()
+                    delivered_at = datetime.now(timezone.utc).isoformat()
+                    _record_confirmed_delivery(
+                        idempotency_ledger=idempotency_ledger,
+                        audit_trail=audit_trail,
+                        sync_name=sync.name,
+                        run_id=total_result.run_id,
+                        sync_run_id=total_result.sync_run_id,
+                        destination_type=sync.destination.type,
+                        delivered_keys=window_result._deferred_ledger_keys,
+                        audit_entries=window_result._deferred_audit_entries,
+                        delivered_at=delivered_at,
+                        renew_idempotency_marks=operator_replay,
+                    )
+                checkpoint_writer = getattr(observer, "checkpoint_window", None)
+                if not callable(checkpoint_writer):
+                    raise RuntimeError("The designated checkpoint observer is unavailable.")
+                final_checkpoint = checkpoint_writer(
+                    sync.name, started_at, total_result, cursor_field, high
+                )
+            except BaseException as exc:
+                detail["status"] = "failed"
+                detail["checkpoint"] = "failed"
+                _mark_failed_backfill_window(summary, index, low, high)
+                window_span.set_status(build_status(ok=False))
+                _window_event(observer, "window_failed", sync.name, index, low, high, exc)
+                raise
+            detail["checkpoint"] = "written"
+            summary["final_checkpoint"] = final_checkpoint
+            summary["windows_completed"] = int(summary["windows_completed"]) + 1
+            window_span.set_status(build_status(ok=True))
+            _window_event(observer, "window_completed", sync.name, index, low, high, window_result)
 
     total_result.duration_seconds = round(time.perf_counter() - t0, 3)
     observer.on_sync_completed(sync.name, total_result, started_at, final_checkpoint, cursor_field)
