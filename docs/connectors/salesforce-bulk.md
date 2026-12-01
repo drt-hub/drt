@@ -108,6 +108,11 @@ Bulk Query jobs to resolve the input's unique external IDs, then performs one
 Bulk ingest job for the permitted rows. This avoids one REST lookup per row;
 `skipped_no_match` records the rows excluded by the policy.
 
+Every external ID must occur only once in one match-policy run. Exact duplicate
+custom external IDs (and 15/18-character native-ID aliases) are rejected before
+authentication, so one Salesforce record can never receive order-dependent
+duplicate updates or creates.
+
 The match is a read-then-write operation, not a transaction. If another client
 creates or deletes a record after the Bulk Query finishes, Salesforce may
 reject the later ingest row normally. drt never converts that race into an
