@@ -9,6 +9,7 @@ doesn't clobber dbt's own `target/run_results.json`.
 from __future__ import annotations
 
 import json
+import sqlite3
 import sys
 from pathlib import Path
 from typing import Any
@@ -561,6 +562,95 @@ def test_backfill_summary_and_windows_are_in_the_artifact_and_json_output(
     assert entry["watermark_source"] == "cli"
     printed = json.loads(result.output)
     assert printed["syncs"][0]["windows"] == window_rows
+
+
+def test_raised_backfill_window_keeps_sanitized_metadata_in_json_and_artifact(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A real engine/destination raise still reports attempted-window progress."""
+    from drt.config.models import DestinationConfig, SyncOptions
+    from drt.destinations.base import SyncResult
+
+    database = project / "source.sqlite"
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE events (id INTEGER PRIMARY KEY, payload TEXT)")
+        connection.executemany(
+            "INSERT INTO events VALUES (?, ?)",
+            [(value, f"row-secret-{value}") for value in range(4)],
+        )
+    (project / ".drt_home" / "profiles.yml").write_text(
+        yaml.safe_dump({"profiles": {"dev": {"type": "sqlite", "database": str(database)}}})
+    )
+    (project / "syncs" / "users.yml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "users",
+                "model": "SELECT id, payload FROM events",
+                "destination": {
+                    "type": "postgres",
+                    "host": "localhost",
+                    "dbname": "test",
+                    "table": "events",
+                    "upsert_key": ["id"],
+                },
+                "sync": {
+                    "mode": "incremental",
+                    "cursor_field": "id",
+                    "batch_size": 1,
+                    "backfill": {"window": 2, "start": 0, "end": 4},
+                },
+            }
+        )
+    )
+
+    class ExplodingDestination:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        @classmethod
+        def backfill_unsupported_reason(cls, config: DestinationConfig) -> str | None:
+            return None
+
+        def load(
+            self,
+            records: list[dict[str, Any]],
+            config: DestinationConfig,
+            sync_options: SyncOptions,
+        ) -> SyncResult:
+            self.calls += 1
+            if self.calls == 4:
+                raise RuntimeError("destination unavailable")
+            return SyncResult(success=len(records))
+
+    destination = ExplodingDestination()
+    monkeypatch.setattr("drt.cli.commands.run.get_destination", lambda _sync: destination)
+
+    result = runner.invoke(app, ["run", "--select", "users", "--output", "json"])
+
+    assert result.exit_code == 1, result.output
+    printed = json.loads(result.output)["syncs"][0]
+    artifact = json.loads((project / "target" / "drt" / "run_results.json").read_text())["results"][
+        0
+    ]
+    for entry in (printed, artifact):
+        assert entry["sync_run_id"]
+        assert entry["rows_extracted"] == 4
+        assert entry["rows_synced"] == 3
+        assert entry["rows_failed"] == 0
+        assert entry["rows_skipped"] == 0
+        assert entry["backfill"]["windows_completed"] == 1
+        assert entry["backfill"]["failed_window_bounds"] == {"low": 2, "high": 4}
+        assert [window["status"] for window in entry["windows"]] == ["success", "failed"]
+        failed_window = entry["windows"][1]
+        assert failed_window["rows_extracted"] == 2
+        assert failed_window["rows_synced"] == 1
+        assert failed_window["rows_failed"] == 0
+        assert failed_window["rows_skipped"] == 0
+        assert failed_window["checkpoint"] == "not_written"
+        assert "error" not in failed_window
+        assert "row-secret" not in repr(entry["backfill"]) + repr(entry["windows"])
+    assert printed["error"] == "destination unavailable"
+    assert "error" not in artifact
 
 
 def test_non_backfill_entry_has_no_backfill_keys(

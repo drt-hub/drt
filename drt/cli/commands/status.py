@@ -261,8 +261,6 @@ def _check_freshness(
 
 def _print_history(*, sync_name: str | None, limit: int, output: str) -> None:
     """Render ``drt status --history`` output for one or all syncs."""
-    from dataclasses import asdict
-
     from drt.config.base import ProjectConfig
     from drt.config.parser import load_project
     from drt.state.factory import build_state_bundle
@@ -280,7 +278,7 @@ def _print_history(*, sync_name: str | None, limit: int, output: str) -> None:
     if output == "json":
         print(
             json.dumps(
-                {"entries": [asdict(e) for e in entries]},
+                {"entries": [e.to_json_dict() for e in entries]},
                 indent=2,
                 default=str,
             )

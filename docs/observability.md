@@ -83,6 +83,25 @@ drt.sync.run                       attrs: sync.name, source.type,
 └── drt.sync.load   (batch N)
 ```
 
+A windowed backfill inserts one child per half-open window:
+
+```
+drt.sync.run
+├── drt.sync.backfill.window       attrs: backfill.window.index/low/high,
+│   ├── drt.sync.extract                  rows_extracted/synced/failed/skipped
+│   └── drt.sync.load (per batch)
+└── drt.sync.backfill.window
+    ├── drt.sync.extract
+    └── drt.sync.load (per batch)
+```
+
+Window spans contain bounds and aggregate counts only. They never attach source
+queries, cursor-field names, row values, or error text; failures use span status
+without recording the exception on the window span. The existing aggregate run
+span retains its normal failure behavior. A bounds-only backfill dry-run emits
+window spans with zero counts and no extract/load children. As elsewhere, all of
+these calls resolve to no-ops when OpenTelemetry is absent or unconfigured.
+
 - **`drt.sync.run`** wraps the whole sync. Its status is `OK` on a clean return
   and `ERROR` (with the exception recorded on the span) when the sync raises.
 - **`drt.sync.extract`** is a child of `drt.sync.run` covering source

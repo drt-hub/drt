@@ -117,7 +117,7 @@ dev = [
     "pytest-httpserver>=1.0",
     "sqlglot>=30.30.0,<31",
     "mypy>=1.10,<3",
-    "ruff==0.17.4",
+    "ruff==0.17.6",
     "types-pyyaml",
     "types-PyMySQL",
     "testcontainers[postgres]>=4.0",
@@ -130,7 +130,7 @@ dev = [
 # `regenerate-schemas.sh` and CI's vscode-schema-drift job install it, and
 # nothing else should.
 schema-gen = [
-    "pydantic==2.14.3",
+    "pydantic==2.14.4",
 ]
 
 [project.scripts]
