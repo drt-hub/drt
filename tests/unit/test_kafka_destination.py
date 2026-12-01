@@ -949,3 +949,36 @@ def test_other_producer_exceptions_still_abort_the_batch(
     with pytest.raises(FakeKafkaException):
         destination.load([{"id": 1}, {"id": 2}], config(), options(on_error="skip"))
     destination.finalize_sync(config(), options())
+
+
+def test_interruption_right_after_enqueue_purges_and_leaves_cleanup_clean(
+    sdk: FakeSDK, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    producer = sdk.next_producer
+    produce = producer.produce
+
+    def accept_then_interrupt(**message: Any) -> None:
+        produce(**message)
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(producer, "produce", accept_then_interrupt)
+    destination = KafkaDestination()
+    with pytest.raises(KeyboardInterrupt):
+        destination.load([{"id": 1}], config(), options())
+    # The accepted message was tracked before produce() and purged on the way out,
+    # so nothing can be delivered later and cleanup has nothing phantom to report.
+    assert producer.purged
+    assert not producer.pending
+    destination.reset_write_state(config(), options())
+    assert producer.closed
+
+
+def test_a_rejected_produce_does_not_leave_a_phantom_outstanding_message(
+    sdk: FakeSDK, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    producer = sdk.next_producer
+    producer.full_attempts = 20
+    destination = KafkaDestination()
+    destination.load([{"id": 1}], config(retry={"max_attempts": 1}), options())
+    assert not destination._outstanding_messages
+    destination.finalize_sync(config(), options())

@@ -128,6 +128,10 @@ class KafkaDestination:
             producer.poll(0)
             if result.failed and sync_options.on_error == "fail":
                 return False
+            # Track before handing the message over: an interruption right after produce()
+            # accepts it must not leave an accepted message untracked. A produce() that
+            # raises an ordinary exception did not enqueue, so the token is dropped again.
+            self._outstanding_messages.add(token)
             try:
                 producer.produce(
                     topic=config.topic,
@@ -136,13 +140,14 @@ class KafkaDestination:
                     headers=config.headers,
                     on_delivery=report,
                 )
-                self._outstanding_messages.add(token)
             except BufferError:
+                self._outstanding_messages.discard(token)
                 producer.poll(0)
                 if result.failed and sync_options.on_error == "fail":
                     return False
                 raise
             except Exception as exc:
+                self._outstanding_messages.discard(token)
                 # One oversized message is a row error, not a reason to abort (and
                 # purge) every other row in the batch. Other producer exceptions keep
                 # aborting the load.
@@ -151,6 +156,7 @@ class KafkaDestination:
                 raise
             return True
 
+        abnormal_exit = True
         try:
             for index, record in enumerate(records):
                 producer.poll(0)
@@ -194,15 +200,21 @@ class KafkaDestination:
                 pending.clear()
                 producer.purge()
                 producer.poll(0)
+            abnormal_exit = False
         finally:
             discarding = True
             try:
-                if pending:
+                if pending or abnormal_exit:
                     producer.purge()
                     producer.poll(0)
             finally:
                 # remove the local record-to-producer mapping.
                 pending.clear()
+                if abnormal_exit:
+                    # The producer was just purged, so nothing tracked can still be in
+                    # flight; a token left by an interrupted produce() would only make
+                    # cleanup report a phantom undelivered message.
+                    self._outstanding_messages.clear()
 
         result.skipped = len(records) - result.total
         if stopped_at is not None:
