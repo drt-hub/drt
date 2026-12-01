@@ -93,7 +93,10 @@ destination:
 
 - **`update_only`** queries the configured external IDs and updates only rows
   that already exist. Rows with no match are skipped; no Salesforce record is
-  created. `external_id_field: Id` is valid for this policy.
+  created. `external_id_field: Id` is valid for this policy. drt normalizes
+  native Salesforce IDs to their canonical 18-character form, so a valid
+  15-character input matches the value Salesforce returns; two staged rows
+  for the same normalized ID are rejected before any API call.
 - **`create_only`** queries the configured external IDs and inserts only rows
   that do not already exist. Existing Salesforce records are left untouched.
   It requires a writable custom external ID: Salesforce's native `Id` is
