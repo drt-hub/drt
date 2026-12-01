@@ -44,6 +44,7 @@ class KafkaDestination:
         """Initialize per-run producer state without importing the SDK."""
         self._client: Any = None
         self._rate_limit_key = ""
+        self._outstanding_messages: set[object] = set()
 
     def load(
         self,
@@ -100,11 +101,12 @@ class KafkaDestination:
             record_row_error(result, index, preview, exc)
             result.errors.append(str(exc))
 
-        def on_delivery(index: int, error: Any, message: Any) -> None:
+        def on_delivery(index: int, token: object, error: Any, message: Any) -> None:
             """
             Update pending, result counters.
             Use discarding to ensure
             """
+            self._outstanding_messages.discard(token)
             if discarding or index not in pending:
                 return
             if error is not None:
@@ -115,7 +117,12 @@ class KafkaDestination:
             else:
                 fail(index, RuntimeError(f"Kafka delivery failed: {error}"))
 
-        def send(body: bytes, key: bytes | None, report: Callable[[Any, Any], None]) -> bool:
+        def send(
+            body: bytes,
+            key: bytes | None,
+            report: Callable[[Any, Any], None],
+            token: object,
+        ) -> bool:
             """Call the Kafka's producer API here."""
             # Poll the previous callback before sending
             producer.poll(0)
@@ -129,6 +136,7 @@ class KafkaDestination:
                     headers=config.headers,
                     on_delivery=report,
                 )
+                self._outstanding_messages.add(token)
             except BufferError:
                 producer.poll(0)
                 if result.failed and sync_options.on_error == "fail":
@@ -156,8 +164,9 @@ class KafkaDestination:
                     continue
 
                 limiter.acquire()
-                report = partial(on_delivery, index)
-                send_record = partial(send, body, key, report)
+                token = object()
+                report = partial(on_delivery, index, token)
+                send_record = partial(send, body, key, report, token)
                 try:
                     if not with_retry(
                         send_record, retry, retry_on=lambda exc: isinstance(exc, BufferError)
@@ -233,17 +242,22 @@ class KafkaDestination:
         self._rate_limit_key = ""
         if producer is None:
             return
-        remaining = len(producer)
+        # Message-specific tracking, not len(producer): the latter also counts queued
+        # protocol requests, which would falsely fail a fully confirmed batch.
+        remaining = len(self._outstanding_messages)
         try:
             if remaining:
                 producer.purge()
                 producer.poll(0)
-            if len(producer):
+            if self._outstanding_messages:
                 raise RuntimeError("Kafka producer still has undelivered messages after cleanup.")
         finally:
+            self._outstanding_messages.clear()
             if not producer.close():
                 raise RuntimeError("Kafka producer close failed.")
         if remaining:
+            # purge() fires delivery callbacks, so a message that was unconfirmed when the
+            # drain started still must never be reported as a successful sync.
             raise RuntimeError(
                 "Kafka safety drain found unconfirmed messages after load(); "
                 "the sync must not be reported as successful."

@@ -56,11 +56,13 @@ class FakeProducer:
         self.flush_timeouts: list[float] = []
         self.closed = False
         self.purged = False
+        self.report_purged = True
         self.purge_reports: set[int] = set()
+        self.protocol_requests = 0
         self.error_events: list[FakeKafkaError] = []
 
     def __len__(self) -> int:
-        return len(self.pending)
+        return len(self.pending) + self.protocol_requests
 
     def produce(self, **message: Any) -> None:
         assert not self.closed
@@ -108,7 +110,8 @@ class FakeProducer:
     def purge(self) -> None:
         self.purged = True
         # Like the SDK, purge queues reports; poll/flush must serve them.
-        self.purge_reports.update(self.pending)
+        if self.report_purged:
+            self.purge_reports.update(self.pending)
 
     def close(self) -> bool:
         self.closed = True
@@ -194,6 +197,21 @@ def test_reuses_producer_across_batches_then_closes_and_starts_fresh(sdk: FakeSD
     assert len(sdk.producers) == 2
     destination.reset_write_state(config(), options())
     assert sdk.producers[1].closed
+
+
+def test_protocol_request_does_not_look_like_an_unconfirmed_message(sdk: FakeSDK) -> None:
+    producer = sdk.next_producer
+    producer.protocol_requests = 1
+    destination = KafkaDestination()
+
+    result = destination.load([{"id": 1}], config(), options())
+
+    assert result.success == 1
+    assert not producer.pending
+    assert len(producer) == 1
+    destination.finalize_sync(config(), options())
+    assert producer.closed
+    assert not producer.purged
 
 
 def test_counts_only_delivery_reports_and_correlates_reordered_callbacks(sdk: FakeSDK) -> None:
@@ -354,10 +372,11 @@ def test_safety_drain_closes_but_fails_loudly_if_anything_was_outstanding(
     sdk: FakeSDK,
     hook: str,
 ) -> None:
+    producer = sdk.next_producer
+    producer.held = {0}
+    producer.report_purged = False
     destination = KafkaDestination()
     destination.load([{"id": 1}], config(), options())
-    producer = sdk.producers[0]
-    producer.produce(topic="events", value=b"unexpected", on_delivery=lambda *_: None)
     with pytest.raises(RuntimeError, match="undelivered|outstanding|unconfirmed"):
         getattr(destination, hook)(config(), options())
     assert producer.closed
@@ -366,16 +385,17 @@ def test_safety_drain_closes_but_fails_loudly_if_anything_was_outstanding(
 
 def test_safety_drain_purges_before_close_if_bounded_flush_times_out(sdk: FakeSDK) -> None:
     producer = sdk.next_producer
+    producer.held = {0}
+    producer.report_purged = False
     destination = KafkaDestination()
     cfg = config(delivery_timeout_s=0.1)
     result = destination.load([{"id": 1}], cfg, options())
-    producer.held = {1}
-    producer.produce(topic="events", value=b"unexpected", on_delivery=lambda *_: None)
+    producer.purged = False
     with pytest.raises(RuntimeError, match="undelivered|outstanding|unconfirmed"):
         destination.finalize_sync(cfg, options())
     assert producer.purged
     assert producer.closed
-    assert result.success == 1 and result.failed == 0
+    assert result.success == 0 and result.failed == 1
 
 
 def test_reset_closes_producer_after_a_batch_level_exception(sdk: FakeSDK) -> None:
@@ -775,6 +795,10 @@ def test_failure_preview_does_not_serialize_the_whole_record(sdk: FakeSDK) -> No
 def test_failed_cleanup_detaches_client_and_is_safe_to_repeat(
     sdk: FakeSDK, monkeypatch: pytest.MonkeyPatch, failure_at: str
 ) -> None:
+    next_producer = sdk.next_producer
+    if failure_at.startswith("purge"):
+        next_producer.held = {0}
+        next_producer.report_purged = False
     destination = KafkaDestination()
     destination.load([{"id": 1}], config(), options())
     producer = sdk.producers[0]
@@ -783,8 +807,6 @@ def test_failed_cleanup_detaches_client_and_is_safe_to_repeat(
         raise RuntimeError("cleanup failed")
 
     if failure_at.startswith("purge"):
-        producer.held = {1}
-        producer.produce(topic="events", value=b"unexpected", on_delivery=lambda *_: None)
         monkeypatch.setattr(
             producer, "purge", fail_cleanup if failure_at == "purge_raises" else lambda: None
         )
@@ -826,10 +848,11 @@ def test_failure_observed_by_pre_send_poll_keeps_current_row_skipped(
 def test_cleanup_closes_even_when_purge_or_purge_poll_raises(
     sdk: FakeSDK, monkeypatch: pytest.MonkeyPatch, hook: str, failure_at: str
 ) -> None:
+    producer = sdk.next_producer
+    producer.held = {0}
+    producer.report_purged = False
     destination = KafkaDestination()
     destination.load([{"id": 1}], config(), options())
-    producer = sdk.producers[0]
-    producer.produce(topic="events", value=b"unexpected", on_delivery=lambda *_: None)
     error = RuntimeError("cleanup failed before close")
 
     def fail_cleanup(*args: Any) -> None:
