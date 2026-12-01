@@ -869,3 +869,16 @@ def test_skip_policy_never_reports_unattempted_rows(sdk: FakeSDK) -> None:
     assert (result.success, result.failed, result.skipped) == (2, 1, 0)
     assert result.unattempted == []
     destination.finalize_sync(config(), options())
+
+
+def test_non_finite_floats_are_a_row_error_not_an_invalid_json_message(sdk: FakeSDK) -> None:
+    destination = KafkaDestination()
+    result = destination.load(
+        [{"id": 1, "score": float("nan")}, {"id": 2, "score": 1.5}],
+        config(),
+        options(on_error="skip"),
+    )
+    assert (result.success, result.failed) == (1, 1)
+    assert result.row_errors[0].batch_index == 0
+    assert len(sdk.producers[0].messages) == 1
+    destination.finalize_sync(config(), options())

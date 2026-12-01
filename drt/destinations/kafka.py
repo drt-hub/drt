@@ -198,7 +198,12 @@ class KafkaDestination:
                     "excluding bool."
                 )
             key = str(value).encode("utf-8")
-        return dumps(record, default=str, ensure_ascii=False).encode("utf-8"), key
+        # NaN/Infinity are not valid JSON; refuse them as a row error instead of sending
+        # a message strict consumers cannot parse.
+        return (
+            dumps(record, default=str, ensure_ascii=False, allow_nan=False).encode("utf-8"),
+            key,
+        )
 
     def _close(self) -> None:
         """Close client connection."""
