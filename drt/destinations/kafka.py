@@ -24,6 +24,19 @@ from drt.destinations.retry import resolve_retry, with_retry
 from drt.destinations.row_errors import record_row_error
 
 
+class _RowRejected(Exception):
+    """The producer refused this one message locally; no other row is affected."""
+
+
+def _is_message_too_large(exc: Exception) -> bool:
+    """True for librdkafka's local MSG_SIZE_TOO_LARGE rejection of a single message."""
+    from confluent_kafka import KafkaError  # type: ignore[import-untyped]
+
+    reason = exc.args[0] if exc.args else None
+    code = getattr(reason, "code", None)
+    return callable(code) and code() == KafkaError.MSG_SIZE_TOO_LARGE
+
+
 class KafkaDestination:
     """Append-only destination using the existing load and lifecycle hooks."""
 
@@ -121,6 +134,13 @@ class KafkaDestination:
                 if result.failed and sync_options.on_error == "fail":
                     return False
                 raise
+            except Exception as exc:
+                # One oversized message is a row error, not a reason to abort (and
+                # purge) every other row in the batch. Other producer exceptions keep
+                # aborting the load.
+                if _is_message_too_large(exc):
+                    raise _RowRejected(str(exc)) from exc
+                raise
             return True
 
         try:
@@ -145,7 +165,7 @@ class KafkaDestination:
                         stopped_at = index
                         break
                     pending.add(index)
-                except BufferError as exc:
+                except (BufferError, _RowRejected) as exc:
                     fail(index, exc)
 
             if pending:

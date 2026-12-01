@@ -26,6 +26,7 @@ class FakeKafkaError(Exception):
     INVALID_CONFIG = 40
     UNSUPPORTED_SASL_MECHANISM = 33
     ILLEGAL_SASL_STATE = 34
+    MSG_SIZE_TOO_LARGE = 10
 
     def __init__(self, message: str, *, fatal: bool = False, code: int = 0) -> None:
         super().__init__(message)
@@ -881,4 +882,47 @@ def test_non_finite_floats_are_a_row_error_not_an_invalid_json_message(sdk: Fake
     assert (result.success, result.failed) == (1, 1)
     assert result.row_errors[0].batch_index == 0
     assert len(sdk.producers[0].messages) == 1
+    destination.finalize_sync(config(), options())
+
+
+class FakeKafkaException(Exception):
+    """Stands in for confluent_kafka.KafkaException (args[0] is a KafkaError)."""
+
+
+@pytest.mark.parametrize("on_error", ["skip", "fail"])
+def test_oversized_message_is_a_row_error_not_a_batch_abort(
+    sdk: FakeSDK, monkeypatch: pytest.MonkeyPatch, on_error: str
+) -> None:
+    producer = sdk.next_producer
+    produce = producer.produce
+
+    def reject_second(**message: Any) -> None:
+        if message["value"] == b'{"id": 2}':
+            raise FakeKafkaException(FakeKafkaError("too large", code=10))
+        produce(**message)
+
+    monkeypatch.setattr(producer, "produce", reject_second)
+    destination = KafkaDestination()
+    result = destination.load(
+        [{"id": 1}, {"id": 2}, {"id": 3}], config(), options(on_error=on_error)
+    )
+
+    assert [error.batch_index for error in result.row_errors] == [1]
+    assert result.success == (2 if on_error == "skip" else 1)
+    assert result.unattempted == ([] if on_error == "skip" else [2])
+    destination.finalize_sync(config(), options())
+
+
+def test_other_producer_exceptions_still_abort_the_batch(
+    sdk: FakeSDK, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    producer = sdk.next_producer
+
+    def boom(**message: Any) -> None:
+        raise FakeKafkaException(FakeKafkaError("unknown topic", code=3))
+
+    monkeypatch.setattr(producer, "produce", boom)
+    destination = KafkaDestination()
+    with pytest.raises(FakeKafkaException):
+        destination.load([{"id": 1}, {"id": 2}], config(), options(on_error="skip"))
     destination.finalize_sync(config(), options())
