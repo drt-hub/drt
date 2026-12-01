@@ -424,6 +424,14 @@ The raw template, rendered SQL, parameter values, query results and driver error
 text are never fields on `SyncResult`, history, alerts, OTel attributes,
 telemetry, plans, the docs manifest or `run_results.json`.
 
+Configuration diagnostics follow the same rule before execution exists. A
+rejected Jinja AST reports only the hook phase, one-based statement index and
+Jinja node type; it never repeats a name, constant, `var()` argument or source
+fragment. Jinja parse/render exceptions are reduced to their exception type.
+Pydantic errors are formatted with input values omitted at the shared strict
+project/sync loader boundary, so `${ENV_VAR}`-expanded SQL cannot escape through
+a broad `ValueError` catch in CLI, MCP, serve, docs or orchestrator callers.
+
 Sync hook summaries are additive, omit-when-absent fields on `SyncResult`,
 `HistoryEntry` and the per-sync run-result entry. A hook failure participates in
 the existing `alerts.on_failure` dispatch with `hook_phase` and safe error code;

@@ -62,6 +62,10 @@ class SyncLoadResult:
     warnings: dict[str, list[str]] = field(default_factory=dict)
 
 
+class ConfigValidationError(ValueError):
+    """Boundary-safe schema failure with expanded configuration omitted."""
+
+
 def _manifest_path(project_dir: Path, manifest_path: Path | None) -> Path:
     if manifest_path is None:
         return project_dir / "target" / "manifest.json"
@@ -170,6 +174,17 @@ def format_validation_error(exc: ValidationError) -> str:
     return "; ".join(_format_validation_errors(exc))
 
 
+def safe_config_validation_error(exc: ValidationError) -> ConfigValidationError:
+    """Convert Pydantic diagnostics once, before broad ``ValueError`` catches.
+
+    ``ValidationError.__str__`` includes ``input_value`` and can therefore
+    disclose values expanded from ``${ENV}``, including complete hook SQL.
+    Strict project/sync loaders use this helper so every CLI, MCP, server,
+    docs, doctor, and orchestrator caller gets the same content-free boundary.
+    """
+    return ConfigValidationError(format_validation_error(exc))
+
+
 def _check_deprecated_keys(data: dict[str, Any]) -> list[dict[str, str]]:
     """Check for deprecated sync keys in the raw YAML data.
 
@@ -246,7 +261,10 @@ def load_project(project_dir: Path = Path(".")) -> ProjectConfig:
                         field_value = statement.get(field_name)
                         if isinstance(field_value, str):
                             statement[field_name] = _expand_env_vars_in_str(field_value)
-    project = ProjectConfig.model_validate(data)
+    try:
+        project = ProjectConfig.model_validate(data)
+    except ValidationError as exc:
+        raise safe_config_validation_error(exc) from None
 
     # Enterprise audit extension point (#299, ADR 0008) — ADR 0008 names
     # both load_syncs and load_project as config_changed's trigger points;
@@ -327,7 +345,10 @@ def load_syncs(
             data = yaml.safe_load(f)
         data = expand_env_vars(data)
         data = expand_sync_vars(data, resolved)
-        sync = SyncConfig.model_validate(data)
+        try:
+            sync = SyncConfig.model_validate(data)
+        except ValidationError as exc:
+            raise safe_config_validation_error(exc) from None
         sync, _warning = _resolve_dbt_contract(sync, project_dir, manifest_path, manifest_cache)
         syncs.append(sync)
 

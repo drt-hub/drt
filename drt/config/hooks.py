@@ -21,7 +21,7 @@ from jinja2.sandbox import ImmutableSandboxedEnvironment
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from drt.config.duration import DURATION_JSON_PATTERN, parse_duration
-from drt.config.vars import ENV_VAR_PREFIX, env_vars
+from drt.config.vars import env_vars
 
 if TYPE_CHECKING:
     from drt.config.base import ProjectConfig
@@ -78,9 +78,11 @@ class HookStatement(BaseModel):
             environment.globals.clear()
             environment.parse(value)
         except TemplateSyntaxError as exc:
-            raise ValueError(
-                f"hook SQL template syntax error: {exc.message} (line {exc.lineno})."
-            ) from exc
+            # Jinja's message may quote the authored token or nearby template
+            # source.  Pydantic retains the original input separately too, so
+            # loader boundaries must additionally format ValidationError with
+            # ``include_input=False`` (see parser.py).
+            raise ValueError("hook SQL template error type TemplateSyntaxError.") from exc
         return value
 
     @field_validator("timeout")
@@ -114,12 +116,9 @@ def _trusted_var(variables: Mapping[str, Any]) -> Any:
             return variables[name]
         if default is not missing:
             return default
-        raise ValueError(
-            f"Undefined hook var {name!r} and no default given. Define it under `vars:` "
-            f"in drt_project.yml, set {ENV_VAR_PREFIX}{name.upper()}=<value>, or supply "
-            f"a default: {{{{ var('{name}', 'fallback') }}}}. Invocation vars are not "
-            "available to hooks."
-        )
+        # The requested name can itself be credential-shaped.  Diagnostics
+        # must never reproduce it (or a default value) at any boundary.
+        raise ValueError("hook var is undefined and has no default.")
 
     return var
 
@@ -151,32 +150,13 @@ _PHASE_CONTEXT_NAMES: dict[HookPhase, frozenset[str]] = {
 }
 
 
-def _construct_name(node: nodes.Node) -> str:
-    """Return a stable, SQL-free description for a rejected Jinja node."""
-    labels: tuple[tuple[type[nodes.Node], str], ...] = (
-        (nodes.Getattr, "attribute access (Getattr)"),
-        (nodes.Getitem, "subscript access (Getitem)"),
-        (nodes.Filter, "filter (Filter)"),
-        (nodes.Test, "test (Test)"),
-        (nodes.Assign, "assignment (Assign)"),
-        (nodes.Block, "block (Block)"),
-        (nodes.Macro, "macro (Macro)"),
-        (nodes.Import, "import (Import)"),
-        (nodes.FromImport, "import (FromImport)"),
-        (nodes.Include, "include (Include)"),
-        (nodes.Extends, "extends (Extends)"),
-        (nodes.For, "control flow (For)"),
-        (nodes.If, "control flow (If)"),
-        (nodes.CallBlock, "call block (CallBlock)"),
-    )
-    for node_type, label in labels:
-        if isinstance(node, node_type):
-            return label
-    if isinstance(node, nodes.Call):
-        return "function call (Call)"
-    if isinstance(node, nodes.Name):
-        return f"undocumented name {node.name!r} (Name)"
-    return f"{type(node).__name__}"
+def _node_type(node: nodes.Node) -> str:
+    """Return only Jinja's node class name, never node attributes."""
+    return type(node).__name__
+
+
+class _HookAstError(ValueError):
+    """A rejected AST node whose message is safe by construction."""
 
 
 def _validate_hook_ast(parsed: nodes.Template, phase: HookPhase) -> None:
@@ -189,9 +169,8 @@ def _validate_hook_ast(parsed: nodes.Template, phase: HookPhase) -> None:
     """
     allowed_names = _PHASE_CONTEXT_NAMES[phase]
 
-    def reject(node: nodes.Node, construct: str | None = None) -> None:
-        description = construct or _construct_name(node)
-        raise ValueError(f"disallowed template construct: {description}")
+    def reject(node: nodes.Node) -> None:
+        raise _HookAstError(f"disallowed hook template node type {_node_type(node)}.")
 
     def visit(node: nodes.Node, parent: nodes.Node | None = None) -> None:
         if isinstance(node, (nodes.Template, nodes.Output, nodes.TemplateData)):
@@ -206,14 +185,14 @@ def _validate_hook_ast(parsed: nodes.Template, phase: HookPhase) -> None:
             if not isinstance(node.node, nodes.Name) or node.node.name != "var":
                 reject(node)
             if node.kwargs or node.dyn_args is not None or node.dyn_kwargs is not None:
-                reject(node, "var() call with keyword or dynamic arguments (Call)")
+                reject(node)
             if len(node.args) not in {1, 2} or not all(
                 isinstance(argument, nodes.Const) for argument in node.args
             ):
-                reject(node, "var() call without one or two constant arguments (Call)")
+                reject(node)
             first = node.args[0]
             if not isinstance(first, nodes.Const) or not isinstance(first.value, str):
-                reject(node, "var() call with a non-string name (Call)")
+                reject(node)
         elif isinstance(node, nodes.Const):
             is_var_argument = isinstance(parent, nodes.Call) and node in parent.args
             if not is_var_argument:
@@ -294,7 +273,15 @@ def render_hook_sql(
         )
         return template.render(**context)
     except (TemplateError, ValueError) as exc:
-        raise ValueError(f"{phase} hook template error: {exc}") from exc
+        # Jinja exception messages and helper ValueErrors may embed authored
+        # identifiers, constants, or source fragments.  Preserve only a safe
+        # AST node classification; every other failure is identified by its
+        # exception type.  Statement phase/index is added by the caller.
+        if isinstance(exc, _HookAstError):
+            diagnostic = f"{phase} hook template error: {exc}"
+        else:
+            diagnostic = f"{phase} hook template error type {type(exc).__name__}."
+        raise ValueError(diagnostic) from exc
 
 
 def _phase_statements(

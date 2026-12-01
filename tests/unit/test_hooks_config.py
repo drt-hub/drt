@@ -6,6 +6,7 @@ import json
 from pathlib import Path
 
 import pytest
+import yaml
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
@@ -30,6 +31,7 @@ from drt.config.secrets import find_hardcoded_secrets
 from drt.docs.builder import build_manifest, collect_sync_yaml_texts
 from drt.engine.sync import run_sync
 from drt.mcp._context import McpContext
+from drt.mcp.tools.list_syncs import list_syncs as mcp_list_syncs
 from drt.mcp.tools.validate import validate as mcp_validate
 
 
@@ -120,9 +122,7 @@ def test_strict_phase_context_and_trusted_vars() -> None:
     )
 
     assert rendered == "CALL x('run-1', 'users', 'local', 4, 'partial')"
-    with pytest.raises(
-        ValueError, match="sync_name.*(undefined|undocumented)|(undefined|undocumented).*sync_name"
-    ):
+    with pytest.raises(ValueError, match="node type Name") as exc_info:
         render_hook_sql(
             HookStatement(sql="SELECT '{{ sync_name }}'"),
             "on_run_start",
@@ -130,6 +130,7 @@ def test_strict_phase_context_and_trusted_vars() -> None:
             rows_synced=0,
             status="running",
         )
+    assert "sync_name" not in str(exc_info.value)
 
 
 def test_hook_vars_use_defaults_and_missing_vars_name_the_phase_and_remedy() -> None:
@@ -155,12 +156,8 @@ def test_hook_vars_use_defaults_and_missing_vars_name_the_phase_and_remedy() -> 
             status="success",
         )
 
-    assert str(exc_info.value) == (
-        "on_run_end hook template error: Undefined hook var 'required' and no default given. "
-        "Define it under `vars:` in drt_project.yml, set DRT_VAR_REQUIRED=<value>, or supply "
-        "a default: {{ var('required', 'fallback') }}. Invocation vars are not available to "
-        "hooks."
-    )
+    assert str(exc_info.value) == "on_run_end hook template error type ValueError."
+    assert "required" not in str(exc_info.value)
 
 
 @pytest.mark.parametrize(
@@ -426,13 +423,149 @@ def test_hook_validation_returns_phase_indexed_template_errors() -> None:
 
     errors = hook_validation_errors(project, [sync], source_type="postgres")
 
-    assert errors["users"][0].startswith(
-        "sync.hooks.pre_extract[1]: pre_extract hook template error: Undefined hook var "
-        "'sync_missing'"
+    assert errors["users"] == [
+        "sync.hooks.pre_extract[1]: pre_extract hook template error type ValueError."
+    ]
+    assert errors["drt_project"] == [
+        "on_run_end[1]: on_run_end hook template error type ValueError."
+    ]
+    assert "sync_missing" not in str(errors)
+    assert "project_missing" not in str(errors)
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT '{{ ghp_ABCDEF1234567890credential }}'",
+        "SELECT '{{ var(\"ghp_ABCDEF1234567890credential\") }}'",
+    ],
+)
+def test_hook_validation_diagnostics_never_echo_credential_shaped_ast_values(sql: str) -> None:
+    credential_fragment = "ghp_ABCDEF1234567890credential"
+    sync = _sync(hooks={"pre_extract": [{"sql": sql}]})
+
+    errors = hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="postgres")
+    message = " ".join(errors["users"])
+
+    assert "pre_extract[1]" in message
+    assert credential_fragment not in message
+    assert sql not in message
+
+
+@pytest.mark.parametrize("command", [["validate"], ["run", "--dry-run"], ["plan", "users"]])
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT '{{ ghp_ABCDEF1234567890credential }}'",
+        "SELECT '{{ var(\"ghp_ABCDEF1234567890credential\") }}'",
+    ],
+)
+def test_hook_ast_credentials_never_reach_cli_or_mcp_diagnostics(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    command: list[str],
+    sql: str,
+) -> None:
+    from unittest.mock import MagicMock
+
+    credential_fragment = "ghp_ABCDEF1234567890credential"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        "drt.config.credentials.load_profile", MagicMock(return_value=MagicMock(type="duckdb"))
     )
-    assert errors["drt_project"][0].startswith(
-        "on_run_end[1]: on_run_end hook template error: Undefined hook var 'project_missing'"
+    (tmp_path / "drt_project.yml").write_text("name: demo\nprofile: default\n")
+    (tmp_path / "syncs").mkdir()
+    (tmp_path / "syncs" / "users.yml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "users",
+                "model": "SELECT 1",
+                "destination": {"type": "rest_api", "url": "https://example.test"},
+                "sync": {"hooks": {"pre_extract": [{"sql": sql}]}},
+            }
+        )
     )
+
+    result = CliRunner().invoke(app, command)
+    mcp = mcp_validate(McpContext(tmp_path))
+    combined = result.output + json.dumps(mcp)
+
+    assert result.exit_code == 1
+    assert "pre_extract[1]" in combined
+    assert credential_fragment not in combined
+
+
+def test_expanded_malformed_hook_sql_is_safe_at_all_loader_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import MagicMock
+
+    secret = "ghp_EXPANDED_CREDENTIAL_1234567890"
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("HOOK_SQL_SECRET", secret)
+    monkeypatch.setattr(
+        "drt.config.credentials.load_profile", MagicMock(return_value=MagicMock(type="duckdb"))
+    )
+    (tmp_path / "drt_project.yml").write_text(
+        "name: demo\nprofile: default\non_run_start:\n  - sql: \"SELECT '${HOOK_SQL_SECRET}' {{\"\n"
+    )
+    (tmp_path / "syncs").mkdir()
+    (tmp_path / "syncs" / "users.yml").write_text(
+        """name: users
+model: SELECT 1
+destination: {type: rest_api, url: https://example.test}
+sync:
+  hooks:
+    pre_extract:
+      - sql: "SELECT '${HOOK_SQL_SECRET}' {{"
+"""
+    )
+
+    outputs = [
+        CliRunner().invoke(app, ["status", "--check"]).output,
+        CliRunner().invoke(app, ["build"]).output,
+        CliRunner().invoke(app, ["test"]).output,
+        json.dumps(mcp_validate(McpContext(tmp_path))),
+    ]
+    with pytest.raises(ValueError) as exc_info:
+        mcp_list_syncs(McpContext(tmp_path))
+    outputs.append(str(exc_info.value))
+
+    for output in outputs:
+        assert "TemplateSyntaxError" in output
+        assert secret not in output
+        assert "SELECT" not in output
+        assert "input_value" not in output
+
+
+def test_jinja_render_errors_are_reported_by_type_only(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from jinja2 import Template, UndefinedError
+
+    credential_fragment = "ghp_RENDER_FAILURE_CREDENTIAL"
+
+    class BrokenTemplate:
+        def render(self, **_context: object) -> str:
+            raise UndefinedError(credential_fragment)
+
+    monkeypatch.setattr(
+        Template,
+        "from_code",
+        classmethod(lambda cls, environment, code, globals: BrokenTemplate()),
+    )
+
+    with pytest.raises(ValueError) as exc_info:
+        render_hook_sql(
+            HookStatement(sql="SELECT '{{ run_id }}'"),
+            "on_run_start",
+            run_id="run-1",
+            rows_synced=0,
+            status="running",
+        )
+
+    assert str(exc_info.value) == "on_run_start hook template error type UndefinedError."
+    assert credential_fragment not in str(exc_info.value)
 
 
 def test_ensure_hook_configuration_raises_named_phase_and_connector_errors() -> None:

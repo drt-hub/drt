@@ -8,7 +8,7 @@ from pathlib import Path
 import typer
 
 from drt.cli._app import app
-from drt.cli.output import print_sync_table
+from drt.cli.output import print_error, print_sync_table
 
 
 @app.command(name="list")
@@ -23,7 +23,11 @@ def list_syncs(
     """
     from drt.config.parser import load_syncs
 
-    syncs = load_syncs(Path("."))
+    try:
+        syncs = load_syncs(Path("."))
+    except ValueError as e:
+        print_error(str(e))
+        raise typer.Exit(1)
 
     if output == "json":
         print(

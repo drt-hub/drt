@@ -22,6 +22,8 @@ import yaml
 from typer.testing import CliRunner
 
 from drt.cli.main import app
+from drt.mcp._context import McpContext
+from drt.mcp.tools.validate import validate as mcp_validate
 from tests.unit._state_cli_helpers import write_state_baseline
 
 runner = CliRunner()
@@ -158,6 +160,65 @@ def test_validate_exclude_filters_broken_sync_error_keys(
     assert result.exit_code == 1
     payload = json.loads(result.output)
     assert [entry["name"] for entry in payload["results"]] == ["reported_broken"]
+
+
+@pytest.mark.parametrize("selector", ["tag:finance", "destination:rest_api"])
+def test_validate_selects_hook_invalid_syncs_by_parseable_metadata_with_mcp_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, selector: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "drt_project.yml").write_text("name: demo\nprofile: missing\n")
+    syncs_dir = tmp_path / "syncs"
+    syncs_dir.mkdir()
+    base = {
+        "model": "SELECT 1",
+        "tags": ["finance"],
+        "destination": {"type": "rest_api", "url": "https://example.test"},
+    }
+    (syncs_dir / "valid.yml").write_text(yaml.safe_dump({"name": "valid", **base}))
+    (syncs_dir / "invalid.yml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "invalid",
+                **base,
+                "sync": {"hooks": {"pre_extract": [{"sql": "SELECT '{{ undocumented_name }}'"}]}},
+            }
+        )
+    )
+
+    cli = runner.invoke(app, ["validate", "--select", selector, "--output", "json"])
+    mcp = mcp_validate(McpContext(tmp_path), select=[selector])
+
+    assert cli.exit_code == 1
+    cli_by_name = {entry["name"]: entry for entry in json.loads(cli.output)["results"]}
+    assert cli_by_name["valid"]["valid"] is True
+    assert cli_by_name["invalid"]["valid"] is False
+    assert mcp["valid"] == ["valid"]
+    assert "invalid" in mcp["errors"]
+
+
+def test_project_errors_cannot_be_removed_by_sync_exclusion_with_mcp_parity(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "drt_project.yml").write_text(
+        "name: demo\nprofile: missing\non_run_start:\n  - sql: SELECT '{{ undocumented_name }}'\n"
+    )
+    syncs_dir = tmp_path / "syncs"
+    syncs_dir.mkdir()
+    (syncs_dir / "users.yml").write_text(
+        "name: users\nmodel: SELECT 1\ndestination: {type: rest_api, url: https://example.test}\n"
+    )
+
+    cli = runner.invoke(app, ["validate", "--exclude", "drt_project", "--output", "json"])
+    mcp = mcp_validate(McpContext(tmp_path), exclude=["drt_project"])
+
+    assert cli.exit_code == 1
+    cli_by_name = {entry["name"]: entry for entry in json.loads(cli.output)["results"]}
+    assert cli_by_name["users"]["valid"] is True
+    assert cli_by_name["drt_project"]["valid"] is False
+    assert mcp["valid"] == ["users"]
+    assert "drt_project" in mcp["errors"]
 
 
 def test_validate_reports_when_exclude_removes_every_non_state_selection(

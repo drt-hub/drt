@@ -196,19 +196,22 @@ def validate(
         if manifest_path is None
         else load_syncs_safe(Path("."), manifest_path=manifest_path)
     )
+    # Selection metadata (name, tags, destination, state fingerprint) remains
+    # usable even when a later hook/capability check makes the sync invalid.
+    # Keep this complete parseable set until selector membership is resolved.
+    parseable_syncs = list(result.syncs)
     from drt.config.hooks import project_hook_validation_errors
 
-    hook_errors = project_hook_validation_errors(Path("."), result.syncs)
+    hook_errors = project_hook_validation_errors(Path("."), parseable_syncs)
+    invalid_names: set[str] = set()
     if hook_errors:
-        invalid_names = set(hook_errors) - {"drt_project"}
-        result.syncs = [sync for sync in result.syncs if sync.name not in invalid_names]
+        invalid_names.update(set(hook_errors) - {"drt_project"})
         result.errors.update(hook_errors)
-    backfill_destination_errors = _reject_unsafe_backfill_destinations(result.syncs)
+    backfill_destination_errors = _reject_unsafe_backfill_destinations(parseable_syncs)
     if backfill_destination_errors:
-        result.syncs = [
-            sync for sync in result.syncs if sync.name not in backfill_destination_errors
-        ]
+        invalid_names.update(backfill_destination_errors)
         result.errors.update(backfill_destination_errors)
+    result.syncs = [sync for sync in parseable_syncs if sync.name not in invalid_names]
     secret_findings = find_hardcoded_secrets(Path("."))
     idempotency_findings = _find_ineffective_native_idempotency_keys(result.syncs)
 
@@ -221,10 +224,10 @@ def validate(
             if state is not None:
                 from drt.cli._state_selection import load_state_diff
 
-                state_diff = load_state_diff(state, result.syncs, Path("."))
-                selected = select_syncs(result.syncs, select, exclude, state_diff=state_diff)
+                state_diff = load_state_diff(state, parseable_syncs, Path("."))
+                selected = select_syncs(parseable_syncs, select, exclude, state_diff=state_diff)
             else:
-                selected = select_syncs(result.syncs, select, exclude)
+                selected = select_syncs(parseable_syncs, select, exclude)
         except SelectionError as e:
             error_keys: set[str] = set()
             if select:
@@ -234,6 +237,7 @@ def validate(
                 raise typer.Exit(1)
             selected = []
         selected_names = {s.name for s in selected}
+        selected_valid = [s for s in selected if s.name not in invalid_names]
         if state is not None:
             # A broken sync has no SyncConfig, so it was never in the
             # `current_syncs` passed to load_state_diff() and can't be
@@ -249,14 +253,21 @@ def validate(
             # is exactly the failure mode state-aware CI must not have.
             error_names = set(result.errors)
         else:
-            error_names = _match_error_keys(result.errors, select) if select else set(result.errors)
+            # Parsed-but-invalid syncs can be selected by metadata selectors;
+            # unparseable files can only be matched by their file-stem key.
+            error_names = {name for name in result.errors if name in selected_names}
+            error_names.update(
+                _match_error_keys(result.errors, select) if select else set(result.errors)
+            )
             if "drt_project" in result.errors:
-                # Project hooks wrap every selected sync, so a project-level
-                # hook error cannot be filtered away by selecting one sync.
+                # Project config is global metadata, not a sync. Neither sync
+                # selection nor exclusion patterns can suppress its errors.
                 error_names.add("drt_project")
         for token in exclude or ():
-            error_names = {k for k in error_names if not _fnmatch_token(k, token)}
-        result.syncs = selected
+            error_names = {
+                k for k in error_names if k == "drt_project" or not _fnmatch_token(k, token)
+            }
+        result.syncs = selected_valid
         result.errors = {k: v for k, v in result.errors.items() if k in error_names}
         result.deprecations = {k: v for k, v in result.deprecations.items() if k in selected_names}
         result.warnings = {k: v for k, v in result.warnings.items() if k in selected_names}

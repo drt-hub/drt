@@ -93,7 +93,7 @@ def build(
 
     try:
         project = load_project(Path("."))
-    except FileNotFoundError as e:
+    except (FileNotFoundError, ValueError) as e:
         print_error(str(e))
         raise typer.Exit(1)
 
@@ -104,7 +104,11 @@ def build(
         print_error(str(e))
         raise typer.Exit(1)
 
-    syncs = load_syncs(Path("."))
+    try:
+        syncs = load_syncs(Path("."))
+    except ValueError as e:
+        print_error(str(e))
+        raise typer.Exit(1)
     if not syncs:
         if not json_mode:
             console.print("[dim]No syncs found in syncs/. Add .yml files to get started.[/dim]")

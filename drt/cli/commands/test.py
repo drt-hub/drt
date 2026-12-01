@@ -563,7 +563,11 @@ def test_syncs(
         print_error("--unit cannot be combined with --dry-run or --store-failures.")
         raise typer.Exit(2)
 
-    syncs = load_syncs(Path("."))
+    try:
+        syncs = load_syncs(Path("."))
+    except ValueError as e:
+        print_error(str(e))
+        raise typer.Exit(1)
     if not syncs:
         if not json_mode:
             console.print("[dim]No syncs found.[/dim]")

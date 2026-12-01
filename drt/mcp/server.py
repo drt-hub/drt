@@ -521,6 +521,8 @@ def create_server(project_dir: Path | None = None) -> Any:
         check_connection: bool = False,
         strict: bool = False,
         manifest_path: str | None = None,
+        select: list[str] | None = None,
+        exclude: list[str] | None = None,
     ) -> dict[str, Any]:
         """Validate all sync YAML configs in the current project.
 
@@ -535,6 +537,9 @@ def create_server(project_dir: Path | None = None) -> Any:
                 its messages appear there instead of in 'warnings'.
             manifest_path: dbt manifest used by ``contract.source: dbt``;
                 defaults to ``target/manifest.json`` in the project.
+            select: Optional sync selectors (name/glob, tag, or destination),
+                unioned with the same grammar as the CLI.
+            exclude: Optional sync selectors to subtract after selection.
 
         Returns:
             Dict with 'valid' list of sync names, 'errors' dict of
@@ -554,6 +559,8 @@ def create_server(project_dir: Path | None = None) -> Any:
             check_connection=check_connection,
             strict=strict,
             manifest_path=manifest_path,
+            select=select,
+            exclude=exclude,
         )
 
     # -----------------------------------------------------------------------
