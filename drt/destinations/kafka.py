@@ -77,6 +77,10 @@ class KafkaDestination:
         result = SyncResult()
         pending: set[int] = set()
         discarding = False
+        # First index fail-fast stopped at. Every row from here on was never
+        # handed to the producer, so (unlike a timed-out pending row, which may
+        # have been delivered) it is provably unattempted.
+        stopped_at: int | None = None
 
         def fail(index: int, exc: Exception) -> None:
             preview = bounded_repr(records[index])[:200]
@@ -123,6 +127,7 @@ class KafkaDestination:
             for index, record in enumerate(records):
                 producer.poll(0)
                 if result.failed and sync_options.on_error == "fail":
+                    stopped_at = index
                     break
                 try:
                     body, key = self._serialize_record(record, config)
@@ -137,6 +142,7 @@ class KafkaDestination:
                     if not with_retry(
                         send_record, retry, retry_on=lambda exc: isinstance(exc, BufferError)
                     ):
+                        stopped_at = index
                         break
                     pending.add(index)
                 except BufferError as exc:
@@ -170,6 +176,8 @@ class KafkaDestination:
                 pending.clear()
 
         result.skipped = len(records) - result.total
+        if stopped_at is not None:
+            result.unattempted = list(range(stopped_at, len(records)))
         result.row_errors.sort(key=lambda error: error.batch_index)
         return result
 

@@ -303,6 +303,9 @@ def test_fail_policy_drains_enqueued_rows_and_skips_unattempted_rows(sdk: FakeSD
     assert (result.success, result.failed, result.skipped, result.total) == (1, 1, 1, 3)
     assert result.row_errors[0].batch_index == 1
     assert len(sdk.producers[0].messages) == 1
+    # Row 2 was never enqueued; row 0 is confirmed and must stay creditable.
+    assert result.unattempted == [2]
+    assert successful_indices([{}, {}, {}], result) == {0}
     destination.finalize_sync(config(), options())
 
 
@@ -314,6 +317,7 @@ def test_fail_policy_stops_when_a_delivery_failure_is_observed_while_polling(sdk
     result = destination.load([{"id": 1}, {"id": 2}], config(), options(on_error="fail"))
     assert (result.success, result.failed, result.skipped) == (0, 1, 1)
     assert producer.attempts == 1
+    assert result.unattempted == [1]
     destination.finalize_sync(config(), options())
 
 
@@ -639,6 +643,7 @@ def test_queue_full_poll_observing_failure_keeps_unsent_row_skipped(
     )
     assert (result.success, result.failed, result.skipped) == (0, 1, 1)
     assert [error.batch_index for error in result.row_errors] == [0]
+    assert result.unattempted == [1]
     destination.finalize_sync(config(), options())
 
 
@@ -837,3 +842,30 @@ def test_cleanup_closes_even_when_purge_or_purge_poll_raises(
     destination.reset_write_state(config(), options())
     assert destination.load([{"id": 2}], config(), options()).success == 1
     destination.reset_write_state(config(), options())
+
+
+def test_queue_full_exhaustion_under_fail_marks_the_remaining_rows_unattempted(
+    sdk: FakeSDK,
+) -> None:
+    producer = sdk.next_producer
+    producer.full_attempts = 20
+    destination = KafkaDestination()
+    rows = [{"id": 1}, {"id": 2}, {"id": 3}]
+    result = destination.load(rows, config(retry={"max_attempts": 1}), options(on_error="fail"))
+    assert (result.success, result.failed, result.skipped) == (0, 1, 2)
+    assert [error.batch_index for error in result.row_errors] == [0]
+    assert result.unattempted == [1, 2]
+    assert not producer.messages
+    destination.finalize_sync(config(), options())
+
+
+def test_skip_policy_never_reports_unattempted_rows(sdk: FakeSDK) -> None:
+    destination = KafkaDestination()
+    result = destination.load(
+        [{"id": "a"}, {"id": None}, {"id": "c"}],
+        config(key_field="id"),
+        options(on_error="skip"),
+    )
+    assert (result.success, result.failed, result.skipped) == (2, 1, 0)
+    assert result.unattempted == []
+    destination.finalize_sync(config(), options())
