@@ -33,9 +33,12 @@ def run_sync(
     backfill_start: str | None = None,
     backfill_end: str | None = None,
 ) -> dict[str, Any]:
+    from pydantic import ValidationError
+
     from drt.cli._helpers import get_watermark_storage, resolve_profile_name
     from drt.cli.main import _get_destination, _get_source
     from drt.config.credentials import load_profile, resolve_profile_paths
+    from drt.config.parser import format_validation_error
     from drt.config.parser import project_vars as resolve_project_vars
     from drt.engine.observer import CompositeObserver, DlqObserver, StatePersistingObserver
     from drt.engine.sync import run_sync as engine_run_sync
@@ -73,13 +76,16 @@ def run_sync(
     if range_override and limit is not None:
         return {"error": "backfill_start/backfill_end and limit are mutually exclusive."}
 
-    project = ctx.load_project()
+    try:
+        project = ctx.load_project()
 
-    # vars: `vars:` block < DRT_VAR_* < this call's `vars` (#870/#783) — same
-    # precedence `drt run --vars` resolves, minus the string-parsing step
-    # (an MCP caller passes an already-structured dict, not `'k: v, k2: v2'`).
-    resolved_vars = resolve_project_vars(ctx.project_dir, cli_vars=vars)
-    sync = ctx.find_sync(sync_name, vars=resolved_vars, manifest_path=manifest_path)
+        # vars: `vars:` block < DRT_VAR_* < this call's `vars` (#870/#783) — same
+        # precedence `drt run --vars` resolves, minus the string-parsing step
+        # (an MCP caller passes an already-structured dict, not `'k: v, k2: v2'`).
+        resolved_vars = resolve_project_vars(ctx.project_dir, cli_vars=vars)
+        sync = ctx.find_sync(sync_name, vars=resolved_vars, manifest_path=manifest_path)
+    except ValidationError as exc:
+        return {"error": format_validation_error(exc)}
     if sync is None:
         return {"error": f"No sync named '{sync_name}' found."}
     if range_override and sync.sync.backfill is None:

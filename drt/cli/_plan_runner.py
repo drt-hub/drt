@@ -15,6 +15,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from drt import __version__
 from drt.cli._helpers import (
     get_destination,
@@ -169,13 +171,15 @@ def compute_plan(
     stop before anything is extracted.
     """
     from drt.config.credentials import load_profile, resolve_profile_paths
-    from drt.config.parser import load_project, load_syncs
+    from drt.config.parser import format_validation_error, load_project, load_syncs
     from drt.config.vars import VarError, resolve_vars
     from drt.engine.sync import run_sync
     from drt.state.factory import build_state_bundle
 
     try:
         project = load_project(project_dir)
+    except ValidationError as e:
+        raise PlanCliError(format_validation_error(e)) from None
     except FileNotFoundError as e:
         raise PlanCliError(str(e)) from e
 
@@ -194,6 +198,8 @@ def compute_plan(
             if manifest_path is None
             else load_syncs(project_dir, vars=project_vars, manifest_path=manifest_path)
         )
+    except ValidationError as e:
+        raise PlanCliError(format_validation_error(e)) from None
     except (VarError, ValueError) as e:
         raise PlanCliError(str(e)) from e
 
@@ -318,13 +324,15 @@ def compute_plan_from_records(
 ) -> PlanContext:
     """Recompute a plan from decrypted destination-facing rows without reading the source."""
     from drt.config.credentials import load_profile, resolve_profile_paths
-    from drt.config.parser import load_project, load_syncs
+    from drt.config.parser import format_validation_error, load_project, load_syncs
     from drt.config.vars import VarError, resolve_vars
     from drt.engine.diff import compute_diff
     from drt.state.factory import build_state_bundle
 
     try:
         project = load_project(project_dir)
+    except ValidationError as e:
+        raise PlanCliError(format_validation_error(e)) from None
     except FileNotFoundError as e:
         raise PlanCliError(str(e)) from e
     try:
@@ -341,6 +349,8 @@ def compute_plan_from_records(
             if manifest_path is None
             else load_syncs(project_dir, vars=project_vars, manifest_path=manifest_path)
         )
+    except ValidationError as e:
+        raise PlanCliError(format_validation_error(e)) from None
     except (VarError, ValueError) as e:
         raise PlanCliError(str(e)) from e
 

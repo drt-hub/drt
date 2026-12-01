@@ -14,8 +14,9 @@ from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
-from jinja2 import BaseLoader, Environment, StrictUndefined, select_autoescape
+from jinja2 import BaseLoader, StrictUndefined, nodes, select_autoescape
 from jinja2.exceptions import TemplateError, TemplateSyntaxError
+from jinja2.sandbox import ImmutableSandboxedEnvironment
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from drt.config.duration import parse_duration
@@ -73,10 +74,12 @@ class HookStatement(BaseModel):
         try:
             # SQL text, not HTML: select_autoescape (not a bare ``autoescape=False``) keeps
             # CodeQL's py/jinja2/autoescape-false rule quiet, as elsewhere in the engine.
-            Environment(
+            environment = ImmutableSandboxedEnvironment(
                 loader=BaseLoader(),
                 autoescape=select_autoescape(default_for_string=False, default=False),
-            ).parse(value)
+            )
+            environment.globals.clear()
+            environment.parse(value)
         except TemplateSyntaxError as exc:
             raise ValueError(
                 f"hook SQL template syntax error: {exc.message} (line {exc.lineno})."
@@ -124,17 +127,110 @@ def _trusted_var(variables: Mapping[str, Any]) -> Any:
     return var
 
 
-def _hook_environment(project_variables: Mapping[str, Any] | None) -> Environment:
+def _hook_environment(
+    project_variables: Mapping[str, Any] | None,
+) -> ImmutableSandboxedEnvironment:
     """Build the deliberately small, strict hook template environment."""
     trusted_variables = dict(project_variables or {})
     trusted_variables.update(env_vars())
-    environment = Environment(
+    environment = ImmutableSandboxedEnvironment(
         loader=BaseLoader(),
         undefined=StrictUndefined,
         autoescape=select_autoescape(default_for_string=False, default=False),
     )
+    # Jinja installs cycler/joiner/namespace/range/dict/lipsum by default.  A
+    # sandbox alone is not the hook contract: none of those helpers are part of
+    # ADR 0022's context, so remove every default before adding the sole helper.
+    environment.globals.clear()
     environment.globals["var"] = _trusted_var(trusted_variables)
     return environment
+
+
+_PHASE_CONTEXT_NAMES: dict[HookPhase, frozenset[str]] = {
+    "on_run_start": frozenset({"run_id", "rows_synced", "status"}),
+    "pre_extract": frozenset(
+        {"run_id", "rows_synced", "status", "sync_name", "sync_run_id"}
+    ),
+    "post_load": frozenset(
+        {"run_id", "rows_synced", "status", "sync_name", "sync_run_id"}
+    ),
+    "on_run_end": frozenset({"run_id", "rows_synced", "status"}),
+}
+
+
+def _construct_name(node: nodes.Node) -> str:
+    """Return a stable, SQL-free description for a rejected Jinja node."""
+    labels: tuple[tuple[type[nodes.Node], str], ...] = (
+        (nodes.Getattr, "attribute access (Getattr)"),
+        (nodes.Getitem, "subscript access (Getitem)"),
+        (nodes.Filter, "filter (Filter)"),
+        (nodes.Test, "test (Test)"),
+        (nodes.Assign, "assignment (Assign)"),
+        (nodes.Block, "block (Block)"),
+        (nodes.Macro, "macro (Macro)"),
+        (nodes.Import, "import (Import)"),
+        (nodes.FromImport, "import (FromImport)"),
+        (nodes.Include, "include (Include)"),
+        (nodes.Extends, "extends (Extends)"),
+        (nodes.For, "control flow (For)"),
+        (nodes.If, "control flow (If)"),
+        (nodes.CallBlock, "call block (CallBlock)"),
+    )
+    for node_type, label in labels:
+        if isinstance(node, node_type):
+            return label
+    if isinstance(node, nodes.Call):
+        return "function call (Call)"
+    if isinstance(node, nodes.Name):
+        return f"undocumented name {node.name!r} (Name)"
+    return f"{type(node).__name__}"
+
+
+def _validate_hook_ast(parsed: nodes.Template, phase: HookPhase) -> None:
+    """Enforce ADR 0022's interpolation-only template language.
+
+    The sandbox is defence in depth.  This allowlist is the actual language:
+    literal template data, documented phase variables, and ``var()`` with one
+    or two constant positional arguments.  Error text deliberately describes
+    only the phase and node shape; it never includes authored or rendered SQL.
+    """
+    allowed_names = _PHASE_CONTEXT_NAMES[phase]
+
+    def reject(node: nodes.Node, construct: str | None = None) -> None:
+        description = construct or _construct_name(node)
+        raise ValueError(f"disallowed template construct: {description}")
+
+    def visit(node: nodes.Node, parent: nodes.Node | None = None) -> None:
+        if isinstance(node, (nodes.Template, nodes.Output, nodes.TemplateData)):
+            pass
+        elif isinstance(node, nodes.Name):
+            is_var_callee = (
+                isinstance(parent, nodes.Call) and parent.node is node and node.name == "var"
+            )
+            if not is_var_callee and node.name not in allowed_names:
+                reject(node)
+        elif isinstance(node, nodes.Call):
+            if not isinstance(node.node, nodes.Name) or node.node.name != "var":
+                reject(node)
+            if node.kwargs or node.dyn_args is not None or node.dyn_kwargs is not None:
+                reject(node, "var() call with keyword or dynamic arguments (Call)")
+            if len(node.args) not in {1, 2} or not all(
+                isinstance(argument, nodes.Const) for argument in node.args
+            ):
+                reject(node, "var() call without one or two constant arguments (Call)")
+            if not isinstance(node.args[0].value, str):
+                reject(node, "var() call with a non-string name (Call)")
+        elif isinstance(node, nodes.Const):
+            is_var_argument = isinstance(parent, nodes.Call) and node in parent.args
+            if not is_var_argument:
+                reject(node)
+        else:
+            reject(node)
+
+        for child in node.iter_child_nodes():
+            visit(child, node)
+
+    visit(parsed)
 
 
 def hook_template_context(
@@ -192,7 +288,17 @@ def render_hook_sql(
         sync_run_id=sync_run_id,
     )
     try:
-        return _hook_environment(project_variables).from_string(statement.sql).render(**context)
+        environment = _hook_environment(project_variables)
+        parsed = environment.parse(statement.sql)
+        _validate_hook_ast(parsed, phase)
+        # Compile the already-inspected AST rather than parsing the authored SQL
+        # through a second path between validation and rendering.
+        template = environment.template_class.from_code(
+            environment,
+            environment.compile(parsed),
+            environment.globals,
+        )
+        return template.render(**context)
     except (TemplateError, ValueError) as exc:
         raise ValueError(f"{phase} hook template error: {exc}") from exc
 
@@ -355,7 +461,7 @@ def project_hook_validation_errors(
     from pydantic import ValidationError
 
     from drt.config.credentials import load_profile
-    from drt.config.parser import load_project
+    from drt.config.parser import _format_validation_errors, load_project
 
     try:
         project = load_project(project_dir)
@@ -364,11 +470,7 @@ def project_hook_validation_errors(
             return {"drt_project": [f"sync.hooks requires drt_project.yml: {exc}"]}
         return {}
     except ValidationError as exc:
-        messages = []
-        for error in exc.errors(include_input=False, include_url=False):
-            location = " → ".join(str(part) for part in error["loc"]) or "(root)"
-            messages.append(f"{location}: {error['msg']}")
-        return {"drt_project": messages}
+        return {"drt_project": _format_validation_errors(exc)}
     except ValueError as exc:
         return {"drt_project": [str(exc)]}
 

@@ -88,17 +88,22 @@ def _run_drt_sync_scoped(
     profile: str | None,
     state_manager: StateStore | None,
 ) -> dict[str, Any]:
+    from pydantic import ValidationError
+
     from drt.cli.main import _get_destination, _get_source, _resolve_profile_name
     from drt.config.credentials import load_profile
-    from drt.config.parser import load_project, load_syncs
+    from drt.config.parser import format_validation_error, load_project, load_syncs
     from drt.engine.observer import CompositeObserver, DlqObserver, StatePersistingObserver
     from drt.engine.sync import run_sync
     from drt.state.factory import build_state_bundle
 
-    project = load_project(pdir)
-    resolved_profile = _resolve_profile_name(profile, project.profile)
-    prof = load_profile(resolved_profile)
-    syncs = load_syncs(pdir)
+    try:
+        project = load_project(pdir)
+        resolved_profile = _resolve_profile_name(profile, project.profile)
+        prof = load_profile(resolved_profile)
+        syncs = load_syncs(pdir)
+    except ValidationError as exc:
+        raise ValueError(format_validation_error(exc)) from None
 
     matched = [s for s in syncs if s.name == sync_name]
     if not matched:

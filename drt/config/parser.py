@@ -157,12 +157,17 @@ def _resolve_dbt_contract(
 
 
 def _format_validation_errors(exc: ValidationError) -> list[str]:
-    """Convert Pydantic ValidationError into human-readable messages."""
+    """Convert a ValidationError without retaining expanded config input."""
     messages: list[str] = []
-    for err in exc.errors():
+    for err in exc.errors(include_input=False, include_url=False):
         loc = " → ".join(str(part) for part in err["loc"]) if err["loc"] else "(root)"
         messages.append(f"{loc}: {err['msg']}")
     return messages
+
+
+def format_validation_error(exc: ValidationError) -> str:
+    """Return boundary-safe Pydantic diagnostics as one user-facing string."""
+    return "; ".join(_format_validation_errors(exc))
 
 
 def _check_deprecated_keys(data: dict[str, Any]) -> list[dict[str, str]]:
