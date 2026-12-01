@@ -474,6 +474,11 @@ def _external_id_values(records: list[dict[str, Any]], field_name: str, policy: 
             values.append(normalized)
             continue
         text = str(value)
+        if text in seen:
+            raise ValueError(
+                "Salesforce Bulk destination: sync.match_policy cannot safely classify "
+                "multiple staged rows for the same external ID."
+            )
         same_casefold = casefolded_values.get(text.casefold())
         if same_casefold is not None and same_casefold != text:
             raise ValueError(
@@ -638,7 +643,12 @@ def _normalize_salesforce_id(value: Any) -> str:
             prefix.append(character.upper() if mask & (1 << (index % 5)) else character.lower())
         else:
             prefix.append(character)
-    return "".join(prefix) + suffix
+    canonical_prefix = "".join(prefix)
+    if _salesforce_id_suffix(canonical_prefix) != suffix:
+        raise ValueError(
+            "Salesforce Bulk destination: native 18-character Id has an invalid checksum suffix."
+        )
+    return canonical_prefix + suffix
 
 
 def _salesforce_id_suffix(identifier: str) -> str:

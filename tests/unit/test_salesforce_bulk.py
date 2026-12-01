@@ -828,6 +828,48 @@ def test_match_policy_failed_result_keeps_the_full_staged_record_index(
     assert result.row_errors[0].batch_index == 1
 
 
+def test_match_policy_multiple_failed_rows_keep_full_staged_record_indices(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _set_sf_env(monkeypatch)
+    destination = SalesforceBulkDestination()
+    destination.stage(
+        [
+            {"External_Id__c": "missing", "Name": "Not sent"},
+            {"External_Id__c": "existing-a", "Name": "Bad A"},
+            {"External_Id__c": "existing-b", "Name": "Bad B"},
+        ],
+        _config(),
+        _match_options("update_only"),
+    )
+    client = MagicMock()
+    client.post.side_effect = [
+        _make_response(200, {"access_token": "tok123"}),
+        _make_response(200, {"id": "query001"}),
+        _make_response(200, {"id": "ingest001"}),
+    ]
+    client.get.side_effect = [
+        _completed_job(0),
+        _query_results("Id,External_Id__c\n003a,existing-a\n003b,existing-b\n"),
+        _completed_job(2, failed=2),
+        _query_results(
+            "sf__Id,sf__Error,External_Id__c,Name,Id\n"
+            "003b,FIELD_ERROR,existing-b,Bad B,003b\n"
+            "003a,FIELD_ERROR,existing-a,Bad A,003a\n"
+        ),
+    ]
+    client.put.return_value = _make_response(201, {})
+    client.patch.return_value = _make_response(200, {})
+
+    with patch("httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = client
+        result = destination.finalize(_config(), _match_options("update_only"))
+
+    assert result.failed == 2
+    assert result.skipped == result.skipped_no_match == 1
+    assert [error.batch_index for error in result.row_errors] == [2, 1]
+
+
 def test_failed_result_refuses_ambiguous_record_attribution() -> None:
     submitted = [
         _SubmittedRecord(2, {"External_Id__c": "duplicate", "Name": "Ada"}),
@@ -1063,6 +1105,25 @@ def test_native_salesforce_id_aliases_are_rejected_before_authentication() -> No
     client_cls.assert_not_called()
 
 
+@pytest.mark.parametrize("policy", ["update_only", "create_only"])
+def test_duplicate_custom_external_ids_are_rejected_before_authentication(policy: str) -> None:
+    destination = SalesforceBulkDestination()
+    destination.stage(
+        [
+            {"External_Id__c": "customer-a", "Name": "Ada"},
+            {"External_Id__c": "customer-a", "Name": "Bea"},
+        ],
+        _config(),
+        _match_options(policy),
+    )
+
+    with patch("httpx.Client") as client_cls:
+        with pytest.raises(ValueError, match="same external ID"):
+            destination.finalize(_config(), _match_options(policy))
+
+    client_cls.assert_not_called()
+
+
 def test_native_salesforce_id_normalization_validates_and_restores_case() -> None:
     mixed_case_15 = "001A00000000001"
     mixed_case_18 = _normalize_salesforce_id(mixed_case_15)
@@ -1073,6 +1134,8 @@ def test_native_salesforce_id_normalization_validates_and_restores_case() -> Non
         _normalize_salesforce_id("not-an-id")
     with pytest.raises(ValueError, match="invalid checksum suffix"):
         _normalize_salesforce_id(mixed_case_15 + "666")
+    with pytest.raises(ValueError, match="invalid checksum suffix"):
+        _normalize_salesforce_id("001000000000001BAA")
 
 
 def test_match_policy_rejects_ambiguous_target_external_ids(
