@@ -82,3 +82,11 @@ def parse_max_age(text: str, *, field_name: str = "max_age") -> timedelta:
     if result > _MAX_MAX_AGE:
         raise ValueError(f"Invalid {field_name}: {text[:40]!r} is longer than 10 years.")
     return result
+
+
+DURATION_JSON_PATTERN = (
+    r"^(?:\s*0*[1-9]\d*\s*[smhdw]\s*|\s*0*[1-9]\d*\s+"
+    r"(?:[dD][aA][yY]|[hH][oO][uU][rR]|[mM][iI][nN][uU][tT][eE]|"
+    r"[sS][eE][cC][oO][nN][dD]|[wW][eE][eE][kK])(?:[sS])?\s*)$"
+)
+"""JSON-schema pattern mirroring :func:`parse_duration`'s accepted spellings."""

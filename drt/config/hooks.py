@@ -9,6 +9,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import json
+import os
 from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from pathlib import Path
@@ -19,7 +20,7 @@ from jinja2.exceptions import TemplateError, TemplateSyntaxError
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
-from drt.config.duration import parse_duration
+from drt.config.duration import DURATION_JSON_PATTERN, parse_duration
 from drt.config.vars import ENV_VAR_PREFIX, env_vars
 
 if TYPE_CHECKING:
@@ -31,11 +32,7 @@ HookStatus = Literal["running", "success", "partial", "failed", "interrupted"]
 
 DEFAULT_HOOK_TIMEOUT = "5m"
 MAX_HOOK_TIMEOUT = timedelta(hours=1)
-_DURATION_JSON_PATTERN = (
-    r"^(?:\s*0*[1-9]\d*\s*[smhdw]\s*|\s*0*[1-9]\d*\s+"
-    r"(?:[dD][aA][yY]|[hH][oO][uU][rR]|[mM][iI][nN][uU][tT][eE]|"
-    r"[sS][eE][cC][oO][nN][dD]|[wW][eE][eE][kK])(?:[sS])?\s*)$"
-)
+_DURATION_JSON_PATTERN = DURATION_JSON_PATTERN
 
 SOURCE_HOOK_TYPES = frozenset(
     {
@@ -328,9 +325,13 @@ def hook_validation_errors(
     project: ProjectConfig,
     syncs: Sequence[SyncConfig],
     *,
-    source_type: str,
+    source_type: str | None,
 ) -> dict[str, list[str]]:
     """Validate hook templates, connector eligibility, and backfill conflicts.
+
+    ``source_type=None`` means the source profile could not be resolved (for
+    example offline CI): source-connector eligibility is then skipped here and
+    enforced by ``drt run``, which always has the profile.
 
     The mapping shape plugs directly into CLI/MCP validation diagnostics.  It
     performs no connector construction and cannot execute SQL.
@@ -341,7 +342,7 @@ def hook_validation_errors(
         run_phases.append("on_run_start")
     if project.on_run_end:
         run_phases.append("on_run_end")
-    if run_phases and source_type not in SOURCE_HOOK_TYPES:
+    if run_phases and source_type is not None and source_type not in SOURCE_HOOK_TYPES:
         for phase in run_phases:
             errors.setdefault("drt_project", []).append(
                 f"{phase} hook is not supported for source connector {source_type!r}."
@@ -409,13 +410,13 @@ def hook_validation_errors(
     return errors
 
 
-def sync_hook_capability_errors(sync: SyncConfig, *, source_type: str) -> list[str]:
+def sync_hook_capability_errors(sync: SyncConfig, *, source_type: str | None) -> list[str]:
     """Connector errors available to direct single-sync library callers."""
     hooks = sync.sync.hooks
     if hooks is None:
         return []
     errors: list[str] = []
-    if hooks.pre_extract and source_type not in SOURCE_HOOK_TYPES:
+    if hooks.pre_extract and source_type is not None and source_type not in SOURCE_HOOK_TYPES:
         errors.append(
             f"sync.hooks.pre_extract is not supported for source connector {source_type!r}."
         )
@@ -453,6 +454,8 @@ def ensure_hook_configuration(
 def project_hook_validation_errors(
     project_dir: Path,
     syncs: Sequence[SyncConfig],
+    *,
+    profile_name: str | None = None,
 ) -> dict[str, list[str]]:
     """Load project/profile context and return hook diagnostics for tooling."""
     from pydantic import ValidationError
@@ -484,14 +487,14 @@ def project_hook_validation_errors(
     )
     if not needs_source_profile:
         return hook_validation_errors(project, syncs, source_type="")
+    # Same precedence as ``drt run``: --profile > DRT_PROFILE > drt_project.yml.
+    resolved_name = profile_name or os.environ.get("DRT_PROFILE") or project.profile
     try:
-        profile = load_profile(project.profile)
-    except (FileNotFoundError, KeyError, ValueError) as exc:
-        return {
-            "drt_project": [
-                f"Hook capability validation requires the configured source profile: {exc}"
-            ]
-        }
+        profile = load_profile(resolved_name)
+    except (FileNotFoundError, KeyError, ValueError):
+        # Offline validation (no profiles.yml or credentials): skip the
+        # source-connector check; `drt run` enforces it with the real profile.
+        return hook_validation_errors(project, syncs, source_type=None)
     return hook_validation_errors(project, syncs, source_type=profile.type)
 
 

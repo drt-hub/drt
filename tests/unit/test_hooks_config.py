@@ -483,19 +483,51 @@ def test_project_hook_validation_returns_project_value_errors(tmp_path: Path) ->
     assert errors == {"drt_project": ["Environment variable ${MISSING_HOOK_ENV} is not set"]}
 
 
-def test_project_hook_validation_requires_configured_source_profile(tmp_path: Path) -> None:
+def test_offline_validation_skips_source_connector_checks_without_a_profile(
+    tmp_path: Path,
+) -> None:
+    """No profile (offline CI) is not a hook error; `drt run` enforces eligibility."""
     (tmp_path / "drt_project.yml").write_text(
         "name: demo\nprofile: missing\non_run_start:\n  - sql: SELECT 1\n"
+    )
+
+    assert project_hook_validation_errors(tmp_path, []) == {}
+
+
+def test_offline_validation_still_checks_templates_without_a_profile(tmp_path: Path) -> None:
+    (tmp_path / "drt_project.yml").write_text(
+        'name: demo\nprofile: missing\non_run_start:\n  - sql: "{{ run_id.__class__ }}"\n'
     )
 
     errors = project_hook_validation_errors(tmp_path, [])
 
     assert list(errors) == ["drt_project"]
-    assert len(errors["drt_project"]) == 1
-    assert errors["drt_project"][0].startswith(
-        "Hook capability validation requires the configured source profile:"
+    assert "on_run_start[1]" in errors["drt_project"][0]
+
+
+def test_validation_resolves_the_profile_like_drt_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """--profile > DRT_PROFILE > drt_project.yml, so validate checks the real source type."""
+    (tmp_path / "drt_project.yml").write_text(
+        "name: demo\nprofile: from_project\non_run_start:\n  - sql: SELECT 1\n"
     )
-    assert "missing" in errors["drt_project"][0]
+    seen: list[str] = []
+
+    def fake_load_profile(name: str) -> object:
+        seen.append(name)
+        return type("P", (), {"type": "rest_api"})()
+
+    monkeypatch.setattr("drt.config.credentials.load_profile", fake_load_profile)
+    monkeypatch.setenv("DRT_PROFILE", "from_env")
+
+    errors = project_hook_validation_errors(tmp_path, [])
+    assert seen == ["from_env"]
+    assert "rest_api" in errors["drt_project"][0]
+
+    seen.clear()
+    project_hook_validation_errors(tmp_path, [], profile_name="from_flag")
+    assert seen == ["from_flag"]
 
 
 def test_hook_fingerprint_is_keyed_and_stores_no_sql() -> None:

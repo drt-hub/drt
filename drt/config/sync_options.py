@@ -79,14 +79,10 @@ from drt.config.destinations_storage import (
     ParquetDestinationConfig,
     S3DestinationConfig,
 )
-from drt.config.duration import parse_duration
+from drt.config.duration import DURATION_JSON_PATTERN, parse_duration
 from drt.config.hooks import SyncHooksConfig
 
-_DURATION_JSON_PATTERN = (
-    r"^(?:\s*0*[1-9]\d*\s*[smhdw]\s*|\s*0*[1-9]\d*\s+"
-    r"(?:[dD][aA][yY]|[hH][oO][uU][rR]|[mM][iI][nN][uU][tT][eE]|"
-    r"[sS][eE][cC][oO][nN][dD]|[wW][eE][eE][kK])(?:[sS])?\s*)$"
-)
+_DURATION_JSON_PATTERN = DURATION_JSON_PATTERN
 
 
 def _find_backfill_like_unknown_key(value: Any, known_fields: Iterable[str]) -> str | None:
