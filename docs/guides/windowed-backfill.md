@@ -114,7 +114,7 @@ unsupported until their implementation opts in and proves the same contract.
 | Salesforce Bulk | Excluded | Failed rows currently report `batch_index=0`, so row attribution is not trustworthy. |
 | File, Parquet, Google Sheets | Excluded | Overwrite/first-write and append file semantics cannot safely replay an uncheckpointed window. |
 | S3, GCS, Azure Blob, staged upload | Excluded | Staged/object uploads are outside the v1 durable-acceptance proof. |
-| Airtable, Amplitude, Discord, email SMTP, GitHub Actions, Google Ads, HubSpot, Intercom, Jira, Klaviyo, Linear, Meta Conversions, Mixpanel, Notion, Pipedrive, REST API, SendGrid, Slack, SQS, Teams, Twilio, Zendesk | Excluded | API/message delivery has no v1 proof of keyed, synchronous, idempotent replay for every configured operation; blind creates and notifications can duplicate. |
+| Airtable, Amplitude, Discord, email SMTP, GitHub Actions, Google Ads, HubSpot, Intercom, Jira, Kafka, Klaviyo, Linear, Meta Conversions, Mixpanel, Notion, Pipedrive, REST API, SendGrid, Slack, SQS, Teams, Twilio, Zendesk | Excluded | API/message delivery has no v1 proof of keyed, synchronous, idempotent replay for every configured operation; blind creates and notifications can duplicate. |
 
 Unknown built-ins and newly installed plugins are excluded by default. The
 runtime refusal names the destination type, its reason, and the declared

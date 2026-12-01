@@ -77,6 +77,7 @@ duplicate the object or message; the planned ADR step is noted.
 | `hubspot` | CRM object create / update | Reconciled when `id_property` is set (see above) | Classified |
 | `intercom` | Contact create / update | Reconciled when a key exists (see above) | Classified |
 | `jira` | Issue create / update | Create is blind; update is idempotent (see above) | Classified |
+| `kafka` | Append-only topic | Only local queue-full (`BufferError`) before enqueue; librdkafka owns broker retries | Documented only; producer-session idempotence does not deduplicate reruns or DLQ replays |
 | `klaviyo` | Profile / list / event | Keyed or reconciled (see above) | Classified |
 | `linear` | Issue create | Blind (see above) | Classified |
 | `meta_conversions` | Conversion event | One HTTP attempt loop around each batch; batch counted only when Meta acknowledges every event | Not yet classified: Meta documents `event_id` dedup between browser Pixel and server, not between two server submissions (ADR 0023 item 3) |

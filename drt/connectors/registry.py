@@ -331,6 +331,7 @@ def _register_all_connectors() -> None:
         HubSpotDestinationConfig,
         IntercomDestinationConfig,
         JiraDestinationConfig,
+        KafkaDestinationConfig,
         KlaviyoDestinationConfig,
         LinearDestinationConfig,
         MetaConversionsDestinationConfig,
@@ -358,6 +359,7 @@ def _register_all_connectors() -> None:
         ("rest_api", RestApiDestinationConfig, "rest_api", "RestApiDestination"),
         ("slack", SlackDestinationConfig, "slack", "SlackDestination"),
         ("sqs", SQSDestinationConfig, "sqs", "SQSDestination"),
+        ("kafka", KafkaDestinationConfig, "kafka", "KafkaDestination"),
         ("twilio", TwilioDestinationConfig, "twilio", "TwilioDestination"),
         ("discord", DiscordDestinationConfig, "discord", "DiscordDestination"),
         (
