@@ -148,12 +148,8 @@ def _hook_environment(
 
 _PHASE_CONTEXT_NAMES: dict[HookPhase, frozenset[str]] = {
     "on_run_start": frozenset({"run_id", "rows_synced", "status"}),
-    "pre_extract": frozenset(
-        {"run_id", "rows_synced", "status", "sync_name", "sync_run_id"}
-    ),
-    "post_load": frozenset(
-        {"run_id", "rows_synced", "status", "sync_name", "sync_run_id"}
-    ),
+    "pre_extract": frozenset({"run_id", "rows_synced", "status", "sync_name", "sync_run_id"}),
+    "post_load": frozenset({"run_id", "rows_synced", "status", "sync_name", "sync_run_id"}),
     "on_run_end": frozenset({"run_id", "rows_synced", "status"}),
 }
 
@@ -218,7 +214,8 @@ def _validate_hook_ast(parsed: nodes.Template, phase: HookPhase) -> None:
                 isinstance(argument, nodes.Const) for argument in node.args
             ):
                 reject(node, "var() call without one or two constant arguments (Call)")
-            if not isinstance(node.args[0].value, str):
+            first = node.args[0]
+            if not isinstance(first, nodes.Const) or not isinstance(first.value, str):
                 reject(node, "var() call with a non-string name (Call)")
         elif isinstance(node, nodes.Const):
             is_var_argument = isinstance(parent, nodes.Call) and node in parent.args

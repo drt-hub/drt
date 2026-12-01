@@ -1008,9 +1008,9 @@ def run(
         raise typer.Exit(1)
     from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 
-    from drt.config.credentials import load_profile
     from pydantic import ValidationError
 
+    from drt.config.credentials import load_profile
     from drt.config.parser import format_validation_error, load_project, load_syncs
     from drt.state.factory import build_state_bundle
 

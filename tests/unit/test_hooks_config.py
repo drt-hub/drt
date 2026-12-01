@@ -120,7 +120,9 @@ def test_strict_phase_context_and_trusted_vars() -> None:
     )
 
     assert rendered == "CALL x('run-1', 'users', 'local', 4, 'partial')"
-    with pytest.raises(ValueError, match="sync_name.*undefined|undefined.*sync_name"):
+    with pytest.raises(
+        ValueError, match="sync_name.*(undefined|undocumented)|(undefined|undocumented).*sync_name"
+    ):
         render_hook_sql(
             HookStatement(sql="SELECT '{{ sync_name }}'"),
             "on_run_start",
@@ -653,3 +655,54 @@ def test_generated_schema_requires_object_statements_and_nonempty_phases() -> No
     assert '"minItems": 1' in sync_schema
     assert "HookStatement" in project_schema
     assert '"minItems": 1' in project_schema
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "{{ cycler.__init__.__globals__.os.getcwd() }}",
+        "{{ cycler.__init__.__globals__.os.environ }}",
+        "{{ joiner }}",
+        "{{ namespace }}",
+        "{{ lipsum.__globals__ }}",
+        "{{ dict }}",
+        "{{ range(3) }}",
+        "{{ ''.__class__.__mro__ }}",
+        "{{ run_id.__class__ }}",
+        "{{ run_id.__init__.__globals__ }}",
+        "{{ run_id|upper }}",
+        "{{ var('a')['x'] }}",
+        "{{ var('a').__class__ }}",
+        "{{ var(run_id) }}",
+        "{{ self }}",
+        "{{ config }}",
+        "{% set x = 1 %}{{ x }}",
+        "{% for i in [1] %}{{ i }}{% endfor %}",
+        "{% include 'x' %}",
+        "{% import 'x' as y %}",
+        "{{ 1 + 1 }}",
+        "{{ run_id if status else status }}",
+    ],
+)
+def test_hook_template_language_is_interpolation_only(sql: str) -> None:
+    with pytest.raises(ValueError, match="hook template error") as excinfo:
+        render_hook_sql(
+            HookStatement(sql=sql),
+            "on_run_end",
+            run_id="r",
+            rows_synced=1,
+            status="success",
+        )
+    # Diagnostics describe the construct, never the authored SQL.
+    assert sql not in str(excinfo.value)
+
+
+def test_hook_template_rejects_context_names_from_other_phases() -> None:
+    with pytest.raises(ValueError, match="hook template error"):
+        render_hook_sql(
+            HookStatement(sql="{{ sync_name }}"),
+            "on_run_start",
+            run_id="r",
+            rows_synced=0,
+            status="running",
+        )
