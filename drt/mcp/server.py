@@ -149,13 +149,15 @@ def create_server(project_dir: Path | None = None) -> Any:
 
         Args:
             sync_name: Name of the sync to run (from drt_list_syncs).
-            dry_run: If True, extracts data but does not write to destination.
-                Refused for a sync declaring ``sync.backfill`` in ADR 0021
-                slice 3; window preview/diff arrives in slice 4.
+            dry_run: If True, preview without writing. For ``sync.backfill``
+                this is a bounds-only window plan: it does not query source
+                rows, write the destination, or checkpoint progress.
             compute_diff: When True (requires ``dry_run=True``), compute a
                 record-level diff (added / updated / deleted / unchanged)
                 against the destination. Queryable destinations get a true
                 diff; non-queryable destinations get a sample preview.
+                Refused for ``sync.backfill`` because its preview is deliberately
+                bounds-only and source-query-free.
                 Missing fields keep write semantics: partial upserts preserve
                 them, replace reports ``<default>``, and append-only writes
                 report INSERT. Snapshot-diff mirror previews use the exact

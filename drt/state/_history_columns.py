@@ -37,11 +37,12 @@ OPTIONAL_HISTORY_COLUMNS: tuple[str, ...] = (
     "approved_by",
     "exact",
     "ddl",
+    "backfill",
 )
 
 # Structured and typed fields are JSON text; scalar fields are stored as plain
 # text so they stay queryable (``WHERE approved_by = 'alice'``).
-_JSON_COLUMNS = frozenset({"guards", "exact", "ddl"})
+_JSON_COLUMNS = frozenset({"guards", "exact", "ddl", "backfill"})
 
 
 def encode_optional(entry: HistoryEntry, present: Sequence[str]) -> list[str | None]:
