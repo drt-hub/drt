@@ -105,7 +105,7 @@ def test_a_successful_add_is_reported_present_and_listing_failure_means_legacy(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     added: list[str] = []
-    expected = ("guards", "plan_id", "approved_by", "exact", "ddl")
+    expected = ("guards", "plan_id", "approved_by", "exact", "ddl", "backfill")
     assert resolve_optional_columns(lambda: ["sync_name"], added.append, table="t") == expected
     assert added == list(expected)
 
@@ -148,8 +148,9 @@ def test_scalar_columns_are_plain_text_and_structured_values_stay_json() -> None
         approved_by="alice",
         exact=True,
         ddl=["ALTER TABLE t ADD COLUMN c TEXT NULL"],
+        backfill={"effective_start": 0, "ceiling": 6, "windows_planned": 2},
     )
-    present = ("guards", "plan_id", "approved_by", "exact", "ddl")
+    present = ("guards", "plan_id", "approved_by", "exact", "ddl", "backfill")
 
     cells = encode_optional(entry, present)
 
@@ -159,6 +160,7 @@ def test_scalar_columns_are_plain_text_and_structured_values_stay_json() -> None
         "alice",
         "true",
         '["ALTER TABLE t ADD COLUMN c TEXT NULL"]',
+        '{"effective_start": 0, "ceiling": 6, "windows_planned": 2}',
     ]
     assert decode_optional(present, cells) == {
         "guards": {"forced": True, "tripped": []},
@@ -166,6 +168,7 @@ def test_scalar_columns_are_plain_text_and_structured_values_stay_json() -> None
         "approved_by": "alice",
         "exact": True,
         "ddl": ["ALTER TABLE t ADD COLUMN c TEXT NULL"],
+        "backfill": {"effective_start": 0, "ceiling": 6, "windows_planned": 2},
     }
     # Plain text that merely looks like JSON stays a string for a scalar column.
     assert decode_optional(("approved_by",), ["123"]) == {"approved_by": "123"}

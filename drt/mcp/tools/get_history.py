@@ -13,11 +13,9 @@ if TYPE_CHECKING:
 
 
 def get_history(ctx: McpContext, sync_name: str | None = None, limit: int = 20) -> dict[str, Any]:
-    from dataclasses import asdict
-
     from drt.state.factory import build_state_bundle
 
     entries = build_state_bundle(ctx.load_project_for_state(), ctx.project_dir).history.read(
         sync_name=sync_name, limit=limit
     )
-    return {"entries": [asdict(e) for e in entries]}
+    return {"entries": [e.to_json_dict() for e in entries]}

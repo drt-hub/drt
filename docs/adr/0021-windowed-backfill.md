@@ -1,6 +1,7 @@
 # ADR 0021 — Windowed backfill for incremental syncs
 
-- **Status:** Accepted 2026-11-15 (owner approved all eight recommendations below).
+- **Status:** Accepted; implementation slices 1–4 complete 2026-11-28. Plan/apply
+  and exact replay remain slices 5–6.
 - **Issue:** [#758](https://github.com/drt-hub/drt/issues/758)
 - **Relates to:** [ADR 0005](0005-state-location-and-write-grants.md) (durable state),
   [ADR 0007](0007-protocol-stability-policy.md) (additive capability Protocols),
@@ -975,10 +976,10 @@ dry-run previews stay open).
 
 `run_results.json` (and `--output json`) entries for a backfill sync carry `backfill`
 (the plan summary) and `windows[]` (one object per attempted window with bounds, row
-counts, outcome and checkpoint state). A run that raises reports no window detail,
-because the CLI receives the exception rather than the result; the durable checkpoint
-remains the source of truth for progress. Window OTel spans, aggregate history/alert
-wording and dry-run previews are still open.
+counts, outcome and checkpoint state). A raised window carries the same sanitized
+bounds/count/status metadata on the exception so the CLI and MCP can serialize it;
+the durable checkpoint remains the source of truth for resume. Window OTel spans,
+aggregate history/alert wording and dry-run previews are still open.
 
 ## Amendment 2026-11-27 (slice 4 adversarial review)
 

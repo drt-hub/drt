@@ -722,8 +722,8 @@ class SyncOptions(BaseModel):
                 "nested cursor paths are not supported for windowed backfill; "
                 "expose the field as a top-level column in the model."
             )
-        # TODO(ADR 0021 slice 4): reject CLI --limit with sync.backfill. The
-        # config model cannot see invocation flags, and slice 4 owns that CLI
+        # CLI/MCP reject --limit with sync.backfill. The config model cannot
+        # see invocation flags, so the entry-point and engine checks own that
         # range/option validation.
         return self
 

@@ -498,7 +498,27 @@ class TestHistoryEntryCorrelationIds:
             (tmp_path / ".drt" / "history" / f"{entry.sync_name}.jsonl").read_text().splitlines()
         )
 
-        assert not {"guards", "plan_id", "approved_by", "exact"} & set(json.loads(line))
+        assert not {"guards", "plan_id", "approved_by", "exact", "ddl", "backfill"} & set(
+            json.loads(line)
+        )
+
+    def test_backfill_summary_round_trips_without_window_rows(self, tmp_path: Path) -> None:
+        mgr = HistoryManager(tmp_path)
+        entry = _entry()
+        entry.backfill = {
+            "effective_start": 0,
+            "ceiling": 6,
+            "windows_planned": 2,
+            "windows_completed": 1,
+            "failed_window": 1,
+            "failed_window_bounds": {"low": 3, "high": 6},
+            "final_checkpoint": "3",
+        }
+        mgr.append(entry)
+
+        [loaded] = mgr.read(sync_name=entry.sync_name)
+        assert loaded.backfill == entry.backfill
+        assert "windows" not in loaded.to_json_dict()
 
     def test_a_pre_762_jsonl_line_still_loads(self, tmp_path: Path) -> None:
         """The reader unpacks each line via HistoryEntry(**data); a line
@@ -525,3 +545,4 @@ class TestHistoryEntryCorrelationIds:
         [loaded] = mgr.read(sync_name="s")
         assert loaded.run_id is None
         assert loaded.sync_run_id is None
+        assert loaded.backfill is None

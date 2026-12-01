@@ -38,8 +38,10 @@ from tests.unit.test_engine import (
 class _RecSpan:
     """Records everything the engine does to a span."""
 
-    def __init__(self, name: str) -> None:
+    def __init__(self, name: str, tracer: _RecTracer) -> None:
         self.name = name
+        self._tracer = tracer
+        self.parent = tracer._active[-1] if tracer._active else None
         self.attributes: dict[str, Any] = {}
         self.status: Any = "UNSET"
         self.exceptions: list[BaseException] = []
@@ -47,9 +49,11 @@ class _RecSpan:
 
     # context-manager form (start_as_current_span)
     def __enter__(self) -> _RecSpan:
+        self._tracer._active.append(self)
         return self
 
     def __exit__(self, *_exc: object) -> Literal[False]:
+        assert self._tracer._active.pop() is self
         self.ended = True
         return False
 
@@ -73,14 +77,15 @@ class _RecSpan:
 class _RecTracer:
     def __init__(self) -> None:
         self.spans: list[_RecSpan] = []
+        self._active: list[_RecSpan] = []
 
     def start_as_current_span(self, name: str, *_a: object, **_k: object) -> _RecSpan:
-        span = _RecSpan(name)
+        span = _RecSpan(name, self)
         self.spans.append(span)
         return span
 
     def start_span(self, name: str, *_a: object, **_k: object) -> _RecSpan:
-        span = _RecSpan(name)
+        span = _RecSpan(name, self)
         self.spans.append(span)
         return span
 
@@ -281,6 +286,62 @@ def test_run_span_records_exception_and_error_status(
     assert run.ended is True
     # The extract span is still ended even though extraction raised.
     assert rec_tracer.one("drt.sync.extract").ended is True
+
+
+def test_backfill_window_spans_parent_extract_and_load_without_row_data(
+    rec_tracer: _RecTracer, tmp_path: Path
+) -> None:
+    from tests.unit.test_backfill_engine import (
+        MemoryState,
+        RecordingDestination,
+        WindowSource,
+        _observer,
+        _profile,
+        _sync,
+    )
+
+    state = MemoryState()
+    result = run_sync(
+        _sync(end=6),
+        WindowSource(
+            [
+                {"cursor": 1, "secret": "first-row-secret"},
+                {"cursor": 4, "secret": "second-row-secret"},
+            ]
+        ),
+        RecordingDestination(),
+        _profile(),
+        tmp_path,
+        observer=_observer(state),
+        allow_backfill_execution=True,
+    )
+
+    windows = rec_tracer.by_name("drt.sync.backfill.window")
+    assert len(windows) == 2
+    assert all(span.parent is rec_tracer.one("drt.sync.run") for span in windows)
+    assert [span.attributes["backfill.window.low"] for span in windows] == [0, 3]
+    assert [span.attributes["backfill.window.high"] for span in windows] == [3, 6]
+    assert [span.attributes["backfill.window.rows_extracted"] for span in windows] == [1, 1]
+    assert all(
+        set(span.attributes)
+        == {
+            "backfill.window.index",
+            "backfill.window.low",
+            "backfill.window.high",
+            "backfill.window.rows_extracted",
+            "backfill.window.rows_synced",
+            "backfill.window.rows_failed",
+            "backfill.window.rows_skipped",
+        }
+        for span in windows
+    )
+    assert "secret" not in repr([span.attributes for span in windows])
+    assert result.success == 2
+
+    extracts = rec_tracer.by_name("drt.sync.extract")
+    loads = rec_tracer.by_name("drt.sync.load")
+    assert [span.parent for span in extracts] == windows
+    assert [span.parent for span in loads] == windows
 
 
 # ---------------------------------------------------------------------------
