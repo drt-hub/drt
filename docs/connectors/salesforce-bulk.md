@@ -111,13 +111,24 @@ Bulk ingest job for the permitted rows. This avoids one REST lookup per row;
 Every external ID must occur only once in one match-policy run. Exact duplicate
 custom external IDs (and 15/18-character native-ID aliases) are rejected before
 authentication, so one Salesforce record can never receive order-dependent
-duplicate updates or creates.
+duplicate updates or creates. drt also rejects custom external IDs that differ
+only by case in one run, including fields Salesforce has been configured to
+treat as case-sensitive, so lookup resolution remains unambiguous.
 
 The match is a read-then-write operation, not a transaction. If another client
 creates or deletes a record after the Bulk Query finishes, Salesforce may
 reject the later ingest row normally. drt never converts that race into an
-opposite-policy write. The integration user therefore needs permission to read
-the target object as well as the usual Bulk API write permission.
+opposite-policy write. For `create_only`, mark the custom external-ID field as
+**Unique** in Salesforce: that lets Salesforce reject a row created by another
+client after the lookup, rather than allowing a duplicate. The integration user
+therefore needs permission to read the target object as well as the usual Bulk
+API write permission.
+
+Match-policy lookups support Salesforce's native `Id` and text custom external
+IDs. Values are sent as escaped SOQL string literals, so Number external-ID
+fields are not supported. Very large runs may also take longer to begin writing:
+drt executes one Bulk Query job at a time for each safely sized external-ID
+chunk before submitting its one narrowed ingest job.
 
 ## Notes
 
