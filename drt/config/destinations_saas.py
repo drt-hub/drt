@@ -392,6 +392,7 @@ class ZendeskDestinationConfig(DescribableConfig):
     object: Literal["user", "organization"] = "user"
     id_field: str | None = None
     custom_fields_template: str | None = None
+    poll_timeout_seconds: int = Field(default=120, gt=0)
     # Rows without an identity (id / external_id / user email) are blind creates (ADR 0023).
     retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry

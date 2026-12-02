@@ -37,6 +37,15 @@ def _response(status_code: int = 200, text: str = "{}") -> MagicMock:
     response.status_code = status_code
     response.text = text
     response.raise_for_status.return_value = None
+    response.json.return_value = {
+        "job_status": {
+            "id": "job-1",
+            "status": "completed",
+            "total": 100,
+            "progress": 100,
+            "results": [{"success": True} for _ in range(100)],
+        }
+    }
     return response
 
 

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import logging
 from pathlib import Path
 from typing import Any
@@ -51,7 +52,21 @@ def _unexpected(request: httpx.Request, _harness: BlindCreateFaultHarness) -> ht
 
 
 def _ok(request: httpx.Request, object_id: int) -> httpx.Response:
-    return httpx.Response(200, json={"job_status": {"id": str(object_id)}}, request=request)
+    payload = json.loads(request.content)
+    user_count = len(payload.get("users", []))
+    return httpx.Response(
+        200,
+        json={
+            "job_status": {
+                "id": str(object_id),
+                "status": "completed",
+                "total": user_count,
+                "progress": user_count,
+                "results": [{"success": True} for _ in range(user_count)],
+            }
+        },
+        request=request,
+    )
 
 
 def _user_key(payload: dict[str, Any]) -> Any:

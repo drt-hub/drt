@@ -32,8 +32,10 @@ from __future__ import annotations
 
 import json
 import logging
+import time
 from collections.abc import Callable, Iterator
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 
@@ -57,9 +59,20 @@ logger = logging.getLogger(__name__)
 _ZENDESK_API_TEMPLATE = "https://{subdomain}.zendesk.com/api/v2"
 _ZENDESK_MAX_USER_BATCH_SIZE = 100
 _ZENDESK_MAX_REQUESTS_PER_SECOND = 11
+_ZENDESK_INITIAL_POLL_BACKOFF_SECONDS = 1.0
+_ZENDESK_POLL_BACKOFF_MULTIPLIER = 1.5
+_ZENDESK_MAX_POLL_BACKOFF_SECONDS = 10.0
 _USER_CUSTOM_FIELDS_KEY = "user_fields"
 _ORGANIZATION_CUSTOM_FIELDS_KEY = "organization_fields"
 _CANONICAL_ID_FIELDS = {"id", "external_id"}
+
+
+class _ZendeskJobFailure(RuntimeError):
+    """A safe, content-free failure for a whole asynchronous user chunk."""
+
+
+class _ZendeskPollUnknown(_ZendeskJobFailure):
+    """The submitted user job may have completed, but polling could not prove it."""
 
 
 class ZendeskDestination:
@@ -180,13 +193,33 @@ class ZendeskDestination:
             )
             try:
                 rate_limiter.acquire()
-                with_retry(
+                response = with_retry(
                     do_post,
                     retry_config,
                     operation=operation,
                     on_delivery_unknown=on_unknown,
                 )
+                job_status = _extract_job_status(response)
+                if job_status.get("status") not in {"completed", "failed"}:
+                    job_status = _poll_user_job(
+                        initial_job_status=job_status,
+                        client=client,
+                        config=config,
+                        base_url=base_url,
+                        auth=auth,
+                        headers=headers,
+                        rate_limiter=rate_limiter,
+                        retry_config=retry_config,
+                    )
+                _verify_user_job(job_status, expected_results=len(chunk))
                 result.success += len(chunk)
+            except _ZendeskJobFailure as exc:
+                for index, record, _ in chunk:
+                    _add_row_error(result, index, record, None, str(exc))
+                if sync_options.on_error == "fail":
+                    result.skipped += remaining
+                    result.unattempted.extend(index for index, _, _ in remaining_payloads)
+                    break
             except DeliveryUnknownError as exc:
                 for index, record, _ in chunk:
                     _add_row_error(result, index, record, exc.http_status, str(exc))
@@ -296,6 +329,182 @@ class ZendeskDestination:
                     result.skipped += len(records) - index - 1
                     result.unattempted.extend(range(index + 1, len(records)))
                     break
+
+
+def _extract_job_status(response: httpx.Response) -> dict[str, Any]:
+    """Return Zendesk's job_status object without surfacing response content."""
+    try:
+        payload = response.json()
+    except (TypeError, ValueError):
+        return {}
+    if not isinstance(payload, dict):
+        return {}
+    job_status = payload.get("job_status")
+    return dict(job_status) if isinstance(job_status, dict) else {}
+
+
+def _poll_user_job(
+    *,
+    initial_job_status: dict[str, Any],
+    client: httpx.Client,
+    config: ZendeskDestinationConfig,
+    base_url: str,
+    auth: httpx.BasicAuth,
+    headers: dict[str, str],
+    rate_limiter: RateLimiterBackend,
+    retry_config: RetryConfig,
+) -> dict[str, Any]:
+    """Poll an accepted user bulk job without ever replaying its POST."""
+    job_status = initial_job_status
+    job_id = _safe_job_label(job_status.get("id"))
+    poll_url = job_status.get("url")
+    if isinstance(poll_url, str) and poll_url.strip():
+        # Credentials are sent on the poll: only follow a URL on the same origin as the
+        # account's API base, never one an upstream response points elsewhere.
+        polled, base = urlsplit(poll_url), urlsplit(base_url)
+        if (polled.scheme, polled.netloc.lower()) != (base.scheme, base.netloc.lower()):
+            poll_url = None
+    if not isinstance(poll_url, str) or not poll_url.strip():
+        if job_id == "unknown":
+            raise _ZendeskJobFailure(
+                _unverifiable_job_message(job_id=job_id, status=_job_status_label(job_status))
+            )
+        poll_url = f"{base_url}/job_statuses/{job_id}.json"
+
+    deadline = time.monotonic() + config.poll_timeout_seconds
+    backoff = _ZENDESK_INITIAL_POLL_BACKOFF_SECONDS
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise _ZendeskPollUnknown(
+                _poll_unknown_message(
+                    job_id=job_id,
+                    status=_job_status_label(job_status),
+                    reason="polling timed out",
+                )
+            )
+        time.sleep(min(backoff, remaining))
+        if time.monotonic() >= deadline:
+            raise _ZendeskPollUnknown(
+                _poll_unknown_message(
+                    job_id=job_id,
+                    status=_job_status_label(job_status),
+                    reason="polling timed out",
+                )
+            )
+
+        def do_get() -> httpx.Response:
+            rate_limiter.acquire()
+            request_remaining = deadline - time.monotonic()
+            response = client.get(
+                poll_url,
+                auth=auth,
+                headers=headers,
+                timeout=max(0.1, min(30.0, request_remaining)),
+            )
+            response.raise_for_status()
+            return response
+
+        poll_retry_config = retry_config.model_copy(
+            update={"max_backoff": min(retry_config.max_backoff, remaining)}
+        )
+        try:
+            response = with_retry(
+                do_get,
+                poll_retry_config,
+                operation=OperationSafety.IDEMPOTENT,
+            )
+        except Exception as exc:
+            raise _ZendeskPollUnknown(
+                _poll_unknown_message(
+                    job_id=job_id,
+                    status=_job_status_label(job_status),
+                    reason="polling failed",
+                )
+            ) from exc
+
+        if time.monotonic() > deadline:
+            raise _ZendeskPollUnknown(
+                _poll_unknown_message(
+                    job_id=job_id,
+                    status=_job_status_label(job_status),
+                    reason="polling timed out",
+                )
+            )
+        polled_status = _extract_job_status(response)
+        if not polled_status:
+            raise _ZendeskPollUnknown(
+                _poll_unknown_message(
+                    job_id=job_id,
+                    status=_job_status_label(job_status),
+                    reason="polling returned an unverifiable response",
+                )
+            )
+        job_status = {**job_status, **polled_status}
+        job_id = _safe_job_label(job_status.get("id"))
+        if job_status.get("status") in {"completed", "failed"}:
+            return job_status
+        backoff = min(
+            backoff * _ZENDESK_POLL_BACKOFF_MULTIPLIER,
+            _ZENDESK_MAX_POLL_BACKOFF_SECONDS,
+        )
+
+
+def _verify_user_job(job_status: dict[str, Any], *, expected_results: int) -> None:
+    """Require positive proof for every user without guessing row attribution."""
+    job_id = _safe_job_label(job_status.get("id"))
+    status = _job_status_label(job_status)
+    if status == "failed":
+        raise _ZendeskJobFailure(
+            f"Zendesk user bulk job {job_id} ended with status failed; Zendesk does not "
+            "document a mapping from results to input rows, so individual failures cannot "
+            "be attributed and the whole chunk failed."
+        )
+    if status != "completed":
+        raise _ZendeskJobFailure(_unverifiable_job_message(job_id=job_id, status=status))
+
+    results = job_status.get("results")
+    if not isinstance(results, list) or not results or len(results) < expected_results:
+        raise _ZendeskJobFailure(_unverifiable_job_message(job_id=job_id, status=status))
+    if any(not isinstance(item, dict) or "success" not in item for item in results):
+        raise _ZendeskJobFailure(_unverifiable_job_message(job_id=job_id, status=status))
+    if any(item.get("success") is not True for item in results):
+        raise _ZendeskJobFailure(
+            f"Zendesk user bulk job {job_id} ended with status completed and contained a "
+            "failed result; Zendesk does not document a mapping from results to input rows, "
+            "so individual failures cannot be attributed and the whole chunk failed."
+        )
+
+
+def _safe_job_label(value: Any) -> str:
+    if isinstance(value, (str, int)) and not isinstance(value, bool):
+        text = str(value).strip()
+        if text:
+            return text[:100]
+    return "unknown"
+
+
+def _job_status_label(job_status: dict[str, Any]) -> str:
+    value = job_status.get("status")
+    if isinstance(value, str) and value in {"queued", "working", "failed", "completed"}:
+        return value
+    return "unknown"
+
+
+def _unverifiable_job_message(*, job_id: str, status: str) -> str:
+    return (
+        f"Zendesk user bulk job {job_id} ended with status {status}, but its results were "
+        "unverifiable; Zendesk does not document a mapping from results to input rows, so "
+        "individual failures cannot be attributed and the whole chunk failed."
+    )
+
+
+def _poll_unknown_message(*, job_id: str, status: str, reason: str) -> str:
+    return (
+        f"Zendesk user bulk job {job_id} {reason} with last status {status}; delivery is "
+        "unknown because the submitted POST may have been processed. The chunk was not "
+        "re-posted, and individual failures cannot be attributed."
+    )
 
 
 def _resolve_credentials(config: ZendeskDestinationConfig) -> dict[str, str]:
