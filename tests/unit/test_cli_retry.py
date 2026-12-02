@@ -278,28 +278,27 @@ class _FakeChunkLocalStagedDestination:
 
 
 class _FakeSalesforceBulkDestination:
-    """Mirrors SalesforceBulkDestination's real quirk: every RowError from a
-    failed-results CSV row reports ``batch_index=0``, regardless of which
-    accumulated record actually failed (drt/destinations/salesforce_bulk.py).
-    """
+    """Mirrors Salesforce match policies' global failed-result attribution."""
 
     def __init__(self, fail_ids: set[int]) -> None:
         self.fail_ids = fail_ids
         self._records: list[dict] = []
+        self.stage_calls: list[list[dict]] = []
         self.finalize_calls = 0
 
     def stage(self, records, config, sync_options):  # type: ignore[no-untyped-def]
+        self.stage_calls.append(records)
         self._records.extend(records)
 
     def finalize(self, config, sync_options):  # type: ignore[no-untyped-def]
         self.finalize_calls += 1
         result = SyncResult()
-        for rec in self._records:
+        for i, rec in enumerate(self._records):
             if rec.get("id") in self.fail_ids:
                 result.failed += 1
                 result.row_errors.append(
                     RowError(
-                        batch_index=0,
+                        batch_index=i,
                         record_preview=str(rec)[:200],
                         http_status=None,
                         error_message="sf__Error from failedResults",
@@ -596,20 +595,16 @@ def test_retry_staged_finalize_exception_is_reported_and_keeps_queue(
     assert dest.finalize_calls == 1
 
 
-def test_retry_salesforce_bulk_never_trusts_batch_index_attribution(
+def test_retry_salesforce_default_upsert_keeps_ambiguous_attribution_queued(
     salesforce_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Salesforce's failedResults CSV carries no original-position info, so
-    its destination always reports RowError.batch_index=0 (verified against
-    drt/destinations/salesforce_bulk.py). Naive attribution (failed count ==
-    len(distinct indices) -> trust it) would wrongly conclude only the
-    record at index 0 failed and silently drop the other entry from the DLQ,
-    even though which record actually failed is unknown.
+    """Default upsert may use a best-effort failed-results fallback, so retry
+    must retain the whole group instead of relying on a coincidentally plausible
+    index. Match policies take the strict-attribution path below.
 
-    Deliberately only 2 entries against this fixture's batch_size=2 (a
-    single stage() call) — the multi-chunk guard would otherwise force
-    ``pinpointed = False`` on its own and this test wouldn't actually
-    exercise the salesforce_bulk-specific check.
+    Deliberately only 2 entries against this fixture's batch_size=2 so this
+    test exercises Salesforce's default-upsert guard rather than the generic
+    multi-chunk guard.
     """
     store = _seed(salesforce_project, [1, 2])
     dest = _FakeSalesforceBulkDestination(fail_ids={2})
@@ -622,6 +617,38 @@ def test_retry_salesforce_bulk_never_trusts_batch_index_attribution(
     remaining = store.read("post_users")
     assert {e.record["id"] for e in remaining} == {1, 2}
     assert dest.finalize_calls == 1
+
+
+def test_retry_salesforce_create_only_keeps_only_the_global_failure(
+    salesforce_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A strict Salesforce match policy may span stage chunks but still reports
+    global failed indices. Its successful narrowed-insert rows must leave the
+    DLQ, so a later retry never sends them again.
+    """
+    sync_path = salesforce_project / "syncs" / "post_users.yml"
+    sync_data = yaml.safe_load(sync_path.read_text())
+    sync_data["destination"]["external_id_field"] = "External_Id__c"
+    sync_data["sync"]["match_policy"] = "create_only"
+    sync_path.write_text(yaml.safe_dump(sync_data))
+
+    store = _seed(salesforce_project, [1, 2, 3])
+    dest = _FakeSalesforceBulkDestination(fail_ids={3})
+    _patch_dest(monkeypatch, dest)
+
+    first = runner.invoke(app, ["retry", "post_users"])
+
+    assert first.exit_code == 0, first.output
+    assert "2 succeeded, 1 still failing" in first.output
+    assert [entry.record["id"] for entry in store.read("post_users")] == [3]
+    assert [[record["id"] for record in chunk] for chunk in dest.stage_calls] == [[1, 2], [3]]
+
+    dest.fail_ids.clear()
+    second = runner.invoke(app, ["retry", "post_users"])
+
+    assert second.exit_code == 0, second.output
+    assert store.depth("post_users") == 0
+    assert [[record["id"] for record in chunk] for chunk in dest.stage_calls] == [[1, 2], [3], [3]]
 
 
 def test_retry_partial_keeps_failures_and_bumps_attempts(

@@ -284,9 +284,10 @@ def _replay_dead_letters(
         # finalize() covers the full accumulated staging set. Whether
         # RowError.batch_index is global across to_retry or local to the
         # individual stage() chunk it came from is not defined by the
-        # StagedDestination Protocol — the correlation loop below only trusts
-        # it when this whole set was staged in a single chunk, where the two
-        # conventions coincide (see the guard there for the multi-chunk case).
+        # StagedDestination Protocol. Salesforce match policies are the
+        # explicit exception: their Bulk failed-results rows are correlated to
+        # the full staged input by SalesforceBulkDestination, so its strict
+        # update_only/create_only indices are globally meaningful.
         retry_groups = iter([(to_retry, result)])
     else:
         # Keep load() result processing interleaved with each call, preserving
@@ -395,7 +396,16 @@ def _replay_dead_letters(
                     pinpointed = False
                     unattempted_idx.clear()
                 if isinstance(dest, StagedDestination):
-                    if len(retry_group) > sync.sync.batch_size:
+                    salesforce_match_policy = (
+                        sync.destination.type == "salesforce_bulk"
+                        and sync.sync.match_policy != "upsert"
+                    )
+                    if salesforce_match_policy:
+                        # Salesforce match policies strictly map failed-result
+                        # rows to their global staged indices, even when the
+                        # retry itself called stage() in multiple chunks.
+                        pass
+                    elif len(retry_group) > sync.sync.batch_size:
                         # StagedDestination's Protocol (drt/destinations/base.py)
                         # does not define whether RowError.batch_index from
                         # finalize() is local to the individual stage() call it
@@ -414,11 +424,10 @@ def _replay_dead_letters(
                         pinpointed = False
                     elif sync.destination.type == "salesforce_bulk":
                         # Salesforce's failed-results CSV does not expose the
-                        # original accumulated-list position; its destination
-                        # currently emits 0 for every RowError.batch_index
-                        # regardless of chunk count. Even a single-chunk retry's
-                        # one such error therefore cannot safely identify record
-                        # 0 as the failed source row.
+                        # original accumulated-list position for the default
+                        # upsert path's best-effort fallback. Match policies
+                        # have already bypassed this branch because their
+                        # strict full-batch attribution is safe to consume.
                         pinpointed = False
                 err_by_idx = {e.batch_index: e for e in result.row_errors}
 
