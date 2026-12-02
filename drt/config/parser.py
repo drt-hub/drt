@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 import yaml
 from pydantic import ValidationError
-from pydantic_core import InitErrorDetails
+from pydantic_core import InitErrorDetails, PydanticCustomError
 
 from drt.config.models import ColumnConfig, ProjectConfig, SyncConfig
 from drt.config.vars import expand_vars, has_var_template, render_vars, resolve_vars
@@ -20,6 +20,9 @@ if TYPE_CHECKING:
     from drt.integrations.dbt import ManifestCache
 
 _ENV_VAR_PATTERN = re.compile(r"\$\{([^}]+)\}")
+_HOOK_YAML_KEY_PATTERN = re.compile(
+    r"(?m)(?:^|[,{])[ \t]*['\"]?(?:hooks|on_run_start|on_run_end)['\"]?[ \t]*:"
+)
 
 
 def _expand_env_vars_in_str(value: str) -> str:
@@ -105,6 +108,37 @@ def _yaml_error_message(path: Path, exc: yaml.YAMLError) -> str:
     if mark is not None:
         message += f" at line {mark.line + 1}, column {mark.column + 1}"
     return message
+
+
+def _yaml_text_may_contain_hooks(text: str) -> bool:
+    """Conservatively identify hook-bearing YAML without parsing or echoing it."""
+    return _HOOK_YAML_KEY_PATTERN.search(text) is not None
+
+
+def _load_strict_yaml(path: Path) -> Any:
+    """Load YAML, sanitizing parser failures only when hook keys are present.
+
+    Ordinary strict-loader callers historically receive PyYAML's exact
+    exception object, including its concrete subtype, args, and marks.  Hook
+    files need a content-free boundary because PyYAML diagnostics include
+    source excerpts.  The sanitized exception is raised after leaving the
+    ``except`` block so the original parser error is not retained through
+    ``__context__`` even when exception-graph consumers ignore
+    ``__suppress_context__``.
+    """
+    with path.open() as stream:
+        text = stream.read()
+        stream.seek(0)
+        safe_error: ConfigValidationError | None = None
+        try:
+            data = yaml.safe_load(stream)
+        except yaml.YAMLError as exc:
+            if not _yaml_text_may_contain_hooks(text):
+                raise
+            safe_error = ConfigValidationError(_yaml_error_message(path, exc))
+    if safe_error is not None:
+        raise safe_error from None
+    return data
 
 
 def _expand_hook_env_vars(data: Any, *, prefix: str) -> Any:
@@ -284,15 +318,25 @@ def safe_hook_validation_error(exc: ValidationError) -> HookValidationError:
 
     ``ValidationError.__str__`` includes ``input_value`` and can therefore
     disclose values expanded from ``${ENV}``, including complete hook SQL.
-    The reconstructed error deliberately has ``None`` inputs but preserves
-    locations, types, messages, and validator context.  Ordinary non-hook
+    The reconstructed error deliberately has ``None`` inputs and preserves
+    only locations, types, and messages.  In particular it never copies
+    validator ``ctx``: Pydantic's ``value_error`` context contains the
+    original validator exception, whose chain may retain Jinja source.
+    Ordinary non-hook
     configuration failures are never passed here: strict loaders re-raise the
     original ``ValidationError`` as their established public contract.
     """
-    line_errors = cast(
-        list[InitErrorDetails],
-        exc.errors(include_input=False, include_url=False),
-    )
+    line_errors = [
+        cast(
+            InitErrorDetails,
+            {
+                "type": PydanticCustomError(str(error["type"]), str(error["msg"])),
+                "loc": tuple(error["loc"]),
+                "input": None,
+            },
+        )
+        for error in exc.errors(include_input=False, include_url=False)
+    ]
     return HookValidationError.from_exception_data(exc.title, line_errors)
 
 
@@ -367,11 +411,7 @@ def load_project(project_dir: Path = Path(".")) -> ProjectConfig:
         raise FileNotFoundError(
             f"drt_project.yml not found in {project_dir}. Run `drt init` first."
         )
-    try:
-        with config_path.open() as f:
-            data = yaml.safe_load(f)
-    except yaml.YAMLError as exc:
-        raise ConfigValidationError(_yaml_error_message(config_path, exc)) from None
+    data = _load_strict_yaml(config_path)
     # Project hook fields share sync-hook trust semantics: ${ENV_VAR} is trusted
     # deployment configuration, while SQL Jinja remains untouched for the
     # strict phase-aware renderer. Existing project fields keep their behavior.
@@ -379,12 +419,16 @@ def load_project(project_dir: Path = Path(".")) -> ProjectConfig:
         for phase in ("on_run_start", "on_run_end"):
             if phase in data:
                 data[phase] = _expand_hook_env_vars({phase: data[phase]}, prefix="")[phase]
+    hook_error: HookValidationError | None = None
     try:
         project = ProjectConfig.model_validate(data)
     except ValidationError as exc:
         if _project_has_hooks(data):
-            raise safe_hook_validation_error(exc) from None
-        raise
+            hook_error = safe_hook_validation_error(exc)
+        else:
+            raise
+    if hook_error is not None:
+        raise hook_error from None
 
     # Enterprise audit extension point (#299, ADR 0008) — ADR 0008 names
     # both load_syncs and load_project as config_changed's trigger points;
@@ -461,19 +505,19 @@ def load_syncs(
     syncs = []
     manifest_cache: ManifestCache = {}
     for path in sorted(syncs_dir.glob("*.yml")):
-        try:
-            with path.open() as f:
-                data = yaml.safe_load(f)
-        except yaml.YAMLError as exc:
-            raise ConfigValidationError(_yaml_error_message(path, exc)) from None
+        data = _load_strict_yaml(path)
         data = _expand_sync_env_vars(data)
         data = expand_sync_vars(data, resolved)
+        hook_error: HookValidationError | None = None
         try:
             sync = SyncConfig.model_validate(data)
         except ValidationError as exc:
             if _sync_has_hooks(data):
-                raise safe_hook_validation_error(exc) from None
-            raise
+                hook_error = safe_hook_validation_error(exc)
+            else:
+                raise
+        if hook_error is not None:
+            raise hook_error from None
         sync, _warning = _resolve_dbt_contract(sync, project_dir, manifest_path, manifest_cache)
         syncs.append(sync)
 

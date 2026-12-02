@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Iterator, Mapping
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -25,7 +27,7 @@ from drt.config.hooks import (
     render_hook_sql,
 )
 from drt.config.models import ProjectConfig, SyncConfig
-from drt.config.parser import HookValidationError, load_project, load_syncs
+from drt.config.parser import ConfigValidationError, HookValidationError, load_project, load_syncs
 from drt.config.profiles import RestApiProfile
 from drt.config.secrets import find_hardcoded_secrets
 from drt.docs.builder import build_manifest, collect_sync_yaml_texts
@@ -54,6 +56,42 @@ def _sync(*, hooks: dict | None = None, destination_type: str = "rest_api") -> S
     if hooks is not None:
         data["sync"] = {"hooks": hooks}
     return SyncConfig.model_validate(data)
+
+
+def _exception_graph_values(root: BaseException) -> Iterator[Any]:
+    """Walk the diagnostic object graph, excluding traceback frame locals."""
+    pending: list[Any] = [root]
+    seen: set[int] = set()
+    while pending:
+        value = pending.pop()
+        identity = id(value)
+        if identity in seen:
+            continue
+        seen.add(identity)
+        yield value
+        if isinstance(value, BaseException):
+            pending.extend((value.__cause__, value.__context__, value.args))
+            if isinstance(value, ValidationError):
+                pending.append(value.errors(include_url=False))
+        elif isinstance(value, Mapping):
+            pending.extend(value.keys())
+            pending.extend(value.values())
+        elif isinstance(value, (list, tuple, set, frozenset)):
+            pending.extend(value)
+
+
+def _yaml_error_arg_signature(value: Any) -> Any:
+    if isinstance(value, yaml.error.Mark):
+        return (
+            type(value),
+            value.name,
+            value.index,
+            value.line,
+            value.column,
+            value.buffer,
+            value.pointer,
+        )
+    return value
 
 
 @pytest.mark.parametrize(
@@ -665,6 +703,95 @@ def test_malformed_hook_yaml_is_content_free_at_cli_mcp_and_strict_boundaries(
 
 
 @pytest.mark.parametrize(
+    ("target", "yaml_text"),
+    [
+        ("project", "name: demo\nvars: [\n"),
+        (
+            "sync",
+            "name: users\nmodel: SELECT 1\n"
+            "destination: {type: rest_api, url: https://example.test\nbroken: [\n",
+        ),
+    ],
+)
+def test_strict_loaders_preserve_exact_pyyaml_error_for_malformed_non_hook_files(
+    tmp_path: Path, target: str, yaml_text: str
+) -> None:
+    if target == "project":
+        path = tmp_path / "drt_project.yml"
+        loader = load_project
+    else:
+        (tmp_path / "syncs").mkdir()
+        path = tmp_path / "syncs" / "users.yml"
+        loader = load_syncs
+    path.write_text(yaml_text)
+
+    with pytest.raises(yaml.YAMLError) as expected_info:
+        with path.open() as stream:
+            yaml.safe_load(stream)
+    with pytest.raises(yaml.YAMLError) as actual_info:
+        loader(tmp_path)
+
+    expected = expected_info.value
+    actual = actual_info.value
+    assert type(actual) is type(expected)
+    assert str(actual) == str(expected)
+    assert tuple(_yaml_error_arg_signature(value) for value in actual.args) == tuple(
+        _yaml_error_arg_signature(value) for value in expected.args
+    )
+    assert actual.problem_mark is not None
+    assert expected.problem_mark is not None
+    assert (
+        actual.problem_mark.name,
+        actual.problem_mark.index,
+        actual.problem_mark.line,
+        actual.problem_mark.column,
+    ) == (
+        expected.problem_mark.name,
+        expected.problem_mark.index,
+        expected.problem_mark.line,
+        expected.problem_mark.column,
+    )
+
+
+@pytest.mark.parametrize(
+    ("target", "expected_message"),
+    [
+        ("project", "drt_project.yml: invalid YAML at line 5, column 1"),
+        ("sync", "users.yml: invalid YAML at line 9, column 1"),
+    ],
+)
+def test_strict_loaders_use_exact_content_free_error_for_malformed_hook_files(
+    tmp_path: Path, target: str, expected_message: str
+) -> None:
+    credential = "ghp_ROUND5_YAML_CREDENTIAL"
+    if target == "project":
+        (tmp_path / "drt_project.yml").write_text(
+            f"name: demo\non_run_start:\n  - sql: SELECT '{credential}'\n    broken: [\n"
+        )
+        loader = load_project
+    else:
+        (tmp_path / "syncs").mkdir()
+        (tmp_path / "syncs" / "users.yml").write_text(
+            "name: users\nmodel: SELECT 1\n"
+            "destination: {type: rest_api, url: https://example.test}\n"
+            "sync:\n  hooks:\n    pre_extract:\n"
+            f"      - sql: SELECT '{credential}'\n"
+            "        broken: [\n"
+        )
+        loader = load_syncs
+
+    with pytest.raises(ConfigValidationError) as exc_info:
+        loader(tmp_path)
+
+    assert type(exc_info.value) is ConfigValidationError
+    assert str(exc_info.value) == expected_message
+    assert exc_info.value.args == (expected_message,)
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__context__ is None
+    assert credential not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
     ("target", "expected_location"),
     [("sync", "sync.hooks.pre_extract[1]"), ("project", "on_run_start[1]")],
 )
@@ -790,6 +917,45 @@ sync:
     assert exc_info.value.errors()
     assert secret not in str(exc_info.value)
     assert "input_value" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("target", ["project", "sync"])
+def test_hook_validation_exception_graph_retains_no_authored_or_expanded_sql(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    variable = "ROUND5_HOOK_GRAPH_SECRET"
+    credential = "ghp_ROUND5_EXPANDED_CREDENTIAL"
+    authored_sql = f"SELECT '${{{variable}}}' {{" + "{"
+    expanded_sql = f"SELECT '{credential}' {{" + "{"
+    monkeypatch.setenv(variable, credential)
+    if target == "project":
+        (tmp_path / "drt_project.yml").write_text(
+            f'name: demo\non_run_start:\n  - sql: "{authored_sql}"\n'
+        )
+        loader = load_project
+    else:
+        (tmp_path / "syncs").mkdir()
+        (tmp_path / "syncs" / "users.yml").write_text(
+            "name: users\nmodel: SELECT 1\n"
+            "destination: {type: rest_api, url: https://example.test}\n"
+            "sync:\n  hooks:\n    pre_extract:\n"
+            f'      - sql: "{authored_sql}"\n'
+        )
+        loader = load_syncs
+
+    with pytest.raises(HookValidationError) as exc_info:
+        loader(tmp_path)
+
+    graph_text = "\n".join(
+        text
+        for value in _exception_graph_values(exc_info.value)
+        for text in (str(value), repr(value))
+    )
+    for sensitive in (authored_sql, expanded_sql, credential, variable, "SELECT"):
+        assert sensitive not in graph_text
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__context__ is None
+    assert all("ctx" not in error for error in exc_info.value.errors(include_url=False))
 
 
 def test_offline_validation_skips_source_connector_checks_without_a_profile(

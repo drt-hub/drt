@@ -19,6 +19,7 @@ from jinja2 import BaseLoader, StrictUndefined, nodes, select_autoescape
 from jinja2.exceptions import TemplateError, TemplateSyntaxError
 from jinja2.sandbox import ImmutableSandboxedEnvironment
 from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic_core import PydanticCustomError
 
 from drt.config.duration import DURATION_JSON_PATTERN, parse_duration
 from drt.config.vars import env_vars
@@ -67,7 +68,8 @@ class HookStatement(BaseModel):
     @classmethod
     def _non_blank_sql(cls, value: str) -> str:
         if not value.strip():
-            raise ValueError("hook sql must be non-blank.")
+            raise PydanticCustomError("hook_sql_blank", "hook sql must be non-blank.") from None
+        syntax_error = False
         try:
             # SQL text, not HTML: select_autoescape (not a bare ``autoescape=False``) keeps
             # CodeQL's py/jinja2/autoescape-false rule quiet, as elsewhere in the engine.
@@ -77,20 +79,40 @@ class HookStatement(BaseModel):
             )
             environment.globals.clear()
             environment.parse(value)
-        except TemplateSyntaxError as exc:
+        except TemplateSyntaxError:
             # Jinja's message may quote the authored token or nearby template
-            # source.  Pydantic retains the original input separately too, so
-            # loader boundaries must additionally format ValidationError with
-            # ``include_input=False`` (see parser.py).
-            raise ValueError("hook SQL template error type TemplateSyntaxError.") from exc
+            # source.  Leave the exception handler before raising so neither
+            # ``__cause__`` nor ``__context__`` can retain its ``.source``.
+            # Loader boundaries additionally rebuild ValidationError without
+            # Pydantic's original input or validator context (see parser.py).
+            syntax_error = True
+        if syntax_error:
+            raise PydanticCustomError(
+                "hook_sql_template",
+                "hook SQL template error type TemplateSyntaxError.",
+            ) from None
         return value
 
     @field_validator("timeout")
     @classmethod
     def _valid_timeout(cls, value: str) -> str:
-        duration = parse_duration(value, field_name="hook timeout")
+        invalid_duration = False
+        try:
+            duration = parse_duration(value, field_name="hook timeout")
+        except ValueError:
+            # parse_duration diagnostics reproduce their input.  Hook field
+            # validators expose only a fixed policy message and do not retain
+            # the parser exception in their chain.
+            invalid_duration = True
+            duration = timedelta(0)
+        if invalid_duration:
+            raise PydanticCustomError(
+                "hook_timeout_invalid", "hook timeout must be a positive duration."
+            ) from None
         if duration > MAX_HOOK_TIMEOUT:
-            raise ValueError("hook timeout must be at most 1 hour.")
+            raise PydanticCustomError(
+                "hook_timeout_too_long", "hook timeout must be at most 1 hour."
+            ) from None
         return value
 
     @property
@@ -260,6 +282,8 @@ def render_hook_sql(
         sync_name=sync_name,
         sync_run_id=sync_run_id,
     )
+    rendered: str | None = None
+    diagnostic: str | None = None
     try:
         environment = _hook_environment(project_variables)
         parsed = environment.parse(statement.sql)
@@ -271,17 +295,22 @@ def render_hook_sql(
             environment.compile(parsed),
             environment.globals,
         )
-        return template.render(**context)
+        rendered = template.render(**context)
     except (TemplateError, ValueError) as exc:
         # Jinja exception messages and helper ValueErrors may embed authored
         # identifiers, constants, or source fragments.  Preserve only a safe
         # AST node classification; every other failure is identified by its
-        # exception type.  Statement phase/index is added by the caller.
+        # exception type.  Statement phase/index is added by the caller.  Raise
+        # after leaving this handler so the original exception is absent from
+        # both ``__cause__`` and ``__context__``.
         if isinstance(exc, _HookAstError):
             diagnostic = f"{phase} hook template error: {exc}"
         else:
             diagnostic = f"{phase} hook template error type {type(exc).__name__}."
-        raise ValueError(diagnostic) from exc
+    if diagnostic is not None:
+        raise ValueError(diagnostic) from None
+    assert rendered is not None
+    return rendered
 
 
 def _phase_statements(
