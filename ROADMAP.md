@@ -295,19 +295,37 @@ Released as **v1.3.0** on 2026-11-06. See [CHANGELOG.md](CHANGELOG.md#130---2026
 
 ---
 
-## v1.4 — Breadth (candidate)
+## v1.4 — Safe retries and backfill (in progress)
 
-**Theme: widen what `plan` can see and what a sync can express.** Scoped when picked up; nothing here blocks v1.3.
+**Theme: make replays and long backfills safe before widening what drt can reach.** The original "Breadth" candidate list was re-scoped on 2026-12-03: what actually landed on `main` since v1.3.3 is the reliability work, so v1.4 is named for it and cut from what is on `main`. Items that need a live vendor account, are feedback-gated, or are not finished move to v1.5.
 
-| Area | Issue | Scope |
+| Area | Issue | Status |
 |---|---|---|
-| plan/apply | [#472](https://github.com/drt-hub/drt/issues/472) | API-based plan reads for SaaS destinations — [ADR 0018](docs/adr/0018-api-based-plan-reads.md) accepted; HubSpot first (draft in review, needs a live HubSpot developer account to verify); then Salesforce, Notion, Intercom, Zendesk, Jira, Linear, Airtable |
-| plan/apply | [#471](https://github.com/drt-hub/drt/issues/471) | `--diff-fields` (feedback-gated) |
-| destinations | [#1237](https://github.com/drt-hub/drt/issues/1237) | HubSpot: preserve human edits (`propertiesWithHistory`); needs the same live account |
-| destinations | [#1183](https://github.com/drt-hub/drt/issues/1183), [#1306](https://github.com/drt-hub/drt/issues/1306) | Pipedrive follow-ups (persons shipped in v1.3): organizations and deals, contact-list merge, rate ceiling, error text |
-| reliability | [#1307](https://github.com/drt-hub/drt/issues/1307) | Retrying a non-idempotent create can duplicate the object — audit, then an ADR |
-| engine | [#758](https://github.com/drt-hub/drt/issues/758), [#764](https://github.com/drt-hub/drt/issues/764) | Windowed backfill; pre/post-sync SQL hooks |
-| orchestration | [#425](https://github.com/drt-hub/drt/issues/425), [#426](https://github.com/drt-hub/drt/issues/426) | Multi-destination fan-out; sync dependency graph |
+| engine | [#758](https://github.com/drt-hub/drt/issues/758) | **Windowed backfill — done on `main`** ([ADR 0021](docs/adr/0021-windowed-backfill.md), slices 1-4): sequential checkpointed windows, `--backfill-start/--backfill-end`, window spans, aggregate history, alert context, dry-run window plan. Live-warehouse backfill smoke still to run once before release. |
+| reliability | [#1307](https://github.com/drt-hub/drt/issues/1307) | **Non-idempotent create retries — done on `main`** ([ADR 0023](docs/adr/0023-non-idempotent-create-retries.md)): messaging, Notion/Linear/Jira/GitHub Actions, Zendesk, Mixpanel/Amplitude, Airtable/Elasticsearch/Google Ads classified; `retry_creates` escape hatch; retry-safety index. |
+| orchestration | [#425](https://github.com/drt-hub/drt/issues/425), [#426](https://github.com/drt-hub/drt/issues/426) | **Decided** ([ADR 0025](docs/adr/0025-fanout-and-sync-dependencies.md)): no `destinations:` list and no core dependency scheduling; fan-out guide shipped. |
+| destinations | [#1180](https://github.com/drt-hub/drt/issues/1180) | Kafka destination — merged. |
+| destinations | [#757](https://github.com/drt-hub/drt/issues/757) | Salesforce Bulk `match_policy` — in review. |
+| destinations | [#1373](https://github.com/drt-hub/drt/issues/1373) | Zendesk bulk-user job polling — in review (behaviour change). |
+| destinations | [#1306](https://github.com/drt-hub/drt/issues/1306) | Pipedrive rate ceilings and PII-safe errors — done; organizations/deals (#1183) move to v1.5. |
+| ecosystem | [#1372](https://github.com/drt-hub/drt/issues/1372) | dagster-drt resolves `secrets.toml` from the drt project at every boundary — done. |
+
+**Moved to v1.5:** [#764](https://github.com/drt-hub/drt/issues/764) SQL hooks ([ADR 0022](docs/adr/0022-sync-hooks.md); the config-only first PR is held until after the v1.4 tag so a release never accepts hook config that does not run), [#472](https://github.com/drt-hub/drt/issues/472) and [#1237](https://github.com/drt-hub/drt/issues/1237) (need a live HubSpot developer account), [#471](https://github.com/drt-hub/drt/issues/471) (feedback-gated), [#1183](https://github.com/drt-hub/drt/issues/1183).
+
+---
+
+## v1.5 — Warehouse parity, second wave (candidate)
+
+**Theme: bring the remaining warehouses to the BigQuery/Snowflake/Databricks tier, and finish SQL hooks.** Capability baseline and rationale: [ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md) (proposed).
+
+| Area | Scope |
+|---|---|
+| destinations | DuckDB + MotherDuck destination ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md)); then Redshift and SQL Server destinations; Athena and Delta/Iceberg writers need a feasibility decision first |
+| destinations | ClickHouse `manage_table` / `on_schema_change` (Postgres and MySQL have it; ClickHouse does not) |
+| engine | SQL hooks, PRs 2-7 of [ADR 0022](docs/adr/0022-sync-hooks.md) |
+| plan/apply | HubSpot API-based plan reads and human-edit preservation (live account required); `--diff-fields` (feedback-gated) |
+
+**Cost rule:** a connector that is not a priority adds no new cloud spend. Each connector declares an evidence tier (local, cheap live, expensive live) up front; local tiers run on every PR, live tiers need explicit owner approval ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md#test-tiers-and-cost-policy)).
 
 ---
 
