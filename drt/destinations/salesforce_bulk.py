@@ -13,6 +13,7 @@ import csv
 import io
 import re
 import time
+from collections import defaultdict, deque
 from dataclasses import dataclass
 from typing import Any
 
@@ -61,6 +62,8 @@ class SalesforceBulkDestination:
         sync_options: SyncOptions,
     ) -> None:
         """Accumulate records for later bulk upload — no HTTP calls here."""
+        assert isinstance(config, SalesforceBulkDestinationConfig)
+        _validate_match_policy_config(config, sync_options)
         self._records.extend(records)
 
     def finalize(
@@ -78,26 +81,14 @@ class SalesforceBulkDestination:
         subset is sent to one ingest job.
         """
         assert isinstance(config, SalesforceBulkDestinationConfig)
+        policy = sync_options.match_policy
+        _validate_match_policy_config(config, sync_options)
         if not self._records:
             return SyncResult(rows_extracted=0)
 
-        policy = sync_options.match_policy
         record_count = len(self._records)
         external_ids: list[str] = []
         if policy != "upsert":
-            if config.operation != "upsert":
-                raise ValueError(
-                    "Salesforce Bulk destination: sync.match_policy requires "
-                    "destination.operation: upsert. Remove match_policy when using "
-                    f"operation: {config.operation}."
-                )
-            if policy == "create_only" and config.external_id_field == "Id":
-                raise ValueError(
-                    "Salesforce Bulk destination: sync.match_policy: create_only requires "
-                    "a writable custom external_id_field, not the read-only Salesforce Id."
-                )
-            _validate_soql_identifier(config.object_name, "destination.object_name")
-            _validate_soql_identifier(config.external_id_field, "destination.external_id_field")
             external_ids = _external_id_values(self._records, config.external_id_field, policy)
 
         instance_url = (resolve_env(config.instance_url, config.instance_url_env) or "").rstrip("/")
@@ -148,6 +139,7 @@ class SalesforceBulkDestination:
                 operation,
                 retry_config,
                 rate_limiter,
+                strict_failure_attribution=policy != "upsert",
             )
 
         self._records.clear()
@@ -255,6 +247,7 @@ class SalesforceBulkDestination:
         operation: str,
         retry_config: RetryConfig,
         rate_limiter: RateLimiterBackend,
+        strict_failure_attribution: bool = False,
     ) -> SyncResult:
         """Submit one homogeneous Bulk API ingest job and collect its result."""
         job_payload: dict[str, str] = {
@@ -324,10 +317,15 @@ class SalesforceBulkDestination:
                     "Salesforce failed-results response count does not match the ingest job's "
                     "reported failed count; refusing incomplete dead-letter attribution."
                 )
-            for row in failed_rows:
+            batch_indices = _failed_result_batch_indices(
+                failed_rows,
+                records,
+                strict=strict_failure_attribution,
+            )
+            for row, batch_index in zip(failed_rows, batch_indices, strict=True):
                 row_errors.append(
                     RowError(
-                        batch_index=_failed_result_batch_index(row, records),
+                        batch_index=batch_index,
                         record_preview=str(row)[:200],
                         http_status=None,
                         error_message=row.get("sf__Error", "unknown error"),
@@ -429,6 +427,16 @@ def _job_id(response: httpx.Response, job_kind: str) -> str:
 
 def _records_csv(records: list[dict[str, Any]]) -> str:
     """Serialize every first-seen record key, including sparse later fields (#1134)."""
+    fieldnames = _record_fieldnames(records)
+    buffer = io.StringIO()
+    writer = csv.DictWriter(buffer, fieldnames=fieldnames, lineterminator="\n")
+    writer.writeheader()
+    writer.writerows(records)
+    return buffer.getvalue()
+
+
+def _record_fieldnames(records: list[dict[str, Any]]) -> list[str]:
+    """Return the stable union of CSV columns used for an ingest job."""
     fieldnames: list[str] = []
     seen: set[str] = set()
     for record in records:
@@ -436,11 +444,30 @@ def _records_csv(records: list[dict[str, Any]]) -> str:
             if key not in seen:
                 seen.add(key)
                 fieldnames.append(key)
-    buffer = io.StringIO()
-    writer = csv.DictWriter(buffer, fieldnames=fieldnames, lineterminator="\n")
-    writer.writeheader()
-    writer.writerows(records)
-    return buffer.getvalue()
+
+    return fieldnames
+
+
+def _validate_match_policy_config(
+    config: SalesforceBulkDestinationConfig, sync_options: SyncOptions
+) -> None:
+    """Reject unsupported match-policy configuration before rows are staged."""
+    policy = sync_options.match_policy
+    if policy == "upsert":
+        return
+    if config.operation != "upsert":
+        raise ValueError(
+            "Salesforce Bulk destination: sync.match_policy requires "
+            "destination.operation: upsert. Remove match_policy when using "
+            f"operation: {config.operation}."
+        )
+    if policy == "create_only" and config.external_id_field == "Id":
+        raise ValueError(
+            "Salesforce Bulk destination: sync.match_policy: create_only requires "
+            "a writable custom external_id_field, not the read-only Salesforce Id."
+        )
+    _validate_soql_identifier(config.object_name, "destination.object_name")
+    _validate_soql_identifier(config.external_id_field, "destination.external_id_field")
 
 
 def _validate_soql_identifier(value: str, field_name: str) -> None:
@@ -486,9 +513,8 @@ def _external_id_values(records: list[dict[str, Any]], field_name: str, policy: 
                 "external IDs that differ only by case in one batch."
             )
         casefolded_values[text.casefold()] = text
-        if text not in seen:
-            seen.add(text)
-            values.append(text)
+        seen.add(text)
+        values.append(text)
     return values
 
 
@@ -603,7 +629,19 @@ def _partition_match_policy_records(
                 continue
             # Salesforce's update job requires the internal Id. It is
             # authoritative over an accidental source-side Id column.
-            selected.append(_SubmittedRecord(index, {**record, "Id": destination_id}))
+            updated_record = {
+                key: destination_id if key == "Id" else value
+                for key, value in record.items()
+                if key.casefold() != "id" or key == "Id"
+            }
+            if "Id" not in updated_record:
+                updated_record["Id"] = destination_id
+            selected.append(
+                _SubmittedRecord(
+                    index,
+                    updated_record,
+                )
+            )
         elif policy == "create_only":
             if destination_id is not None:
                 skipped += 1
@@ -662,31 +700,65 @@ def _salesforce_id_suffix(identifier: str) -> str:
     return suffix
 
 
-def _failed_result_batch_index(
-    row: dict[str | None, str | None], records: list[_SubmittedRecord]
-) -> int:
-    """Map a failed-result row to exactly one submitted source record.
+def _failed_result_batch_indices(
+    rows: list[dict[str | None, str | None]],
+    records: list[_SubmittedRecord],
+    *,
+    strict: bool,
+) -> list[int]:
+    """Map failed-result rows to staged indices in linear time.
 
-    Bulk API failed-results responses include the fields from the original CSV,
-    but they are not ordered like the upload. Comparing those fields prevents a
-    narrowed job from assigning an error to the wrong full staged row. A
-    missing or duplicate match is unsafe for the DLQ, so it deliberately fails
-    instead of inventing an index.
+    Bulk API failed-results responses include the submitted CSV fields but do
+    not preserve upload order. The index uses every cell from the CSV row,
+    including blank cells for omitted sparse fields, so a sparse source record
+    cannot match a different, wider record. Non-default match policies have
+    unique external IDs and must be attributed exactly; a malformed response
+    therefore fails closed. Ordinary upserts retain their historic best-effort
+    row errors for duplicate submitted CSV rows, which Salesforce cannot
+    distinguish in failed-results output.
     """
-    matches = [
-        submitted.batch_index
-        for submitted in records
-        if all(
-            field_name in row and row[field_name] == _csv_cell(value)
-            for field_name, value in submitted.record.items()
+    fieldnames = _record_fieldnames([submitted.record for submitted in records])
+    indices_by_csv_row: defaultdict[tuple[str, ...], deque[int]] = defaultdict(deque)
+    for submitted in records:
+        indices_by_csv_row[_record_csv_signature(submitted.record, fieldnames)].append(
+            submitted.batch_index
         )
-    ]
-    if len(matches) != 1:
-        raise RuntimeError(
-            "Salesforce failed-results row cannot be unambiguously attributed to one "
-            "staged record; refusing to create a misdirected dead letter."
-        )
-    return matches[0]
+
+    batch_indices: list[int] = []
+    for fallback_position, row in enumerate(rows):
+        if all(field_name in row for field_name in fieldnames):
+            matching_indices = indices_by_csv_row.get(
+                tuple(_csv_cell(row[field_name]) for field_name in fieldnames)
+            )
+        else:
+            matching_indices = None
+
+        if matching_indices:
+            if strict and len(matching_indices) != 1:
+                raise RuntimeError(
+                    "Salesforce failed-results row cannot be unambiguously attributed to one "
+                    "staged record; refusing to create a misdirected dead letter."
+                )
+            batch_indices.append(matching_indices.popleft())
+            continue
+
+        if strict:
+            raise RuntimeError(
+                "Salesforce failed-results row cannot be unambiguously attributed to one "
+                "staged record; refusing to create a misdirected dead letter."
+            )
+
+        # The default upsert path permits duplicate source rows. Salesforce's
+        # failed-results CSV cannot distinguish identical submissions, but it
+        # must still surface a row error instead of turning a completed job
+        # into a run-level failure. Use a stable best-effort source index.
+        batch_indices.append(records[min(fallback_position, len(records) - 1)].batch_index)
+    return batch_indices
+
+
+def _record_csv_signature(record: dict[str, Any], fieldnames: list[str]) -> tuple[str, ...]:
+    """Return the cells exactly as :func:`_records_csv` serializes one record."""
+    return tuple(_csv_cell(record.get(field_name)) for field_name in fieldnames)
 
 
 def _csv_cell(value: Any) -> str:

@@ -19,7 +19,7 @@ from drt.destinations.salesforce_bulk import (
     SalesforceBulkDestination,
     _authenticate,
     _build_external_id_query,
-    _failed_result_batch_index,
+    _failed_result_batch_indices,
     _job_id,
     _normalize_salesforce_id,
     _partition_match_policy_records,
@@ -877,15 +877,116 @@ def test_failed_result_refuses_ambiguous_record_attribution() -> None:
     ]
 
     with pytest.raises(RuntimeError, match="cannot be unambiguously attributed"):
-        _failed_result_batch_index(
+        _failed_result_batch_indices(
+            [
+                {
+                    "sf__Id": "003",
+                    "sf__Error": "FIELD_ERROR",
+                    "External_Id__c": "duplicate",
+                    "Name": "Ada",
+                }
+            ],
+            submitted,
+            strict=True,
+        )
+
+
+def test_default_upsert_duplicate_failed_rows_remain_row_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """Default upserts may submit duplicate CSV rows; that must not abort the run."""
+    _set_sf_env(monkeypatch)
+    destination = SalesforceBulkDestination()
+    records = [
+        {"External_Id__c": "duplicate", "Name": "Ada"},
+        {"External_Id__c": "duplicate", "Name": "Ada"},
+    ]
+    destination.stage(records, _config(), _sync_options())
+    client = MagicMock()
+    client.post.side_effect = [
+        _make_response(200, {"access_token": "tok123"}),
+        _make_response(200, {"id": "ingest001"}),
+    ]
+    client.get.side_effect = [
+        _completed_job(2, failed=2),
+        _query_results(
+            "sf__Id,sf__Error,External_Id__c,Name\n"
+            ",FIELD_ERROR,duplicate,Ada\n"
+            ",FIELD_ERROR,duplicate,Ada\n"
+        ),
+    ]
+    client.put.return_value = _make_response(201, {})
+    client.patch.return_value = _make_response(200, {})
+
+    with patch("httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = client
+        result = destination.finalize(_config(), _sync_options())
+
+    assert result.failed == 2
+    assert [error.batch_index for error in result.row_errors] == [0, 1]
+
+
+def test_failed_result_attribution_distinguishes_sparse_csv_rows() -> None:
+    submitted = [
+        _SubmittedRecord(2, {"External_Id__c": "customer-a"}),
+        _SubmittedRecord(5, {"External_Id__c": "customer-a", "Name": "Ada"}),
+    ]
+
+    batch_indices = _failed_result_batch_indices(
+        [
             {
                 "sf__Id": "003",
                 "sf__Error": "FIELD_ERROR",
-                "External_Id__c": "duplicate",
+                "External_Id__c": "customer-a",
                 "Name": "Ada",
-            },
+            }
+        ],
+        submitted,
+        strict=True,
+    )
+
+    assert batch_indices == [5]
+
+
+def test_failed_result_attribution_refuses_missing_csv_columns_for_match_policies() -> None:
+    submitted = [_SubmittedRecord(2, {"External_Id__c": "customer-a", "Name": "Ada"})]
+
+    with pytest.raises(RuntimeError, match="cannot be unambiguously attributed"):
+        _failed_result_batch_indices(
+            [{"sf__Id": "003", "sf__Error": "FIELD_ERROR", "External_Id__c": "customer-a"}],
             submitted,
+            strict=True,
         )
+
+
+def test_default_upsert_keeps_an_unattributable_failed_row_as_a_row_error() -> None:
+    submitted = [_SubmittedRecord(2, {"External_Id__c": "customer-a", "Name": "Ada"})]
+
+    batch_indices = _failed_result_batch_indices(
+        [{"sf__Id": "003", "sf__Error": "FIELD_ERROR", "External_Id__c": "customer-a"}],
+        submitted,
+        strict=False,
+    )
+
+    assert batch_indices == [2]
+
+
+def test_failed_result_attribution_scales_linearly_for_large_batches() -> None:
+    records = [
+        _SubmittedRecord(index, {"External_Id__c": f"customer-{index}"}) for index in range(8_000)
+    ]
+    failed_rows = [
+        {
+            "sf__Id": "",
+            "sf__Error": "FIELD_ERROR",
+            "External_Id__c": f"customer-{index}",
+        }
+        for index in reversed(range(8_000))
+    ]
+
+    batch_indices = _failed_result_batch_indices(failed_rows, records, strict=True)
+
+    assert batch_indices == list(reversed(range(8_000)))
 
 
 @pytest.mark.parametrize(
@@ -1166,27 +1267,35 @@ def test_match_policy_rejects_ambiguous_target_external_ids(
     client.put.assert_not_called()
 
 
-def test_match_policy_requires_upsert_operation_before_authentication() -> None:
+def test_stage_rejects_match_policy_without_upsert_before_extracting() -> None:
     destination = SalesforceBulkDestination()
     config = _config().model_copy(update={"operation": "insert"})
-    destination.stage(
-        [{"External_Id__c": "new", "Name": "Ada"}], config, _match_options("create_only")
-    )
+
+    with pytest.raises(ValueError, match="operation: upsert"):
+        destination.stage(
+            [{"External_Id__c": "new", "Name": "Ada"}], config, _match_options("create_only")
+        )
+
+    assert destination._records == []
+
+
+def test_stage_rejects_create_only_with_native_id_before_extracting() -> None:
+    destination = SalesforceBulkDestination()
+    config = _config().model_copy(update={"external_id_field": "Id"})
+
+    with pytest.raises(ValueError, match="writable custom external_id_field"):
+        destination.stage([{"Id": "003x"}], config, _match_options("create_only"))
+
+    assert destination._records == []
+
+
+def test_match_policy_validation_still_runs_at_finalize_for_direct_staged_records() -> None:
+    destination = SalesforceBulkDestination()
+    config = _config().model_copy(update={"operation": "insert"})
+    destination._records = [{"External_Id__c": "new", "Name": "Ada"}]
 
     with patch("httpx.Client") as client_cls:
         with pytest.raises(ValueError, match="operation: upsert"):
-            destination.finalize(config, _match_options("create_only"))
-
-    client_cls.assert_not_called()
-
-
-def test_create_only_requires_a_writable_custom_external_id_before_authentication() -> None:
-    destination = SalesforceBulkDestination()
-    config = _config().model_copy(update={"external_id_field": "Id"})
-    destination.stage([{"Id": "003x"}], config, _match_options("create_only"))
-
-    with patch("httpx.Client") as client_cls:
-        with pytest.raises(ValueError, match="writable custom external_id_field"):
             destination.finalize(config, _match_options("create_only"))
 
     client_cls.assert_not_called()
@@ -1254,12 +1363,13 @@ def test_match_policy_soql_chunk_boundary_counts_the_full_separator() -> None:
 def test_match_policy_refuses_invalid_identifiers_and_unsafe_query_values() -> None:
     destination = SalesforceBulkDestination()
     invalid_config = _config().model_copy(update={"object_name": "Contact WHERE Name = 'x'"})
-    destination.stage(
-        [{"External_Id__c": "customer-a"}], invalid_config, _match_options("update_only")
-    )
 
     with pytest.raises(ValueError, match="object_name must be a Salesforce API identifier"):
-        destination.finalize(invalid_config, _match_options("update_only"))
+        destination.stage(
+            [{"External_Id__c": "customer-a"}], invalid_config, _match_options("update_only")
+        )
+
+    assert destination._records == []
 
     with pytest.raises(ValueError, match="control characters"):
         _soql_string_literal("customer\n-a")
@@ -1291,6 +1401,27 @@ def test_match_policy_refuses_an_unexpected_or_ambiguous_query_result() -> None:
             "unexpected",
             {},
         )
+
+
+def test_update_only_replaces_a_case_variant_source_id_column() -> None:
+    selected, skipped = _partition_match_policy_records(
+        [{"id": "untrusted", "External_Id__c": "customer-a", "Name": "Ada"}],
+        "External_Id__c",
+        "update_only",
+        {"customer-a": "003000000000001AAA"},
+    )
+
+    assert skipped == 0
+    assert selected == [
+        _SubmittedRecord(
+            0,
+            {
+                "External_Id__c": "customer-a",
+                "Name": "Ada",
+                "Id": "003000000000001AAA",
+            },
+        )
+    ]
 
 
 @pytest.mark.parametrize(
