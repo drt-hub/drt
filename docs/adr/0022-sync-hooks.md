@@ -439,7 +439,13 @@ failure is rebuilt with input values omitted as a `ValidationError` subclass;
 it therefore remains catchable by existing `except ValidationError` handlers
 without retaining `${ENV_VAR}`-expanded SQL. CLI, MCP, serve and orchestrator
 output boundaries use the shared content-free formatter for ordinary Pydantic
-diagnostics; the hook-specific exception is itself safe even at legacy broad
+diagnostics. YAML parser failures in `drt_project.yml` and sync files are
+always raised as `ConfigYamlError`, a dual `yaml.YAMLError`/`ValueError`
+subclass whose message contains only the file name and `problem_mark`
+line/column. This applies to ordinary documents as well as hook documents, so
+PyYAML source excerpts cannot leak through explicit-key syntax or hook-like
+text inside block scalars; the original parser exception is not retained as
+context. The hook-specific exception is likewise safe at legacy broad
 `ValueError` stringification boundaries.
 
 Sync hook summaries are additive, omit-when-absent fields on `SyncResult`,

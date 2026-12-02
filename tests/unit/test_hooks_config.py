@@ -27,7 +27,14 @@ from drt.config.hooks import (
     render_hook_sql,
 )
 from drt.config.models import ProjectConfig, SyncConfig
-from drt.config.parser import ConfigValidationError, HookValidationError, load_project, load_syncs
+from drt.config.parser import (
+    ConfigValidationError,
+    ConfigYamlError,
+    HookValidationError,
+    load_project,
+    load_syncs,
+    load_syncs_safe,
+)
 from drt.config.profiles import RestApiProfile
 from drt.config.secrets import find_hardcoded_secrets
 from drt.docs.builder import build_manifest, collect_sync_yaml_texts
@@ -78,20 +85,6 @@ def _exception_graph_values(root: BaseException) -> Iterator[Any]:
             pending.extend(value.values())
         elif isinstance(value, (list, tuple, set, frozenset)):
             pending.extend(value)
-
-
-def _yaml_error_arg_signature(value: Any) -> Any:
-    if isinstance(value, yaml.error.Mark):
-        return (
-            type(value),
-            value.name,
-            value.index,
-            value.line,
-            value.column,
-            value.buffer,
-            value.pointer,
-        )
-    return value
 
 
 @pytest.mark.parametrize(
@@ -703,18 +696,23 @@ def test_malformed_hook_yaml_is_content_free_at_cli_mcp_and_strict_boundaries(
 
 
 @pytest.mark.parametrize(
-    ("target", "yaml_text"),
+    ("target", "yaml_text", "expected_message"),
     [
-        ("project", "name: demo\nvars: [\n"),
+        (
+            "project",
+            "name: demo\nvars: [\n",
+            "drt_project.yml: invalid YAML at line 3, column 1",
+        ),
         (
             "sync",
             "name: users\nmodel: SELECT 1\n"
             "destination: {type: rest_api, url: https://example.test\nbroken: [\n",
+            "users.yml: invalid YAML at line 4, column 7",
         ),
     ],
 )
-def test_strict_loaders_preserve_exact_pyyaml_error_for_malformed_non_hook_files(
-    tmp_path: Path, target: str, yaml_text: str
+def test_strict_loaders_use_content_free_yaml_error_for_every_malformed_file(
+    tmp_path: Path, target: str, yaml_text: str, expected_message: str
 ) -> None:
     if target == "project":
         path = tmp_path / "drt_project.yml"
@@ -725,32 +723,16 @@ def test_strict_loaders_preserve_exact_pyyaml_error_for_malformed_non_hook_files
         loader = load_syncs
     path.write_text(yaml_text)
 
-    with pytest.raises(yaml.YAMLError) as expected_info:
-        with path.open() as stream:
-            yaml.safe_load(stream)
     with pytest.raises(yaml.YAMLError) as actual_info:
         loader(tmp_path)
 
-    expected = expected_info.value
     actual = actual_info.value
-    assert type(actual) is type(expected)
-    assert str(actual) == str(expected)
-    assert tuple(_yaml_error_arg_signature(value) for value in actual.args) == tuple(
-        _yaml_error_arg_signature(value) for value in expected.args
-    )
-    assert actual.problem_mark is not None
-    assert expected.problem_mark is not None
-    assert (
-        actual.problem_mark.name,
-        actual.problem_mark.index,
-        actual.problem_mark.line,
-        actual.problem_mark.column,
-    ) == (
-        expected.problem_mark.name,
-        expected.problem_mark.index,
-        expected.problem_mark.line,
-        expected.problem_mark.column,
-    )
+    assert isinstance(actual, ConfigYamlError)
+    assert isinstance(actual, ValueError)
+    assert str(actual) == expected_message
+    assert "expected" not in str(actual)
+    assert actual.__cause__ is None
+    assert actual.__context__ is None
 
 
 @pytest.mark.parametrize(
@@ -780,15 +762,63 @@ def test_strict_loaders_use_exact_content_free_error_for_malformed_hook_files(
         )
         loader = load_syncs
 
-    with pytest.raises(ConfigValidationError) as exc_info:
+    with pytest.raises(ConfigYamlError) as exc_info:
         loader(tmp_path)
 
-    assert type(exc_info.value) is ConfigValidationError
+    assert type(exc_info.value) is ConfigYamlError
     assert str(exc_info.value) == expected_message
     assert exc_info.value.args == (expected_message,)
     assert exc_info.value.__cause__ is None
     assert exc_info.value.__context__ is None
     assert credential not in str(exc_info.value)
+
+
+@pytest.mark.parametrize("target", ["project", "sync"])
+def test_malformed_yaml_is_content_free_for_safe_loader_and_all_cli_boundaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, target: str
+) -> None:
+    credential = "ghp_ROUND7_YAML_CREDENTIAL"
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "syncs").mkdir()
+    (tmp_path / "drt_project.yml").write_text("name: demo\nprofile: default\n")
+    sync_path = tmp_path / "syncs" / "users.yml"
+    if target == "project":
+        (tmp_path / "drt_project.yml").write_text(
+            "name: demo\n"
+            "description: |\n"
+            "  on_run_start: SELECT 'block-scalar-secret'\n"
+            "? on_run_start\n"
+            f": [SELECT '{credential}'\n"
+        )
+    else:
+        sync_path.write_text(
+            "name: users\nmodel: SELECT 1\n"
+            "destination: {type: rest_api, url: https://example.test}\n"
+            "description: |\n"
+            "  on_run_start: SELECT 'block-scalar-secret'\n"
+            f"broken: [SELECT '{credential}'\n"
+        )
+
+    if target == "project":
+        with pytest.raises(ConfigYamlError) as exc_info:
+            load_project(tmp_path)
+        assert credential not in str(exc_info.value)
+    else:
+        with pytest.raises(ConfigYamlError) as exc_info:
+            load_syncs(tmp_path)
+        assert credential not in str(exc_info.value)
+        safe = load_syncs_safe(tmp_path)
+        assert safe.errors == {"users": ["users.yml: invalid YAML at line 7, column 1"]}
+
+    validate = CliRunner().invoke(app, ["validate", "--output", "json"])
+    run = CliRunner().invoke(app, ["run", "--dry-run"])
+    mcp = mcp_validate(McpContext(tmp_path))
+    combined = validate.output + run.output + json.dumps(mcp)
+    assert validate.exit_code == 1
+    assert run.exit_code == 1
+    assert credential not in combined
+    assert "on_run_start: SELECT" not in combined
+    assert "block-scalar-secret" not in combined
 
 
 @pytest.mark.parametrize(

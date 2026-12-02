@@ -70,6 +70,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Malformed project and sync YAML diagnostics are always content-free**: parse
+  failures now use a dedicated `ConfigYamlError` that remains catchable as both
+  `yaml.YAMLError` and `ValueError`, while exposing only the file name and
+  parser line/column. Raw PyYAML source excerpts are never returned, including
+  for non-hook documents, explicit-key syntax, or hook-like text in block
+  scalars.
 - **Configuration-only SQL hooks preview** ([#764](https://github.com/drt-hub/drt/issues/764), [ADR 0022](docs/adr/0022-sync-hooks.md), PR 1): strict ordered `sync.hooks.pre_extract` / `post_load` statements and project `on_run_start` / `on_run_end` statements now parse, render with a small phase-aware trusted context, validate connector eligibility and reject `sync.backfill`, participate in digest fingerprints without publishing SQL, and are omitted structurally from docs artifacts. **Hooks are accepted and validated but are NOT executed anywhere yet**; execution lands only in later ADR slices.
 - **Apache Kafka destination** ([#1180](https://github.com/drt-hub/drt/issues/1180)): append JSON records using the optional `drt-core[kafka]` extra, explicit TLS/SASL authentication, optional keys and headers, producer idempotence and message-based pacing. Batches count only confirmed delivery reports; timeouts and exceptional exits purge pending producer work, and immediate or asynchronous fatal/auth/config errors abort the sync. Delivery remains at least once across reruns/replays. See [the connector guide](docs/connectors/kafka.md).
 - **Windowed-backfill operational surfaces complete** ([ADR 0021](docs/adr/0021-windowed-backfill.md) slice 4): every backfill window now emits an OTel child span around its existing extract/load spans with bounds and aggregate counts only; local/object-store and PostgreSQL/Snowflake/Databricks/BigQuery history keep one aggregate execution entry with an optional backward-compatible `backfill` summary; failure and degraded alerts fire once with failed half-open bounds and the last completed checkpoint. `drt run --dry-run` and MCP `dry_run` now return a source-query-free, write-free, checkpoint-free window plan. Numeric automatic ceilings remain refused unless `sync.backfill.end` or `--backfill-end` is supplied; `--dry-run --diff`, build, plan/apply, retry and exact replay remain refused.

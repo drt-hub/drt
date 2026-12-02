@@ -20,9 +20,6 @@ if TYPE_CHECKING:
     from drt.integrations.dbt import ManifestCache
 
 _ENV_VAR_PATTERN = re.compile(r"\$\{([^}]+)\}")
-_HOOK_YAML_KEY_PATTERN = re.compile(
-    r"(?m)(?:^|[,{])[ \t]*['\"]?(?:hooks|on_run_start|on_run_end)['\"]?[ \t]*:"
-)
 
 
 def _expand_env_vars_in_str(value: str) -> str:
@@ -80,7 +77,21 @@ class SyncLoadResult:
 
 
 class ConfigValidationError(ValueError):
-    """Content-free YAML or hook-expansion failure."""
+    """Content-free hook-expansion failure."""
+
+
+class ConfigYamlError(yaml.YAMLError, ValueError):
+    """Content-free YAML parse failure for a project or sync file.
+
+    This deliberately inherits both exception types so existing callers that
+    catch either PyYAML errors or configuration ``ValueError`` instances keep
+    working.  ``diagnostic`` is the only retained detail; the original PyYAML
+    exception, including its source buffer and context, is never attached.
+    """
+
+    def __init__(self, diagnostic: str) -> None:
+        self.diagnostic = diagnostic
+        super().__init__(diagnostic)
 
 
 class HookValidationError(ValidationError):
@@ -100,8 +111,8 @@ class HookValidationError(ValidationError):
 def _yaml_error_message(path: Path, exc: yaml.YAMLError) -> str:
     """Return a content-free YAML diagnostic for a loader boundary.
 
-    PyYAML's exception string includes source snippets, including hook SQL.
-    Only the file name and parser-provided location are safe to expose.
+    PyYAML's exception string includes source snippets. Only the file name and
+    parser-provided location are safe to expose.
     """
     message = f"{path.name}: invalid YAML"
     mark = getattr(exc, "problem_mark", None)
@@ -110,34 +121,23 @@ def _yaml_error_message(path: Path, exc: yaml.YAMLError) -> str:
     return message
 
 
-def _yaml_text_may_contain_hooks(text: str) -> bool:
-    """Conservatively identify hook-bearing YAML without parsing or echoing it."""
-    return _HOOK_YAML_KEY_PATTERN.search(text) is not None
-
-
 def _load_strict_yaml(path: Path) -> Any:
-    """Load YAML, sanitizing parser failures only when hook keys are present.
+    """Load YAML with a content-free diagnostic for every parser failure.
 
-    Ordinary strict-loader callers historically receive PyYAML's exact
-    exception object, including its concrete subtype, args, and marks.  Hook
-    files need a content-free boundary because PyYAML diagnostics include
-    source excerpts.  The sanitized exception is raised after leaving the
-    ``except`` block so the original parser error is not retained through
-    ``__context__`` even when exception-graph consumers ignore
-    ``__suppress_context__``.
+    The safe diagnostic is constructed from ``problem_mark`` inside the
+    handler, but the dedicated exception is instantiated and raised after the
+    handler has ended. That keeps the original PyYAML exception out of both
+    ``__context__`` and the retained exception object.
     """
     with path.open() as stream:
-        text = stream.read()
-        stream.seek(0)
-        safe_error: ConfigValidationError | None = None
+        data: Any = None
+        safe_message: str | None = None
         try:
             data = yaml.safe_load(stream)
         except yaml.YAMLError as exc:
-            if not _yaml_text_may_contain_hooks(text):
-                raise
-            safe_error = ConfigValidationError(_yaml_error_message(path, exc))
-    if safe_error is not None:
-        raise safe_error from None
+            safe_message = _yaml_error_message(path, exc)
+    if safe_message is not None:
+        raise ConfigYamlError(safe_message)
     return data
 
 
@@ -562,8 +562,7 @@ def load_syncs_safe(
     for path in sorted(syncs_dir.glob("*.yml")):
         candidate: SyncConfig | None = None
         try:
-            with path.open() as f:
-                data = yaml.safe_load(f)
+            data = _load_strict_yaml(path)
             data = _expand_sync_env_vars(data)
             data = expand_sync_vars(data, resolved)
             # Check for deprecated keys before validation
@@ -589,8 +588,8 @@ def load_syncs_safe(
             if dbt_warning is not None:
                 result.warnings.setdefault(sync.name, []).append(dbt_warning)
             result.syncs.append(sync)
-        except yaml.YAMLError as exc:
-            result.errors[path.stem] = [_yaml_error_message(path, exc)]
+        except ConfigYamlError as exc:
+            result.errors[path.stem] = [exc.diagnostic]
         except (ValidationError, ValueError) as e:
             error_name = candidate.name if candidate is not None else path.stem
             if isinstance(e, ValidationError):
