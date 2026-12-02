@@ -182,6 +182,62 @@ def test_missing_or_short_results_are_unverifiable(
     assert all("results were unverifiable" in error.error_message for error in result.row_errors)
 
 
+@pytest.mark.parametrize(
+    "malformed_item",
+    [
+        {},
+        {"success": True},
+        {"action": "update", "id": "1000", "status": "Updated", "success": True},
+        {"action": "update", "id": True, "status": "Updated", "success": True},
+        {"action": "update", "id": 0, "status": "Updated", "success": True},
+        {"action": "update", "id": -1, "status": "Updated", "success": True},
+        {"id": 1000, "status": "Updated", "success": True},
+        {"action": "update", "id": 1000, "success": True},
+        {"action": "", "id": 1000, "status": "Updated", "success": True},
+        {"action": 1, "id": 1000, "status": "Updated", "success": True},
+        {"action": "update", "id": 1000, "status": "   ", "success": True},
+        {"action": "update", "id": 1000, "status": 1, "success": True},
+        ["not", "a", "result"],
+        "not a result",
+        None,
+        {"action": "update", "id": 1000, "status": "Updated", "success": "true"},
+        {"action": "update", "id": 1000, "status": "Updated", "success": 1},
+    ],
+    ids=[
+        "empty-dict",
+        "success-only",
+        "string-id",
+        "bool-id",
+        "zero-id",
+        "negative-id",
+        "missing-action",
+        "missing-status",
+        "empty-action",
+        "integer-action",
+        "blank-status",
+        "integer-status",
+        "list-item",
+        "string-item",
+        "null-item",
+        "string-success",
+        "integer-success",
+    ],
+)
+def test_malformed_result_item_makes_the_whole_chunk_unverifiable(
+    monkeypatch: pytest.MonkeyPatch,
+    malformed_item: Any,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _job_response(request, "completed", results=[_results(1)[0], malformed_item])
+
+    install_mock_transport(monkeypatch, handler)
+    result = ZendeskDestination().load(_records(1), _config(), _options())
+
+    assert (result.success, result.failed) == (0, 1)
+    assert len({error.error_message for error in result.row_errors}) == 1
+    assert all("results were unverifiable" in error.error_message for error in result.row_errors)
+
+
 def test_poll_timeout_is_delivery_unknown_and_does_not_repost(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -208,6 +264,107 @@ def test_poll_timeout_is_delivery_unknown_and_does_not_repost(
     assert [request.method for request in requests] == ["POST"]
     assert all("delivery is unknown" in error.error_message for error in result.row_errors)
     assert all("not re-posted" in error.error_message for error in result.row_errors)
+
+
+def test_rate_limiter_wait_cannot_outlive_poll_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    monkeypatch.setattr("drt.destinations.zendesk.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        "drt.destinations.zendesk.time.sleep",
+        lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+    )
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return _job_response(request, "queued", include_url=True)
+
+    install_mock_transport(monkeypatch, handler)
+    result = ZendeskDestination().load(
+        _records(1),
+        _config(poll_timeout_seconds=2),
+        SyncOptions(
+            on_error="skip",
+            retry=RetryConfig(max_attempts=10, initial_backoff=1.0),
+            rate_limit=RateLimitConfig(requests_per_second=0.01),
+        ),
+    )
+
+    assert (result.success, result.failed) == (0, 1)
+    assert [request.method for request in requests] == ["POST"]
+    assert clock[0] == 101.0
+    assert "polling timed out" in result.row_errors[0].error_message
+
+
+def test_poll_retries_stop_before_backoff_would_exceed_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    monkeypatch.setattr("drt.destinations.zendesk.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        "drt.destinations.zendesk.time.sleep",
+        lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+    )
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "POST":
+            return _job_response(request, "queued", include_url=True)
+        raise httpx.ReadError("persistent poll failure", request=request)
+
+    install_mock_transport(monkeypatch, handler)
+    result = ZendeskDestination().load(
+        _records(1),
+        _config(poll_timeout_seconds=3),
+        SyncOptions(
+            on_error="skip",
+            retry=RetryConfig(
+                max_attempts=100,
+                initial_backoff=1.0,
+                backoff_multiplier=2.0,
+                max_backoff=60.0,
+            ),
+            rate_limit=RateLimitConfig(requests_per_second=0),
+        ),
+    )
+
+    assert (result.success, result.failed) == (0, 1)
+    assert [request.method for request in requests] == ["POST", "GET", "GET"]
+    assert clock[0] == 102.0
+    assert "polling timed out" in result.row_errors[0].error_message
+
+
+def test_poll_response_arriving_after_deadline_is_not_accepted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    clock = [100.0]
+    monkeypatch.setattr("drt.destinations.zendesk.time.monotonic", lambda: clock[0])
+    monkeypatch.setattr(
+        "drt.destinations.zendesk.time.sleep",
+        lambda seconds: clock.__setitem__(0, clock[0] + seconds),
+    )
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "POST":
+            return _job_response(request, "queued", include_url=True)
+        clock[0] += 2.0
+        return _job_response(request, "completed", results=_results(1))
+
+    install_mock_transport(monkeypatch, handler)
+    result = ZendeskDestination().load(
+        _records(1),
+        _config(poll_timeout_seconds=2),
+        _options(),
+    )
+
+    assert (result.success, result.failed) == (0, 1)
+    assert [request.method for request in requests] == ["POST", "GET"]
+    assert "polling timed out" in result.row_errors[0].error_message
 
 
 def test_poll_transport_error_retries_the_idempotent_get(

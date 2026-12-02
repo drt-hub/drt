@@ -43,7 +43,15 @@ def _response(status_code: int = 200, text: str = "{}") -> MagicMock:
             "status": "completed",
             "total": 100,
             "progress": 100,
-            "results": [{"success": True} for _ in range(100)],
+            "results": [
+                {
+                    "action": "update",
+                    "id": 1000 + index,
+                    "status": "Updated",
+                    "success": True,
+                }
+                for index in range(100)
+            ],
         }
     }
     return response

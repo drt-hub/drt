@@ -42,10 +42,16 @@ import httpx
 from drt.config.credentials import resolve_env
 from drt.config.models import DestinationConfig, RetryConfig, SyncOptions, ZendeskDestinationConfig
 from drt.destinations.base import SyncResult
-from drt.destinations.rate_limiter import RateLimiter, RateLimiterBackend, resolve_rate_limiter
+from drt.destinations.rate_limiter import (
+    DeadlineAwareRateLimiter,
+    RateLimiter,
+    RateLimiterBackend,
+    resolve_rate_limiter,
+)
 from drt.destinations.retry import (
     DeliveryUnknownError,
     OperationSafety,
+    RetryDeadlineExceeded,
     RetryDirective,
     handle_blind_delivery_unknown,
     resolve_retry,
@@ -73,6 +79,10 @@ class _ZendeskJobFailure(RuntimeError):
 
 class _ZendeskPollUnknown(_ZendeskJobFailure):
     """The submitted user job may have completed, but polling could not prove it."""
+
+
+class _ZendeskPollDeadline(TimeoutError):
+    """The absolute polling deadline was reached before delivery was proven."""
 
 
 class ZendeskDestination:
@@ -394,26 +404,57 @@ def _poll_user_job(
             )
 
         def do_get() -> httpx.Response:
-            rate_limiter.acquire()
             request_remaining = deadline - time.monotonic()
+            if request_remaining <= 0:
+                raise _ZendeskPollDeadline
+            if not isinstance(rate_limiter, DeadlineAwareRateLimiter):
+                # The frozen backend Protocol cannot grow a bounded-wait method.
+                # A backend without the optional capability cannot safely be
+                # used here because acquire() may block beyond the job deadline.
+                raise _ZendeskPollDeadline
+            if not rate_limiter.try_acquire(max_wait=request_remaining):
+                raise _ZendeskPollDeadline
+            request_remaining = deadline - time.monotonic()
+            if request_remaining <= 0:
+                raise _ZendeskPollDeadline
             response = client.get(
                 poll_url,
                 auth=auth,
                 headers=headers,
-                timeout=max(0.1, min(30.0, request_remaining)),
+                timeout=min(30.0, request_remaining),
             )
+            if time.monotonic() >= deadline:
+                raise _ZendeskPollDeadline
             response.raise_for_status()
             return response
 
+        retry_remaining = deadline - time.monotonic()
+        if retry_remaining <= 0:
+            raise _ZendeskPollUnknown(
+                _poll_unknown_message(
+                    job_id=job_id,
+                    status=_job_status_label(job_status),
+                    reason="polling timed out",
+                )
+            )
         poll_retry_config = retry_config.model_copy(
-            update={"max_backoff": min(retry_config.max_backoff, remaining)}
+            update={"max_backoff": min(retry_config.max_backoff, retry_remaining)}
         )
         try:
             response = with_retry(
                 do_get,
                 poll_retry_config,
                 operation=OperationSafety.IDEMPOTENT,
+                deadline=deadline,
             )
+        except (_ZendeskPollDeadline, RetryDeadlineExceeded) as exc:
+            raise _ZendeskPollUnknown(
+                _poll_unknown_message(
+                    job_id=job_id,
+                    status=_job_status_label(job_status),
+                    reason="polling timed out",
+                )
+            ) from exc
         except Exception as exc:
             raise _ZendeskPollUnknown(
                 _poll_unknown_message(
@@ -423,7 +464,7 @@ def _poll_user_job(
                 )
             ) from exc
 
-        if time.monotonic() > deadline:
+        if time.monotonic() >= deadline:
             raise _ZendeskPollUnknown(
                 _poll_unknown_message(
                     job_id=job_id,
@@ -466,7 +507,7 @@ def _verify_user_job(job_status: dict[str, Any], *, expected_results: int) -> No
     results = job_status.get("results")
     if not isinstance(results, list) or not results or len(results) < expected_results:
         raise _ZendeskJobFailure(_unverifiable_job_message(job_id=job_id, status=status))
-    if any(not isinstance(item, dict) or "success" not in item for item in results):
+    if any(not _is_verifiable_user_result(item) for item in results):
         raise _ZendeskJobFailure(_unverifiable_job_message(job_id=job_id, status=status))
     if any(item.get("success") is not True for item in results):
         raise _ZendeskJobFailure(
@@ -474,6 +515,25 @@ def _verify_user_job(job_status: dict[str, Any], *, expected_results: int) -> No
             "failed result; Zendesk does not document a mapping from results to input rows, "
             "so individual failures cannot be attributed and the whole chunk failed."
         )
+
+
+def _is_verifiable_user_result(item: Any) -> bool:
+    if not isinstance(item, dict):
+        return False
+    success = item.get("success")
+    item_id = item.get("id")
+    action = item.get("action")
+    result_status = item.get("status")
+    return (
+        isinstance(success, bool)
+        and isinstance(item_id, int)
+        and not isinstance(item_id, bool)
+        and item_id > 0
+        and isinstance(action, str)
+        and bool(action.strip())
+        and isinstance(result_status, str)
+        and bool(result_status.strip())
+    )
 
 
 def _safe_job_label(value: Any) -> str:

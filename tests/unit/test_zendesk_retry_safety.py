@@ -62,7 +62,15 @@ def _ok(request: httpx.Request, object_id: int) -> httpx.Response:
                 "status": "completed",
                 "total": user_count,
                 "progress": user_count,
-                "results": [{"success": True} for _ in range(user_count)],
+                "results": [
+                    {
+                        "action": "update",
+                        "id": 1000 + index,
+                        "status": "Updated",
+                        "success": True,
+                    }
+                    for index in range(user_count)
+                ],
             }
         },
         request=request,
