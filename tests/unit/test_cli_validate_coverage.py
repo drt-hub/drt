@@ -29,6 +29,23 @@ from tests.unit._state_cli_helpers import write_state_baseline
 runner = CliRunner()
 
 
+_LATE_FAILURES = [
+    pytest.param(
+        {
+            "model": "ref('customers')",
+            "contract": {"enforced": True, "source": "dbt"},
+        },
+        "dbt manifest not found",
+        id="missing-dbt-manifest",
+    ),
+    pytest.param(
+        {"model": "SELECT {{ var('missing_model_var') }}"},
+        "Undefined var 'missing_model_var'",
+        id="undefined-model-var",
+    ),
+]
+
+
 @pytest.fixture
 def empty_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     """A drt project with no syncs/."""
@@ -234,6 +251,87 @@ def test_validate_excludes_hook_invalid_sync_by_parseable_metadata_with_mcp_pari
     assert [entry["name"] for entry in json.loads(cli.output)["results"]] == ["valid"]
     assert mcp["valid"] == ["valid"]
     assert "invalid" not in mcp["errors"]
+
+
+@pytest.mark.parametrize(("late_fields", "expected_error"), _LATE_FAILURES)
+@pytest.mark.parametrize("selector", ["tag:finance", "destination:rest_api"])
+def test_validate_selects_post_schema_failures_by_candidate_metadata_with_mcp_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    late_fields: dict[str, object],
+    expected_error: str,
+    selector: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "drt_project.yml").write_text("name: demo\nprofile: default\nvars: {}\n")
+    syncs_dir = tmp_path / "syncs"
+    syncs_dir.mkdir()
+    (syncs_dir / "filename_does_not_match.yml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "late_invalid",
+                "tags": ["finance"],
+                "destination": {"type": "rest_api", "url": "https://example.test"},
+                **late_fields,
+            },
+            sort_keys=False,
+        )
+    )
+
+    cli = runner.invoke(app, ["validate", "--select", selector, "--output", "json"])
+    mcp = mcp_validate(McpContext(tmp_path), select=[selector])
+
+    assert cli.exit_code == 1, cli.output
+    cli_by_name = {entry["name"]: entry for entry in json.loads(cli.output)["results"]}
+    assert expected_error in " ".join(cli_by_name["late_invalid"]["errors"])
+    assert expected_error in " ".join(mcp["errors"]["late_invalid"])
+    assert "filename_does_not_match" not in cli_by_name
+    assert "selection" not in mcp["errors"]
+
+
+@pytest.mark.parametrize(("late_fields", "expected_error"), _LATE_FAILURES)
+@pytest.mark.parametrize("exclude", ["tag:finance", "destination:rest_api"])
+def test_validate_excludes_post_schema_failures_by_candidate_metadata_with_mcp_parity(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    late_fields: dict[str, object],
+    expected_error: str,
+    exclude: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "drt_project.yml").write_text("name: demo\nprofile: default\nvars: {}\n")
+    syncs_dir = tmp_path / "syncs"
+    syncs_dir.mkdir()
+    (syncs_dir / "keep.yml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "keep",
+                "model": "SELECT 1",
+                "tags": ["operations"],
+                "destination": {"type": "file", "path": "keep.jsonl"},
+            }
+        )
+    )
+    (syncs_dir / "late.yml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "late_invalid",
+                "tags": ["finance"],
+                "destination": {"type": "rest_api", "url": "https://example.test"},
+                **late_fields,
+            },
+            sort_keys=False,
+        )
+    )
+
+    cli = runner.invoke(app, ["validate", "--exclude", exclude, "--output", "json"])
+    mcp = mcp_validate(McpContext(tmp_path), exclude=[exclude])
+
+    assert cli.exit_code == 0, cli.output
+    assert [entry["name"] for entry in json.loads(cli.output)["results"]] == ["keep"]
+    assert mcp["valid"] == ["keep"]
+    assert "late_invalid" not in mcp["errors"]
+    assert expected_error not in json.dumps(mcp)
 
 
 def test_project_errors_cannot_be_removed_by_sync_exclusion_with_mcp_parity(
@@ -456,6 +554,47 @@ def test_validate_select_state_modified_still_reports_a_changed_broken_sync(
     assert "changed_broken" in by_name, payload
     assert by_name["changed_broken"]["valid"] is False
     assert "changed_valid" in by_name
+
+
+@pytest.mark.parametrize(("late_fields", "expected_error"), _LATE_FAILURES)
+def test_validate_state_modified_reports_changed_post_schema_failure_by_real_name(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    late_fields: dict[str, object],
+    expected_error: str,
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "drt_project.yml").write_text("name: demo\nprofile: default\nvars: {}\n")
+    syncs_dir = tmp_path / "syncs"
+    syncs_dir.mkdir()
+    path = syncs_dir / "filename_does_not_match.yml"
+    base = {
+        "name": "late_invalid",
+        "model": "SELECT 1",
+        "tags": ["finance"],
+        "destination": {"type": "rest_api", "url": "https://example.test"},
+    }
+    path.write_text(yaml.safe_dump(base, sort_keys=False))
+    baseline = write_state_baseline(tmp_path)
+    path.write_text(yaml.safe_dump({**base, **late_fields}, sort_keys=False))
+
+    cli = runner.invoke(
+        app,
+        [
+            "validate",
+            "--select",
+            "state:modified",
+            "--state",
+            str(baseline),
+            "--output",
+            "json",
+        ],
+    )
+
+    assert cli.exit_code == 1, cli.output
+    by_name = {entry["name"]: entry for entry in json.loads(cli.output)["results"]}
+    assert expected_error in " ".join(by_name["late_invalid"]["errors"])
+    assert "filename_does_not_match" not in by_name
 
 
 def test_validate_json_strict_promotes_warnings_and_includes_connection_result(

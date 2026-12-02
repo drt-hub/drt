@@ -7,10 +7,11 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import yaml
 from pydantic import ValidationError
+from pydantic_core import InitErrorDetails
 
 from drt.config.models import ColumnConfig, ProjectConfig, SyncConfig
 from drt.config.vars import expand_vars, has_var_template, render_vars, resolve_vars
@@ -54,16 +55,43 @@ def expand_env_vars(data: Any) -> Any:
 
 @dataclass
 class SyncLoadResult:
-    """Result of loading sync YAML files — valid syncs, errors, and warnings."""
+    """Result of loading sync YAML files — valid syncs, errors, and warnings.
+
+    ``selection_candidates`` also retains schema-valid syncs that fail a
+    later dbt-contract or model-template check.  Validation commands can still
+    resolve their name/tag/destination/state selectors without treating those
+    candidates as runnable, valid syncs.
+    """
 
     syncs: list[SyncConfig] = field(default_factory=list)
     errors: dict[str, list[str]] = field(default_factory=dict)
     deprecations: dict[str, list[dict[str, str]]] = field(default_factory=dict)
     warnings: dict[str, list[str]] = field(default_factory=dict)
+    selection_candidates: list[SyncConfig] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        # Preserve compatibility for callers/tests that construct the result
+        # directly with only the pre-existing ``syncs`` field.
+        if self.syncs and not self.selection_candidates:
+            self.selection_candidates = list(self.syncs)
 
 
 class ConfigValidationError(ValueError):
-    """Boundary-safe schema failure with expanded configuration omitted."""
+    """Content-free YAML or hook-expansion failure."""
+
+
+class HookValidationError(ValidationError):
+    """Pydantic-compatible hook failure with expanded input omitted.
+
+    Hook SQL may contain values expanded from the environment, and Pydantic's
+    normal exception string includes the rejected input.  Rebuilding only
+    hook-bearing failures keeps ``except ValidationError`` and ``.errors()``
+    compatibility while ensuring the exception itself is safe at boundaries
+    that historically stringify ``ValueError`` instances.
+    """
+
+    def __str__(self) -> str:
+        return format_validation_error(self)
 
 
 def _yaml_error_message(path: Path, exc: yaml.YAMLError) -> str:
@@ -81,8 +109,23 @@ def _yaml_error_message(path: Path, exc: yaml.YAMLError) -> str:
 
 def _expand_hook_env_vars(data: Any, *, prefix: str) -> Any:
     """Expand hook ``${ENV}`` values without disclosing missing names."""
+    if isinstance(data, list):
+        expanded_items = []
+        for index, item in enumerate(data, start=1):
+            try:
+                expanded_items.append(expand_env_vars(item))
+            except ValueError:
+                raise ConfigValidationError(
+                    f"{prefix}[{index}]: an environment variable referenced by the hook is not set"
+                ) from None
+        return expanded_items
     if not isinstance(data, dict):
-        return expand_env_vars(data)
+        try:
+            return expand_env_vars(data)
+        except ValueError:
+            raise ConfigValidationError(
+                f"{prefix}: an environment variable referenced by the hook is not set"
+            ) from None
     expanded = dict(data)
     for phase, statements in data.items():
         if not isinstance(statements, list):
@@ -236,15 +279,32 @@ def format_validation_error(exc: ValidationError) -> str:
     return "; ".join(_format_validation_errors(exc))
 
 
-def safe_config_validation_error(exc: ValidationError) -> ConfigValidationError:
-    """Convert Pydantic diagnostics once, before broad ``ValueError`` catches.
+def safe_hook_validation_error(exc: ValidationError) -> HookValidationError:
+    """Return a Pydantic-compatible error without expanded hook input.
 
     ``ValidationError.__str__`` includes ``input_value`` and can therefore
     disclose values expanded from ``${ENV}``, including complete hook SQL.
-    Strict project/sync loaders use this helper so every CLI, MCP, server,
-    docs, doctor, and orchestrator caller gets the same content-free boundary.
+    The reconstructed error deliberately has ``None`` inputs but preserves
+    locations, types, messages, and validator context.  Ordinary non-hook
+    configuration failures are never passed here: strict loaders re-raise the
+    original ``ValidationError`` as their established public contract.
     """
-    return ConfigValidationError(format_validation_error(exc))
+    line_errors = cast(
+        list[InitErrorDetails],
+        exc.errors(include_input=False, include_url=False),
+    )
+    return HookValidationError.from_exception_data(exc.title, line_errors)
+
+
+def _project_has_hooks(data: Any) -> bool:
+    return isinstance(data, dict) and any(phase in data for phase in ("on_run_start", "on_run_end"))
+
+
+def _sync_has_hooks(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    sync = data.get("sync")
+    return isinstance(sync, dict) and "hooks" in sync
 
 
 def _check_deprecated_keys(data: dict[str, Any]) -> list[dict[str, str]]:
@@ -322,7 +382,9 @@ def load_project(project_dir: Path = Path(".")) -> ProjectConfig:
     try:
         project = ProjectConfig.model_validate(data)
     except ValidationError as exc:
-        raise safe_config_validation_error(exc) from None
+        if _project_has_hooks(data):
+            raise safe_hook_validation_error(exc) from None
+        raise
 
     # Enterprise audit extension point (#299, ADR 0008) — ADR 0008 names
     # both load_syncs and load_project as config_changed's trigger points;
@@ -409,7 +471,9 @@ def load_syncs(
         try:
             sync = SyncConfig.model_validate(data)
         except ValidationError as exc:
-            raise safe_config_validation_error(exc) from None
+            if _sync_has_hooks(data):
+                raise safe_hook_validation_error(exc) from None
+            raise
         sync, _warning = _resolve_dbt_contract(sync, project_dir, manifest_path, manifest_cache)
         syncs.append(sync)
 
@@ -439,6 +503,7 @@ def load_syncs_safe(
     result = SyncLoadResult()
     manifest_cache: ManifestCache = {}
     for path in sorted(syncs_dir.glob("*.yml")):
+        candidate: SyncConfig | None = None
         try:
             with path.open() as f:
                 data = yaml.safe_load(f)
@@ -447,9 +512,15 @@ def load_syncs_safe(
             # Check for deprecated keys before validation
             deprecations = _check_deprecated_keys(data)
             sync = SyncConfig.model_validate(data)
+            candidate = sync
+            result.selection_candidates.append(candidate)
             sync, dbt_warning = _resolve_dbt_contract(
                 sync, project_dir, manifest_path, manifest_cache
             )
+            # Successful dbt resolution enriches the fingerprint candidate.
+            # If resolution failed, the original schema-valid candidate stays
+            # available for selector metadata without entering ``syncs``.
+            result.selection_candidates[-1] = sync
             # `model:` is rendered by the resolver at run time (it owns
             # cursor_value too), so trial-render it here purely to surface an
             # undefined var now rather than mid-run — the output is discarded.
@@ -464,8 +535,9 @@ def load_syncs_safe(
         except yaml.YAMLError as exc:
             result.errors[path.stem] = [_yaml_error_message(path, exc)]
         except (ValidationError, ValueError) as e:
+            error_name = candidate.name if candidate is not None else path.stem
             if isinstance(e, ValidationError):
-                result.errors[path.stem] = _format_validation_errors(e)
+                result.errors[error_name] = _format_validation_errors(e)
             else:
-                result.errors[path.stem] = [str(e)]
+                result.errors[error_name] = [str(e)]
     return result

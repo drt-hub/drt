@@ -317,8 +317,8 @@ def test_manifest_contract_errors_name_the_relevant_model_column_and_type(
     result = load_syncs_safe(tmp_path)
 
     assert not result.syncs
-    assert "customers" in result.errors
-    assert any(re.search(message, error) for error in result.errors["customers"])
+    assert "customers_to_api" in result.errors
+    assert any(re.search(message, error) for error in result.errors["customers_to_api"])
 
 
 def test_missing_manifest_is_validate_error(tmp_path: Path) -> None:
@@ -327,7 +327,7 @@ def test_missing_manifest_is_validate_error(tmp_path: Path) -> None:
     result = load_syncs_safe(tmp_path)
 
     assert not result.syncs
-    assert result.errors["customers"] == [
+    assert result.errors["customers_to_api"] == [
         f"dbt manifest not found: {tmp_path / 'target' / 'manifest.json'}"
     ]
 
@@ -338,7 +338,7 @@ def test_hand_written_override_does_not_make_manifest_optional(tmp_path: Path) -
     result = load_syncs_safe(tmp_path)
 
     assert not result.syncs
-    assert "dbt manifest not found" in result.errors["customers"][0]
+    assert "dbt manifest not found" in result.errors["customers_to_api"][0]
 
 
 @pytest.mark.parametrize(
@@ -358,7 +358,7 @@ def test_malformed_manifest_is_validate_error(tmp_path: Path, payload: str, mess
 
     result = load_syncs_safe(tmp_path)
 
-    assert any(re.search(message, error) for error in result.errors["customers"])
+    assert any(re.search(message, error) for error in result.errors["customers_to_api"])
 
 
 def test_invalid_column_object_is_validate_error(tmp_path: Path) -> None:
@@ -369,7 +369,7 @@ def test_invalid_column_object_is_validate_error(tmp_path: Path) -> None:
 
     result = load_syncs_safe(tmp_path)
 
-    assert "model 'customers' column 'id' is invalid" in result.errors["customers"][0]
+    assert "model 'customers' column 'id' is invalid" in result.errors["customers_to_api"][0]
 
 
 def test_duplicate_manifest_column_names_are_validate_error(tmp_path: Path) -> None:
@@ -388,7 +388,7 @@ def test_duplicate_manifest_column_names_are_validate_error(tmp_path: Path) -> N
 
     result = load_syncs_safe(tmp_path)
 
-    assert "duplicate column name(s): 'id'" in result.errors["customers"][0]
+    assert "duplicate column name(s): 'id'" in result.errors["customers_to_api"][0]
 
 
 def test_duplicate_manifest_column_name_is_sanitized(tmp_path: Path) -> None:
@@ -405,7 +405,7 @@ def test_duplicate_manifest_column_name_is_sanitized(tmp_path: Path) -> None:
         },
     )
 
-    message = load_syncs_safe(tmp_path).errors["customers"][0]
+    message = load_syncs_safe(tmp_path).errors["customers_to_api"][0]
 
     assert "duplicate column name(s): '?/??bad'" in message
     assert all(character.isprintable() for character in message)
@@ -417,7 +417,7 @@ def test_source_dbt_requires_exact_ref_model(tmp_path: Path) -> None:
 
     result = load_syncs_safe(tmp_path)
 
-    assert "requires model: ref('model_name')" in result.errors["customers"][0]
+    assert "requires model: ref('model_name')" in result.errors["customers_to_api"][0]
 
 
 def test_schema_allows_dbt_source_without_authored_columns(tmp_path: Path) -> None:

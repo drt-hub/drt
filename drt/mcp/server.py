@@ -40,6 +40,8 @@ from functools import wraps
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from drt.config.credentials import secrets_project_dir
 from drt.mcp._context import _load_ctx
 from drt.mcp.tools.apply import apply as _apply
@@ -95,16 +97,26 @@ def create_server(project_dir: Path | None = None) -> Any:
 
                 @wraps(fn)
                 async def async_scoped(*fn_args: Any, **fn_kwargs: Any) -> Any:
-                    with secrets_project_dir(_project_dir):
-                        return await fn(*fn_args, **fn_kwargs)
+                    try:
+                        with secrets_project_dir(_project_dir):
+                            return await fn(*fn_args, **fn_kwargs)
+                    except ValidationError as exc:
+                        from drt.config.parser import format_validation_error
+
+                        raise ValueError(format_validation_error(exc)) from None
 
                 scoped = async_scoped
             else:
 
                 @wraps(fn)
                 def sync_scoped(*fn_args: Any, **fn_kwargs: Any) -> Any:
-                    with secrets_project_dir(_project_dir):
-                        return fn(*fn_args, **fn_kwargs)
+                    try:
+                        with secrets_project_dir(_project_dir):
+                            return fn(*fn_args, **fn_kwargs)
+                    except ValidationError as exc:
+                        from drt.config.parser import format_validation_error
+
+                        raise ValueError(format_validation_error(exc)) from None
 
                 scoped = sync_scoped
             return mcp.tool(*args, **kwargs)(scoped)

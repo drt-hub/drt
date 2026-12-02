@@ -25,7 +25,7 @@ from drt.config.hooks import (
     render_hook_sql,
 )
 from drt.config.models import ProjectConfig, SyncConfig
-from drt.config.parser import load_project, load_syncs
+from drt.config.parser import HookValidationError, load_project, load_syncs
 from drt.config.profiles import RestApiProfile
 from drt.config.secrets import find_hardcoded_secrets
 from drt.docs.builder import build_manifest, collect_sync_yaml_texts
@@ -697,6 +697,99 @@ def test_unset_credential_shaped_hook_env_is_redacted_in_cli_and_mcp(
     assert expected_location in combined
     assert "an environment variable referenced by the hook is not set" in combined
     assert variable not in combined
+
+
+@pytest.mark.parametrize(
+    ("target", "hook_value", "expected_location"),
+    [
+        ("sync", "${CUSTOMER_ADMIN_TOKEN}", "sync.hooks"),
+        ("sync", ["${CUSTOMER_ADMIN_TOKEN}"], "sync.hooks[1]"),
+        ("project", "${CUSTOMER_ADMIN_TOKEN}", "on_run_start[1]"),
+        ("project", ["${CUSTOMER_ADMIN_TOKEN}"], "on_run_start[1]"),
+    ],
+    ids=["sync-scalar", "sync-list", "project-scalar", "project-list"],
+)
+def test_unset_env_in_malformed_hook_containers_is_content_free_at_every_boundary(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    target: str,
+    hook_value: object,
+    expected_location: str,
+) -> None:
+    variable = "CUSTOMER_ADMIN_TOKEN"
+    monkeypatch.delenv(variable, raising=False)
+    monkeypatch.chdir(tmp_path)
+    project: dict[str, object] = {"name": "demo", "profile": "default"}
+    sync: dict[str, object] = {
+        "name": "users",
+        "model": "SELECT 1",
+        "destination": {"type": "rest_api", "url": "https://example.test"},
+    }
+    if target == "project":
+        project["on_run_start"] = hook_value
+    else:
+        sync["sync"] = {"hooks": hook_value}
+    (tmp_path / "drt_project.yml").write_text(yaml.safe_dump(project))
+    (tmp_path / "syncs").mkdir()
+    (tmp_path / "syncs" / "users.yml").write_text(yaml.safe_dump(sync))
+
+    cli = CliRunner().invoke(app, ["validate", "--output", "json"])
+    mcp = mcp_validate(McpContext(tmp_path))
+    strict_loader = load_project if target == "project" else load_syncs
+    with pytest.raises(ValueError) as exc_info:
+        strict_loader(tmp_path)
+
+    combined = cli.output + json.dumps(mcp) + str(exc_info.value)
+    assert cli.exit_code == 1
+    assert expected_location in combined
+    assert "an environment variable referenced by the hook is not set" in combined
+    assert variable not in combined
+    assert "Environment variable ${" not in combined
+
+
+@pytest.mark.parametrize("target", ["project", "sync"])
+def test_strict_loaders_preserve_original_validation_error_for_non_hook_configs(
+    tmp_path: Path, target: str
+) -> None:
+    if target == "project":
+        (tmp_path / "drt_project.yml").write_text("profile: default\n")
+        loader = load_project
+    else:
+        (tmp_path / "syncs").mkdir()
+        (tmp_path / "syncs" / "users.yml").write_text("name: users\nmodel: SELECT 1\n")
+        loader = load_syncs
+
+    with pytest.raises(ValidationError) as exc_info:
+        loader(tmp_path)
+
+    assert type(exc_info.value) is ValidationError
+    assert exc_info.value.errors()
+
+
+def test_hook_schema_failure_remains_pydantic_compatible_without_retaining_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "ghp_PYDANTIC_COMPATIBILITY_SECRET"
+    monkeypatch.setenv("HOOK_SECRET", secret)
+    (tmp_path / "syncs").mkdir()
+    (tmp_path / "syncs" / "users.yml").write_text(
+        """name: users
+model: SELECT 1
+destination: {type: rest_api, url: https://example.test}
+sync:
+  hooks:
+    pre_extract:
+      - sql: "SELECT '${HOOK_SECRET}' {{"
+"""
+    )
+
+    with pytest.raises(ValidationError) as exc_info:
+        load_syncs(tmp_path)
+
+    assert isinstance(exc_info.value, HookValidationError)
+    assert exc_info.value.errors()
+    assert secret not in str(exc_info.value)
+    assert "input_value" not in str(exc_info.value)
 
 
 def test_offline_validation_skips_source_connector_checks_without_a_profile(

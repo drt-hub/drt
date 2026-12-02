@@ -233,24 +233,29 @@ def validate(
         if manifest_path is None
         else load_syncs_safe(Path("."), manifest_path=manifest_path)
     )
-    unparseable_names = set(result.errors)
-    # Selection metadata (name, tags, destination, state fingerprint) remains
-    # usable even when a later hook/capability check makes the sync invalid.
-    # Keep this complete parseable set until selector membership is resolved.
-    parseable_syncs = list(result.syncs)
+    # A sync can pass SyncConfig validation, yielding reliable selector
+    # metadata, then fail dbt-contract resolution or model var() trial
+    # rendering. Keep those candidates selectable while excluding them from
+    # every operation that requires a fully valid sync.
+    candidates = result.selection_candidates
+    parseable_syncs = list(candidates if isinstance(candidates, list) else result.syncs)
+    candidate_names = {sync.name for sync in parseable_syncs}
+    unparseable_names = set(result.errors) - candidate_names
+    parseable_invalid_names = set(result.errors) & candidate_names
+    valid_syncs = list(result.syncs)
     from drt.config.hooks import project_hook_validation_errors
 
-    hook_errors = project_hook_validation_errors(Path("."), parseable_syncs)
+    hook_errors = project_hook_validation_errors(Path("."), valid_syncs)
     invalid_names: set[str] = set()
     if hook_errors:
         invalid_names.update(set(hook_errors) - {"drt_project"})
         result.errors.update(hook_errors)
-    backfill_destination_errors = _reject_unsafe_backfill_destinations(parseable_syncs)
+    backfill_destination_errors = _reject_unsafe_backfill_destinations(valid_syncs)
     if backfill_destination_errors:
         invalid_names.update(backfill_destination_errors)
         result.errors.update(backfill_destination_errors)
-    parseable_invalid_names = set(invalid_names)
-    result.syncs = [sync for sync in parseable_syncs if sync.name not in invalid_names]
+    parseable_invalid_names.update(invalid_names)
+    result.syncs = [sync for sync in valid_syncs if sync.name not in invalid_names]
     secret_findings = find_hardcoded_secrets(Path("."))
     idempotency_findings = _find_ineffective_native_idempotency_keys(result.syncs)
 
@@ -276,8 +281,7 @@ def validate(
                 raise typer.Exit(1)
             selected = []
         selected_names = {s.name for s in selected}
-        selected_valid = [s for s in selected if s.name not in invalid_names]
-        result.syncs = selected_valid
+        result.syncs = [sync for sync in result.syncs if sync.name in selected_names]
         result.errors = _filter_validation_errors(
             result.errors,
             unparseable_names=unparseable_names,

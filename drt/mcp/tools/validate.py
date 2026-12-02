@@ -44,18 +44,22 @@ def validate(
     from drt.config.secrets import find_hardcoded_secrets
 
     result = ctx.load_syncs_safe(manifest_path=manifest_path)
-    unparseable_names = set(result.errors)
-    parseable_syncs = list(result.syncs)
-    hook_errors = project_hook_validation_errors(ctx.project_dir, parseable_syncs)
+    candidates = result.selection_candidates
+    parseable_syncs = list(candidates if isinstance(candidates, list) else result.syncs)
+    candidate_names = {sync.name for sync in parseable_syncs}
+    unparseable_names = set(result.errors) - candidate_names
+    parseable_invalid_names = set(result.errors) & candidate_names
+    valid_syncs = list(result.syncs)
+    hook_errors = project_hook_validation_errors(ctx.project_dir, valid_syncs)
     invalid_names: set[str] = set()
     if hook_errors:
         invalid_names.update(set(hook_errors) - {"drt_project"})
         result.errors.update(hook_errors)
-    backfill_errors = _reject_unsafe_backfill_destinations(parseable_syncs)
+    backfill_errors = _reject_unsafe_backfill_destinations(valid_syncs)
     if backfill_errors:
         invalid_names.update(backfill_errors)
         result.errors.update(backfill_errors)
-    parseable_invalid_names = set(invalid_names)
+    parseable_invalid_names.update(invalid_names)
 
     selected = parseable_syncs
     if select or exclude:
@@ -85,7 +89,12 @@ def validate(
             if name in selected_names
         }
 
-    result.syncs = [sync for sync in selected if sync.name not in invalid_names]
+    selected_names = {sync.name for sync in selected}
+    result.syncs = [
+        sync
+        for sync in valid_syncs
+        if sync.name in selected_names and sync.name not in invalid_names
+    ]
     secret_findings = find_hardcoded_secrets(ctx.project_dir)
     if select or exclude:
         selected_names = {sync.name for sync in selected}
