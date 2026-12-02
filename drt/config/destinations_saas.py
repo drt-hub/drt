@@ -392,6 +392,8 @@ class ZendeskDestinationConfig(DescribableConfig):
     object: Literal["user", "organization"] = "user"
     id_field: str | None = None
     custom_fields_template: str | None = None
+    # Polling budget: no new poll starts after it elapses and request timeouts are bounded by
+    # what remains; a request already in flight is bounded per network operation, not in total.
     poll_timeout_seconds: int = Field(default=120, gt=0)
     # Rows without an identity (id / external_id / user email) are blind creates (ADR 0023).
     retry_creates: bool = False

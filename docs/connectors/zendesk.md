@@ -33,7 +33,7 @@ destination:
 | `object` | `user\|organization` | `user` | Zendesk object type to upsert |
 | `id_field` | string \| null | null | Source row field containing a positive numeric Zendesk `id`; copied to `id` |
 | `custom_fields_template` | string \| null | null | Jinja2 template that renders a JSON object of custom fields |
-| `poll_timeout_seconds` | int | `120` | Maximum time to wait for an accepted user bulk job to complete; must be greater than zero |
+| `poll_timeout_seconds` | int | `120` | Maximum time to keep polling an accepted user bulk job; must be greater than zero. No new poll request starts after it elapses and each request's network timeout is bounded by what remains. It is a polling budget, not a hard wall-clock cut-off for a request already in flight: a degraded server that keeps trickling bytes can hold one request open past it (HTTPX timeouts are per network operation) |
 | `retry_creates` | bool | `false` | `true` restores replay of a create-or-update that carries no identity; see [Retry safety](#retry-safety) |
 | `retry` | RetryConfig \| null | null | Destination-level retry override |
 
