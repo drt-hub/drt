@@ -34,8 +34,6 @@ import json
 import logging
 import time
 from collections.abc import Callable, Iterator
-from concurrent.futures import ThreadPoolExecutor
-from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -70,6 +68,11 @@ _ZENDESK_MAX_REQUESTS_PER_SECOND = 11
 _ZENDESK_INITIAL_POLL_BACKOFF_SECONDS = 1.0
 _ZENDESK_POLL_BACKOFF_MULTIPLIER = 1.5
 _ZENDESK_MAX_POLL_BACKOFF_SECONDS = 10.0
+_DEADLINE_AWARE_LIMITER_REQUIRED_MESSAGE = (
+    "Zendesk user polling requires the optional "
+    "DeadlineAwareRateLimiter.try_acquire capability; use the built-in limiter or "
+    "implement try_acquire on the custom rate-limiter backend."
+)
 _USER_CUSTOM_FIELDS_KEY = "user_fields"
 _ORGANIZATION_CUSTOM_FIELDS_KEY = "organization_fields"
 _CANONICAL_ID_FIELDS = {"id", "external_id"}
@@ -161,6 +164,30 @@ class ZendeskDestination:
         result: SyncResult,
         retry_config: RetryConfig,
     ) -> None:
+        if not records:
+            return
+        if not isinstance(rate_limiter, DeadlineAwareRateLimiter):
+            if sync_options.on_error == "fail":
+                _add_row_error(
+                    result,
+                    0,
+                    records[0],
+                    None,
+                    _DEADLINE_AWARE_LIMITER_REQUIRED_MESSAGE,
+                )
+                result.skipped += len(records) - 1
+                result.unattempted.extend(range(1, len(records)))
+            else:
+                for index, record in enumerate(records):
+                    _add_row_error(
+                        result,
+                        index,
+                        record,
+                        None,
+                        _DEADLINE_AWARE_LIMITER_REQUIRED_MESSAGE,
+                    )
+            return
+
         indexed_payloads: list[tuple[int, dict[str, Any], dict[str, Any]]] = []
         for index, record in enumerate(records):
             try:
@@ -363,7 +390,7 @@ def _poll_user_job(
     base_url: str,
     auth: httpx.BasicAuth,
     headers: dict[str, str],
-    rate_limiter: RateLimiterBackend,
+    rate_limiter: DeadlineAwareRateLimiter,
     retry_config: RetryConfig,
 ) -> dict[str, Any]:
     """Poll an accepted user bulk job without ever replaying its POST."""
@@ -409,23 +436,8 @@ def _poll_user_job(
             request_remaining = deadline - time.monotonic()
             if request_remaining <= 0:
                 raise _ZendeskPollDeadline
-            if isinstance(rate_limiter, DeadlineAwareRateLimiter):
-                if not rate_limiter.try_acquire(max_wait=request_remaining):
-                    raise _ZendeskPollDeadline
-            else:
-                # RateLimiterBackend is frozen at acquire()/tighten_to(), so a
-                # third-party backend may not have a bounded-wait capability.
-                # Keep the blocking call off this thread and abandon it when
-                # the poll budget expires; because the GET is below this wait,
-                # an over-budget acquire can never send a request afterwards.
-                executor = ThreadPoolExecutor(max_workers=1)
-                future = executor.submit(rate_limiter.acquire)
-                try:
-                    future.result(timeout=request_remaining)
-                except FutureTimeoutError as exc:
-                    raise _ZendeskPollDeadline from exc
-                finally:
-                    executor.shutdown(wait=False, cancel_futures=True)
+            if not rate_limiter.try_acquire(max_wait=request_remaining):
+                raise _ZendeskPollDeadline
             request_remaining = deadline - time.monotonic()
             if request_remaining <= 0:
                 raise _ZendeskPollDeadline

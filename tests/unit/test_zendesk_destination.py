@@ -70,6 +70,21 @@ def _http_error(status_code: int, text: str) -> httpx.HTTPStatusError:
     )
 
 
+class _DeadlineAwareLimiter:
+    def __init__(self) -> None:
+        self.acquire_calls = 0
+
+    def acquire(self) -> None:
+        self.acquire_calls += 1
+
+    def tighten_to(self, requests_per_second: float, burst: int | None) -> None:
+        del requests_per_second, burst
+
+    def try_acquire(self, *, max_wait: float) -> bool:
+        del max_wait
+        return True
+
+
 class TestZendeskDestination:
     def test_user_bulk_upsert_success(self) -> None:
         records = [
@@ -412,7 +427,7 @@ class TestZendeskDestination:
         ]
 
         with patch("drt.destinations.zendesk.RateLimiter") as mock_limiter_cls:
-            limiter = MagicMock()
+            limiter = _DeadlineAwareLimiter()
             mock_limiter_cls.return_value = limiter
             with patch("drt.destinations.zendesk.httpx.Client") as mock_client_cls:
                 mock_client = MagicMock()
@@ -421,4 +436,4 @@ class TestZendeskDestination:
 
                 ZendeskDestination().load(records, _config(), _options())
 
-        assert limiter.acquire.call_count == 2
+        assert limiter.acquire_calls == 2

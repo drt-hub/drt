@@ -126,6 +126,15 @@ accepted POST is never repeated by the polling loop. A job is successful only
 when it is `completed`, has at least one result per submitted user, and every
 result says `success: true`.
 
+Because polling must stop at the absolute deadline, the resolved rate limiter
+must implement the optional `DeadlineAwareRateLimiter.try_acquire` capability
+(`try_acquire(*, max_wait: float) -> bool`). drt checks this before sending any
+user POST. A custom backend that implements only the frozen
+`RateLimiterBackend.acquire()` / `tighten_to()` methods is rejected up front,
+with no POST or limiter slot consumed. Use drt's built-in limiter or add
+`try_acquire` to the custom backend. This requirement applies to user polling;
+organization upserts do not poll and keep their existing limiter contract.
+
 Zendesk does not document an input index or input-order mapping for this
 endpoint's result items. drt therefore cannot safely attribute a failed result
 to one submitted user. A failed job, any `success: false` item, or missing/short
