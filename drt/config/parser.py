@@ -145,42 +145,55 @@ def _expand_hook_env_vars(data: Any, *, prefix: str) -> Any:
     """Expand hook ``${ENV}`` values without disclosing missing names."""
     if isinstance(data, list):
         expanded_items = []
+        safe_error: ConfigValidationError | None = None
         for index, item in enumerate(data, start=1):
             try:
                 expanded_items.append(expand_env_vars(item))
             except ValueError:
-                raise ConfigValidationError(
+                safe_error = ConfigValidationError(
                     f"{prefix}[{index}]: an environment variable referenced by the hook is not set"
-                ) from None
+                )
+                break
+        if safe_error is not None:
+            raise safe_error from None
         return expanded_items
     if not isinstance(data, dict):
+        safe_error = None
         try:
             return expand_env_vars(data)
         except ValueError:
-            raise ConfigValidationError(
+            safe_error = ConfigValidationError(
                 f"{prefix}: an environment variable referenced by the hook is not set"
-            ) from None
+            )
+        if safe_error is not None:
+            raise safe_error from None
     expanded = dict(data)
     for phase, statements in data.items():
         if not isinstance(statements, list):
+            safe_error = None
             try:
                 expanded[phase] = expand_env_vars(statements)
             except ValueError:
                 location = f"{prefix}.{phase}" if prefix else str(phase)
-                raise ValueError(
+                safe_error = ConfigValidationError(
                     f"{location}[1]: an environment variable referenced by the hook is not set"
-                ) from None
+                )
+            if safe_error is not None:
+                raise safe_error from None
             continue
         expanded_statements = []
         for index, statement in enumerate(statements, start=1):
+            safe_error = None
             try:
                 expanded_statements.append(expand_env_vars(statement))
             except ValueError:
                 location = f"{prefix}.{phase}" if prefix else str(phase)
-                raise ValueError(
+                safe_error = ConfigValidationError(
                     f"{location}[{index}]: an environment variable referenced "
                     "by the hook is not set"
-                ) from None
+                )
+            if safe_error is not None:
+                raise safe_error from None
         expanded[phase] = expanded_statements
     return expanded
 

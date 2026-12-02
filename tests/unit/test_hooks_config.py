@@ -831,12 +831,25 @@ def test_unset_credential_shaped_hook_env_is_redacted_in_cli_and_mcp(
     [
         ("sync", "${CUSTOMER_ADMIN_TOKEN}", "sync.hooks"),
         ("sync", ["${CUSTOMER_ADMIN_TOKEN}"], "sync.hooks[1]"),
+        (
+            "sync",
+            {"pre_extract": "${CUSTOMER_ADMIN_TOKEN}"},
+            "sync.hooks.pre_extract[1]",
+        ),
         ("project", "${CUSTOMER_ADMIN_TOKEN}", "on_run_start[1]"),
         ("project", ["${CUSTOMER_ADMIN_TOKEN}"], "on_run_start[1]"),
+        ("project", {"sql": "${CUSTOMER_ADMIN_TOKEN}"}, "on_run_start[1]"),
     ],
-    ids=["sync-scalar", "sync-list", "project-scalar", "project-list"],
+    ids=[
+        "sync-scalar",
+        "sync-list",
+        "sync-mapping",
+        "project-scalar",
+        "project-list",
+        "project-mapping",
+    ],
 )
-def test_unset_env_in_malformed_hook_containers_is_content_free_at_every_boundary(
+def test_unset_env_in_hook_containers_has_no_original_error_in_exception_graph(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     target: str,
@@ -863,7 +876,7 @@ def test_unset_env_in_malformed_hook_containers_is_content_free_at_every_boundar
     cli = CliRunner().invoke(app, ["validate", "--output", "json"])
     mcp = mcp_validate(McpContext(tmp_path))
     strict_loader = load_project if target == "project" else load_syncs
-    with pytest.raises(ValueError) as exc_info:
+    with pytest.raises(ConfigValidationError) as exc_info:
         strict_loader(tmp_path)
 
     combined = cli.output + json.dumps(mcp) + str(exc_info.value)
@@ -872,6 +885,13 @@ def test_unset_env_in_malformed_hook_containers_is_content_free_at_every_boundar
     assert "an environment variable referenced by the hook is not set" in combined
     assert variable not in combined
     assert "Environment variable ${" not in combined
+    graph = list(_exception_graph_values(exc_info.value))
+    graph_text = "\n".join(text for value in graph for text in (str(value), repr(value)))
+    assert exc_info.value.__cause__ is None
+    assert exc_info.value.__context__ is None
+    assert not any(type(value) is ValueError for value in graph)
+    assert variable not in graph_text
+    assert "Environment variable ${" not in graph_text
 
 
 @pytest.mark.parametrize("target", ["project", "sync"])

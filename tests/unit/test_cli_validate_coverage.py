@@ -358,6 +358,24 @@ def test_project_errors_cannot_be_removed_by_sync_exclusion_with_mcp_parity(
     assert "drt_project" in mcp["errors"]
 
 
+def test_validate_reports_content_free_diagnostic_for_malformed_non_hook_project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    leaked_value = "ghp_NON_HOOK_PROJECT_YAML_SECRET"
+    (tmp_path / "drt_project.yml").write_text(f'name: demo\nvars: [\n  - "{leaked_value}"\n')
+    (tmp_path / "syncs").mkdir()
+
+    result = runner.invoke(app, ["validate", "--output", "json"])
+
+    assert result.exit_code == 1
+    payload = json.loads(result.output)
+    errors = payload["results"][0]["errors"]
+    assert errors == ["drt_project.yml: invalid YAML at line 3, column 3"]
+    assert leaked_value not in result.output
+    assert '- "' not in result.output
+
+
 def test_validate_reports_when_exclude_removes_every_non_state_selection(
     project_with_sync: Path,
 ) -> None:

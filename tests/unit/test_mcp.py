@@ -172,6 +172,24 @@ async def test_validate_returns_valid_syncs(server: FastMCP) -> None:
 
 
 @pytest.mark.asyncio
+async def test_validate_reports_content_free_diagnostic_for_malformed_non_hook_project(
+    tmp_path: Path,
+) -> None:
+    leaked_value = "ghp_NON_HOOK_PROJECT_YAML_SECRET"
+    (tmp_path / "drt_project.yml").write_text(f'name: demo\nvars: [\n  - "{leaked_value}"\n')
+    (tmp_path / "syncs").mkdir()
+
+    result = await call(create_server(tmp_path), "drt_validate")
+
+    assert result["valid"] == []
+    assert result["errors"] == {
+        "drt_project": ["drt_project.yml: invalid YAML at line 3, column 3"]
+    }
+    assert leaked_value not in str(result)
+    assert '- "' not in str(result)
+
+
+@pytest.mark.asyncio
 async def test_validate_preserves_computed_field_brackets(tmp_path: Path) -> None:
     (tmp_path / "drt_project.yml").write_text("name: test\nprofile: default\n")
     syncs_dir = tmp_path / "syncs"

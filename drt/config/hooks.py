@@ -15,6 +15,7 @@ from datetime import timedelta
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal
 
+import yaml
 from jinja2 import BaseLoader, StrictUndefined, nodes, select_autoescape
 from jinja2.exceptions import TemplateError, TemplateSyntaxError
 from jinja2.sandbox import ImmutableSandboxedEnvironment
@@ -477,7 +478,7 @@ def project_hook_validation_errors(
     from pydantic import ValidationError
 
     from drt.config.credentials import load_profile
-    from drt.config.parser import _format_validation_errors, load_project
+    from drt.config.parser import _format_validation_errors, _yaml_error_message, load_project
 
     try:
         project = load_project(project_dir)
@@ -485,6 +486,8 @@ def project_hook_validation_errors(
         if any(isinstance(getattr(sync.sync, "hooks", None), SyncHooksConfig) for sync in syncs):
             return {"drt_project": [f"sync.hooks requires drt_project.yml: {exc}"]}
         return {}
+    except yaml.YAMLError as exc:
+        return {"drt_project": [_yaml_error_message(project_dir / "drt_project.yml", exc)]}
     except ValidationError as exc:
         return {"drt_project": _format_validation_errors(exc)}
     except ValueError as exc:
