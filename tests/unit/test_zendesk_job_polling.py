@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from threading import Event
 from typing import Any
 
 import httpx
@@ -21,6 +22,23 @@ from tests.http_fault_injection import install_mock_transport
 _USERS_PATH = "/api/v2/users/create_or_update_many.json"
 _ORGANIZATIONS_PATH = "/api/v2/organizations/create_or_update.json"
 _JOB_PATH = "/api/v2/job_statuses/job-1.json"
+
+
+class _AcquireOnlyRateLimiter:
+    """A backend implementing only the frozen RateLimiterBackend Protocol."""
+
+    def __init__(self, *, block_after_first: bool = False) -> None:
+        self.acquire_calls = 0
+        self.release = Event()
+        self.block_after_first = block_after_first
+
+    def acquire(self) -> None:
+        self.acquire_calls += 1
+        if self.block_after_first and self.acquire_calls > 1:
+            self.release.wait()
+
+    def tighten_to(self, requests_per_second: float, burst: int | None) -> None:
+        del requests_per_second, burst
 
 
 def _config(**overrides: object) -> ZendeskDestinationConfig:
@@ -136,6 +154,61 @@ def test_queued_job_polls_fallback_url_until_completed(
 
     assert (result.success, result.failed) == (2, 0)
     assert [request.method for request in requests] == ["POST", "GET", "GET"]
+
+
+def test_polling_supports_backend_with_only_frozen_rate_limiter_protocol(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limiter = _AcquireOnlyRateLimiter()
+    monkeypatch.setattr(
+        "drt.destinations.zendesk.resolve_rate_limiter",
+        lambda *_args, **_kwargs: limiter,
+    )
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "POST":
+            return _job_response(request, "queued", include_url=True)
+        return _job_response(request, "completed", results=_results(1))
+
+    install_mock_transport(monkeypatch, handler)
+    result = ZendeskDestination().load(_records(1), _config(), _options())
+
+    assert (result.success, result.failed) == (1, 0)
+    assert limiter.acquire_calls == 2
+    assert [request.method for request in requests] == ["POST", "GET"]
+
+
+def test_blocking_frozen_rate_limiter_cannot_send_get_after_poll_deadline(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    limiter = _AcquireOnlyRateLimiter(block_after_first=True)
+    monkeypatch.setattr(
+        "drt.destinations.zendesk.resolve_rate_limiter",
+        lambda *_args, **_kwargs: limiter,
+    )
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return _job_response(request, "queued", include_url=True)
+
+    install_mock_transport(monkeypatch, handler)
+    try:
+        result = ZendeskDestination().load(
+            _records(1),
+            _config(poll_timeout_seconds=1),
+            _options(),
+        )
+    finally:
+        # Let the abandoned worker finish before the test exits.
+        limiter.release.set()
+
+    assert (result.success, result.failed) == (0, 1)
+    assert limiter.acquire_calls == 2
+    assert [request.method for request in requests] == ["POST"]
+    assert "polling timed out" in result.row_errors[0].error_message
 
 
 def test_failed_job_fails_the_whole_chunk(monkeypatch: pytest.MonkeyPatch) -> None:

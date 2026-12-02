@@ -34,6 +34,8 @@ import json
 import logging
 import time
 from collections.abc import Callable, Iterator
+from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -407,13 +409,23 @@ def _poll_user_job(
             request_remaining = deadline - time.monotonic()
             if request_remaining <= 0:
                 raise _ZendeskPollDeadline
-            if not isinstance(rate_limiter, DeadlineAwareRateLimiter):
-                # The frozen backend Protocol cannot grow a bounded-wait method.
-                # A backend without the optional capability cannot safely be
-                # used here because acquire() may block beyond the job deadline.
-                raise _ZendeskPollDeadline
-            if not rate_limiter.try_acquire(max_wait=request_remaining):
-                raise _ZendeskPollDeadline
+            if isinstance(rate_limiter, DeadlineAwareRateLimiter):
+                if not rate_limiter.try_acquire(max_wait=request_remaining):
+                    raise _ZendeskPollDeadline
+            else:
+                # RateLimiterBackend is frozen at acquire()/tighten_to(), so a
+                # third-party backend may not have a bounded-wait capability.
+                # Keep the blocking call off this thread and abandon it when
+                # the poll budget expires; because the GET is below this wait,
+                # an over-budget acquire can never send a request afterwards.
+                executor = ThreadPoolExecutor(max_workers=1)
+                future = executor.submit(rate_limiter.acquire)
+                try:
+                    future.result(timeout=request_remaining)
+                except FutureTimeoutError as exc:
+                    raise _ZendeskPollDeadline from exc
+                finally:
+                    executor.shutdown(wait=False, cancel_futures=True)
             request_remaining = deadline - time.monotonic()
             if request_remaining <= 0:
                 raise _ZendeskPollDeadline
