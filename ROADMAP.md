@@ -305,7 +305,7 @@ Released as **v1.3.0** on 2026-11-06. See [CHANGELOG.md](CHANGELOG.md#130---2026
 | reliability | [#1307](https://github.com/drt-hub/drt/issues/1307) | **Non-idempotent create retries — done on `main`** ([ADR 0023](docs/adr/0023-non-idempotent-create-retries.md)): messaging, Notion/Linear/Jira/GitHub Actions, Zendesk, Mixpanel/Amplitude, Airtable/Elasticsearch/Google Ads classified; `retry_creates` escape hatch; retry-safety index. |
 | orchestration | [#425](https://github.com/drt-hub/drt/issues/425), [#426](https://github.com/drt-hub/drt/issues/426) | **Decided** ([ADR 0025](docs/adr/0025-fanout-and-sync-dependencies.md)): no `destinations:` list and no core dependency scheduling; fan-out guide shipped. |
 | destinations | [#1180](https://github.com/drt-hub/drt/issues/1180) | Kafka destination — merged. |
-| destinations | [#757](https://github.com/drt-hub/drt/issues/757) | Salesforce Bulk `match_policy` — in review. |
+| destinations | [#757](https://github.com/drt-hub/drt/issues/757) | Salesforce Bulk `match_policy` (`update_only` / `create_only`) — merged. |
 | destinations | [#1373](https://github.com/drt-hub/drt/issues/1373) | Zendesk bulk-user job polling — in review (behaviour change). |
 | destinations | [#1306](https://github.com/drt-hub/drt/issues/1306) | Pipedrive rate ceilings and PII-safe errors — done; organizations/deals (#1183) move to v1.5. |
 | ecosystem | [#1372](https://github.com/drt-hub/drt/issues/1372) | dagster-drt resolves `secrets.toml` from the drt project at every boundary — done. |
