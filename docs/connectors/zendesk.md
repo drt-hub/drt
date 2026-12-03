@@ -139,11 +139,15 @@ Zendesk does not document an input index or input-order mapping for this
 endpoint's result items. drt therefore cannot safely attribute a failed result
 to one submitted user. A failed job, any `success: false` item, or missing/short
 results fails the **whole batch of up to 100 users**, with the same content-free
-`RowError` for every row. Those rows land in the DLQ and can be replayed with
-`drt retry`. A poll timeout or exhausted poll transport error is different: the
-POST may already have completed, so drt reports delivery unknown and does not
-re-POST; inspect Zendesk before replaying that DLQ batch. Zendesk retains job
-results for one day.
+`RowError` for every row. When every user in that batch has a documented match
+identity (`email` or `external_id`), that whole-batch failure remains replayable:
+the keyed create-or-update is idempotent. If any user is unidentified, a
+partial or otherwise unverifiable terminal outcome is instead delivery unknown:
+some rows may already exist and must be verified in Zendesk before manual replay.
+Set `retry_creates: true` only to restore the legacy replayable failure for that
+blind batch, with duplicate risk. A poll timeout or exhausted poll transport
+error is always delivery unknown and does not re-POST; inspect Zendesk before
+replaying that DLQ batch. Zendesk retains job results for one day.
 
 ## Rate limiting
 

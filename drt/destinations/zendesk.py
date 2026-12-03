@@ -254,6 +254,20 @@ class ZendeskDestination:
                 _verify_user_job(job_status, expected_results=len(chunk))
                 result.success += len(chunk)
             except _ZendeskJobFailure as exc:
+                if operation is OperationSafety.BLIND_CREATE and not config.retry_creates:
+                    unknown = _blind_terminal_job_delivery_unknown(exc)
+                    for index, record, _ in chunk:
+                        _add_row_error(result, index, record, unknown.http_status, str(unknown))
+                    if sync_options.on_error == "fail":
+                        result.skipped += remaining
+                        result.unattempted.extend(index for index, _, _ in remaining_payloads)
+                        break
+                    continue
+                if operation is OperationSafety.BLIND_CREATE and config.retry_creates:
+                    logger.warning(
+                        "Zendesk retry_creates=true: retaining a replayable failure after a "
+                        "partial or unverifiable terminal user job; duplicate user risk."
+                    )
                 for index, record, _ in chunk:
                     _add_row_error(result, index, record, None, str(exc))
                 if sync_options.on_error == "fail":
@@ -395,16 +409,45 @@ def _poll_user_job(
     retry_config: RetryConfig,
 ) -> dict[str, Any]:
     """Poll an accepted user bulk job without ever replaying its POST."""
+    try:
+        return _poll_user_job_impl(
+            initial_job_status=initial_job_status,
+            client=client,
+            config=config,
+            base_url=base_url,
+            auth=auth,
+            headers=headers,
+            rate_limiter=rate_limiter,
+            retry_config=retry_config,
+        )
+    except _ZendeskPollUnknown:
+        raise
+    except Exception as exc:
+        raise _ZendeskPollUnknown(
+            _poll_unknown_message(
+                job_id=_safe_job_label(initial_job_status.get("id")),
+                status=_job_status_label(initial_job_status),
+                reason="polling failed",
+            )
+        ) from exc
+
+
+def _poll_user_job_impl(
+    *,
+    initial_job_status: dict[str, Any],
+    client: httpx.Client,
+    config: ZendeskDestinationConfig,
+    base_url: str,
+    auth: httpx.BasicAuth,
+    headers: dict[str, str],
+    rate_limiter: DeadlineAwareRateLimiter,
+    retry_config: RetryConfig,
+) -> dict[str, Any]:
+    """Poll an accepted user bulk job after the outer delivery-unknown boundary."""
     job_status = initial_job_status
     job_id = _safe_job_label(job_status.get("id"))
-    poll_url = job_status.get("url")
-    if isinstance(poll_url, str) and poll_url.strip():
-        # Credentials are sent on the poll: only follow a URL on the same origin as the
-        # account's API base, never one an upstream response points elsewhere.
-        polled, base = urlsplit(poll_url), urlsplit(base_url)
-        if (polled.scheme, polled.netloc.lower()) != (base.scheme, base.netloc.lower()):
-            poll_url = None
-    if not isinstance(poll_url, str) or not poll_url.strip():
+    poll_url = _validated_poll_url(job_status.get("url"), base_url)
+    if poll_url is None:
         if job_id == "unknown":
             # The POST was accepted but cannot be polled: the job may have completed, so
             # this is delivery-unknown (never an ordinary row failure that a DLQ replay
@@ -523,6 +566,36 @@ def _poll_user_job(
         )
 
 
+def _validated_poll_url(value: Any, base_url: str) -> str | None:
+    """Accept only a same-origin Zendesk job-status URL from the POST response."""
+    if not isinstance(value, str) or not value.strip():
+        return None
+    try:
+        polled = urlsplit(value)
+        base = urlsplit(base_url)
+        polled_host = polled.hostname
+        base_host = base.hostname
+        polled_port = polled.port
+        base_port = base.port
+    except ValueError:
+        return None
+
+    if (
+        polled.scheme not in {"http", "https"}
+        or polled.scheme != base.scheme
+        or polled.username is not None
+        or polled.password is not None
+        or polled_host is None
+        or base_host is None
+        or polled_host.lower() != base_host.lower()
+        or polled_port != base_port
+        or not polled.path.startswith("/api/v2/job_statuses/")
+        or polled.path == "/api/v2/job_statuses/"
+    ):
+        return None
+    return value
+
+
 def _verify_user_job(job_status: dict[str, Any], *, expected_results: int) -> None:
     """Require positive proof for every user without guessing row attribution."""
     job_id = _safe_job_label(job_status.get("id"))
@@ -600,6 +673,18 @@ def _poll_unknown_message(*, job_id: str, status: str, reason: str) -> str:
         f"Zendesk user bulk job {job_id} {reason} with last status {status}; delivery is "
         "unknown because the submitted POST may have been processed. The chunk was not "
         "re-posted, and individual failures cannot be attributed."
+    )
+
+
+def _blind_terminal_job_delivery_unknown(error: _ZendeskJobFailure) -> DeliveryUnknownError:
+    """Prevent blind replay after a terminal job outcome that proves only part of a chunk."""
+    return DeliveryUnknownError(
+        "Zendesk user bulk job delivery is unknown: its terminal outcome was partial or "
+        "unverifiable, so rows may already exist and must be verified before manual replay. "
+        "The chunk was not re-posted; destination.retry_creates: true restores ordinary "
+        "replay with duplicate risk.",
+        cause=error,
+        attempt=1,
     )
 
 

@@ -78,6 +78,10 @@ def _records(count: int) -> list[dict[str, str]]:
     ]
 
 
+def _blind_records(count: int) -> list[dict[str, str]]:
+    return [{"name": f"Blind User {index}"} for index in range(count)]
+
+
 def _results(count: int, *, failed_at: int | None = None) -> list[dict[str, Any]]:
     return [
         {
@@ -249,6 +253,82 @@ def test_one_failed_result_fails_all_one_hundred_rows(
     assert len(result.row_errors) == 100
     assert len({error.error_message for error in result.row_errors}) == 1
     assert "contained a failed result" in result.row_errors[0].error_message
+    assert all("delivery is unknown" not in error.error_message for error in result.row_errors)
+
+
+def test_blind_chunk_with_a_failed_result_is_delivery_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return _job_response(request, "completed", results=_results(2, failed_at=1))
+
+    install_mock_transport(monkeypatch, handler)
+    result = ZendeskDestination().load(_blind_records(2), _config(), _options())
+
+    assert (result.success, result.failed) == (0, 2)
+    assert requests and [request.method for request in requests] == ["POST"]
+    assert all("delivery is unknown" in error.error_message for error in result.row_errors)
+    assert all("rows may already exist" in error.error_message for error in result.row_errors)
+    assert all(
+        "must be verified before manual replay" in error.error_message
+        for error in result.row_errors
+    )
+    assert all(
+        "destination.retry_creates: true" in error.error_message for error in result.row_errors
+    )
+
+
+def test_blind_chunk_with_a_failed_job_is_delivery_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        return _job_response(request, "failed")
+
+    install_mock_transport(monkeypatch, handler)
+    result = ZendeskDestination().load(_blind_records(2), _config(), _options())
+
+    assert (result.success, result.failed) == (0, 2)
+    assert [request.method for request in requests] == ["POST"]
+    assert all("delivery is unknown" in error.error_message for error in result.row_errors)
+    assert all("rows may already exist" in error.error_message for error in result.row_errors)
+
+
+@pytest.mark.parametrize("result_count", [0, 1])
+def test_blind_chunk_with_missing_or_short_results_is_delivery_unknown(
+    monkeypatch: pytest.MonkeyPatch,
+    result_count: int,
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        results = None if result_count == 0 else _results(result_count)
+        return _job_response(request, "completed", results=results)
+
+    install_mock_transport(monkeypatch, handler)
+    result = ZendeskDestination().load(_blind_records(2), _config(), _options())
+
+    assert (result.success, result.failed) == (0, 2)
+    assert all("delivery is unknown" in error.error_message for error in result.row_errors)
+
+
+def test_retry_creates_restores_blind_terminal_failure(
+    monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return _job_response(request, "completed", results=_results(2, failed_at=1))
+
+    install_mock_transport(monkeypatch, handler)
+    caplog.set_level("WARNING")
+    result = ZendeskDestination().load(_blind_records(2), _config(retry_creates=True), _options())
+
+    assert (result.success, result.failed) == (0, 2)
+    assert all("contained a failed result" in error.error_message for error in result.row_errors)
+    assert all("delivery is unknown" not in error.error_message for error in result.row_errors)
+    assert "retry_creates=true" in caplog.text
 
 
 @pytest.mark.parametrize("result_count", [0, 1])
@@ -607,6 +687,74 @@ def test_poll_url_on_another_origin_is_never_followed_with_credentials(
 
     assert (result.success, result.failed) == (2, 0)
     assert set(hosts) == {"demo.zendesk.com"}
+
+
+@pytest.mark.parametrize(
+    "poll_url",
+    [
+        "https://demo.zendesk.com:badport/api/v2/job_statuses/job-1.json",
+        "https://user:password@demo.zendesk.com/api/v2/job_statuses/job-1.json",
+        "ftp://demo.zendesk.com/api/v2/job_statuses/job-1.json",
+        "//demo.zendesk.com/api/v2/job_statuses/job-1.json",
+        "https://demo.zendesk.com/api/v2/users/job-1.json",
+        "https://demo.zendesk．com/api/v2/job_statuses/job-1.json",
+        None,
+    ],
+    ids=[
+        "malformed-port",
+        "userinfo",
+        "wrong-scheme",
+        "scheme-relative",
+        "wrong-path",
+        "unicode-host",
+        "none",
+    ],
+)
+def test_unusable_same_origin_poll_url_falls_back_without_reposting(
+    monkeypatch: pytest.MonkeyPatch, poll_url: str | None
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if request.method == "POST":
+            response = _job_response(request, "queued")
+            body = response.json()
+            if poll_url is not None:
+                body["job_status"]["url"] = poll_url
+            return httpx.Response(200, json=body, request=request)
+        assert request.url.path == _JOB_PATH
+        return _job_response(request, "completed", results=_results(2))
+
+    install_mock_transport(monkeypatch, handler)
+    result = ZendeskDestination().load(_records(2), _config(), _options())
+
+    assert (result.success, result.failed) == (2, 0)
+    assert [request.method for request in requests] == ["POST", "GET"]
+
+
+def test_unusable_poll_url_without_a_job_id_is_delivery_unknown_without_reposting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        response = _job_response(request, "queued")
+        body = response.json()
+        body["job_status"] = {
+            "id": "not a safe id",
+            "status": "queued",
+            "url": "https://demo.zendesk.com:badport/api/v2/job_statuses/job-1.json",
+        }
+        return httpx.Response(200, json=body, request=request)
+
+    install_mock_transport(monkeypatch, handler)
+    result = ZendeskDestination().load(_records(2), _config(), _options())
+
+    assert (result.success, result.failed) == (0, 2)
+    assert [request.method for request in requests] == ["POST"]
+    assert all("delivery is unknown" in error.error_message for error in result.row_errors)
 
 
 @pytest.mark.parametrize(
