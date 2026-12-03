@@ -82,6 +82,7 @@ import hmac
 import os
 
 from drt.destinations.rate_limiter import (
+    DeadlineAwareRateLimiter,
     RateLimiterBackend,
     register_rate_limiter_backend,
 )
@@ -133,6 +134,20 @@ def tighten_to(
     burst: int | None,
 ) -> None: ...
 ```
+
+`RateLimiterBackend` remains frozen at `acquire()` and `tighten_to()`. Some
+destinations also need the optional `DeadlineAwareRateLimiter` capability:
+
+```python
+def try_acquire(*, max_wait: float) -> bool: ...
+```
+
+`try_acquire` must include lock contention and request-slot pacing in
+`max_wait`, and return `False` without consuming a slot when it cannot finish
+in time. Zendesk user polling requires this capability and rejects a backend
+that lacks it before sending the user POST. Use drt's built-in limiter or add
+`try_acquire` to the custom backend. A backend with only the frozen methods is
+still valid for destinations that do not require deadline-aware acquisition.
 
 Expose the zero-argument `register()` callable through the plugin group:
 

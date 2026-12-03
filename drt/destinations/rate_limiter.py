@@ -55,6 +55,20 @@ class RateLimiterBackend(Protocol):
     def tighten_to(self, requests_per_second: float, burst: int | None) -> None: ...
 
 
+@runtime_checkable
+class DeadlineAwareRateLimiter(Protocol):
+    """Optional capability for callers that cannot wait past a deadline.
+
+    Kept separate from the frozen :class:`RateLimiterBackend` Protocol so
+    third-party backends remain compatible. A backend implementing this
+    capability must include lock contention and request-slot pacing in
+    ``max_wait`` and return ``False`` without consuming a slot when the wait
+    cannot finish in time.
+    """
+
+    def try_acquire(self, *, max_wait: float) -> bool: ...
+
+
 def resolve_rate_limit(
     config_rate_limit: RateLimitConfig | None,
     sync_options: SyncOptions,
@@ -115,11 +129,28 @@ class RateLimiter:
 
     def acquire(self) -> None:
         """Block until the next request slot is available."""
+        self._acquire(max_wait=None)
+
+    def try_acquire(self, *, max_wait: float) -> bool:
+        """Acquire within ``max_wait`` seconds, or leave the bucket unchanged."""
+        if max_wait <= 0:
+            return False
+        return self._acquire(max_wait=max_wait)
+
+    def _acquire(self, *, max_wait: float | None) -> bool:
         if self.requests_per_second <= 0:
-            return  # no rate limiting
+            return True  # no rate limiting
         min_interval = 1.0 / self.requests_per_second
-        with self._lock:
+        if max_wait is None:
+            started_at = 0.0
+            self._lock.acquire()
+        else:
+            started_at = time.monotonic()
+            if not self._lock.acquire(timeout=max_wait):
+                return False
+        try:
             now = time.monotonic()
+            last = self._last
             if self.burst is not None:
                 # Clamp how far _last may lag behind now: that backlog *is*
                 # the accumulated credit, capped at burst intervals so an
@@ -127,17 +158,24 @@ class RateLimiter:
                 # A never-used limiter starts fully credited, matching "idle
                 # since the dawn of the process".
                 earliest = now - min_interval * self.burst
-                if not self._used or self._last < earliest:
-                    self._last = earliest
-            self._used = True
-            elapsed = now - self._last
+                if not self._used or last < earliest:
+                    last = earliest
+            elapsed = now - last
             wait = min_interval - elapsed
             if wait > 0:
+                if max_wait is not None:
+                    lock_elapsed = now - started_at
+                    if wait > max_wait - lock_elapsed:
+                        return False
                 time.sleep(wait)
+            self._used = True
             # burst=None: _last is the wall clock after the wait, exactly as
             # before #769. With burst: advance by whole intervals so unspent
             # credit survives into the next call instead of being discarded.
-            self._last = time.monotonic() if self.burst is None else self._last + min_interval
+            self._last = time.monotonic() if self.burst is None else last + min_interval
+            return True
+        finally:
+            self._lock.release()
 
     def tighten_to(self, requests_per_second: float, burst: int | None) -> None:
         """Adopt the stricter of the current and given limits (#769).
