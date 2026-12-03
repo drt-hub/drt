@@ -59,6 +59,10 @@ class DeliveryUnknownError(RuntimeError):
         return None
 
 
+class RetryDeadlineExceeded(TimeoutError):
+    """A retry loop could not start its next attempt before its deadline."""
+
+
 def handle_blind_delivery_unknown(
     error: Exception,
     attempt: int,
@@ -211,6 +215,7 @@ def with_retry(
     *,
     operation: OperationSafety | None = None,
     on_delivery_unknown: Callable[[Exception, int], T | RetryDirective] | None = None,
+    deadline: float | None = None,
 ) -> T:
     """Execute ``fn`` with exponential backoff on transient failures.
 
@@ -247,12 +252,18 @@ def with_retry(
     connector-specific ``DeliveryUnknownError``. Without a handler, the shared
     error is raised immediately.
 
+    When ``deadline`` is supplied, no attempt starts at or after that absolute
+    monotonic time and no retry sleep is allowed to consume the remaining
+    budget. Existing callers omit it and retain the prior behavior.
+
     Raises the last exception if all attempts are exhausted.
     """
     backoff = config.initial_backoff
     last_exc: Exception | None = None
 
     for attempt in range(1, config.max_attempts + 1):
+        if deadline is not None and time.monotonic() >= deadline:
+            raise RetryDeadlineExceeded("retry deadline exceeded") from last_exc
         retry_after: float | None = None
         try:
             return fn()
@@ -287,7 +298,12 @@ def with_retry(
 
         if attempt < config.max_attempts:
             wait = backoff if retry_after is None else max(retry_after, backoff)
-            time.sleep(min(wait, config.max_backoff))
+            wait = min(wait, config.max_backoff)
+            if deadline is not None:
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or wait >= remaining:
+                    raise RetryDeadlineExceeded("retry deadline exceeded") from last_exc
+            time.sleep(wait)
             backoff *= config.backoff_multiplier
 
     assert last_exc is not None

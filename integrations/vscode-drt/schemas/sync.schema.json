@@ -6439,6 +6439,12 @@
           "default": null,
           "title": "Custom Fields Template"
         },
+        "poll_timeout_seconds": {
+          "default": 120,
+          "exclusiveMinimum": 0,
+          "title": "Poll Timeout Seconds",
+          "type": "integer"
+        },
         "retry_creates": {
           "default": false,
           "title": "Retry Creates",
