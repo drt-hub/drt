@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections.abc import Callable, Iterator
 from typing import Any
@@ -405,8 +406,15 @@ def _poll_user_job(
             poll_url = None
     if not isinstance(poll_url, str) or not poll_url.strip():
         if job_id == "unknown":
-            raise _ZendeskJobFailure(
-                _unverifiable_job_message(job_id=job_id, status=_job_status_label(job_status))
+            # The POST was accepted but cannot be polled: the job may have completed, so
+            # this is delivery-unknown (never an ordinary row failure that a DLQ replay
+            # would re-POST).
+            raise _ZendeskPollUnknown(
+                _poll_unknown_message(
+                    job_id=job_id,
+                    status=_job_status_label(job_status),
+                    reason="could not be polled (no usable job id or same-origin url)",
+                )
             )
         poll_url = f"{base_url}/job_statuses/{job_id}.json"
 
@@ -560,11 +568,15 @@ def _is_verifiable_user_result(item: Any) -> bool:
     )
 
 
+_SAFE_JOB_ID = re.compile(r"[A-Za-z0-9_-]{1,100}")
+
+
 def _safe_job_label(value: Any) -> str:
+    """A job id usable in messages and in a URL path, or ``"unknown"``."""
     if isinstance(value, (str, int)) and not isinstance(value, bool):
         text = str(value).strip()
-        if text:
-            return text[:100]
+        if _SAFE_JOB_ID.fullmatch(text):
+            return text
     return "unknown"
 
 

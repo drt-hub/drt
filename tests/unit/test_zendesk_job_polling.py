@@ -607,3 +607,35 @@ def test_poll_url_on_another_origin_is_never_followed_with_credentials(
 
     assert (result.success, result.failed) == (2, 0)
     assert set(hosts) == {"demo.zendesk.com"}
+
+
+@pytest.mark.parametrize(
+    "job_status",
+    [
+        {"status": "queued"},
+        {"id": "", "status": "queued"},
+        {"id": "../../users", "status": "queued"},
+        {"id": "job 1", "status": "working", "url": "https://attacker.example/x"},
+        {"id": None, "status": "queued", "url": "https://attacker.example/x"},
+    ],
+    ids=["no-id", "blank-id", "path-traversal-id", "unsafe-id-cross-origin", "none-id"],
+)
+def test_accepted_job_that_cannot_be_polled_is_delivery_unknown_and_never_reposted(
+    monkeypatch: pytest.MonkeyPatch, job_status: dict[str, Any]
+) -> None:
+    requests: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        assert request.method == "POST"
+        return httpx.Response(200, json={"job_status": job_status}, request=request)
+
+    install_mock_transport(monkeypatch, handler)
+    result = ZendeskDestination().load(_records(2), _config(), _options())
+
+    assert (result.success, result.failed) == (0, 2)
+    assert [request.method for request in requests] == ["POST"]
+    message = result.row_errors[0].error_message
+    assert "delivery is unknown" in message
+    assert "not re-posted" in message or "was not re-posted" in message
+    assert "Sensitive User" not in message and "private-" not in message
