@@ -26,7 +26,14 @@ from drt.cli._helpers import (
 )
 from drt.config.models import SyncConfig
 from drt.engine.diff import DiffResult
-from drt.engine.plan import Plan, build_plan, config_hash, hash_value, unsupported_reason
+from drt.engine.plan import (
+    Plan,
+    build_plan,
+    canonical_sync_dump,
+    config_hash,
+    hash_value,
+    unsupported_reason,
+)
 
 
 class PlanCliError(Exception):
@@ -131,7 +138,7 @@ def environment_fingerprint(
     treated as a different environment.
     """
     body = {
-        "sync": sync.model_dump(mode="json"),
+        "sync": canonical_sync_dump(sync),
         "vars": project_vars or {},
         "profile": _canonical_profile(profile),
     }

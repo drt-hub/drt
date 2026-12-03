@@ -1261,6 +1261,36 @@ def test_metadata_columns_do_not_break_planning_or_apply(project: Path, world: _
     assert runner.invoke(app, ["apply", "plan.json", "--auto-approve"]).exit_code == 0
 
 
+def test_apply_accepts_a_plan_with_the_legacy_no_hook_environment_hash(
+    project: Path, world: _World
+) -> None:
+    from drt.cli import _plan_runner
+    from drt.engine.plan import hash_value
+
+    _plan(project)
+    context = _plan_runner.compute_plan("orders_to_pg", project_dir=project)
+    legacy_sync = context.sync.model_dump(mode="json")
+    legacy_sync["sync"].pop("hooks", None)
+    legacy_environment_hash = hash_value(
+        {
+            "sync": legacy_sync,
+            "vars": context.project_vars or {},
+            "profile": _plan_runner._canonical_profile(context.profile),
+        },
+        context.plan.plan_key,
+    )
+
+    _forge(
+        project,
+        lambda document: document["fingerprints"].update(environment_hash=legacy_environment_hash),
+    )
+
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 0, result.output
+    assert len(_writes(world)) == 1
+
+
 @pytest.mark.parametrize("value", ["nan", "inf", "-1", "101"])
 def test_drift_percentage_must_be_a_finite_number_in_range(project: Path, value: str) -> None:
     _plan(project)

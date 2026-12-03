@@ -12,6 +12,7 @@ import yaml
 from pydantic import ValidationError
 from typer.testing import CliRunner
 
+from drt.cli._plan_runner import environment_fingerprint
 from drt.cli.main import app
 from drt.config.hooks import (
     DESTINATION_HOOK_TYPES,
@@ -38,6 +39,7 @@ from drt.config.parser import (
 from drt.config.profiles import RestApiProfile
 from drt.config.secrets import find_hardcoded_secrets
 from drt.docs.builder import build_manifest, collect_sync_yaml_texts
+from drt.engine.plan import config_hash
 from drt.engine.sync import run_sync
 from drt.mcp._context import McpContext
 from drt.mcp.tools.list_syncs import list_syncs as mcp_list_syncs
@@ -1092,6 +1094,30 @@ def test_plan_fingerprint_binds_project_hooks_without_sql(tmp_path: Path) -> Non
     assert before != after
     assert "secret_proc" not in after
 
+    sync_hooked = _sync(hooks={"pre_extract": [{"sql": "CALL sync_secret()"}]})
+    sync_after = sync_fingerprint(sync_hooked, tmp_path, project=plain, plan_key=b"plan-key")
+    assert before != sync_after
+    assert "sync_secret" not in sync_after
+
+
+def test_non_hook_plan_fingerprints_match_the_pre_hooks_golden_values() -> None:
+    """A defaulted hooks field must not invalidate plans made before hooks."""
+    sync = _sync()
+    profile = RestApiProfile(type="rest_api", url="https://source.example.test")
+    key = b"round-8-compatibility-key"
+
+    # Captured from origin/main's model_dump(mode="json") representation, before
+    # SyncOptions.hooks existed. The values are intentionally fixed so changing
+    # the compatibility shape cannot silently update this contract.
+    assert (
+        config_hash(sync)
+        == "sha256:010c050d9faa79a5f9353e9b27794ea41e0aee2ef0fd549aab952711f312500f"
+    )
+    assert (
+        environment_fingerprint(sync, {"region": "us"}, profile, key)
+        == "hmac-sha256:263f469cd7aede8634241092f483a87f"
+    )
+
 
 def test_secret_scanner_covers_sync_and_project_hook_sql(tmp_path: Path) -> None:
     token_a = "ghp_" + "A" * 24
@@ -1200,6 +1226,51 @@ sync:
 
     manifest_json = json.dumps(build_manifest(tmp_path, full_labels=True).to_dict())
     assert secret_sql not in manifest_json
+    assert "CALL publish" not in manifest_json
+
+
+@pytest.mark.parametrize("full_labels", [False, True])
+@pytest.mark.parametrize(
+    "hook_definition",
+    [
+        """hook_sql: &hook_sql CALL publish('ghp_anchor_secret')
+sync:
+  hooks:
+    pre_extract:
+      - sql: *hook_sql
+""",
+        """hook_defaults: &hook_defaults
+  sql: CALL publish('ghp_merge_secret')
+  timeout: 5m
+sync:
+  hooks:
+    pre_extract:
+      - <<: *hook_defaults
+""",
+    ],
+)
+def test_docs_omit_hook_sql_from_aliases_and_merges(
+    tmp_path: Path, full_labels: bool, hook_definition: str
+) -> None:
+    (tmp_path / "drt_project.yml").write_text(
+        "name: demo\nprofile: default\nsource: {type: postgres}\n"
+    )
+    syncs = tmp_path / "syncs"
+    syncs.mkdir()
+    (syncs / "users.yml").write_text(
+        "name: users\n"
+        "model: SELECT 1\n"
+        "destination: {type: rest_api, url: https://internal.example.test}\n" + hook_definition
+    )
+
+    _path, text = collect_sync_yaml_texts(tmp_path)["users"]
+    manifest_json = json.dumps(build_manifest(tmp_path, full_labels=full_labels).to_dict())
+
+    assert "ghp_anchor_secret" not in text
+    assert "ghp_merge_secret" not in text
+    assert "CALL publish" not in text
+    assert "ghp_anchor_secret" not in manifest_json
+    assert "ghp_merge_secret" not in manifest_json
     assert "CALL publish" not in manifest_json
 
 

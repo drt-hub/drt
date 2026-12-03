@@ -692,7 +692,9 @@ def _omit_hook_sql(raw: str, parsed: dict[str, Any]) -> tuple[str, bool]:
     """Structurally remove sync hook SQL before it reaches any docs renderer.
 
     Re-serializing only hook-bearing files is intentional: line redaction
-    cannot safely cover block scalars, flow mappings, anchors, or aliases.
+    cannot safely cover block scalars, flow mappings, anchors, or aliases. A
+    hook SQL scalar may also be defined outside ``sync.hooks`` and referenced
+    by an alias, so every copied node with the same identity is replaced.
     """
     import copy
 
@@ -704,17 +706,38 @@ def _omit_hook_sql(raw: str, parsed: dict[str, Any]) -> tuple[str, bool]:
         return raw, False
     safe = copy.deepcopy(parsed)
     safe_hooks = safe["sync"]["hooks"]
-    omitted = False
+    hook_sql_nodes: set[int] = set()
     for phase in ("pre_extract", "post_load"):
         statements = safe_hooks.get(phase)
         if not isinstance(statements, list):
             continue
         for statement in statements:
             if isinstance(statement, dict) and "sql" in statement:
-                statement["sql"] = _HOOK_SQL_OMISSION
-                omitted = True
-    if not omitted:
+                hook_sql_nodes.add(id(statement["sql"]))
+    if not hook_sql_nodes:
         return raw, False
+
+    def replace_aliases(value: Any, seen: set[int]) -> Any:
+        if id(value) in hook_sql_nodes:
+            return _HOOK_SQL_OMISSION
+        if isinstance(value, dict):
+            identity = id(value)
+            if identity in seen:
+                return value
+            seen.add(identity)
+            items = list(value.items())
+            value.clear()
+            for key, item in items:
+                value[replace_aliases(key, seen)] = replace_aliases(item, seen)
+        elif isinstance(value, list):
+            identity = id(value)
+            if identity in seen:
+                return value
+            seen.add(identity)
+            value[:] = [replace_aliases(item, seen) for item in value]
+        return value
+
+    replace_aliases(safe, set())
     return yaml.safe_dump(safe, sort_keys=False, allow_unicode=True), True
 
 
