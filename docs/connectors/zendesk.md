@@ -33,6 +33,7 @@ destination:
 | `object` | `user\|organization` | `user` | Zendesk object type to upsert |
 | `id_field` | string \| null | null | Source row field containing a positive numeric Zendesk `id`; copied to `id` |
 | `custom_fields_template` | string \| null | null | Jinja2 template that renders a JSON object of custom fields |
+| `poll_timeout_seconds` | int | `120` | Maximum time to keep polling an accepted user bulk job; must be greater than zero. No new poll request starts after it elapses and each request's network timeout is bounded by what remains. It is a polling budget, not a hard wall-clock cut-off for a request already in flight: a degraded server that keeps trickling bytes can hold one request open past it (HTTPX timeouts are per network operation) |
 | `retry_creates` | bool | `false` | `true` restores replay of a create-or-update that carries no identity; see [Retry safety](#retry-safety) |
 | `retry` | RetryConfig \| null | null | Destination-level retry override |
 
@@ -118,6 +119,36 @@ retryable.
 warning. See [retry safety](../guides/retry-safety.md). Vendor contract rechecked
 2026-11-27.
 
+After Zendesk accepts a user batch, drt polls the returned bulk-job status URL
+with gentle backoff until the job is `completed` or `failed`, bounded by
+`poll_timeout_seconds`. Poll GETs are rate-limited and safely retried; the
+accepted POST is never repeated by the polling loop. A job is successful only
+when it is `completed`, has at least one result per submitted user, and every
+result says `success: true`.
+
+Because polling must stop at the absolute deadline, the resolved rate limiter
+must implement the optional `DeadlineAwareRateLimiter.try_acquire` capability
+(`try_acquire(*, max_wait: float) -> bool`). drt checks this before sending any
+user POST. A custom backend that implements only the frozen
+`RateLimiterBackend.acquire()` / `tighten_to()` methods is rejected up front,
+with no POST or limiter slot consumed. Use drt's built-in limiter or add
+`try_acquire` to the custom backend. This requirement applies to user polling;
+organization upserts do not poll and keep their existing limiter contract.
+
+Zendesk does not document an input index or input-order mapping for this
+endpoint's result items. drt therefore cannot safely attribute a failed result
+to one submitted user. A failed job, any `success: false` item, or missing/short
+results fails the **whole batch of up to 100 users**, with the same content-free
+`RowError` for every row. When every user in that batch has a documented match
+identity (`email` or `external_id`), that whole-batch failure remains replayable:
+the keyed create-or-update is idempotent. If any user is unidentified, a
+partial or otherwise unverifiable terminal outcome is instead delivery unknown:
+some rows may already exist and must be verified in Zendesk before manual replay.
+Set `retry_creates: true` only to restore the legacy replayable failure for that
+blind batch, with duplicate risk. A poll timeout or exhausted poll transport
+error is always delivery unknown and does not re-POST; inspect Zendesk before
+replaying that DLQ batch. Zendesk retains job results for one day.
+
 ## Rate limiting
 
 **Vendor limit:** commonly 700 requests/minute per account (plan-dependent). **drt caps this destination at 11 req/s** and will not exceed it even if you configure a higher number.
@@ -140,7 +171,8 @@ destination:
 ## Notes
 
 - User upserts use Zendesk's `users/create_or_update_many` endpoint in batches of 100.
-- **Known limitation:** `users/create_or_update_many` is an asynchronous bulk job. Zendesk acknowledges the request with a job status, and drt counts the batch as successful when that request is accepted. It does not poll the job, so a row Zendesk later rejects inside the job is not reported as a failed row. Verify the result in Zendesk if you need row-level confirmation. Organization upserts are synchronous and are not affected.
+- User bulk-job completion and conservative whole-batch failure handling are verified against HTTP mocks only; no live Zendesk account was available.
+- A POST `403` still means bulk user import is not enabled for the account and is reported through the normal HTTP error path.
 - Organization upserts use Zendesk's `organizations/create_or_update` endpoint per row.
 - drt caps the default request rate at 11 requests per second, below Zendesk's common 700 requests/minute account limit.
 - `custom_fields_template` must render a JSON object.
