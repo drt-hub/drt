@@ -183,6 +183,54 @@ def test_select_by_name_runs_single_sync(project: Path, patched_engine: dict[str
     assert patched_engine["calls"] == ["sync_b"]
 
 
+@pytest.mark.parametrize(
+    ("destination_updates", "match_policy", "message"),
+    [
+        (
+            {"operation": "insert", "external_id_field": "External_Id__c"},
+            "update_only",
+            "destination.operation: upsert",
+        ),
+        (
+            {"operation": "upsert", "external_id_field": "Id"},
+            "create_only",
+            "writable custom external_id_field",
+        ),
+    ],
+)
+def test_dry_run_rejects_invalid_salesforce_match_policy_before_execution(
+    project: Path,
+    patched_engine: dict[str, Any],
+    destination_updates: dict[str, str],
+    match_policy: str,
+    message: str,
+) -> None:
+    (project / "syncs" / "salesforce.yml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "salesforce",
+                "model": "SELECT 1",
+                "destination": {
+                    "type": "salesforce_bulk",
+                    "instance_url_env": "SF_INSTANCE_URL",
+                    "object_name": "Contact",
+                    "client_id_env": "SF_CLIENT_ID",
+                    "client_secret_env": "SF_CLIENT_SECRET",
+                    "username_env": "SF_USERNAME",
+                    "password_env": "SF_PASSWORD",
+                    **destination_updates,
+                },
+                "sync": {"match_policy": match_policy},
+            }
+        )
+    )
+
+    result = runner.invoke(app, ["run", "--dry-run"])
+
+    assert result.exit_code == 1
+    assert message in result.output
+
+
 def test_select_state_modified_runs_only_changed_sync(
     project: Path, patched_engine: dict[str, Any]
 ) -> None:

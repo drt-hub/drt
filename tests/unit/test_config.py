@@ -1245,6 +1245,77 @@ def test_sync_config_without_tests() -> None:
     assert sync.tests == []
 
 
+@pytest.mark.parametrize(
+    ("destination_updates", "match_policy", "message"),
+    [
+        (
+            {"operation": "insert", "external_id_field": "External_Id__c"},
+            "update_only",
+            "destination.operation: upsert",
+        ),
+        (
+            {"operation": "upsert", "external_id_field": "Id"},
+            "create_only",
+            "writable custom external_id_field",
+        ),
+    ],
+)
+def test_salesforce_match_policy_cross_field_constraints_are_model_validated(
+    destination_updates: dict[str, str], match_policy: str, message: str
+) -> None:
+    destination = {
+        "type": "salesforce_bulk",
+        "instance_url_env": "SF_INSTANCE_URL",
+        "object_name": "Contact",
+        "client_id_env": "SF_CLIENT_ID",
+        "client_secret_env": "SF_CLIENT_SECRET",
+        "username_env": "SF_USERNAME",
+        "password_env": "SF_PASSWORD",
+        **destination_updates,
+    }
+
+    with pytest.raises(ValidationError, match=message):
+        SyncConfig.model_validate(
+            {
+                "name": "salesforce",
+                "model": "SELECT 1",
+                "destination": destination,
+                "sync": {"match_policy": match_policy},
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    ("destination_updates", "match_policy"),
+    [
+        ({"operation": "insert", "external_id_field": "Id"}, "upsert"),
+        ({"operation": "upsert", "external_id_field": "External_Id__c"}, "update_only"),
+    ],
+)
+def test_salesforce_valid_match_policy_combinations_remain_accepted(
+    destination_updates: dict[str, str], match_policy: str
+) -> None:
+    sync = SyncConfig.model_validate(
+        {
+            "name": "salesforce",
+            "model": "SELECT 1",
+            "destination": {
+                "type": "salesforce_bulk",
+                "instance_url_env": "SF_INSTANCE_URL",
+                "object_name": "Contact",
+                "client_id_env": "SF_CLIENT_ID",
+                "client_secret_env": "SF_CLIENT_SECRET",
+                "username_env": "SF_USERNAME",
+                "password_env": "SF_PASSWORD",
+                **destination_updates,
+            },
+            "sync": {"match_policy": match_policy},
+        }
+    )
+
+    assert sync.sync.match_policy == match_policy
+
+
 # ---------------------------------------------------------------------------
 # Alerts config (sync failure alerts — #414)
 # ---------------------------------------------------------------------------
