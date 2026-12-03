@@ -143,6 +143,14 @@ def build(
         print_error("Selection matched no syncs (after --exclude).")
         raise typer.Exit(1)
 
+    from drt.config.hooks import ensure_hook_configuration
+
+    try:
+        ensure_hook_configuration(project, syncs, source_type=getattr(profile, "type", ""))
+    except ValueError as e:
+        print_error(str(e))
+        raise typer.Exit(1)
+
     source = get_source(profile)
     state_bundle = build_state_bundle(project, Path("."))
     history_cfg = project.history

@@ -474,6 +474,28 @@ class ProjectConfig(BaseModel):
     on_run_start: list[HookStatement] | None = Field(default=None, min_length=1)
     on_run_end: list[HookStatement] | None = Field(default=None, min_length=1)
 
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_unknown_hook_keys(cls, value: Any) -> Any:
+        """Catch likely project-hook typos without making the whole model strict."""
+        if isinstance(value, Mapping):
+            allowed = {"on_run_start", "on_run_end"}
+            hook_like = {
+                key
+                for key in value
+                if isinstance(key, str)
+                and (
+                    (key.startswith("on_run_") and key not in allowed)
+                    or key in {"on_runs_start", "on_runs_end", "on_start", "on_end"}
+                )
+            }
+            if hook_like:
+                key = sorted(hook_like)[0]
+                raise ValueError(
+                    f"Unknown project hook key {key!r}; expected 'on_run_start' or 'on_run_end'."
+                )
+        return value
+
 
 class LookupConfig(BaseModel):
     """Resolve a column value by querying the destination DB.

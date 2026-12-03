@@ -477,7 +477,7 @@ def project_hook_validation_errors(
     """Load project/profile context and return hook diagnostics for tooling."""
     from pydantic import ValidationError
 
-    from drt.config.credentials import load_profile
+    from drt.config.credentials import _config_dir, load_profile
     from drt.config.parser import (
         ConfigYamlError,
         _format_validation_errors,
@@ -515,12 +515,46 @@ def project_hook_validation_errors(
         return hook_validation_errors(project, syncs, source_type="")
     # Same precedence as ``drt run``: --profile > DRT_PROFILE > drt_project.yml.
     resolved_name = profile_name or os.environ.get("DRT_PROFILE") or project.profile
+    profiles_path = _config_dir() / "profiles.yml"
     try:
         profile = load_profile(resolved_name)
-    except (FileNotFoundError, KeyError, ValueError):
+    except FileNotFoundError:
         # Offline validation (no profiles.yml or credentials): skip the
         # source-connector check; `drt run` enforces it with the real profile.
         return hook_validation_errors(project, syncs, source_type=None)
+    except KeyError as exc:
+        # ``load_profile`` uses KeyError both for an absent named profile and
+        # for a built-in loader missing a required field. Only the former is
+        # offline; the latter is an invalid, existing profile definition.
+        key_error = exc.args[0] if exc.args and isinstance(exc.args[0], str) else ""
+        if key_error.startswith(f"Profile {resolved_name!r} not found in"):
+            return hook_validation_errors(project, syncs, source_type=None)
+        return {
+            "drt_project": [
+                f"{profiles_path.name} profile {resolved_name!r}: invalid profile definition."
+            ],
+        }
+    except yaml.YAMLError as exc:
+        return {
+            "drt_project": [_yaml_error_message(profiles_path, exc)],
+        }
+    except ValidationError as exc:
+        messages = _format_validation_errors(exc)
+        return {
+            "drt_project": [
+                f"{profiles_path.name} profile {resolved_name!r}: {message}" for message in messages
+            ],
+        }
+    except ValueError:
+        # Built-in and plugin profile loaders still use ValueError for some
+        # malformed definitions. Treat those as invalid configuration rather
+        # than as offline credentials, and do not expose loader text: it may
+        # contain authored profile values or secret-shaped data.
+        return {
+            "drt_project": [
+                f"{profiles_path.name} profile {resolved_name!r}: invalid profile definition."
+            ],
+        }
     return hook_validation_errors(project, syncs, source_type=profile.type)
 
 

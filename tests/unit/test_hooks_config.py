@@ -1032,6 +1032,75 @@ def test_offline_validation_still_checks_templates_without_a_profile(tmp_path: P
     assert "on_run_start[1]" in errors["drt_project"][0]
 
 
+def test_cli_validate_reports_malformed_profiles_yaml_as_a_project_diagnostic(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    drt_dir = tmp_path / ".drt"
+    drt_dir.mkdir()
+    monkeypatch.setattr("drt.config.credentials._config_dir", lambda override=None: drt_dir)
+    (drt_dir / "profiles.yml").write_text("profiles:\n  default: [\n")
+    (tmp_path / "drt_project.yml").write_text(
+        "name: demo\nprofile: default\non_run_start:\n  - sql: SELECT 1\n"
+    )
+    (tmp_path / "syncs").mkdir()
+    (tmp_path / "syncs" / "users.yml").write_text(
+        "name: users\nmodel: SELECT 1\ndestination: {type: rest_api, url: https://example.test}\n"
+    )
+
+    result = CliRunner().invoke(app, ["validate", "--output", "json"])
+
+    assert result.exit_code == 1, result.output
+    payload = json.loads(result.output)
+    project_result = next(item for item in payload["results"] if item["name"] == "drt_project")
+    diagnostic = project_result["errors"][0]
+    assert "profiles.yml" in diagnostic
+    assert "line" in diagnostic and "column" in diagnostic
+    assert "profiles:" not in diagnostic
+
+
+def test_mcp_validate_reports_invalid_profile_definition_without_profile_content(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    drt_dir = tmp_path / ".drt"
+    drt_dir.mkdir()
+    monkeypatch.setattr("drt.config.credentials._config_dir", lambda override=None: drt_dir)
+    (drt_dir / "profiles.yml").write_text(
+        "profiles:\n"
+        "  default:\n"
+        "    type: rest_api\n"
+        "    url: https://source.example\n"
+        "    pagination: {type: offset, offset_param: page, limit_param: page}\n"
+    )
+    (tmp_path / "drt_project.yml").write_text(
+        "name: demo\nprofile: default\non_run_start:\n  - sql: SELECT 1\n"
+    )
+    (tmp_path / "syncs").mkdir()
+    (tmp_path / "syncs" / "users.yml").write_text(
+        "name: users\nmodel: SELECT 1\ndestination: {type: rest_api, url: https://example.test}\n"
+    )
+
+    response = mcp_validate(McpContext(tmp_path))
+
+    diagnostic = response["errors"]["drt_project"][0]
+    assert "profiles.yml" in diagnostic
+    assert "default" in diagnostic
+    assert "offset_param" in diagnostic
+    assert "source.example" not in diagnostic
+    assert "input_value" not in diagnostic
+
+
+@pytest.mark.parametrize("key", ["on_run_strat", "on_run_starts", "on_runs_end"])
+def test_project_config_rejects_likely_hook_key_typos(key: str) -> None:
+    with pytest.raises(ValidationError, match=key):
+        ProjectConfig.model_validate({"name": "demo", key: [{"sql": "SELECT 1"}]})
+
+
+def test_sync_hooks_reject_unknown_keys() -> None:
+    with pytest.raises(ValidationError, match="post_extrac"):
+        SyncHooksConfig.model_validate({"post_extrac": [{"sql": "SELECT 1"}]})
+
+
 def test_validation_resolves_the_profile_like_drt_run(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
