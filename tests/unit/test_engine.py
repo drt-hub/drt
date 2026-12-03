@@ -720,25 +720,55 @@ def test_staged_salesforce_ambiguous_failure_retains_every_record_in_dlq(tmp_pat
 
 
 @pytest.mark.parametrize(
-    ("policy", "failed_results"),
+    ("policy", "failed_results", "expected_dlq", "expected_batch_index"),
     [
         (
             "update_only",
-            "sf__Id,sf__Error,External_Id__c,Name,Id\n,FIELD_ERROR,existing,Ada\n",
+            "sf__Id,External_Id__c,Name,Id\n,existing,Ada,003\n",
+            ["existing", "new"],
+            -1,
         ),
         (
             "create_only",
-            "sf__Id,sf__Error,External_Id__c,Name\n,FIELD_ERROR,new\n",
+            "sf__Id,External_Id__c,Name\n,new,Bea\n",
+            ["existing", "new"],
+            -1,
+        ),
+        (
+            "update_only",
+            "sf__Id,sf__Error,External_Id__c,Name,Id\n,FIELD_ERROR,existing,Ada,003,EXTRA\n",
+            ["existing", "new"],
+            -1,
+        ),
+        (
+            "create_only",
+            "sf__Id,sf__Error,External_Id__c,Name\n,FIELD_ERROR,new,Bea,EXTRA\n",
+            ["existing", "new"],
+            -1,
+        ),
+        (
+            "update_only",
+            "sf__Id,sf__Error,External_Id__c,Name,Id\n,FIELD_ERROR,existing,Ada,003\n",
+            ["existing"],
+            0,
+        ),
+        (
+            "create_only",
+            "sf__Id,sf__Error,External_Id__c,Name\n,FIELD_ERROR,new,Bea\n",
+            ["new"],
+            1,
         ),
     ],
 )
-def test_staged_salesforce_strict_ambiguous_results_keep_full_group_in_dlq(
+def test_staged_salesforce_failed_results_preserve_or_pinpoint_dlq(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     policy: str,
     failed_results: str,
+    expected_dlq: list[str],
+    expected_batch_index: int,
 ) -> None:
-    """A malformed strict-policy result arrives after Salesforce may write.
+    """Malformed strict results keep the group; valid results pinpoint one row.
 
     The destination must return an untrusted SyncResult instead of raising, so
     the engine can retain the whole staged group rather than losing a
@@ -818,11 +848,10 @@ def test_staged_salesforce_strict_ambiguous_results_keep_full_group_in_dlq(
         )
 
     assert (result.success, result.failed, result.skipped, result.skipped_no_match) == (0, 1, 1, 1)
-    assert result.row_error_indices_trustworthy is False
-    assert [entry.record["External_Id__c"] for entry in store.read("salesforce_sync")] == [
-        "existing",
-        "new",
-    ]
+    assert result.row_errors[0].batch_index == expected_batch_index
+    assert [
+        entry.record["External_Id__c"] for entry in store.read("salesforce_sync")
+    ] == expected_dlq
 
 
 def test_incremental_staged_finalize_failure_reverts_cursor(tmp_path: Path) -> None:

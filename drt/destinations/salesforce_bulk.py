@@ -765,14 +765,17 @@ def _failed_result_batch_indices(
             submitted.batch_index
         )
 
+    expected_fields = {"sf__Id", "sf__Error", *fieldnames}
     batch_indices: list[int] = []
     is_unambiguous = True
     for fallback_position, row in enumerate(rows):
-        # csv.DictReader represents a truncated physical CSV row as a present
-        # header with a None value. That is not a submitted blank cell: using
-        # it as one could turn a malformed failed-results response into a
-        # falsely exact match and remove the real failed record from the DLQ.
-        if all(field_name in row and row[field_name] is not None for field_name in fieldnames):
+        # Failed-results rows must retain Salesforce's two metadata columns and
+        # every submitted CSV field. DictReader stores overflow cells under
+        # None, while malformed values can also arrive from a non-CSV client;
+        # neither is safe to use for strict attribution.
+        if set(row) == expected_fields and all(
+            isinstance(row[field_name], str) for field_name in expected_fields
+        ):
             matching_indices = indices_by_csv_row.get(
                 tuple(_csv_cell(row[field_name]) for field_name in fieldnames)
             )
