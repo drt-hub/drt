@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Collection
 from pathlib import Path
 from typing import Any
+from unittest.mock import MagicMock, patch
 
 import pytest
 import yaml
@@ -15,11 +16,23 @@ from drt.cli.main import app
 from drt.config.models import DestinationConfig, SyncOptions
 from drt.destinations.base import SyncResult
 from drt.destinations.row_errors import RowError
+from drt.destinations.salesforce_bulk import SalesforceBulkDestination
 from drt.state.audit_trail import AuditEntry
 from drt.state.dlq import DeadLetter, DlqStore
 from drt.state.factory import StateBundle
 
 runner = CliRunner()
+
+
+def _salesforce_response(
+    status_code: int, json_body: dict[str, Any] | None = None, text: str = ""
+) -> MagicMock:
+    response = MagicMock()
+    response.status_code = status_code
+    response.text = text
+    response.headers = {}
+    response.json.return_value = json_body or {}
+    return response
 
 
 class _FakeLedger:
@@ -278,28 +291,28 @@ class _FakeChunkLocalStagedDestination:
 
 
 class _FakeSalesforceBulkDestination:
-    """Mirrors SalesforceBulkDestination's real quirk: every RowError from a
-    failed-results CSV row reports ``batch_index=0``, regardless of which
-    accumulated record actually failed (drt/destinations/salesforce_bulk.py).
-    """
+    """Mirrors Salesforce Bulk's global failed-result attribution signal."""
 
-    def __init__(self, fail_ids: set[int]) -> None:
+    def __init__(self, fail_ids: set[int], *, row_error_indices_trustworthy: bool = False) -> None:
         self.fail_ids = fail_ids
+        self.row_error_indices_trustworthy = row_error_indices_trustworthy
         self._records: list[dict] = []
+        self.stage_calls: list[list[dict]] = []
         self.finalize_calls = 0
 
     def stage(self, records, config, sync_options):  # type: ignore[no-untyped-def]
+        self.stage_calls.append(records)
         self._records.extend(records)
 
     def finalize(self, config, sync_options):  # type: ignore[no-untyped-def]
         self.finalize_calls += 1
-        result = SyncResult()
-        for rec in self._records:
+        result = SyncResult(row_error_indices_trustworthy=self.row_error_indices_trustworthy)
+        for i, rec in enumerate(self._records):
             if rec.get("id") in self.fail_ids:
                 result.failed += 1
                 result.row_errors.append(
                     RowError(
-                        batch_index=0,
+                        batch_index=i,
                         record_preview=str(rec)[:200],
                         http_status=None,
                         error_message="sf__Error from failedResults",
@@ -428,15 +441,7 @@ def salesforce_project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
 
 def _patch_dest(
     monkeypatch: pytest.MonkeyPatch,
-    dest: (
-        _FakeDestination
-        | _FakeRaisingDestination
-        | _FakeSkippingDestination
-        | _FakeFailAndSkipDestination
-        | _FakeStagedDestination
-        | _FakeChunkLocalStagedDestination
-        | _FakeSalesforceBulkDestination
-    ),
+    dest: Any,
 ) -> None:
     monkeypatch.setattr(helpers, "get_destination", lambda sync: dest)
 
@@ -596,32 +601,173 @@ def test_retry_staged_finalize_exception_is_reported_and_keeps_queue(
     assert dest.finalize_calls == 1
 
 
-def test_retry_salesforce_bulk_never_trusts_batch_index_attribution(
+def test_retry_salesforce_default_upsert_keeps_ambiguous_attribution_queued(
     salesforce_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Salesforce's failedResults CSV carries no original-position info, so
-    its destination always reports RowError.batch_index=0 (verified against
-    drt/destinations/salesforce_bulk.py). Naive attribution (failed count ==
-    len(distinct indices) -> trust it) would wrongly conclude only the
-    record at index 0 failed and silently drop the other entry from the DLQ,
-    even though which record actually failed is unknown.
+    """A failed duplicate cannot identify which physical insert failed.
 
-    Deliberately only 2 entries against this fixture's batch_size=2 (a
-    single stage() call) — the multi-chunk guard would otherwise force
-    ``pinpointed = False`` on its own and this test wouldn't actually
-    exercise the salesforce_bulk-specific check.
+    The real failed-results matcher must mark that result untrustworthy and
+    retry must retain both entries instead of dropping a possibly failed one.
+
+    Deliberately only 2 entries against this fixture's batch_size=2 so this
+    test exercises Salesforce's default-upsert guard rather than the generic
+    multi-chunk guard.
     """
-    store = _seed(salesforce_project, [1, 2])
-    dest = _FakeSalesforceBulkDestination(fail_ids={2})
-    _patch_dest(monkeypatch, dest)
+    sync_path = salesforce_project / "syncs" / "post_users.yml"
+    sync_data = yaml.safe_load(sync_path.read_text())
+    sync_data["destination"]["operation"] = "insert"
+    sync_path.write_text(yaml.safe_dump(sync_data))
+    monkeypatch.setenv("SF_INSTANCE_URL", "https://test.salesforce.com")
+    monkeypatch.setenv("SF_CLIENT_ID", "client-id")
+    monkeypatch.setenv("SF_CLIENT_SECRET", "client-secret")
+    monkeypatch.setenv("SF_USERNAME", "integration@example.com")
+    monkeypatch.setenv("SF_PASSWORD", "password")
 
-    result = runner.invoke(app, ["retry", "post_users"])
+    store = _seed(salesforce_project, [1, 1])
+    dest = SalesforceBulkDestination()
+    _patch_dest(monkeypatch, dest)
+    client = MagicMock()
+    client.post.side_effect = [
+        _salesforce_response(200, {"access_token": "token"}),
+        _salesforce_response(200, {"id": "ingest-1"}),
+    ]
+    client.put.return_value = _salesforce_response(201)
+    client.patch.return_value = _salesforce_response(200)
+    client.get.side_effect = [
+        _salesforce_response(
+            200,
+            {"state": "JobComplete", "numberRecordsProcessed": 2, "numberRecordsFailed": 1},
+        ),
+        _salesforce_response(200, text="sf__Id,sf__Error,id\n,FIELD_ERROR,1\n"),
+    ]
+
+    with patch("drt.destinations.salesforce_bulk.httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = client
+        result = runner.invoke(app, ["retry", "post_users"])
 
     assert result.exit_code == 0, result.output
     assert "0 succeeded, 2 still failing" in result.output
-    remaining = store.read("post_users")
-    assert {e.record["id"] for e in remaining} == {1, 2}
-    assert dest.finalize_calls == 1
+    assert [entry.record["id"] for entry in store.read("post_users")] == [1, 1]
+
+
+@pytest.mark.parametrize("match_policy", ["update_only", "create_only"])
+def test_retry_salesforce_strict_match_policy_keeps_only_the_global_failure(
+    salesforce_project: Path, monkeypatch: pytest.MonkeyPatch, match_policy: str
+) -> None:
+    """Strict Salesforce policies span stage chunks with global failure indices.
+
+    Successful narrowed-write rows must leave the DLQ, so a later retry never
+    sends them again.
+    """
+    sync_path = salesforce_project / "syncs" / "post_users.yml"
+    sync_data = yaml.safe_load(sync_path.read_text())
+    sync_data["destination"]["external_id_field"] = "External_Id__c"
+    sync_data["sync"]["match_policy"] = match_policy
+    sync_path.write_text(yaml.safe_dump(sync_data))
+
+    store = _seed(salesforce_project, [1, 2, 3])
+    dest = _FakeSalesforceBulkDestination(fail_ids={3}, row_error_indices_trustworthy=True)
+    _patch_dest(monkeypatch, dest)
+
+    first = runner.invoke(app, ["retry", "post_users"])
+
+    assert first.exit_code == 0, first.output
+    assert "2 succeeded, 1 still failing" in first.output
+    assert [entry.record["id"] for entry in store.read("post_users")] == [3]
+    assert [[record["id"] for record in chunk] for chunk in dest.stage_calls] == [[1, 2], [3]]
+
+    dest.fail_ids.clear()
+    second = runner.invoke(app, ["retry", "post_users"])
+
+    assert second.exit_code == 0, second.output
+    assert store.depth("post_users") == 0
+    assert [[record["id"] for record in chunk] for chunk in dest.stage_calls] == [[1, 2], [3], [3]]
+
+
+def test_retry_salesforce_default_upsert_uses_exact_indices_across_stage_chunks(
+    salesforce_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Exact default-upsert attribution remains global after several stage calls."""
+    sync_path = salesforce_project / "syncs" / "post_users.yml"
+    sync_data = yaml.safe_load(sync_path.read_text())
+    sync_data["destination"]["operation"] = "insert"
+    sync_path.write_text(yaml.safe_dump(sync_data))
+
+    store = _seed(salesforce_project, [1, 2, 3])
+    dest = _FakeSalesforceBulkDestination(fail_ids={3}, row_error_indices_trustworthy=True)
+    _patch_dest(monkeypatch, dest)
+
+    first = runner.invoke(app, ["retry", "post_users"])
+
+    assert first.exit_code == 0, first.output
+    assert "2 succeeded, 1 still failing" in first.output
+    assert [entry.record["id"] for entry in store.read("post_users")] == [3]
+    assert [[record["id"] for record in chunk] for chunk in dest.stage_calls] == [[1, 2], [3]]
+
+    dest.fail_ids.clear()
+    second = runner.invoke(app, ["retry", "post_users"])
+
+    assert second.exit_code == 0, second.output
+    assert store.depth("post_users") == 0
+    assert [[record["id"] for record in chunk] for chunk in dest.stage_calls] == [[1, 2], [3], [3]]
+
+
+def test_retry_salesforce_default_upsert_removes_uniquely_attributed_insert(
+    salesforce_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A uniquely matched default-upsert failure must not re-send its successful peer.
+
+    ``operation: insert`` makes that distinction observable: replaying the
+    successful row would create a duplicate physical Salesforce row.
+    """
+    sync_path = salesforce_project / "syncs" / "post_users.yml"
+    sync_data = yaml.safe_load(sync_path.read_text())
+    sync_data["destination"]["operation"] = "insert"
+    sync_path.write_text(yaml.safe_dump(sync_data))
+    monkeypatch.setenv("SF_INSTANCE_URL", "https://test.salesforce.com")
+    monkeypatch.setenv("SF_CLIENT_ID", "client-id")
+    monkeypatch.setenv("SF_CLIENT_SECRET", "client-secret")
+    monkeypatch.setenv("SF_USERNAME", "integration@example.com")
+    monkeypatch.setenv("SF_PASSWORD", "password")
+
+    store = _seed(salesforce_project, [1, 2])
+    dest = SalesforceBulkDestination()
+    _patch_dest(monkeypatch, dest)
+    client = MagicMock()
+    client.post.side_effect = [
+        _salesforce_response(200, {"access_token": "token-1"}),
+        _salesforce_response(200, {"id": "ingest-1"}),
+        _salesforce_response(200, {"access_token": "token-2"}),
+        _salesforce_response(200, {"id": "ingest-2"}),
+    ]
+    client.put.return_value = _salesforce_response(201)
+    client.patch.return_value = _salesforce_response(200)
+    client.get.side_effect = [
+        _salesforce_response(
+            200,
+            {"state": "JobComplete", "numberRecordsProcessed": 2, "numberRecordsFailed": 1},
+        ),
+        _salesforce_response(200, text="sf__Id,sf__Error,id\n,FIELD_ERROR,2\n"),
+        _salesforce_response(
+            200,
+            {"state": "JobComplete", "numberRecordsProcessed": 1, "numberRecordsFailed": 0},
+        ),
+    ]
+
+    with patch("drt.destinations.salesforce_bulk.httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = client
+        first = runner.invoke(app, ["retry", "post_users"])
+
+        assert first.exit_code == 0, first.output
+        assert "1 succeeded, 1 still failing" in first.output
+        assert [entry.record["id"] for entry in store.read("post_users")] == [2]
+
+        second = runner.invoke(app, ["retry", "post_users"])
+
+    assert second.exit_code == 0, second.output
+    assert store.depth("post_users") == 0
+    uploaded_csv = [call.kwargs["content"].decode("utf-8") for call in client.put.call_args_list]
+    assert uploaded_csv == ["id\n1\n2\n", "id\n2\n"]
 
 
 def test_retry_partial_keeps_failures_and_bumps_attempts(

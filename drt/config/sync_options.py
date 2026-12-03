@@ -1379,6 +1379,28 @@ class SyncConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _check_salesforce_bulk_match_policy(self) -> SyncConfig:
+        """Validate Salesforce's match-policy/write-operation pairing eagerly."""
+        if not isinstance(self.destination, SalesforceBulkDestinationConfig):
+            return self
+
+        policy = self.sync.match_policy
+        if policy == "upsert":
+            return self
+        if self.destination.operation != "upsert":
+            raise ValueError(
+                "Salesforce Bulk destination: sync.match_policy requires "
+                "destination.operation: upsert. Remove match_policy when using "
+                f"operation: {self.destination.operation}."
+            )
+        if policy == "create_only" and self.destination.external_id_field == "Id":
+            raise ValueError(
+                "Salesforce Bulk destination: sync.match_policy: create_only requires "
+                "a writable custom external_id_field, not the read-only Salesforce Id."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _inject_sync_name(self) -> SyncConfig:
         # Destinations need the sync name to scope tracked-mirror state
         # (#686), but the Destination protocol only receives SyncOptions —
