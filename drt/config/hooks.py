@@ -31,6 +31,7 @@ if TYPE_CHECKING:
 
 HookPhase = Literal["pre_extract", "post_load", "on_run_start", "on_run_end"]
 HookStatus = Literal["running", "success", "partial", "failed", "interrupted"]
+_ProfileLookup = Literal["missing", "absent", "present", "invalid"]
 
 DEFAULT_HOOK_TIMEOUT = "5m"
 MAX_HOOK_TIMEOUT = timedelta(hours=1)
@@ -468,6 +469,49 @@ def ensure_hook_configuration(
     raise ValueError(f"Invalid hook configuration: {details}")
 
 
+def _profile_lookup(
+    profiles_path: Path,
+    profile_name: str,
+) -> tuple[_ProfileLookup, str | None]:
+    """Classify a profile without letting malformed YAML reach ``load_profile``.
+
+    ``load_profile`` keeps its historical fallback for flat profiles and its
+    existing exception behaviour for callers that use it directly.  Hook
+    validation needs one extra distinction, though: an absent profile in a
+    valid file is an offline-validation case, while a malformed profiles file
+    is a project error.  Keep that distinction local to this preflight so the
+    loader's public behaviour does not change.
+    """
+    from drt.config.parser import _yaml_error_message
+
+    if not profiles_path.exists():
+        return "missing", None
+
+    try:
+        with profiles_path.open() as stream:
+            data: Any = yaml.safe_load(stream)
+    except yaml.YAMLError as exc:
+        return "invalid", _yaml_error_message(profiles_path, exc)
+
+    if not isinstance(data, dict):
+        return "invalid", f"{profiles_path.name}: invalid profile file structure."
+
+    if "profiles" in data:
+        profiles = data["profiles"]
+        if not isinstance(profiles, dict):
+            return "invalid", f"{profiles_path.name}: invalid profile file structure."
+    else:
+        profiles = {key: value for key, value in data.items() if key != "observability"}
+
+    if any(
+        not isinstance(key, str) or not isinstance(value, dict) for key, value in profiles.items()
+    ):
+        return "invalid", f"{profiles_path.name}: invalid profile file structure."
+    if profile_name not in profiles:
+        return "absent", None
+    return "present", None
+
+
 def project_hook_validation_errors(
     project_dir: Path,
     syncs: Sequence[SyncConfig],
@@ -516,19 +560,26 @@ def project_hook_validation_errors(
     # Same precedence as ``drt run``: --profile > DRT_PROFILE > drt_project.yml.
     resolved_name = profile_name or os.environ.get("DRT_PROFILE") or project.profile
     profiles_path = _config_dir() / "profiles.yml"
+    profile_status, profile_diagnostic = _profile_lookup(profiles_path, resolved_name)
+    if profile_status in {"missing", "absent"}:
+        # Offline validation (no profiles.yml, or no named profile in an
+        # otherwise valid file): skip the source-connector check; `drt run`
+        # enforces it with the real profile.
+        return hook_validation_errors(project, syncs, source_type=None)
+    if profile_status == "invalid":
+        return {
+            "drt_project": [profile_diagnostic or f"{profiles_path.name}: invalid profile file."]
+        }
+
     try:
         profile = load_profile(resolved_name)
     except FileNotFoundError:
-        # Offline validation (no profiles.yml or credentials): skip the
-        # source-connector check; `drt run` enforces it with the real profile.
+        # The file may disappear between preflight and resolution. Preserve the
+        # same offline result as a genuinely missing file.
         return hook_validation_errors(project, syncs, source_type=None)
-    except KeyError as exc:
-        # ``load_profile`` uses KeyError both for an absent named profile and
-        # for a built-in loader missing a required field. Only the former is
-        # offline; the latter is an invalid, existing profile definition.
-        key_error = exc.args[0] if exc.args and isinstance(exc.args[0], str) else ""
-        if key_error.startswith(f"Profile {resolved_name!r} not found in"):
-            return hook_validation_errors(project, syncs, source_type=None)
+    except KeyError:
+        # Preflight has already established that this is a present profile, so
+        # every KeyError here belongs to its definition, not offline lookup.
         return {
             "drt_project": [
                 f"{profiles_path.name} profile {resolved_name!r}: invalid profile definition."
