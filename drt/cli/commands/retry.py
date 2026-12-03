@@ -396,15 +396,13 @@ def _replay_dead_letters(
                     pinpointed = False
                     unattempted_idx.clear()
                 if isinstance(dest, StagedDestination):
-                    salesforce_match_policy = (
-                        sync.destination.type == "salesforce_bulk"
-                        and sync.sync.match_policy != "upsert"
-                    )
-                    if salesforce_match_policy:
-                        # Salesforce match policies strictly map failed-result
-                        # rows to their global staged indices, even when the
-                        # retry itself called stage() in multiple chunks.
-                        pass
+                    if sync.destination.type == "salesforce_bulk":
+                        # Salesforce Bulk sets this only after mapping every
+                        # failed-results row to exactly one global staged
+                        # index. This lets the default upsert path retain
+                        # successful append rows while duplicate or malformed
+                        # results stay fail-closed in the DLQ.
+                        pinpointed = pinpointed and result.row_error_indices_trustworthy
                     elif len(retry_group) > sync.sync.batch_size:
                         # StagedDestination's Protocol (drt/destinations/base.py)
                         # does not define whether RowError.batch_index from
@@ -421,13 +419,6 @@ def _replay_dead_letters(
                         # ambiguity — chunk-local and global indexing coincide
                         # when there was only one stage() call — so only the
                         # multi-chunk case falls back here.
-                        pinpointed = False
-                    elif sync.destination.type == "salesforce_bulk":
-                        # Salesforce's failed-results CSV does not expose the
-                        # original accumulated-list position for the default
-                        # upsert path's best-effort fallback. Match policies
-                        # have already bypassed this branch because their
-                        # strict full-batch attribution is safe to consume.
                         pinpointed = False
                 err_by_idx = {e.batch_index: e for e in result.row_errors}
 

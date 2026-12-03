@@ -108,6 +108,14 @@ class SyncResult:
     # attribute these skips let DLQ replay distinguish them from confirmed
     # successes without changing the frozen Destination Protocol (ADR 0007).
     unattempted: list[int] = field(default_factory=list)
+    # A staged destination may use row_errors.batch_index to identify failures
+    # in one accumulated record set.  Most staged destinations do not promise
+    # whether those indices are local to a stage() call or global, so retry
+    # treats them conservatively.  Salesforce Bulk sets this only when every
+    # failed-results CSV row mapped to exactly one submitted record; retry can
+    # then safely remove the other records from the DLQ even across chunks.
+    # False is the backwards-compatible and fail-closed default.
+    row_error_indices_trustworthy: bool = False
     # Internal signal used by the sequential window driver.  It distinguishes
     # a fully consumed stream from an on_error=fail/contract/interruption break.
     _stream_consumed: bool = field(default=True, init=False, repr=False, compare=False)

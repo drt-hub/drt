@@ -868,6 +868,7 @@ def test_match_policy_multiple_failed_rows_keep_full_staged_record_indices(
     assert result.failed == 2
     assert result.skipped == result.skipped_no_match == 1
     assert [error.batch_index for error in result.row_errors] == [2, 1]
+    assert result.row_error_indices_trustworthy is True
 
 
 def test_failed_result_refuses_ambiguous_record_attribution() -> None:
@@ -924,6 +925,7 @@ def test_default_upsert_duplicate_failed_rows_remain_row_errors(
 
     assert result.failed == 2
     assert [error.batch_index for error in result.row_errors] == [0, 1]
+    assert result.row_error_indices_trustworthy is False
 
 
 def test_failed_result_attribution_distinguishes_sparse_csv_rows() -> None:
@@ -932,7 +934,7 @@ def test_failed_result_attribution_distinguishes_sparse_csv_rows() -> None:
         _SubmittedRecord(5, {"External_Id__c": "customer-a", "Name": "Ada"}),
     ]
 
-    batch_indices = _failed_result_batch_indices(
+    attribution = _failed_result_batch_indices(
         [
             {
                 "sf__Id": "003",
@@ -945,7 +947,8 @@ def test_failed_result_attribution_distinguishes_sparse_csv_rows() -> None:
         strict=True,
     )
 
-    assert batch_indices == [5]
+    assert attribution.batch_indices == [5]
+    assert attribution.is_unambiguous is True
 
 
 def test_failed_result_attribution_refuses_missing_csv_columns_for_match_policies() -> None:
@@ -962,13 +965,37 @@ def test_failed_result_attribution_refuses_missing_csv_columns_for_match_policie
 def test_default_upsert_keeps_an_unattributable_failed_row_as_a_row_error() -> None:
     submitted = [_SubmittedRecord(2, {"External_Id__c": "customer-a", "Name": "Ada"})]
 
-    batch_indices = _failed_result_batch_indices(
+    attribution = _failed_result_batch_indices(
         [{"sf__Id": "003", "sf__Error": "FIELD_ERROR", "External_Id__c": "customer-a"}],
         submitted,
         strict=False,
     )
 
-    assert batch_indices == [2]
+    assert attribution.batch_indices == [2]
+    assert attribution.is_unambiguous is False
+
+
+def test_default_upsert_marks_a_unique_failed_row_as_unambiguous() -> None:
+    submitted = [
+        _SubmittedRecord(2, {"External_Id__c": "customer-a", "Name": "Ada"}),
+        _SubmittedRecord(5, {"External_Id__c": "customer-b", "Name": "Bea"}),
+    ]
+
+    attribution = _failed_result_batch_indices(
+        [
+            {
+                "sf__Id": "003",
+                "sf__Error": "FIELD_ERROR",
+                "External_Id__c": "customer-b",
+                "Name": "Bea",
+            }
+        ],
+        submitted,
+        strict=False,
+    )
+
+    assert attribution.batch_indices == [5]
+    assert attribution.is_unambiguous is True
 
 
 def test_failed_result_attribution_scales_linearly_for_large_batches() -> None:
@@ -984,9 +1011,10 @@ def test_failed_result_attribution_scales_linearly_for_large_batches() -> None:
         for index in reversed(range(8_000))
     ]
 
-    batch_indices = _failed_result_batch_indices(failed_rows, records, strict=True)
+    attribution = _failed_result_batch_indices(failed_rows, records, strict=True)
 
-    assert batch_indices == list(reversed(range(8_000)))
+    assert attribution.batch_indices == list(reversed(range(8_000)))
+    assert attribution.is_unambiguous is True
 
 
 @pytest.mark.parametrize(

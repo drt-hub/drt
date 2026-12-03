@@ -49,6 +49,14 @@ class _SubmittedRecord:
     record: dict[str, Any]
 
 
+@dataclass(frozen=True)
+class _FailedResultAttribution:
+    """Failed-results row positions and whether every position is exact."""
+
+    batch_indices: list[int]
+    is_unambiguous: bool
+
+
 class SalesforceBulkDestination:
     """Upload records to Salesforce via Bulk API 2.0."""
 
@@ -317,12 +325,12 @@ class SalesforceBulkDestination:
                     "Salesforce failed-results response count does not match the ingest job's "
                     "reported failed count; refusing incomplete dead-letter attribution."
                 )
-            batch_indices = _failed_result_batch_indices(
+            attribution = _failed_result_batch_indices(
                 failed_rows,
                 records,
                 strict=strict_failure_attribution,
             )
-            for row, batch_index in zip(failed_rows, batch_indices, strict=True):
+            for row, batch_index in zip(failed_rows, attribution.batch_indices, strict=True):
                 row_errors.append(
                     RowError(
                         batch_index=batch_index,
@@ -337,6 +345,7 @@ class SalesforceBulkDestination:
             success=records_processed - records_failed,
             failed=records_failed,
             row_errors=row_errors,
+            row_error_indices_trustworthy=(records_failed > 0 and attribution.is_unambiguous),
         )
 
     @staticmethod
@@ -705,7 +714,7 @@ def _failed_result_batch_indices(
     records: list[_SubmittedRecord],
     *,
     strict: bool,
-) -> list[int]:
+) -> _FailedResultAttribution:
     """Map failed-result rows to staged indices in linear time.
 
     Bulk API failed-results responses include the submitted CSV fields but do
@@ -725,6 +734,7 @@ def _failed_result_batch_indices(
         )
 
     batch_indices: list[int] = []
+    is_unambiguous = True
     for fallback_position, row in enumerate(rows):
         if all(field_name in row for field_name in fieldnames):
             matching_indices = indices_by_csv_row.get(
@@ -739,6 +749,8 @@ def _failed_result_batch_indices(
                     "Salesforce failed-results row cannot be unambiguously attributed to one "
                     "staged record; refusing to create a misdirected dead letter."
                 )
+            if len(matching_indices) != 1:
+                is_unambiguous = False
             batch_indices.append(matching_indices.popleft())
             continue
 
@@ -752,8 +764,12 @@ def _failed_result_batch_indices(
         # failed-results CSV cannot distinguish identical submissions, but it
         # must still surface a row error instead of turning a completed job
         # into a run-level failure. Use a stable best-effort source index.
+        is_unambiguous = False
         batch_indices.append(records[min(fallback_position, len(records) - 1)].batch_index)
-    return batch_indices
+    return _FailedResultAttribution(
+        batch_indices=batch_indices,
+        is_unambiguous=is_unambiguous,
+    )
 
 
 def _record_csv_signature(record: dict[str, Any], fieldnames: list[str]) -> tuple[str, ...]:

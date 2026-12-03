@@ -278,10 +278,11 @@ class _FakeChunkLocalStagedDestination:
 
 
 class _FakeSalesforceBulkDestination:
-    """Mirrors Salesforce match policies' global failed-result attribution."""
+    """Mirrors Salesforce Bulk's global failed-result attribution signal."""
 
-    def __init__(self, fail_ids: set[int]) -> None:
+    def __init__(self, fail_ids: set[int], *, row_error_indices_trustworthy: bool = False) -> None:
         self.fail_ids = fail_ids
+        self.row_error_indices_trustworthy = row_error_indices_trustworthy
         self._records: list[dict] = []
         self.stage_calls: list[list[dict]] = []
         self.finalize_calls = 0
@@ -292,7 +293,7 @@ class _FakeSalesforceBulkDestination:
 
     def finalize(self, config, sync_options):  # type: ignore[no-untyped-def]
         self.finalize_calls += 1
-        result = SyncResult()
+        result = SyncResult(row_error_indices_trustworthy=self.row_error_indices_trustworthy)
         for i, rec in enumerate(self._records):
             if rec.get("id") in self.fail_ids:
                 result.failed += 1
@@ -633,7 +634,7 @@ def test_retry_salesforce_create_only_keeps_only_the_global_failure(
     sync_path.write_text(yaml.safe_dump(sync_data))
 
     store = _seed(salesforce_project, [1, 2, 3])
-    dest = _FakeSalesforceBulkDestination(fail_ids={3})
+    dest = _FakeSalesforceBulkDestination(fail_ids={3}, row_error_indices_trustworthy=True)
     _patch_dest(monkeypatch, dest)
 
     first = runner.invoke(app, ["retry", "post_users"])
@@ -649,6 +650,37 @@ def test_retry_salesforce_create_only_keeps_only_the_global_failure(
     assert second.exit_code == 0, second.output
     assert store.depth("post_users") == 0
     assert [[record["id"] for record in chunk] for chunk in dest.stage_calls] == [[1, 2], [3], [3]]
+
+
+def test_retry_salesforce_default_upsert_removes_uniquely_attributed_insert(
+    salesforce_project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """A uniquely matched default-upsert failure must not re-send its successful peer.
+
+    ``operation: insert`` makes that distinction observable: replaying the
+    successful row would create a duplicate physical Salesforce row.
+    """
+    sync_path = salesforce_project / "syncs" / "post_users.yml"
+    sync_data = yaml.safe_load(sync_path.read_text())
+    sync_data["destination"]["operation"] = "insert"
+    sync_path.write_text(yaml.safe_dump(sync_data))
+
+    store = _seed(salesforce_project, [1, 2])
+    dest = _FakeSalesforceBulkDestination(fail_ids={2}, row_error_indices_trustworthy=True)
+    _patch_dest(monkeypatch, dest)
+
+    first = runner.invoke(app, ["retry", "post_users"])
+
+    assert first.exit_code == 0, first.output
+    assert "1 succeeded, 1 still failing" in first.output
+    assert [entry.record["id"] for entry in store.read("post_users")] == [2]
+
+    dest.fail_ids.clear()
+    second = runner.invoke(app, ["retry", "post_users"])
+
+    assert second.exit_code == 0, second.output
+    assert store.depth("post_users") == 0
+    assert [[record["id"] for record in chunk] for chunk in dest.stage_calls] == [[1, 2], [2]]
 
 
 def test_retry_partial_keeps_failures_and_bumps_attempts(
