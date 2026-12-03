@@ -261,7 +261,9 @@ def test_finalize_with_failed_records(monkeypatch: pytest.MonkeyPatch) -> None:
     assert result.row_errors[0].error_message == "FIELD_ERROR"
 
 
-def test_finalize_refuses_incomplete_failed_results(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_finalize_keeps_incomplete_failed_results_for_fail_closed_dlq(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     _set_sf_env(monkeypatch)
     destination = SalesforceBulkDestination()
     config = _config()
@@ -280,8 +282,12 @@ def test_finalize_refuses_incomplete_failed_results(monkeypatch: pytest.MonkeyPa
 
     with patch("httpx.Client") as client_cls:
         client_cls.return_value.__enter__.return_value = client
-        with pytest.raises(RuntimeError, match="failed-results response count"):
-            destination.finalize(config, _sync_options())
+        result = destination.finalize(config, _sync_options())
+
+    assert result.failed == 1
+    assert result.row_error_indices_trustworthy is False
+    assert [error.batch_index for error in result.row_errors] == [-1]
+    assert "reported failed count" in result.row_errors[0].error_message
 
 
 # ---------------------------------------------------------------------------

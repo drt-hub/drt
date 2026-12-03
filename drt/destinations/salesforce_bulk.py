@@ -313,6 +313,7 @@ class SalesforceBulkDestination:
         records_failed = int(final_state.get("numberRecordsFailed", 0))
 
         row_errors: list[RowError] = []
+        row_error_indices_trustworthy = False
         if records_failed > 0:
             failed_response = client.get(
                 f"{instance_url}/services/data/{_API_VERSION}/jobs/ingest/{job_id}/failedResults",
@@ -321,31 +322,62 @@ class SalesforceBulkDestination:
             failed_response.raise_for_status()
             failed_rows = list(csv.DictReader(io.StringIO(failed_response.text)))
             if len(failed_rows) != records_failed:
-                raise RuntimeError(
-                    "Salesforce failed-results response count does not match the ingest job's "
-                    "reported failed count; refusing incomplete dead-letter attribution."
-                )
-            attribution = _failed_result_batch_indices(
-                failed_rows,
-                records,
-                strict=strict_failure_attribution,
-            )
-            for row, batch_index in zip(failed_rows, attribution.batch_indices, strict=True):
+                # The ingest job has already completed, so raising here would
+                # leave a partially accepted strict-policy job with no DLQ
+                # record. Emit an untrusted diagnostic instead; the engine
+                # retains the full staged set for a fail-closed replay.
                 row_errors.append(
                     RowError(
-                        batch_index=batch_index,
-                        record_preview=str(row)[:200],
+                        batch_index=-1,
+                        record_preview="<unattributed Salesforce failed-results response>",
                         http_status=None,
-                        error_message=row.get("sf__Error", "unknown error"),
+                        error_message=(
+                            "Salesforce failed-results response count does not match the ingest "
+                            "job's reported failed count; unable to attribute failed records."
+                        ),
                     )
                 )
+            else:
+                try:
+                    attribution = _failed_result_batch_indices(
+                        failed_rows,
+                        records,
+                        strict=strict_failure_attribution,
+                    )
+                except RuntimeError as error:
+                    # Non-default policies demand exact original-row indices,
+                    # but a malformed Bulk response arrives after Salesforce
+                    # may have committed other rows. Carry an untrusted result
+                    # to the engine rather than dropping the whole failure
+                    # outside its DLQ path.
+                    row_errors.append(
+                        RowError(
+                            batch_index=-1,
+                            record_preview="<unattributed Salesforce failed-results response>",
+                            http_status=None,
+                            error_message=str(error),
+                        )
+                    )
+                else:
+                    row_error_indices_trustworthy = attribution.is_unambiguous
+                    for row, batch_index in zip(
+                        failed_rows, attribution.batch_indices, strict=True
+                    ):
+                        row_errors.append(
+                            RowError(
+                                batch_index=batch_index,
+                                record_preview=str(row)[:200],
+                                http_status=None,
+                                error_message=row.get("sf__Error", "unknown error"),
+                            )
+                        )
 
         return SyncResult(
             rows_extracted=len(records),
             success=records_processed - records_failed,
             failed=records_failed,
             row_errors=row_errors,
-            row_error_indices_trustworthy=(records_failed > 0 and attribution.is_unambiguous),
+            row_error_indices_trustworthy=row_error_indices_trustworthy,
         )
 
     @staticmethod

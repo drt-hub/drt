@@ -12,6 +12,7 @@ import pytest
 from drt.config.credentials import BigQueryProfile, ProfileConfig
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
 from drt.destinations.base import SyncResult
+from drt.destinations.salesforce_bulk import SalesforceBulkDestination
 from drt.engine.observer import StatePersistingObserver
 from drt.engine.sync import batch, run_sync
 
@@ -716,6 +717,112 @@ def test_staged_salesforce_ambiguous_failure_retains_every_record_in_dlq(tmp_pat
     entries = store.read("salesforce_sync")
     assert [entry.record["id"] for entry in entries] == [1, 2]
     assert all("could not be uniquely attributed" in entry.error_message for entry in entries)
+
+
+@pytest.mark.parametrize(
+    ("policy", "failed_results"),
+    [
+        (
+            "update_only",
+            "sf__Id,sf__Error,External_Id__c,Name,Id\n,FIELD_ERROR,existing,Ada\n",
+        ),
+        (
+            "create_only",
+            "sf__Id,sf__Error,External_Id__c,Name\n,FIELD_ERROR,new\n",
+        ),
+    ],
+)
+def test_staged_salesforce_strict_ambiguous_results_keep_full_group_in_dlq(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    policy: str,
+    failed_results: str,
+) -> None:
+    """A malformed strict-policy result arrives after Salesforce may write.
+
+    The destination must return an untrusted SyncResult instead of raising, so
+    the engine can retain the whole staged group rather than losing a
+    potentially failed narrowed-write row.
+    """
+    from drt.engine.observer import DlqObserver
+    from drt.state.dlq import DlqStore
+
+    monkeypatch.setenv("SF_CLIENT_ID", "client-id")
+    monkeypatch.setenv("SF_CLIENT_SECRET", "client-secret")
+    monkeypatch.setenv("SF_USERNAME", "integration@example.com")
+    monkeypatch.setenv("SF_PASSWORD", "password")
+    sync = SyncConfig.model_validate(
+        {
+            "name": "salesforce_sync",
+            "model": "ref('contacts')",
+            "destination": {
+                "type": "salesforce_bulk",
+                "instance_url": "https://test.salesforce.com",
+                "object_name": "Contact",
+                "operation": "upsert",
+                "external_id_field": "External_Id__c",
+                "poll_interval_seconds": 0,
+                "client_id_env": "SF_CLIENT_ID",
+                "client_secret_env": "SF_CLIENT_SECRET",
+                "username_env": "SF_USERNAME",
+                "password_env": "SF_PASSWORD",
+            },
+            "sync": {"batch_size": 2, "on_error": "skip", "match_policy": policy},
+        }
+    )
+    source_records = [
+        {"External_Id__c": "existing", "Name": "Ada"},
+        {"External_Id__c": "new", "Name": "Bea"},
+    ]
+    client = MagicMock()
+
+    def response(
+        status_code: int, json_body: dict[str, object] | None = None, text: str = ""
+    ) -> MagicMock:
+        result = MagicMock()
+        result.status_code = status_code
+        result.text = text
+        result.headers = {}
+        result.json.return_value = json_body or {}
+        return result
+
+    query_results = response(200, text="Id,External_Id__c\n003,existing\n")
+    query_results.headers = {"Sforce-Locator": "null"}
+    client.post.side_effect = [
+        response(200, {"access_token": "token"}),
+        response(200, {"id": "query-1"}),
+        response(200, {"id": "ingest-1"}),
+    ]
+    client.put.return_value = response(201)
+    client.patch.return_value = response(200)
+    client.get.side_effect = [
+        response(200, {"state": "JobComplete", "numberRecordsProcessed": 0}),
+        query_results,
+        response(
+            200,
+            {"state": "JobComplete", "numberRecordsProcessed": 1, "numberRecordsFailed": 1},
+        ),
+        response(200, text=failed_results),
+    ]
+    store = DlqStore(tmp_path)
+
+    with patch("drt.destinations.salesforce_bulk.httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = client
+        result = run_sync(
+            sync,
+            FakeSource(source_records),
+            SalesforceBulkDestination(),
+            _make_profile(),
+            tmp_path,
+            observer=DlqObserver(store, max_records=100),
+        )
+
+    assert (result.success, result.failed, result.skipped, result.skipped_no_match) == (0, 1, 1, 1)
+    assert result.row_error_indices_trustworthy is False
+    assert [entry.record["External_Id__c"] for entry in store.read("salesforce_sync")] == [
+        "existing",
+        "new",
+    ]
 
 
 def test_incremental_staged_finalize_failure_reverts_cursor(tmp_path: Path) -> None:
