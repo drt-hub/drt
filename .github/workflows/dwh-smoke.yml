@@ -118,13 +118,14 @@ jobs:
                 tests/integration/dwh/test_snowflake_diff_incremental_smoke.py
                 tests/integration/dwh/test_snowflake_write_policy_smoke.py
                 tests/integration/dwh/test_snowflake_plan_apply_fidelity_smoke.py
+                tests/integration/dwh/test_snowflake_backfill_smoke.py
               )
             fi
           else
             files=()
             for f in $SNOWFLAKE_TESTS; do
               case "$f" in
-                tests/integration/dwh/test_snowflake_*_smoke.py | tests/integration/dwh/test_snowflake_smoke.py) ;;
+                tests/integration/dwh/test_snowflake_backfill_smoke.py | tests/integration/dwh/test_snowflake_*_smoke.py | tests/integration/dwh/test_snowflake_smoke.py) ;;
                 *) echo "::error::Not a Snowflake smoke file: $f"; exit 1 ;;
               esac
               if [ ! -f "$f" ]; then
@@ -348,6 +349,7 @@ jobs:
             tests/integration/dwh/test_databricks_write_policy_smoke.py \
             tests/integration/dwh/test_databricks_runtime_guards_smoke.py \
             tests/integration/dwh/test_databricks_plan_apply_fidelity_smoke.py \
+            tests/integration/dwh/test_databricks_backfill_smoke.py \
             -v
 
   bigquery:
@@ -401,4 +403,5 @@ jobs:
             tests/integration/dwh/test_bigquery_mirror_diff_smoke.py \
             tests/integration/dwh/test_bigquery_write_policy_smoke.py \
             tests/integration/dwh/test_bigquery_runtime_guards_smoke.py \
+            tests/integration/dwh/test_bigquery_backfill_smoke.py \
             -v
