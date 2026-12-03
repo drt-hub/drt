@@ -112,9 +112,12 @@ class SyncResult:
     # in one accumulated record set.  Most staged destinations do not promise
     # whether those indices are local to a stage() call or global, so retry
     # treats them conservatively.  Salesforce Bulk sets this only when every
-    # failed-results CSV row mapped to exactly one submitted record; retry can
-    # then safely remove the other records from the DLQ even across chunks.
-    # False is the backwards-compatible and fail-closed default.
+    # failed-results CSV row mapped to exactly one submitted record; the
+    # engine and retry can then safely use the corresponding record indices
+    # even across chunks. When false, row_errors remain diagnostics only: the
+    # engine must not use their best-effort indices to select an individual
+    # record for the DLQ. False is the backwards-compatible, fail-closed
+    # default.
     row_error_indices_trustworthy: bool = False
     # Internal signal used by the sequential window driver.  It distinguishes
     # a fully consumed stream from an on_error=fail/contract/interruption break.

@@ -736,7 +736,11 @@ def _failed_result_batch_indices(
     batch_indices: list[int] = []
     is_unambiguous = True
     for fallback_position, row in enumerate(rows):
-        if all(field_name in row for field_name in fieldnames):
+        # csv.DictReader represents a truncated physical CSV row as a present
+        # header with a None value. That is not a submitted blank cell: using
+        # it as one could turn a malformed failed-results response into a
+        # falsely exact match and remove the real failed record from the DLQ.
+        if all(field_name in row and row[field_name] is not None for field_name in fieldnames):
             matching_indices = indices_by_csv_row.get(
                 tuple(_csv_cell(row[field_name]) for field_name in fieldnames)
             )

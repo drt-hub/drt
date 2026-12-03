@@ -649,6 +649,75 @@ def test_staged_finalize_preserves_all_match_policy_skips(tmp_path: Path) -> Non
     assert result.skipped_no_match == 2
 
 
+def test_staged_salesforce_ambiguous_failure_retains_every_record_in_dlq(tmp_path: Path) -> None:
+    """A best-effort Salesforce RowError must not choose one DLQ record.
+
+    Default Bulk upserts keep a diagnostic RowError for backward compatibility
+    when failed-results cannot distinguish duplicate or malformed submissions.
+    Its index is deliberately not a safe source identity, so the engine must
+    retain every staged record rather than omit the actual failed one.
+    """
+    from drt.destinations.row_errors import RowError
+    from drt.engine.observer import DlqObserver
+    from drt.state.dlq import DlqStore
+
+    class AmbiguousSalesforceDestination:
+        def __init__(self) -> None:
+            self.staged: list[dict] = []
+
+        def stage(
+            self, records: list[dict], config: DestinationConfig, sync_options: SyncOptions
+        ) -> None:
+            self.staged.extend(records)
+
+        def finalize(self, config: DestinationConfig, sync_options: SyncOptions) -> SyncResult:
+            return SyncResult(
+                success=len(self.staged) - 1,
+                failed=1,
+                row_errors=[
+                    RowError(
+                        batch_index=0,  # best-effort only; the real failure is unknown
+                        record_preview="{}",
+                        http_status=None,
+                        error_message="FIELD_ERROR",
+                    )
+                ],
+                row_error_indices_trustworthy=False,
+            )
+
+    sync = SyncConfig.model_validate(
+        {
+            "name": "salesforce_sync",
+            "model": "ref('contacts')",
+            "destination": {
+                "type": "salesforce_bulk",
+                "instance_url": "https://test.salesforce.com",
+                "object_name": "Contact",
+                "client_id_env": "SF_CLIENT_ID",
+                "client_secret_env": "SF_CLIENT_SECRET",
+                "username_env": "SF_USERNAME",
+                "password_env": "SF_PASSWORD",
+            },
+            "sync": {"batch_size": 2, "on_error": "skip"},
+        }
+    )
+    store = DlqStore(tmp_path)
+
+    result = run_sync(
+        sync,
+        FakeSource([{"id": 1}, {"id": 2}]),
+        AmbiguousSalesforceDestination(),
+        _make_profile(),
+        tmp_path,
+        observer=DlqObserver(store, max_records=100),
+    )
+
+    assert (result.success, result.failed) == (1, 1)
+    entries = store.read("salesforce_sync")
+    assert [entry.record["id"] for entry in entries] == [1, 2]
+    assert all("could not be uniquely attributed" in entry.error_message for entry in entries)
+
+
 def test_incremental_staged_finalize_failure_reverts_cursor(tmp_path: Path) -> None:
     """Regression test (#1074, staged path — caught in Codex review on
     #1083): the staged extraction loop has no per-batch break (stage() has

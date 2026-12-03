@@ -975,6 +975,60 @@ def test_default_upsert_keeps_an_unattributable_failed_row_as_a_row_error() -> N
     assert attribution.is_unambiguous is False
 
 
+def test_failed_result_attribution_treats_truncated_csv_cells_as_ambiguous() -> None:
+    submitted = [_SubmittedRecord(2, {"External_Id__c": "customer-a", "Name": ""})]
+    truncated_row = {
+        "sf__Id": "003",
+        "sf__Error": "FIELD_ERROR",
+        "External_Id__c": "customer-a",
+        # csv.DictReader uses None for a physical row that ends before this
+        # header, unlike a present-but-empty CSV cell which is an empty string.
+        "Name": None,
+    }
+
+    attribution = _failed_result_batch_indices([truncated_row], submitted, strict=False)
+
+    assert attribution.batch_indices == [2]
+    assert attribution.is_unambiguous is False
+    with pytest.raises(RuntimeError, match="cannot be unambiguously attributed"):
+        _failed_result_batch_indices([truncated_row], submitted, strict=True)
+
+
+def test_default_upsert_marks_truncated_failed_results_as_untrustworthy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A malformed failed-results row must never certify a DLQ index as exact."""
+    _set_sf_env(monkeypatch)
+    destination = SalesforceBulkDestination()
+    destination.stage(
+        [
+            {"External_Id__c": "customer-a", "Name": "Ada"},
+            {"External_Id__c": "customer-b", "Name": ""},
+        ],
+        _config(),
+        _sync_options(),
+    )
+    client = MagicMock()
+    client.post.side_effect = [
+        _make_response(200, {"access_token": "tok123"}),
+        _make_response(200, {"id": "ingest001"}),
+    ]
+    client.put.return_value = _make_response(201, {})
+    client.patch.return_value = _make_response(200, {})
+    client.get.side_effect = [
+        _completed_job(2, failed=1),
+        _query_results("sf__Id,sf__Error,External_Id__c,Name\n,FIELD_ERROR,customer-b\n"),
+    ]
+
+    with patch("httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = client
+        result = destination.finalize(_config(), _sync_options())
+
+    assert result.failed == 1
+    assert len(result.row_errors) == 1
+    assert result.row_error_indices_trustworthy is False
+
+
 def test_default_upsert_marks_a_unique_failed_row_as_unambiguous() -> None:
     submitted = [
         _SubmittedRecord(2, {"External_Id__c": "customer-a", "Name": "Ada"}),
