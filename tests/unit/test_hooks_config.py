@@ -1056,196 +1056,6 @@ def _write_profile_hook_project(tmp_path: Path, profile_yaml: str | None) -> Non
     )
 
 
-@pytest.mark.parametrize(("profile_yaml", "invalid"), _PROFILE_FILE_CASES)
-def test_project_hook_validation_classifies_profile_file_shapes(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    profile_yaml: str | None,
-    invalid: bool,
-) -> None:
-    _write_profile_hook_project(tmp_path, profile_yaml)
-    monkeypatch.setattr(
-        "drt.config.credentials._config_dir", lambda override=None: tmp_path / ".drt"
-    )
-
-    errors = project_hook_validation_errors(tmp_path, [])
-
-    if invalid:
-        assert list(errors) == ["drt_project"]
-        diagnostic = errors["drt_project"][0]
-        assert "profiles.yml" in diagnostic
-        assert "rest_api" not in diagnostic
-        if profile_yaml == "profiles:\n  default: [\n":
-            assert diagnostic == "profiles.yml: invalid profile file."
-    else:
-        assert errors == {}
-
-
-@pytest.mark.parametrize(("profile_yaml", "invalid"), _PROFILE_FILE_CASES)
-def test_cli_validate_classifies_profile_file_shapes(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    profile_yaml: str | None,
-    invalid: bool,
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    _write_profile_hook_project(tmp_path, profile_yaml)
-    (tmp_path / "syncs").mkdir()
-    (tmp_path / "syncs" / "users.yml").write_text(
-        "name: users\nmodel: SELECT 1\ndestination: {type: rest_api, url: https://example.test}\n"
-    )
-    monkeypatch.setattr(
-        "drt.config.credentials._config_dir", lambda override=None: tmp_path / ".drt"
-    )
-
-    result = CliRunner().invoke(app, ["validate", "--output", "json"])
-    payload = json.loads(result.output)
-
-    assert result.exit_code == (1 if invalid else 0), result.output
-    if invalid:
-        project_result = next(item for item in payload["results"] if item["name"] == "drt_project")
-        diagnostic = project_result["errors"][0]
-        assert "profiles.yml" in diagnostic
-        assert "rest_api" not in diagnostic
-        assert "profiles:" not in diagnostic or profile_yaml == "profiles:\n  default: [\n"
-    else:
-        assert not any(item["name"] == "drt_project" for item in payload["results"])
-
-
-@pytest.mark.parametrize(("profile_yaml", "invalid"), _PROFILE_FILE_CASES)
-def test_mcp_validate_classifies_profile_file_shapes(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    profile_yaml: str | None,
-    invalid: bool,
-) -> None:
-    _write_profile_hook_project(tmp_path, profile_yaml)
-    (tmp_path / "syncs").mkdir()
-    (tmp_path / "syncs" / "users.yml").write_text(
-        "name: users\nmodel: SELECT 1\ndestination: {type: rest_api, url: https://example.test}\n"
-    )
-    monkeypatch.setattr(
-        "drt.config.credentials._config_dir", lambda override=None: tmp_path / ".drt"
-    )
-
-    response = mcp_validate(McpContext(tmp_path))
-
-    assert ("drt_project" in response["errors"]) is invalid
-    if invalid:
-        diagnostic = response["errors"]["drt_project"][0]
-        assert "profiles.yml" in diagnostic
-        assert "rest_api" not in diagnostic
-    else:
-        assert "drt_project" not in response["errors"]
-
-
-def test_cli_validate_reports_malformed_profiles_yaml_as_a_project_diagnostic(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    monkeypatch.chdir(tmp_path)
-    drt_dir = tmp_path / ".drt"
-    drt_dir.mkdir()
-    monkeypatch.setattr("drt.config.credentials._config_dir", lambda override=None: drt_dir)
-    (drt_dir / "profiles.yml").write_text("profiles:\n  default: [\n")
-    (tmp_path / "drt_project.yml").write_text(
-        "name: demo\nprofile: default\non_run_start:\n  - sql: SELECT 1\n"
-    )
-    (tmp_path / "syncs").mkdir()
-    (tmp_path / "syncs" / "users.yml").write_text(
-        "name: users\nmodel: SELECT 1\ndestination: {type: rest_api, url: https://example.test}\n"
-    )
-
-    result = CliRunner().invoke(app, ["validate", "--output", "json"])
-
-    assert result.exit_code == 1, result.output
-    payload = json.loads(result.output)
-    project_result = next(item for item in payload["results"] if item["name"] == "drt_project")
-    diagnostic = project_result["errors"][0]
-    assert diagnostic == "profiles.yml: invalid profile file."
-
-
-def test_profile_permission_error_is_a_content_free_project_diagnostic(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _write_profile_hook_project(tmp_path, "profiles:\n  default:\n    type: duckdb\n")
-    profiles_path = tmp_path / ".drt" / "profiles.yml"
-    original_open = Path.open
-
-    def deny_profiles(path: Path, *args: Any, **kwargs: Any) -> Any:
-        if path == profiles_path:
-            raise PermissionError("permission denied: /private/secret/profiles.yml")
-        return original_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "open", deny_profiles)
-    monkeypatch.setattr(
-        "drt.config.credentials._config_dir", lambda override=None: tmp_path / ".drt"
-    )
-
-    assert project_hook_validation_errors(tmp_path, []) == {
-        "drt_project": ["profiles.yml: invalid profile file."]
-    }
-
-
-def test_profile_directory_is_a_content_free_project_diagnostic(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _write_profile_hook_project(tmp_path, None)
-    profiles_path = tmp_path / ".drt" / "profiles.yml"
-    profiles_path.mkdir()
-    monkeypatch.setattr(
-        "drt.config.credentials._config_dir", lambda override=None: tmp_path / ".drt"
-    )
-
-    assert project_hook_validation_errors(tmp_path, []) == {
-        "drt_project": ["profiles.yml: invalid profile file."]
-    }
-
-
-def test_profile_invalid_utf8_is_a_content_free_project_diagnostic(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _write_profile_hook_project(tmp_path, None)
-    (tmp_path / ".drt" / "profiles.yml").write_bytes(b"profiles:\n  default: \xff\n")
-    monkeypatch.setattr(
-        "drt.config.credentials._config_dir", lambda override=None: tmp_path / ".drt"
-    )
-
-    assert project_hook_validation_errors(tmp_path, []) == {
-        "drt_project": ["profiles.yml: invalid profile file."]
-    }
-
-
-def test_profile_file_not_found_race_is_offline_and_does_not_probe_exists(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    _write_profile_hook_project(tmp_path, None)
-    profiles_path = tmp_path / ".drt" / "profiles.yml"
-    original_exists = Path.exists
-    original_open = Path.open
-    opened = False
-
-    def fail_profile_exists(path: Path) -> bool:
-        if path == profiles_path:
-            raise AssertionError("profile lookup must not probe exists()")
-        return original_exists(path)
-
-    def profile_disappeared(path: Path, *args: Any, **kwargs: Any) -> Any:
-        nonlocal opened
-        if path == profiles_path:
-            opened = True
-            raise FileNotFoundError(2, "No such file or directory")
-        return original_open(path, *args, **kwargs)
-
-    monkeypatch.setattr(Path, "exists", fail_profile_exists)
-    monkeypatch.setattr(Path, "open", profile_disappeared)
-    monkeypatch.setattr(
-        "drt.config.credentials._config_dir", lambda override=None: tmp_path / ".drt"
-    )
-
-    assert project_hook_validation_errors(tmp_path, []) == {}
-    assert opened
-
-
 def test_broken_profile_symlink_is_offline_missing_file(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1257,37 +1067,6 @@ def test_broken_profile_symlink_is_offline_missing_file(
     )
 
     assert project_hook_validation_errors(tmp_path, []) == {}
-
-
-def test_mcp_validate_reports_invalid_profile_definition_without_profile_content(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    drt_dir = tmp_path / ".drt"
-    drt_dir.mkdir()
-    monkeypatch.setattr("drt.config.credentials._config_dir", lambda override=None: drt_dir)
-    (drt_dir / "profiles.yml").write_text(
-        "profiles:\n"
-        "  default:\n"
-        "    type: rest_api\n"
-        "    url: https://source.example\n"
-        "    pagination: {type: offset, offset_param: page, limit_param: page}\n"
-    )
-    (tmp_path / "drt_project.yml").write_text(
-        "name: demo\nprofile: default\non_run_start:\n  - sql: SELECT 1\n"
-    )
-    (tmp_path / "syncs").mkdir()
-    (tmp_path / "syncs" / "users.yml").write_text(
-        "name: users\nmodel: SELECT 1\ndestination: {type: rest_api, url: https://example.test}\n"
-    )
-
-    response = mcp_validate(McpContext(tmp_path))
-
-    diagnostic = response["errors"]["drt_project"][0]
-    assert "profiles.yml" in diagnostic
-    assert "default" in diagnostic
-    assert "offset_param" in diagnostic
-    assert "source.example" not in diagnostic
-    assert "input_value" not in diagnostic
 
 
 @pytest.mark.parametrize("key", ["on_run_strat", "on_run_starts", "on_runs_end"])
@@ -1615,3 +1394,67 @@ def test_hook_template_rejects_context_names_from_other_phases() -> None:
             rows_synced=0,
             status="running",
         )
+
+
+_UNLOADABLE_PROFILES = {
+    "missing-file": None,
+    "profiles-list": "profiles: []\n",
+    "null-profile": "default: null\n",
+    "scalar": "just a string\n",
+    "malformed-yaml": "profiles: [unclosed\n",
+    "invalid-utf8": b"\xff\xfe\x00bad",
+}
+
+
+def _write_profiles(home: Path, content: str | bytes | None) -> None:
+    profiles = home / ".drt" / "profiles.yml"
+    profiles.parent.mkdir(parents=True, exist_ok=True)
+    if content is None:
+        profiles.unlink(missing_ok=True)
+    elif isinstance(content, bytes):
+        profiles.write_bytes(content)
+    else:
+        profiles.write_text(content)
+
+
+@pytest.mark.parametrize("kind", list(_UNLOADABLE_PROFILES))
+def test_unloadable_profile_skips_only_the_source_connector_check(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    """validate never parses profile files itself: any profile problem skips the source check.
+
+    ``drt run`` always has the real profile, enforces the same rule and reports profile errors
+    through its own paths, so validation neither crashes nor echoes loader text.
+    """
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    _write_profiles(home, _UNLOADABLE_PROFILES[kind])
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "drt_project.yml").write_text(
+        "name: demo\nprofile: default\non_run_start:\n  - sql: SELECT 1\n"
+        'on_run_end:\n  - sql: "{{ run_id.__class__ }}"\n'
+    )
+
+    errors = project_hook_validation_errors(project, [])
+
+    # Template errors are still reported; no connector error, no crash, no profile text.
+    assert list(errors) == ["drt_project"]
+    assert len(errors["drt_project"]) == 1
+    assert errors["drt_project"][0].startswith("on_run_end[1]")
+    assert "profile" not in errors["drt_project"][0].lower()
+
+
+def test_directory_or_unreadable_profiles_path_never_crashes_validation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = tmp_path / "home"
+    monkeypatch.setenv("HOME", str(home))
+    (home / ".drt" / "profiles.yml").mkdir(parents=True)  # a directory where the file belongs
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "drt_project.yml").write_text(
+        "name: demo\nprofile: default\non_run_start:\n  - sql: SELECT 1\n"
+    )
+
+    assert project_hook_validation_errors(project, []) == {}
