@@ -482,16 +482,13 @@ def _profile_lookup(
     is a project error.  Keep that distinction local to this preflight so the
     loader's public behaviour does not change.
     """
-    from drt.config.parser import _yaml_error_message
-
-    if not profiles_path.exists():
-        return "missing", None
-
     try:
-        with profiles_path.open() as stream:
+        with profiles_path.open(encoding="utf-8") as stream:
             data: Any = yaml.safe_load(stream)
-    except yaml.YAMLError as exc:
-        return "invalid", _yaml_error_message(profiles_path, exc)
+    except FileNotFoundError:
+        return "missing", None
+    except (OSError, UnicodeError, yaml.YAMLError):
+        return "invalid", f"{profiles_path.name}: invalid profile file."
 
     if not isinstance(data, dict):
         return "invalid", f"{profiles_path.name}: invalid profile file structure."
