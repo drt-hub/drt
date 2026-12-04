@@ -9,9 +9,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > `dagster-drt` is published as a separate PyPI package with its own version.
 
-### [Unreleased] (dagster-drt)
+### [0.5.1] - 2026-12-04 (dagster-drt)
 
-- **Project-scoped `secrets.toml` for every execution boundary** ([#1372](https://github.com/drt-hub/drt/issues/1372), follow-up to [#1357](https://github.com/drt-hub/drt/pull/1357)): `DagsterDrtResource` (profile load, source/destination construction, `run_sync`, and the deferred row-count fetch), `drt_assets_legacy` and the change sensors now resolve `<project_dir>/.drt/secrets.toml` instead of the code location's working directory. The scope is entered per operation and never held across a `yield`. **Compatibility:** the declared `drt-core>=1.0.0` minimum is unchanged; on a drt-core without `secrets_project_dir` (older than the release containing #1357) the previous working-directory lookup is kept rather than failing, so the fix takes effect once drt-core is upgraded.
+- **Project-scoped `secrets.toml` for every execution boundary** ([#1372](https://github.com/drt-hub/drt/issues/1372), follow-up to [#1357](https://github.com/drt-hub/drt/pull/1357)): `DagsterDrtResource` (profile load, source/destination construction, `run_sync`, and the deferred row-count fetch), `drt_assets_legacy` and the change sensors now resolve `<project_dir>/.drt/secrets.toml` instead of the code location's working directory. The scope is entered per operation and never held across a `yield`. **Compatibility:** the declared `drt-core>=1.0.0` minimum is unchanged; on a drt-core without `secrets_project_dir` (older than the release containing #1357) the previous working-directory lookup is kept rather than failing, so the fix takes effect once drt-core is upgraded; `drt-core>=1.4.0` (the first release containing `secrets_project_dir`) is recommended.
 
 ### [0.5.0] - 2026-08-31 (dagster-drt)
 
