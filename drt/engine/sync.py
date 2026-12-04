@@ -240,7 +240,8 @@ def _check_match_policy_supported(
             f"{dest_name}. Supported here: "
             f"{', '.join(sorted(supported)) or 'upsert only'}. "
             "match_policy currently ships on the Postgres, MySQL, HubSpot, Intercom, "
-            "Klaviyo, and Pipedrive destinations (update_only / create_only); other "
+            "Klaviyo, Pipedrive, and Salesforce Bulk destinations (update_only / "
+            "create_only); other "
             "destinations follow (#757)."
         )
 
@@ -2347,26 +2348,61 @@ def _run_sync_body(
             )
         total_result.success += finalize_result.success
         total_result.failed += finalize_result.failed
+        total_result.skipped += finalize_result.skipped
+        total_result.skipped_no_match += finalize_result.skipped_no_match
         total_result.errors.extend(finalize_result.errors)
         total_result.row_errors.extend(getattr(finalize_result, "row_errors", []))
 
         if finalize_result.row_errors:
-            dead_letters = [
-                _dead_letter_for_record(
-                    sync_name=sync.name,
-                    record=staged_records[error.batch_index],
-                    error_message=error.error_message,
-                    http_status=error.http_status,
-                    timestamp=error.timestamp,
-                    sync_run_id=total_result.sync_run_id,
-                    window_bounds=window_bounds,
-                    row_cursor=staged_window_cursors[error.batch_index],
-                    validated_upsert_key=window_upsert_key,
-                    pre_metadata_record=staged_pre_metadata_records[error.batch_index],
+            if (
+                sync.destination.type == "salesforce_bulk"
+                and finalize_result.failed > 0
+                and not finalize_result.row_error_indices_trustworthy
+            ):
+                # Default Salesforce upserts retain row errors when the Bulk
+                # failed-results CSV cannot distinguish identical or malformed
+                # submissions. Their batch indices are diagnostics, not safe
+                # DLQ identities: placing only the fallback index on the DLQ
+                # could omit the record that actually failed. Retain every
+                # staged record for a conservative replay instead.
+                error = finalize_result.row_errors[0]
+                message = (
+                    "Salesforce failed-results output could not be uniquely attributed to "
+                    f"one staged record; retaining this row for safe retry. Original error: "
+                    f"{error.error_message}"
                 )
-                for error in finalize_result.row_errors
-                if 0 <= error.batch_index < len(staged_records)
-            ]
+                dead_letters = [
+                    _dead_letter_for_record(
+                        sync_name=sync.name,
+                        record=record,
+                        error_message=message,
+                        http_status=error.http_status,
+                        timestamp=error.timestamp,
+                        sync_run_id=total_result.sync_run_id,
+                        window_bounds=window_bounds,
+                        row_cursor=staged_window_cursors[index],
+                        validated_upsert_key=window_upsert_key,
+                        pre_metadata_record=staged_pre_metadata_records[index],
+                    )
+                    for index, record in enumerate(staged_records)
+                ]
+            else:
+                dead_letters = [
+                    _dead_letter_for_record(
+                        sync_name=sync.name,
+                        record=staged_records[error.batch_index],
+                        error_message=error.error_message,
+                        http_status=error.http_status,
+                        timestamp=error.timestamp,
+                        sync_run_id=total_result.sync_run_id,
+                        window_bounds=window_bounds,
+                        row_cursor=staged_window_cursors[error.batch_index],
+                        validated_upsert_key=window_upsert_key,
+                        pre_metadata_record=staged_pre_metadata_records[error.batch_index],
+                    )
+                    for error in finalize_result.row_errors
+                    if 0 <= error.batch_index < len(staged_records)
+                ]
             if dead_letters:
                 observer.on_records_failed(sync.name, dead_letters)
 
