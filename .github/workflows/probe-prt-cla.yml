@@ -1,0 +1,22 @@
+name: probe-prt-cla
+on:
+  pull_request_target:
+    types: [opened, synchronize]
+permissions:
+  actions: write
+  contents: read
+  pull-requests: write
+  statuses: write
+jobs:
+  cla:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08
+        continue-on-error: true
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          path-to-signatures: "signatures/cla.json"
+          path-to-document: "https://github.com/drt-hub/drt/blob/main/CLA.md"
+          branch: "main"
+          allowlist: "bot*,masukai"

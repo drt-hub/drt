@@ -1,0 +1,14 @@
+name: probe-prt
+on:
+  pull_request_target:
+    types: [opened, synchronize]
+permissions:
+  actions: write
+  contents: read
+  pull-requests: write
+  statuses: write
+jobs:
+  control:
+    runs-on: ubuntu-latest
+    steps:
+      - run: echo "pull_request_target control job started"
