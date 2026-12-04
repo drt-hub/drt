@@ -68,6 +68,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.0] - 2026-12-04
+
+**Safe retries and backfill.** This release makes replays and long backfills safe. If you run drt against SaaS APIs, message queues or webhooks, read the ⚠️ behaviour changes under *Changed* before upgrading: a create whose response was lost is now reported as delivery-unknown instead of being sent a second time. Windowed backfill is verified against real BigQuery, Snowflake and Databricks, and the Kafka destination and Salesforce Bulk `match_policy` land.
+
 ### Added
 
 - **Zendesk user polling now fails closed for rate-limiter plugins without bounded waits** ([#1382](https://github.com/drt-hub/drt/pull/1382)): user loads require the optional `DeadlineAwareRateLimiter.try_acquire` capability before sending any POST. A plugin implementing only the frozen `RateLimiterBackend.acquire()` / `tighten_to()` methods receives content-free row errors instead; no POST, limiter slot, or abandoned worker is created. Use the built-in limiter or implement `try_acquire` on the custom backend. Organization upserts and non-polling destinations retain the frozen backend contract.
