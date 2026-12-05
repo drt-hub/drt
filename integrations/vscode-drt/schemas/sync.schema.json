@@ -2059,6 +2059,30 @@
       "title": "GuardsConfig",
       "type": "object"
     },
+    "HookStatement": {
+      "additionalProperties": false,
+      "description": "One ordered SQL statement in a hook phase.",
+      "properties": {
+        "sql": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Sql",
+          "type": "string"
+        },
+        "timeout": {
+          "default": "5m",
+          "description": "Positive per-statement duration, at most 1 hour.",
+          "pattern": "^(?:\\s*0*[1-9]\\d*\\s*[smhdw]\\s*|\\s*0*[1-9]\\d*\\s+(?:[dD][aA][yY]|[hH][oO][uU][rR]|[mM][iI][nN][uU][tT][eE]|[sS][eE][cC][oO][nN][dD]|[wW][eE][eE][kK])(?:[sS])?\\s*)$",
+          "title": "Timeout",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sql"
+      ],
+      "title": "HookStatement",
+      "type": "object"
+    },
     "HubSpotDestinationConfig": {
       "properties": {
         "type": {
@@ -5459,6 +5483,46 @@
       "title": "StagedUploadPollConfig",
       "type": "object"
     },
+    "SyncHooksConfig": {
+      "additionalProperties": false,
+      "description": "Per-sync source and destination hook phases.",
+      "properties": {
+        "pre_extract": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/HookStatement"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Pre Extract"
+        },
+        "post_load": {
+          "anyOf": [
+            {
+              "items": {
+                "$ref": "#/$defs/HookStatement"
+              },
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Post Load"
+        }
+      },
+      "title": "SyncHooksConfig",
+      "type": "object"
+    },
     "SyncMetaConfig": {
       "additionalProperties": false,
       "description": "``meta`` on a sync (#1226): who owns it and how much to trust it.\n\nCatalog metadata for ``drt docs`` and ``drt docs generate --format dbt-exposures``;\nit never changes how a sync runs. ``owner`` and ``maturity`` are authored for\ndisplay, so they appear in the default manifest; ``owner_email`` is personal data\nand is emitted only with ``--full-labels`` (#696).",
@@ -5601,6 +5665,17 @@
           "anyOf": [
             {
               "$ref": "#/$defs/BackfillConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "hooks": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/SyncHooksConfig"
             },
             {
               "type": "null"

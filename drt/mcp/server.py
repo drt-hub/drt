@@ -40,6 +40,8 @@ from functools import wraps
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from drt.config.credentials import secrets_project_dir
 from drt.mcp._context import _load_ctx
 from drt.mcp.tools.apply import apply as _apply
@@ -95,16 +97,26 @@ def create_server(project_dir: Path | None = None) -> Any:
 
                 @wraps(fn)
                 async def async_scoped(*fn_args: Any, **fn_kwargs: Any) -> Any:
-                    with secrets_project_dir(_project_dir):
-                        return await fn(*fn_args, **fn_kwargs)
+                    try:
+                        with secrets_project_dir(_project_dir):
+                            return await fn(*fn_args, **fn_kwargs)
+                    except ValidationError as exc:
+                        from drt.config.parser import format_validation_error
+
+                        raise ValueError(format_validation_error(exc)) from None
 
                 scoped = async_scoped
             else:
 
                 @wraps(fn)
                 def sync_scoped(*fn_args: Any, **fn_kwargs: Any) -> Any:
-                    with secrets_project_dir(_project_dir):
-                        return fn(*fn_args, **fn_kwargs)
+                    try:
+                        with secrets_project_dir(_project_dir):
+                            return fn(*fn_args, **fn_kwargs)
+                    except ValidationError as exc:
+                        from drt.config.parser import format_validation_error
+
+                        raise ValueError(format_validation_error(exc)) from None
 
                 scoped = sync_scoped
             return mcp.tool(*args, **kwargs)(scoped)
@@ -523,6 +535,8 @@ def create_server(project_dir: Path | None = None) -> Any:
         check_connection: bool = False,
         strict: bool = False,
         manifest_path: str | None = None,
+        select: list[str] | None = None,
+        exclude: list[str] | None = None,
     ) -> dict[str, Any]:
         """Validate all sync YAML configs in the current project.
 
@@ -537,6 +551,9 @@ def create_server(project_dir: Path | None = None) -> Any:
                 its messages appear there instead of in 'warnings'.
             manifest_path: dbt manifest used by ``contract.source: dbt``;
                 defaults to ``target/manifest.json`` in the project.
+            select: Optional sync selectors (name/glob, tag, or destination),
+                unioned with the same grammar as the CLI.
+            exclude: Optional sync selectors to subtract after selection.
 
         Returns:
             Dict with 'valid' list of sync names, 'errors' dict of
@@ -556,6 +573,8 @@ def create_server(project_dir: Path | None = None) -> Any:
             check_connection=check_connection,
             strict=strict,
             manifest_path=manifest_path,
+            select=select,
+            exclude=exclude,
         )
 
     # -----------------------------------------------------------------------

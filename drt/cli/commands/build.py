@@ -82,18 +82,23 @@ def build(
       drt build --select state:modified --state ci-baseline/manifest.json --dry-run
       drt build --dry-run
     """
+    from pydantic import ValidationError
+
     from drt.cli._helpers import get_source, resolve_profile_name
     from drt.cli.commands.run import _run_one, _RunContext
     from drt.cli.commands.test import execute_tests_for_sync
     from drt.config.credentials import load_profile
-    from drt.config.parser import load_project, load_syncs
+    from drt.config.parser import format_validation_error, load_project, load_syncs
     from drt.state.factory import build_state_bundle
 
     json_mode = output == "json"
 
     try:
         project = load_project(Path("."))
-    except FileNotFoundError as e:
+    except ValidationError as e:
+        print_error(format_validation_error(e))
+        raise typer.Exit(1)
+    except (FileNotFoundError, ValueError) as e:
         print_error(str(e))
         raise typer.Exit(1)
 
@@ -104,7 +109,14 @@ def build(
         print_error(str(e))
         raise typer.Exit(1)
 
-    syncs = load_syncs(Path("."))
+    try:
+        syncs = load_syncs(Path("."))
+    except ValidationError as e:
+        print_error(format_validation_error(e))
+        raise typer.Exit(1)
+    except ValueError as e:
+        print_error(str(e))
+        raise typer.Exit(1)
     if not syncs:
         if not json_mode:
             console.print("[dim]No syncs found in syncs/. Add .yml files to get started.[/dim]")
@@ -129,6 +141,14 @@ def build(
                 )
             raise typer.Exit()
         print_error("Selection matched no syncs (after --exclude).")
+        raise typer.Exit(1)
+
+    from drt.config.hooks import ensure_hook_configuration
+
+    try:
+        ensure_hook_configuration(project, syncs, source_type=getattr(profile, "type", ""))
+    except ValueError as e:
+        print_error(str(e))
         raise typer.Exit(1)
 
     source = get_source(profile)

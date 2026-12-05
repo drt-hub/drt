@@ -80,13 +80,10 @@ from drt.config.destinations_storage import (
     ParquetDestinationConfig,
     S3DestinationConfig,
 )
-from drt.config.duration import parse_duration
+from drt.config.duration import DURATION_JSON_PATTERN, parse_duration
+from drt.config.hooks import SyncHooksConfig
 
-_DURATION_JSON_PATTERN = (
-    r"^(?:\s*0*[1-9]\d*\s*[smhdw]\s*|\s*0*[1-9]\d*\s+"
-    r"(?:[dD][aA][yY]|[hH][oO][uU][rR]|[mM][iI][nN][uU][tT][eE]|"
-    r"[sS][eE][cC][oO][nN][dD]|[wW][eE][eE][kK])(?:[sS])?\s*)$"
-)
+_DURATION_JSON_PATTERN = DURATION_JSON_PATTERN
 
 
 def _find_backfill_like_unknown_key(value: Any, known_fields: Iterable[str]) -> str | None:
@@ -575,6 +572,7 @@ class SyncOptions(BaseModel):
     diff: DiffConfig | None = None
     watermark: WatermarkConfig | None = None
     backfill: BackfillConfig | None = None
+    hooks: SyncHooksConfig | None = None
     batch_size: int = Field(default=100, gt=0)
     rate_limit: RateLimitConfig = Field(default_factory=RateLimitConfig)
     retry: RetryConfig = Field(default_factory=RetryConfig)
@@ -705,6 +703,11 @@ class SyncOptions(BaseModel):
     def _check_backfill_eligibility(self) -> SyncOptions:
         if self.backfill is None:
             return self
+        if self.hooks is not None:
+            raise ValueError(
+                "sync.backfill cannot be combined with sync.hooks in hook v1; "
+                "both features require incompatible checkpoint ordering."
+            )
         if self.mode != "incremental":
             raise ValueError("sync.backfill is valid only with mode: incremental.")
         if self.incremental_strategy != "cursor":

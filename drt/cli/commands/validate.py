@@ -137,6 +137,43 @@ def _match_error_keys(errors: dict[str, Any], select: list[str]) -> set[str]:
     return {k for k in errors if any(_fnmatch_token(k, t) for t in select)}
 
 
+def _filter_validation_errors(
+    errors: dict[str, list[str]],
+    *,
+    unparseable_names: set[str],
+    parseable_invalid_names: set[str],
+    selected_names: set[str],
+    select: list[str] | None,
+    exclude: list[str] | None,
+    state_selector_active: bool,
+) -> dict[str, list[str]]:
+    """Filter errors without treating metadata-capable failures as files.
+
+    Hook/capability-invalid syncs still have a ``SyncConfig`` and therefore
+    follow the exact selector result. Files that never parsed can only follow
+    bare-name/glob selectors; state selection keeps those fail-closed because
+    no reliable fingerprint-to-sync-name mapping exists for them.
+    """
+    error_names = parseable_invalid_names & selected_names
+    if state_selector_active:
+        error_names.update(unparseable_names)
+    elif select:
+        error_names.update(_match_error_keys(errors, select) & unparseable_names)
+    else:
+        error_names.update(unparseable_names)
+    if "drt_project" in errors:
+        error_names.add("drt_project")
+    for token in exclude or ():
+        error_names = {
+            name
+            for name in error_names
+            if name == "drt_project"
+            or name not in unparseable_names
+            or not _fnmatch_token(name, token)
+        }
+    return {name: messages for name, messages in errors.items() if name in error_names}
+
+
 @app.command()
 def validate(
     select: list[str] = typer.Option(
@@ -196,12 +233,29 @@ def validate(
         if manifest_path is None
         else load_syncs_safe(Path("."), manifest_path=manifest_path)
     )
-    backfill_destination_errors = _reject_unsafe_backfill_destinations(result.syncs)
+    # A sync can pass SyncConfig validation, yielding reliable selector
+    # metadata, then fail dbt-contract resolution or model var() trial
+    # rendering. Keep those candidates selectable while excluding them from
+    # every operation that requires a fully valid sync.
+    candidates = result.selection_candidates
+    parseable_syncs = list(candidates if isinstance(candidates, list) else result.syncs)
+    candidate_names = {sync.name for sync in parseable_syncs}
+    unparseable_names = set(result.errors) - candidate_names
+    parseable_invalid_names = set(result.errors) & candidate_names
+    valid_syncs = list(result.syncs)
+    from drt.config.hooks import project_hook_validation_errors
+
+    hook_errors = project_hook_validation_errors(Path("."), valid_syncs)
+    invalid_names: set[str] = set()
+    if hook_errors:
+        invalid_names.update(set(hook_errors) - {"drt_project"})
+        result.errors.update(hook_errors)
+    backfill_destination_errors = _reject_unsafe_backfill_destinations(valid_syncs)
     if backfill_destination_errors:
-        result.syncs = [
-            sync for sync in result.syncs if sync.name not in backfill_destination_errors
-        ]
+        invalid_names.update(backfill_destination_errors)
         result.errors.update(backfill_destination_errors)
+    parseable_invalid_names.update(invalid_names)
+    result.syncs = [sync for sync in valid_syncs if sync.name not in invalid_names]
     secret_findings = find_hardcoded_secrets(Path("."))
     idempotency_findings = _find_ineffective_native_idempotency_keys(result.syncs)
 
@@ -214,10 +268,10 @@ def validate(
             if state is not None:
                 from drt.cli._state_selection import load_state_diff
 
-                state_diff = load_state_diff(state, result.syncs, Path("."))
-                selected = select_syncs(result.syncs, select, exclude, state_diff=state_diff)
+                state_diff = load_state_diff(state, parseable_syncs, Path("."))
+                selected = select_syncs(parseable_syncs, select, exclude, state_diff=state_diff)
             else:
-                selected = select_syncs(result.syncs, select, exclude)
+                selected = select_syncs(parseable_syncs, select, exclude)
         except SelectionError as e:
             error_keys: set[str] = set()
             if select:
@@ -227,29 +281,25 @@ def validate(
                 raise typer.Exit(1)
             selected = []
         selected_names = {s.name for s in selected}
-        if state is not None:
-            # A broken sync has no SyncConfig, so it was never in the
-            # `current_syncs` passed to load_state_diff() and can't be
-            # matched via state-diff membership; unlike tag:/destination:,
-            # error-dict keys are also file *stems*, a different identifier
-            # space than the fingerprint map's resolved sync names, so there
-            # is no safe way to reconcile "was this broken file part of the
-            # change" by name. Always keep every parse/validation error when
-            # a state: selector is active rather than risk silently dropping
-            # a changed-but-broken sync from a green `drt validate` run —
-            # a false positive here (an unrelated broken sync reported) is
-            # safe; a false negative (a changed broken sync going unreported)
-            # is exactly the failure mode state-aware CI must not have.
-            error_names = set(result.errors)
-        else:
-            error_names = _match_error_keys(result.errors, select) if select else set(result.errors)
-        for token in exclude or ():
-            error_names = {k for k in error_names if not _fnmatch_token(k, token)}
-        result.syncs = selected
-        result.errors = {k: v for k, v in result.errors.items() if k in error_names}
+        result.syncs = [sync for sync in result.syncs if sync.name in selected_names]
+        result.errors = _filter_validation_errors(
+            result.errors,
+            unparseable_names=unparseable_names,
+            parseable_invalid_names=parseable_invalid_names,
+            selected_names=selected_names,
+            select=select,
+            exclude=exclude,
+            state_selector_active=any(
+                token in {"state:modified", "state:new"} for token in select or ()
+            ),
+        )
         result.deprecations = {k: v for k, v in result.deprecations.items() if k in selected_names}
         result.warnings = {k: v for k, v in result.warnings.items() if k in selected_names}
-        secret_findings = [f for f in secret_findings if f.sync_name in selected_names]
+        secret_findings = [
+            f
+            for f in secret_findings
+            if f.sync_name in selected_names or f.sync_name == "drt_project"
+        ]
         idempotency_findings = [f for f in idempotency_findings if f.sync_name in selected_names]
         if not result.syncs and not result.errors:
             if is_state_only_select(select):
@@ -309,6 +359,18 @@ def validate(
                 }
             )
 
+        emitted_names = {entry["name"] for entry in results_json}
+        for name, findings in secret_warnings_by_sync.items():
+            if name not in emitted_names:
+                results_json.append(
+                    {
+                        "name": name,
+                        "valid": not strict,
+                        "warnings": [finding.to_dict() for finding in findings],
+                        **({"errors": [finding.message for finding in findings]} if strict else {}),
+                    }
+                )
+
         print(
             json.dumps(
                 {"results": results_json},
@@ -359,6 +421,14 @@ def validate(
 
     for name, errors in result.errors.items():
         print_validation_error(name, errors)
+
+    if not strict:
+        sync_names = {sync.name for sync in result.syncs}
+        for name, findings in secret_warnings_by_sync.items():
+            if name in sync_names:
+                continue
+            for finding in findings:
+                console.print(f"[yellow]WARNING[/yellow] {name}: {finding.message}")
 
     if strict:
         strict_warning_names = set(secret_warnings_by_sync) | set(result.warnings)

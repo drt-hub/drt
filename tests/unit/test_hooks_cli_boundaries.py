@@ -1,0 +1,105 @@
+"""`drt run` hook validation boundaries (ADR 0022 PR 1): selection and diagnostics."""
+
+from __future__ import annotations
+
+from pathlib import Path
+from unittest.mock import MagicMock, patch
+
+import pytest
+import yaml
+from typer.testing import CliRunner
+
+from drt.cli.main import app
+
+runner = CliRunner()
+
+
+def _sync(name: str, **extra: object) -> str:
+    return yaml.dump(
+        {
+            "name": name,
+            "model": "SELECT 1 AS id",
+            "destination": {"type": "rest_api", "url": "https://example.test"},
+            **extra,
+        }
+    )
+
+
+def _project(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, project_extra: dict, syncs: dict[str, str]
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "drt_project.yml").write_text(
+        yaml.dump({"name": "t", "version": "0.1", "profile": "default", **project_extra})
+    )
+    (tmp_path / "syncs").mkdir()
+    for filename, text in syncs.items():
+        (tmp_path / "syncs" / filename).write_text(text)
+
+
+def _invoke(*args: str):  # type: ignore[no-untyped-def]
+    profile = MagicMock(type="duckdb")
+    with patch("drt.config.credentials.load_profile", return_value=profile):
+        return runner.invoke(app, ["run", *args])
+
+
+def test_unselected_backfill_sync_does_not_block_project_hooks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    backfill = _sync(
+        "wide",
+        sync={
+            "mode": "incremental",
+            "cursor_field": "id",
+            "backfill": {"window": 10, "start": 0, "end": 100},
+        },
+    )
+    _project(
+        tmp_path,
+        monkeypatch,
+        {"on_run_start": [{"sql": "CALL begin('{{ run_id }}')"}]},
+        {"plain.yml": _sync("plain"), "wide.yml": backfill},
+    )
+
+    selected = " ".join(_invoke("--select", "plain", "--dry-run").output.split()).lower()
+    assert not ("hook" in selected and "backfill" in selected)
+
+    everything = _invoke("--dry-run")
+    flat = " ".join(everything.output.split()).lower()
+    assert everything.exit_code == 1
+    assert "hook" in flat and "backfill" in flat
+
+
+def test_invalid_hook_template_never_prints_expanded_sql_or_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOOK_LEAK_SECRET", "s3cr3t-value")
+    broken = _sync(
+        "plain",
+        sync={"hooks": {"pre_extract": [{"sql": "CALL use('${HOOK_LEAK_SECRET}') {{"}]}},
+    )
+    _project(tmp_path, monkeypatch, {}, {"plain.yml": broken})
+
+    result = _invoke("--dry-run")
+
+    assert result.exit_code == 1
+    assert "s3cr3t-value" not in result.output
+    assert "CALL use" not in result.output
+
+
+def test_invalid_project_hook_template_never_prints_expanded_sql_or_secret(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("HOOK_LEAK_SECRET", "s3cr3t-value")
+    _project(
+        tmp_path,
+        monkeypatch,
+        {"on_run_end": [{"sql": "CALL end('${HOOK_LEAK_SECRET}') {{"}]},
+        {"plain.yml": _sync("plain")},
+    )
+
+    result = _invoke("--dry-run")
+
+    assert result.exit_code != 0
+    assert "s3cr3t-value" not in result.output
+    assert "CALL end" not in result.output
