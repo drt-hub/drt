@@ -60,6 +60,7 @@ from drt.config.models import (
     SendGridDestinationConfig,
     SlackDestinationConfig,
     SnowflakeDestinationConfig,
+    SQLServerDestinationConfig,
     SQSDestinationConfig,
     StagedUploadDestinationConfig,
     TeamsDestinationConfig,
@@ -155,6 +156,9 @@ SAMPLES: dict[str, object] = {
     "postgres": PostgresDestinationConfig(
         type="postgres", host=f"{S}.corp", dbname="app", table="public.users", upsert_key=["id"]
     ),
+    "sqlserver": SQLServerDestinationConfig(
+        type="sqlserver", host=f"{S}.corp", database="app", table="dbo.users", upsert_key=["id"]
+    ),
     "rest_api": RestApiDestinationConfig(type="rest_api", url=f"https://{S}.corp/api"),
     "s3": S3DestinationConfig(type="s3", bucket=f"{S}-datalake", prefix="crm/"),
     "salesforce_bulk": SalesforceBulkDestinationConfig(
@@ -245,6 +249,7 @@ EXPECTED_SAFE: dict[str, str] = {
     "sendgrid": "sendgrid (…@corp.example)",  # local part masked, org domain kept
     "slack": "slack (webhook)",
     "snowflake": "snowflake (DB.PUBLIC.USERS)",
+    "sqlserver": "sqlserver (dbo.users)",
     "staged_upload": "staged_upload",
     "teams": "teams (webhook)",
     "twilio": "twilio (+81…)",  # country-code prefix only

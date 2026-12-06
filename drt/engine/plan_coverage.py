@@ -76,6 +76,9 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     ),
     "snowflake": _SQL_READ,
     "databricks": _SQL_READ,
+    "sqlserver": PlanCoverage(
+        "available", "Managed-table CREATE/ALTER statements are previewed without execution."
+    ),
     "clickhouse": _SQL_READ,
     "bigquery": PlanCoverage(
         "partial",

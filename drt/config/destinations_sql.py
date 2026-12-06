@@ -274,6 +274,62 @@ class MySQLDestinationConfig(BaseSqlDestinationConfig):
         return self
 
 
+class SQLServerDestinationConfig(DescribableConfig):
+    """SQL Server destination using the repository's ``pymssql`` stack."""
+
+    _detail_is_public = True
+
+    type: Literal["sqlserver"]
+    host: str | None = None
+    host_env: str | None = None
+    port: int = 1433
+    database: str | None = None
+    database_env: str | None = None
+    user: str | None = None
+    user_env: str | None = None
+    password: str | None = None
+    password_env: str | None = None
+    schema_: str = Field(default="dbo", alias="schema")
+    table: str
+    mode: Literal["insert", "merge"] = "insert"
+    upsert_key: list[str] | None = None
+    manage_table: StrictBool = False
+    on_schema_change: Literal["fail", "ignore", "append_new_columns"] = "fail"
+    introspect_schema: bool = True
+    json_columns: list[str] | None = None
+
+    @model_validator(mode="after")
+    def _check_connection(self) -> SQLServerDestinationConfig:
+        if not self.host and not self.host_env:
+            raise ValueError("Either host or host_env is required.")
+        if not self.database and not self.database_env:
+            raise ValueError("Either database or database_env is required.")
+        if not self.schema_:
+            raise ValueError("SQL Server destination.schema must not be empty.")
+        parts = self.table.split(".")
+        if len(parts) > 2 or any(not part for part in parts):
+            raise ValueError(
+                "SQL Server destination.table must be a one- or two-part name; "
+                "three- and four-part names are not supported."
+            )
+        if self.mode == "merge" and not self.upsert_key:
+            raise ValueError("SQL Server destination.mode=merge requires upsert_key.")
+        if self.upsert_key is not None:
+            if any(not column for column in self.upsert_key):
+                raise ValueError(
+                    "SQL Server destination.upsert_key must contain non-empty columns."
+                )
+            if len(set(self.upsert_key)) != len(self.upsert_key):
+                raise ValueError("SQL Server destination.upsert_key must not contain duplicates.")
+        return self
+
+    def _describe_detail(self) -> str:
+        schema, table = (
+            self.table.rsplit(".", 1) if "." in self.table else (self.schema_, self.table)
+        )
+        return f"{schema}.{table}"
+
+
 class ClickHouseDestinationConfig(BaseSqlDestinationConfig):
     type: Literal["clickhouse"]
     port: int = 8123  # ClickHouse HTTP interface; use 8443 for HTTPS

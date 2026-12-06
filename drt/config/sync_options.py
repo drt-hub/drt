@@ -72,6 +72,7 @@ from drt.config.destinations_sql import (
     MySQLDestinationConfig,
     PostgresDestinationConfig,
     SnowflakeDestinationConfig,
+    SQLServerDestinationConfig,
 )
 from drt.config.destinations_storage import (
     AzureBlobDestinationConfig,
@@ -1189,6 +1190,7 @@ DestinationConfig = Annotated[
     | Annotated[GoogleSheetsDestinationConfig, Tag("google_sheets")]
     | Annotated[PostgresDestinationConfig, Tag("postgres")]
     | Annotated[MySQLDestinationConfig, Tag("mysql")]
+    | Annotated[SQLServerDestinationConfig, Tag("sqlserver")]
     | Annotated[TeamsDestinationConfig, Tag("teams")]
     | Annotated[JiraDestinationConfig, Tag("jira")]
     | Annotated[ClickHouseDestinationConfig, Tag("clickhouse")]
@@ -1351,10 +1353,11 @@ class SyncConfig(BaseModel):
             return value
         reserved = sorted({"manage_table", "on_schema_change"} & destination.keys())
         destination_type = destination.get("type")
-        if reserved and destination_type not in {"postgres", "mysql"}:
+        if reserved and destination_type not in {"postgres", "mysql", "sqlserver"}:
             keys = ", ".join(reserved)
             raise ValueError(
                 f"destination key(s) {keys} are supported only for postgres and mysql "
+                "(and sqlserver) "
                 "in the first managed-tables release; remove them for destination "
                 f"type {destination_type!r}."
             )

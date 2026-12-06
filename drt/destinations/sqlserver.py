@@ -1,0 +1,661 @@
+"""SQL Server destination using ``pymssql``.
+
+The keyed write path is deliberately ``UPDATE`` then ``INSERT`` inside one
+transaction.  SQL Server ``MERGE`` is not used: its concurrency and duplicate
+source-row semantics are a poor fit for drt's row attribution and retry
+contract (ADR 0027).
+
+Requires: ``pip install drt-core[sqlserver]``
+"""
+
+from __future__ import annotations
+
+import json
+from typing import Any
+
+from drt.config.credentials import resolve_env
+from drt.config.models import DestinationConfig, SQLServerDestinationConfig, SyncOptions
+from drt.destinations._serializer import serialize_complex_value
+from drt.destinations.base import SyncResult
+from drt.destinations.sql_base import (
+    _ROW_SAVEPOINT,
+    BaseSqlDestination,
+    DestinationTableColumn,
+    _sql_type_family,
+)
+from drt.destinations.sql_utils import bracket_quote_ident, bracket_quote_ident_part
+
+_PARAMETER_BUDGET = 2000
+
+
+def _split_table(table: str, schema: str) -> tuple[str, str]:
+    parts = table.split(".")
+    if len(parts) == 1:
+        return schema, parts[0]
+    if len(parts) == 2 and all(parts):
+        return parts[0], parts[1]
+    raise ValueError(
+        "SQL Server destination.table must be a one- or two-part name; "
+        "three- and four-part names are not supported."
+    )
+
+
+def _serialize_value(
+    value: Any,
+    column: str | None = None,
+    json_columns: list[str] | None = None,
+    schema: dict[str, str] | None = None,
+) -> Any:
+    """Use a deterministic text representation for SQL Server JSON values."""
+    return serialize_complex_value(
+        value,
+        column,
+        json_columns,
+        dict_encoder=lambda item: json.dumps(
+            item, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ),
+        list_encoder=lambda item: json.dumps(
+            item, ensure_ascii=False, sort_keys=True, separators=(",", ":")
+        ),
+        schema=schema,
+    )
+
+
+def _serialize_config_value(
+    value: Any,
+    column: str,
+    config: SQLServerDestinationConfig,
+    schema: dict[str, str] | None,
+) -> Any:
+    """Serialize a value using SQL Server's JSON allowlist/introspection rules."""
+    return _serialize_value(value, column, config.json_columns, schema)
+
+
+class SQLServerDestination(BaseSqlDestination):
+    """Insert or keyed-upsert records into a schema-qualified SQL Server table."""
+
+    PARAMETER_BUDGET = _PARAMETER_BUDGET
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._managed_generated_columns: set[str] = set()
+
+    def reset_write_state(
+        self,
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> None:
+        super().reset_write_state(config, sync_options)
+        self._managed_generated_columns.clear()
+
+    def supported_modes(self) -> frozenset[str]:
+        """SQL Server has a conservative transactional delete/mirror path."""
+        return frozenset({"replace", "mirror"})
+
+    def get_table_name(self, config: DestinationConfig) -> str:
+        assert isinstance(config, SQLServerDestinationConfig)
+        return self._table_name(config)
+
+    def execute_test_query(self, config: DestinationConfig, query: str) -> int:
+        assert isinstance(config, SQLServerDestinationConfig)
+        conn = self._connect(config)
+        try:
+            cur = conn.cursor()
+            cur.execute(query)
+            row = cur.fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            conn.close()
+
+    def get_row_count(self, config: DestinationConfig) -> int:
+        assert isinstance(config, SQLServerDestinationConfig)
+        conn = self._connect(config)
+        try:
+            cur = conn.cursor()
+            cur.execute(f"SELECT COUNT(*) FROM {self._table_ident(config)}")
+            row = cur.fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            conn.close()
+
+    def load(
+        self,
+        records: list[dict[str, Any]],
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult:
+        assert isinstance(config, SQLServerDestinationConfig)
+        if config.mode == "merge" or sync_options.mode == "mirror":
+            assert config.upsert_key
+            seen: set[tuple[Any, ...]] = set()
+            for index, record in enumerate(records):
+                key = tuple(record.get(column) for column in config.upsert_key)
+                if any(value is None for value in key):
+                    raise ValueError(
+                        f"SQL Server upsert_key values must be non-NULL (record {index})."
+                    )
+                if key in seen:
+                    raise ValueError(
+                        f"SQL Server upsert_key values must be unique within a batch "
+                        f"(duplicate at record {index})."
+                    )
+                seen.add(key)
+        return super().load(records, config, sync_options)
+
+    @staticmethod
+    def _table_name(config: SQLServerDestinationConfig) -> str:
+        schema, table = _split_table(config.table, config.schema_)
+        return f"{schema}.{table}"
+
+    @classmethod
+    def _table_ident(cls, config: SQLServerDestinationConfig) -> str:
+        return bracket_quote_ident(cls._table_name(config))
+
+    @staticmethod
+    def _rows_per_statement(parameters_per_row: int) -> int:
+        if parameters_per_row <= 0:
+            raise ValueError("parameters_per_row must be positive")
+        return max(1, _PARAMETER_BUDGET // parameters_per_row)
+
+    @staticmethod
+    def _build_insert_sql(table: str, columns: list[str]) -> str:
+        if not columns:
+            raise ValueError("SQL Server cannot insert a record with no columns.")
+        quoted = ", ".join(bracket_quote_ident_part(column) for column in columns)
+        placeholders = ", ".join(["%s"] * len(columns))
+        return f"INSERT INTO {bracket_quote_ident(table)} ({quoted}) VALUES ({placeholders})"
+
+    @staticmethod
+    def _build_update_sql(table: str, update_columns: list[str], upsert_key: list[str]) -> str:
+        if not upsert_key:
+            raise ValueError("SQL Server keyed writes require upsert_key.")
+        target = bracket_quote_ident(table)
+        if update_columns:
+            assignments = ", ".join(
+                f"{bracket_quote_ident_part(column)} = %s" for column in update_columns
+            )
+        else:
+            # A key-only merge still needs the update leg to make the
+            # missing-row decision under the same key-range lock.
+            key = bracket_quote_ident_part(upsert_key[0])
+            assignments = f"{key} = {key}"
+        predicate = " AND ".join(
+            f"{bracket_quote_ident_part(column)} = %s" for column in upsert_key
+        )
+        return f"UPDATE {target} WITH (UPDLOCK, HOLDLOCK) SET {assignments} WHERE {predicate}"
+
+    def _dialect_connect(self, config: Any, query_tags: dict[str, str] | None = None) -> Any:
+        del query_tags
+        assert isinstance(config, SQLServerDestinationConfig)
+        return self._connect(config)
+
+    def _qualify_ident(self, name: str) -> str:
+        return bracket_quote_ident(name)
+
+    def _mirror_table_ident(self, config: Any) -> str:
+        assert isinstance(config, SQLServerDestinationConfig)
+        return self._table_name(config)
+
+    @staticmethod
+    def _connect(config: SQLServerDestinationConfig) -> Any:
+        host = resolve_env(config.host, config.host_env)
+        database = resolve_env(config.database, config.database_env)
+        user = resolve_env(config.user, config.user_env) or ""
+        password = resolve_env(config.password, config.password_env) or ""
+        if not host:
+            raise ValueError("SQL Server destination: host could not be resolved.")
+        if not database:
+            raise ValueError("SQL Server destination: database could not be resolved.")
+        try:
+            import pymssql  # type: ignore[import-untyped]
+        except ImportError as exc:
+            raise ImportError(
+                "SQL Server support requires: pip install drt-core[sqlserver]"
+            ) from exc
+        return pymssql.connect(
+            server=host,
+            port=str(config.port),
+            user=user,
+            password=password,
+            database=database,
+        )
+
+    def _load_upsert(
+        self,
+        conn: Any,
+        cur: Any,
+        records: list[dict[str, Any]],
+        columns: list[str],
+        config: SQLServerDestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult:
+        del columns
+        schema = self._resolve_schema(config)
+        result = SyncResult()
+        offset = 0
+        for run_columns, run_records in self._contiguous_signature_runs(records):
+            if config.mode == "insert" and sync_options.mode != "mirror":
+                completed = self._write_rows(
+                    conn,
+                    cur,
+                    run_records,
+                    run_columns,
+                    self._build_insert_sql(self._table_name(config), run_columns),
+                    run_columns,
+                    sync_options,
+                    result,
+                    base_index=offset,
+                    schema=schema,
+                    config=config,
+                    batch_records=records,
+                )
+                if not completed:
+                    return result
+            else:
+                assert config.upsert_key
+                missing = [key for key in config.upsert_key if key not in run_columns]
+                if missing:
+                    raise ValueError(f"upsert_key columns missing from the model output: {missing}")
+                completed = self._write_merge_rows(
+                    conn,
+                    cur,
+                    run_records,
+                    run_columns,
+                    config,
+                    sync_options,
+                    result,
+                    offset,
+                    schema,
+                    records,
+                )
+                if not completed:
+                    return result
+            offset += len(run_records)
+        try:
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            finally:
+                raise
+        return result
+
+    def _finalize_mirror(
+        self,
+        config: Any,
+        sync_options: SyncOptions,
+    ) -> SyncResult | None:
+        strategy = (
+            sync_options.mirror.strategy if sync_options.mirror is not None else "destination"
+        )
+        if strategy in {"tracked", "diff"}:
+            raise ValueError(
+                f"SQL Server destination does not support mirror.strategy: {strategy}."
+            )
+        return super()._finalize_mirror(config, sync_options)
+
+    def _write_rows(
+        self,
+        conn: Any,
+        cur: Any,
+        records: list[dict[str, Any]],
+        columns: list[str],
+        statement: str,
+        value_columns: list[str],
+        sync_options: SyncOptions,
+        result: SyncResult,
+        base_index: int,
+        *,
+        schema: dict[str, str] | None,
+        config: SQLServerDestinationConfig,
+        batch_records: list[dict[str, Any]],
+    ) -> bool:
+        use_savepoint = sync_options.on_error == "skip"
+        for index, record in enumerate(records):
+            try:
+                if use_savepoint:
+                    cur.execute(f"SAVEPOINT {_ROW_SAVEPOINT}")
+                values = [
+                    _serialize_config_value(record[column], column, config, schema)
+                    for column in value_columns
+                ]
+                cur.execute(statement, values)
+                if use_savepoint:
+                    cur.execute(f"RELEASE SAVEPOINT {_ROW_SAVEPOINT}")
+                result.success += 1
+            except Exception as exc:
+                if sync_options.on_error != "skip":
+                    self._record_row_error(result, base_index + index, record, exc)
+                    conn.rollback()
+                    self._mark_batch_aborted(result, batch_records, base_index + index)
+                    return False
+                self._record_row_error(result, base_index + index, record, exc)
+                if not self._recover_row_savepoint(conn, cur):
+                    self._mark_batch_aborted(result, batch_records, base_index + index)
+                    return False
+        return True
+
+    def _write_merge_rows(
+        self,
+        conn: Any,
+        cur: Any,
+        records: list[dict[str, Any]],
+        columns: list[str],
+        config: SQLServerDestinationConfig,
+        sync_options: SyncOptions,
+        result: SyncResult,
+        base_index: int,
+        schema: dict[str, str] | None,
+        batch_records: list[dict[str, Any]],
+    ) -> bool:
+        assert config.upsert_key
+        update_columns = [column for column in columns if column not in config.upsert_key]
+        update_sql = self._build_update_sql(
+            self._table_name(config), update_columns, config.upsert_key
+        )
+        insert_sql = self._build_insert_sql(self._table_name(config), columns)
+        use_savepoint = sync_options.on_error == "skip"
+        for index, record in enumerate(records):
+            try:
+                key_values = [
+                    _serialize_config_value(record[column], column, config, schema)
+                    for column in config.upsert_key
+                ]
+                if use_savepoint:
+                    cur.execute(f"SAVEPOINT {_ROW_SAVEPOINT}")
+                update_values = [
+                    _serialize_config_value(record[column], column, config, schema)
+                    for column in update_columns
+                ]
+                cur.execute(update_sql, update_values + key_values)
+                rowcount = getattr(cur, "rowcount", 0)
+                updated = (
+                    isinstance(rowcount, int) and not isinstance(rowcount, bool) and rowcount > 0
+                )
+                if not updated:
+                    cur.execute(
+                        insert_sql,
+                        [
+                            _serialize_config_value(record[column], column, config, schema)
+                            for column in columns
+                        ],
+                    )
+                if use_savepoint:
+                    cur.execute(f"RELEASE SAVEPOINT {_ROW_SAVEPOINT}")
+                result.success += 1
+            except Exception as exc:
+                if sync_options.on_error != "skip":
+                    self._record_row_error(result, base_index + index, record, exc)
+                    conn.rollback()
+                    self._mark_batch_aborted(result, batch_records, base_index + index)
+                    return False
+                self._record_row_error(result, base_index + index, record, exc)
+                if not self._recover_row_savepoint(conn, cur):
+                    self._mark_batch_aborted(result, batch_records, base_index + index)
+                    return False
+        return True
+
+    def _load_replace(
+        self,
+        conn: Any,
+        cur: Any,
+        records: list[dict[str, Any]],
+        columns: list[str],
+        table: str,
+        sync_options: SyncOptions,
+        config: SQLServerDestinationConfig,
+    ) -> SyncResult:
+        del table
+        cur.execute(f"DELETE FROM {self._table_ident(config)}")
+        return self._load_insert_records(conn, cur, records, columns, config, sync_options)
+
+    def _load_insert_records(
+        self,
+        conn: Any,
+        cur: Any,
+        records: list[dict[str, Any]],
+        columns: list[str],
+        config: SQLServerDestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult:
+        result = SyncResult()
+        schema = self._resolve_schema(config)
+        offset = 0
+        for run_columns, run_records in self._contiguous_signature_runs(records):
+            completed = self._write_rows(
+                conn,
+                cur,
+                run_records,
+                run_columns,
+                self._build_insert_sql(self._table_name(config), run_columns),
+                run_columns,
+                sync_options,
+                result,
+                offset,
+                schema=schema,
+                config=config,
+                batch_records=records,
+            )
+            if not completed:
+                return result
+            offset += len(run_records)
+        try:
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            finally:
+                raise
+        return result
+
+    def _load_replace_swap(self, *args: Any, **kwargs: Any) -> SyncResult:
+        raise ValueError("SQL Server destination does not support replace_strategy: swap.")
+
+    def _shadow_name(self, table: str) -> str:
+        raise ValueError("SQL Server destination does not support replace_strategy: swap.")
+
+    def _build_mirror_delete(
+        self,
+        table: str,
+        upsert_cols: list[str],
+        keys: list[tuple[Any, ...]],
+        scope_cols: list[str] | None = None,
+        scopes: list[tuple[Any, ...]] | None = None,
+        negate: bool = True,
+    ) -> tuple[str, list[Any]]:
+        if not keys:
+            raise ValueError("SQL Server mirror delete requires at least one source key.")
+        scope_parameter_count = len(scopes or []) * len(scope_cols or [])
+        if len(keys) * len(upsert_cols) + scope_parameter_count > _PARAMETER_BUDGET:
+            raise ValueError(
+                "SQL Server mirror delete exceeds the conservative 2000-parameter budget; "
+                "use a smaller source batch or a future staging implementation."
+            )
+        table_q = bracket_quote_ident(table)
+        key_alias = ", ".join(bracket_quote_ident_part(column) for column in upsert_cols)
+        key_rows = ", ".join("(" + ", ".join(["%s"] * len(upsert_cols)) + ")" for _ in keys)
+        comparison = " AND ".join(
+            f"source.{bracket_quote_ident_part(column)} = target.{bracket_quote_ident_part(column)}"
+            for column in upsert_cols
+        )
+        clauses: list[str] = []
+        params: list[Any] = []
+        if scope_cols and scopes:
+            scope_rows = ", ".join("(" + ", ".join(["%s"] * len(scope_cols)) + ")" for _ in scopes)
+            scope_alias = ", ".join(bracket_quote_ident_part(column) for column in scope_cols)
+            scope_match = " AND ".join(
+                f"scope.{bracket_quote_ident_part(column)} = "
+                f"target.{bracket_quote_ident_part(column)}"
+                for column in scope_cols
+            )
+            clauses.append(
+                f"EXISTS (SELECT 1 FROM (VALUES {scope_rows}) AS scope ({scope_alias}) "
+                f"WHERE {scope_match})"
+            )
+            params.extend(value for scope in scopes for value in scope)
+        key_exists = (
+            f"EXISTS (SELECT 1 FROM (VALUES {key_rows}) AS source ({key_alias}) WHERE {comparison})"
+        )
+        clauses.append(key_exists if not negate else f"NOT {key_exists}")
+        params.extend(value for key in keys for value in key)
+        return f"DELETE target FROM {table_q} AS target WHERE " + " AND ".join(clauses), params
+
+    def _build_mirror_count(
+        self,
+        table: str,
+        upsert_cols: list[str],
+        keys: list[tuple[Any, ...]],
+        scope_cols: list[str] | None = None,
+        scopes: list[tuple[Any, ...]] | None = None,
+        negate: bool = True,
+        *,
+        baseline: bool = False,
+    ) -> tuple[str, list[Any]]:
+        del baseline
+        statement, params = self._build_mirror_delete(
+            table, upsert_cols, keys, scope_cols, scopes, negate
+        )
+        return statement.replace("DELETE target FROM", "SELECT COUNT(*) FROM", 1), params
+
+    def _build_table_count(self, table: str) -> str:
+        return f"SELECT COUNT(*) FROM {bracket_quote_ident(table)}"
+
+    def _supports_runtime_delete_guards(self) -> bool:
+        return True
+
+    def _managed_describe_table(
+        self, cur: Any, config: SQLServerDestinationConfig
+    ) -> list[DestinationTableColumn]:
+        schema, table = _split_table(config.table, config.schema_)
+        cur.execute(
+            "SELECT c.column_name, c.data_type, c.is_nullable, c.column_default, "
+            "COLUMNPROPERTY(OBJECT_ID(c.table_schema + '.' + c.table_name), "
+            "c.column_name, 'IsIdentity'), "
+            "COLUMNPROPERTY(OBJECT_ID(c.table_schema + '.' + c.table_name), "
+            "c.column_name, 'IsComputed') "
+            "FROM INFORMATION_SCHEMA.COLUMNS AS c WHERE c.table_schema = %s "
+            "AND c.table_name = %s ORDER BY c.ordinal_position",
+            [schema, table],
+        )
+        result: list[DestinationTableColumn] = []
+        generated_columns: set[str] = set()
+        for row in cur.fetchall():
+            data_type = str(row[1]).lower()
+            generated = bool(row[4]) or bool(row[5]) or data_type in {"timestamp", "rowversion"}
+            if generated:
+                generated_columns.add(str(row[0]).casefold())
+            result.append(
+                DestinationTableColumn(
+                    name=str(row[0]),
+                    data_type=str(row[1]),
+                    nullable=str(row[2]).upper() == "YES",
+                    has_default=row[3] is not None or generated,
+                )
+            )
+        self._managed_generated_columns = generated_columns
+        return result
+
+    def _filter_managed_columns(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        records = super()._filter_managed_columns(records)
+        if not self._managed_generated_columns:
+            return records
+        return [
+            {
+                key: value
+                for key, value in record.items()
+                if key.casefold() not in self._managed_generated_columns
+            }
+            for record in records
+        ]
+
+    def _managed_validate_upsert_constraint(
+        self, cur: Any, config: SQLServerDestinationConfig, upsert_keys: list[str]
+    ) -> None:
+        if not upsert_keys:
+            return
+        schema, table = _split_table(config.table, config.schema_)
+        cur.execute(
+            "SELECT kc.name, col.name, ic.key_ordinal, col.is_nullable, ty.name "
+            "FROM sys.key_constraints AS kc "
+            "JOIN sys.tables AS t ON t.object_id = kc.parent_object_id "
+            "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+            "JOIN sys.index_columns AS ic ON ic.object_id = t.object_id "
+            "AND ic.index_id = kc.unique_index_id "
+            "JOIN sys.columns AS col ON col.object_id = t.object_id "
+            "AND col.column_id = ic.column_id "
+            "JOIN sys.types AS ty ON ty.user_type_id = col.user_type_id "
+            "WHERE s.name = %s AND t.name = %s ORDER BY kc.name, ic.key_ordinal",
+            [schema, table],
+        )
+        indexes: dict[str, list[str]] = {}
+        for row in cur.fetchall():
+            indexes.setdefault(str(row[0]), []).append(str(row[1]))
+        wanted = {key.casefold() for key in upsert_keys}
+        if not any(
+            {column.casefold() for column in values} == wanted for values in indexes.values()
+        ):
+            raise ValueError(
+                f"Destination table {self._table_name(config)!r} must have a full PRIMARY KEY "
+                f"or UNIQUE constraint exactly covering destination.upsert_key {upsert_keys}."
+            )
+
+    @staticmethod
+    def _managed_normalize_identifier(identifier: str) -> str:
+        return identifier.casefold()
+
+    @staticmethod
+    def _managed_sqlserver_type(source_type: str | None, *, key: bool = False) -> str:
+        family = _sql_type_family(source_type or "")
+        if key and family == "text":
+            return "nvarchar(450)"
+        return {
+            "integer": "bigint",
+            "number": "decimal(38, 18)",
+            "boolean": "bit",
+            "timestamp": "datetime2(7)",
+            "date": "date",
+            "json": "nvarchar(max)",
+            "binary": "varbinary(max)",
+            "array": "nvarchar(max)",
+            "text": "nvarchar(max)",
+        }.get(family, "nvarchar(450)" if key else "nvarchar(max)")
+
+    def _managed_build_create_table(
+        self,
+        config: SQLServerDestinationConfig,
+        columns: list[str],
+        source_types: dict[str, str],
+        upsert_keys: list[str],
+    ) -> str:
+        key_names = {key.casefold() for key in upsert_keys}
+        definitions: list[str] = []
+        for column in columns:
+            data_type = self._managed_sqlserver_type(
+                source_types.get(column), key=column.casefold() in key_names
+            )
+            nullability = " NOT NULL" if column.casefold() in key_names else " NULL"
+            definitions.append(f"{bracket_quote_ident_part(column)} {data_type}{nullability}")
+        if upsert_keys:
+            keys = ", ".join(bracket_quote_ident_part(key) for key in upsert_keys)
+            definitions.append(f"PRIMARY KEY ({keys})")
+        return f"CREATE TABLE {self._table_ident(config)} ({', '.join(definitions)})"
+
+    def _managed_build_add_column(
+        self, config: SQLServerDestinationConfig, column: str, source_type: str | None
+    ) -> str:
+        return (
+            f"ALTER TABLE {self._table_ident(config)} ADD "
+            f"{bracket_quote_ident_part(column)} {self._managed_sqlserver_type(source_type)} NULL"
+        )
+
+    def _build_swap_delete_count(self, table: str, shadow: str, upsert_cols: list[str]) -> Any:
+        raise ValueError("SQL Server destination does not support replace_strategy: swap.")
+
+    def _complete_swap(self, *args: Any, **kwargs: Any) -> None:
+        raise ValueError("SQL Server destination does not support replace_strategy: swap.")
+
+    def _lock_swap_tables(self, *args: Any, **kwargs: Any) -> None:
+        raise ValueError("SQL Server destination does not support replace_strategy: swap.")
+
+    def _build_drop_table(self, table: str) -> str:
+        raise ValueError(f"SQL Server destination does not support swap cleanup for {table!r}.")

@@ -76,6 +76,7 @@ from drt.config.destinations_sql import (
     MySQLDestinationConfig,
     PostgresDestinationConfig,
     SnowflakeDestinationConfig,
+    SQLServerDestinationConfig,
 )
 from drt.config.destinations_storage import (
     AzureBlobDestinationConfig,
@@ -178,6 +179,7 @@ __all__ = [
     "ParquetDestinationConfig",
     "PipedriveDestinationConfig",
     "PostgresDestinationConfig",
+    "SQLServerDestinationConfig",
     "ProjectConfig",
     "QueryTaggingConfig",
     "RateLimitConfig",

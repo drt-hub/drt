@@ -68,6 +68,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **SQL Server destination** ([ADR 0027](docs/adr/0027-sql-server-destination.md)): adds a
+  `pymssql` destination with SQL-auth fields, bracket-quoted schema-qualified targets,
+  append-only inserts, and transaction-scoped `UPDATE`-then-`INSERT` keyed writes. The
+  implementation uses a conservative 2000-parameter budget, savepoint row recovery,
+  managed-table hooks, read-only query support, and no guessed TLS/ODBC/Azure-auth surface;
+  SQL Server `MERGE`, swap replacement, destination hooks, and windowed backfill remain
+  explicitly unsupported until verified. No cloud smoke test is included.
+
 ## [1.4.0] - 2026-12-04
 
 **Safe retries and backfill.** This release makes replays and long backfills safe. If you run drt against SaaS APIs, message queues or webhooks, read the ⚠️ behaviour changes under *Changed* before upgrading: a create whose response was lost is now reported as delivery-unknown instead of being sent a second time. Windowed backfill is verified against real BigQuery, Snowflake and Databricks, and the Kafka destination and Salesforce Bulk `match_policy` land.

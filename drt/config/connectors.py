@@ -61,6 +61,7 @@ DESTINATIONS = [
     ("sendgrid", "SendGrid"),
     ("slack", "Slack"),
     ("snowflake", "Snowflake"),
+    ("sqlserver", "SQL Server"),
     ("sqs", "Amazon SQS"),
     ("staged_upload", "Staged Upload"),
     ("teams", "Microsoft Teams"),

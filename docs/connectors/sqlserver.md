@@ -1,4 +1,48 @@
-# SQL Server Source
+# SQL Server
+
+SQL Server is available as both a source and a destination. The destination uses
+the existing `pymssql` extra and SQL authentication only; Azure AD, managed
+identity, ODBC/DSN, and drt-level TLS flags are not claimed.
+
+## Destination
+
+```yaml
+destination:
+  type: sqlserver
+  host_env: SQLSERVER_HOST
+  port: 1433
+  database_env: SQLSERVER_DATABASE
+  user_env: SQLSERVER_USER
+  password_env: SQLSERVER_PASSWORD
+  schema: dbo
+  table: activation.users
+  mode: merge                 # insert | merge
+  upsert_key: [user_id]       # required for merge
+```
+
+`table` is a one- or two-part database-local name. Unqualified names use
+`schema` (default `dbo`); three- and four-part names are rejected. Identifiers
+are bracket-quoted and values are parameterized.
+
+`mode: merge` performs a transaction-scoped `UPDATE` with `UPDLOCK, HOLDLOCK`
+followed by `INSERT` only when no row was updated. `MERGE` is intentionally not
+used. Duplicate or NULL keyed records are rejected before the first write.
+`mode: insert` is append-only and does not imply idempotency.
+
+Replace and destination-strategy mirror modes use transactional SQL Server
+operations. `replace_strategy: swap`, tracked/diff mirror strategies, custom
+destination hooks, and windowed backfill are not supported in this first
+release. Managed tables are opt-in with `manage_table: true`; drt only creates
+missing tables and nullable new columns, and never alters existing constraints,
+types, generated columns, or identity behavior.
+
+The connector reserves a conservative 2,000 bound-value budget. Complex Python
+dict/list values are encoded as canonical JSON text (`nvarchar(max)` for managed
+tables); SQL Server has no native JSON type claim here.
+
+Requires: `pip install drt-core[sqlserver]`.
+
+## Source
 
 > Read from a Microsoft SQL Server database as a drt sync **source** (via
 > `pymssql`).

@@ -13,6 +13,7 @@
 | `mysql` | Managed-table CREATE/ALTER statements are previewed without execution. |
 | `postgres` | Managed-table CREATE/ALTER statements are previewed without execution. |
 | `snowflake` | True keyed target diff. |
+| `sqlserver` | Managed-table CREATE/ALTER statements are previewed without execution. |
 
 ## Partly planned
 
