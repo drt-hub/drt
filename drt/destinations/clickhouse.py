@@ -171,13 +171,6 @@ class ClickHouseDestination:
             if not unseen:
                 return TablePreparation(self._managed_filter_columns(records))
 
-        missing_keys = [key for key in active_upsert_keys if key not in source_by_name]
-        if missing_keys:
-            raise ValueError(
-                f"destination.upsert_key column(s) {missing_keys} are absent from the "
-                "source batch; refusing schema reconciliation before any DDL or write."
-            )
-
         table_q = self._quote_ident(config.table)
         client = self._connect(config)
         ddl: list[str] = []
@@ -629,8 +622,6 @@ class ClickHouseDestination:
             if not value.is_finite():
                 return "String"
             exponent = value.as_tuple().exponent
-            if not isinstance(exponent, int):
-                return "String"
             scale = max(-exponent, 0)
             integer_digits = max(value.adjusted() + 1, 1) if value else 1
             max_scale = max(max_scale, scale)

@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import textwrap
+from datetime import date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
@@ -14,6 +15,14 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from drt.config.models import ClickHouseDestinationConfig, SyncOptions
+from drt.config.sync_options import (
+    BackfillConfig,
+    ConditionThreshold,
+    SyncConfig,
+    WatermarkConfig,
+    _find_backfill_like_unknown_key,
+)
+from drt.destinations.base import TablePreparation
 from drt.destinations.clickhouse import ClickHouseDestination
 
 
@@ -519,3 +528,538 @@ def test_append_alters_an_existing_replace_shadow_too() -> None:
     assert len(preparation.ddl) == 2
     assert [call.args[0] for call in client.command.call_args_list] == preparation.ddl
     assert preparation.ddl[1].startswith("ALTER TABLE `analytics`.`scores__drt_swap` ADD COLUMN")
+
+
+@pytest.mark.parametrize(
+    ("change", "expected_ddl", "expected_warning"),
+    [
+        ("fail", [], "new column"),
+        ("ignore", [], "Ignoring"),
+        (
+            "append_new_columns",
+            ["ALTER TABLE `analytics`.`scores` ADD COLUMN IF NOT EXISTS `note` Nullable(String)"],
+            "",
+        ),
+    ],
+)
+def test_dry_run_missing_table_reconciles_later_columns(
+    change: str, expected_ddl: list[str], expected_warning: str
+) -> None:
+    """A planned CREATE is virtual; a later batch still follows schema policy."""
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.return_value = _result([(0,)])
+    options = SyncOptions()
+    options._source_column_types = {"id": "integer", "note": "string"}
+    config = _config(manage_table=True, on_schema_change=change)
+
+    with patch.object(destination, "_connect", return_value=client):
+        destination.prepare_table([{"id": 1}], config, options, dry_run=True)
+        if change == "fail":
+            with pytest.raises(ValueError, match=expected_warning):
+                destination.prepare_table([{"id": 1, "note": "x"}], config, options, dry_run=True)
+        else:
+            preparation = destination.prepare_table(
+                [{"id": 1, "note": "x"}], config, options, dry_run=True
+            )
+
+    if change == "fail":
+        assert options._managed_new_columns == {"note"}
+    else:
+        assert preparation.ddl == expected_ddl
+        if expected_warning:
+            assert expected_warning in preparation.warnings[0]
+        else:
+            assert preparation.warnings == []
+        assert (
+            preparation.records == [{"id": 1}] if change == "ignore" else [{"id": 1, "note": "x"}]
+        )
+
+
+def test_managed_reconciliation_reuses_checked_schema_and_rejects_missing_key() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.return_value = _result([(0,)])
+    config = _config(manage_table=True)
+    options = SyncOptions()
+    options._source_column_types = {"id": "integer"}
+    with patch.object(destination, "_connect", return_value=client):
+        destination.prepare_table([{"id": 1}], config, options, dry_run=True)
+        assert destination.prepare_table([{"id": 2}], config, options, dry_run=True).records == [
+            {"id": 2}
+        ]
+        with pytest.raises(ValueError, match=r"upsert_key columns missing"):
+            destination.prepare_table([{"value": "x"}], config, options, dry_run=True)
+
+
+def test_managed_version_column_must_be_in_source_and_have_temporal_or_integer_type() -> None:
+    with pytest.raises(ValueError, match="absent from the source batch"):
+        ClickHouseDestination().prepare_table(
+            [{"id": 1}],
+            _config(manage_table=True, version_column="updated_at"),
+            SyncOptions(),
+            dry_run=True,
+        )
+    with pytest.raises(ValueError, match="must be a UInt/Int or DateTime"):
+        ClickHouseDestination().prepare_table(
+            [{"id": 1, "updated_at": "now"}],
+            _config(manage_table=True, version_column="updated_at"),
+            SyncOptions(),
+            dry_run=True,
+        )
+
+
+@pytest.mark.parametrize("planning", [False, True])
+def test_missing_unmanaged_table_is_planning_unavailable_or_runtime_error(planning: bool) -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.return_value = _result([(0,)])
+    options = SyncOptions()
+    options._planning = planning
+    config = _config(manage_table=False)
+
+    with patch.object(destination, "_connect", return_value=client):
+        if planning:
+            preparation = destination.prepare_table([{"id": 1}], config, options, dry_run=True)
+            assert preparation.records == [{"id": 1}]
+            assert "does not exist" in (options._managed_table_unavailable_reason or "")
+        else:
+            with pytest.raises(ValueError, match="does not exist.*manage_table"):
+                destination.prepare_table([{"id": 1}], config, options, dry_run=False)
+
+
+def test_create_then_describe_empty_is_a_hard_failure() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [_result([(0,)]), _result([])]
+    options = SyncOptions()
+
+    with patch.object(destination, "_connect", return_value=client):
+        with pytest.raises(RuntimeError, match="still unavailable after CREATE"):
+            destination.prepare_table(
+                [{"id": 1}], _config(manage_table=True), options, dry_run=False
+            )
+
+    assert client.command.call_args.args[0].startswith("CREATE TABLE IF NOT EXISTS")
+    client.close.assert_called_once()
+
+
+def test_existing_table_missing_key_or_version_is_refused() -> None:
+    for overrides, rows, message in [
+        ({}, [("value", "Nullable(String)", "", "", "", "")], "missing upsert_key"),
+        (
+            {"version_column": "updated_at"},
+            [("id", "Nullable(Int64)", "", "", "", "")],
+            "missing configured.*version_column",
+        ),
+    ]:
+        destination = ClickHouseDestination()
+        client = MagicMock()
+        client.query.side_effect = [_result([(1,)]), _result(rows)]
+        with patch.object(destination, "_connect", return_value=client):
+            with pytest.raises(ValueError, match=message):
+                destination.prepare_table(
+                    [{"id": 1, "updated_at": 1}],
+                    _config(manage_table=True, **overrides),
+                    SyncOptions(),
+                    dry_run=False,
+                )
+        client.command.assert_not_called()
+
+
+def test_required_destination_column_is_checked_before_insert() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result([("required", "String", "", "", "", "")]),
+    ]
+    with patch.object(destination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="required column.*required"):
+            destination.prepare_table(
+                [{"value": "x"}],
+                _config(manage_table=True, upsert_key=None),
+                SyncOptions(),
+                dry_run=False,
+            )
+
+
+@pytest.mark.parametrize(
+    ("source_type", "records", "expected"),
+    [
+        ("Nullable(Boolean)", [{"value": True}], "Bool"),
+        ("timestamp", [{"value": "2026-01-01"}], "DateTime64(6)"),
+        ("date32", [{"value": "2026-01-01"}], "Date"),
+        ("numeric", [{"value": Decimal("1.20")}], "Decimal(3,2)"),
+        ("numeric", [{"value": 1}], "Decimal(38,9)"),
+        ("double", [{"value": 1}], "Float64"),
+        ("json", [{"value": {"ok": True}}], "String"),
+        ("uuid", [{"value": "abc"}], "String"),
+    ],
+)
+def test_declared_source_types_map_to_conservative_clickhouse_types(
+    source_type: str, records: list[dict[str, Any]], expected: str
+) -> None:
+    assert ClickHouseDestination._managed_clickhouse_type("value", source_type, records) == expected
+
+
+def test_type_inference_covers_temporal_json_null_and_integer_overflow() -> None:
+    assert (
+        ClickHouseDestination._managed_clickhouse_type("v", None, [{"v": datetime.now()}])
+        == "DateTime64(6)"
+    )
+    assert (
+        ClickHouseDestination._managed_clickhouse_type("v", None, [{"v": date.today()}]) == "Date"
+    )
+    assert ClickHouseDestination._managed_clickhouse_type("v", None, [{"v": [1, 2]}]) == "String"
+    with pytest.raises(ValueError, match="all values are null"):
+        ClickHouseDestination._managed_clickhouse_type("v", None, [{"v": None}])
+    with pytest.raises(ValueError, match="exceed.*Int128"):
+        ClickHouseDestination._managed_clickhouse_type("v", None, [{"v": 2**127}])
+    with pytest.raises(ValueError, match="Cannot map source type"):
+        ClickHouseDestination._managed_clickhouse_type("v", "geography", [{"v": "x"}])
+    assert ClickHouseDestination._managed_decimal_type([Decimal("NaN")]) == "String"
+    assert ClickHouseDestination._managed_decimal_type([Decimal("sNaN")]) == "String"
+
+
+@pytest.mark.parametrize(
+    ("declared", "message"),
+    [("UInt7", "Unsupported UInt width"), ("Int7", "Unsupported Int width")],
+)
+def test_declared_integer_widths_fail_closed(declared: str, message: str) -> None:
+    with pytest.raises(ValueError, match=message):
+        ClickHouseDestination._managed_clickhouse_type("v", declared, [{"v": 1}])
+    assert (
+        ClickHouseDestination._managed_declared_integer_type("nullable(lowcardinality(uint32))")
+        == "UInt32"
+    )
+    assert ClickHouseDestination._managed_declared_integer_type("int32") == "Int32"
+    ClickHouseDestination._managed_validate_integer_values("v", "String", [1])
+    assert ClickHouseDestination._managed_integer_bounds("String") is None
+
+
+@pytest.mark.parametrize(
+    ("type_name", "family"),
+    [
+        ("Nullable(Decimal(10,2))", "decimal"),
+        ("DateTime64(6)", "datetime"),
+        ("Date", "date"),
+        ("Bool", "bool"),
+        ("Float32", "float"),
+        ("UInt64", "integer"),
+        ("FixedString(8)", "string"),
+        ("Enum8('a'=1)", "enum"),
+        ("Array(String)", "array"),
+        ("Map(String, String)", "map"),
+        ("Tuple(String, UInt8)", "tuple"),
+        ("Nothing", "unsupported"),
+    ],
+)
+def test_clickhouse_type_families_are_explicit(type_name: str, family: str) -> None:
+    assert ClickHouseDestination._managed_type_family(type_name) == family
+
+
+def test_incompatible_columns_report_unknown_and_unsupported_families() -> None:
+    destination = ClickHouseDestination()
+    columns = {
+        "unknown": SimpleNamespace(data_type="String"),
+        "unsupported": SimpleNamespace(data_type="Nothing"),
+    }
+    incompatible = destination._managed_incompatible_columns(
+        ["unknown", "unsupported"], columns, {}, [{"unknown": None, "unsupported": "x"}]
+    )
+    assert incompatible == [
+        "unknown (unknown source -> String)",
+        "unsupported (string; unsupported destination type family -> Nothing)",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (True, "bool"),
+        (Decimal("1.2"), "decimal"),
+        (1.2, "float"),
+        (datetime.now(), "datetime"),
+        (date.today(), "date"),
+        (["json"], "json"),
+        (object(), ""),
+    ],
+)
+def test_source_type_families_follow_observed_values(value: Any, expected: str) -> None:
+    assert (
+        ClickHouseDestination._managed_source_family("value", None, [{"value": value}]) == expected
+    )
+
+
+def test_declared_json_string_rejects_structured_values_without_json_declaration() -> None:
+    with pytest.raises(ValueError, match="declared as 'string'.*dict/list"):
+        ClickHouseDestination()._managed_reconstruct_encoded_columns(
+            [{"payload": {"unsafe": True}}],
+            {"payload": SimpleNamespace(data_type="String")},
+            {"payload": "string"},
+            "scores",
+        )
+
+
+def test_existing_string_decimal_is_encoded_and_ddl_marks_special_columns() -> None:
+    destination = ClickHouseDestination()
+    destination._managed_reconstruct_encoded_columns(
+        [{"payload": {"ok": True}, "amount": Decimal("1.20")}],
+        {
+            "payload": SimpleNamespace(data_type="String"),
+            "amount": SimpleNamespace(data_type="String"),
+        },
+        {"payload": "json", "amount": "numeric"},
+        "scores",
+    )
+    assert destination._managed_json_columns == {"payload"}
+    assert destination._managed_decimal_string_columns == {"amount"}
+    assert destination._managed_encode_json_columns(
+        [{"payload": {"ok": True}, "amount": Decimal("1.20")}]
+    ) == [{"payload": '{"ok": true}', "amount": "1.20"}]
+
+    statement = destination._managed_build_create_table(
+        _config(manage_table=True, upsert_key=None),
+        ["payload", "amount"],
+        {},
+        [{"payload": {"ok": True}, "amount": Decimal("1E+40")}],
+    )
+    assert "`payload` Nullable(String)" in statement
+    assert "`amount` Nullable(String)" in statement
+    assert destination._managed_json_columns == {"payload"}
+    assert destination._managed_decimal_string_columns == {"amount"}
+
+
+def test_add_column_marks_json_and_decimal_string_encodings() -> None:
+    destination = ClickHouseDestination()
+    config = _config(manage_table=True, upsert_key=None)
+    assert "Nullable(String)" in destination._managed_build_add_column(
+        config, "payload", "json", [{"payload": {"ok": True}}]
+    )
+    assert "Nullable(String)" in destination._managed_build_add_column(
+        config, "amount", None, [{"amount": Decimal("1E+40")}]
+    )
+    assert destination._managed_json_columns == {"payload"}
+    assert destination._managed_decimal_string_columns == {"amount"}
+
+    assert "Nullable(String)" in destination._managed_build_add_column(
+        config, "metadata", None, [{"metadata": {"nested": True}}]
+    )
+
+
+def test_managed_ddl_errors_are_wrapped_at_the_privilege_boundary() -> None:
+    client = MagicMock()
+    client.command.side_effect = PermissionError("not enough privileges")
+    with pytest.raises(
+        RuntimeError, match="Could not ALTER destination table 'scores'.*PermissionError"
+    ):
+        ClickHouseDestination._execute_managed_ddl(
+            client, "ALTER TABLE `scores` ADD COLUMN x String", "ALTER", "scores"
+        )
+
+
+def test_reset_write_state_clears_all_managed_metadata() -> None:
+    destination = ClickHouseDestination()
+    destination._managed_table_checked = True
+    destination._managed_known_columns = {"id": "id"}
+    destination._managed_required_columns = {"id"}
+    destination._managed_allowed_columns = {"id"}
+    destination._managed_dry_run_created = True
+    destination._managed_json_columns = {"payload"}
+    destination._managed_decimal_string_columns = {"amount"}
+    destination.reset_write_state(_config(), SyncOptions())
+    assert not destination._managed_table_checked
+    assert destination._managed_known_columns == {}
+    assert destination._managed_required_columns == set()
+    assert destination._managed_allowed_columns is None
+    assert not destination._managed_dry_run_created
+    assert destination._managed_json_columns == set()
+    assert destination._managed_decimal_string_columns == set()
+
+
+def test_signature_partition_and_empty_managed_load_are_safe() -> None:
+    destination = ClickHouseDestination()
+    assert destination._contiguous_signature_runs([]) == []
+    assert destination._contiguous_signature_runs(
+        [{"id": 1, "a": "x"}, {"id": 2}, {"id": 3, "a": "y"}]
+    ) == [
+        (["id", "a"], [{"id": 1, "a": "x"}]),
+        (["id"], [{"id": 2}]),
+        (["id", "a"], [{"id": 3, "a": "y"}]),
+    ]
+    with patch.object(destination, "_connect") as connect:
+        assert destination.load([], _config(manage_table=True), SyncOptions()).success == 0
+    connect.assert_not_called()
+
+
+def test_managed_load_returns_ddl_when_ignore_filters_every_new_column() -> None:
+    destination = ClickHouseDestination()
+    preparation = TablePreparation([], ddl=["ALTER TABLE `scores` ADD COLUMN x String"])
+    with patch.object(destination, "prepare_table", return_value=preparation):
+        result = destination.load(
+            [{"note": "ignored"}],
+            _config(manage_table=False, on_schema_change="ignore", upsert_key=None),
+            SyncOptions(),
+        )
+    assert result.success == 0
+    assert result.ddl == preparation.ddl
+
+
+def test_query_helpers_close_clients_and_return_empty_count_as_zero() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [_result([]), _result([("7",)]), _result([("8",)])]
+    with patch.object(destination, "_connect", return_value=client):
+        assert destination.get_row_count(_config()) == 0
+        assert destination.execute_test_query(_config(), "SELECT 7") == 7
+        assert destination.get_row_count(_config()) == 8
+    assert client.close.call_count == 3
+    assert destination.get_table_name(_config(table="db.scores")) == "db.scores"
+
+
+def test_mirror_guard_count_sql_and_percentage_denominator_are_fail_closed() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [_result([(2,)]), _result([(10,)])]
+    options = SyncOptions(mode="mirror", guards={"max_delete_pct": 10})
+    with pytest.raises(Exception, match="max_delete_pct"):
+        destination._guard_mirror_delete(
+            client,
+            options,
+            "`scores`",
+            ["id"],
+            [(1,)],
+            ["parent_id"],
+            [(10,)],
+            True,
+            "table",
+        )
+    count_sql = client.query.call_args_list[0].args[0]
+    assert count_sql.startswith("SELECT count() FROM `scores`")
+    assert "NOT IN" in count_sql
+    assert client.query.call_args_list[1].kwargs["parameters"] == {"scope_keys": ["10"]}
+
+
+def test_swap_guard_drops_shadow_and_preserves_guard_error() -> None:
+    destination = ClickHouseDestination()
+    destination._swap_shadow_created = True
+    destination._swap_table = "scores"
+    client = MagicMock()
+    client.query.side_effect = [_result([(10,)]), _result([(2,)])]
+    options = SyncOptions(mode="replace", replace_strategy="swap", guards={"max_deletes": 0})
+    with patch.object(destination, "_connect", return_value=client):
+        with pytest.raises(Exception, match="max_deletes"):
+            destination.finalize_sync(_config(table="scores"), options)
+    assert any("DROP TABLE IF EXISTS" in call.args[0] for call in client.command.call_args_list)
+    assert destination._swap_shadow_created is False
+
+
+def test_destination_connect_uses_dsn_or_resolved_parameters(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    module = MagicMock()
+    module.get_client.return_value = "client"
+    monkeypatch.setitem(sys.modules, "clickhouse_connect", module)
+    monkeypatch.setenv("CH_DSN", "clickhouse://example")
+    assert (
+        ClickHouseDestination._connect(
+            _config(
+                host=None,
+                database=None,
+                connection_string_env="CH_DSN",
+            )
+        )
+        == "client"
+    )
+    module.get_client.assert_called_with(dsn="clickhouse://example")
+
+    module.get_client.reset_mock()
+    assert ClickHouseDestination._connect(_config(port=9000, secure=True)) == "client"
+    module.get_client.assert_called_with(
+        host="localhost",
+        port=9000,
+        database="analytics",
+        username="default",
+        password="",
+        secure=True,
+    )
+
+
+def test_destination_connect_reports_missing_optional_dependency() -> None:
+    with patch.dict(sys.modules, {"clickhouse_connect": None}):
+        with pytest.raises(ImportError, match=r"drt-core\[clickhouse\]"):
+            ClickHouseDestination._connect(_config())
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"host": None}, "host could not be resolved"),
+        ({"database": None}, "database could not be resolved"),
+    ],
+)
+def test_destination_connect_requires_resolved_host_and_database(
+    overrides: dict[str, Any], message: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    env_key = "MISSING_CLICKHOUSE_VALUE"
+    monkeypatch.delenv(env_key, raising=False)
+    overrides = {**overrides, "host_env" if "host" in overrides else "database_env": env_key}
+    with patch.dict(sys.modules, {"clickhouse_connect": MagicMock()}):
+        with pytest.raises(ValueError, match=message):
+            ClickHouseDestination._connect(_config(**overrides))
+
+
+def test_sync_option_validation_guards_relevant_fail_closed_paths() -> None:
+    assert _find_backfill_like_unknown_key(None, set()) is None
+    assert BackfillConfig._reject_non_integral_scalars("not a mapping") == "not a mapping"
+    with pytest.raises(ValueError, match="not be a boolean"):
+        BackfillConfig(window=True, start=1)
+    with pytest.raises(ValueError, match="positive integer"):
+        BackfillConfig(window=0, start=1)
+    with pytest.raises(ValueError, match="not bool"):
+        BackfillConfig._check_range_types_and_values(
+            BackfillConfig.model_construct(window=True, start=1)
+        )
+    with pytest.raises(ValueError, match="positive integer"):
+        BackfillConfig._check_range_types_and_values(
+            BackfillConfig.model_construct(window=0, start=1)
+        )
+    with pytest.raises(ValueError, match="watermark.lag"):
+        WatermarkConfig._check_lag(WatermarkConfig.model_construct(lag=True))
+    with pytest.raises(ValueError, match="watermark.bucket"):
+        WatermarkConfig(storage="gcs", key="k")
+    with pytest.raises(ValueError, match="watermark.dataset"):
+        WatermarkConfig(storage="bigquery", project="p")
+    with pytest.raises(ValueError, match="watermark.key"):
+        WatermarkConfig._check_backend_fields(
+            WatermarkConfig.model_construct(storage="gcs", bucket="b", key=None)
+        )
+    with pytest.raises(ValueError, match="watermark.project"):
+        WatermarkConfig._check_backend_fields(
+            WatermarkConfig.model_construct(storage="bigquery", project=None, dataset="d")
+        )
+    with pytest.raises(AssertionError, match="unreachable"):
+        ConditionThreshold.model_construct().operator
+
+
+def test_sync_config_reserves_clickhouse_version_column_and_accepts_non_sql_policy() -> None:
+    with pytest.raises(ValueError, match="version_column.*only for clickhouse"):
+        SyncConfig(
+            name="scores",
+            model="scores",
+            destination={
+                "type": "postgres",
+                "host": "localhost",
+                "database": "db",
+                "table": "scores",
+                "version_column": "updated_at",
+            },
+        )
+    config = SyncConfig(
+        name="file_sync",
+        model="scores",
+        destination={"type": "file", "path": "/tmp/scores.jsonl"},
+        sync={"write_policy": "fill_empty"},
+    )
+    assert config.sync.write_policy == "fill_empty"

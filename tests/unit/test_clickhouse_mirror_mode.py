@@ -929,3 +929,20 @@ def test_unscoped_tracked_never_probes_scope_columns_clickhouse() -> None:
     assert not any(
         "system.columns" in str(c.args[0]) for c in client.query.call_args_list if c.args
     )
+
+
+def test_scoped_tracked_fresh_state_table_uses_scope_columns_in_sql() -> None:
+    from drt.destinations._mirror_state import key_hash
+
+    client = _state_client(exists=False, raw_diff=[], new_hashes=[key_hash((1, "a"))])
+    dest = ClickHouseDestination()
+    config = _config(upsert_key=["parent_id", "id"])
+    options = _tracked_scoped_options()
+    with patch.object(ClickHouseDestination, "_connect", return_value=_fake_client()):
+        dest.load([{"parent_id": 1, "id": "a"}], config, options)
+    with patch.object(ClickHouseDestination, "_connect", return_value=client):
+        dest.finalize_sync(config, options)
+    create_sql = next(
+        call.args[0] for call in client.command.call_args_list if "CREATE TABLE" in call.args[0]
+    )
+    assert "scope_spec Nullable(String)" in create_sql
