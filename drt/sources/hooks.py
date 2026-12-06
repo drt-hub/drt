@@ -117,7 +117,7 @@ def execute_hook_statements(
                     failure = _outcome(phase, index, "timeout", started, "hook_timed_out")
                     outcomes.append(failure)
                     raise SqlHookExecutionError(failure) from None
-            except BaseException as exc:
+            except Exception as exc:
                 if isinstance(exc, SqlHookExecutionError):
                     raise
                 status = "timeout" if timed_out.is_set() else "failed"
@@ -125,6 +125,11 @@ def execute_hook_statements(
                 failure = _outcome(phase, index, status, started, code)
                 outcomes.append(failure)
                 raise SqlHookExecutionError(failure) from None
+            except BaseException:
+                # KeyboardInterrupt/SystemExit are process-control signals, not
+                # ordinary hook failures.  The finally block still cancels the
+                # watchdog and closes the owned connection.
+                raise
             finally:
                 if timer is not None:
                     timer.cancel()
@@ -135,7 +140,7 @@ def execute_hook_statements(
         return outcomes
     except SqlHookExecutionError:
         raise
-    except BaseException as exc:
+    except Exception as exc:
         # Connection/setup/commit failures are assigned to statement 1.  The
         # resulting diagnostic remains content-free and preserves phase order.
         if rollback is not None:
@@ -147,6 +152,8 @@ def execute_hook_statements(
         index = len(outcomes) + 1
         failure = _outcome(phase, index, "failed", time.perf_counter(), safe_error_code(exc))
         raise SqlHookExecutionError(failure) from None
+    except BaseException:
+        raise
     finally:
         if not committed and rollback is not None:
             if conn is not None:
@@ -175,14 +182,27 @@ def dbapi_hook_executor(
 ) -> list[HookStatementOutcome]:
     """Adapt a DB-API cursor to :func:`execute_hook_statements`."""
     holder: dict[str, Any] = {}
+    conn: Any | None = None
     try:
         conn = connect()
         holder["cursor"] = cursor(conn)
-    except BaseException as exc:
+    except Exception as exc:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
         outcome = _outcome(
             str(context["phase"]), 1, "failed", time.perf_counter(), safe_error_code(exc)
         )
         raise SqlHookExecutionError(outcome) from None
+    except BaseException:
+        if conn is not None:
+            try:
+                conn.close()
+            except Exception:
+                pass
+        raise
 
     def run(conn: Any, sql: str, timeout_seconds: float) -> None:
         cur = holder["cursor"]

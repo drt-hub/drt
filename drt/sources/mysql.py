@@ -189,6 +189,28 @@ class MySQLSource:
             # server versions where the variable does not apply.
             cur.execute("SET SESSION MAX_EXECUTION_TIME = %s", (int(timeout * 1000),))
 
+        def cancel(conn: Any) -> None:
+            # MAX_EXECUTION_TIME does not cover DDL, CALL, or every DML shape.
+            # MySQL has no safe cross-thread cancel on the active PyMySQL
+            # connection, so use a dedicated second connection to kill only
+            # this connection's current query.
+            connection_id = int(conn.thread_id())
+            killer = self._connect(profile)
+            killer_cursor = None
+            try:
+                killer_cursor = killer.cursor()
+                killer_cursor.execute(f"KILL QUERY {connection_id}")
+            finally:
+                if killer_cursor is not None:
+                    try:
+                        killer_cursor.close()
+                    except Exception:
+                        pass
+                try:
+                    killer.close()
+                except Exception:
+                    pass
+
         return dbapi_hook_executor(
             statements,
             context,
@@ -196,6 +218,7 @@ class MySQLSource:
             connect=lambda: self._connect(profile),
             cursor=lambda conn: conn.cursor(),
             configure_timeout=configure_timeout,
+            cancel=cancel,
         )
 
     def _connect(self, config: MySQLProfile) -> Any:

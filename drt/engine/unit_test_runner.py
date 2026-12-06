@@ -147,6 +147,7 @@ def run_unit_test(
             capture,
             DuckDBProfile(type="duckdb"),
             project_dir,
+            hook_entry_point="drt test",
         )
     except Exception as exc:  # noqa: BLE001 — reported as a failed test, not a crash
         return UnitTestResult(

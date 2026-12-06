@@ -61,7 +61,9 @@ def test_pre_extract_mutation_is_visible_to_following_extract(tmp_path: Path, ki
     sync = _sync("local_hook", "CREATE TABLE hook_table (id INTEGER);")
     sync.sync.hooks.pre_extract.append(HookStatement(sql="INSERT INTO hook_table VALUES (7)"))
     destination = CaptureDestination()
-    result = run_sync(sync, source, destination, profile, tmp_path)
+    result = run_sync(
+        sync, source, destination, profile, tmp_path, allow_hooks=True, hook_entry_point="test"
+    )
     assert result.success == 1
     assert destination.rows == [{"id": 7}]
     assert result.hook_outcomes == [
@@ -88,6 +90,8 @@ def test_failed_pre_extract_does_not_extract_or_persist(tmp_path: Path) -> None:
             state_manager=state,
             history_manager=history,
             observer=StatePersistingObserver(state, None),
+            allow_hooks=True,
+            hook_entry_point="test",
         )
     assert state.get_last_sync("failed_hook") is None
     assert history.read("failed_hook", limit=10)[0].status == "failed"
@@ -123,6 +127,8 @@ def test_source_hook_is_skipped_for_preview_and_exact_replay(
         CaptureDestination(),
         SQLiteProfile(type="sqlite", database=":memory:"),
         tmp_path,
+        allow_hooks=True,
+        hook_entry_point="test",
         **flags,
     )
     assert source.hooks == 0

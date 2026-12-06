@@ -750,6 +750,7 @@ def serve(
             project_dir=str(project_path),
             dry_run=dry_run,
             state_manager=state_manager,
+            hook_entry_point="drt serve",
         )
 
     def sync_exists(name: str) -> bool:

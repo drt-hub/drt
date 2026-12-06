@@ -181,6 +181,9 @@ class _RunContext:
     # Fail-closed engine opt-in. Only the `drt run` command sets this true;
     # build/apply and other `_run_one` reusers retain the false default.
     allow_backfill_execution: bool = False
+    # ADR 0022 PR 2: only the normal `drt run` write path may execute hooks.
+    allow_hooks: bool = False
+    hook_entry_point: str = "library"
 
 
 def _build_observer(sync: SyncConfig, ctx: _RunContext, wm_storage: Any) -> Any:
@@ -288,6 +291,8 @@ def _run_one(
                 approved_by=ctx.approved_by,
                 exact=ctx.exact,
                 full_refresh=ctx.full_refresh,
+                allow_hooks=ctx.allow_hooks,
+                hook_entry_point=ctx.hook_entry_point,
                 allow_backfill_execution=ctx.allow_backfill_execution,
                 backfill_start=ctx.backfill_start if sync.sync.backfill is not None else None,
                 backfill_end=ctx.backfill_end if sync.sync.backfill is not None else None,
@@ -1338,6 +1343,8 @@ def run(
             audit_fields=project.state.audit_trail.fields,
             audit_retain_days=project.state.audit_trail.retain_days or 30,
             force_guards=force_guards,
+            allow_hooks=True,
+            hook_entry_point="drt run",
             allow_backfill_execution=True,
         )
 

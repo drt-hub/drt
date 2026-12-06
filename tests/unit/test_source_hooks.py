@@ -248,6 +248,100 @@ def _sync(sql: str) -> SyncConfig:
     )
 
 
+def test_run_sync_rejects_hooks_for_library_callers_before_extraction(tmp_path: Path) -> None:
+    class Source:
+        def extract(self, *_args: Any, **_kwargs: Any):
+            raise AssertionError("library hook rejection must precede extraction")
+            yield {}
+
+    with pytest.raises(
+        ValueError,
+        match=r"^sync\.hooks are not supported through library yet \(ADR 0022 PR 4\)$",
+    ):
+        run_sync(
+            _sync("SELECT 1"),
+            Source(),  # type: ignore[arg-type]
+            Destination(),
+            SQLiteProfile(type="sqlite", database=":memory:"),
+            tmp_path,
+        )
+
+
+class _OutcomeSource:
+    def __init__(self, outcomes: object) -> None:
+        self.outcomes = outcomes
+        self.extracted = False
+
+    def extract(self, *_args: Any, **_kwargs: Any):
+        self.extracted = True
+        raise AssertionError("invalid hook outcomes must precede extraction")
+        yield {}
+
+    def execute_hook(self, statements: Any, profile: Any, context: Any, query_tags: Any) -> object:
+        return self.outcomes
+
+
+@pytest.mark.parametrize(
+    "outcomes",
+    [
+        [],
+        [HookStatementOutcome("pre_extract", 1, "failed", 0.0)],
+        [HookStatementOutcome("pre_extract", 1, "timeout", 0.0)],
+        [HookStatementOutcome("pre_extract", 2, "success", 0.0)],
+        [
+            HookStatementOutcome("pre_extract", 1, "success", 0.0),
+            HookStatementOutcome("pre_extract", 1, "success", 0.0),
+        ],
+        [{"phase": "pre_extract", "index": 1, "status": "success"}],
+    ],
+)
+def test_engine_rejects_incomplete_or_non_success_hook_outcomes(
+    tmp_path: Path, outcomes: object
+) -> None:
+    source = _OutcomeSource(outcomes)
+    with pytest.raises(SqlHookExecutionError, match="hook_outcome_invalid") as raised:
+        run_sync(
+            _sync("SELECT 1"),
+            source,  # type: ignore[arg-type]
+            Destination(),
+            SQLiteProfile(type="sqlite", database=":memory:"),
+            tmp_path,
+            allow_hooks=True,
+            hook_entry_point="test",
+        )
+    assert raised.value.outcome.error_code == "hook_outcome_invalid"
+    assert source.extracted is False
+
+
+def test_engine_sanitizes_plugin_hook_error_code_at_boundary(tmp_path: Path) -> None:
+    class Source:
+        def execute_hook(
+            self, statements: Any, profile: Any, context: Any, query_tags: Any
+        ) -> list[HookStatementOutcome]:
+            raise SqlHookExecutionError(
+                HookStatementOutcome(
+                    "pre_extract", 1, "failed", 0.0, "SELECT secret FROM credentials"
+                )
+            )
+
+        def extract(self, *_args: Any, **_kwargs: Any):
+            raise AssertionError("hook error must precede extraction")
+            yield {}
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        run_sync(
+            _sync("SELECT 1"),
+            Source(),  # type: ignore[arg-type]
+            Destination(),
+            SQLiteProfile(type="sqlite", database=":memory:"),
+            tmp_path,
+            allow_hooks=True,
+            hook_entry_point="test",
+        )
+    assert raised.value.outcome.error_code == "invalid_hook_error_code"
+    assert "secret" not in str(raised.value).lower()
+
+
 class RedactingFailureSource:
     def extract(self, query: str, config: Any, *, query_tags: Any = None):
         raise AssertionError("extraction must not start")
@@ -274,6 +368,8 @@ def test_engine_redacts_driver_text_from_hook_failure(tmp_path: Path) -> None:
             Destination(),
             SQLiteProfile(type="sqlite", database=":memory:"),
             tmp_path,
+            allow_hooks=True,
+            hook_entry_point="test",
         )
     message = str(raised.value)
     assert "credential-value" not in message
@@ -302,6 +398,8 @@ def test_timeout_failure_is_stable_and_precedes_extraction(tmp_path: Path) -> No
             Destination(),
             SQLiteProfile(type="sqlite", database=":memory:"),
             tmp_path,
+            allow_hooks=True,
+            hook_entry_point="test",
         )
 
 
@@ -326,6 +424,17 @@ def test_safe_driver_code_uses_bounded_safe_fields_without_exception_text() -> N
     assert safe_driver_code(errno_error) == "123456789012"
     assert safe_driver_code(args_error) == "987"
     assert "password" not in safe_driver_code(sqlstate_error)
+
+
+def test_safe_driver_code_discards_unsafe_driver_metadata() -> None:
+    class DriverError(Exception):
+        pass
+
+    error = DriverError("SELECT password FROM credentials")
+    error.sqlstate = "SELECT password FROM credentials"
+    error.args = ("SELECT password FROM credentials",)
+
+    assert safe_driver_code(error) is None
 
 
 def test_execute_hook_statements_begins_commits_and_reports_success() -> None:
@@ -389,6 +498,34 @@ def test_execute_hook_statements_timeout_cancels_and_redacts_failure(
     assert raised.value.outcome.status == "timeout"
     assert raised.value.outcome.error_code == "hook_timed_out"
     assert "secret_password" not in str(raised.value)
+
+
+@pytest.mark.parametrize("signal", [KeyboardInterrupt, SystemExit])
+def test_execute_hook_statements_reraises_process_cancellation_and_closes(
+    signal: type[BaseException],
+) -> None:
+    class Connection:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    connection = Connection()
+
+    def execute(*_args: Any) -> None:
+        raise signal()
+
+    with pytest.raises(signal):
+        execute_hook_statements(
+            [HookExecutionStatement("SELECT 1", 1.0)],
+            {"phase": "pre_extract"},
+            None,
+            connect=lambda: connection,
+            execute=execute,
+            close=lambda conn: conn.close(),
+        )
+    assert connection.closed is True
 
 
 def test_execute_hook_statements_driver_failure_reports_only_safe_code() -> None:
@@ -477,6 +614,72 @@ def test_dbapi_hook_executor_reports_connect_failure_without_driver_text() -> No
     assert "password" not in str(raised.value)
 
 
+def test_dbapi_hook_executor_closes_connection_when_cursor_creation_fails() -> None:
+    class Connection:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def cursor(self) -> object:
+            raise RuntimeError("cursor failed")
+
+        def close(self) -> None:
+            self.closed = True
+
+    connection = Connection()
+    with pytest.raises(SqlHookExecutionError):
+        dbapi_hook_executor(
+            [HookExecutionStatement("SELECT 1", 1.0)],
+            {"phase": "pre_extract"},
+            None,
+            connect=lambda: connection,
+            cursor=lambda conn: conn.cursor(),
+        )
+    assert connection.closed is True
+
+
+@pytest.mark.parametrize("kind", ["databricks", "snowflake"])
+def test_native_hook_sources_close_connection_when_cursor_creation_fails(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    class Connection:
+        def __init__(self) -> None:
+            self.closed = False
+
+        def cursor(self) -> object:
+            raise RuntimeError("cursor failed")
+
+        def close(self) -> None:
+            self.closed = True
+
+    connection = Connection()
+    if kind == "databricks":
+        source: Any = DatabricksSource()
+        profile: Any = DatabricksProfile(
+            type="databricks", server_hostname="h", http_path="/sql", catalog="main"
+        )
+    else:
+        source = SnowflakeSource()
+        profile = SnowflakeProfile(type="snowflake", account="a", user="u")
+    monkeypatch.setattr(source, "_connect", lambda _profile, **_kwargs: connection)
+
+    with pytest.raises(SqlHookExecutionError):
+        source.execute_hook(
+            [HookExecutionStatement("SELECT 1", 1.0)],
+            profile,
+            {"phase": "pre_extract"},
+            None,
+        )
+    assert connection.closed is True
+
+
+def test_sql_hook_execution_error_replaces_unsafe_error_code() -> None:
+    error = SqlHookExecutionError(
+        HookStatementOutcome("pre_extract", 1, "failed", 0.0, "SELECT secret FROM table")
+    )
+    assert error.outcome.error_code == "invalid_hook_error_code"
+    assert "secret" not in str(error)
+
+
 def test_dbapi_hook_executor_configures_timeout_and_uses_custom_executor() -> None:
     calls: list[tuple[str, Any]] = []
 
@@ -555,6 +758,66 @@ def test_dbapi_hook_executor_cancellation_uses_explicit_or_cursor_cancel(
 
     assert raised.value.outcome.status == "timeout"
     assert calls == (["explicit"] if explicit_cancel else ["cursor"])
+
+
+def test_mysql_hook_timeout_kills_query_over_a_second_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Cursor:
+        def __init__(self) -> None:
+            self.calls: list[str] = []
+
+        def execute(self, sql: str, *_args: Any) -> None:
+            self.calls.append(sql)
+
+        def close(self) -> None:
+            self.calls.append("close")
+
+    class Connection:
+        def __init__(self, connection_id: int | None = None) -> None:
+            self.cursor_value = Cursor()
+            self.connection_id = connection_id
+            self.closed = False
+
+        def cursor(self) -> Cursor:
+            return self.cursor_value
+
+        def thread_id(self) -> int:
+            assert self.connection_id is not None
+            return self.connection_id
+
+        def close(self) -> None:
+            self.closed = True
+
+    primary = Connection(123)
+    killer = Connection()
+    source = MySQLSource()
+    connections = iter([primary, killer])
+    monkeypatch.setattr(source, "_connect", lambda _profile: next(connections))
+
+    class ImmediateTimer:
+        def __init__(self, _seconds: float, callback: Any) -> None:
+            self.callback = callback
+
+        def start(self) -> None:
+            self.callback()
+
+        def cancel(self) -> None:
+            pass
+
+    monkeypatch.setattr("drt.sources.hooks.threading.Timer", ImmediateTimer)
+    with pytest.raises(SqlHookExecutionError) as raised:
+        source.execute_hook(
+            [HookExecutionStatement("CALL long_running_proc()", 1.0)],
+            MySQLProfile(type="mysql"),
+            {"phase": "pre_extract"},
+            None,
+        )
+
+    assert raised.value.outcome.status == "timeout"
+    assert killer.cursor_value.calls[0] == "KILL QUERY 123"
+    assert primary.closed is True
+    assert killer.closed is True
 
 
 def test_capability_guards_reject_async_uninspectable_and_malformed_hooks() -> None:

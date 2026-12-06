@@ -255,7 +255,14 @@ class DatabricksSource:
 
         def connect() -> Any:
             conn = self._connect(profile, query_tags=native_tags)
-            holder["cursor"] = conn.cursor()
+            try:
+                holder["cursor"] = conn.cursor()
+            except BaseException:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
             return conn
 
         def close(conn: Any) -> None:

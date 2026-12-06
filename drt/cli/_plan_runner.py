@@ -258,6 +258,7 @@ def compute_plan(
                     diff_limit=sys.maxsize,
                     vars=project_vars,
                     query_tagging=project.query_tagging,
+                    hook_entry_point="drt plan",
                 )
             finally:
                 sync.sync._planning = False

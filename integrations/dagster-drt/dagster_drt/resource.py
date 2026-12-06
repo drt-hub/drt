@@ -267,6 +267,7 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
                     audit_trail=bundle.audit_trail,
                     audit_fields=project.state.audit_trail.fields,
                     audit_retain_days=project.state.audit_trail.retain_days or 30,
+                    hook_entry_point="Dagster resource",
                 )
 
             context.log.info(

@@ -49,6 +49,7 @@ def run_drt_sync(
     dry_run: bool = False,
     profile: str | None = None,
     state_manager: StateStore | None = None,
+    hook_entry_point: str = "Airflow/Prefect",
 ) -> dict[str, Any]:
     """Run a drt sync and return the result as a dict.
 
@@ -78,7 +79,9 @@ def run_drt_sync(
 
     pdir = Path(project_dir).resolve()
     with secrets_project_dir(pdir):
-        return _run_drt_sync_scoped(sync_name, pdir, dry_run, profile, state_manager)
+        return _run_drt_sync_scoped(
+            sync_name, pdir, dry_run, profile, state_manager, hook_entry_point
+        )
 
 
 def _run_drt_sync_scoped(
@@ -87,6 +90,7 @@ def _run_drt_sync_scoped(
     dry_run: bool,
     profile: str | None,
     state_manager: StateStore | None,
+    hook_entry_point: str,
 ) -> dict[str, Any]:
     from pydantic import ValidationError
 
@@ -143,6 +147,7 @@ def _run_drt_sync_scoped(
         audit_trail=bundle.audit_trail,
         audit_fields=project.state.audit_trail.fields,
         audit_retain_days=project.state.audit_trail.retain_days or 30,
+        hook_entry_point=hook_entry_point,
     )
 
     status = "success" if result.failed == 0 else "partial" if result.success > 0 else "failed"

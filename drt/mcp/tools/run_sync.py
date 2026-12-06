@@ -198,6 +198,7 @@ def run_sync(
             audit_retain_days=project.state.audit_trail.retain_days or 30,
             force_guards=force_guards,
             full_refresh=full_refresh,
+            hook_entry_point="MCP run_sync",
             allow_backfill_execution=True,
             backfill_start=backfill_start,
             backfill_end=backfill_end,

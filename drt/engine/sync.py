@@ -122,6 +122,14 @@ _BACKFILL_FAILURE_SUMMARY_FIELDS = (
     "final_checkpoint",
     "ledger_bypassed",
 )
+
+
+def ensure_sync_hooks_allowed(sync: SyncConfig, *, allow_hooks: bool, entry_point: str) -> None:
+    """Fail closed for entry points not yet covered by ADR 0022 PR 4."""
+    if sync.sync.hooks is not None and not allow_hooks:
+        raise ValueError(f"sync.hooks are not supported through {entry_point} yet (ADR 0022 PR 4)")
+
+
 _BACKFILL_FAILURE_WINDOW_FIELDS = (
     "index",
     "low",
@@ -486,6 +494,8 @@ def run_sync(
     exact: bool | None = None,
     full_refresh: bool = False,
     *,
+    allow_hooks: bool = False,
+    hook_entry_point: str = "library",
     allow_backfill_execution: bool = False,
     backfill_start: str | int | None = None,
     backfill_end: str | int | None = None,
@@ -561,6 +571,11 @@ def run_sync(
             ``force_guards`` so a larger late change still refuses.
         exact: ``True`` only for an exact-replay apply; copied to history as
             additive lineage metadata. Ordinary runs leave it unset.
+        allow_hooks: Explicit caller opt-in for source hook execution. Only the
+            normal ``drt run`` write path sets this in ADR 0022 PR 2; library
+            and every other entry point fail closed when hooks are configured.
+        hook_entry_point: Content-free name used in the fail-closed diagnostic
+            for callers that do not yet support hooks.
         allow_backfill_execution: Explicit caller opt-in for slice-3 windowed
             execution. Only ``drt run`` and MCP ``drt_run_sync`` set this;
             every library/orchestrator/preview caller fails closed by default.
@@ -575,6 +590,7 @@ def run_sync(
         Aggregated SyncResult across all batches, with ``run_id`` and
         ``sync_run_id`` stamped on it.
     """
+    ensure_sync_hooks_allowed(sync, allow_hooks=allow_hooks, entry_point=hook_entry_point)
     if sync.sync.hooks is not None:
         ensure_sync_hook_capabilities(sync, source_type=profile.type)
     if observer is None:
@@ -1531,14 +1547,53 @@ def _run_pre_extract_hook(
     try:
         outcomes = source.execute_hook(rendered, profile, {"phase": phase}, query_tags)
     except SqlHookExecutionError as exc:
-        _record_hook_outcome(result, observer, sync.name, exc.outcome)
-        raise
-    except BaseException as exc:
+        safe_outcome = _sanitize_hook_exception_outcome(exc, phase=phase, index=1)
+        _record_hook_outcome(result, observer, sync.name, safe_outcome)
+        raise SqlHookExecutionError(safe_outcome) from None
+    except Exception as exc:
         outcome = HookStatementOutcome(phase, 1, "failed", 0.0, type(exc).__name__)
+        _record_hook_outcome(result, observer, sync.name, outcome)
+        raise SqlHookExecutionError(outcome) from None
+    except BaseException:
+        raise
+
+    if not _valid_pre_extract_outcomes(outcomes, len(rendered), phase):
+        outcome = HookStatementOutcome(phase, 1, "failed", 0.0, "hook_outcome_invalid")
         _record_hook_outcome(result, observer, sync.name, outcome)
         raise SqlHookExecutionError(outcome) from None
     for outcome in outcomes:
         _record_hook_outcome(result, observer, sync.name, outcome)
+
+
+def _valid_pre_extract_outcomes(outcomes: object, statement_count: int, phase: HookPhase) -> bool:
+    """Require a complete, ordered, all-success capability result."""
+    if not isinstance(outcomes, list) or len(outcomes) != statement_count:
+        return False
+    for expected_index, outcome in enumerate(outcomes, start=1):
+        if not isinstance(outcome, HookStatementOutcome):
+            return False
+        if (
+            outcome.phase != phase
+            or outcome.index != expected_index
+            or outcome.status != "success"
+            or outcome.error_code is not None
+        ):
+            return False
+    return True
+
+
+def _sanitize_hook_exception_outcome(
+    exc: SqlHookExecutionError, *, phase: HookPhase, index: int
+) -> HookStatementOutcome:
+    """Copy a capability error into the engine-owned, content-free shape."""
+    raw = getattr(exc, "outcome", None)
+    if not isinstance(raw, HookStatementOutcome):
+        return HookStatementOutcome(phase, index, "failed", 0.0, "hook_execution_failed")
+    status = raw.status if raw.status in {"failed", "timeout"} else "failed"
+    safe_index = raw.index if isinstance(raw.index, int) and raw.index > 0 else index
+    return SqlHookExecutionError(
+        HookStatementOutcome(phase, safe_index, status, raw.duration_seconds, raw.error_code)
+    ).outcome
 
 
 def _run_sync_body(

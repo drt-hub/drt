@@ -44,6 +44,7 @@ def replay_dead_letters(
     dry_run: bool = False,
     clear: bool = False,
     project_dir: Path = Path("."),
+    hook_entry_point: str = "drt retry",
 ) -> dict[str, Any]:
     """Inspect / replay / clear a sync's Dead Letter Queue (see ``_replay_dead_letters``).
 
@@ -55,6 +56,9 @@ def replay_dead_letters(
     sync's end-of-run work (mirror deletes, swap cutover, managed-table DDL),
     which must not be driven by a replay of a handful of dead letters.
     """
+    from drt.engine.sync import ensure_sync_hooks_allowed
+
+    ensure_sync_hooks_allowed(sync, allow_hooks=False, entry_point=hook_entry_point)
     from drt.cli._helpers import get_destination
 
     acquired: list[Any] = []

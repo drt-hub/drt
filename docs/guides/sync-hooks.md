@@ -1,12 +1,21 @@
 # SQL hooks configuration
 
 `pre_extract` is executed once, on a fresh connection to the configured source,
-after the sync watermark/model/query tags are resolved and before extraction.
+after the sync watermark/model/query tags are resolved and before extraction,
+but only for the normal write path of `drt run` in this release. `drt run
+--dry-run` records the hook as skipped and does not execute SQL.
 Statements run in order, do not retry internally, and use the configured
 per-statement timeout (default `5m`, maximum `1h`). A failure or timeout fails
 the sync before extraction and does not advance state or the watermark. The
 source hook capability is available for BigQuery, ClickHouse, Databricks,
 DuckDB, MySQL, PostgreSQL, Redshift, Snowflake, SQLite, and SQL Server.
+
+Configured `sync.hooks` are rejected before extraction through `drt build`,
+`drt plan`, `drt apply`, `drt serve`, MCP `run_sync`, Airflow/Prefect,
+Dagster resources/assets/sensors, `drt retry`, and direct library calls. These
+entry points report `sync.hooks are not supported through <entry point> yet
+(ADR 0022 PR 4)`; they do not silently skip hooks. The shared invocation runner
+in PR 4 will widen execution beyond `drt run`.
 
 `post_load`, `on_run_start`, and `on_run_end` are accepted and validated for
 forward compatibility, but are still not executed in this release; they

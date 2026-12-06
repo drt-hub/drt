@@ -4,6 +4,7 @@ Designed with Rust-compatibility in mind: clear boundaries, no magic.
 Future PyO3 bindings will implement this same protocol.
 """
 
+import re
 from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from inspect import Parameter, isasyncgenfunction, iscoroutinefunction, signature
@@ -36,11 +37,26 @@ class HookStatementOutcome:
 class SqlHookExecutionError(RuntimeError):
     """A hook failure whose text cannot contain SQL or driver diagnostics."""
 
+    _SAFE_ERROR_CODE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+    _INVALID_ERROR_CODE = "invalid_hook_error_code"
+
     def __init__(self, outcome: HookStatementOutcome) -> None:
-        self.outcome = outcome
-        detail = outcome.error_code or outcome.status
+        error_code = outcome.error_code
+        if error_code is not None and (
+            not isinstance(error_code, str) or not self._SAFE_ERROR_CODE.fullmatch(error_code)
+        ):
+            error_code = self._INVALID_ERROR_CODE
+        self.outcome = HookStatementOutcome(
+            phase=outcome.phase,
+            index=outcome.index,
+            status=outcome.status,
+            duration_seconds=outcome.duration_seconds,
+            error_code=error_code,
+        )
+        detail = self.outcome.error_code or self.outcome.status
         super().__init__(
-            f"{outcome.phase} hook statement {outcome.index} {outcome.status} ({detail})."
+            f"{self.outcome.phase} hook statement {self.outcome.index} "
+            f"{self.outcome.status} ({detail})."
         )
 
 
