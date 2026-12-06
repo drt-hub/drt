@@ -71,7 +71,7 @@ my-project/
 | Source | Extra | Notes |
 |--------|-------|-------|
 | BigQuery | `drt-core[bigquery]` | Uses ADC or keyfile. Supports `location` and `managed_schema` |
-| DuckDB | (core) | Local `.duckdb` source file; destination supports pre-created tables with `insert` or keyed `merge` |
+| DuckDB | `drt-core[duckdb]` | Local `.duckdb` source file; destination supports pre-created tables with `insert` or keyed `merge` |
 | SQLite | (core) | Built-in `sqlite3`, no extra dependencies. Local `.sqlite` files or `:memory:` |
 | PostgreSQL | `drt-core[postgres]` | Supports `managed_schema` for drt-owned bookkeeping tables |
 | Redshift | `drt-core[redshift]` | PostgreSQL wire protocol via psycopg2. Supports `schema` (search_path). Port defaults to 5439. |

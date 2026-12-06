@@ -23,6 +23,7 @@ from drt.config.base import (
 _DUCKDB_REMOTE_DATABASE = re.compile(
     r"^(?:md|motherduck):|^[A-Za-z][A-Za-z0-9+.-]*://", re.IGNORECASE
 )
+_DUCKDB_MEMORY_DATABASES = {"", ":memory:"}
 
 
 class DuckDBDestinationConfig(DescribableConfig):
@@ -38,9 +39,17 @@ class DuckDBDestinationConfig(DescribableConfig):
 
     @model_validator(mode="after")
     def _check_local_database(self) -> DuckDBDestinationConfig:
-        if _DUCKDB_REMOTE_DATABASE.match(self.database) or self.database.lower().startswith(
-            "file:"
-        ):
+        if self.database != self.database.strip():
+            raise ValueError(
+                "DuckDB destination database must not have leading or trailing whitespace."
+            )
+        database = self.database.strip()
+        if database in _DUCKDB_MEMORY_DATABASES:
+            raise ValueError(
+                "DuckDB destination requires a local file path; in-memory databases are not "
+                "supported because each load opens a fresh connection."
+            )
+        if _DUCKDB_REMOTE_DATABASE.match(database) or database.casefold().startswith("file:"):
             raise ValueError(
                 "DuckDB destination supports local file paths only; MotherDuck support "
                 "lands after live verification (ADR 0026 PR 7)."

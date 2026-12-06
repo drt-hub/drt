@@ -18,10 +18,22 @@ def test_merge_requires_a_key() -> None:
 
 
 @pytest.mark.parametrize(
-    "database", ["md:analytics", "motherduck:analytics", "s3://bucket/db.duckdb"]
+    "database", ["md:analytics", "motherduck:analytics", "s3://bucket/db.duckdb", "MD:analytics"]
 )
 def test_remote_database_forms_are_rejected(database: str) -> None:
     with pytest.raises(ValueError, match="local file paths only"):
+        DuckDBDestinationConfig(type="duckdb", database=database, table="users")
+
+
+@pytest.mark.parametrize("database", [" md:analytics", "motherduck:analytics ", " S3://bucket/db "])
+def test_database_whitespace_is_rejected_before_uri_classification(database: str) -> None:
+    with pytest.raises(ValueError, match="leading or trailing whitespace"):
+        DuckDBDestinationConfig(type="duckdb", database=database, table="users")
+
+
+@pytest.mark.parametrize("database", ["", ":memory:"])
+def test_in_memory_database_forms_are_rejected_for_destinations(database: str) -> None:
+    with pytest.raises(ValueError, match="in-memory databases are not supported"):
         DuckDBDestinationConfig(type="duckdb", database=database, table="users")
 
 

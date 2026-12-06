@@ -1,7 +1,7 @@
 # DuckDB Source and Destination
 
 > Read tables/views from a local DuckDB database file (or an in-memory DB) as a
-> drt sync **source**. Bundled in drt-core — no extra install.
+> drt sync **source**. Install with `drt-core[duckdb]`.
 
 ## Profile (`~/.drt/profiles.yml`)
 
@@ -20,7 +20,8 @@ warehouse:
 
 ## Notes
 
-- (core) — DuckDB ships with drt-core; nothing extra to install.
+- `drt-core[duckdb]` — DuckDB is an optional dependency for both the source and
+  destination.
 - Each sync's `model` SQL is executed against this database; reference any table
   or view it contains.
 - `drt init --template duckdb_to_rest` scaffolds a runnable DuckDB → REST project.
@@ -42,10 +43,11 @@ destination:
   upsert_key: [id]            # required for merge; PRIMARY KEY or UNIQUE
 ```
 
-Relative destination paths resolve against the project directory. `:memory:` is
-valid for in-process tests. `md:`, `motherduck:` and `scheme://` database URIs
-are rejected; MotherDuck support lands only after the live verification planned
-in ADR 0026 PR 7. The destination does not yet implement managed tables,
+Relative destination paths resolve against the project directory. Empty and
+`:memory:` databases are rejected because each load opens a fresh connection.
+`md:`, `motherduck:` and `scheme://` database URIs are rejected; MotherDuck
+support lands only after the live verification planned in ADR 0026 PR 7. The
+destination does not yet implement managed tables,
 replace/mirror, plan/diff, backfill or hooks, and it does not create the target
 table.
 

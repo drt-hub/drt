@@ -223,6 +223,60 @@ def test_merge_updates_and_inserts_composite_keys_and_nulls(tmp_path: Path) -> N
     ]
 
 
+def test_merge_rejects_null_single_key_before_writing_and_skips_it(tmp_path: Path) -> None:
+    path = tmp_path / "merge-null-single.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER UNIQUE, name VARCHAR)")
+    config = _config(path, mode="merge", key=["id"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [{"id": None, "name": "not written"}, {"id": 1, "name": "valid"}],
+            config,
+            _options("skip"),
+        )
+        replay = destination.load(
+            [{"id": None, "name": "still not written"}], config, _options("skip")
+        )
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+
+    assert (result.success, result.failed) == (1, 1)
+    assert result.row_errors[0].error_message == "DuckDB upsert key column 'id' is NULL or missing."
+    assert (replay.success, replay.failed) == (0, 1)
+    assert _rows(path, "SELECT id, name FROM users ORDER BY id NULLS LAST") == [(1, "valid")]
+
+
+def test_merge_rejects_null_composite_key_before_writing_and_fails_batch(tmp_path: Path) -> None:
+    path = tmp_path / "merge-null-composite.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (tenant INTEGER, user_id INTEGER, name VARCHAR, "
+        "UNIQUE (tenant, user_id))",
+    )
+    config = _config(path, mode="merge", key=["tenant", "user_id"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [
+                {"tenant": 1, "user_id": 10, "name": "valid but rolled back"},
+                {"tenant": 1, "user_id": None, "name": "not written"},
+                {"tenant": 2, "user_id": 20, "name": "unattempted"},
+            ],
+            config,
+            _options("fail"),
+        )
+    finally:
+        destination.reset_write_state(config, _options("fail"))
+
+    assert result.success == 0
+    assert result.failed == 2
+    assert result.unattempted == [2]
+    assert result.row_errors[1].error_message == (
+        "DuckDB upsert key column 'user_id' is NULL or missing."
+    )
+    assert _rows(path, "SELECT * FROM users") == []
+
+
 def test_merge_requires_a_matching_unique_or_primary_constraint(tmp_path: Path) -> None:
     path = tmp_path / "no-key.duckdb"
     _seed(path, "CREATE TABLE users (id INTEGER, name VARCHAR)")
@@ -350,13 +404,8 @@ def test_cross_process_file_lock_fails_fast(tmp_path: Path) -> None:
         process.wait(timeout=5)
 
 
-def test_memory_database_and_qualified_merge_table_use_real_duckdb(tmp_path: Path) -> None:
-    memory_config = DuckDBDestinationConfig(
-        type="duckdb", database=":memory:", table="users", mode="insert"
-    )
+def test_qualified_merge_table_uses_real_duckdb(tmp_path: Path) -> None:
     destination = DuckDBDestination()
-    destination.test_connection(memory_config)
-    assert destination._canonical_record({"id": 1}) == {"id": 1}
 
     path = tmp_path / "qualified-merge.duckdb"
     _seed(

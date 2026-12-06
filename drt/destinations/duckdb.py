@@ -196,6 +196,13 @@ class DuckDBDestination:
             for column, value in record.items()
         }
 
+    def _merge_key_error(self, record: dict[str, Any]) -> ValueError | None:
+        assert self._upsert_key is not None
+        for column in self._upsert_key:
+            if record.get(column) is None:
+                return ValueError(f"DuckDB upsert key column {column!r} is NULL or missing.")
+        return None
+
     def _write_sql(self, table: str, columns: list[str], mode: str) -> str:
         table_sql = double_quote_ident(table)
         columns_sql = ", ".join(double_quote_ident_part(column) for column in columns)
@@ -258,6 +265,7 @@ class DuckDBDestination:
         cur: Any,
         runs: list[tuple[str, list[list[Any]], int]],
         records: list[dict[str, Any]],
+        record_indexes: list[int],
         sync_options: SyncOptions,
         result: SyncResult,
     ) -> None:
@@ -272,15 +280,17 @@ class DuckDBDestination:
                 for index in range(failure_index):
                     self._record_error(
                         result,
-                        index,
+                        record_indexes[index],
                         records[index],
                         RuntimeError(
                             "batch aborted: transaction rolled back after an earlier failure"
                         ),
                     )
-                self._record_error(result, failure_index, records[failure_index], failure)
+                self._record_error(
+                    result, record_indexes[failure_index], records[failure_index], failure
+                )
                 unattempted_start = failure_index + 1
-                result.unattempted.extend(range(unattempted_start, len(records)))
+                result.unattempted.extend(record_indexes[unattempted_start:])
                 result.skipped += len(records) - unattempted_start
                 return
 
@@ -296,7 +306,8 @@ class DuckDBDestination:
                             self._execute(cur, "ROLLBACK", sync_options)
                         except Exception:
                             pass
-                        self._record_error(result, offset + index, records[offset + index], row_exc)
+                        record_index = record_indexes[offset + index]
+                        self._record_error(result, record_index, records[offset + index], row_exc)
             return
         try:
             self._execute(cur, "COMMIT", sync_options)
@@ -325,9 +336,51 @@ class DuckDBDestination:
         conn = self._connect_for_write(config)
         cur = conn.cursor()
         try:
+            record_indexes = list(range(len(records)))
             if config.mode == "merge":
                 self._validate_merge_target(cur, config, sync_options)
                 records = [self._canonical_record(record) for record in records]
+
+                invalid_keys = [
+                    (index, self._merge_key_error(record)) for index, record in enumerate(records)
+                ]
+                invalid_keys = [
+                    (index, error) for index, error in invalid_keys if error is not None
+                ]
+                if invalid_keys:
+                    if sync_options.on_error == "fail":
+                        first_index, first_error = invalid_keys[0]
+                        for index in range(first_index):
+                            self._record_error(
+                                result,
+                                index,
+                                records[index],
+                                RuntimeError(
+                                    "batch aborted: transaction rolled back "
+                                    "after an earlier failure"
+                                ),
+                            )
+                        assert first_error is not None
+                        self._record_error(result, first_index, records[first_index], first_error)
+                        result.unattempted.extend(range(first_index + 1, len(records)))
+                        result.skipped += len(records) - first_index - 1
+                        return result
+
+                    for index, error in invalid_keys:
+                        assert error is not None
+                        self._record_error(result, index, records[index], error)
+                    invalid_indexes = {index for index, _error in invalid_keys}
+                    record_indexes = [
+                        index for index in record_indexes if index not in invalid_indexes
+                    ]
+                    records = [
+                        record
+                        for index, record in enumerate(records)
+                        if index not in invalid_indexes
+                    ]
+
+            if not records:
+                return result
 
             runs: list[tuple[str, list[list[Any]], int]] = []
             run_start = 0
@@ -346,7 +399,7 @@ class DuckDBDestination:
                 ]
                 runs.append((query, values, run_start))
                 run_start = run_end
-            self._write_batch(cur, runs, records, sync_options, result)
+            self._write_batch(cur, runs, records, record_indexes, sync_options, result)
             return result
         finally:
             cur.close()
