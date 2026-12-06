@@ -9,6 +9,7 @@ tables, advanced sync modes, read-back, planning and remote URIs are later ADR
 from __future__ import annotations
 
 import json
+import math
 import threading
 from pathlib import Path
 from typing import Any
@@ -80,7 +81,7 @@ class DuckDBDestination:
         self._connection: Any | None = None
         self._database: str | None = None
         self._path_lock: threading.Lock | None = None
-        self._table_columns: dict[str, str] | None = None
+        self._table_columns: list[str] | None = None
         self._upsert_key: list[str] | None = None
 
     @staticmethod
@@ -147,11 +148,6 @@ class DuckDBDestination:
         config: DuckDBDestinationConfig,
         sync_options: SyncOptions,
     ) -> None:
-        normalized_config_key = [key.casefold() for key in config.upsert_key or []]
-        if len(set(normalized_config_key)) != len(normalized_config_key):
-            raise ValueError(
-                f"DuckDB destination upsert_key {config.upsert_key!r} contains duplicate columns."
-            )
         if self._table_columns is not None:
             return
 
@@ -167,30 +163,46 @@ class DuckDBDestination:
                 f"DuckDB destination table {config.table!r} does not exist; managed tables "
                 "are not implemented in this slice, so create the table first."
             )
-        columns = {str(name).casefold(): str(name) for name, _type in info}
-        key_columns: list[str] = []
-        for key in config.upsert_key or []:
-            actual = columns.get(key.casefold())
-            if actual is None:
-                raise ValueError(
-                    f"DuckDB destination upsert_key column {key!r} is not present in "
-                    f"table {config.table!r}."
-                )
-            key_columns.append(actual)
+        columns = [str(name) for name, _type in info]
 
         schema, table = _table_parts(config.table)
+        self._execute(
+            cur,
+            """SELECT schema_name, table_name
+            FROM duckdb_tables()
+            WHERE lower(schema_name) = lower(?) AND lower(table_name) = lower(?)""",
+            sync_options,
+            [schema, table],
+        )
+        table_matches = cur.fetchall()
+        if len(table_matches) != 1:
+            raise ValueError(
+                f"DuckDB destination table {config.table!r} could not be resolved in the "
+                "DuckDB catalog."
+            )
+        actual_schema, actual_table = (str(value) for value in table_matches[0])
+
+        key_columns: list[str] = []
+        for key in config.upsert_key or []:
+            actual = self._resolve_catalog_column(key, columns, context="upsert_key")
+            key_columns.append(actual)
+        if len(set(key_columns)) != len(key_columns):
+            raise ValueError(
+                f"DuckDB destination upsert_key {config.upsert_key!r} contains duplicate columns."
+            )
+
         self._execute(
             cur,
             "SELECT constraint_type, constraint_column_names "
             "FROM duckdb_constraints() WHERE schema_name = ? AND table_name = ?",
             sync_options,
-            [schema, table],
+            [actual_schema, actual_table],
         )
         constraints = cur.fetchall()
-        normalized_key = {column.casefold() for column in key_columns}
+        normalized_key = set(key_columns)
         usable = any(
             str(constraint_type).upper() in {"PRIMARY KEY", "UNIQUE"}
-            and {str(column).casefold() for column in constraint_columns} == normalized_key
+            and {str(column) for column in constraint_columns} == normalized_key
             for constraint_type, constraint_columns in constraints
         )
         if not usable:
@@ -202,35 +214,70 @@ class DuckDBDestination:
         self._upsert_key = key_columns
 
     @staticmethod
-    def _duplicate_column_names(record: dict[str, Any]) -> list[str]:
-        folded_counts: dict[str, int] = {}
-        for column in record:
-            folded = column.casefold()
-            folded_counts[folded] = folded_counts.get(folded, 0) + 1
-        duplicate_folds = {folded for folded, count in folded_counts.items() if count > 1}
-        return [column for column in record if column.casefold() in duplicate_folds]
+    def _resolve_catalog_column(name: str, columns: list[str], *, context: str) -> str:
+        """Resolve a configured or input name using DuckDB's identifier rules."""
+        if name in columns:
+            return name
+
+        matches = [column for column in columns if column.lower() == name.lower()]
+        if len(matches) == 1:
+            return matches[0]
+        if len(matches) > 1:
+            raise ValueError(
+                f"DuckDB destination {context} column {name!r} is ambiguous; it matches "
+                f"catalog columns {matches!r}. Use the exact column name."
+            )
+        raise ValueError(
+            f"DuckDB destination {context} column {name!r} is not present in the target table."
+        )
 
     def _canonical_record(self, record: dict[str, Any]) -> dict[str, Any]:
         if self._table_columns is None:
             return record
-        duplicate_columns = self._duplicate_column_names(record)
-        if duplicate_columns:
-            raise _ContentFreeRowError(
-                "DuckDB destination row has duplicate column names after case-folding: "
-                f"{duplicate_columns!r}.",
-                duplicate_columns,
-            )
-        return {
-            self._table_columns.get(column.casefold(), column): _json_bind(value)
-            for column, value in record.items()
-        }
+        canonical: dict[str, Any] = {}
+        source_columns: dict[str, str] = {}
+        for column, value in record.items():
+            try:
+                actual = self._resolve_catalog_column(column, self._table_columns, context="row")
+            except ValueError as error:
+                raise _ContentFreeRowError(str(error), [column]) from error
+            if actual in canonical:
+                duplicate_columns = [source_columns[actual], column]
+                raise _ContentFreeRowError(
+                    f"DuckDB destination row columns {duplicate_columns!r} resolve to the "
+                    f"same catalog column {actual!r}.",
+                    duplicate_columns,
+                )
+            source_columns[actual] = column
+            canonical[actual] = value
+        return canonical
 
     def _merge_key_error(self, record: dict[str, Any]) -> ValueError | None:
         assert self._upsert_key is not None
         for column in self._upsert_key:
-            if record.get(column) is None:
+            if column not in record or record[column] is None:
                 return ValueError(f"DuckDB upsert key column {column!r} is NULL or missing.")
+            if self._is_nan(record[column]):
+                return _ContentFreeRowError(
+                    f"DuckDB upsert key column {column!r} cannot be NaN.", [column]
+                )
         return None
+
+    @staticmethod
+    def _is_nan(value: Any) -> bool:
+        try:
+            return bool(math.isnan(value))
+        except (TypeError, ValueError):
+            return False
+
+    def _merge_key_type_error(
+        self, column: str, expected_type: type[Any], actual_type: type[Any]
+    ) -> _ContentFreeRowError:
+        return _ContentFreeRowError(
+            f"DuckDB upsert key column {column!r} has inconsistent Python types across "
+            f"rows: {expected_type.__name__} and {actual_type.__name__}.",
+            [column],
+        )
 
     def _normalized_merge_key(self, record: dict[str, Any]) -> tuple[Any, ...]:
         assert self._upsert_key is not None
@@ -398,6 +445,24 @@ class DuckDBDestination:
                         key_error = self._merge_key_error(record)
                         if key_error is not None:
                             invalid_rows[index] = key_error
+
+                key_types: dict[str, type[Any]] = {}
+                for index, record in enumerate(canonical_records):
+                    if index in invalid_rows:
+                        continue
+                    for column in self._upsert_key or []:
+                        key_types.setdefault(column, type(record[column]))
+                for index, record in enumerate(canonical_records):
+                    if index in invalid_rows:
+                        continue
+                    for column in self._upsert_key or []:
+                        actual_type = type(record[column])
+                        expected_type = key_types[column]
+                        if actual_type is not expected_type:
+                            invalid_rows[index] = self._merge_key_type_error(
+                                column, expected_type, actual_type
+                            )
+                            break
 
                 seen_keys: set[tuple[Any, ...]] = set()
                 for index, record in enumerate(canonical_records):

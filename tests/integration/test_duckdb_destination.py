@@ -264,6 +264,31 @@ def test_merge_rejects_case_colliding_input_names_without_record_values(
     assert _rows(path, "SELECT * FROM users") == []
 
 
+def test_merge_resolves_exact_and_unique_case_insensitive_column_names() -> None:
+    destination = DuckDBDestination()
+    destination._table_columns = ["id", "ID"]
+
+    assert destination._canonical_record({"id": 1}) == {"id": 1}
+    with pytest.raises(ValueError, match="ambiguous.*catalog columns"):
+        destination._canonical_record({"Id": 1})
+
+
+def test_merge_does_not_use_python_casefold_for_catalog_column_mapping(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "merge-casefold.duckdb"
+    _seed(path, 'CREATE TABLE users ("ß" INTEGER UNIQUE, "ss" INTEGER)')
+    config = _config(path, mode="merge", key=["ẞ"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([{"ẞ": 1, "ss": 2}], config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+
+    assert (result.success, result.failed) == (1, 0)
+    assert _rows(path, 'SELECT "ß", ss FROM users') == [(1, 2)]
+
+
 def test_merge_preflights_duplicate_keys_across_batches_and_keeps_first_row(
     tmp_path: Path,
 ) -> None:
@@ -350,6 +375,57 @@ def test_merge_rejects_null_composite_key_before_writing_and_fails_batch(tmp_pat
         "DuckDB upsert key column 'user_id' is NULL or missing."
     )
     assert _rows(path, "SELECT * FROM users") == []
+
+
+def test_merge_rejects_nan_key_before_writing_and_skips_it(tmp_path: Path) -> None:
+    path = tmp_path / "merge-nan-key.duckdb"
+    _seed(path, "CREATE TABLE users (id DOUBLE UNIQUE, name VARCHAR)")
+    config = _config(path, mode="merge", key=["id"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [{"id": float("nan"), "name": "not written"}, {"id": 1.0, "name": "valid"}],
+            config,
+            _options("skip"),
+        )
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+
+    assert (result.success, result.failed) == (1, 1)
+    assert result.row_errors[0].error_message == "DuckDB upsert key column 'id' cannot be NaN."
+    assert result.row_errors[0].record_preview == '["id"]'
+    assert _rows(path, "SELECT id, name FROM users") == [(1.0, "valid")]
+
+
+def test_merge_rejects_mixed_python_key_types_before_duckdb_coercion(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "merge-mixed-key-types.duckdb"
+    _seed(path, "CREATE TABLE users (id VARCHAR UNIQUE, name VARCHAR)")
+    config = _config(path, mode="merge", key=["id"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [
+                {"id": 1, "name": "integer"},
+                {"id": "1", "name": "string"},
+                {"id": 2, "name": "another integer"},
+            ],
+            config,
+            _options("skip"),
+        )
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+
+    assert (result.success, result.failed) == (2, 1)
+    assert result.row_errors[0].error_message == (
+        "DuckDB upsert key column 'id' has inconsistent Python types across rows: int and str."
+    )
+    assert result.row_errors[0].record_preview == '["id"]'
+    assert _rows(path, "SELECT id, name FROM users ORDER BY id") == [
+        ("1", "integer"),
+        ("2", "another integer"),
+    ]
 
 
 def test_merge_requires_a_matching_unique_or_primary_constraint(tmp_path: Path) -> None:
@@ -497,7 +573,7 @@ def test_qualified_merge_table_uses_real_duckdb(tmp_path: Path) -> None:
         "CREATE SCHEMA analytics; "
         "CREATE TABLE analytics.users (id INTEGER PRIMARY KEY, name VARCHAR)",
     )
-    config = _config(path, table="analytics.users", mode="merge", key=["id"])
+    config = _config(path, table="ANALYTICS.USERS", mode="merge", key=["id"])
     try:
         result = destination.load([{"id": 1, "name": "first"}], config, _options())
         cached = destination.load([{"id": 1, "name": "updated"}], config, _options())
