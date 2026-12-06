@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from drt.config.credentials import BigQueryProfile
+from drt.sources.base import HookExecutionStatement, SqlHookExecutionError
 from drt.sources.bigquery import BigQuerySource
 
 
@@ -138,6 +139,133 @@ class TestJobConfig:
         )
         _, kwargs = client.query.call_args
         assert kwargs["job_config"] == {"labels": {"app": "drt", "run_id": "abc123"}}
+
+
+class TestSqlHookSource:
+    def test_hook_renders_comment_and_labels_and_applies_job_timeout(
+        self, mocked_bigquery: Any
+    ) -> None:
+        client = mocked_bigquery([])
+        source = BigQuerySource()
+
+        outcomes = source.execute_hook(
+            [HookExecutionStatement("SELECT 1", 4.5)],
+            _config(),
+            {"phase": "pre_extract"},
+            {"app": "drt", "sync": "Users -> HubSpot"},
+        )
+
+        assert outcomes[0].status == "success"
+        sql = client.query.call_args.args[0]
+        job_config = client.query.call_args.kwargs["job_config"]
+        assert sql == "/* drt app=drt sync=Users -> HubSpot hook_phase=pre_extract */\nSELECT 1"
+        assert job_config == {
+            "labels": {"app": "drt", "sync": "users----hubspot", "hook_phase": "pre_extract"}
+        }
+        client.query.return_value.result.assert_called_once_with(timeout=4.5)
+        client.close.assert_called_once_with()
+
+    def test_hook_timeout_cancels_job_and_returns_safe_diagnostic(
+        self, mocked_bigquery: Any
+    ) -> None:
+        client = mocked_bigquery([])
+        job = client.query.return_value
+        job.result.side_effect = TimeoutError("query contains SELECT secret_password")
+        job.cancel.side_effect = RuntimeError("cancel failed")
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            BigQuerySource().execute_hook(
+                [HookExecutionStatement("SELECT secret_password", 1.0)],
+                _config(),
+                {"phase": "pre_extract"},
+                None,
+            )
+
+        assert raised.value.outcome.status == "timeout"
+        assert raised.value.outcome.error_code == "hook_timed_out"
+        assert "secret_password" not in str(raised.value)
+        job.cancel.assert_called_once_with()
+        client.close.assert_called_once_with()
+
+    def test_hook_driver_failure_redacts_sql_and_keeps_exception_type(
+        self, mocked_bigquery: Any
+    ) -> None:
+        client = mocked_bigquery([])
+        client.query.side_effect = RuntimeError("driver echoed SELECT credential_secret")
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            BigQuerySource().execute_hook(
+                [HookExecutionStatement("SELECT credential_secret", 1.0)],
+                _config(),
+                {"phase": "pre_extract"},
+                None,
+            )
+
+        assert raised.value.outcome.status == "failed"
+        assert raised.value.outcome.error_code == "RuntimeError"
+        assert "credential_secret" not in str(raised.value)
+        client.close.assert_called_once_with()
+
+    def test_hook_client_build_failure_is_classified_and_close_is_optional(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        source = BigQuerySource()
+        monkeypatch.setattr(
+            source, "_build_client", lambda _profile: (_ for _ in ()).throw(OSError("secret SQL"))
+        )
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            source.execute_hook(
+                [HookExecutionStatement("SELECT 1", 1.0)],
+                _config(),
+                {"phase": "pre_extract"},
+                None,
+            )
+
+        assert raised.value.outcome.error_code == "OSError"
+        assert "secret SQL" not in str(raised.value)
+
+    def test_hook_close_failure_does_not_change_success(self, mocked_bigquery: Any) -> None:
+        client = mocked_bigquery([])
+        client.close.side_effect = OSError("close SQL secret")
+
+        outcomes = BigQuerySource().execute_hook(
+            [HookExecutionStatement("SELECT 1", 1.0)],
+            _config(),
+            {"phase": "pre_extract"},
+            None,
+        )
+
+        assert outcomes[0].status == "success"
+        client.close.assert_called_once_with()
+
+    def test_build_client_uses_keyfile_credentials(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = MagicMock()
+        modules = _mocked_bq_modules(client)
+        service_account = MagicMock()
+        service_account.Credentials.from_service_account_file.return_value = "credentials"
+        modules["google.oauth2"] = MagicMock(service_account=service_account)
+        modules["google.oauth2.service_account"] = service_account
+
+        with patch.dict("sys.modules", modules):
+            result = BigQuerySource()._build_client(
+                _config(method="keyfile", keyfile="/keys/service-account.json", location="EU")
+            )
+
+        assert result is client
+        service_account.Credentials.from_service_account_file.assert_called_once_with(
+            "/keys/service-account.json"
+        )
+        modules["google.cloud.bigquery"].Client.assert_called_once_with(
+            project="my-proj", credentials="credentials", location="EU"
+        )
+
+    def test_build_client_explains_missing_optional_dependency(self) -> None:
+        config = _config()
+
+        with patch("builtins.__import__", side_effect=ImportError):
+            with pytest.raises(ImportError, match=r"drt-core\[bigquery\]"):
+                BigQuerySource()._build_client(config)
 
 
 class TestConnection:

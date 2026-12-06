@@ -8,6 +8,7 @@ DATE, TIMESTAMP, NULL.
 from __future__ import annotations
 
 import datetime as dt
+import sys
 from pathlib import Path
 from unittest.mock import patch
 
@@ -135,6 +136,66 @@ def test_invalid_config_type_rejected(source: DuckDBSource) -> None:
     # follow-up — see PR description. Mirror current behavior for now.
     with pytest.raises(AssertionError):
         list(source.extract("SELECT 1", FakeConfig()))  # type: ignore[arg-type]
+
+
+def test_extract_sets_utc_for_windowed_backfill_queries(tmp_path: Path) -> None:
+    db = str(tmp_path / "windowed.duckdb")
+    with patch("duckdb.connect") as connect:
+        result = connect.return_value.execute.return_value
+        result.description = [("id",)]
+        result.fetchmany.side_effect = [[(1,)], []]
+
+        rows = list(
+            DuckDBSource().extract(
+                "/* drt:windowed-backfill */ SELECT 1",
+                DuckDBProfile(type="duckdb", database=db),
+            )
+        )
+
+    assert rows == [{"id": 1}]
+    assert [call.args[0] for call in connect.return_value.execute.call_args_list] == [
+        "SET TimeZone='UTC'",
+        "/* drt:windowed-backfill */ SELECT 1",
+    ]
+
+
+def test_extract_reports_optional_dependency_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setitem(sys.modules, "duckdb", None)
+
+    with pytest.raises(ImportError, match=r"drt-core\[duckdb\]"):
+        list(DuckDBSource().extract("SELECT 1", DuckDBProfile(type="duckdb")))
+
+
+def test_execute_hook_reports_optional_dependency_error(monkeypatch: pytest.MonkeyPatch) -> None:
+    from drt.sources.base import HookExecutionStatement
+
+    monkeypatch.setitem(sys.modules, "duckdb", None)
+
+    with pytest.raises(ImportError, match=r"drt-core\[duckdb\]"):
+        DuckDBSource().execute_hook(
+            [HookExecutionStatement("SELECT 1", 1.0)],
+            DuckDBProfile(type="duckdb"),
+            {"phase": "pre_extract"},
+            None,
+        )
+
+
+def test_execute_hook_runs_statements_and_returns_outcome(tmp_path: Path) -> None:
+    from drt.sources.base import HookExecutionStatement
+
+    db = str(tmp_path / "hooks.duckdb")
+    with patch("duckdb.connect") as connect:
+        outcomes = DuckDBSource().execute_hook(
+            [HookExecutionStatement("SELECT 1", 1.0)],
+            DuckDBProfile(type="duckdb", database=db),
+            {"phase": "pre_extract"},
+            {"app": "drt"},
+        )
+
+    assert [outcome.status for outcome in outcomes] == ["success"]
+    connect.return_value.execute.assert_called_once_with(
+        "/* drt app=drt hook_phase=pre_extract */\nSELECT 1"
+    )
 
 
 class TestStreamingExtraction:
