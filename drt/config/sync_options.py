@@ -1349,7 +1349,9 @@ class SyncConfig(BaseModel):
         destination = value.get("destination")
         if not isinstance(destination, dict):
             return value
-        reserved = sorted({"manage_table", "on_schema_change"} & destination.keys())
+        reserved = sorted(
+            {"manage_table", "on_schema_change", "version_column"} & destination.keys()
+        )
         destination_type = destination.get("type")
         if reserved and destination_type not in {"postgres", "mysql", "clickhouse"}:
             keys = ", ".join(reserved)
@@ -1357,6 +1359,11 @@ class SyncConfig(BaseModel):
                 f"destination key(s) {keys} are supported only for postgres, mysql, and clickhouse "
                 "for built-in managed-table destinations; remove them for destination "
                 f"type {destination_type!r}."
+            )
+        if "version_column" in destination and destination_type != "clickhouse":
+            raise ValueError(
+                "destination key version_column is supported only for clickhouse "
+                "managed destination tables."
             )
         return value
 

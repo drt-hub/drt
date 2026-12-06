@@ -284,6 +284,16 @@ class ClickHouseDestinationConfig(BaseSqlDestinationConfig):
     # Used by the managed INSERT path's ReplacingMergeTree ordering; this is
     # still not an update-in-place guarantee.
     upsert_key: list[str] | None = None
+    # Optional monotonic version for deterministic ReplacingMergeTree merges.
+    version_column: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Optional monotonic UInt/Int/DateTime column passed to "
+            "ReplacingMergeTree; without it, duplicate-key replacement is "
+            "merge-time and nondeterministic."
+        ),
+    )
     secure: bool = False  # use HTTPS/TLS; set port explicitly for your deployment (commonly 8443)
     # Managed destination tables (#760, ADR 0016). StrictBool prevents YAML
     # strings such as "false" from accidentally granting DDL permission.

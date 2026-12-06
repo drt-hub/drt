@@ -207,9 +207,12 @@ def test_managed_clickhouse_quotes_literal_dots_and_backticks_in_columns() -> No
         assert result.success == 1
         names = {row[0] for row in client.query(f"DESCRIBE TABLE `{table}`").result_rows}
         assert names == {"event.source", "back`tick"}
-        create_sql = client.query(f"SHOW CREATE TABLE `{table}`").result_rows[0][0]
-        assert "`event.source`" in create_sql
-        assert "`back``tick`" in create_sql
+        # SHOW CREATE uses ClickHouse's server-specific backslash escaping for
+        # embedded backticks. Assert the semantic contract instead: the exact
+        # names are visible through DESCRIBE and can be used in a round trip.
+        assert client.query(f"SELECT `event.source`, `back``tick` FROM `{table}`").result_rows == [
+            ("web", "a")
+        ]
     finally:
         client.close()
         container.stop()
@@ -257,6 +260,50 @@ def test_managed_clickhouse_rejects_null_upsert_key_before_create() -> None:
                 SyncOptions(),
             )
         assert client.query(f"EXISTS TABLE `{table}`").result_rows[0][0] == 0
+    finally:
+        client.close()
+        container.stop()
+
+
+def test_managed_clickhouse_rejects_empty_record_before_create() -> None:
+    container, client, host, port = _start_client()
+    try:
+        table = "drt_managed_clickhouse_empty_record"
+        client.command(f"DROP TABLE IF EXISTS `{table}`")
+        with pytest.raises(ValueError, match="no fields at all"):
+            ClickHouseDestination().load(
+                [{}, {"value": 1}],
+                _config(table, host, port, manage_table=True, upsert_key=None),
+                SyncOptions(),
+            )
+        assert client.query(f"EXISTS TABLE `{table}`").result_rows[0][0] == 0
+    finally:
+        client.close()
+        container.stop()
+
+
+def test_managed_clickhouse_mirror_quotes_embedded_backtick_key() -> None:
+    container, client, host, port = _start_client()
+    try:
+        table = "drt_managed_clickhouse_mirror_quoted_key"
+        client.command(f"DROP TABLE IF EXISTS `{table}`")
+        config = _config(
+            table,
+            host,
+            port,
+            manage_table=True,
+            upsert_key=["back`tick"],
+        )
+        options = SyncOptions(mode="mirror")
+        options._source_column_types = {"back`tick": "string", "value": "integer"}
+        destination = ClickHouseDestination()
+        assert destination.load([{"back`tick": "keep", "value": 1}], config, options).success == 1
+        client.command(f"INSERT INTO `{table}` (`back``tick`, `value`) VALUES ('stale', 2)")
+
+        destination.finalize_sync(config, options)
+        assert client.query(
+            f"SELECT `back``tick`, value FROM `{table}` FINAL ORDER BY value"
+        ).result_rows == [("keep", 1)]
     finally:
         client.close()
         container.stop()

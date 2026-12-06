@@ -30,6 +30,7 @@ destination:
 | `password` / `password_env` | string | `""` | Password |
 | `table` | string | — | Target table (e.g. `analytics_scores` or `db.analytics_scores`) |
 | `upsert_key` | list[str] \| null | null | With `manage_table: true`, creates a `ReplacingMergeTree` ordered by these columns. Existing tables are never retyped. **Required** for `sync.mode: mirror`. |
+| `version_column` | string \| null | null | Optional monotonic UInt/Int/DateTime column passed to `ReplacingMergeTree(version_column)` for deterministic winner selection. The column must be present and non-null in every managed batch. |
 | `secure` | bool | `false` | Use HTTPS/TLS for the connection. Set the port explicitly for your deployment (typically `8443`). |
 | `manage_table` | bool | `false` | Opt in to CREATE/ALTER schema management before the first write. |
 | `on_schema_change` | `fail` \| `ignore` \| `append_new_columns` | `fail` | Policy for source columns absent from the target. Additions are nullable; drt never drops or retypes columns. |
@@ -66,14 +67,17 @@ destination:
   database: analytics
   table: scores
   upsert_key: [id]
+  version_column: updated_at  # optional monotonic UInt/Int/DateTime column
   manage_table: true
   on_schema_change: append_new_columns
 ```
 
 When the target is missing, drt previews or executes a quoted `CREATE TABLE IF NOT EXISTS`.
-With `upsert_key`, the conservative engine is `ReplacingMergeTree ORDER BY` the key; without a
-key it is `MergeTree ORDER BY tuple()`. Key columns are non-null so the generated sorting key is
-valid on stock ClickHouse, while other created columns are `Nullable(...)`.
+With `upsert_key`, the conservative engine is `ReplacingMergeTree ORDER BY` the key; setting
+`version_column` produces `ReplacingMergeTree(version_column)`, while omitting it keeps the
+backward-compatible unversioned engine. Without a key it is `MergeTree ORDER BY tuple()`.
+Key and version columns are non-null so the generated engine expressions are valid on stock
+ClickHouse, while other created columns are `Nullable(...)`.
 
 The inferred types are deliberately small: `String`, `Int64`, `Float64`, `Bool`, `Date`,
 `DateTime64(6)`, bounded `Decimal(P,S)`, and JSON objects/lists represented as `String`. Decimal
@@ -90,9 +94,11 @@ at the encoding.
 For a `replace_strategy: swap` run, the shadow is still created with `CREATE TABLE shadow AS
 live`, so its `ReplacingMergeTree`/`MergeTree` engine and ordering survive the exchange.
 
-`ReplacingMergeTree` deduplication is merge-time behavior, not an update-in-place operation. Readers
-that need one settled row per key should use `FINAL` or an explicit `argMax`/aggregation query;
-the insert retry token behavior is unchanged.
+`ReplacingMergeTree` deduplication is merge-time behavior, not an update-in-place operation. Without
+`version_column`, the winner among duplicate keys is nondeterministic at merge time; drt records
+that warning in the create-time log and plan. With a monotonic version column, the largest version
+wins. Readers that need one settled row per key should use `FINAL` or an explicit
+`argMax`/aggregation query; the insert retry token behavior is unchanged.
 
 ## Deduplication strategy
 

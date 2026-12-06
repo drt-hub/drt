@@ -498,9 +498,9 @@ ordinary failed run (and a failed `drt plan`). `source: dbt` resolves an unquali
 without an enforced dbt contract, a missing manifest, an ambiguous ref or an unmappable type is a
 validation error. Guide: `docs/guides/column-contracts.md`.
 
-### Managed destination tables (`manage_table` / `on_schema_change`, v1.3, #760)
+### Managed destination tables (`manage_table` / `on_schema_change` / `version_column`, v1.3, #760)
 
-PostgreSQL and MySQL destinations only (other destinations reject the keys at validation):
+PostgreSQL, MySQL, and ClickHouse destinations (other destinations reject the keys at validation):
 
 ```yaml
 destination:
@@ -509,6 +509,8 @@ destination:
   upsert_key: [id]
   manage_table: true              # CREATE TABLE if missing (default false)
   on_schema_change: fail          # fail (default) | ignore | append_new_columns
+  # ClickHouse only: optional monotonic version for ReplacingMergeTree
+  # version_column: updated_at
 ```
 
 Checked after the first batch (and per batch) before the write. Created columns take their type from

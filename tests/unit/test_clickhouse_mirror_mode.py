@@ -231,6 +231,23 @@ def test_finalize_mirror_composite_key_delete_shape() -> None:
     assert pairs == {("a", "x"), ("b", "y")}
 
 
+def test_finalize_mirror_quotes_embedded_backticks_in_key_and_scope() -> None:
+    dest = ClickHouseDestination()
+    load_client = _fake_client()
+    finalize_client = _fake_client()
+    config = _config(upsert_key=["back`tick", "scope`part"])
+    opts = _options(mirror={"scope": ["scope`part"]})
+
+    with patch.object(ClickHouseDestination, "_connect", return_value=load_client):
+        dest.load([{"back`tick": "a", "scope`part": "s", "value": 1}], config, opts)
+    with patch.object(ClickHouseDestination, "_connect", return_value=finalize_client):
+        dest.finalize_sync(config, opts)
+
+    sql = finalize_client.command.call_args.args[0]
+    assert "toString(`scope``part`) IN" in sql
+    assert "toString(`back``tick`)" in sql
+
+
 def test_finalize_diff_mirror_deletes_exact_removed_keys() -> None:
     """Diff mirror uses IN against the removed list, independent of loaded keys."""
     dest = ClickHouseDestination()

@@ -59,7 +59,28 @@ def test_create_is_previewed_without_executing_ddl() -> None:
         "(`id` Int64, `score` Nullable(Float64), `payload` Nullable(String)) "
         "ENGINE = ReplacingMergeTree ORDER BY `id`"
     ]
+    assert "merge time and is nondeterministic" in preparation.warnings[0]
     client.command.assert_not_called()
+
+
+def test_version_column_is_quoted_and_makes_replacing_merge_deterministic() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.return_value = _result([(0,)])
+    options = SyncOptions()
+    options._source_column_types = {"id": "integer", "updated_at": "timestamp"}
+
+    with patch.object(destination, "_connect", return_value=client):
+        preparation = destination.prepare_table(
+            [{"id": 1, "updated_at": "2026-01-01T00:00:00"}],
+            _config(manage_table=True, version_column="updated_at"),
+            options,
+            dry_run=True,
+        )
+
+    assert "ENGINE = ReplacingMergeTree(`updated_at`) ORDER BY `id`" in preparation.ddl[0]
+    assert "`updated_at` DateTime64(6)" in preparation.ddl[0]
+    assert not preparation.warnings
 
 
 def test_keyless_create_uses_plain_mergetree_and_tuple_ordering() -> None:
@@ -124,6 +145,58 @@ def test_existing_type_drift_is_rejected_before_any_ddl() -> None:
             destination.prepare_table(
                 [{"id": 1, "name": "wrong family"}],
                 _config(manage_table=True),
+                options,
+                dry_run=False,
+            )
+
+    client.command.assert_not_called()
+
+
+def test_existing_version_column_must_have_a_supported_family() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result(
+            [
+                ("id", "Int64", "", "", "", ""),
+                ("updated_at", "Float64", "", "", "", ""),
+            ]
+        ),
+    ]
+    options = SyncOptions()
+    options._source_column_types = {"id": "integer", "updated_at": "timestamp"}
+
+    with patch.object(destination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="version column.*Float64"):
+            destination.prepare_table(
+                [{"id": 1, "updated_at": "2026-01-01T00:00:00"}],
+                _config(manage_table=True, version_column="updated_at"),
+                options,
+                dry_run=False,
+            )
+
+    client.command.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "destination_type",
+    ["Enum8('new' = 1)", "Array(String)", "Map(String, String)", "Tuple(String, UInt8)"],
+)
+def test_unsupported_destination_families_fail_closed_before_write(destination_type: str) -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result([("value", destination_type, "", "", "", "")]),
+    ]
+    options = SyncOptions()
+
+    with patch.object(destination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="incompatible.*value"):
+            destination.prepare_table(
+                [{"value": "scalar"}],
+                _config(manage_table=True, upsert_key=None),
                 options,
                 dry_run=False,
             )
@@ -200,6 +273,18 @@ def test_null_upsert_key_is_rejected_before_connect_or_create() -> None:
                 _config(manage_table=True),
                 SyncOptions(),
                 dry_run=False,
+            )
+    connect.assert_not_called()
+
+
+def test_empty_record_is_rejected_before_connect_or_create() -> None:
+    destination = ClickHouseDestination()
+    with patch.object(destination, "_connect") as connect:
+        with pytest.raises(ValueError, match="no fields at all"):
+            destination.load(
+                [{}, {"value": 1}],
+                _config(manage_table=True, upsert_key=None),
+                SyncOptions(),
             )
     connect.assert_not_called()
 
@@ -315,6 +400,26 @@ def test_python_values_have_conservative_clickhouse_types(value: Any, expected: 
     )
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [(2**63, "UInt64"), (-(2**63) - 1, "Int128")],
+)
+def test_inferred_integer_widths_do_not_overflow_int64(value: int, expected: str) -> None:
+    assert (
+        ClickHouseDestination._managed_clickhouse_type("value", None, [{"value": value}])
+        == expected
+    )
+
+
+def test_declared_uint64_preserves_width_and_checks_range() -> None:
+    assert (
+        ClickHouseDestination._managed_clickhouse_type("value", "UInt64", [{"value": 2**63}])
+        == "UInt64"
+    )
+    with pytest.raises(ValueError, match="UInt64 range.*before CREATE"):
+        ClickHouseDestination._managed_clickhouse_type("value", "UInt64", [{"value": -1}])
+
+
 def test_unmappable_python_value_is_refused_clearly() -> None:
     with pytest.raises(ValueError, match="Cannot map Python value type"):
         ClickHouseDestination._managed_clickhouse_type("value", None, [{"value": object()}])
@@ -339,6 +444,25 @@ def test_managed_load_preserves_swap_engine_ddl_shape() -> None:
         "CREATE TABLE `analytics`.`scores__drt_swap` AS" in call.args[0]
         for call in client.command.call_args_list
     )
+
+
+def test_swap_guard_quotes_embedded_backticks_in_key() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [_result([(2,)]), _result([(1,)])]
+    config = _config(upsert_key=["back`tick"])
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+
+    destination._judge_swap(
+        client,
+        config,
+        options,
+        "`scores`",
+        "`scores__drt_swap`",
+    )
+
+    assert "isNull(`back``tick`)" in client.query.call_args_list[1].args[0]
+    assert "ifNull(toString(`back``tick`), '')" in client.query.call_args_list[1].args[0]
 
 
 def test_append_alters_an_existing_replace_shadow_too() -> None:

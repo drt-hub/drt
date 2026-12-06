@@ -844,6 +844,20 @@
           "default": null,
           "title": "Upsert Key"
         },
+        "version_column": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "description": "Optional monotonic UInt/Int/DateTime column passed to ReplacingMergeTree; without it, duplicate-key replacement is merge-time and nondeterministic.",
+          "title": "Version Column"
+        },
         "secure": {
           "default": false,
           "title": "Secure",
