@@ -281,10 +281,14 @@ class ClickHouseDestinationConfig(BaseSqlDestinationConfig):
     database_env: str | None = None
     table: str  # unqualified table name (database set via database/database_env)
 
-    # Informational only for ClickHouse. drt does not enforce/create
-    # ReplacingMergeTree tables or apply upsert semantics from this field.
+    # Used by the managed INSERT path's ReplacingMergeTree ordering; this is
+    # still not an update-in-place guarantee.
     upsert_key: list[str] | None = None
     secure: bool = False  # use HTTPS/TLS; set port explicitly for your deployment (commonly 8443)
+    # Managed destination tables (#760, ADR 0016). StrictBool prevents YAML
+    # strings such as "false" from accidentally granting DDL permission.
+    manage_table: StrictBool = False
+    on_schema_change: Literal["fail", "ignore", "append_new_columns"] = "fail"
 
     def _describe_detail(self) -> str:
         return f"{self.table}"

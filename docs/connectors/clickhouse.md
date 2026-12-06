@@ -29,8 +29,10 @@ destination:
 | `user` / `user_env` | string | `default` | Username |
 | `password` / `password_env` | string | `""` | Password |
 | `table` | string | — | Target table (e.g. `analytics_scores` or `db.analytics_scores`) |
-| `upsert_key` | list[str] \| null | null | **Informational only** for the INSERT path — drt does not enforce or create `ReplacingMergeTree` tables. **Required** for `sync.mode: mirror` (used to identify which rows to DELETE). |
+| `upsert_key` | list[str] \| null | null | With `manage_table: true`, creates a `ReplacingMergeTree` ordered by these columns. Existing tables are never retyped. **Required** for `sync.mode: mirror`. |
 | `secure` | bool | `false` | Use HTTPS/TLS for the connection. Set the port explicitly for your deployment (typically `8443`). |
+| `manage_table` | bool | `false` | Opt in to CREATE/ALTER schema management before the first write. |
+| `on_schema_change` | `fail` \| `ignore` \| `append_new_columns` | `fail` | Policy for source columns absent from the target. Additions are nullable; drt never drops or retypes columns. |
 
 ## Authentication
 
@@ -54,6 +56,39 @@ secure: true
 port: 8443
 ```
 
+## Managed destination tables
+
+ClickHouse can opt into the managed-table contract from [ADR 0016](../adr/0016-managed-destination-tables.md):
+
+```yaml
+destination:
+  type: clickhouse
+  database: analytics
+  table: scores
+  upsert_key: [id]
+  manage_table: true
+  on_schema_change: append_new_columns
+```
+
+When the target is missing, drt previews or executes a quoted `CREATE TABLE IF NOT EXISTS`.
+With `upsert_key`, the conservative engine is `ReplacingMergeTree ORDER BY` the key; without a
+key it is `MergeTree ORDER BY tuple()`. Key columns are non-null so the generated sorting key is
+valid on stock ClickHouse, while other created columns are `Nullable(...)`.
+
+The inferred types are deliberately small: `String`, `Int64`, `Float64`, `Bool`, `Date`,
+`DateTime64(6)`, and JSON objects/lists represented as `String`. An unmappable Python value or an
+all-null column without a declared/source type fails before DDL or inserts. `append_new_columns`
+uses `ALTER TABLE ... ADD COLUMN IF NOT EXISTS ... Nullable(...)`; `ignore` filters the new field
+from the batch; `fail` stops before writing. No policy drops or retypes an existing column.
+
+`drt run --dry-run` and `drt plan` show the same CREATE/ALTER statements without executing them.
+For a `replace_strategy: swap` run, the shadow is still created with `CREATE TABLE shadow AS
+live`, so its `ReplacingMergeTree`/`MergeTree` engine and ordering survive the exchange.
+
+`ReplacingMergeTree` deduplication is merge-time behavior, not an update-in-place operation. Readers
+that need one settled row per key should use `FINAL` or an explicit `argMax`/aggregation query;
+the insert retry token behavior is unchanged.
+
 ## Deduplication strategy
 
 ClickHouse deduplicates with `ReplacingMergeTree` at **merge time** — the destination INSERTs rows as-is and the table engine collapses duplicates by the `ORDER BY` keys when it merges parts. Create the destination table with:
@@ -68,7 +103,8 @@ ENGINE = ReplacingMergeTree(updated_at)
 ORDER BY user_id;
 ```
 
-`upsert_key` on the destination config is **informational only** for the INSERT path — drt does not enforce or create `ReplacingMergeTree`. It is only consumed by `sync.mode: mirror` (see below).
+For a pre-provisioned table, `upsert_key` remains a declaration used by mirror and the existing
+insert/diff paths; drt does not alter that table's engine or ordering.
 
 ## Common Patterns
 
@@ -207,6 +243,6 @@ into the destination and cannot be un-sent. See
 - Requires `pip install drt-core[clickhouse]` (uses `clickhouse-connect`)
 - **Query tagging** ([#768](https://github.com/drt-hub/drt/issues/768)): `TRUNCATE`/DDL/mirror-`DELETE` statements get a leading `/* drt app=drt sync=<name> run_id=<id> ... */` comment by default. The row-write path itself (`client.insert()`) is a streaming API call, not SQL text, so it isn't tagged — see `query_tagging` in `docs/llm/API_REFERENCE.md`.
 - Each record is inserted individually to enable row-level error tracking (consistent with PostgreSQL and MySQL destination patterns)
-- For deduplication on the INSERT path, **create the destination table with `ReplacingMergeTree`** — `upsert_key` on the config is informational only for non-mirror modes
+- For deduplication on the INSERT path, **create the destination table with `ReplacingMergeTree`**, or set `manage_table: true` so drt creates it from `upsert_key`
 - `drt test` validators (row_count, not_null, freshness, unique, accepted_values, query) work with ClickHouse
 - `--dry-run` shows row count diff for `mode: replace`

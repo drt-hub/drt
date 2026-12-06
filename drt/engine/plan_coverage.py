@@ -76,7 +76,9 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     ),
     "snowflake": _SQL_READ,
     "databricks": _SQL_READ,
-    "clickhouse": _SQL_READ,
+    "clickhouse": PlanCoverage(
+        "available", "Managed-table CREATE/ALTER statements are previewed without execution."
+    ),
     "bigquery": PlanCoverage(
         "partial",
         "Only `mode: insert` (append-only) can be planned. `merge`, mirror and replace need a "

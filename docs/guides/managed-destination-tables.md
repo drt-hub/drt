@@ -1,13 +1,13 @@
 # Managed destination tables
 
-PostgreSQL and MySQL destinations can opt into a pre-load schema check and narrowly managed DDL
+PostgreSQL, MySQL, and ClickHouse destinations can opt into a pre-load schema check and narrowly managed DDL
 ([#760](https://github.com/drt-hub/drt/issues/760),
 [ADR 0016](../adr/0016-managed-destination-tables.md)). This first release can create a missing
 table or append nullable columns. It never drops, renames, or changes the type of a column.
 
 ```yaml
 destination:
-  type: postgres                 # or mysql
+  type: postgres                 # postgres, mysql, or clickhouse
   table: public.users_enriched
   upsert_key: [id]
   manage_table: true             # strict boolean; default false
@@ -32,19 +32,21 @@ table without granting CREATE permission.
 | Destination column absent from source | Allowed when nullable or defaulted; otherwise error | Same | Same |
 | Incompatible type, when source metadata is available | Error with migration guidance | Not checked | Error with migration guidance |
 
-Creation and appended columns use declared `sync.columns` types when present, then source cursor
-metadata when a source exposes it, then the portable `TEXT` fallback. Declarations are mapped
-through `sync.field_mappings` before destination DDL is built.
+PostgreSQL and MySQL creation/appends use declared `sync.columns` types when present, then source
+cursor metadata when a source exposes it, then the portable `TEXT` fallback. Declarations are
+mapped through `sync.field_mappings` before destination DDL is built. ClickHouse uses the same
+declarations and source metadata, but has no text fallback: it infers the supported ClickHouse
+type from Python values and refuses an unmappable or all-null column.
 
-| `sync.columns[].type` | PostgreSQL | MySQL |
-|---|---|---|
-| `string` | `TEXT` | `TEXT` |
-| `number` | `NUMERIC` | `DECIMAL(65, 30)` |
-| `integer` | `BIGINT` | `BIGINT` |
-| `boolean` | `BOOLEAN` | `BOOLEAN` |
-| `timestamp` | `TIMESTAMPTZ` | `DATETIME(6)` |
-| `date` | `DATE` | `DATE` |
-| `json` | `JSONB` | `JSON` |
+| `sync.columns[].type` | PostgreSQL | MySQL | ClickHouse |
+|---|---|---|---|
+| `string` | `TEXT` | `TEXT` | `Nullable(String)` |
+| `number` | `NUMERIC` | `DECIMAL(65, 30)` | `Nullable(Float64)` |
+| `integer` | `BIGINT` | `BIGINT` | `Nullable(Int64)` |
+| `boolean` | `BOOLEAN` | `BOOLEAN` | `Nullable(Bool)` |
+| `timestamp` | `TIMESTAMPTZ` | `DATETIME(6)` | `Nullable(DateTime64(6))` |
+| `date` | `DATE` | `DATE` | `Nullable(Date)` |
+| `json` | `JSONB` | `JSON` | `Nullable(String)` |
 
 A MySQL string or fallback `upsert_key` uses `VARCHAR(255)` because MySQL cannot make an
 unrestricted `TEXT` column a primary key. A newly created table gets a primary key from
@@ -62,6 +64,15 @@ timezone-loss cases that pass the family check.
 `append_new_columns` always adds nullable columns. `ignore` removes unshared columns from every
 batch in the run and emits a warning. A non-null destination column with no default must still be
 present in the source under every policy.
+
+ClickHouse is conservative about values when it must infer a DDL type without a declaration or
+source metadata: Python `str`, `int`, `float`, `bool`, `date`, `datetime`, and JSON objects/lists
+map to `String`, `Int64`, `Float64`, `Bool`, `Date`, `DateTime64(6)`, and `String` respectively.
+Mixed or unsupported values, and an all-null column, are refused with a message telling the
+operator to declare `sync.columns[].type` or cast the model output. A managed ClickHouse table with
+an `upsert_key` uses `ReplacingMergeTree ORDER BY` that key; without one it uses
+`MergeTree ORDER BY tuple()`. ReplacingMergeTree settles duplicates only during merges, so reads
+that require one row per key should use `FINAL` or `argMax`.
 
 ## Dry runs and plans
 
@@ -101,9 +112,10 @@ redaction.
 
 ## Non-goals and transaction boundary
 
-- Snowflake, BigQuery, Databricks, ClickHouse, and non-SQL destinations reject these keys in this
-  release instead of silently ignoring them.
+- Snowflake, BigQuery, Databricks, and non-SQL destinations reject these keys instead of silently
+  ignoring them.
 - Column drops, renames, type migrations, and constraint/index management on existing tables are
   not performed.
-- DDL is not atomic with the load. drt commits compatible DDL before writing rows; a later load
-  failure leaves the created table or appended nullable columns in place.
+- DDL is not atomic with the load. drt executes compatible ClickHouse DDL before writing rows; a
+  later load failure leaves the created table or appended nullable columns in place. ClickHouse
+  `CREATE TABLE shadow AS live` preserves the managed engine during replace swaps.

@@ -68,6 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **ClickHouse managed destination tables** ([#760](https://github.com/drt-hub/drt/issues/760), [ADR 0016](docs/adr/0016-managed-destination-tables.md)): `manage_table: true` can create a missing target as `ReplacingMergeTree` ordered by `upsert_key`, or as `MergeTree ORDER BY tuple()` without one. `on_schema_change` supports fail/ignore/nullable `ADD COLUMN IF NOT EXISTS`; columns are never dropped or retyped. CREATE/ALTER DDL is previewed by `drt plan` and `--dry-run`, and replace swaps preserve the managed engine through `CREATE TABLE AS`. ClickHouse's merge-time deduplication, retry tokens, and backfill exclusion are unchanged.
+
 ## [1.4.0] - 2026-12-04
 
 **Safe retries and backfill.** This release makes replays and long backfills safe. If you run drt against SaaS APIs, message queues or webhooks, read the ⚠️ behaviour changes under *Changed* before upgrading: a create whose response was lost is now reported as delivery-unknown instead of being sent a second time. Windowed backfill is verified against real BigQuery, Snowflake and Databricks, and the Kafka destination and Salesforce Bulk `match_policy` land.

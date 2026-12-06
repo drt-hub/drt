@@ -76,9 +76,10 @@ narrower pre-provisioned types.
 
 ### 5. Phasing
 
-Postgres and MySQL first, then Snowflake, BigQuery, Databricks (the order #317 and #340 used).
-`plan_coverage` gets a line per destination as it lands. Each warehouse's DDL dialect is behind the
-existing `sql_base` seam; no new abstraction.
+Postgres and MySQL first, with ClickHouse now following through the same additive capability while
+keeping its HTTP insert path separate. Snowflake, BigQuery, and Databricks remain future phases.
+`plan_coverage` gets a line per destination as it lands. Each SQL dialect keeps its DDL behind its
+existing destination seam; ClickHouse intentionally does not inherit the DB-API `sql_base` path.
 
 ## Non-goals
 
@@ -101,5 +102,5 @@ Confirmed by the maintainer on 2026-10-28, all as proposed:
 
 1. `on_schema_change` defaults to `fail`.
 2. A missing table with `manage_table: false` is a clear pre-load error.
-3. First release: Postgres + MySQL.
+3. Initial release: Postgres + MySQL; ClickHouse is the next dialect-specific implementation.
 4. Executed DDL is recorded in run history (additive).

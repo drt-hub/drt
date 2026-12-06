@@ -51,12 +51,15 @@ Example sync YAML:
 from __future__ import annotations
 
 import json
+import logging
 import uuid
+from dataclasses import dataclass
+from datetime import date, datetime
 from typing import Any, Literal
 
 from drt.config.credentials import resolve_env
 from drt.config.models import ClickHouseDestinationConfig, DestinationConfig, SyncOptions
-from drt.destinations.base import SyncResult
+from drt.destinations.base import SyncResult, TablePreparation
 from drt.destinations.row_errors import RowError
 from drt.destinations.sql_utils import tag_query
 from drt.engine.guards import (
@@ -65,6 +68,16 @@ from drt.engine.guards import (
     judge_delete_guards,
     run_cleanup_preserving_guard,
 )
+
+
+@dataclass(frozen=True)
+class _ClickHouseTableColumn:
+    """The small part of DESCRIBE TABLE needed by managed-table checks."""
+
+    name: str
+    data_type: str
+    nullable: bool
+    has_default: bool
 
 
 class ClickHouseDestination:
@@ -88,10 +101,407 @@ class ClickHouseDestination:
         # tracked strategy) is restricted to rows whose scope values are in
         # this set.
         self._mirror_scopes: set[tuple[Any, ...]] | None = None
+        # Managed destination tables (#760). ClickHouse has a separate HTTP
+        # command/query API rather than the DB-API cursor used by the SQL base.
+        self._managed_table_checked = False
+        self._managed_known_columns: dict[str, str] = {}
+        self._managed_required_columns: set[str] = set()
+        self._managed_allowed_columns: set[str] | None = None
+        self._managed_dry_run_created = False
+        self._managed_json_columns: set[str] = set()
 
     def supported_modes(self) -> frozenset[str]:
         """Declare the advanced sync modes implemented by ClickHouse."""
         return frozenset({"replace", "mirror"})
+
+    def prepare_table(
+        self,
+        records: list[dict[str, Any]],
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+        *,
+        dry_run: bool,
+    ) -> TablePreparation:
+        """Reconcile an opted-in ClickHouse table before a batch is written.
+
+        The check is deliberately independent of the insert path. Existing
+        ClickHouse configs do not issue an extra query, while managed configs
+        get the same plan/dry-run DDL preview contract as Postgres/MySQL.
+        """
+        configured_fields = set(getattr(config, "model_fields_set", set()))
+        if (
+            not records
+            or not isinstance(config, ClickHouseDestinationConfig)
+            or not ({"manage_table", "on_schema_change"} & configured_fields)
+        ):
+            return TablePreparation(records)
+
+        batch_columns = self._managed_union_columns(records)
+        normalized_batch = {column: column for column in batch_columns}
+        unseen = set(normalized_batch) - self._managed_known_columns.keys()
+
+        if self._managed_table_checked:
+            self._managed_validate_required_columns(records, config.table)
+            if not unseen:
+                return TablePreparation(self._managed_filter_columns(records))
+
+        source_by_name = dict(self._managed_known_columns)
+        source_by_name.update(normalized_batch)
+        source_columns = list(source_by_name.values())
+        active_upsert_keys = list(config.upsert_key or [])
+        missing_keys = [key for key in active_upsert_keys if key not in source_by_name]
+        if missing_keys:
+            raise ValueError(
+                f"destination.upsert_key column(s) {missing_keys} are absent from the "
+                "source batch; refusing schema reconciliation before any DDL or write."
+            )
+
+        table_q = self._quote_ident(config.table)
+        client = self._connect(config)
+        ddl: list[str] = []
+        warnings: list[str] = []
+        try:
+            exists_result = client.query(tag_query(f"EXISTS TABLE {table_q}", sync_options))
+            exists = bool(exists_result.result_rows and exists_result.result_rows[0][0])
+
+            if not exists and self._managed_dry_run_created:
+                new_columns = [normalized_batch[column] for column in unseen]
+                sync_options._managed_new_columns.update(new_columns)
+                if config.on_schema_change == "fail" and new_columns:
+                    raise self._managed_new_columns_error(config.table, new_columns)
+                if config.on_schema_change == "ignore" and new_columns:
+                    self._managed_allowed_columns = set(self._managed_known_columns)
+                    warnings.append(self._managed_ignore_warning(config.table, new_columns))
+                elif new_columns:
+                    for column in new_columns:
+                        ddl.append(
+                            self._managed_build_add_column(
+                                config,
+                                column,
+                                sync_options._source_column_types.get(column),
+                                records,
+                            )
+                        )
+                self._managed_known_columns.update(normalized_batch)
+                self._managed_table_checked = True
+                return TablePreparation(
+                    self._managed_filter_columns(records), ddl=ddl, warnings=warnings
+                )
+
+            if not exists:
+                sync_options._managed_table_missing = True
+                if not config.manage_table:
+                    message = (
+                        f"Destination table {config.table!r} does not exist. Create it first, "
+                        "or set destination.manage_table: true to let drt create it."
+                    )
+                    if sync_options._planning:
+                        sync_options._managed_table_unavailable_reason = message
+                        self._managed_known_columns.update(normalized_batch)
+                        self._managed_table_checked = True
+                        return TablePreparation(records)
+                    raise ValueError(message)
+
+                statement = self._managed_build_create_table(
+                    config, source_columns, sync_options._source_column_types, records
+                )
+                ddl.append(statement)
+                if dry_run:
+                    self._managed_dry_run_created = True
+                    self._managed_required_columns = set(active_upsert_keys)
+                    self._managed_validate_required_columns(records, config.table)
+                    self._managed_known_columns.update(normalized_batch)
+                    self._managed_table_checked = True
+                    return TablePreparation(records, ddl=ddl)
+
+                self._execute_managed_ddl(client, statement, "CREATE", config.table)
+                sync_options._executed_ddl.append(statement)
+                exists = True
+
+            destination_columns = self._managed_describe_table(client, table_q)
+            if not destination_columns:
+                raise RuntimeError(
+                    f"Destination table {config.table!r} is still unavailable after CREATE."
+                )
+            by_name = {column.name: column for column in destination_columns}
+            self._managed_required_columns = {
+                column.name
+                for column in destination_columns
+                if not column.nullable and not column.has_default
+            }
+            self._managed_validate_required_columns(records, config.table)
+            missing_upsert_columns = [key for key in active_upsert_keys if key not in by_name]
+            if missing_upsert_columns:
+                raise ValueError(
+                    f"Destination table {config.table!r} is missing upsert_key column(s) "
+                    f"{missing_upsert_columns}; drt never adds or changes key constraints."
+                )
+
+            new_columns = [column for column in source_columns if column not in by_name]
+            sync_options._managed_new_columns.update(new_columns)
+            if new_columns and config.on_schema_change == "fail":
+                raise self._managed_new_columns_error(config.table, new_columns)
+            if new_columns and config.on_schema_change == "ignore":
+                self._managed_allowed_columns = set(by_name)
+                warnings.append(self._managed_ignore_warning(config.table, new_columns))
+            elif new_columns:
+                for column in new_columns:
+                    statement = self._managed_build_add_column(
+                        config,
+                        column,
+                        sync_options._source_column_types.get(column),
+                        records,
+                    )
+                    if dry_run:
+                        ddl.append(statement)
+                    else:
+                        self._execute_managed_ddl(client, statement, "ALTER", config.table)
+                        ddl.append(statement)
+                        sync_options._executed_ddl.append(statement)
+                        if self._swap_shadow_created and self._swap_table == config.table:
+                            shadow = f"{config.table}__drt_swap"
+                            shadow_statement = statement.replace(
+                                f"ALTER TABLE {table_q} ",
+                                f"ALTER TABLE {self._quote_ident(shadow)} ",
+                                1,
+                            )
+                            self._execute_managed_ddl(client, shadow_statement, "ALTER", shadow)
+                            ddl.append(shadow_statement)
+                            sync_options._executed_ddl.append(shadow_statement)
+
+            self._managed_known_columns.update(normalized_batch)
+            self._managed_table_checked = True
+            return TablePreparation(
+                self._managed_filter_columns(records), ddl=ddl, warnings=warnings
+            )
+        finally:
+            client.close()
+
+    @staticmethod
+    def _managed_union_columns(records: list[dict[str, Any]]) -> list[str]:
+        columns: list[str] = []
+        seen: set[str] = set()
+        for record in records:
+            for column in record:
+                if column not in seen:
+                    seen.add(column)
+                    columns.append(column)
+        return columns
+
+    @staticmethod
+    def _managed_new_columns_error(table: str, columns: list[str]) -> ValueError:
+        return ValueError(
+            f"Source has new column(s) {sorted(columns)} not present in destination table "
+            f"{table!r}. Set destination.on_schema_change to ignore or append_new_columns, "
+            "or migrate the table manually. drt never drops, renames, or retypes columns."
+        )
+
+    @staticmethod
+    def _managed_ignore_warning(table: str, columns: list[str]) -> str:
+        return (
+            f"Ignoring new source column(s) {sorted(columns)} for destination table {table!r}; "
+            "only columns already shared with the table will be loaded."
+        )
+
+    def _managed_filter_columns(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if self._managed_allowed_columns is None:
+            return records
+        allowed = self._managed_allowed_columns
+        return [
+            {key: value for key, value in record.items() if key in allowed} for record in records
+        ]
+
+    def _managed_validate_required_columns(self, records: list[dict[str, Any]], table: str) -> None:
+        if not self._managed_required_columns:
+            return
+        missing = sorted(
+            {
+                column
+                for record in records
+                for column in self._managed_required_columns
+                if column not in record
+            }
+        )
+        if missing:
+            raise ValueError(
+                f"Destination table {table!r} has required column(s) {missing} missing from one "
+                "or more source records. Make them nullable, add a default, or include them "
+                "in every record; drt will not drop or weaken columns."
+            )
+
+    def _managed_encode_json_columns(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Encode managed JSON values because their ClickHouse type is String."""
+        if not self._managed_json_columns:
+            return records
+        return [
+            {
+                key: json.dumps(value, default=str)
+                if key in self._managed_json_columns and isinstance(value, (dict, list))
+                else value
+                for key, value in record.items()
+            }
+            for record in records
+        ]
+
+    @staticmethod
+    def _managed_describe_table(client: Any, table_q: str) -> list[_ClickHouseTableColumn]:
+        result = client.query(f"DESCRIBE TABLE {table_q}")
+        columns: list[_ClickHouseTableColumn] = []
+        for row in result.result_rows:
+            name = str(row[0])
+            data_type = str(row[1])
+            default_type = str(row[2]) if len(row) > 2 else ""
+            columns.append(
+                _ClickHouseTableColumn(
+                    name=name,
+                    data_type=data_type,
+                    nullable=data_type.startswith("Nullable("),
+                    has_default=bool(default_type),
+                )
+            )
+        return columns
+
+    @staticmethod
+    def _managed_clickhouse_type(
+        column: str,
+        source_type: str | None,
+        records: list[dict[str, Any]],
+    ) -> str:
+        if source_type:
+            normalized = source_type.strip().lower()
+            if normalized.startswith("nullable(") and normalized.endswith(")"):
+                normalized = normalized[9:-1].strip()
+            if any(token in normalized for token in ("bool", "boolean")):
+                return "Bool"
+            if any(token in normalized for token in ("date_time", "datetime", "timestamp")):
+                return "DateTime64(6)"
+            if normalized in {"date", "date32"} or normalized.startswith("date("):
+                return "Date"
+            if any(
+                token in normalized
+                for token in ("int", "integer", "bigint", "smallint", "tinyint", "uint")
+            ):
+                return "Int64"
+            if any(
+                token in normalized for token in ("float", "double", "decimal", "numeric", "number")
+            ):
+                return "Float64"
+            if any(token in normalized for token in ("json", "variant", "object", "array", "map")):
+                return "String"
+            if any(token in normalized for token in ("char", "text", "string", "uuid")):
+                return "String"
+            raise ValueError(
+                f"Cannot map source type {source_type!r} for ClickHouse column {column!r}; "
+                "declare a supported sync.columns type or cast the model output."
+            )
+
+        values = [
+            record[column] for record in records if column in record and record[column] is not None
+        ]
+        if not values:
+            raise ValueError(
+                f"Cannot infer a ClickHouse type for column {column!r}: all values are null. "
+                "Declare sync.columns[].type or provide a non-null value."
+            )
+        if all(isinstance(value, bool) for value in values):
+            return "Bool"
+        if all(isinstance(value, int) and not isinstance(value, bool) for value in values):
+            return "Int64"
+        if all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in values):
+            return "Float64"
+        if all(isinstance(value, datetime) for value in values):
+            return "DateTime64(6)"
+        if all(isinstance(value, date) and not isinstance(value, datetime) for value in values):
+            return "Date"
+        if all(isinstance(value, str) for value in values):
+            return "String"
+        if all(isinstance(value, (dict, list)) for value in values):
+            return "String"
+        found = sorted({type(value).__name__ for value in values})
+        raise ValueError(
+            f"Cannot map Python value type(s) {found} for ClickHouse column {column!r}; "
+            "supported values are str, int, float, bool, date, datetime, and JSON objects/lists."
+        )
+
+    def _managed_build_create_table(
+        self,
+        config: ClickHouseDestinationConfig,
+        columns: list[str],
+        source_types: dict[str, str],
+        records: list[dict[str, Any]],
+    ) -> str:
+        keys = set(config.upsert_key or [])
+        definitions = []
+        for column in columns:
+            data_type = self._managed_clickhouse_type(column, source_types.get(column), records)
+            if source_types.get(column) and any(
+                token in source_types[column].strip().lower()
+                for token in ("json", "variant", "object", "array", "map")
+            ):
+                self._managed_json_columns.add(column)
+            elif any(isinstance(record.get(column), (dict, list)) for record in records):
+                self._managed_json_columns.add(column)
+            nullability = "" if column in keys else "Nullable"
+            definitions.append(
+                f"{self._quote_ident(column)} "
+                f"{data_type if not nullability else f'{nullability}({data_type})'}"
+            )
+        if config.upsert_key:
+            order_by = (
+                self._quote_ident(config.upsert_key[0])
+                if len(config.upsert_key) == 1
+                else "("
+                + ", ".join(self._quote_ident(column) for column in config.upsert_key)
+                + ")"
+            )
+            engine = "ReplacingMergeTree"
+        else:
+            order_by = "tuple()"
+            engine = "MergeTree"
+        return (
+            f"CREATE TABLE IF NOT EXISTS {self._quote_ident(config.table)} "
+            f"({', '.join(definitions)}) ENGINE = {engine} ORDER BY {order_by}"
+        )
+
+    def _managed_build_add_column(
+        self,
+        config: ClickHouseDestinationConfig,
+        column: str,
+        source_type: str | None,
+        records: list[dict[str, Any]],
+    ) -> str:
+        data_type = self._managed_clickhouse_type(column, source_type, records)
+        if source_type and any(
+            token in source_type.strip().lower()
+            for token in ("json", "variant", "object", "array", "map")
+        ):
+            self._managed_json_columns.add(column)
+        elif any(isinstance(record.get(column), (dict, list)) for record in records):
+            self._managed_json_columns.add(column)
+        return (
+            f"ALTER TABLE {self._quote_ident(config.table)} ADD COLUMN IF NOT EXISTS "
+            f"{self._quote_ident(column)} Nullable({data_type})"
+        )
+
+    @staticmethod
+    def _execute_managed_ddl(client: Any, statement: str, privilege: str, table: str) -> None:
+        try:
+            client.command(statement)
+        except Exception as exc:  # noqa: BLE001 — preserve a useful DDL boundary
+            raise RuntimeError(
+                f"Could not {privilege} destination table {table!r} before loading: "
+                f"{type(exc).__name__}: {exc}"
+            ) from None
+
+    def reset_write_state(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
+        """Clear per-run managed-table state after real or preview runs."""
+        del config, sync_options
+        self._managed_table_checked = False
+        self._managed_known_columns = {}
+        self._managed_required_columns = set()
+        self._managed_allowed_columns = None
+        self._managed_dry_run_created = False
+        self._managed_json_columns = set()
 
     def load(
         self,
@@ -102,6 +512,19 @@ class ClickHouseDestination:
         assert isinstance(config, ClickHouseDestinationConfig)
         if not records:
             return SyncResult()
+
+        preparation = self.prepare_table(
+            records,
+            config,
+            sync_options,
+            dry_run=False,
+        )
+        records = preparation.records
+        records = self._managed_encode_json_columns(records)
+        for warning in preparation.warnings:
+            logging.getLogger(__name__).warning(warning)
+        if not records:
+            return SyncResult(ddl=preparation.ddl)
 
         # A record with zero populated fields carries nothing to write --
         # fail fast rather than let it become a signature run with
@@ -238,6 +661,7 @@ class ClickHouseDestination:
         finally:
             client.close()
 
+        result.ddl.extend(preparation.ddl)
         return result
 
     def _contiguous_signature_runs(

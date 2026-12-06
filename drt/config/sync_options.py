@@ -1348,11 +1348,11 @@ class SyncConfig(BaseModel):
             return value
         reserved = sorted({"manage_table", "on_schema_change"} & destination.keys())
         destination_type = destination.get("type")
-        if reserved and destination_type not in {"postgres", "mysql"}:
+        if reserved and destination_type not in {"postgres", "mysql", "clickhouse"}:
             keys = ", ".join(reserved)
             raise ValueError(
-                f"destination key(s) {keys} are supported only for postgres and mysql "
-                "in the first managed-tables release; remove them for destination "
+                f"destination key(s) {keys} are supported only for postgres, mysql, and clickhouse "
+                "for built-in managed-table destinations; remove them for destination "
                 f"type {destination_type!r}."
             )
         return value

@@ -8,7 +8,7 @@
 
 | Destination | Coverage note |
 |---|---|
-| `clickhouse` | True keyed target diff. |
+| `clickhouse` | Managed-table CREATE/ALTER statements are previewed without execution. |
 | `databricks` | True keyed target diff. |
 | `mysql` | Managed-table CREATE/ALTER statements are previewed without execution. |
 | `postgres` | Managed-table CREATE/ALTER statements are previewed without execution. |
