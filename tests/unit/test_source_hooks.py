@@ -17,6 +17,7 @@ from drt.config.credentials import (
     SQLiteProfile,
     SQLServerProfile,
 )
+from drt.config.hooks import HookStatement, SyncHooksConfig
 from drt.config.models import SyncConfig
 from drt.destinations.base import SyncResult
 from drt.engine.sync import run_sync
@@ -267,6 +268,54 @@ def test_run_sync_rejects_hooks_for_library_callers_before_extraction(tmp_path: 
         )
 
 
+def test_run_sync_rejects_backfill_with_sync_hooks_before_state_or_extraction(
+    tmp_path: Path,
+) -> None:
+    sync = SyncConfig.model_validate(
+        {
+            "name": "hooked_backfill",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.test"},
+            "sync": {
+                "mode": "incremental",
+                "cursor_field": "id",
+                "backfill": {"window": 10, "start": 0},
+            },
+        }
+    )
+    # Simulate a plugin or in-memory mutation bypassing the config validator;
+    # the engine must retain the same fail-closed boundary.
+    sync.sync.hooks = SyncHooksConfig(pre_extract=[HookStatement(sql="SELECT 1")])
+
+    class Source:
+        def extract(self, *_args: Any, **_kwargs: Any):
+            raise AssertionError("incompatible backfill/hooks must precede extraction")
+            yield {}
+
+    class Observer:
+        def read_window_checkpoint(self, _sync_name: str) -> tuple[str | None, str | None]:
+            raise AssertionError("incompatible backfill/hooks must precede checkpoint reads")
+
+        def checkpoint_window(self, *_args: Any) -> str:
+            raise AssertionError("incompatible backfill/hooks must precede checkpoint writes")
+
+    state = MagicMock()
+    with pytest.raises(ValueError, match=r"sync\.backfill cannot be combined with sync\.hooks"):
+        run_sync(
+            sync,
+            Source(),  # type: ignore[arg-type]
+            Destination(),
+            SQLiteProfile(type="sqlite", database=":memory:"),
+            tmp_path,
+            state_manager=state,
+            observer=Observer(),  # type: ignore[arg-type]
+            allow_hooks=True,
+            allow_backfill_execution=True,
+        )
+
+    state.get_last_sync.assert_not_called()
+
+
 class _OutcomeSource:
     def __init__(self, outcomes: object) -> None:
         self.outcomes = outcomes
@@ -501,6 +550,49 @@ def test_execute_hook_statements_timeout_cancels_and_redacts_failure(
         raised.value
     )
     assert "secret_password" not in str(raised.value)
+
+
+def test_execute_hook_statements_stale_timer_cannot_cancel_later_statement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    timers: list[Any] = []
+    cancel_calls: list[object] = []
+
+    class DeferredTimer:
+        def __init__(self, _seconds: float, callback: Any) -> None:
+            self.callback = callback
+            timers.append(self)
+
+        def start(self) -> None:
+            if len(timers) == 2:
+                # The first timer was cancelled, but its callback was already
+                # queued. It fires while the second statement is active.
+                timers[0].callback()
+
+        def cancel(self) -> None:
+            pass
+
+    monkeypatch.setattr("drt.sources.hooks.threading.Timer", DeferredTimer)
+
+    execute_calls: list[str] = []
+
+    def execute(_conn: object, sql: str, _timeout: float) -> None:
+        execute_calls.append(sql)
+
+    def cancel(conn: object) -> None:
+        cancel_calls.append(conn)
+
+    execute_hook_statements(
+        [HookExecutionStatement("SELECT 1", 1.0), HookExecutionStatement("SELECT 2", 1.0)],
+        {"phase": "pre_extract"},
+        None,
+        connect=lambda: object(),
+        execute=execute,
+        cancel=cancel,
+    )
+
+    assert execute_calls == ["SELECT 1", "SELECT 2"]
+    assert cancel_calls == []
 
 
 @pytest.mark.parametrize("signal", [KeyboardInterrupt, SystemExit])

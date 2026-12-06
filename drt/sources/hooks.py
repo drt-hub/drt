@@ -100,22 +100,53 @@ def execute_hook_statements(
             timed_out = threading.Event()
             cancellation_failed = threading.Event()
             timer: threading.Timer | None = None
+            watchdog_lock = threading.Lock()
+            statement_token = object()
+            watchdog_active = True
+            cancellation_running = False
+            cancellation_finished = threading.Event()
+
+            def stop_watchdog() -> None:
+                nonlocal watchdog_active
+                if timer is None:
+                    return
+                with watchdog_lock:
+                    watchdog_active = False
+                    wait_for_cancellation = cancellation_running
+                timer.cancel()
+                if wait_for_cancellation:
+                    cancellation_finished.wait()
+
             if cancel is not None:
 
-                def interrupt() -> None:
-                    timed_out.set()
+                def interrupt(callback_token: object = statement_token) -> None:
+                    nonlocal cancellation_running
+                    with watchdog_lock:
+                        if callback_token is not statement_token or not watchdog_active:
+                            return
+                        cancellation_running = True
+                        timed_out.set()
                     try:
                         cancelled = cancel(conn)
                         if cancelled is False:
                             cancellation_failed.set()
                     except Exception:
                         cancellation_failed.set()
+                    finally:
+                        with watchdog_lock:
+                            cancellation_running = False
+                            cancellation_finished.set()
 
                 timer = threading.Timer(statement.timeout_seconds, interrupt)
                 timer.daemon = True
                 timer.start()
             try:
                 execute(conn, hook_sql(statement.sql, phase, query_tags), statement.timeout_seconds)
+                # Close this statement's cancellation window before inspecting
+                # the result or advancing to the next statement. A timer that
+                # already entered the callback is allowed to finish, but it
+                # cannot race with a later statement on the same connection.
+                stop_watchdog()
                 if timed_out.is_set():
                     error_code = (
                         "timeout_cancellation_failed"
@@ -145,8 +176,7 @@ def execute_hook_statements(
                 # watchdog and closes the owned connection.
                 raise
             finally:
-                if timer is not None:
-                    timer.cancel()
+                stop_watchdog()
             outcomes.append(_outcome(phase, index, "success", started))
         if commit is not None:
             commit(conn)

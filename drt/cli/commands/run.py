@@ -1190,9 +1190,21 @@ def run(
         # validate project source hooks once, and sync/backfill/destination
         # rules only for the final selection after every selector and --failed.
         from drt.config.hooks import ensure_hook_configuration
+        from drt.engine.sync import ensure_sync_hooks_allowed
 
         try:
             ensure_hook_configuration(project, syncs, source_type=getattr(profile, "type", ""))
+            # The entry-point gate must run before --full-refresh can clear a
+            # watermark, and before source/destination setup or worker
+            # submission. Keep this at invocation scope so a rejected run is
+            # side-effect free even when --full-refresh was requested.
+            for sync in syncs:
+                ensure_sync_hooks_allowed(
+                    sync,
+                    allow_hooks=True,
+                    entry_point="drt run",
+                    project=project,
+                )
         except ValueError as e:
             print_error(str(e))
             raise typer.Exit(1)

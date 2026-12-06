@@ -112,6 +112,26 @@ def test_dry_run_previews_without_actually_clearing(project: Path) -> None:
     )
 
 
+def test_rejected_project_hook_does_not_clear_watermark(project: Path) -> None:
+    (project / "drt_project.yml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "p",
+                "profile": "dev",
+                "version": "1",
+                "on_run_start": [{"sql": "SELECT 1"}],
+            }
+        )
+    )
+
+    result = runner.invoke(app, ["run", "--select", "users", "--full-refresh"])
+
+    assert result.exit_code == 1
+    assert "on_run_start hooks are not supported through drt run" in result.output
+    after = StateManager(project).get_last_sync("users")
+    assert after is not None and after.last_cursor_value == "2026-06-01"
+
+
 def test_without_the_flag_nothing_is_reset(project: Path) -> None:
     storage = MagicMock()
     with patch("drt.cli.commands.run.get_watermark_storage", return_value=storage):

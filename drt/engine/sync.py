@@ -609,11 +609,16 @@ def run_sync(
     ensure_sync_hooks_allowed(
         sync, allow_hooks=allow_hooks, entry_point=hook_entry_point, project=project
     )
+    backfill = sync.sync.backfill
+    if backfill is not None and sync.sync.hooks is not None:
+        raise ValueError(
+            "sync.backfill cannot be combined with sync.hooks in hook v1; "
+            "both features require incompatible checkpoint ordering."
+        )
     if sync.sync.hooks is not None:
         ensure_sync_hook_capabilities(sync, source_type=profile.type)
     if observer is None:
         observer = NullObserver()
-    backfill = sync.sync.backfill
     if backfill is None and (backfill_start is not None or backfill_end is not None):
         raise ValueError(
             "--backfill-start/--backfill-end are only valid for a sync with sync.backfill."
