@@ -94,6 +94,7 @@ duplicate the object or message; the planned ADR step is noted.
 | `sendgrid` | Email send | Blind (see above) | Classified |
 | `slack` | Webhook message | Blind (see above) | Classified |
 | `snowflake` | Warehouse write | Nothing: as for `bigquery` | Documented only |
+| `sqlserver` | Warehouse write | Nothing: as for `bigquery` | Documented only |
 | `sqs` | Queue message | Only transiently failed batch entries are resent; FIFO/standard identity is not yet verified here | Not yet classified (ADR 0023 item 3) |
 | `staged_upload` | Stage + trigger + poll | Only the optional status **poll** (a read) is retried; staging and trigger are not | Documented (ADR 0023 item 4) |
 | `teams` | Webhook message | Blind (see above) | Classified |
