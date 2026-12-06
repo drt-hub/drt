@@ -559,6 +559,75 @@ def test_compute_plan_from_records_reports_missing_and_duplicate_syncs(
         compute_plan_from_records("orders_to_pg", [], project_dir=project)
 
 
+def test_compute_plan_from_records_reports_missing_project(tmp_path: Path) -> None:
+    from drt.cli._plan_runner import PlanCliError, compute_plan_from_records
+
+    with pytest.raises(PlanCliError) as exc_info:
+        compute_plan_from_records("orders_to_pg", [], project_dir=tmp_path)
+
+    assert str(exc_info.value) == (
+        f"drt_project.yml not found in {tmp_path}. Run `drt init` first."
+    )
+
+
+def test_compute_plan_from_records_wraps_profile_load_failure(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.cli._plan_runner import PlanCliError, compute_plan_from_records
+
+    def fail_profile(_name: str) -> None:
+        raise ValueError("profile configuration exploded")
+
+    monkeypatch.setattr("drt.config.credentials.load_profile", fail_profile)
+
+    with pytest.raises(PlanCliError) as exc_info:
+        compute_plan_from_records("orders_to_pg", [], project_dir=project)
+
+    assert str(exc_info.value) == "profile configuration exploded"
+
+
+def test_compute_plan_from_records_wraps_sync_load_failure(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.cli._plan_runner import PlanCliError, compute_plan_from_records
+
+    def fail_syncs(*_args: Any, **_kwargs: Any) -> None:
+        raise ValueError("sync configuration exploded")
+
+    monkeypatch.setattr("drt.config.parser.load_syncs", fail_syncs)
+
+    with pytest.raises(PlanCliError) as exc_info:
+        compute_plan_from_records("orders_to_pg", [], project_dir=project)
+
+    assert str(exc_info.value) == "sync configuration exploded"
+
+
+@pytest.mark.parametrize("planner_name", ["compute_plan", "compute_plan_from_records"])
+def test_plan_entry_points_wrap_hook_capability_errors_with_phase_and_connector(
+    project: Path, planner_name: str
+) -> None:
+    from drt.cli import _plan_runner
+
+    config = {
+        **SYNC_YML,
+        "destination": {"type": "rest_api", "url": "https://example.test"},
+        "sync": {"hooks": {"post_load": [{"sql": "SELECT 1"}]}},
+    }
+    (project / "syncs" / "orders_to_pg.yml").write_text(yaml.dump(config))
+
+    planner = getattr(_plan_runner, planner_name)
+    args = (
+        ("orders_to_pg", []) if planner_name == "compute_plan_from_records" else ("orders_to_pg",)
+    )
+    with pytest.raises(_plan_runner.PlanCliError) as exc_info:
+        planner(*args, project_dir=project)
+
+    assert str(exc_info.value) == (
+        "Invalid hook configuration: orders_to_pg: sync.hooks.post_load is not supported for "
+        "destination connector 'rest_api'."
+    )
+
+
 def test_compute_plan_from_records_wraps_destination_diff_failure(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -1190,6 +1259,36 @@ def test_metadata_columns_do_not_break_planning_or_apply(project: Path, world: _
     _plan(project)
 
     assert runner.invoke(app, ["apply", "plan.json", "--auto-approve"]).exit_code == 0
+
+
+def test_apply_accepts_a_plan_with_the_legacy_no_hook_environment_hash(
+    project: Path, world: _World
+) -> None:
+    from drt.cli import _plan_runner
+    from drt.engine.plan import hash_value
+
+    _plan(project)
+    context = _plan_runner.compute_plan("orders_to_pg", project_dir=project)
+    legacy_sync = context.sync.model_dump(mode="json")
+    legacy_sync["sync"].pop("hooks", None)
+    legacy_environment_hash = hash_value(
+        {
+            "sync": legacy_sync,
+            "vars": context.project_vars or {},
+            "profile": _plan_runner._canonical_profile(context.profile),
+        },
+        context.plan.plan_key,
+    )
+
+    _forge(
+        project,
+        lambda document: document["fingerprints"].update(environment_hash=legacy_environment_hash),
+    )
+
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 0, result.output
+    assert len(_writes(world)) == 1
 
 
 @pytest.mark.parametrize("value", ["nan", "inf", "-1", "101"])

@@ -555,7 +555,9 @@ def test_syncs(
     Examples:
       drt test --select state:modified --state ci-baseline/manifest.json --dry-run
     """
-    from drt.config.parser import load_syncs
+    from pydantic import ValidationError
+
+    from drt.config.parser import format_validation_error, load_syncs
 
     json_mode = output == "json"
 
@@ -563,7 +565,14 @@ def test_syncs(
         print_error("--unit cannot be combined with --dry-run or --store-failures.")
         raise typer.Exit(2)
 
-    syncs = load_syncs(Path("."))
+    try:
+        syncs = load_syncs(Path("."))
+    except ValidationError as e:
+        print_error(format_validation_error(e))
+        raise typer.Exit(1)
+    except ValueError as e:
+        print_error(str(e))
+        raise typer.Exit(1)
     if not syncs:
         if not json_mode:
             console.print("[dim]No syncs found.[/dim]")

@@ -26,6 +26,7 @@ SYNC_OPTIONS_FIELDS = (
     "diff",
     "watermark",
     "backfill",
+    "hooks",
     "batch_size",
     "rate_limit",
     "retry",

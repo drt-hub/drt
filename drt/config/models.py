@@ -85,6 +85,7 @@ from drt.config.destinations_storage import (
     ParquetDestinationConfig,
     S3DestinationConfig,
 )
+from drt.config.hooks import HookStatement, SyncHooksConfig
 from drt.config.sync_options import (
     AcceptedValuesTest,
     AlertItem,
@@ -154,6 +155,7 @@ __all__ = [
     "GoogleAdsDestinationConfig",
     "GoogleSheetsDestinationConfig",
     "HistoryConfig",
+    "HookStatement",
     "HubSpotDestinationConfig",
     "IntercomDestinationConfig",
     "JiraDestinationConfig",
@@ -199,6 +201,7 @@ __all__ = [
     "StagedUploadPhaseConfig",
     "StagedUploadPollConfig",
     "SyncConfig",
+    "SyncHooksConfig",
     "SyncOptions",
     "SyncTest",
     "TeamsDestinationConfig",

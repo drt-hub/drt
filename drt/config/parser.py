@@ -7,10 +7,11 @@ import os
 import re
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 import yaml
 from pydantic import ValidationError
+from pydantic_core import InitErrorDetails, PydanticCustomError
 
 from drt.config.models import ColumnConfig, DuckDBDestinationConfig, ProjectConfig, SyncConfig
 from drt.config.vars import expand_vars, has_var_template, render_vars, resolve_vars
@@ -54,12 +55,167 @@ def expand_env_vars(data: Any) -> Any:
 
 @dataclass
 class SyncLoadResult:
-    """Result of loading sync YAML files — valid syncs, errors, and warnings."""
+    """Result of loading sync YAML files — valid syncs, errors, and warnings.
+
+    ``selection_candidates`` also retains schema-valid syncs that fail a
+    later dbt-contract or model-template check.  Validation commands can still
+    resolve their name/tag/destination/state selectors without treating those
+    candidates as runnable, valid syncs.
+    """
 
     syncs: list[SyncConfig] = field(default_factory=list)
     errors: dict[str, list[str]] = field(default_factory=dict)
     deprecations: dict[str, list[dict[str, str]]] = field(default_factory=dict)
     warnings: dict[str, list[str]] = field(default_factory=dict)
+    selection_candidates: list[SyncConfig] = field(default_factory=list)
+
+    def __post_init__(self) -> None:
+        # Preserve compatibility for callers/tests that construct the result
+        # directly with only the pre-existing ``syncs`` field.
+        if self.syncs and not self.selection_candidates:
+            self.selection_candidates = list(self.syncs)
+
+
+class ConfigValidationError(ValueError):
+    """Content-free hook-expansion failure."""
+
+
+class ConfigYamlError(yaml.YAMLError, ValueError):
+    """Content-free YAML parse failure for a project or sync file.
+
+    This deliberately inherits both exception types so existing callers that
+    catch either PyYAML errors or configuration ``ValueError`` instances keep
+    working.  ``diagnostic`` is the only retained detail; the original PyYAML
+    exception, including its source buffer and context, is never attached.
+    """
+
+    def __init__(self, diagnostic: str) -> None:
+        self.diagnostic = diagnostic
+        super().__init__(diagnostic)
+
+
+class HookValidationError(ValidationError):
+    """Pydantic-compatible hook failure with expanded input omitted.
+
+    Hook SQL may contain values expanded from the environment, and Pydantic's
+    normal exception string includes the rejected input.  Rebuilding only
+    hook-bearing failures keeps ``except ValidationError`` and ``.errors()``
+    compatibility while ensuring the exception itself is safe at boundaries
+    that historically stringify ``ValueError`` instances.
+    """
+
+    def __str__(self) -> str:
+        return format_validation_error(self)
+
+
+def _yaml_error_message(path: Path, exc: yaml.YAMLError) -> str:
+    """Return a content-free YAML diagnostic for a loader boundary.
+
+    PyYAML's exception string includes source snippets. Only the file name and
+    parser-provided location are safe to expose.
+    """
+    message = f"{path.name}: invalid YAML"
+    mark = getattr(exc, "problem_mark", None)
+    if mark is not None:
+        message += f" at line {mark.line + 1}, column {mark.column + 1}"
+    return message
+
+
+def _load_strict_yaml(path: Path) -> Any:
+    """Load YAML with a content-free diagnostic for every parser failure.
+
+    The safe diagnostic is constructed from ``problem_mark`` inside the
+    handler, but the dedicated exception is instantiated and raised after the
+    handler has ended. That keeps the original PyYAML exception out of both
+    ``__context__`` and the retained exception object.
+    """
+    with path.open() as stream:
+        data: Any = None
+        safe_message: str | None = None
+        try:
+            data = yaml.safe_load(stream)
+        except yaml.YAMLError as exc:
+            safe_message = _yaml_error_message(path, exc)
+    if safe_message is not None:
+        raise ConfigYamlError(safe_message)
+    return data
+
+
+def _expand_hook_env_vars(data: Any, *, prefix: str) -> Any:
+    """Expand hook ``${ENV}`` values without disclosing missing names."""
+    if isinstance(data, list):
+        expanded_items = []
+        safe_error: ConfigValidationError | None = None
+        for index, item in enumerate(data, start=1):
+            try:
+                expanded_items.append(expand_env_vars(item))
+            except ValueError:
+                safe_error = ConfigValidationError(
+                    f"{prefix}[{index}]: an environment variable referenced by the hook is not set"
+                )
+                break
+        if safe_error is not None:
+            raise safe_error from None
+        return expanded_items
+    if not isinstance(data, dict):
+        safe_error = None
+        try:
+            return expand_env_vars(data)
+        except ValueError:
+            safe_error = ConfigValidationError(
+                f"{prefix}: an environment variable referenced by the hook is not set"
+            )
+        if safe_error is not None:
+            raise safe_error from None
+    expanded = dict(data)
+    for phase, statements in data.items():
+        if not isinstance(statements, list):
+            safe_error = None
+            try:
+                expanded[phase] = expand_env_vars(statements)
+            except ValueError:
+                location = f"{prefix}.{phase}" if prefix else str(phase)
+                safe_error = ConfigValidationError(
+                    f"{location}[1]: an environment variable referenced by the hook is not set"
+                )
+            if safe_error is not None:
+                raise safe_error from None
+            continue
+        expanded_statements = []
+        for index, statement in enumerate(statements, start=1):
+            safe_error = None
+            try:
+                expanded_statements.append(expand_env_vars(statement))
+            except ValueError:
+                location = f"{prefix}.{phase}" if prefix else str(phase)
+                safe_error = ConfigValidationError(
+                    f"{location}[{index}]: an environment variable referenced "
+                    "by the hook is not set"
+                )
+            if safe_error is not None:
+                raise safe_error from None
+        expanded[phase] = expanded_statements
+    return expanded
+
+
+def _expand_sync_env_vars(data: Any) -> Any:
+    """Expand sync YAML, applying content-free diagnostics inside hooks."""
+    if not isinstance(data, dict):
+        return expand_env_vars(data)
+    expanded = dict(data)
+    sync = data.get("sync")
+    if isinstance(sync, dict) and "hooks" in sync:
+        sync_without_hooks = {key: value for key, value in sync.items() if key != "hooks"}
+        expanded["sync"] = {
+            **expand_env_vars(sync_without_hooks),
+            "hooks": _expand_hook_env_vars(sync["hooks"], prefix="sync.hooks"),
+        }
+    for key, value in data.items():
+        if key != "sync":
+            expanded[key] = expand_env_vars(value)
+        elif not isinstance(sync, dict) or "hooks" not in sync:
+            expanded[key] = expand_env_vars(value)
+    return expanded
 
 
 def _manifest_path(project_dir: Path, manifest_path: Path | None) -> Path:
@@ -189,12 +345,55 @@ def _resolve_dbt_contract(
 
 
 def _format_validation_errors(exc: ValidationError) -> list[str]:
-    """Convert Pydantic ValidationError into human-readable messages."""
+    """Convert a ValidationError without retaining expanded config input."""
     messages: list[str] = []
-    for err in exc.errors():
+    for err in exc.errors(include_input=False, include_url=False):
         loc = " → ".join(str(part) for part in err["loc"]) if err["loc"] else "(root)"
         messages.append(f"{loc}: {err['msg']}")
     return messages
+
+
+def format_validation_error(exc: ValidationError) -> str:
+    """Return boundary-safe Pydantic diagnostics as one user-facing string."""
+    return "; ".join(_format_validation_errors(exc))
+
+
+def safe_hook_validation_error(exc: ValidationError) -> HookValidationError:
+    """Return a Pydantic-compatible error without expanded hook input.
+
+    ``ValidationError.__str__`` includes ``input_value`` and can therefore
+    disclose values expanded from ``${ENV}``, including complete hook SQL.
+    The reconstructed error deliberately has ``None`` inputs and preserves
+    only locations, types, and messages.  In particular it never copies
+    validator ``ctx``: Pydantic's ``value_error`` context contains the
+    original validator exception, whose chain may retain Jinja source.
+    Ordinary non-hook
+    configuration failures are never passed here: strict loaders re-raise the
+    original ``ValidationError`` as their established public contract.
+    """
+    line_errors = [
+        cast(
+            InitErrorDetails,
+            {
+                "type": PydanticCustomError(str(error["type"]), str(error["msg"])),
+                "loc": tuple(error["loc"]),
+                "input": None,
+            },
+        )
+        for error in exc.errors(include_input=False, include_url=False)
+    ]
+    return HookValidationError.from_exception_data(exc.title, line_errors)
+
+
+def _project_has_hooks(data: Any) -> bool:
+    return isinstance(data, dict) and any(phase in data for phase in ("on_run_start", "on_run_end"))
+
+
+def _sync_has_hooks(data: Any) -> bool:
+    if not isinstance(data, dict):
+        return False
+    sync = data.get("sync")
+    return isinstance(sync, dict) and "hooks" in sync
 
 
 def _check_deprecated_keys(data: dict[str, Any]) -> list[dict[str, str]]:
@@ -257,9 +456,24 @@ def load_project(project_dir: Path = Path(".")) -> ProjectConfig:
         raise FileNotFoundError(
             f"drt_project.yml not found in {project_dir}. Run `drt init` first."
         )
-    with config_path.open() as f:
-        data = yaml.safe_load(f)
-    project = ProjectConfig.model_validate(data)
+    data = _load_strict_yaml(config_path)
+    # Project hook fields share sync-hook trust semantics: ${ENV_VAR} is trusted
+    # deployment configuration, while SQL Jinja remains untouched for the
+    # strict phase-aware renderer. Existing project fields keep their behavior.
+    if isinstance(data, dict):
+        for phase in ("on_run_start", "on_run_end"):
+            if phase in data:
+                data[phase] = _expand_hook_env_vars({phase: data[phase]}, prefix="")[phase]
+    hook_error: HookValidationError | None = None
+    try:
+        project = ProjectConfig.model_validate(data)
+    except ValidationError as exc:
+        if _project_has_hooks(data):
+            hook_error = safe_hook_validation_error(exc)
+        else:
+            raise
+    if hook_error is not None:
+        raise hook_error from None
 
     # Enterprise audit extension point (#299, ADR 0008) — ADR 0008 names
     # both load_syncs and load_project as config_changed's trigger points;
@@ -284,10 +498,21 @@ def expand_sync_vars(data: Any, variables: dict[str, Any]) -> Any:
     """
     if not isinstance(data, dict):
         return expand_vars(data, variables)
-    return {
-        key: value if key == "model" else expand_vars(value, variables)
-        for key, value in data.items()
-    }
+    expanded: dict[Any, Any] = {}
+    for key, value in data.items():
+        if key == "model":
+            expanded[key] = value
+            continue
+        if key == "sync" and isinstance(value, dict) and "hooks" in value:
+            sync_value = dict(value)
+            # Hook SQL (and its timeout policy) is locally authored executable
+            # configuration.  Invocation vars must never rewrite it.  ${ENV}
+            # has already expanded in the preceding parser pass.
+            hooks = sync_value.pop("hooks")
+            expanded[key] = {**expand_vars(sync_value, variables), "hooks": hooks}
+            continue
+        expanded[key] = expand_vars(value, variables)
+    return expanded
 
 
 def project_vars(
@@ -325,11 +550,19 @@ def load_syncs(
     syncs = []
     manifest_cache: ManifestCache = {}
     for path in sorted(syncs_dir.glob("*.yml")):
-        with path.open() as f:
-            data = yaml.safe_load(f)
-        data = expand_env_vars(data)
+        data = _load_strict_yaml(path)
+        data = _expand_sync_env_vars(data)
         data = expand_sync_vars(data, resolved)
-        sync = _resolve_destination_paths(SyncConfig.model_validate(data), project_dir)
+        hook_error: HookValidationError | None = None
+        try:
+            sync = _resolve_destination_paths(SyncConfig.model_validate(data), project_dir)
+        except ValidationError as exc:
+            if _sync_has_hooks(data):
+                hook_error = safe_hook_validation_error(exc)
+            else:
+                raise
+        if hook_error is not None:
+            raise hook_error from None
         sync, _warning = _resolve_dbt_contract(sync, project_dir, manifest_path, manifest_cache)
         syncs.append(sync)
 
@@ -359,17 +592,23 @@ def load_syncs_safe(
     result = SyncLoadResult()
     manifest_cache: ManifestCache = {}
     for path in sorted(syncs_dir.glob("*.yml")):
-        with path.open() as f:
-            data = yaml.safe_load(f)
+        candidate: SyncConfig | None = None
         try:
-            data = expand_env_vars(data)
+            data = _load_strict_yaml(path)
+            data = _expand_sync_env_vars(data)
             data = expand_sync_vars(data, resolved)
             # Check for deprecated keys before validation
             deprecations = _check_deprecated_keys(data)
             sync = _resolve_destination_paths(SyncConfig.model_validate(data), project_dir)
+            candidate = sync
+            result.selection_candidates.append(candidate)
             sync, dbt_warning = _resolve_dbt_contract(
                 sync, project_dir, manifest_path, manifest_cache
             )
+            # Successful dbt resolution enriches the fingerprint candidate.
+            # If resolution failed, the original schema-valid candidate stays
+            # available for selector metadata without entering ``syncs``.
+            result.selection_candidates[-1] = sync
             # `model:` is rendered by the resolver at run time (it owns
             # cursor_value too), so trial-render it here purely to surface an
             # undefined var now rather than mid-run — the output is discarded.
@@ -381,9 +620,12 @@ def load_syncs_safe(
             if dbt_warning is not None:
                 result.warnings.setdefault(sync.name, []).append(dbt_warning)
             result.syncs.append(sync)
+        except ConfigYamlError as exc:
+            result.errors[path.stem] = [exc.diagnostic]
         except (ValidationError, ValueError) as e:
+            error_name = candidate.name if candidate is not None else path.stem
             if isinstance(e, ValidationError):
-                result.errors[path.stem] = _format_validation_errors(e)
+                result.errors[error_name] = _format_validation_errors(e)
             else:
-                result.errors[path.stem] = [str(e)]
+                result.errors[error_name] = [str(e)]
     return result
