@@ -622,6 +622,8 @@ class ClickHouseDestination:
             if not value.is_finite():
                 return "String"
             exponent = value.as_tuple().exponent
+            if not isinstance(exponent, int):  # pragma: no cover - NaN/Inf handled above
+                return "String"
             scale = max(-exponent, 0)
             integer_digits = max(value.adjusted() + 1, 1) if value else 1
             max_scale = max(max_scale, scale)
