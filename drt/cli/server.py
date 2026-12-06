@@ -710,9 +710,11 @@ def serve(
     """
     from pathlib import Path
 
+    from pydantic import ValidationError
+
     from drt.config.base import ProjectConfig
     from drt.config.credentials import secrets_project_dir
-    from drt.config.parser import load_project
+    from drt.config.parser import format_validation_error, load_project
     from drt.state.factory import build_state_bundle
 
     if auth_scheme == "auto":
@@ -730,11 +732,14 @@ def serve(
 
     project_path = Path(project_dir).resolve()
     with secrets_project_dir(project_path):
-        project = (
-            load_project(project_path)
-            if (project_path / "drt_project.yml").exists()
-            else ProjectConfig(name="drt")
-        )
+        try:
+            project = (
+                load_project(project_path)
+                if (project_path / "drt_project.yml").exists()
+                else ProjectConfig(name="drt")
+            )
+        except ValidationError as exc:
+            raise ValueError(format_validation_error(exc)) from None
         state_manager = build_state_bundle(project, project_path).state
 
     def runner(sync_name: str, dry_run: bool) -> dict[str, Any]:
@@ -748,9 +753,12 @@ def serve(
         )
 
     def sync_exists(name: str) -> bool:
-        from drt.config.parser import load_syncs
+        from drt.config.parser import format_validation_error, load_syncs
 
-        return any(s.name == name for s in load_syncs(project_path))
+        try:
+            return any(s.name == name for s in load_syncs(project_path))
+        except ValidationError as exc:
+            raise ValueError(format_validation_error(exc)) from None
 
     scheduler = SyncScheduler(runner)
     handler = make_handler(auth, scheduler, sync_exists)

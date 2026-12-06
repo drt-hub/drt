@@ -323,6 +323,67 @@ def test_build_selection_applies(project: Path, patched_runtime: dict[str, Any])
     assert patched_runtime["run_calls"] == ["b_plain"]
 
 
+def test_build_validates_project_hooks_for_the_resolved_source_before_source_creation(
+    project: Path, patched_runtime: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.config import credentials
+    from drt.config.profiles import RestApiProfile
+
+    (project / "drt_project.yml").write_text(
+        "name: demo\nprofile: default\non_run_start:\n  - sql: SELECT 1\n"
+    )
+    monkeypatch.setattr(
+        credentials,
+        "load_profile",
+        lambda *_a, **_k: RestApiProfile(type="rest_api", url="https://source.example"),
+    )
+    monkeypatch.setattr(
+        "drt.cli._helpers.get_source",
+        lambda *_a, **_k: pytest.fail("source construction must follow hook preflight"),
+    )
+
+    result = runner.invoke(app, ["build", "--select", "b_plain"])
+
+    assert result.exit_code == 1
+    assert "on_run_start" in result.output
+    assert "rest_api" in result.output
+    assert patched_runtime["run_calls"] == []
+
+
+def test_build_rejects_invalid_hook_templates_before_running_any_selected_sync(
+    project: Path, patched_runtime: dict[str, Any]
+) -> None:
+    (project / "drt_project.yml").write_text(
+        "name: demo\nprofile: default\non_run_start:\n  - sql: \"SELECT '{{ missing }}'\"\n"
+    )
+
+    result = runner.invoke(app, ["build", "--select", "b_plain"])
+
+    assert result.exit_code == 1
+    assert "hook template error" in result.output
+    assert patched_runtime["run_calls"] == []
+
+
+def test_build_only_validates_hooks_for_the_final_selection(
+    project: Path, patched_runtime: dict[str, Any]
+) -> None:
+    (project / "syncs" / "b_plain.yml").write_text(
+        yaml.dump(
+            {
+                "name": "b_plain",
+                "model": "SELECT 2",
+                "destination": {"type": "rest_api", "url": "https://example.com"},
+                "sync": {"hooks": {"post_load": [{"sql": "SELECT 1"}]}},
+            }
+        )
+    )
+
+    result = runner.invoke(app, ["build", "--select", "a_with_tests", "--output", "json"])
+
+    assert result.exit_code == 0, result.output
+    assert patched_runtime["run_calls"] == ["a_with_tests"]
+
+
 def test_build_tests_skipped_for_nonqueryable_destination(
     project: Path, patched_runtime: dict[str, Any]
 ) -> None:

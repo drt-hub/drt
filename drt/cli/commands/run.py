@@ -994,8 +994,10 @@ def run(
         raise typer.Exit(1)
     from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 
+    from pydantic import ValidationError
+
     from drt.config.credentials import load_profile
-    from drt.config.parser import load_project, load_syncs
+    from drt.config.parser import format_validation_error, load_project, load_syncs
     from drt.state.factory import build_state_bundle
 
     if log_format is LogFormat.JSON:
@@ -1006,6 +1008,12 @@ def run(
     try:
         project = load_project(Path("."))
     except FileNotFoundError as e:
+        print_error(str(e))
+        raise typer.Exit(1)
+    except ValidationError as e:
+        print_error(format_validation_error(e))
+        raise typer.Exit(1)
+    except ValueError as e:
         print_error(str(e))
         raise typer.Exit(1)
 
@@ -1043,6 +1051,9 @@ def run(
             syncs = load_syncs(Path("."), vars=project_vars)
         else:
             syncs = load_syncs(Path("."), vars=project_vars, manifest_path=manifest_path)
+    except ValidationError as e:
+        print_error(format_validation_error(e))
+        raise typer.Exit(1)
     except (VarError, ValueError) as e:
         print_error(str(e))
         raise typer.Exit(1)
@@ -1161,6 +1172,17 @@ def run(
                     )
                 raise typer.Exit(0)
             print_error("Selection matched no syncs (after --exclude).")
+            raise typer.Exit(1)
+
+        # Hook conflicts and connector eligibility are invocation properties:
+        # validate project source hooks once, and sync/backfill/destination
+        # rules only for the final selection after every selector and --failed.
+        from drt.config.hooks import ensure_hook_configuration
+
+        try:
+            ensure_hook_configuration(project, syncs, source_type=getattr(profile, "type", ""))
+        except ValueError as e:
+            print_error(str(e))
             raise typer.Exit(1)
 
         # --limit (#774): sampled run guards. A sampled mirror would DELETE the

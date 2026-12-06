@@ -26,7 +26,7 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, cast
 
 from drt.engine.diff import DiffResult
 from drt.engine.guards import GuardTrip, evaluate_guards
@@ -227,7 +227,23 @@ def key_id_of(plan_key: bytes) -> str:
 
 def config_hash(sync_config: Any) -> str:
     """Fingerprint of the parsed sync definition (a changed sync invalidates a plan)."""
-    return "sha256:" + _sha256(_canonical(sync_config.model_dump(mode="json")))
+    return "sha256:" + _sha256(_canonical(canonical_sync_dump(sync_config)))
+
+
+def canonical_sync_dump(sync_config: Any) -> dict[str, Any]:
+    """Return the plan-era JSON shape for a parsed sync config.
+
+    ``SyncOptions.hooks`` was added after plans were already persisted.  A
+    default ``None`` must therefore not become a new serialized key: doing so
+    would reject every pre-hooks plan for an otherwise unchanged sync.  Keep
+    this compatibility exception narrow; configured hooks remain in the
+    environment input and the keyed hook digest path binds their contents.
+    """
+    dumped = cast(dict[str, Any], sync_config.model_dump(mode="json"))
+    options = dumped.get("sync")
+    if isinstance(options, dict) and options.get("hooks") is None:
+        options.pop("hooks", None)
+    return dumped
 
 
 def _key_of(

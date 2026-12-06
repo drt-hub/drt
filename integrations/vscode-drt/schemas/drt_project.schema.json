@@ -55,6 +55,30 @@
       "title": "HistoryConfig",
       "type": "object"
     },
+    "HookStatement": {
+      "additionalProperties": false,
+      "description": "One ordered SQL statement in a hook phase.",
+      "properties": {
+        "sql": {
+          "minLength": 1,
+          "pattern": "\\S",
+          "title": "Sql",
+          "type": "string"
+        },
+        "timeout": {
+          "default": "5m",
+          "description": "Positive per-statement duration, at most 1 hour.",
+          "pattern": "^(?:\\s*0*[1-9]\\d*\\s*[smhdw]\\s*|\\s*0*[1-9]\\d*\\s+(?:[dD][aA][yY]|[hH][oO][uU][rR]|[mM][iI][nN][uU][tT][eE]|[sS][eE][cC][oO][nN][dD]|[wW][eE][eE][kK])(?:[sS])?\\s*)$",
+          "title": "Timeout",
+          "type": "string"
+        }
+      },
+      "required": [
+        "sql"
+      ],
+      "title": "HookStatement",
+      "type": "object"
+    },
     "QueryTaggingConfig": {
       "description": "Cost-attribution tagging on extract/destination queries (#768).\n\nOn by default (dbt's ``query_comment`` precedent): a query with no tag at\nall is the thing that made per-sync warehouse cost attribution impossible\nin the first place (see #710/#738's smoke-account digest, which had to\nfall back to account-level spend). ``extra`` is merged into every tag\npayload alongside drt's own ``app``/``sync``/``run_id`` \u2014 e.g.\n``{\"team\": \"growth\"}`` to carry a cost-center through to\n``INFORMATION_SCHEMA.JOBS`` / ``QUERY_HISTORY`` queries.",
       "properties": {
@@ -304,6 +328,38 @@
     },
     "query_tagging": {
       "$ref": "#/$defs/QueryTaggingConfig"
+    },
+    "on_run_start": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/$defs/HookStatement"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "On Run Start"
+    },
+    "on_run_end": {
+      "anyOf": [
+        {
+          "items": {
+            "$ref": "#/$defs/HookStatement"
+          },
+          "minItems": 1,
+          "type": "array"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "default": null,
+      "title": "On Run End"
     }
   },
   "required": [

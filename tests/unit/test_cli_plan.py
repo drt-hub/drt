@@ -525,7 +525,8 @@ def test_insert_fill_empty_is_invalid_before_plan_can_become_available(
     result = runner.invoke(app, ["plan", "orders_to_bigquery"])
 
     assert result.exit_code == 1
-    assert "fill_empty needs destination.mode: merge" in result.output
+    # Boundary-safe diagnostics are one longer line, so the terminal wraps it.
+    assert "fill_empty needs destination.mode: merge" in " ".join(result.output.split())
     assert calls == []
 
 

@@ -424,6 +424,30 @@ The raw template, rendered SQL, parameter values, query results and driver error
 text are never fields on `SyncResult`, history, alerts, OTel attributes,
 telemetry, plans, the docs manifest or `run_results.json`.
 
+Configuration diagnostics follow the same rule before execution exists. A
+rejected Jinja AST reports only the hook phase, one-based statement index and
+Jinja node type; it never repeats a name, constant, `var()` argument or source
+fragment. Jinja parse/render exceptions are reduced to their exception type.
+Unset environment variables anywhere inside a hook container—including a
+schema-invalid scalar or list in place of `sync.hooks`, `on_run_start`, or
+`on_run_end`—report only the hook location, never the variable name.
+
+The strict loaders preserve their established Pydantic contract for ordinary
+configuration: a non-hook schema failure is re-raised as the original
+`ValidationError`, including working `.errors()` access. A hook-bearing schema
+failure is rebuilt with input values omitted as a `ValidationError` subclass;
+it therefore remains catchable by existing `except ValidationError` handlers
+without retaining `${ENV_VAR}`-expanded SQL. CLI, MCP, serve and orchestrator
+output boundaries use the shared content-free formatter for ordinary Pydantic
+diagnostics. YAML parser failures in `drt_project.yml` and sync files are
+always raised as `ConfigYamlError`, a dual `yaml.YAMLError`/`ValueError`
+subclass whose message contains only the file name and `problem_mark`
+line/column. This applies to ordinary documents as well as hook documents, so
+PyYAML source excerpts cannot leak through explicit-key syntax or hook-like
+text inside block scalars; the original parser exception is not retained as
+context. The hook-specific exception is likewise safe at legacy broad
+`ValueError` stringification boundaries.
+
 Sync hook summaries are additive, omit-when-absent fields on `SyncResult`,
 `HistoryEntry` and the per-sync run-result entry. A hook failure participates in
 the existing `alerts.on_failure` dispatch with `hook_phase` and safe error code;
