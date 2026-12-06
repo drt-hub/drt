@@ -30,6 +30,14 @@ class DuckDBFileLockedError(DuckDBDestinationError):
     """The local DuckDB file is already locked by another writer."""
 
 
+class _ContentFreeRowError(ValueError):
+    """A row validation error whose preview may contain column names only."""
+
+    def __init__(self, message: str, column_names: list[str]) -> None:
+        super().__init__(message)
+        self.column_names = column_names
+
+
 def _database_key(database: str) -> str:
     if database == ":memory:":
         return database
@@ -139,6 +147,11 @@ class DuckDBDestination:
         config: DuckDBDestinationConfig,
         sync_options: SyncOptions,
     ) -> None:
+        normalized_config_key = [key.casefold() for key in config.upsert_key or []]
+        if len(set(normalized_config_key)) != len(normalized_config_key):
+            raise ValueError(
+                f"DuckDB destination upsert_key {config.upsert_key!r} contains duplicate columns."
+            )
         if self._table_columns is not None:
             return
 
@@ -174,10 +187,10 @@ class DuckDBDestination:
             [schema, table],
         )
         constraints = cur.fetchall()
-        normalized_key = tuple(column.casefold() for column in key_columns)
+        normalized_key = {column.casefold() for column in key_columns}
         usable = any(
             str(constraint_type).upper() in {"PRIMARY KEY", "UNIQUE"}
-            and tuple(str(column).casefold() for column in constraint_columns) == normalized_key
+            and {str(column).casefold() for column in constraint_columns} == normalized_key
             for constraint_type, constraint_columns in constraints
         )
         if not usable:
@@ -188,9 +201,25 @@ class DuckDBDestination:
         self._table_columns = columns
         self._upsert_key = key_columns
 
+    @staticmethod
+    def _duplicate_column_names(record: dict[str, Any]) -> list[str]:
+        folded_counts: dict[str, int] = {}
+        for column in record:
+            folded = column.casefold()
+            folded_counts[folded] = folded_counts.get(folded, 0) + 1
+        duplicate_folds = {folded for folded, count in folded_counts.items() if count > 1}
+        return [column for column in record if column.casefold() in duplicate_folds]
+
     def _canonical_record(self, record: dict[str, Any]) -> dict[str, Any]:
         if self._table_columns is None:
             return record
+        duplicate_columns = self._duplicate_column_names(record)
+        if duplicate_columns:
+            raise _ContentFreeRowError(
+                "DuckDB destination row has duplicate column names after case-folding: "
+                f"{duplicate_columns!r}.",
+                duplicate_columns,
+            )
         return {
             self._table_columns.get(column.casefold(), column): _json_bind(value)
             for column, value in record.items()
@@ -202,6 +231,17 @@ class DuckDBDestination:
             if record.get(column) is None:
                 return ValueError(f"DuckDB upsert key column {column!r} is NULL or missing.")
         return None
+
+    def _normalized_merge_key(self, record: dict[str, Any]) -> tuple[Any, ...]:
+        assert self._upsert_key is not None
+        return tuple(_json_bind(record[column]) for column in self._upsert_key)
+
+    def _duplicate_merge_key_error(self) -> ValueError:
+        assert self._upsert_key is not None
+        return _ContentFreeRowError(
+            f"DuckDB destination load contains duplicate merge key columns {self._upsert_key!r}.",
+            self._upsert_key,
+        )
 
     def _write_sql(self, table: str, columns: list[str], mode: str) -> str:
         table_sql = double_quote_ident(table)
@@ -226,10 +266,15 @@ class DuckDBDestination:
         self, result: SyncResult, index: int, record: dict[str, Any], exc: Exception
     ) -> None:
         result.failed += 1
+        preview = (
+            json.dumps(exc.column_names, ensure_ascii=False)
+            if isinstance(exc, _ContentFreeRowError)
+            else record_preview(record)
+        )
         result.row_errors.append(
             RowError(
                 batch_index=index,
-                record_preview=record_preview(record),
+                record_preview=preview,
                 http_status=None,
                 error_message=str(exc),
             )
@@ -339,17 +384,35 @@ class DuckDBDestination:
             record_indexes = list(range(len(records)))
             if config.mode == "merge":
                 self._validate_merge_target(cur, config, sync_options)
-                records = [self._canonical_record(record) for record in records]
+                canonical_records: list[dict[str, Any]] = []
+                invalid_rows: dict[int, ValueError] = {}
+                for index, record in enumerate(records):
+                    try:
+                        canonical_records.append(self._canonical_record(record))
+                    except ValueError as error:
+                        canonical_records.append(record)
+                        invalid_rows[index] = error
 
-                invalid_keys = [
-                    (index, self._merge_key_error(record)) for index, record in enumerate(records)
-                ]
-                invalid_keys = [
-                    (index, error) for index, error in invalid_keys if error is not None
-                ]
-                if invalid_keys:
+                for index, record in enumerate(canonical_records):
+                    if index not in invalid_rows:
+                        key_error = self._merge_key_error(record)
+                        if key_error is not None:
+                            invalid_rows[index] = key_error
+
+                seen_keys: set[tuple[Any, ...]] = set()
+                for index, record in enumerate(canonical_records):
+                    if index in invalid_rows:
+                        continue
+                    key = self._normalized_merge_key(record)
+                    if key in seen_keys:
+                        invalid_rows[index] = self._duplicate_merge_key_error()
+                    else:
+                        seen_keys.add(key)
+
+                records = canonical_records
+                if invalid_rows:
                     if sync_options.on_error == "fail":
-                        first_index, first_error = invalid_keys[0]
+                        first_index = min(invalid_rows)
                         for index in range(first_index):
                             self._record_error(
                                 result,
@@ -360,16 +423,16 @@ class DuckDBDestination:
                                     "after an earlier failure"
                                 ),
                             )
-                        assert first_error is not None
-                        self._record_error(result, first_index, records[first_index], first_error)
+                        self._record_error(
+                            result, first_index, records[first_index], invalid_rows[first_index]
+                        )
                         result.unattempted.extend(range(first_index + 1, len(records)))
                         result.skipped += len(records) - first_index - 1
                         return result
 
-                    for index, error in invalid_keys:
-                        assert error is not None
-                        self._record_error(result, index, records[index], error)
-                    invalid_indexes = {index for index, _error in invalid_keys}
+                    for index, row_error in invalid_rows.items():
+                        self._record_error(result, index, records[index], row_error)
+                    invalid_indexes = set(invalid_rows)
                     record_indexes = [
                         index for index in record_indexes if index not in invalid_indexes
                     ]

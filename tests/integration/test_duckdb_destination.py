@@ -34,8 +34,8 @@ def _config(path: Path, *, table: str = "users", mode: str = "insert", key=None)
     )
 
 
-def _options(on_error: str = "fail") -> SyncOptions:
-    return SyncOptions(mode="full", on_error=on_error, batch_size=100)
+def _options(on_error: str = "fail", *, batch_size: int = 100) -> SyncOptions:
+    return SyncOptions(mode="full", on_error=on_error, batch_size=batch_size)
 
 
 def _seed(path: Path, ddl: str) -> None:
@@ -223,6 +223,81 @@ def test_merge_updates_and_inserts_composite_keys_and_nulls(tmp_path: Path) -> N
     ]
 
 
+def test_merge_accepts_reversed_composite_key_order(tmp_path: Path) -> None:
+    path = tmp_path / "merge-reversed-key.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (a INTEGER, b INTEGER, name VARCHAR, UNIQUE (a, b))",
+    )
+    config = _config(path, mode="merge", key=["b", "a"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([{"a": 1, "b": 2, "name": "inserted"}], config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+
+    assert (result.success, result.failed) == (1, 0)
+    assert _rows(path, "SELECT a, b, name FROM users") == [(1, 2, "inserted")]
+
+
+def test_merge_rejects_case_colliding_input_names_without_record_values(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "merge-case-collision.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    config = _config(path, mode="merge", key=["id"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [{"id": 1, "ID": 2, "name": "must not be written"}],
+            config,
+            _options("skip"),
+        )
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+
+    assert (result.success, result.failed) == (0, 1)
+    error = result.row_errors[0]
+    assert "id" in error.error_message and "ID" in error.error_message
+    assert error.record_preview == '["id", "ID"]'
+    assert "must not be written" not in error.record_preview
+    assert _rows(path, "SELECT * FROM users") == []
+
+
+def test_merge_preflights_duplicate_keys_across_batches_and_keeps_first_row(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "merge-duplicate-batches.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    config = _config(path, mode="merge", key=["id"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [
+                {"id": 1, "name": "first"},
+                {"id": 2, "name": "second"},
+                {"id": 1, "name": "later must not win"},
+                {"id": 3, "name": "third"},
+            ],
+            config,
+            _options("skip", batch_size=2),
+        )
+    finally:
+        destination.reset_write_state(config, _options("skip", batch_size=2))
+
+    assert (result.success, result.failed) == (3, 1)
+    assert result.row_errors[0].batch_index == 2
+    assert result.row_errors[0].error_message == (
+        "DuckDB destination load contains duplicate merge key columns ['id']."
+    )
+    assert result.row_errors[0].record_preview == '["id"]'
+    assert _rows(path, "SELECT id, name FROM users ORDER BY id") == [
+        (1, "first"),
+        (2, "second"),
+        (3, "third"),
+    ]
+
+
 def test_merge_rejects_null_single_key_before_writing_and_skips_it(tmp_path: Path) -> None:
     path = tmp_path / "merge-null-single.duckdb"
     _seed(path, "CREATE TABLE users (id INTEGER UNIQUE, name VARCHAR)")
@@ -283,6 +358,15 @@ def test_merge_requires_a_matching_unique_or_primary_constraint(tmp_path: Path) 
     config = _config(path, mode="merge", key=["id"])
 
     with pytest.raises(ValueError, match="PRIMARY KEY or UNIQUE"):
+        DuckDBDestination().load([{"id": 1, "name": "x"}], config, _options())
+
+
+def test_merge_rejects_duplicate_upsert_key_columns(tmp_path: Path) -> None:
+    path = tmp_path / "duplicate-key-columns.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    config = _config(path, mode="merge", key=["id", "ID"])
+
+    with pytest.raises(ValueError, match="contains duplicate columns"):
         DuckDBDestination().load([{"id": 1, "name": "x"}], config, _options())
 
 
