@@ -357,6 +357,47 @@ def test_mirror_raises_when_upsert_key_missing() -> None:
     client.insert.assert_not_called()
 
 
+def test_invalid_mirror_config_is_rejected_before_managed_table_preparation() -> None:
+    dest = ClickHouseDestination()
+    client = _fake_client()
+    config = _config(upsert_key=None, manage_table=True)
+    opts = _options()
+
+    with patch.object(ClickHouseDestination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="mirror requires destination.upsert_key"):
+            dest.load([{"id": 1}], config, opts)
+
+    client.query.assert_not_called()
+    client.command.assert_not_called()
+    client.insert.assert_not_called()
+
+
+def test_invalid_tracked_scope_is_rejected_before_managed_table_preparation() -> None:
+    dest = ClickHouseDestination()
+    client = _fake_client()
+    config = _config(manage_table=True, upsert_key=["id"])
+    opts = _options(mirror={"strategy": "tracked", "scope": ["parent_id"]})
+
+    with patch.object(ClickHouseDestination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="mirror.scope columns must be part of"):
+            dest.load([{"id": 1, "parent_id": 10}], config, opts)
+
+    client.query.assert_not_called()
+    client.command.assert_not_called()
+    client.insert.assert_not_called()
+
+
+def test_null_mirror_upsert_key_is_rejected_for_unmanaged_tables() -> None:
+    dest = ClickHouseDestination()
+    client = _fake_client()
+
+    with patch.object(ClickHouseDestination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="Every upsert_key value must be non-null"):
+            dest.load([{"id": None, "score": 100}], _config(), _options())
+
+    client.insert.assert_not_called()
+
+
 def test_mirror_accepts_diff_strategy() -> None:
     """ClickHouse opts into diff mirror once its exact-key finalizer exists."""
     dest = ClickHouseDestination()

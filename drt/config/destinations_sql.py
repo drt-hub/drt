@@ -312,3 +312,12 @@ class ClickHouseDestinationConfig(BaseSqlDestinationConfig):
         if not self.database and not self.database_env:
             raise ValueError("Either database, database_env, or connection_string_env is required.")
         return self
+
+    @model_validator(mode="after")
+    def _check_version_column_requires_upsert_key(self) -> ClickHouseDestinationConfig:
+        if self.version_column and not self.upsert_key:
+            raise ValueError(
+                "destination.version_column requires destination.upsert_key; configure "
+                "upsert_key to use deterministic ReplacingMergeTree versions."
+            )
+        return self

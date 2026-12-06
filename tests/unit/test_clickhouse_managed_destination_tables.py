@@ -39,6 +39,11 @@ def test_clickhouse_managed_config_is_opt_in_and_strict() -> None:
     assert _config(manage_table=True, on_schema_change="ignore").manage_table is True
 
 
+def test_version_column_requires_an_upsert_key() -> None:
+    with pytest.raises(ValueError, match="version_column requires destination.upsert_key"):
+        _config(upsert_key=None, version_column="updated_at")
+
+
 def test_create_is_previewed_without_executing_ddl() -> None:
     client = MagicMock()
     client.query.return_value = _result([(0,)])
@@ -177,6 +182,32 @@ def test_existing_version_column_must_have_a_supported_family() -> None:
             )
 
     client.command.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("second_batch", "message"),
+    [
+        ([{"id": 2}], "missing or null"),
+        ([{"id": 2, "updated_at": None}], "missing or null"),
+        ([{"id": 2, "updated_at": 256}], "UInt8 range"),
+    ],
+)
+def test_version_column_is_validated_on_every_managed_batch(
+    second_batch: list[dict[str, Any]], message: str
+) -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.return_value = _result([(0,)])
+    options = SyncOptions()
+    options._source_column_types = {"id": "integer", "updated_at": "UInt8"}
+    config = _config(manage_table=True, version_column="updated_at")
+
+    with patch.object(destination, "_connect", return_value=client):
+        destination.prepare_table([{"id": 1, "updated_at": 1}], config, options, dry_run=True)
+        with pytest.raises(ValueError, match=message):
+            destination.prepare_table(second_batch, config, options, dry_run=True)
+
+    client.query.assert_called_once()
 
 
 @pytest.mark.parametrize(

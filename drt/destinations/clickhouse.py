@@ -62,7 +62,11 @@ from drt.config.credentials import resolve_env
 from drt.config.models import ClickHouseDestinationConfig, DestinationConfig, SyncOptions
 from drt.destinations.base import SyncResult, TablePreparation
 from drt.destinations.row_errors import RowError
-from drt.destinations.sql_utils import backtick_quote_ident_part, tag_query
+from drt.destinations.sql_utils import (
+    backtick_quote_ident_part,
+    check_mirror_supported,
+    tag_query,
+)
 from drt.engine.guards import (
     GuardTripped,
     delete_guards_enabled,
@@ -132,6 +136,8 @@ class ClickHouseDestination:
         """
         configured_fields = set(getattr(config, "model_fields_set", set()))
         self._managed_validate_record_shape(records)
+        if records:
+            self._validate_mirror_config(records, config, sync_options)
         if (
             not records
             or not isinstance(config, ClickHouseDestinationConfig)
@@ -150,11 +156,6 @@ class ClickHouseDestination:
         active_upsert_keys = list(config.upsert_key or [])
         self._managed_validate_upsert_key_values(records, active_upsert_keys, config.table)
 
-        if self._managed_table_checked:
-            self._managed_validate_required_columns(records, config.table)
-            if not unseen:
-                return TablePreparation(self._managed_filter_columns(records))
-
         source_by_name = dict(self._managed_known_columns)
         source_by_name.update(normalized_batch)
         source_columns = list(source_by_name.values())
@@ -164,6 +165,12 @@ class ClickHouseDestination:
             sync_options._source_column_types,
             records,
         )
+
+        if self._managed_table_checked:
+            self._managed_validate_required_columns(records, config.table)
+            if not unseen:
+                return TablePreparation(self._managed_filter_columns(records))
+
         missing_keys = [key for key in active_upsert_keys if key not in source_by_name]
         if missing_keys:
             raise ValueError(
@@ -398,15 +405,52 @@ class ClickHouseDestination:
     ) -> None:
         if not keys:
             return
-        invalid = sorted(
-            {key for record in records for key in keys if key not in record or record[key] is None}
-        )
-        if invalid:
+        missing = sorted({key for record in records for key in keys if key not in record})
+        if missing:
             raise ValueError(
-                f"destination.upsert_key column(s) {invalid} are missing or null in one or "
+                f"upsert_key columns missing from the model output: {missing} "
+                "(every record must include every upsert_key column)"
+            )
+        null = sorted({key for record in records for key in keys if record[key] is None})
+        if null:
+            raise ValueError(
+                f"destination.upsert_key column(s) {null} are missing or null in one or "
                 f"more source records for {table!r}; refusing schema reconciliation before "
                 "any DDL or write. Every upsert_key value must be non-null."
             )
+
+    def _validate_mirror_config(
+        self,
+        records: list[dict[str, Any]],
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> None:
+        """Validate mirror settings before managed-table preparation or INSERT."""
+        check_mirror_supported(
+            config,
+            sync_options,
+            "clickhouse",
+            supports_tracked_scope=True,
+            supports_diff_strategy=True,
+        )
+        if sync_options.mode != "mirror":
+            return
+
+        assert isinstance(config, ClickHouseDestinationConfig)
+        self._managed_validate_upsert_key_values(
+            records, list(config.upsert_key or []), config.table
+        )
+        scope = sync_options.mirror.scope if sync_options.mirror is not None else None
+        if scope:
+            missing = sorted(
+                {column for record in records for column in scope if column not in record}
+            )
+            if missing:
+                columns = self._managed_union_columns(records)
+                raise ValueError(
+                    "mirror.scope columns missing from the model output: "
+                    f"{missing} (available: {sorted(columns)})"
+                )
 
     @classmethod
     def _managed_validate_version_column(
@@ -890,6 +934,9 @@ class ClickHouseDestination:
         if not records:
             return SyncResult()
 
+        # This must run before prepare_table: managed ClickHouse configs may
+        # create or alter the destination table during preparation.
+        self._validate_mirror_config(records, config, sync_options)
         preparation = self.prepare_table(
             records,
             config,
@@ -907,23 +954,6 @@ class ClickHouseDestination:
         result = SyncResult()
 
         try:
-            # #1091: union of every record's keys, not just records[0] —
-            # used only for the mirror.scope availability check below (a
-            # scope column first appearing in a later record is still
-            # readable per-record). The actual INSERT column list is built
-            # per contiguous key-signature run instead (_insert_all_runs) —
-            # an earlier version of this fix used this union for the INSERT
-            # itself too, which Codex review on #1135 caught as unsafe: an
-            # explicit NULL bind for a record lacking a column overrides
-            # that column's DEFAULT, not just an UPDATE/MERGE's clobber risk.
-            columns: list[str] = []
-            seen: set[str] = set()
-            for record in records:
-                for key in record:
-                    if key not in seen:
-                        seen.add(key)
-                        columns.append(key)
-
             if sync_options.mode == "replace" and sync_options.replace_strategy == "swap":
                 result = self._load_replace_swap(
                     client,
@@ -937,62 +967,6 @@ class ClickHouseDestination:
                         tag_query(f"TRUNCATE TABLE {self._quote_ident(config.table)}", sync_options)
                     )
                     self._replace_truncated = True
-
-                # sync.mode: mirror (#340 Step 3) — validate upsert_key
-                # before any INSERT so a misconfigured sync fails fast
-                # rather than after partially populating the table.
-                # Reject an unserveable mirror config (missing upsert_key, or
-                # a scope+tracked composition where scope isn't a subset of
-                # upsert_key, #694) before any INSERT. tracked/scope
-                # themselves are supported on ClickHouse since #692.
-                from drt.destinations.sql_utils import check_mirror_supported
-
-                check_mirror_supported(
-                    config,
-                    sync_options,
-                    "clickhouse",
-                    supports_tracked_scope=True,
-                    supports_diff_strategy=True,
-                )
-                if sync_options.mode == "mirror" and config.upsert_key:
-                    # #1091, caught in Codex review on #1135: a record
-                    # missing an upsert_key column would make
-                    # _accumulate_mirror_state's per-record record.get(k)
-                    # record a (None,) key, which can poison the
-                    # end-of-sync NOT IN delete predicate and leave stale
-                    # rows undeleted. Only mirror mode reads upsert_key on
-                    # ClickHouse -- the INSERT itself never references it.
-                    missing_keys = [
-                        c for c in config.upsert_key if not all(c in record for record in records)
-                    ]
-                    if missing_keys:
-                        raise ValueError(
-                            f"upsert_key columns missing from the model output: {missing_keys} "
-                            "(every record must include every upsert_key column)"
-                        )
-                if (
-                    sync_options.mode == "mirror"
-                    and sync_options.mirror is not None
-                    and sync_options.mirror.scope
-                ):
-                    # #1091: require every record to have every scope
-                    # column, not just records[0] (tightened after Codex
-                    # review on #1135 — see
-                    # BaseSqlDestination._validate_mirror_scope's docstring
-                    # for why a per-record omission must reject: a missing
-                    # scope value would record as None, and ClickHouse
-                    # stringifies that into the literal "None" in the
-                    # delete predicate).
-                    missing = [
-                        c
-                        for c in sync_options.mirror.scope
-                        if not all(c in record for record in records)
-                    ]
-                    if missing:
-                        raise ValueError(
-                            "mirror.scope columns missing from the model output: "
-                            f"{missing} (available: {sorted(columns)})"
-                        )
 
                 # clickhouse-connect's client.insert(table=...) interpolates
                 # the table raw into "INSERT INTO {table} ..." with no quoting
