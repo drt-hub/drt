@@ -385,6 +385,7 @@ def test_direct_engine_call_repeats_capability_validation_before_connectors(
             object(),  # type: ignore[arg-type]
             RestApiProfile(type="rest_api", url="https://example.test"),
             tmp_path,
+            allow_hooks=True,  # the entry-point gate runs first; this test is about capability
         )
 
 
