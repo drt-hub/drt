@@ -496,7 +496,10 @@ def test_execute_hook_statements_timeout_cancels_and_redacts_failure(
 
     assert len(cancel_calls) == 1
     assert raised.value.outcome.status == "timeout"
-    assert raised.value.outcome.error_code == "hook_timed_out"
+    assert raised.value.outcome.error_code == "timeout_cancellation_failed"
+    assert "timeout; cancellation failed, the statement may still be running on the server" in str(
+        raised.value
+    )
     assert "secret_password" not in str(raised.value)
 
 
@@ -672,6 +675,57 @@ def test_native_hook_sources_close_connection_when_cursor_creation_fails(
     assert connection.closed is True
 
 
+@pytest.mark.parametrize("kind", ["databricks", "snowflake"])
+def test_native_hook_sources_close_connection_when_cursor_close_fails(
+    monkeypatch: pytest.MonkeyPatch, kind: str
+) -> None:
+    class Cursor:
+        def execute(self, *_args: Any, **_kwargs: Any) -> None:
+            pass
+
+        def close(self) -> None:
+            raise RuntimeError("cursor close failed")
+
+        def cancel(self) -> None:
+            pass
+
+    class Connection:
+        def __init__(self) -> None:
+            self.closed = False
+            self.cursor_value = Cursor()
+
+        def cursor(self) -> Cursor:
+            return self.cursor_value
+
+        def close(self) -> None:
+            self.closed = True
+
+        def commit(self) -> None:
+            pass
+
+        def rollback(self) -> None:
+            pass
+
+    connection = Connection()
+    if kind == "databricks":
+        source: Any = DatabricksSource()
+        profile: Any = DatabricksProfile(
+            type="databricks", server_hostname="h", http_path="/sql", catalog="main"
+        )
+    else:
+        source = SnowflakeSource()
+        profile = SnowflakeProfile(type="snowflake", account="a", user="u")
+    monkeypatch.setattr(source, "_connect", lambda _profile, **_kwargs: connection)
+
+    source.execute_hook(
+        [HookExecutionStatement("SELECT 1", 1.0)],
+        profile,
+        {"phase": "pre_extract"},
+        None,
+    )
+    assert connection.closed is True
+
+
 def test_sql_hook_execution_error_replaces_unsafe_error_code() -> None:
     error = SqlHookExecutionError(
         HookStatementOutcome("pre_extract", 1, "failed", 0.0, "SELECT secret FROM table")
@@ -818,6 +872,70 @@ def test_mysql_hook_timeout_kills_query_over_a_second_connection(
     assert killer.cursor_value.calls[0] == "KILL QUERY 123"
     assert primary.closed is True
     assert killer.closed is True
+
+
+@pytest.mark.parametrize("killer_failure", ["connect", "query"])
+def test_mysql_hook_timeout_reports_failed_cancellation_and_closes_primary(
+    monkeypatch: pytest.MonkeyPatch, killer_failure: str
+) -> None:
+    class Cursor:
+        def __init__(self, *, deny_kill: bool = False) -> None:
+            self.deny_kill = deny_kill
+
+        def execute(self, sql: str, *_args: Any) -> None:
+            if self.deny_kill and sql.startswith("KILL QUERY"):
+                raise PermissionError("KILL denied")
+
+        def close(self) -> None:
+            pass
+
+    class Connection:
+        def __init__(self, connection_id: int | None = None, *, deny_kill: bool = False) -> None:
+            self.connection_id = connection_id
+            self.cursor_value = Cursor(deny_kill=deny_kill)
+            self.closed = False
+
+        def cursor(self) -> Cursor:
+            return self.cursor_value
+
+        def thread_id(self) -> int:
+            assert self.connection_id is not None
+            return self.connection_id
+
+        def close(self) -> None:
+            self.closed = True
+
+    primary = Connection(456)
+    killer = Connection(deny_kill=killer_failure == "query")
+    source = MySQLSource()
+    connections = iter([primary] if killer_failure == "connect" else [primary, killer])
+    monkeypatch.setattr(source, "_connect", lambda _profile: next(connections))
+
+    class ImmediateTimer:
+        def __init__(self, _seconds: float, callback: Any) -> None:
+            self.callback = callback
+
+        def start(self) -> None:
+            self.callback()
+
+        def cancel(self) -> None:
+            pass
+
+    monkeypatch.setattr("drt.sources.hooks.threading.Timer", ImmediateTimer)
+    with pytest.raises(SqlHookExecutionError) as raised:
+        source.execute_hook(
+            [HookExecutionStatement("CALL long_running_proc()", 1.0)],
+            MySQLProfile(type="mysql"),
+            {"phase": "pre_extract"},
+            None,
+        )
+
+    assert raised.value.outcome.status == "timeout"
+    assert raised.value.outcome.error_code == "timeout_cancellation_failed"
+    assert "statement may still be running on the server" in str(raised.value)
+    assert primary.closed is True
+    if killer_failure == "query":
+        assert killer.closed is True
 
 
 def test_capability_guards_reject_async_uninspectable_and_malformed_hooks() -> None:

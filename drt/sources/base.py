@@ -53,7 +53,12 @@ class SqlHookExecutionError(RuntimeError):
             duration_seconds=outcome.duration_seconds,
             error_code=error_code,
         )
-        detail = self.outcome.error_code or self.outcome.status
+        if self.outcome.error_code == "timeout_cancellation_failed":
+            detail = (
+                "timeout; cancellation failed, the statement may still be running on the server"
+            )
+        else:
+            detail = self.outcome.error_code or self.outcome.status
         super().__init__(
             f"{self.outcome.phase} hook statement {self.outcome.index} "
             f"{self.outcome.status} ({detail})."
@@ -91,6 +96,35 @@ def is_sql_hook_capable(source: object) -> TypeGuard[SqlHookSource]:
     except (TypeError, ValueError):
         return False
     required = ("statements", "profile", "context", "query_tags")
+    if len(parameters) < len(required):
+        return False
+    for parameter, name in zip(parameters[: len(required)], required):
+        if parameter.name != name or parameter.default is not Parameter.empty:
+            return False
+        if parameter.kind not in {Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD}:
+            return False
+    return all(
+        parameter.default is not Parameter.empty
+        and parameter.kind not in {Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD}
+        for parameter in parameters[len(required) :]
+    )
+
+
+def is_sql_hook_source_class(source_class: type[Any]) -> bool:
+    """Return whether a source class declares the SQL-hook capability.
+
+    Registry validation has the class, not an instantiated connector.  Keep
+    this check aligned with :func:`is_sql_hook_capable` without constructing a
+    plugin source (constructors may need credentials or other runtime state).
+    """
+    method = getattr(source_class, "execute_hook", None)
+    if not callable(method):
+        return False
+    try:
+        parameters = list(signature(method).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    required = ("self", "statements", "profile", "context", "query_tags")
     if len(parameters) < len(required):
         return False
     for parameter, name in zip(parameters[: len(required)], required):

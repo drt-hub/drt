@@ -53,6 +53,22 @@ SOURCE_HOOK_TYPES = frozenset(
 DESTINATION_HOOK_TYPES = frozenset({"postgres", "mysql", "clickhouse", "snowflake", "databricks"})
 
 
+def source_hook_type_supported(source_type: str | None) -> bool:
+    """Return the shared source-hook eligibility decision.
+
+    Built-ins use the ADR's static matrix.  Registered plugin sources may opt
+    in by declaring the optional ``SqlHookSource`` capability; the registry
+    inspects their class lazily and does not resolve lazy built-in connectors.
+    """
+    if source_type is None:
+        return False
+    if source_type in SOURCE_HOOK_TYPES:
+        return True
+    from drt.connectors.registry import registered_source_supports_sql_hooks
+
+    return registered_source_supports_sql_hooks(source_type)
+
+
 class HookStatement(BaseModel):
     """One ordered SQL statement in a hook phase."""
 
@@ -359,7 +375,7 @@ def hook_validation_errors(
         run_phases.append("on_run_start")
     if project.on_run_end:
         run_phases.append("on_run_end")
-    if run_phases and source_type is not None and source_type not in SOURCE_HOOK_TYPES:
+    if run_phases and source_type is not None and not source_hook_type_supported(source_type):
         for phase in run_phases:
             errors.setdefault("drt_project", []).append(
                 f"{phase} hook is not supported for source connector {source_type!r}."
@@ -433,7 +449,11 @@ def sync_hook_capability_errors(sync: SyncConfig, *, source_type: str | None) ->
     if hooks is None:
         return []
     errors: list[str] = []
-    if hooks.pre_extract and source_type is not None and source_type not in SOURCE_HOOK_TYPES:
+    if (
+        hooks.pre_extract
+        and source_type is not None
+        and not source_hook_type_supported(source_type)
+    ):
         errors.append(
             f"sync.hooks.pre_extract is not supported for source connector {source_type!r}."
         )

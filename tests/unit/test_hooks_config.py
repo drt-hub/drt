@@ -26,6 +26,7 @@ from drt.config.hooks import (
     hook_validation_errors,
     project_hook_validation_errors,
     render_hook_sql,
+    source_hook_type_supported,
 )
 from drt.config.models import ProjectConfig, SyncConfig
 from drt.config.parser import (
@@ -38,6 +39,7 @@ from drt.config.parser import (
 )
 from drt.config.profiles import RestApiProfile
 from drt.config.secrets import find_hardcoded_secrets
+from drt.connectors import registry
 from drt.docs.builder import build_manifest, collect_sync_yaml_texts
 from drt.engine.plan import config_hash
 from drt.engine.sync import run_sync
@@ -341,6 +343,24 @@ def test_non_sql_sources_name_phase_and_connector(source_type: str) -> None:
     message = " ".join(errors["users"])
     assert "pre_extract" in message
     assert source_type in message
+
+
+def test_registered_plugin_source_can_opt_into_pre_extract_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class PluginSource:
+        def execute_hook(
+            self, statements: Any, profile: Any, context: Any, query_tags: Any
+        ) -> list[Any]:
+            return []
+
+    monkeypatch.setitem(registry._source_registry, "plugin_sql_hooks_test", (object, PluginSource))
+    sync = _sync(hooks={"pre_extract": [{"sql": "SELECT 1"}]})
+
+    assert source_hook_type_supported("plugin_sql_hooks_test") is True
+    assert not hook_validation_errors(
+        ProjectConfig(name="demo"), [sync], source_type="plugin_sql_hooks_test"
+    )
 
 
 def test_run_hook_validation_names_phase_and_source_connector() -> None:

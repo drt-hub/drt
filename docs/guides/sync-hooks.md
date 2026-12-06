@@ -9,6 +9,9 @@ per-statement timeout (default `5m`, maximum `1h`). A failure or timeout fails
 the sync before extraction and does not advance state or the watermark. The
 source hook capability is available for BigQuery, ClickHouse, Databricks,
 DuckDB, MySQL, PostgreSQL, Redshift, Snowflake, SQLite, and SQL Server.
+Registered plugin source types may opt in by implementing the optional
+`SqlHookSource.execute_hook` capability; built-in connector eligibility remains
+the static matrix below and does not import optional drivers during validation.
 
 Configured `sync.hooks` are rejected before extraction through `drt build`,
 `drt plan`, `drt apply`, `drt serve`, MCP `run_sync`, Airflow/Prefect,

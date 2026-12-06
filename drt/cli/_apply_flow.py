@@ -673,6 +673,7 @@ def apply_plan(
         approved_by=approved_by or None,
         exact=True if exact else None,
         project_dir=project_dir,
+        project=project,
     )
     try:
         _name, entry, had_error = _run_one(replay_sync, ctx, ctx_plan.profile)

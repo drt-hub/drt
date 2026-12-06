@@ -184,6 +184,8 @@ class _RunContext:
     # ADR 0022 PR 2: only the normal `drt run` write path may execute hooks.
     allow_hooks: bool = False
     hook_entry_point: str = "library"
+    # Loaded project, used by the engine's pre-extraction fail-closed hook gate.
+    project: Any | None = None
 
 
 def _build_observer(sync: SyncConfig, ctx: _RunContext, wm_storage: Any) -> Any:
@@ -277,6 +279,7 @@ def _run_one(
                 extract_limit=ctx.extract_limit,
                 vars=ctx.vars,
                 project_vars=ctx.project_vars,
+                project=ctx.project,
                 query_tagging=ctx.query_tagging,
                 run_id=ctx.run_id,
                 idempotency_ledger=ctx.idempotency_ledger,
@@ -1346,6 +1349,7 @@ def run(
             allow_hooks=True,
             hook_entry_point="drt run",
             allow_backfill_execution=True,
+            project=project,
         )
 
         # Execute syncs — parallel if threads > 1, sequential otherwise

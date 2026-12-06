@@ -115,7 +115,10 @@ def _row_matches(expected: dict[str, Any], actual: dict[str, Any]) -> bool:
 
 
 def run_unit_test(
-    sync: SyncConfig, test: UnitTest, project_dir: Path = Path(".")
+    sync: SyncConfig,
+    test: UnitTest,
+    project_dir: Path = Path("."),
+    project: Any | None = None,
 ) -> UnitTestResult:
     """Run one ``UnitTest`` fixture through ``sync``'s real transform pipeline.
 
@@ -148,6 +151,7 @@ def run_unit_test(
             DuckDBProfile(type="duckdb"),
             project_dir,
             hook_entry_point="drt test",
+            project=project,
         )
     except Exception as exc:  # noqa: BLE001 — reported as a failed test, not a crash
         return UnitTestResult(

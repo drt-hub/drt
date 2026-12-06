@@ -193,23 +193,34 @@ class MySQLSource:
             # MAX_EXECUTION_TIME does not cover DDL, CALL, or every DML shape.
             # MySQL has no safe cross-thread cancel on the active PyMySQL
             # connection, so use a dedicated second connection to kill only
-            # this connection's current query.
-            connection_id = int(conn.thread_id())
-            killer = self._connect(profile)
+            # this connection's current query.  If either side of that
+            # cancellation fails (for example, missing KILL privilege), close
+            # the active socket before surfacing the failure so the blocked
+            # execute cannot leave the worker unbounded.
+            killer = None
             killer_cursor = None
             try:
+                connection_id = int(conn.thread_id())
+                killer = self._connect(profile)
                 killer_cursor = killer.cursor()
                 killer_cursor.execute(f"KILL QUERY {connection_id}")
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
             finally:
                 if killer_cursor is not None:
                     try:
                         killer_cursor.close()
                     except Exception:
                         pass
-                try:
-                    killer.close()
-                except Exception:
-                    pass
+                if killer is not None:
+                    try:
+                        killer.close()
+                    except Exception:
+                        pass
 
         return dbapi_hook_executor(
             statements,

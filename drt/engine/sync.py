@@ -21,7 +21,7 @@ from drt._identifiers import new_run_id as new_correlation_id
 from drt.config.base import QueryTaggingConfig
 from drt.config.duration import parse_duration
 from drt.config.hooks import HookPhase, ensure_sync_hook_capabilities, render_hook_sql
-from drt.config.models import LookupConfig, SyncConfig
+from drt.config.models import LookupConfig, ProjectConfig, SyncConfig
 from drt.config.profiles import ProfileConfigLike
 from drt.config.query_tags import build_query_tags, new_run_id, render_comment_header
 from drt.destinations.base import (
@@ -124,8 +124,23 @@ _BACKFILL_FAILURE_SUMMARY_FIELDS = (
 )
 
 
-def ensure_sync_hooks_allowed(sync: SyncConfig, *, allow_hooks: bool, entry_point: str) -> None:
+def ensure_sync_hooks_allowed(
+    sync: SyncConfig,
+    *,
+    allow_hooks: bool,
+    entry_point: str,
+    project: ProjectConfig | None = None,
+) -> None:
     """Fail closed for entry points not yet covered by ADR 0022 PR 4."""
+    if project is not None:
+        for phase, statements in (
+            ("on_run_start", project.on_run_start),
+            ("on_run_end", project.on_run_end),
+        ):
+            if statements:
+                raise ValueError(
+                    f"{phase} hooks are not supported through {entry_point} yet (ADR 0022 PR 4)"
+                )
     if sync.sync.hooks is not None and not allow_hooks:
         raise ValueError(f"sync.hooks are not supported through {entry_point} yet (ADR 0022 PR 4)")
 
@@ -496,6 +511,7 @@ def run_sync(
     *,
     allow_hooks: bool = False,
     hook_entry_point: str = "library",
+    project: ProjectConfig | None = None,
     allow_backfill_execution: bool = False,
     backfill_start: str | int | None = None,
     backfill_end: str | int | None = None,
@@ -590,7 +606,9 @@ def run_sync(
         Aggregated SyncResult across all batches, with ``run_id`` and
         ``sync_run_id`` stamped on it.
     """
-    ensure_sync_hooks_allowed(sync, allow_hooks=allow_hooks, entry_point=hook_entry_point)
+    ensure_sync_hooks_allowed(
+        sync, allow_hooks=allow_hooks, entry_point=hook_entry_point, project=project
+    )
     if sync.sync.hooks is not None:
         ensure_sync_hook_capabilities(sync, source_type=profile.type)
     if observer is None:

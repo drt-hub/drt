@@ -98,15 +98,18 @@ def execute_hook_statements(
         for index, statement in enumerate(statements, start=1):
             started = time.perf_counter()
             timed_out = threading.Event()
+            cancellation_failed = threading.Event()
             timer: threading.Timer | None = None
             if cancel is not None:
 
                 def interrupt() -> None:
                     timed_out.set()
                     try:
-                        cancel(conn)
+                        cancelled = cancel(conn)
+                        if cancelled is False:
+                            cancellation_failed.set()
                     except Exception:
-                        pass
+                        cancellation_failed.set()
 
                 timer = threading.Timer(statement.timeout_seconds, interrupt)
                 timer.daemon = True
@@ -114,14 +117,25 @@ def execute_hook_statements(
             try:
                 execute(conn, hook_sql(statement.sql, phase, query_tags), statement.timeout_seconds)
                 if timed_out.is_set():
-                    failure = _outcome(phase, index, "timeout", started, "hook_timed_out")
+                    error_code = (
+                        "timeout_cancellation_failed"
+                        if cancellation_failed.is_set()
+                        else "hook_timed_out"
+                    )
+                    failure = _outcome(phase, index, "timeout", started, error_code)
                     outcomes.append(failure)
                     raise SqlHookExecutionError(failure) from None
             except Exception as exc:
                 if isinstance(exc, SqlHookExecutionError):
                     raise
                 status = "timeout" if timed_out.is_set() else "failed"
-                code = "hook_timed_out" if status == "timeout" else safe_error_code(exc)
+                code = (
+                    "timeout_cancellation_failed"
+                    if status == "timeout" and cancellation_failed.is_set()
+                    else "hook_timed_out"
+                    if status == "timeout"
+                    else safe_error_code(exc)
+                )
                 failure = _outcome(phase, index, status, started, code)
                 outcomes.append(failure)
                 raise SqlHookExecutionError(failure) from None

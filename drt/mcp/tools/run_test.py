@@ -13,7 +13,9 @@ if TYPE_CHECKING:
     from drt.mcp._context import McpContext
 
 
-def _run_unit_tests(syncs: list[SyncConfig], *, fail_fast: bool = False) -> dict[str, Any]:
+def _run_unit_tests(
+    syncs: list[SyncConfig], *, fail_fast: bool = False, project: Any | None = None
+) -> dict[str, Any]:
     """``unit=True`` path — top-level unit_tests (#780), no destination touched.
 
     Delegates to :func:`drt.cli.commands.test.run_unit_test_suite`, shared
@@ -28,7 +30,11 @@ def _run_unit_tests(syncs: list[SyncConfig], *, fail_fast: bool = False) -> dict
         return {"status": "no_tests", "results": []}
 
     results, had_failures = run_unit_test_suite(
-        syncs_with_unit_tests, fail_fast=fail_fast, json_mode=True, quiet=True
+        syncs_with_unit_tests,
+        fail_fast=fail_fast,
+        json_mode=True,
+        quiet=True,
+        project=project,
     )
     return {"status": "failed" if had_failures else "passed", "results": results}
 
@@ -71,7 +77,7 @@ def run_test(
             return {"error": f"No sync named '{sync_name}' found."}
 
     if unit:
-        return _run_unit_tests(syncs, fail_fast=fail_fast)
+        return _run_unit_tests(syncs, fail_fast=fail_fast, project=ctx.load_project())
 
     syncs_with_tests = [s for s in syncs if s.tests]
     if not syncs_with_tests:

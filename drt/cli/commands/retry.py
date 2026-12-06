@@ -58,7 +58,9 @@ def replay_dead_letters(
     """
     from drt.engine.sync import ensure_sync_hooks_allowed
 
-    ensure_sync_hooks_allowed(sync, allow_hooks=False, entry_point=hook_entry_point)
+    ensure_sync_hooks_allowed(
+        sync, allow_hooks=False, entry_point=hook_entry_point, project=project
+    )
     from drt.cli._helpers import get_destination
 
     acquired: list[Any] = []
@@ -77,6 +79,7 @@ def replay_dead_letters(
             dry_run=dry_run,
             clear=clear,
             project_dir=project_dir,
+            hook_entry_point=hook_entry_point,
         )
     finally:
         for destination in acquired:
@@ -99,6 +102,7 @@ def _replay_dead_letters(
     dry_run: bool = False,
     clear: bool = False,
     project_dir: Path = Path("."),
+    hook_entry_point: str = "drt retry",
 ) -> dict[str, Any]:
     """Inspect / replay / clear a sync's Dead Letter Queue.
 
@@ -136,6 +140,11 @@ def _replay_dead_letters(
             if (project_dir / "drt_project.yml").exists()
             else ProjectConfig(name="drt")
         )
+    from drt.engine.sync import ensure_sync_hooks_allowed
+
+    ensure_sync_hooks_allowed(
+        sync, allow_hooks=False, entry_point=hook_entry_point, project=project
+    )
     bundle = build_state_bundle(project, project_dir)
     store = bundle.dlq
     entries = store.read(sync.name)

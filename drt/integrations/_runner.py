@@ -141,6 +141,7 @@ def _run_drt_sync_scoped(
         watermark_storage=wm_storage,
         observer=CompositeObserver(observers),
         project_vars=project.vars,
+        project=project,
         history_manager=bundle.history if project.history.enabled else None,
         history_retention_days=project.history.retention_days,
         idempotency_ledger=bundle.ledger,

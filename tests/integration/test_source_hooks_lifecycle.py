@@ -10,7 +10,7 @@ import pytest
 
 from drt.config.credentials import DuckDBProfile, SQLiteProfile
 from drt.config.hooks import HookStatement
-from drt.config.models import SyncConfig
+from drt.config.models import ProjectConfig, SyncConfig
 from drt.destinations.base import SyncResult
 from drt.engine.observer import StatePersistingObserver
 from drt.engine.sync import run_sync
@@ -96,6 +96,30 @@ def test_failed_pre_extract_does_not_extract_or_persist(tmp_path: Path) -> None:
     assert state.get_last_sync("failed_hook") is None
     assert history.read("failed_hook", limit=10)[0].status == "failed"
     assert destination.rows == []
+
+
+@pytest.mark.parametrize("phase", ["on_run_start", "on_run_end"])
+def test_project_run_hook_fails_before_extraction(tmp_path: Path, phase: str) -> None:
+    source = RecordingHookSource()
+    project = ProjectConfig.model_validate({"name": "demo", phase: [{"sql": "SELECT 1"}]})
+
+    with pytest.raises(ValueError) as raised:
+        run_sync(
+            _sync("project_hook", "SELECT 1"),
+            source,  # type: ignore[arg-type]
+            CaptureDestination(),
+            SQLiteProfile(type="sqlite", database=":memory:"),
+            tmp_path,
+            allow_hooks=True,
+            hook_entry_point="drt run",
+            project=project,
+        )
+
+    assert str(raised.value) == (
+        f"{phase} hooks are not supported through drt run yet (ADR 0022 PR 4)"
+    )
+    assert source.extracted == 0
+    assert source.hooks == 0
 
 
 class RecordingHookSource:

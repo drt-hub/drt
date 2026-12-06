@@ -266,8 +266,10 @@ class DatabricksSource:
             return conn
 
         def close(conn: Any) -> None:
-            holder["cursor"].close()
-            conn.close()
+            try:
+                holder["cursor"].close()
+            finally:
+                conn.close()
 
         return execute_hook_statements(
             statements,
