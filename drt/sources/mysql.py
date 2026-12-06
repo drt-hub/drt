@@ -20,7 +20,12 @@ from typing import Any
 from drt.config.credentials import MySQLProfile, ProfileConfigLike, resolve_env
 from drt.config.models import RetryConfig
 from drt.destinations.retry import with_retry
-from drt.sources.base import is_windowed_backfill_query
+from drt.sources.base import (
+    HookExecutionStatement,
+    HookStatementOutcome,
+    is_windowed_backfill_query,
+)
+from drt.sources.hooks import dbapi_hook_executor
 
 # pymysql client-side error numbers that mean "the link to the server broke",
 # from pymysql.constants.CR (MySQL's client library errno space, 2000+).
@@ -168,6 +173,30 @@ class MySQLSource:
         finally:
             if conn is not None:
                 conn.close()
+
+    def execute_hook(
+        self,
+        statements: list[HookExecutionStatement],
+        profile: ProfileConfigLike,
+        context: dict[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        assert isinstance(profile, MySQLProfile)
+
+        def configure_timeout(_conn: Any, cur: Any, timeout: float) -> None:
+            # MySQL exposes this server-side limit for query statements.  It
+            # is intentionally set per statement and is a no-op for DDL on
+            # server versions where the variable does not apply.
+            cur.execute("SET SESSION MAX_EXECUTION_TIME = %s", (int(timeout * 1000),))
+
+        return dbapi_hook_executor(
+            statements,
+            context,
+            query_tags,
+            connect=lambda: self._connect(profile),
+            cursor=lambda conn: conn.cursor(),
+            configure_timeout=configure_timeout,
+        )
 
     def _connect(self, config: MySQLProfile) -> Any:
         try:

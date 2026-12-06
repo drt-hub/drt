@@ -146,6 +146,7 @@ drt validate                      # validate all sync YAMLs
 drt run                           # run all syncs
 drt run --select <sync-name>      # run one sync
 drt run --dry-run                 # preview without writing data
+                                   # pre_extract SQL hooks are skipped in dry-run/plan/exact/backfill
 drt plan <sync> --out plan.json   # save the full, reviewable change set (read-only; v1.2, #1216)
 drt apply plan.json               # apply a plan only if recomputing it gives the same change set (#1217)
 drt plan --all --out-dir plans    # plan every sync (CI); `drt apply plans/` applies the directory (#1219)
@@ -241,10 +242,12 @@ Community-maintained Dagster integration. Install: `pip install dagster-drt`
 from dagster import AssetExecutionContext, Definitions
 from dagster_drt import drt_assets, DagsterDrtResource, DagsterDrtTranslator
 
+
 # Basic usage — @drt_assets decorator + DagsterDrtResource
 @drt_assets(project_dir="path/to/drt-project")
 def my_syncs(context: AssetExecutionContext, drt: DagsterDrtResource):
     yield from drt.run(context=context)
+
 
 defs = Definitions(
     assets=[my_syncs],
@@ -253,6 +256,7 @@ defs = Definitions(
 
 # Pipes-based remote execution (Cloud Run, K8s, etc.)
 from dagster_drt import build_drt_asset_specs
+
 specs = build_drt_asset_specs(project_dir=".")
 # Use specs with @multi_asset + PipesClient
 ```

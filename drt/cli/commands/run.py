@@ -140,6 +140,9 @@ class _RunContext:
     # Project vars (#783) — resolved `vars:` + DRT_VAR_* + --vars, for var()
     # in model SQL. The YAML side is applied at load_syncs time.
     vars: dict[str, Any] | None = None
+    # Checked-in project vars only, kept separate from invocation overrides for
+    # hook rendering (ADR 0022).
+    project_vars: dict[str, Any] | None = None
     # Query tagging (#768) — drt_project.yml's query_tagging: block, passed
     # straight through to run_sync().
     query_tagging: QueryTaggingConfig | None = None
@@ -270,6 +273,7 @@ def _run_one(
                 observer=observer,
                 extract_limit=ctx.extract_limit,
                 vars=ctx.vars,
+                project_vars=ctx.project_vars,
                 query_tagging=ctx.query_tagging,
                 run_id=ctx.run_id,
                 idempotency_ledger=ctx.idempotency_ledger,
@@ -1326,6 +1330,7 @@ def run(
             diff_limit=diff_limit,
             extract_limit=limit,
             vars=project_vars,
+            project_vars=project.vars,
             query_tagging=project.query_tagging,
             run_id=run_id,
             idempotency_ledger=state_bundle.ledger,

@@ -17,7 +17,12 @@ from collections.abc import Iterator
 from typing import Any
 
 from drt.config.credentials import DuckDBProfile, ProfileConfigLike
-from drt.sources.base import is_windowed_backfill_query
+from drt.sources.base import (
+    HookExecutionStatement,
+    HookStatementOutcome,
+    is_windowed_backfill_query,
+)
+from drt.sources.hooks import execute_hook_statements
 
 
 class DuckDBSource:
@@ -73,3 +78,27 @@ class DuckDBSource:
             return True
         except Exception:
             return False
+
+    def execute_hook(
+        self,
+        statements: list[HookExecutionStatement],
+        profile: ProfileConfigLike,
+        context: dict[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        assert isinstance(profile, DuckDBProfile)
+        try:
+            import duckdb
+        except ImportError as e:
+            raise ImportError("DuckDB support requires: pip install drt-core[duckdb]") from e
+        return execute_hook_statements(
+            statements,
+            context,
+            query_tags,
+            connect=lambda: duckdb.connect(profile.database),
+            execute=lambda connection, sql, _timeout: connection.execute(sql),
+            close=lambda connection: connection.close(),
+            commit=lambda connection: connection.commit(),
+            rollback=lambda connection: connection.rollback(),
+            cancel=lambda connection: connection.interrupt(),
+        )

@@ -219,6 +219,7 @@ def drt_assets_legacy(
                         destination,
                         profile,
                         project_path,
+                        project_vars=project.vars,
                         dry_run=effective_dry_run,
                         state_manager=state_mgr,
                         observer=StatePersistingObserver(state_mgr, None),

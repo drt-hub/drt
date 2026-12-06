@@ -589,8 +589,8 @@ when hooks are absent; no existing artifact ever gains SQL text.
 
 | PR | Slice | Main acceptance criteria |
 |---:|---|---|
-| 1 | Config, rendering and validation | Add strict hook models under `SyncOptions`/`ProjectConfig`, generated schemas, duration bounds, dedicated strict Jinja context, trusted hook vars, project-aware capability validation, fingerprint digests and secret-scanner coverage. No execution. |
-| 2 | Source capability and lifecycle | Add `SqlHookSource`, implement the ten SQL sources, query tags, transaction/timeout/cancellation behavior, and place `pre_extract` before either extraction path. Tests prove no extraction/state/finalizer on failure and no hook on dry-run/plan/exact replay. |
+| 1 | Config, rendering and validation | **Complete (#1380).** Add strict hook models under `SyncOptions`/`ProjectConfig`, generated schemas, duration bounds, dedicated strict Jinja context, trusted hook vars, project-aware capability validation, fingerprint digests and secret-scanner coverage. No execution. |
+| 2 | Source capability and lifecycle | **Complete (this PR).** Add `SqlHookSource`, implement the ten SQL sources, query tags, transaction/timeout/cancellation behavior, and place `pre_extract` before either extraction path. Tests prove no extraction/state/finalizer on failure and no hook on dry-run/plan/exact replay. |
 | 3 | Destination capability and partial failure | Add `SqlHookDestination` for the five `QueryableDestination` implementations, execute after all finalizers/guards but before diff/state promotion, carry partial results through exceptions, and cover zero-row, staged, mirror, replace, guard, `on_error` and timeout cases. |
 | 4 | Shared invocation runner | Move once-per-invocation orchestration behind one service used by CLI, MCP, serve, Airflow and Prefect; add run hooks, `--threads` barriers, `--fail-fast`/signal behavior and one-sync invocation semantics. |
 | 5 | Apply and exact replay | Keep plan/replan hook-free; run source hooks only after claim, reverify after them, prevent double execution, skip source hooks for exact replay, run destination `post_load`, and bind hook digests without storing SQL. |

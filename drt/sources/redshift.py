@@ -24,7 +24,12 @@ from typing import Any
 from drt.config.credentials import ProfileConfigLike, RedshiftProfile, resolve_env
 from drt.config.models import RetryConfig
 from drt.destinations.retry import with_retry
-from drt.sources.base import is_windowed_backfill_query
+from drt.sources.base import (
+    HookExecutionStatement,
+    HookStatementOutcome,
+    is_windowed_backfill_query,
+)
+from drt.sources.hooks import dbapi_hook_executor
 
 
 class RedshiftSource:
@@ -163,6 +168,27 @@ class RedshiftSource:
             return True
         except Exception:
             return False
+
+    def execute_hook(
+        self,
+        statements: list[HookExecutionStatement],
+        profile: ProfileConfigLike,
+        context: dict[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        assert isinstance(profile, RedshiftProfile)
+
+        def configure_timeout(_conn: Any, cur: Any, timeout: float) -> None:
+            cur.execute("SET statement_timeout = %s", (int(timeout * 1000),))
+
+        return dbapi_hook_executor(
+            statements,
+            context,
+            query_tags,
+            connect=lambda: self._connect(profile),
+            cursor=lambda conn: conn.cursor(),
+            configure_timeout=configure_timeout,
+        )
 
     def _connect(self, config: RedshiftProfile) -> Any:
         """Create a connection to Redshift using psycopg2."""

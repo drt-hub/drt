@@ -1,9 +1,16 @@
-# SQL hooks configuration (not yet executed)
+# SQL hooks configuration
 
-> **Configuration-only preview:** drt accepts and validates the fields below,
-> but this release does **not execute hooks**. Do not rely on these statements
-> for refreshes, cleanup, auditing, or correctness until the later ADR 0022
-> execution slices ship.
+`pre_extract` is executed once, on a fresh connection to the configured source,
+after the sync watermark/model/query tags are resolved and before extraction.
+Statements run in order, do not retry internally, and use the configured
+per-statement timeout (default `5m`, maximum `1h`). A failure or timeout fails
+the sync before extraction and does not advance state or the watermark. The
+source hook capability is available for BigQuery, ClickHouse, Databricks,
+DuckDB, MySQL, PostgreSQL, Redshift, Snowflake, SQLite, and SQL Server.
+
+`post_load`, `on_run_start`, and `on_run_end` are accepted and validated for
+forward compatibility, but are still not executed in this release; they
+belong to later ADR 0022 slices.
 
 Sync hooks use ordered object lists under `sync.hooks`:
 
@@ -31,8 +38,8 @@ on_run_end:
 
 Every list item must be an object with non-blank `sql`. `timeout` uses drt's
 duration vocabulary (`30s`, `5m`, `1 hour`), defaults to `5m`, applies per
-statement in the future executor, and may not exceed `1h`. Scalar SQL entries
-and empty phase lists are invalid.
+statement, and may not exceed `1h`. Scalar SQL entries and empty phase lists
+are invalid.
 
 Templates are strict. Every phase receives `run_id`, `rows_synced`, `status`,
 and `var('name', default)`. Sync phases also receive `sync_name` and
@@ -53,7 +60,9 @@ configuration cannot be combined with `sync.backfill` in v1.
 
 Raw hook SQL is omitted from generated docs artifacts. Plans and fingerprints
 carry digests and phase names only. `drt validate` scans hook SQL for known
-hardcoded credential patterns; use `${ENV_VAR}` references instead.
+hardcoded credential patterns; use `${ENV_VAR}` references instead. Hook
+outcomes expose only phase, statement index, and status; SQL and driver error
+text are never included.
 
 See [ADR 0022](../adr/0022-sync-hooks.md) for the complete lifecycle and future
 execution contract.

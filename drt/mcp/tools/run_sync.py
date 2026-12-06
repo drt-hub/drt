@@ -191,6 +191,7 @@ def run_sync(
             diff_limit=diff_limit,
             extract_limit=limit,
             vars=resolved_vars,
+            project_vars=project.vars,
             idempotency_ledger=bundle.ledger,
             audit_trail=bundle.audit_trail,
             audit_fields=project.state.audit_trail.fields,

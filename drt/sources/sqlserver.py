@@ -21,6 +21,8 @@ from typing import Any
 from drt.config.credentials import ProfileConfigLike, SQLServerProfile, resolve_env
 from drt.config.models import RetryConfig
 from drt.destinations.retry import with_retry
+from drt.sources.base import HookExecutionStatement, HookStatementOutcome
+from drt.sources.hooks import dbapi_hook_executor
 
 
 class SQLServerSource:
@@ -142,6 +144,29 @@ class SQLServerSource:
         finally:
             if conn:
                 conn.close()
+
+    def execute_hook(
+        self,
+        statements: list[HookExecutionStatement],
+        profile: ProfileConfigLike,
+        context: dict[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        assert isinstance(profile, SQLServerProfile)
+
+        def configure_timeout(conn: Any, _cur: Any, timeout: float) -> None:
+            # pymssql exposes the DB-Library command timeout on the live
+            # connection.  This is a driver timeout, not a waiting thread.
+            conn.timeout = timeout
+
+        return dbapi_hook_executor(
+            statements,
+            context,
+            query_tags,
+            connect=lambda: self._connect(profile),
+            cursor=lambda conn: conn.cursor(),
+            configure_timeout=configure_timeout,
+        )
 
     def _connect(self, config: SQLServerProfile) -> Any:
         password = resolve_env(config.password, config.password_env) or ""
