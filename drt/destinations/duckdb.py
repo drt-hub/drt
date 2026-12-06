@@ -1,0 +1,396 @@
+"""Local-file DuckDB destination (ADR 0026, PRs 1-3).
+
+This first slice deliberately keeps the contract small: pre-created local DuckDB
+tables, append-only INSERT, and keyed INSERT ... ON CONFLICT DO UPDATE. Managed
+tables, advanced sync modes, read-back, planning and remote URIs are later ADR
+0026 slices.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from pathlib import Path
+from typing import Any
+
+from drt.config.models import DestinationConfig, DuckDBDestinationConfig, SyncOptions
+from drt.destinations.base import SyncResult
+from drt.destinations.row_errors import RowError, record_preview
+from drt.destinations.sql_utils import double_quote_ident, double_quote_ident_part, tag_query
+
+_LOCKS: dict[str, threading.Lock] = {}
+_LOCKS_GUARD = threading.Lock()
+
+
+class DuckDBDestinationError(RuntimeError):
+    """A stable, actionable local DuckDB destination error."""
+
+
+class DuckDBFileLockedError(DuckDBDestinationError):
+    """The local DuckDB file is already locked by another writer."""
+
+
+def _database_key(database: str) -> str:
+    if database == ":memory:":
+        return database
+    return str(Path(database).expanduser().resolve(strict=False))
+
+
+def _lock_for(database: str) -> threading.Lock:
+    with _LOCKS_GUARD:
+        return _LOCKS.setdefault(database, threading.Lock())
+
+
+def _looks_locked(exc: Exception) -> bool:
+    message = str(exc).casefold()
+    return "lock" in message and (
+        "conflict" in message
+        or "could not set" in message
+        or "being used" in message
+        or "another process" in message
+    )
+
+
+def _json_bind(value: Any) -> Any:
+    """Bind Python JSON-shaped values as JSON text, preserving JSON types."""
+    if isinstance(value, (dict, list)):
+        return json.dumps(value, ensure_ascii=False, default=str)
+    return value
+
+
+def _table_parts(table: str) -> tuple[str, str]:
+    parts = table.split(".")
+    if len(parts) == 1:
+        return "main", parts[0]
+    return parts[-2], parts[-1]
+
+
+class DuckDBDestination:
+    """Write rows to a pre-created local DuckDB table."""
+
+    def __init__(self) -> None:
+        self._connection: Any | None = None
+        self._database: str | None = None
+        self._path_lock: threading.Lock | None = None
+        self._table_columns: dict[str, str] | None = None
+        self._upsert_key: list[str] | None = None
+
+    @staticmethod
+    def _driver() -> Any:
+        try:
+            import duckdb
+        except ImportError as exc:  # pragma: no cover - depends on installation extras
+            raise ImportError(
+                "DuckDB destination support requires: pip install drt-core[duckdb]"
+            ) from exc
+        return duckdb
+
+    @staticmethod
+    def _locked_message(database: str, *, process_local: bool = False) -> str:
+        where = "another drt operation in this process" if process_local else "another process"
+        return (
+            f"DuckDB destination database {database!r} is locked by {where}; "
+            "serialize writers or use a separate file. Automatic write retry is disabled."
+        )
+
+    def _connect_for_write(self, config: DuckDBDestinationConfig) -> Any:
+        database = _database_key(config.database)
+        if self._connection is not None:
+            if self._database != database:
+                raise DuckDBDestinationError(
+                    "DuckDBDestination instances cannot switch database paths without "
+                    "reset_write_state()."
+                )
+            return self._connection
+
+        path_lock = _lock_for(database)
+        if not path_lock.acquire(blocking=False):
+            raise DuckDBFileLockedError(self._locked_message(database, process_local=True))
+
+        try:
+            connection = self._driver().connect(database)
+        except Exception as exc:
+            path_lock.release()
+            if _looks_locked(exc):
+                raise DuckDBFileLockedError(self._locked_message(database)) from None
+            raise
+
+        self._connection = connection
+        self._database = database
+        self._path_lock = path_lock
+        return connection
+
+    @staticmethod
+    def _execute(cur: Any, query: str, sync_options: SyncOptions, params: Any = None) -> Any:
+        tagged = tag_query(query, sync_options)
+        if params is None:
+            return cur.execute(tagged)
+        return cur.execute(tagged, params)
+
+    @staticmethod
+    def _executemany(
+        cur: Any, query: str, params: list[list[Any]], sync_options: SyncOptions
+    ) -> Any:
+        return cur.executemany(tag_query(query, sync_options), params)
+
+    def _validate_merge_target(
+        self,
+        cur: Any,
+        config: DuckDBDestinationConfig,
+        sync_options: SyncOptions,
+    ) -> None:
+        if self._table_columns is not None:
+            return
+
+        self._execute(
+            cur,
+            "SELECT name, type FROM pragma_table_info(?) ORDER BY cid",
+            sync_options,
+            [config.table],
+        )
+        info = cur.fetchall()
+        if not info:
+            raise ValueError(
+                f"DuckDB destination table {config.table!r} does not exist; managed tables "
+                "are not implemented in this slice, so create the table first."
+            )
+        columns = {str(name).casefold(): str(name) for name, _type in info}
+        key_columns: list[str] = []
+        for key in config.upsert_key or []:
+            actual = columns.get(key.casefold())
+            if actual is None:
+                raise ValueError(
+                    f"DuckDB destination upsert_key column {key!r} is not present in "
+                    f"table {config.table!r}."
+                )
+            key_columns.append(actual)
+
+        schema, table = _table_parts(config.table)
+        self._execute(
+            cur,
+            "SELECT constraint_type, constraint_column_names "
+            "FROM duckdb_constraints() WHERE schema_name = ? AND table_name = ?",
+            sync_options,
+            [schema, table],
+        )
+        constraints = cur.fetchall()
+        normalized_key = tuple(column.casefold() for column in key_columns)
+        usable = any(
+            str(constraint_type).upper() in {"PRIMARY KEY", "UNIQUE"}
+            and tuple(str(column).casefold() for column in constraint_columns) == normalized_key
+            for constraint_type, constraint_columns in constraints
+        )
+        if not usable:
+            raise ValueError(
+                f"DuckDB destination upsert_key {config.upsert_key!r} must match a PRIMARY KEY "
+                f"or UNIQUE constraint on table {config.table!r}."
+            )
+        self._table_columns = columns
+        self._upsert_key = key_columns
+
+    def _canonical_record(self, record: dict[str, Any]) -> dict[str, Any]:
+        if self._table_columns is None:
+            return record
+        return {
+            self._table_columns.get(column.casefold(), column): _json_bind(value)
+            for column, value in record.items()
+        }
+
+    def _write_sql(self, table: str, columns: list[str], mode: str) -> str:
+        table_sql = double_quote_ident(table)
+        columns_sql = ", ".join(double_quote_ident_part(column) for column in columns)
+        values_sql = ", ".join("?" for _ in columns)
+        query = f"INSERT INTO {table_sql} ({columns_sql}) VALUES ({values_sql})"
+        if mode != "merge":
+            return query
+
+        assert self._upsert_key is not None
+        key_sql = ", ".join(double_quote_ident_part(column) for column in self._upsert_key)
+        update_columns = [column for column in columns if column not in self._upsert_key]
+        if not update_columns:
+            return f"{query} ON CONFLICT ({key_sql}) DO NOTHING"
+        updates_sql = ", ".join(
+            f"{double_quote_ident_part(column)} = EXCLUDED.{double_quote_ident_part(column)}"
+            for column in update_columns
+        )
+        return f"{query} ON CONFLICT ({key_sql}) DO UPDATE SET {updates_sql}"
+
+    def _record_error(
+        self, result: SyncResult, index: int, record: dict[str, Any], exc: Exception
+    ) -> None:
+        result.failed += 1
+        result.row_errors.append(
+            RowError(
+                batch_index=index,
+                record_preview=record_preview(record),
+                http_status=None,
+                error_message=str(exc),
+            )
+        )
+
+    def _diagnose_failure(
+        self,
+        cur: Any,
+        runs: list[tuple[str, list[list[Any]], int]],
+        sync_options: SyncOptions,
+    ) -> tuple[int, Exception]:
+        """Find the first bad row without committing diagnostic writes."""
+        self._execute(cur, "BEGIN", sync_options)
+        try:
+            for query, values, offset in runs:
+                for index, row_values in enumerate(values):
+                    try:
+                        self._executemany(cur, query, [row_values], sync_options)
+                    except Exception as exc:
+                        self._execute(cur, "ROLLBACK", sync_options)
+                        return offset + index, exc
+        except Exception:
+            try:
+                self._execute(cur, "ROLLBACK", sync_options)
+            except Exception:
+                pass
+            raise
+        self._execute(cur, "ROLLBACK", sync_options)
+        raise DuckDBDestinationError("DuckDB rejected a batch but no failing row was identified.")
+
+    def _write_batch(
+        self,
+        cur: Any,
+        runs: list[tuple[str, list[list[Any]], int]],
+        records: list[dict[str, Any]],
+        sync_options: SyncOptions,
+        result: SyncResult,
+    ) -> None:
+        self._execute(cur, "BEGIN", sync_options)
+        try:
+            for query, values, _offset in runs:
+                self._executemany(cur, query, values, sync_options)
+        except Exception:
+            self._execute(cur, "ROLLBACK", sync_options)
+            failure_index, failure = self._diagnose_failure(cur, runs, sync_options)
+            if sync_options.on_error == "fail":
+                for index in range(failure_index):
+                    self._record_error(
+                        result,
+                        index,
+                        records[index],
+                        RuntimeError(
+                            "batch aborted: transaction rolled back after an earlier failure"
+                        ),
+                    )
+                self._record_error(result, failure_index, records[failure_index], failure)
+                unattempted_start = failure_index + 1
+                result.unattempted.extend(range(unattempted_start, len(records)))
+                result.skipped += len(records) - unattempted_start
+                return
+
+            for query, values, offset in runs:
+                for index, row_values in enumerate(values):
+                    self._execute(cur, "BEGIN", sync_options)
+                    try:
+                        self._executemany(cur, query, [row_values], sync_options)
+                        self._execute(cur, "COMMIT", sync_options)
+                        result.success += 1
+                    except Exception as row_exc:
+                        try:
+                            self._execute(cur, "ROLLBACK", sync_options)
+                        except Exception:
+                            pass
+                        self._record_error(result, offset + index, records[offset + index], row_exc)
+            return
+        try:
+            self._execute(cur, "COMMIT", sync_options)
+        except Exception as commit_exc:
+            try:
+                self._execute(cur, "ROLLBACK", sync_options)
+            except Exception:
+                pass
+            raise DuckDBDestinationError(
+                "DuckDB batch commit failed; delivery is unknown and no automatic write "
+                "retry was attempted. Inspect the target before replaying."
+            ) from commit_exc
+        result.success += sum(len(values) for _query, values, _offset in runs)
+
+    def load(
+        self,
+        records: list[dict[str, Any]],
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult:
+        assert isinstance(config, DuckDBDestinationConfig)
+        result = SyncResult()
+        if not records:
+            return result
+
+        conn = self._connect_for_write(config)
+        cur = conn.cursor()
+        try:
+            if config.mode == "merge":
+                self._validate_merge_target(cur, config, sync_options)
+                records = [self._canonical_record(record) for record in records]
+
+            runs: list[tuple[str, list[list[Any]], int]] = []
+            run_start = 0
+            while run_start < len(records):
+                signature = frozenset(records[run_start])
+                run_end = run_start + 1
+                while run_end < len(records) and frozenset(records[run_end]) == signature:
+                    run_end += 1
+                run_records = records[run_start:run_end]
+                columns = list(run_records[0])
+                if not columns:
+                    raise ValueError(f"records at index {run_start} have no fields to write")
+                query = self._write_sql(config.table, columns, config.mode)
+                values = [
+                    [_json_bind(record[column]) for column in columns] for record in run_records
+                ]
+                runs.append((query, values, run_start))
+                run_start = run_end
+            self._write_batch(cur, runs, records, sync_options, result)
+            return result
+        finally:
+            cur.close()
+
+    def reset_write_state(
+        self,
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> None:
+        del config, sync_options
+        connection = self._connection
+        self._connection = None
+        self._database = None
+        self._table_columns = None
+        self._upsert_key = None
+        path_lock = self._path_lock
+        self._path_lock = None
+        if connection is not None:
+            try:
+                connection.rollback()
+            except Exception:
+                pass
+            try:
+                connection.close()
+            except Exception:
+                pass
+        if path_lock is not None:
+            path_lock.release()
+
+    def test_connection(self, config: DestinationConfig) -> None:
+        assert isinstance(config, DuckDBDestinationConfig)
+        database = _database_key(config.database)
+        path_lock = _lock_for(database)
+        if not path_lock.acquire(blocking=False):
+            raise DuckDBFileLockedError(self._locked_message(database, process_local=True))
+        try:
+            connection = self._driver().connect(database)
+            try:
+                connection.execute("SELECT 1")
+            finally:
+                connection.close()
+        except Exception as exc:
+            if _looks_locked(exc):
+                raise DuckDBFileLockedError(self._locked_message(database)) from None
+            raise
+        finally:
+            path_lock.release()
