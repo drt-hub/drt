@@ -2,6 +2,11 @@
 
 from __future__ import annotations
 
+import os
+import subprocess
+import sys
+import textwrap
+from decimal import Decimal
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import MagicMock, patch
@@ -97,6 +102,161 @@ def test_append_new_columns_is_nullable_and_uses_existing_qualification() -> Non
         "ALTER TABLE `analytics`.`scores` ADD COLUMN IF NOT EXISTS `note` Nullable(String)"
     ]
     client.command.assert_not_called()
+
+
+def test_existing_type_drift_is_rejected_before_any_ddl() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result(
+            [
+                ("id", "Int64", "", "", "", ""),
+                ("name", "Int64", "", "", "", ""),
+            ]
+        ),
+    ]
+    options = SyncOptions()
+    options._source_column_types = {"id": "integer", "name": "string"}
+
+    with patch.object(destination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="incompatible.*name.*string -> Int64"):
+            destination.prepare_table(
+                [{"id": 1, "name": "wrong family"}],
+                _config(manage_table=True),
+                options,
+                dry_run=False,
+            )
+
+    client.command.assert_not_called()
+
+
+def test_managed_column_and_key_quoting_keeps_dots_and_escapes_backticks() -> None:
+    destination = ClickHouseDestination()
+    config = _config(upsert_key=["event.source", "back`tick"])
+    statement = destination._managed_build_create_table(
+        config,
+        ["event.source", "back`tick"],
+        {"event.source": "string", "back`tick": "string"},
+        [{"event.source": "web", "back`tick": "x"}],
+    )
+    assert "(`event.source` String, `back``tick` String)" in statement
+    assert "ORDER BY (`event.source`, `back``tick`)" in statement
+
+
+def test_existing_json_string_column_is_reconstructed_for_a_fresh_destination() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result(
+            [
+                ("id", "Int64", "", "", "", ""),
+                ("payload", "Nullable(String)", "", "", "", ""),
+            ]
+        ),
+    ]
+    options = SyncOptions()
+    options._source_column_types = {"id": "integer", "payload": "json"}
+
+    with patch.object(destination, "_connect", return_value=client):
+        preparation = destination.prepare_table(
+            [{"id": 1, "payload": {"ok": True}}],
+            _config(manage_table=True),
+            options,
+            dry_run=False,
+        )
+
+    assert preparation.records == [{"id": 1, "payload": {"ok": True}}]
+    assert destination._managed_encode_json_columns(preparation.records) == [
+        {"id": 1, "payload": '{"ok": true}'}
+    ]
+
+
+def test_existing_json_string_without_declaration_is_refused() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result([("payload", "Nullable(String)", "", "", "", "")]),
+    ]
+
+    with patch.object(destination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="without a declared JSON type"):
+            destination.prepare_table(
+                [{"payload": {"unsafe": True}}],
+                _config(manage_table=True, upsert_key=None),
+                SyncOptions(),
+                dry_run=False,
+            )
+
+
+def test_null_upsert_key_is_rejected_before_connect_or_create() -> None:
+    destination = ClickHouseDestination()
+    with patch.object(destination, "_connect") as connect:
+        with pytest.raises(ValueError, match="missing or null.*before any DDL"):
+            destination.prepare_table(
+                [{"id": None, "value": "bad"}],
+                _config(manage_table=True),
+                SyncOptions(),
+                dry_run=False,
+            )
+    connect.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("values", "expected"),
+    [
+        ([Decimal("12.34"), Decimal("1.20")], "Decimal(4,2)"),
+        ([Decimal("1E+40")], "String"),
+    ],
+)
+def test_decimal_values_get_a_bounded_clickhouse_type(values: list[Decimal], expected: str) -> None:
+    records = [{"amount": value} for value in values]
+    assert ClickHouseDestination._managed_clickhouse_type("amount", None, records) == expected
+
+
+def test_multi_batch_managed_plan_ddl_is_hash_seed_deterministic() -> None:
+    script = textwrap.dedent(
+        """
+        from types import SimpleNamespace
+        from unittest.mock import MagicMock, patch
+        from drt.config.models import ClickHouseDestinationConfig, SyncOptions
+        from drt.destinations.clickhouse import ClickHouseDestination
+
+        client = MagicMock()
+        client.query.return_value = SimpleNamespace(result_rows=[(0,)])
+        config = ClickHouseDestinationConfig(
+            type="clickhouse", host="localhost", database="default", table="scores",
+            manage_table=True, on_schema_change="append_new_columns",
+        )
+        options = SyncOptions()
+        options._source_column_types = {"id": "integer"}
+        destination = ClickHouseDestination()
+        with patch.object(destination, "_connect", return_value=client):
+            destination.prepare_table([{"id": 1}], config, options, dry_run=True)
+            options._source_column_types = {"id": "integer", "z": "string", "a": "string"}
+            preparation = destination.prepare_table(
+                [{"id": 1, "z": "z", "a": "a"}], config, options, dry_run=True
+            )
+        print("\\n".join(preparation.ddl))
+        """
+    )
+    outputs = []
+    for hash_seed in ("1", "2"):
+        environment = os.environ.copy()
+        environment["PYTHONHASHSEED"] = hash_seed
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            check=True,
+            capture_output=True,
+            text=True,
+            env=environment,
+        )
+        outputs.append(completed.stdout)
+    assert outputs[0] == outputs[1]
+    assert "`z` Nullable(String)" in outputs[0]
+    assert outputs[0].index("`z`") < outputs[0].index("`a`")
 
 
 def test_fail_refuses_schema_drift_before_any_ddl_or_write() -> None:

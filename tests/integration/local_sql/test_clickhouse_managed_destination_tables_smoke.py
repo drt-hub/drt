@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import time
 from datetime import datetime
+from decimal import Decimal
 from typing import Any
 
 import pytest
@@ -23,14 +24,18 @@ pytestmark = pytest.mark.local_sql_smoke
 clickhouse_connect = pytest.importorskip("clickhouse_connect")
 containers = pytest.importorskip("testcontainers.core.container")
 
+CLICKHOUSE_USER = "default"
+CLICKHOUSE_PASSWORD = "chpass"
+
 
 def _start_client() -> tuple[Any, Any, str, int]:
     require_docker()
     container = (
         containers.DockerContainer("clickhouse/clickhouse-server:24.8-alpine")
         .with_exposed_ports(8123)
-        .with_env("CLICKHOUSE_USER", "default")
-        .with_env("CLICKHOUSE_PASSWORD", "chpass")
+        .with_env("CLICKHOUSE_USER", CLICKHOUSE_USER)
+        .with_env("CLICKHOUSE_PASSWORD", CLICKHOUSE_PASSWORD)
+        .with_env("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "1")
     )
     container.start()
     host = container.get_container_host_ip()
@@ -39,7 +44,11 @@ def _start_client() -> tuple[Any, Any, str, int]:
     while time.monotonic() < deadline:
         try:
             client = clickhouse_connect.get_client(
-                host=host, port=port, username="default", password="chpass", database="default"
+                host=host,
+                port=port,
+                username=CLICKHOUSE_USER,
+                password=CLICKHOUSE_PASSWORD,
+                database="default",
             )
             client.command("SELECT 1")
             return container, client, host, port
@@ -50,15 +59,18 @@ def _start_client() -> tuple[Any, Any, str, int]:
 
 
 def _config(table: str, host: str, port: int, **extra: Any) -> ClickHouseDestinationConfig:
-    return ClickHouseDestinationConfig(
-        type="clickhouse",
-        host=host,
-        port=port,
-        database="default",
-        table=table,
-        upsert_key=["id"],
-        **extra,
-    )
+    values: dict[str, Any] = {
+        "type": "clickhouse",
+        "host": host,
+        "port": port,
+        "database": "default",
+        "table": table,
+        "upsert_key": ["id"],
+        "user": CLICKHOUSE_USER,
+        "password": CLICKHOUSE_PASSWORD,
+    }
+    values.update(extra)
+    return ClickHouseDestinationConfig(**values)
 
 
 def test_managed_clickhouse_create_append_drift_dedup_and_swap() -> None:
@@ -146,6 +158,130 @@ def test_managed_clickhouse_create_append_drift_dedup_and_swap() -> None:
         assert (
             "ReplacingMergeTree" in client.query(f"SHOW CREATE TABLE `{table}`").result_rows[0][0]
         )
+    finally:
+        client.close()
+        container.stop()
+
+
+def test_managed_clickhouse_rejects_existing_type_drift_before_insert() -> None:
+    container, client, host, port = _start_client()
+    try:
+        table = "drt_managed_clickhouse_type_drift"
+        client.command(f"DROP TABLE IF EXISTS `{table}`")
+        client.command(
+            f"CREATE TABLE `{table}` (`id` Int64, `name` Int64) ENGINE = MergeTree ORDER BY id"
+        )
+        with pytest.raises(ValueError, match="incompatible.*name"):
+            ClickHouseDestination().load(
+                [{"id": 1, "name": "not an integer"}],
+                _config(table, host, port, manage_table=True),
+                SyncOptions(),
+            )
+        assert client.query(f"SELECT count() FROM `{table}`").result_rows[0][0] == 0
+        assert client.query(f"DESCRIBE TABLE `{table}`").result_rows[1][1] == "Int64"
+    finally:
+        client.close()
+        container.stop()
+
+
+def test_managed_clickhouse_quotes_literal_dots_and_backticks_in_columns() -> None:
+    container, client, host, port = _start_client()
+    try:
+        table = "drt_managed_clickhouse_quoted_columns"
+        client.command(f"DROP TABLE IF EXISTS `{table}`")
+        config = _config(
+            table,
+            host,
+            port,
+            manage_table=True,
+            upsert_key=["event.source", "back`tick"],
+        )
+        options = SyncOptions()
+        options._source_column_types = {
+            "event.source": "string",
+            "back`tick": "string",
+        }
+        result = ClickHouseDestination().load(
+            [{"event.source": "web", "back`tick": "a"}], config, options
+        )
+        assert result.success == 1
+        names = {row[0] for row in client.query(f"DESCRIBE TABLE `{table}`").result_rows}
+        assert names == {"event.source", "back`tick"}
+        create_sql = client.query(f"SHOW CREATE TABLE `{table}`").result_rows[0][0]
+        assert "`event.source`" in create_sql
+        assert "`back``tick`" in create_sql
+    finally:
+        client.close()
+        container.stop()
+
+
+def test_managed_clickhouse_reconstructs_json_encoding_for_fresh_destination() -> None:
+    container, client, host, port = _start_client()
+    try:
+        table = "drt_managed_clickhouse_json_reuse"
+        client.command(f"DROP TABLE IF EXISTS `{table}`")
+        config = _config(table, host, port, manage_table=True)
+        first_options = SyncOptions()
+        first_options._source_column_types = {"id": "integer", "payload": "json"}
+        assert (
+            ClickHouseDestination()
+            .load([{"id": 1, "payload": {"kind": "first"}}], config, first_options)
+            .success
+            == 1
+        )
+
+        second_options = SyncOptions()
+        second_options._source_column_types = {"id": "integer", "payload": "json"}
+        assert (
+            ClickHouseDestination()
+            .load([{"id": 2, "payload": {"kind": "second"}}], config, second_options)
+            .success
+            == 1
+        )
+        payloads = client.query(f"SELECT payload FROM `{table}` ORDER BY id").result_rows
+        assert payloads == [('{"kind": "first"}',), ('{"kind": "second"}',)]
+    finally:
+        client.close()
+        container.stop()
+
+
+def test_managed_clickhouse_rejects_null_upsert_key_before_create() -> None:
+    container, client, host, port = _start_client()
+    try:
+        table = "drt_managed_clickhouse_null_key"
+        client.command(f"DROP TABLE IF EXISTS `{table}`")
+        with pytest.raises(ValueError, match="missing or null.*before any DDL"):
+            ClickHouseDestination().load(
+                [{"id": None, "value": "rejected"}],
+                _config(table, host, port, manage_table=True),
+                SyncOptions(),
+            )
+        assert client.query(f"EXISTS TABLE `{table}`").result_rows[0][0] == 0
+    finally:
+        client.close()
+        container.stop()
+
+
+def test_managed_clickhouse_infers_native_decimal_values() -> None:
+    container, client, host, port = _start_client()
+    try:
+        table = "drt_managed_clickhouse_decimal"
+        client.command(f"DROP TABLE IF EXISTS `{table}`")
+        result = ClickHouseDestination().load(
+            [
+                {"id": 1, "amount": Decimal("12.34")},
+                {"id": 2, "amount": Decimal("1.20")},
+            ],
+            _config(table, host, port, manage_table=True),
+            SyncOptions(),
+        )
+        assert result.success == 2
+        columns = client.query(f"DESCRIBE TABLE `{table}`").result_rows
+        assert next(row[1] for row in columns if row[0] == "amount") == "Nullable(Decimal(4, 2))"
+        assert client.query(f"SELECT amount FROM `{table}` ORDER BY id").result_rows == [
+            (Decimal("12.34"),),
+            (Decimal("1.20"),),
+        ]
     finally:
         client.close()
         container.stop()

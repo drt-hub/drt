@@ -68,11 +68,17 @@ present in the source under every policy.
 ClickHouse is conservative about values when it must infer a DDL type without a declaration or
 source metadata: Python `str`, `int`, `float`, `bool`, `date`, `datetime`, and JSON objects/lists
 map to `String`, `Int64`, `Float64`, `Bool`, `Date`, `DateTime64(6)`, and `String` respectively.
-Mixed or unsupported values, and an all-null column, are refused with a message telling the
-operator to declare `sync.columns[].type` or cast the model output. A managed ClickHouse table with
-an `upsert_key` uses `ReplacingMergeTree ORDER BY` that key; without one it uses
-`MergeTree ORDER BY tuple()`. ReplacingMergeTree settles duplicates only during merges, so reads
-that require one row per key should use `FINAL` or `argMax`.
+`Decimal` batches become a `Decimal(P,S)` type derived from the largest integer and fractional
+parts, capped at ClickHouse `Decimal128` precision 38; values outside that range become encoded
+as `String`. Mixed or unsupported values, and an all-null column, are refused with a message
+telling the operator to declare `sync.columns[].type` or cast the model output. For an existing
+`String` column, dict/list values require a declared `sync.columns[].type: json`; without that
+declaration drt refuses the batch instead of guessing and potentially writing the wrong encoding.
+Existing columns are checked by family before any ALTER or INSERT, and drt never retypes them.
+A managed ClickHouse table with an `upsert_key` uses `ReplacingMergeTree ORDER BY` that key;
+without one it uses `MergeTree ORDER BY tuple()`. Every key value must be present and non-null
+before CREATE or ALTER. ReplacingMergeTree settles duplicates only during merges, so reads that
+require one row per key should use `FINAL` or `argMax`.
 
 ## Dry runs and plans
 

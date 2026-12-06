@@ -55,13 +55,14 @@ import logging
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime
+from decimal import Decimal
 from typing import Any, Literal
 
 from drt.config.credentials import resolve_env
 from drt.config.models import ClickHouseDestinationConfig, DestinationConfig, SyncOptions
 from drt.destinations.base import SyncResult, TablePreparation
 from drt.destinations.row_errors import RowError
-from drt.destinations.sql_utils import tag_query
+from drt.destinations.sql_utils import backtick_quote_ident_part, tag_query
 from drt.engine.guards import (
     GuardTripped,
     delete_guards_enabled,
@@ -109,6 +110,7 @@ class ClickHouseDestination:
         self._managed_allowed_columns: set[str] | None = None
         self._managed_dry_run_created = False
         self._managed_json_columns: set[str] = set()
+        self._managed_decimal_string_columns: set[str] = set()
 
     def supported_modes(self) -> frozenset[str]:
         """Declare the advanced sync modes implemented by ClickHouse."""
@@ -138,7 +140,14 @@ class ClickHouseDestination:
 
         batch_columns = self._managed_union_columns(records)
         normalized_batch = {column: column for column in batch_columns}
-        unseen = set(normalized_batch) - self._managed_known_columns.keys()
+        # Preserve the first-seen order from the batch. This is part of the
+        # plan/apply contract: iterating a set here made equivalent plans vary
+        # with PYTHONHASHSEED.
+        unseen = [
+            column for column in normalized_batch if column not in self._managed_known_columns
+        ]
+        active_upsert_keys = list(config.upsert_key or [])
+        self._managed_validate_upsert_key_values(records, active_upsert_keys, config.table)
 
         if self._managed_table_checked:
             self._managed_validate_required_columns(records, config.table)
@@ -148,7 +157,6 @@ class ClickHouseDestination:
         source_by_name = dict(self._managed_known_columns)
         source_by_name.update(normalized_batch)
         source_columns = list(source_by_name.values())
-        active_upsert_keys = list(config.upsert_key or [])
         missing_keys = [key for key in active_upsert_keys if key not in source_by_name]
         if missing_keys:
             raise ValueError(
@@ -235,6 +243,25 @@ class ClickHouseDestination:
                 raise ValueError(
                     f"Destination table {config.table!r} is missing upsert_key column(s) "
                     f"{missing_upsert_columns}; drt never adds or changes key constraints."
+                )
+
+            self._managed_reconstruct_encoded_columns(
+                records,
+                by_name,
+                sync_options._source_column_types,
+                config.table,
+            )
+            incompatible = self._managed_incompatible_columns(
+                source_columns,
+                by_name,
+                sync_options._source_column_types,
+                records,
+            )
+            if incompatible:
+                raise ValueError(
+                    f"Source and destination types are incompatible for column(s) "
+                    f"{incompatible} in {config.table!r}. Migrate the table or cast/rename the "
+                    "model output; drt never retypes destination columns."
                 )
 
             new_columns = [column for column in source_columns if column not in by_name]
@@ -329,14 +356,32 @@ class ClickHouseDestination:
                 "in every record; drt will not drop or weaken columns."
             )
 
+    @staticmethod
+    def _managed_validate_upsert_key_values(
+        records: list[dict[str, Any]], keys: list[str], table: str
+    ) -> None:
+        if not keys:
+            return
+        invalid = sorted(
+            {key for record in records for key in keys if key not in record or record[key] is None}
+        )
+        if invalid:
+            raise ValueError(
+                f"destination.upsert_key column(s) {invalid} are missing or null in one or "
+                f"more source records for {table!r}; refusing schema reconciliation before "
+                "any DDL or write. Every upsert_key value must be non-null."
+            )
+
     def _managed_encode_json_columns(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Encode managed JSON values because their ClickHouse type is String."""
-        if not self._managed_json_columns:
+        """Encode managed JSON and unrepresentable Decimal values for String columns."""
+        if not self._managed_json_columns and not self._managed_decimal_string_columns:
             return records
         return [
             {
                 key: json.dumps(value, default=str)
                 if key in self._managed_json_columns and isinstance(value, (dict, list))
+                else format(value, "f")
+                if key in self._managed_decimal_string_columns and isinstance(value, Decimal)
                 else value
                 for key, value in record.items()
             }
@@ -377,6 +422,15 @@ class ClickHouseDestination:
                 return "DateTime64(6)"
             if normalized in {"date", "date32"} or normalized.startswith("date("):
                 return "Date"
+            if normalized.startswith(("decimal", "numeric")):
+                values = [
+                    record[column]
+                    for record in records
+                    if column in record and isinstance(record[column], Decimal)
+                ]
+                if values:
+                    return ClickHouseDestination._managed_decimal_type(values)
+                return "Decimal(38,9)"
             if any(
                 token in normalized
                 for token in ("int", "integer", "bigint", "smallint", "tinyint", "uint")
@@ -409,6 +463,8 @@ class ClickHouseDestination:
             return "Int64"
         if all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in values):
             return "Float64"
+        if all(isinstance(value, Decimal) for value in values):
+            return ClickHouseDestination._managed_decimal_type(values)
         if all(isinstance(value, datetime) for value in values):
             return "DateTime64(6)"
         if all(isinstance(value, date) and not isinstance(value, datetime) for value in values):
@@ -420,8 +476,152 @@ class ClickHouseDestination:
         found = sorted({type(value).__name__ for value in values})
         raise ValueError(
             f"Cannot map Python value type(s) {found} for ClickHouse column {column!r}; "
-            "supported values are str, int, float, bool, date, datetime, and JSON objects/lists."
+            "supported values are str, int, float, Decimal, bool, date, datetime, and JSON "
+            "objects/lists."
         )
+
+    @staticmethod
+    def _managed_decimal_type(values: list[Decimal]) -> str:
+        """Choose a lossless Decimal128 type, falling back to String if needed."""
+        max_scale = 0
+        max_integer_digits = 1
+        for value in values:
+            if not value.is_finite():
+                return "String"
+            exponent = value.as_tuple().exponent
+            if not isinstance(exponent, int):
+                return "String"
+            scale = max(-exponent, 0)
+            integer_digits = max(value.adjusted() + 1, 1) if value else 1
+            max_scale = max(max_scale, scale)
+            max_integer_digits = max(max_integer_digits, integer_digits)
+        precision = max_integer_digits + max_scale
+        if precision > 38 or max_scale > 38:
+            return "String"
+        return f"Decimal({max(precision, 1)},{max_scale})"
+
+    @staticmethod
+    def _managed_type_family(type_name: str) -> str:
+        """Return the ClickHouse managed-table compatibility family."""
+        normalized = type_name.strip().lower()
+        while normalized.startswith(("nullable(", "lowcardinality(")) and normalized.endswith(")"):
+            normalized = normalized[normalized.find("(") + 1 : -1].strip()
+        if normalized.startswith(("decimal", "numeric")):
+            return "decimal"
+        if normalized.startswith(("datetime", "date_time")):
+            return "datetime"
+        if normalized.startswith(("date",)):
+            return "date"
+        if normalized in {"bool", "boolean"} or "bool" in normalized:
+            return "bool"
+        if normalized.startswith(("float", "double")):
+            return "float"
+        if normalized.startswith(("int", "uint")) or normalized in {"integer", "bigint"}:
+            return "integer"
+        if normalized.startswith(("string", "fixedstring")):
+            return "string"
+        return ""
+
+    @classmethod
+    def _managed_source_family(
+        cls,
+        column: str,
+        source_type: str | None,
+        records: list[dict[str, Any]],
+    ) -> str:
+        if source_type:
+            normalized = source_type.strip().lower()
+            if any(token in normalized for token in ("json", "variant", "object", "array", "map")):
+                return "json"
+            if any(token in normalized for token in ("decimal", "numeric")):
+                return "decimal"
+            mapped = cls._managed_type_family(
+                cls._managed_clickhouse_type(column, source_type, records)
+            )
+            if mapped:
+                return mapped
+        values = [
+            record[column] for record in records if column in record and record[column] is not None
+        ]
+        if not values:
+            return ""
+        if all(isinstance(value, bool) for value in values):
+            return "bool"
+        if all(isinstance(value, int) and not isinstance(value, bool) for value in values):
+            return "integer"
+        if all(isinstance(value, Decimal) for value in values):
+            return "decimal"
+        if all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in values):
+            return "float"
+        if all(isinstance(value, datetime) for value in values):
+            return "datetime"
+        if all(isinstance(value, date) and not isinstance(value, datetime) for value in values):
+            return "date"
+        if all(isinstance(value, str) for value in values):
+            return "string"
+        if all(isinstance(value, (dict, list)) for value in values):
+            return "json"
+        return ""
+
+    @classmethod
+    def _managed_incompatible_columns(
+        cls,
+        source_columns: list[str],
+        destination_by_name: dict[str, _ClickHouseTableColumn],
+        source_types: dict[str, str],
+        records: list[dict[str, Any]],
+    ) -> list[str]:
+        incompatible: list[str] = []
+        for column in source_columns:
+            destination = destination_by_name.get(column)
+            if destination is None:
+                continue
+            source_family = cls._managed_source_family(column, source_types.get(column), records)
+            destination_family = cls._managed_type_family(destination.data_type)
+            if not source_family or not destination_family:
+                continue
+            compatible = source_family == destination_family
+            compatible = compatible or (
+                source_family == "integer" and destination_family in {"float", "decimal"}
+            )
+            compatible = compatible or (
+                source_family in {"json", "decimal"} and destination_family == "string"
+            )
+            if not compatible:
+                incompatible.append(f"{column} ({source_family} -> {destination.data_type})")
+        return sorted(incompatible)
+
+    def _managed_reconstruct_encoded_columns(
+        self,
+        records: list[dict[str, Any]],
+        destination_by_name: dict[str, _ClickHouseTableColumn],
+        source_types: dict[str, str],
+        table: str,
+    ) -> None:
+        """Recover String encodings when a fresh destination sees an existing table."""
+        for column, destination in destination_by_name.items():
+            source_type = source_types.get(column)
+            values = [record[column] for record in records if column in record]
+            if self._managed_type_family(destination.data_type) != "string":
+                continue
+            source_family = self._managed_source_family(column, source_type, records)
+            has_json_values = any(isinstance(value, (dict, list)) for value in values)
+            if has_json_values and (source_type is None or source_family != "json"):
+                if source_type is None:
+                    raise ValueError(
+                        f"Existing ClickHouse String column {column!r} in {table!r} received "
+                        "dict/list values without a declared JSON type; declare "
+                        "sync.columns[].type: json so drt can encode them safely."
+                    )
+                raise ValueError(
+                    f"Source column {column!r} is declared as {source_type!r} but contains "
+                    "dict/list values; declare sync.columns[].type: json or cast the model "
+                    "output before loading."
+                )
+            if source_family == "json":
+                self._managed_json_columns.add(column)
+            if source_family == "decimal":
+                self._managed_decimal_string_columns.add(column)
 
     def _managed_build_create_table(
         self,
@@ -441,17 +641,21 @@ class ClickHouseDestination:
                 self._managed_json_columns.add(column)
             elif any(isinstance(record.get(column), (dict, list)) for record in records):
                 self._managed_json_columns.add(column)
+            elif data_type == "String" and any(
+                isinstance(record.get(column), Decimal) for record in records
+            ):
+                self._managed_decimal_string_columns.add(column)
             nullability = "" if column in keys else "Nullable"
             definitions.append(
-                f"{self._quote_ident(column)} "
+                f"{backtick_quote_ident_part(column)} "
                 f"{data_type if not nullability else f'{nullability}({data_type})'}"
             )
         if config.upsert_key:
             order_by = (
-                self._quote_ident(config.upsert_key[0])
+                backtick_quote_ident_part(config.upsert_key[0])
                 if len(config.upsert_key) == 1
                 else "("
-                + ", ".join(self._quote_ident(column) for column in config.upsert_key)
+                + ", ".join(backtick_quote_ident_part(column) for column in config.upsert_key)
                 + ")"
             )
             engine = "ReplacingMergeTree"
@@ -478,9 +682,13 @@ class ClickHouseDestination:
             self._managed_json_columns.add(column)
         elif any(isinstance(record.get(column), (dict, list)) for record in records):
             self._managed_json_columns.add(column)
+        elif data_type == "String" and any(
+            isinstance(record.get(column), Decimal) for record in records
+        ):
+            self._managed_decimal_string_columns.add(column)
         return (
             f"ALTER TABLE {self._quote_ident(config.table)} ADD COLUMN IF NOT EXISTS "
-            f"{self._quote_ident(column)} Nullable({data_type})"
+            f"{backtick_quote_ident_part(column)} Nullable({data_type})"
         )
 
     @staticmethod
@@ -502,6 +710,7 @@ class ClickHouseDestination:
         self._managed_allowed_columns = None
         self._managed_dry_run_created = False
         self._managed_json_columns = set()
+        self._managed_decimal_string_columns = set()
 
     def load(
         self,

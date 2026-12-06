@@ -54,13 +54,22 @@ line that keeps this safe enough to be opt-in rather than dangerous.
 
 ### 3. Types
 
-Created columns take their type from the declared contract (ADR 0017) when there is one, otherwise
-from the source cursor metadata, otherwise a portable fallback (`TEXT` / `VARIANT` / `STRING`).
-Nothing is inferred by sampling values. Added columns are always nullable.
+Created PostgreSQL and MySQL columns take their type from the declared contract (ADR 0017) when
+there is one, otherwise from source cursor metadata, otherwise a portable fallback (`TEXT` /
+`VARIANT` / `STRING`). ClickHouse additionally infers its small supported type set from Python
+batch values because its HTTP path has no portable text fallback: Decimal batches become bounded
+`Decimal(P,S)` values and unrepresentable Decimals become String values. Added columns are always
+nullable.
 
-Compatibility remains a coarse type-family check. Width, precision/scale, and timestamp timezone
-semantics are intentionally not compared; the operator and database retain responsibility for
-narrower pre-provisioned types.
+Compatibility remains a coarse type-family check. For ClickHouse it covers string, integer, float,
+boolean, date, datetime, decimal, and JSON-as-String families and runs before any ALTER or INSERT,
+including under `ignore`; drt never retypes an existing column. Postgres and MySQL retain their
+existing `ignore` behavior for type checks. Width, precision/scale, and
+timestamp timezone semantics are intentionally not compared; the operator and database retain
+responsibility for narrower pre-provisioned types. A ClickHouse upsert key must be present and
+non-null in every source record before CREATE or ALTER. Dict/list values for an existing String
+column require a declared JSON column type so a fresh destination instance can reconstruct the
+managed encoding safely.
 
 ### 4. Dry-run, plan and privileges
 
@@ -102,5 +111,6 @@ Confirmed by the maintainer on 2026-10-28, all as proposed:
 
 1. `on_schema_change` defaults to `fail`.
 2. A missing table with `manage_table: false` is a clear pre-load error.
-3. Initial release: Postgres + MySQL; ClickHouse is the next dialect-specific implementation.
+3. Initial release: Postgres + MySQL; ClickHouse follows as a dialect-specific implementation
+   with value inference, family checks, and nullable-only additions.
 4. Executed DDL is recorded in run history (additive).

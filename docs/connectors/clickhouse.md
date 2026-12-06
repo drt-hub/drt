@@ -76,10 +76,15 @@ key it is `MergeTree ORDER BY tuple()`. Key columns are non-null so the generate
 valid on stock ClickHouse, while other created columns are `Nullable(...)`.
 
 The inferred types are deliberately small: `String`, `Int64`, `Float64`, `Bool`, `Date`,
-`DateTime64(6)`, and JSON objects/lists represented as `String`. An unmappable Python value or an
-all-null column without a declared/source type fails before DDL or inserts. `append_new_columns`
-uses `ALTER TABLE ... ADD COLUMN IF NOT EXISTS ... Nullable(...)`; `ignore` filters the new field
-from the batch; `fail` stops before writing. No policy drops or retypes an existing column.
+`DateTime64(6)`, bounded `Decimal(P,S)`, and JSON objects/lists represented as `String`. Decimal
+precision and scale are derived from the batch and capped at Decimal128 precision 38; a Decimal
+that cannot be represented is encoded as String. An unmappable Python value or an all-null column
+without a declared/source type fails before DDL or inserts. `append_new_columns` uses `ALTER TABLE
+... ADD COLUMN IF NOT EXISTS ... Nullable(...)`; `ignore` filters the new field from the batch;
+`fail` stops before writing. Existing columns are checked by type family before any ALTER or
+INSERT, and no policy drops or retypes one. For an existing String column, dict/list values must
+have a declared `sync.columns[].type: json`; otherwise drt refuses the batch rather than guessing
+at the encoding.
 
 `drt run --dry-run` and `drt plan` show the same CREATE/ALTER statements without executing them.
 For a `replace_strategy: swap` run, the shadow is still created with `CREATE TABLE shadow AS
