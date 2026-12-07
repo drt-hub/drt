@@ -119,6 +119,12 @@ class SyncResult:
     # record for the DLQ. False is the backwards-compatible, fail-closed
     # default.
     row_error_indices_trustworthy: bool = False
+    # AI dry-run accounting (#1406). Prompt text is retained only when the
+    # caller explicitly requests a local verbose preview, and is bounded and
+    # redacted by the adapter helper.
+    ai_rows: int = 0
+    ai_input_tokens_estimate: int = 0
+    ai_prompt_previews: list[str] = field(default_factory=list)
     # Internal signal used by the sequential window driver.  It distinguishes
     # a fully consumed stream from an on_error=fail/contract/interruption break.
     _stream_consumed: bool = field(default=True, init=False, repr=False, compare=False)

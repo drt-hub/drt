@@ -218,6 +218,12 @@ def compute_plan(
             f"Sync name '{sync_name}' is defined more than once; sync names must be unique."
         )
     sync = matches[0]
+    from drt.ai import ensure_ai_execution_allowed
+
+    try:
+        ensure_ai_execution_allowed(sync, dry_run=True, entrypoint="plan")
+    except ValueError as exc:
+        raise PlanCliError(str(exc)) from None
     from drt.config.hooks import ensure_hook_configuration
 
     try:
@@ -369,6 +375,12 @@ def compute_plan_from_records(
             f"Sync name '{sync_name}' is defined more than once; sync names must be unique."
         )
     sync = matches[0]
+    from drt.ai import ensure_ai_execution_allowed
+
+    try:
+        ensure_ai_execution_allowed(sync, dry_run=True, entrypoint="apply")
+    except ValueError as exc:
+        raise PlanCliError(str(exc)) from None
     from drt.config.hooks import ensure_hook_configuration
 
     try:

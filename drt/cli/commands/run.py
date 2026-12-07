@@ -229,6 +229,9 @@ def _run_one(
     return_value: tuple[str, dict[str, object], bool]
     try:
         try:
+            from drt.ai import ensure_ai_execution_allowed
+
+            ensure_ai_execution_allowed(sync, dry_run=ctx.dry_run)
             # Enterprise extension point (#298, ADR 0008) — no-op under the OSS
             # default (AllowAllPermissionChecker); raises PermissionDeniedError if
             # an Enterprise checker is registered and denies this sync.
@@ -287,6 +290,7 @@ def _run_one(
                 allow_backfill_execution=ctx.allow_backfill_execution,
                 backfill_start=ctx.backfill_start if sync.sync.backfill is not None else None,
                 backfill_end=ctx.backfill_end if sync.sync.backfill is not None else None,
+                ai_preview=ctx.verbose,
             )
         except Exception as e:
             from drt.cli.errors import format_error, render_to_console
@@ -381,6 +385,11 @@ def _run_one(
             entry["rows_skipped_no_match"] = result.skipped_no_match
         if getattr(result, "kept_values", 0):
             entry["kept_values"] = result.kept_values
+        if sync.sync.ai is not None:
+            entry["ai_rows"] = result.ai_rows
+            entry["ai_input_tokens_estimate"] = result.ai_input_tokens_estimate
+            if result.ai_prompt_previews:
+                entry["ai_prompt_previews"] = list(result.ai_prompt_previews)
         if result.watermark_source:
             entry["watermark_source"] = result.watermark_source
         if result.cursor_value_used is not None:
@@ -419,7 +428,15 @@ def _run_one(
                 if getattr(result, "backfill", None) is not None:
                     print_backfill_window_preview(result)
                 else:
-                    print_dry_run_summary(sync, profile, result.success, dest)
+                    print_dry_run_summary(
+                        sync,
+                        profile,
+                        result.success,
+                        dest,
+                        ai_rows=getattr(result, "ai_rows", 0),
+                        ai_input_tokens_estimate=getattr(result, "ai_input_tokens_estimate", 0),
+                        ai_prompt_previews=getattr(result, "ai_prompt_previews", []),
+                    )
                 if result_ddl:
                     from drt.cli.output import print_ddl_preview
 
@@ -1017,8 +1034,6 @@ def run(
         print_error(str(e))
         raise typer.Exit(1)
 
-    state_bundle = build_state_bundle(project, Path("."))
-
     resolved = resolve_profile_name(profile_name, project.profile)
     try:
         profile = load_profile(resolved)
@@ -1111,6 +1126,20 @@ def run(
             raise typer.Exit(1)
         selection_was_empty = not syncs
         state_only_selection_was_empty = selection_was_empty and is_state_only_select(select)
+
+        from drt.ai import ensure_ai_execution_allowed
+
+        try:
+            for selected_sync in syncs:
+                ensure_ai_execution_allowed(selected_sync, dry_run=dry_run)
+        except ValueError as e:
+            print_error(str(e))
+            raise typer.Exit(1) from e
+
+        # Construct state only after the selected syncs have passed the
+        # phase-one AI fail-closed gate. This keeps a rejected real AI run
+        # from resetting watermarks or initializing a state backend.
+        state_bundle = build_state_bundle(project, Path("."))
 
         # --failed (#773): sync-level re-run of the previous invocation's
         # failures. Applied after --select/--exclude (intersection semantics).

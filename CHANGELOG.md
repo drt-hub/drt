@@ -68,6 +68,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- **AI enrichment step, PR 1** ([#1406](https://github.com/drt-hub/drt/issues/1406), [ADR 0028](docs/adr/0028-ai-enrichment-step.md)): strict `sync.ai` configuration for the Anthropic/realtime shape, JSON Schema and prompt validation, a provider-neutral internal adapter contract with a fake client, and masked prompt rendering with adapter token estimates in `drt run --dry-run`. `max_rows` and `max_input_tokens` are checked before spend; all non-dry-run, plan/apply, MCP, serve, and library/orchestrator paths fail closed. **Status: dry-run only until PR 2; no provider SDK is imported.** See [the AI step guide](docs/guides/ai-step.md).
+
 ### Fixed
 
 - **HubSpot updates leave `id_property` out of the PATCH body, so `id_property: hs_object_id` works for companies and deals** ([#1407](https://github.com/drt-hub/drt/pull/1407)): every update is already addressed by the id (`/{id}?idProperty=...`, or the object ID found by reconciliation), but drt also repeated `id_property` inside `properties`. HubSpot rejects read-only properties in an update body and `hs_object_id` — the natural key for companies and deals — is read-only, so `match_policy: update_only`, the `upsert` 409 fallback and `write_policy: fill_empty` updates keyed by it failed. Contacts keyed by the writable `email` were not affected. Creates (POST) still send every rendered property. A record with nothing to update beyond `id_property` is never sent as an empty PATCH: under `update_only` it is now counted in `skipped` (not `skipped_no_match`) without a request, and under `upsert` a POST answered with 409 completes the write.

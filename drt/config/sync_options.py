@@ -24,6 +24,8 @@ from pydantic import (
 )
 from pydantic.json_schema import JsonSchemaValue
 
+from drt.config.ai import AiConfig
+
 # RateLimitConfig is defined in base.py (beside RetryConfig) because the
 # destination configs imported below now carry a rate_limit override; it is
 # re-exported here so drt.config.models and existing imports are unchanged.
@@ -600,6 +602,9 @@ class SyncOptions(BaseModel):
     # "truncate" = the first `length` characters. Null passes through; non-strings
     # are stringified first.
     mask: dict[str, MaskSpec] | None = None
+    # Declarative AI enrichment. PR 1 renders and estimates prompts only;
+    # non-dry-run execution fails closed until the provider implementation lands.
+    ai: AiConfig | None = None
     # Opt-in engine metadata columns (#762): see MetadataColumnsConfig.
     # Applied in the engine *last* of the payload transforms — after
     # computed_fields, field_mappings, and mask — since the column names
@@ -1331,6 +1336,31 @@ class SyncConfig(BaseModel):
                 raise ValueError(
                     "columns contains duplicate name(s): " + ", ".join(repr(n) for n in duplicates)
                 )
+        return self
+
+    @model_validator(mode="after")
+    def _check_ai_namespace_and_identity(self) -> SyncConfig:
+        """Reserve the nested ``row.ai`` output namespace before extraction."""
+        ai = self.sync.ai
+        if ai is None:
+            return self
+
+        declared_names = {
+            *(column.name for column in self.columns or []),
+            *(self.sync.computed_fields or {}),
+            *(self.sync.field_mappings or {}),
+            *(self.sync.field_mappings or {}).values(),
+            *(getattr(self.destination, "upsert_key", None) or []),
+        }
+        if "ai" in declared_names or ai.key == "ai":
+            raise ValueError(
+                "sync.ai cannot be used when the row already declares the reserved 'ai' key."
+            )
+        if ai.skip_unchanged and not (ai.key or getattr(self.destination, "upsert_key", None)):
+            raise ValueError(
+                "sync.ai.skip_unchanged requires a stable key: set sync.ai.key or "
+                "destination.upsert_key."
+            )
         return self
 
     @model_validator(mode="before")

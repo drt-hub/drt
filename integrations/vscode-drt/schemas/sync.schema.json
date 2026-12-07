@@ -22,6 +22,93 @@
       "title": "AcceptedValuesTest",
       "type": "object"
     },
+    "AiAuthConfig": {
+      "additionalProperties": false,
+      "description": "Secret reference for an AI provider.",
+      "properties": {
+        "api_key_env": {
+          "default": "ANTHROPIC_API_KEY",
+          "minLength": 1,
+          "title": "Api Key Env",
+          "type": "string"
+        }
+      },
+      "title": "AiAuthConfig",
+      "type": "object"
+    },
+    "AiConfig": {
+      "additionalProperties": false,
+      "description": "The provider-neutral, phase-one ``sync.ai`` configuration boundary.",
+      "properties": {
+        "provider": {
+          "const": "anthropic",
+          "default": "anthropic",
+          "title": "Provider",
+          "type": "string"
+        },
+        "mode": {
+          "const": "realtime",
+          "default": "realtime",
+          "title": "Mode",
+          "type": "string"
+        },
+        "model": {
+          "minLength": 1,
+          "title": "Model",
+          "type": "string"
+        },
+        "prompt": {
+          "minLength": 1,
+          "title": "Prompt",
+          "type": "string"
+        },
+        "output_schema": {
+          "additionalProperties": true,
+          "title": "Output Schema",
+          "type": "object"
+        },
+        "max_rows": {
+          "default": 1000,
+          "exclusiveMinimum": 0,
+          "title": "Max Rows",
+          "type": "integer"
+        },
+        "max_input_tokens": {
+          "default": 200000,
+          "exclusiveMinimum": 0,
+          "title": "Max Input Tokens",
+          "type": "integer"
+        },
+        "skip_unchanged": {
+          "default": false,
+          "title": "Skip Unchanged",
+          "type": "boolean"
+        },
+        "key": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Key"
+        },
+        "auth": {
+          "$ref": "#/$defs/AiAuthConfig"
+        }
+      },
+      "required": [
+        "model",
+        "prompt",
+        "output_schema"
+      ],
+      "title": "AiConfig",
+      "type": "object"
+    },
     "AirtableDestinationConfig": {
       "properties": {
         "type": {
@@ -5759,6 +5846,17 @@
           ],
           "default": null,
           "title": "Mask"
+        },
+        "ai": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "metadata_columns": {
           "anyOf": [

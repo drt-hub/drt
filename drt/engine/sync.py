@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from drt._identifiers import new_run_id as new_correlation_id
+from drt.ai import AiClient, ensure_ai_execution_allowed, get_ai_client, redact_prompt_preview
 from drt.config.base import QueryTaggingConfig
 from drt.config.duration import parse_duration
 from drt.config.hooks import ensure_sync_hook_capabilities
@@ -103,6 +104,7 @@ from drt.state.idempotency import (
 )
 from drt.state.manager import StateStore
 from drt.state.watermark import WatermarkStorage
+from drt.templates.renderer import render_sandboxed_template
 
 _INT_CURSOR_PATTERN = re.compile(r"-?\d+")
 
@@ -484,6 +486,8 @@ def run_sync(
     allow_backfill_execution: bool = False,
     backfill_start: str | int | None = None,
     backfill_end: str | int | None = None,
+    ai_client: AiClient | None = None,
+    ai_preview: bool = False,
 ) -> SyncResult:
     """Run a single sync: extract from source, load to destination.
 
@@ -570,6 +574,7 @@ def run_sync(
         Aggregated SyncResult across all batches, with ``run_id`` and
         ``sync_run_id`` stamped on it.
     """
+    ensure_ai_execution_allowed(sync, dry_run=dry_run)
     if sync.sync.hooks is not None:
         ensure_sync_hook_capabilities(sync, source_type=profile.type)
     if observer is None:
@@ -717,6 +722,8 @@ def run_sync(
                         _run_backfill_body,
                         backfill_start=backfill_start,
                         backfill_end=backfill_end,
+                        ai_client=ai_client,
+                        ai_preview=ai_preview,
                     )
                     if backfill is not None
                     else _run_sync_body
@@ -746,6 +753,8 @@ def run_sync(
                     audit_trail=audit_trail,
                     audit_fields=audit_fields,
                     exact=bool(exact),
+                    ai_client=ai_client,
+                    ai_preview=ai_preview,
                 )
             except BaseException as exc:
                 raised = exc
@@ -951,6 +960,9 @@ def _accumulate_result(total: SyncResult, window: SyncResult) -> None:
     total.skipped_no_match += window.skipped_no_match
     total.skipped_duplicate += window.skipped_duplicate
     total.kept_values += window.kept_values
+    total.ai_rows += window.ai_rows
+    total.ai_input_tokens_estimate += window.ai_input_tokens_estimate
+    total.ai_prompt_previews.extend(window.ai_prompt_previews)
     total.errors.extend(window.errors)
     total.row_errors.extend(window.row_errors)
     total.ddl.extend(window.ddl)
@@ -1131,6 +1143,8 @@ def _run_backfill_body(
     exact: bool = False,
     backfill_start: str | int | None = None,
     backfill_end: str | int | None = None,
+    ai_client: AiClient | None = None,
+    ai_preview: bool = False,
 ) -> SyncResult:
     """Plan and execute ADR 0021 windows sequentially around the existing body."""
     del cursor_value_override, compute_diff, extract_limit, exact
@@ -1335,6 +1349,8 @@ def _run_backfill_body(
                     bypass_idempotency_filter=operator_replay,
                     renew_idempotency_marks=operator_replay,
                     notify_completion=False,
+                    ai_client=ai_client,
+                    ai_preview=ai_preview,
                 )
             except BaseException as exc:
                 _accumulate_result(total_result, window_result)
@@ -1462,6 +1478,8 @@ def _run_sync_body(
     bypass_idempotency_filter: bool = False,
     renew_idempotency_marks: bool = False,
     notify_completion: bool = True,
+    ai_client: AiClient | None = None,
+    ai_preview: bool = False,
 ) -> SyncResult:
     """Inner body of run_sync. Mutates `total_result` in place so the outer
     finally-block can read partial results when an exception propagates.
@@ -1767,6 +1785,10 @@ def _run_sync_body(
     plan_payload_records: list[dict[str, Any]] | None = (
         [] if dry_run and compute_diff and sync.sync._capture_plan_payload else None
     )
+    ai_config = sync.sync.ai
+    ai_adapter: AiClient | None = None
+    if ai_config is not None:
+        ai_adapter = ai_client or get_ai_client(ai_config)
     # Idempotency ledger (#1099) — resolve the dedup key template once, not
     # per batch. Two destination shapes are out of scope for the first cut,
     # both because a batch's reported success there isn't the same thing as
@@ -2029,6 +2051,35 @@ def _run_sync_body(
             # reference the destination-facing (post-rename) field names.
             # Pure transform; no observer side effects.
             record_batch = apply_mask(record_batch, sync.sync.mask)
+
+            # AI PR 1 is deliberately dry-run only. Render each eligible row
+            # after all existing preparation and masking, then stop at the
+            # configured pre-spend guards before any model call could occur.
+            if ai_config is not None:
+                assert ai_adapter is not None
+                if total_result.ai_rows + len(record_batch) > ai_config.max_rows:
+                    raise ValueError(
+                        "sync.ai.max_rows guard tripped before model spend: "
+                        f"{total_result.ai_rows + len(record_batch)} eligible rows exceeds "
+                        f"max_rows={ai_config.max_rows}."
+                    )
+                for record in record_batch:
+                    prompt = render_sandboxed_template(ai_config.prompt, record)
+                    request = ai_adapter.render_request(ai_config, prompt)
+                    estimate = ai_adapter.estimate_tokens(request)
+                    if (
+                        total_result.ai_input_tokens_estimate + estimate
+                        > ai_config.max_input_tokens
+                    ):
+                        raise ValueError(
+                            "sync.ai.max_input_tokens guard tripped before model spend: "
+                            f"{total_result.ai_input_tokens_estimate + estimate} estimated "
+                            f"tokens exceeds max_input_tokens={ai_config.max_input_tokens}."
+                        )
+                    total_result.ai_rows += 1
+                    total_result.ai_input_tokens_estimate += estimate
+                    if ai_preview:
+                        total_result.ai_prompt_previews.append(redact_prompt_preview(prompt))
 
             # Opt-in engine metadata columns (#762). Applied last — after
             # field_mappings and mask — since column names are already
