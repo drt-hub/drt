@@ -304,6 +304,37 @@ def test_existing_json_string_without_declaration_is_refused() -> None:
             )
 
 
+@pytest.mark.parametrize(
+    ("value", "expected"),
+    [
+        (7, "7"),
+        (1.25, "1.25"),
+        (Decimal("1.20"), "1.20"),
+        (True, "True"),
+    ],
+)
+def test_existing_string_columns_encode_numeric_values_before_insert(
+    value: Any, expected: str
+) -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result(
+            [
+                ("id", "Int64", "", "", "", ""),
+                ("value", "String", "", "", "", ""),
+            ]
+        ),
+    ]
+    config = _config(manage_table=True)
+
+    with patch.object(destination, "_connect", return_value=client):
+        destination.load([{"id": 1, "value": value}], config, SyncOptions())
+
+    assert client.insert.call_args.args[1] == [[1, expected]]
+
+
 def test_null_upsert_key_is_rejected_before_connect_or_create() -> None:
     destination = ClickHouseDestination()
     with patch.object(destination, "_connect") as connect:
@@ -682,6 +713,47 @@ def test_required_destination_column_is_checked_before_insert() -> None:
                 SyncOptions(),
                 dry_run=False,
             )
+
+
+def test_low_cardinality_nullable_destination_column_is_not_required() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result(
+            [
+                ("id", "Int64", "", "", "", ""),
+                ("note", "LowCardinality(Nullable(String))", "", "", "", ""),
+            ]
+        ),
+    ]
+
+    with patch.object(destination, "_connect", return_value=client):
+        preparation = destination.prepare_table(
+            [{"id": 1}], _config(manage_table=True), SyncOptions(), dry_run=False
+        )
+
+    assert preparation.records == [{"id": 1}]
+
+
+def test_ignore_rejects_missing_destination_mirror_scope_before_insert() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result([("id", "Int64", "", "", "", "")]),
+    ]
+    options = SyncOptions(mode="mirror", mirror={"scope": ["tenant_id"]})
+
+    with patch.object(destination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="missing mirror.scope.*tenant_id"):
+            destination.load(
+                [{"id": 1, "tenant_id": 10}],
+                _config(manage_table=True, on_schema_change="ignore"),
+                options,
+            )
+
+    client.insert.assert_not_called()
 
 
 @pytest.mark.parametrize(

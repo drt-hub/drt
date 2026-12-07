@@ -246,6 +246,15 @@ class ClickHouseDestination:
                 for column in destination_columns
                 if not column.nullable and not column.has_default
             }
+            if config.on_schema_change == "ignore":
+                scope = sync_options.mirror.scope if sync_options.mirror is not None else None
+                missing_scope = [column for column in scope or [] if column not in by_name]
+                if missing_scope:
+                    raise ValueError(
+                        f"Destination table {config.table!r} is missing mirror.scope "
+                        f"column(s) {sorted(missing_scope)}; on_schema_change='ignore' "
+                        "cannot load a scoped mirror without those destination columns."
+                    )
             self._managed_validate_required_columns(records, config.table)
             missing_upsert_columns = [key for key in active_upsert_keys if key not in by_name]
             if missing_upsert_columns:
@@ -490,20 +499,44 @@ class ClickHouseDestination:
         )
 
     def _managed_encode_json_columns(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
-        """Encode managed JSON and unrepresentable Decimal values for String columns."""
+        """Encode managed JSON and numeric values for String columns."""
         if not self._managed_json_columns and not self._managed_decimal_string_columns:
             return records
         return [
             {
                 key: json.dumps(value, default=str)
                 if key in self._managed_json_columns and isinstance(value, (dict, list))
-                else format(value, "f")
-                if key in self._managed_decimal_string_columns and isinstance(value, Decimal)
+                else self._managed_numeric_text(value)
+                if key in self._managed_decimal_string_columns
                 else value
                 for key, value in record.items()
             }
             for record in records
         ]
+
+    @staticmethod
+    def _managed_numeric_text(value: Any) -> Any:
+        if isinstance(value, Decimal):
+            return format(value, "f")
+        if isinstance(value, (bool, int, float)):
+            return str(value)
+        return value
+
+    @staticmethod
+    def _managed_unwrap_type(type_name: str) -> tuple[str, set[str]]:
+        """Unwrap ClickHouse's nullable/low-cardinality type wrappers."""
+        normalized = type_name.strip().lower()
+        wrappers: set[str] = set()
+        while normalized.endswith(")"):
+            opening = normalized.find("(")
+            if opening <= 0:
+                break
+            wrapper = normalized[:opening].strip()
+            if wrapper not in {"nullable", "lowcardinality"}:
+                break
+            wrappers.add(wrapper)
+            normalized = normalized[opening + 1 : -1].strip()
+        return normalized, wrappers
 
     @staticmethod
     def _managed_describe_table(client: Any, table_q: str) -> list[_ClickHouseTableColumn]:
@@ -513,11 +546,12 @@ class ClickHouseDestination:
             name = str(row[0])
             data_type = str(row[1])
             default_type = str(row[2]) if len(row) > 2 else ""
+            _, wrappers = ClickHouseDestination._managed_unwrap_type(data_type)
             columns.append(
                 _ClickHouseTableColumn(
                     name=name,
                     data_type=data_type,
-                    nullable=data_type.startswith("Nullable("),
+                    nullable="nullable" in wrappers,
                     has_default=bool(default_type),
                 )
             )
@@ -530,9 +564,7 @@ class ClickHouseDestination:
         records: list[dict[str, Any]],
     ) -> str:
         if source_type:
-            normalized = source_type.strip().lower()
-            if normalized.startswith("nullable(") and normalized.endswith(")"):
-                normalized = normalized[9:-1].strip()
+            normalized, _ = ClickHouseDestination._managed_unwrap_type(source_type)
             if any(token in normalized for token in ("bool", "boolean")):
                 return "Bool"
             if any(token in normalized for token in ("date_time", "datetime", "timestamp")):
@@ -636,8 +668,7 @@ class ClickHouseDestination:
     @staticmethod
     def _managed_declared_integer_type(normalized: str) -> str | None:
         """Map declared integer names while preserving explicit UInt widths."""
-        while normalized.startswith(("nullable(", "lowcardinality(")) and normalized.endswith(")"):
-            normalized = normalized[normalized.find("(") + 1 : -1].strip()
+        normalized, _ = ClickHouseDestination._managed_unwrap_type(normalized)
         widths = {8, 16, 32, 64, 128, 256}
         if normalized.startswith("uint"):
             suffix = normalized[4:]
@@ -691,9 +722,7 @@ class ClickHouseDestination:
     @staticmethod
     def _managed_type_family(type_name: str) -> str:
         """Return the ClickHouse managed-table compatibility family."""
-        normalized = type_name.strip().lower()
-        while normalized.startswith(("nullable(", "lowcardinality(")) and normalized.endswith(")"):
-            normalized = normalized[normalized.find("(") + 1 : -1].strip()
+        normalized, _ = ClickHouseDestination._managed_unwrap_type(type_name)
         if normalized.startswith(("decimal", "numeric")):
             return "decimal"
         if normalized.startswith(("datetime", "date_time")):
@@ -785,7 +814,8 @@ class ClickHouseDestination:
                 source_family == "integer" and destination_family in {"float", "decimal"}
             )
             compatible = compatible or (
-                source_family in {"json", "decimal"} and destination_family == "string"
+                source_family in {"json", "bool", "integer", "float", "decimal"}
+                and destination_family == "string"
             )
             if not compatible:
                 incompatible.append(f"{column} ({source_family} -> {destination.data_type})")
@@ -820,7 +850,7 @@ class ClickHouseDestination:
                 )
             if source_family == "json":
                 self._managed_json_columns.add(column)
-            if source_family == "decimal":
+            if source_family in {"bool", "integer", "float", "decimal"}:
                 self._managed_decimal_string_columns.add(column)
 
     def _managed_build_create_table(
