@@ -70,6 +70,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **ClickHouse managed destination tables** ([#760](https://github.com/drt-hub/drt/issues/760), [ADR 0016](docs/adr/0016-managed-destination-tables.md)): `manage_table: true` can create a missing target as `ReplacingMergeTree` ordered by `upsert_key`, or as `MergeTree ORDER BY tuple()` without one. `on_schema_change` supports fail/ignore/nullable `ADD COLUMN IF NOT EXISTS`; columns are never dropped or retyped. CREATE/ALTER DDL is previewed by `drt plan` and `--dry-run`, and replace swaps preserve the managed engine through `CREATE TABLE AS`. ClickHouse's merge-time deduplication, retry tokens, and backfill exclusion are unchanged.
 
+## [1.4.1] - 2026-12-07
+
+Patch release cut from the v1.4.0 tag with a single fix (tag `v1.4.1`, branch `release/v1.4.1`); `main` carries later, unreleased work that is not in it.
+
 ### Fixed
 
 - **HubSpot updates leave `id_property` out of the PATCH body, so `id_property: hs_object_id` works for companies and deals** ([#1407](https://github.com/drt-hub/drt/pull/1407)): every update is already addressed by the id (`/{id}?idProperty=...`, or the object ID found by reconciliation), but drt also repeated `id_property` inside `properties`. HubSpot rejects read-only properties in an update body and `hs_object_id` — the natural key for companies and deals — is read-only, so `match_policy: update_only`, the `upsert` 409 fallback and `write_policy: fill_empty` updates keyed by it failed. Contacts keyed by the writable `email` were not affected. Creates (POST) still send every rendered property. A record with nothing to update beyond `id_property` is never sent as an empty PATCH: under `update_only` it is now counted in `skipped` (not `skipped_no_match`) without a request, and under `upsert` a POST answered with 409 completes the write.
