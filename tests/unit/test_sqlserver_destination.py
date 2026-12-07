@@ -234,7 +234,7 @@ def test_fail_rolls_back_and_marks_the_batch(mock_connect: MagicMock) -> None:
 def test_capabilities_are_explicit() -> None:
     destination = SQLServerDestination()
     assert isinstance(destination, ModeCapable)
-    assert destination.supported_modes() == frozenset({"replace", "mirror"})
+    assert destination.supported_modes() == frozenset({"replace"})
     assert isinstance(destination, QueryableDestination)
     assert SQLServerDestination._rows_per_statement(3) == 666
 
@@ -360,18 +360,55 @@ def test_case_insensitive_collation_rejects_case_and_trailing_space_duplicates(
 
 
 @patch.object(SQLServerDestination, "_connect")
-def test_case_sensitive_collation_keeps_distinct_string_keys(mock_connect: MagicMock) -> None:
+def test_case_sensitive_collation_still_ignores_trailing_spaces(
+    mock_connect: MagicMock,
+) -> None:
     conn, cur = _connection()
     cur.fetchall.return_value = [("id", "Latin1_General_100_CS_AS")]
     mock_connect.return_value = conn
 
+    with pytest.raises(ValueError, match="duplicate at record 1"):
+        SQLServerDestination().load(
+            [{"id": "Ada"}, {"id": "Ada "}],
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(),
+        )
+
+    conn.commit.assert_not_called()
+
+
+@pytest.mark.parametrize("collation", ["Latin1_General_100_CI_AS", "Latin1_General_100_CS_AS"])
+@patch.object(SQLServerDestination, "_connect")
+def test_non_ascii_non_binary_string_keys_fail_closed(
+    mock_connect: MagicMock, collation: str
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.return_value = [("id", collation)]
+    mock_connect.return_value = conn
+
+    with pytest.raises(ValueError, match="non-binary collation.*non-ASCII"):
+        SQLServerDestination().load(
+            [{"id": "Åda"}],
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(),
+        )
+
+    conn.commit.assert_not_called()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_non_ascii_binary_string_keys_are_allowed(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    cur.fetchall.return_value = [("id", "Latin1_General_100_BIN2")]
+    mock_connect.return_value = conn
+
     result = SQLServerDestination().load(
-        [{"id": "Ada"}, {"id": "ada "}],
+        [{"id": "Åda"}],
         _config(mode="merge", upsert_key=["id"]),
         SyncOptions(),
     )
 
-    assert result.success == 2
+    assert result.success == 1
     conn.commit.assert_called_once()
 
 
@@ -519,6 +556,68 @@ def test_replace_and_swap_guards() -> None:
             method(*args)
 
 
+@patch.object(SQLServerDestination, "_connect")
+def test_replace_deletes_only_on_first_batch_and_reset_starts_new_sync(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    mock_connect.return_value = conn
+    destination = SQLServerDestination()
+    config = _config()
+    options = SyncOptions(mode="replace")
+
+    assert destination.load([{"id": 1}], config, options).success == 1
+    assert destination.load([{"id": 2}], config, options).success == 1
+    assert [call.args[0] for call in cur.execute.call_args_list] == [
+        "DELETE FROM [dbo].[users]",
+        "INSERT INTO [dbo].[users] ([id]) VALUES (%s)",
+        "INSERT INTO [dbo].[users] ([id]) VALUES (%s)",
+    ]
+
+    destination.reset_write_state(config, options)
+    assert destination.load([{"id": 3}], config, options).success == 1
+    assert [call.args[0] for call in cur.execute.call_args_list].count(
+        "DELETE FROM [dbo].[users]"
+    ) == 2
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_replace_first_batch_rollback_restores_delete_state(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    mock_connect.return_value = conn
+    destination = SQLServerDestination()
+    config = _config()
+    options = SyncOptions(mode="replace")
+    fail_insert = True
+
+    def execute(statement: str, params: Any = None) -> None:
+        nonlocal fail_insert
+        if statement.startswith("INSERT") and fail_insert:
+            fail_insert = False
+            raise RuntimeError("bad insert")
+
+    cur.execute.side_effect = execute
+    failed = destination.load([{"id": 1}], config, options)
+    assert failed.failed == 1
+    assert destination._replace_truncated is False
+
+    destination.load([{"id": 2}], config, options)
+    assert [call.args[0] for call in cur.execute.call_args_list].count(
+        "DELETE FROM [dbo].[users]"
+    ) == 2
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_mirror_fails_before_connect(mock_connect: MagicMock) -> None:
+    with pytest.raises(ValueError, match="mirror mode is not supported"):
+        SQLServerDestination().load(
+            [{"id": 1}],
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(mode="mirror"),
+        )
+    mock_connect.assert_not_called()
+
+
 def test_replace_insert_failure_and_commit_failure_paths() -> None:
     destination = SQLServerDestination()
     conn, cur = _connection()
@@ -629,24 +728,20 @@ def test_managed_ddl_errors_are_actionable_and_redacted() -> None:
 def test_reset_write_state_clears_generated_columns_and_mirror_strategy_rejection() -> None:
     destination = SQLServerDestination()
     destination._managed_generated_columns = {"stamp"}
+    destination._replace_truncated = True
     destination.reset_write_state(_config(), SyncOptions())
     assert destination._managed_generated_columns == set()
-    for strategy in ("tracked", "diff"):
-        with pytest.raises(ValueError, match=f"strategy: {strategy}"):
-            destination._finalize_mirror(
-                _config(mode="merge", upsert_key=["id"]),
-                SyncOptions(mode="mirror", mirror={"strategy": strategy}),
-            )
+    assert destination._replace_truncated is False
+    with pytest.raises(ValueError, match="mirror mode is not supported"):
+        destination._finalize_mirror(
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(mode="mirror"),
+        )
 
 
 def test_mirror_destination_finalize_uses_delete_sql_and_commits() -> None:
     destination = SQLServerDestination()
-    conn, cur = _connection()
-    with patch.object(destination, "_dialect_connect", return_value=conn):
-        destination._mirror_keys = [(1,)]
-        result = destination._finalize_mirror(
+    with pytest.raises(ValueError, match="bounded mirror finalization staging"):
+        destination._finalize_mirror(
             _config(mode="merge", upsert_key=["id"]), SyncOptions(mode="mirror")
         )
-    assert result is not None
-    assert cur.execute.call_args.args[0].startswith("DELETE target FROM [dbo].[users]")
-    conn.commit.assert_called_once()

@@ -29,9 +29,11 @@ followed by `INSERT` only when no row was updated. `MERGE` is intentionally not
 used. Duplicate or NULL keyed records are rejected before the first write.
 `mode: insert` is append-only and does not imply idempotency.
 
-Replace and destination-strategy mirror modes use transactional SQL Server
-operations. `replace_strategy: swap`, tracked/diff mirror strategies, custom
-destination hooks, and windowed backfill are not supported in this first
+`sync.mode: replace` uses a transactional SQL Server delete on the first
+destination batch, followed by inserts across all batches. Mirror mode is not
+supported in this release because bounded finalization staging has not been
+implemented; it fails before the first write. `replace_strategy: swap`, custom
+destination hooks, and windowed backfill are also not supported in this first
 release. Managed tables are opt-in with `manage_table: true`; drt only creates
 missing tables and nullable new columns, and never alters existing constraints,
 types, generated columns, or identity behavior.

@@ -368,10 +368,10 @@ create or alter an existing constraint. The exact DDL syntax and metadata
 classification for identity, computed, rowversion, defaults, and generated
 columns are **verify before implementation**.
 
-### 6. Support replace and mirror only with explicit, bounded semantics
+### 6. Support replace only until mirror has explicit, bounded semantics
 
-The destination may declare `ModeCapable` only after both modes have concrete
-tests. The proposed first-release behavior is:
+The destination may declare `ModeCapable` only for modes with concrete tests.
+The first-release behavior is:
 
 - `sync.mode: replace` defaults to the existing `replace_strategy: truncate`
   vocabulary, but the SQL Server implementation must first prove whether
@@ -382,13 +382,13 @@ tests. The proposed first-release behavior is:
   swap` is rejected in the first release; do not use `sp_rename` as a claimed
   atomic swap until dependent objects, permissions, locks, triggers, schema
   ownership, and rollback have been live-verified.
-- `sync.mode: mirror` requires a complete `upsert_key`. An empty source must
-  not delete the target, matching `BaseSqlDestination`'s safety guard. The
-  preferred finalization design is a SQL Server temporary/staging key relation
-  or another bounded server-side anti-join, not a giant `IN` list that can
-  exceed the parameter budget. The lifetime of a temp relation across drt's
-  load/finalize connection boundaries and the necessary permissions are
-  **verify before implementation**.
+- `sync.mode: mirror` is rejected in this release. `BaseSqlDestination`
+  finalizes mirror on a separate connection, so the SQL Server destination
+  cannot safely use a temporary relation, and its current parameterized
+  `VALUES` anti-join can exceed the conservative 2,000-parameter budget after
+  earlier batches have already committed. A future implementation may add a
+  collision-safe, type-preserving drt-managed staging relation populated in
+  chunks, then delete with `NOT EXISTS` and drop it on every exit path.
 - `mirror.strategy: destination` may be claimed only after destination-key
   read-back and delete guards are tested. `tracked` and `diff` remain rejected
   until SQL Server-specific state/staging and exact removed-key paths are
@@ -524,9 +524,10 @@ Costs and risks:
   collations.
 - SQL-auth-only and no TLS-control claim may be insufficient for some operators;
   the correct response is a verified additive capability, not guessed flags.
-- Replace/mirror and true diff require more than a basic `load()` method and
-  may need a SQL Server-specific connection/state design around the current
-  `BaseSqlDestination` connection lifecycle.
+- Replace is implemented with first-batch state across the current
+  `BaseSqlDestination` connection lifecycle. Mirror and true diff require more
+  than a basic `load()` method and remain unsupported until SQL Server has a
+  bounded staging design.
 
 ## Compatibility
 
@@ -540,7 +541,9 @@ The destination must fail closed when an unsupported capability is requested:
 
 - `mode: insert` never implies keyed upsert or backfill safety;
 - `mode: merge` without a usable key fails before extraction/write;
-- `replace`/`mirror` fail unless `ModeCapable` declares the requested value;
+- `replace` fails unless `ModeCapable` declares the requested value; SQL Server
+  deliberately does not declare `mirror` until bounded finalization staging is
+  implemented;
 - `manage_table`/`on_schema_change` fail or are absent unless
   `ManagedDestinationTableCapable` is complete;
 - `drt plan` reports unavailable/degraded coverage when read-back is not

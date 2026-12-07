@@ -11,6 +11,7 @@ Requires: ``pip install drt-core[sqlserver]``
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from typing import Any
 
 from drt.config.credentials import resolve_env
@@ -27,6 +28,10 @@ from drt.destinations.sql_base import (
 from drt.destinations.sql_utils import bracket_quote_ident, bracket_quote_ident_part
 
 _PARAMETER_BUDGET = 2000
+_MIRROR_UNSUPPORTED_REASON = (
+    "SQL Server mirror mode is not supported in this release: bounded mirror "
+    "finalization staging has not been implemented."
+)
 
 
 def _split_table(table: str, schema: str) -> tuple[str, str]:
@@ -87,11 +92,12 @@ class SQLServerDestination(BaseSqlDestination):
         sync_options: SyncOptions,
     ) -> None:
         super().reset_write_state(config, sync_options)
+        self._replace_truncated = False
         self._managed_generated_columns.clear()
 
     def supported_modes(self) -> frozenset[str]:
-        """SQL Server has a conservative transactional delete/mirror path."""
-        return frozenset({"replace", "mirror"})
+        """SQL Server currently supports only transactional replace."""
+        return frozenset({"replace"})
 
     def get_table_name(self, config: DestinationConfig) -> str:
         assert isinstance(config, SQLServerDestinationConfig)
@@ -126,6 +132,8 @@ class SQLServerDestination(BaseSqlDestination):
         sync_options: SyncOptions,
     ) -> SyncResult:
         assert isinstance(config, SQLServerDestinationConfig)
+        if str(sync_options.mode) == "mirror":
+            raise ValueError(_MIRROR_UNSUPPORTED_REASON)
         if config.mode == "merge" or sync_options.mode == "mirror":
             assert config.upsert_key
             seen: set[tuple[Any, ...]] = set()
@@ -172,8 +180,18 @@ class SQLServerDestination(BaseSqlDestination):
 
         def normalize(value: Any, column: str) -> Any:
             collation = collations.get(column.casefold())
-            if isinstance(value, str) and collation is not None and "_CI_" in collation:
-                return value.rstrip().casefold()
+            if not isinstance(value, str):
+                return value
+            value = value.rstrip(" ")
+            if collation is not None and "_BIN" not in collation:
+                if any(ord(character) > 127 for character in value):
+                    raise ValueError(
+                        "SQL Server string upsert_key column "
+                        f"{column!r} uses non-binary collation {collation!r}; "
+                        "non-ASCII key values are not supported conservatively."
+                    )
+            if collation is not None and "_CI_" in collation:
+                return value.casefold()
             return value
 
         seen: set[tuple[Any, ...]] = set()
@@ -355,14 +373,8 @@ class SQLServerDestination(BaseSqlDestination):
         config: Any,
         sync_options: SyncOptions,
     ) -> SyncResult | None:
-        strategy = (
-            sync_options.mirror.strategy if sync_options.mirror is not None else "destination"
-        )
-        if strategy in {"tracked", "diff"}:
-            raise ValueError(
-                f"SQL Server destination does not support mirror.strategy: {strategy}."
-            )
-        return super()._finalize_mirror(config, sync_options)
+        del config, sync_options
+        raise ValueError(_MIRROR_UNSUPPORTED_REASON)
 
     def _write_rows(
         self,
@@ -379,6 +391,7 @@ class SQLServerDestination(BaseSqlDestination):
         schema: dict[str, str] | None,
         config: SQLServerDestinationConfig,
         batch_records: list[dict[str, Any]],
+        on_transaction_rollback: Callable[[], None] | None = None,
     ) -> bool:
         use_savepoint = sync_options.on_error == "skip"
         for index, record in enumerate(records):
@@ -395,10 +408,14 @@ class SQLServerDestination(BaseSqlDestination):
                 if sync_options.on_error != "skip":
                     self._record_row_error(result, base_index + index, record, exc)
                     conn.rollback()
+                    if on_transaction_rollback is not None:
+                        on_transaction_rollback()
                     self._mark_batch_aborted(result, batch_records, base_index + index)
                     return False
                 self._record_row_error(result, base_index + index, record, exc)
                 if not self._recover_row_savepoint(conn, cur):
+                    if on_transaction_rollback is not None:
+                        on_transaction_rollback()
                     self._mark_batch_aborted(result, batch_records, base_index + index)
                     return False
         return True
@@ -472,8 +489,31 @@ class SQLServerDestination(BaseSqlDestination):
         config: SQLServerDestinationConfig,
     ) -> SyncResult:
         del table
-        cur.execute(f"DELETE FROM {self._table_ident(config)}")
-        return self._load_insert_records(conn, cur, records, columns, config, sync_options)
+        first_batch = not self._replace_truncated
+        if first_batch:
+            cur.execute(f"DELETE FROM {self._table_ident(config)}")
+            self._replace_truncated = True
+
+        def restore_first_batch_state() -> None:
+            if first_batch:
+                self._replace_truncated = False
+
+        try:
+            return self._load_insert_records(
+                conn,
+                cur,
+                records,
+                columns,
+                config,
+                sync_options,
+                on_transaction_rollback=restore_first_batch_state,
+            )
+        except Exception:
+            # DELETE and the first batch's inserts share one transaction. If
+            # the transaction fails before the helper returns a result, the
+            # next batch must issue the DELETE again.
+            restore_first_batch_state()
+            raise
 
     def _load_insert_records(
         self,
@@ -483,6 +523,8 @@ class SQLServerDestination(BaseSqlDestination):
         columns: list[str],
         config: SQLServerDestinationConfig,
         sync_options: SyncOptions,
+        *,
+        on_transaction_rollback: Callable[[], None] | None = None,
     ) -> SyncResult:
         result = SyncResult()
         schema = self._resolve_schema(config)
@@ -501,6 +543,7 @@ class SQLServerDestination(BaseSqlDestination):
                 schema=schema,
                 config=config,
                 batch_records=records,
+                on_transaction_rollback=on_transaction_rollback,
             )
             if not completed:
                 return result
