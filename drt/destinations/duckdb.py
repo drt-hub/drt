@@ -440,10 +440,7 @@ class DuckDBDestination:
                 self._execute(cur, "ROLLBACK", sync_options)
             except Exception:
                 pass
-            raise DuckDBDestinationError(
-                "DuckDB batch commit failed; delivery is unknown and no automatic write "
-                "retry was attempted. Inspect the target before replaying."
-            ) from commit_exc
+            self._raise_delivery_unknown(config, sync_options, commit_exc)
         result.success += sum(len(values) for _query, values, _offset in runs)
 
     def load(
@@ -541,6 +538,25 @@ class DuckDBDestination:
 
             if not records:
                 return result
+
+            if config.mode == "insert" and sync_options.on_error == "skip":
+                non_empty_records: list[dict[str, Any]] = []
+                non_empty_indexes: list[int] = []
+                for index, record in zip(record_indexes, records):
+                    if record:
+                        non_empty_records.append(record)
+                        non_empty_indexes.append(index)
+                    else:
+                        self._record_error(
+                            result,
+                            index,
+                            record,
+                            ValueError(f"records at index {index} have no fields to write"),
+                        )
+                records = non_empty_records
+                record_indexes = non_empty_indexes
+                if not records:
+                    return result
 
             runs: list[tuple[str, list[list[Any]], int]] = []
             run_start = 0

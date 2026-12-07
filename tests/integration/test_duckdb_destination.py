@@ -691,6 +691,68 @@ def test_empty_record_is_rejected_without_writing_or_leaking_target_details(
     assert _rows(path, "SELECT * FROM users") == []
 
 
+def test_empty_record_is_a_row_error_under_skip_and_valid_rows_are_written(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "empty-record-skip.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    config = _config(path)
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [{"id": 1}, {}, {"id": 2}],
+            config,
+            _options("skip"),
+        )
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+
+    assert (result.success, result.failed, result.skipped) == (2, 1, 0)
+    assert result.row_errors[0].batch_index == 1
+    assert "no fields to write" in result.row_errors[0].error_message
+    assert _rows(path, "SELECT * FROM users ORDER BY id") == [(1,), (2,)]
+
+
+def test_normal_batch_commit_failure_resets_connection_for_next_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "batch-commit-reset.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    first_connection = duckdb.connect(str(path))
+
+    def fail_after_commit(query: str) -> None:
+        if "COMMIT" in query.upper():
+            raise RuntimeError("commit transport failed after persistence")
+
+    first_proxy = _ConnectionProxy(first_connection, on_execute_after=fail_after_commit)
+    first_connect = True
+
+    def connect(_database: str) -> Any:
+        nonlocal first_connect
+        if first_connect:
+            first_connect = False
+            return first_proxy
+        return duckdb.connect(str(path))
+
+    driver = SimpleNamespace(connect=connect)
+    destination = DuckDBDestination()
+    monkeypatch.setattr(destination, "_driver", lambda: driver)
+    config = _config(path)
+    try:
+        with pytest.raises(DuckDBDestinationError, match="delivery is unknown"):
+            destination.load([{"id": 1}], config, _options())
+        assert destination._connection is None
+    finally:
+        destination.reset_write_state(config, _options())
+
+    assert _rows(path, "SELECT * FROM users") == [(1,)]
+
+    assert destination.load([{"id": 2}], config, _options()).success == 1
+    destination.reset_write_state(config, _options())
+    assert _rows(path, "SELECT * FROM users ORDER BY id") == [(1,), (2,)]
+
+
 def test_fail_fast_row_error_is_stable_and_does_not_leak_batch_values(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
