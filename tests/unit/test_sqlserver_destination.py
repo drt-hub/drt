@@ -10,6 +10,7 @@ from pydantic import ValidationError
 
 from drt.config.models import SQLServerDestinationConfig, SyncOptions
 from drt.destinations.base import ModeCapable, QueryableDestination
+from drt.destinations.retry import DeliveryUnknownError
 from drt.destinations.sql_utils import bracket_quote_ident
 from drt.destinations.sqlserver import SQLServerDestination, _serialize_value, _split_table
 
@@ -171,9 +172,13 @@ def test_merge_updates_existing_and_inserts_missing(mock_connect: MagicMock) -> 
     )
     assert result.success == 2
     statements = [call.args[0] for call in cur.execute.call_args_list]
-    assert statements[0].startswith("UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK)")
+    assert statements[0] == (
+        "SELECT column_name, COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS "
+        "WHERE table_schema = %s AND table_name = %s AND column_name IN (%s)"
+    )
     assert statements[1].startswith("UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK)")
-    assert statements[2].startswith("INSERT INTO [dbo].[users]")
+    assert statements[2].startswith("UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK)")
+    assert statements[3].startswith("INSERT INTO [dbo].[users]")
     conn.commit.assert_called_once()
 
 
@@ -203,7 +208,13 @@ def test_skip_uses_savepoint_and_preserves_other_rows(mock_connect: MagicMock) -
     assert result.success == 1
     assert result.failed == 1
     assert result.row_errors[0].batch_index == 1
-    assert any("SAVEPOINT" in call.args[0] for call in cur.execute.call_args_list)
+    assert [call.args[0] for call in cur.execute.call_args_list] == [
+        "SAVE TRANSACTION drt_row_sp",
+        "INSERT INTO [dbo].[users] ([id]) VALUES (%s)",
+        "SAVE TRANSACTION drt_row_sp",
+        "INSERT INTO [dbo].[users] ([id]) VALUES (%s)",
+        "ROLLBACK TRANSACTION drt_row_sp",
+    ]
     conn.commit.assert_called_once()
 
 
@@ -301,9 +312,67 @@ def test_commit_failure_rolls_back_and_is_reraised(mock_connect: MagicMock) -> N
     conn, cur = _connection()
     conn.commit.side_effect = RuntimeError("commit failed")
     mock_connect.return_value = conn
-    with pytest.raises(RuntimeError, match="commit failed"):
+    with pytest.raises(DeliveryUnknownError) as exc_info:
         SQLServerDestination().load([{"id": 1}], _config(), SyncOptions())
+    assert isinstance(exc_info.value.cause, RuntimeError)
+    assert str(exc_info.value.cause) == "commit failed"
     conn.rollback.assert_called_once()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_keyed_commit_failure_is_delivery_unknown(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    conn.commit.side_effect = RuntimeError("commit failed")
+    mock_connect.return_value = conn
+
+    with pytest.raises(DeliveryUnknownError) as exc_info:
+        SQLServerDestination().load(
+            [{"id": 1}],
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(),
+        )
+
+    assert str(exc_info.value.cause) == "commit failed"
+    conn.rollback.assert_called_once()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_case_insensitive_collation_rejects_case_and_trailing_space_duplicates(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.return_value = [("id", "Latin1_General_100_CI_AS")]
+    mock_connect.return_value = conn
+
+    with pytest.raises(ValueError, match="duplicate at record 1"):
+        SQLServerDestination().load(
+            [{"id": "Ada"}, {"id": "ada "}],
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(),
+        )
+
+    assert cur.execute.call_args.args == (
+        "SELECT column_name, COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS "
+        "WHERE table_schema = %s AND table_name = %s AND column_name IN (%s)",
+        ["dbo", "users", "id"],
+    )
+    conn.commit.assert_not_called()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_case_sensitive_collation_keeps_distinct_string_keys(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    cur.fetchall.return_value = [("id", "Latin1_General_100_CS_AS")]
+    mock_connect.return_value = conn
+
+    result = SQLServerDestination().load(
+        [{"id": "Ada"}, {"id": "ada "}],
+        _config(mode="merge", upsert_key=["id"]),
+        SyncOptions(),
+    )
+
+    assert result.success == 2
+    conn.commit.assert_called_once()
 
 
 @patch.object(SQLServerDestination, "_connect")
@@ -354,12 +423,28 @@ def test_merge_on_error_skip_recovers_and_commits(mock_connect: MagicMock) -> No
     assert result.row_errors[0].error_message == "constraint violation"
     assert calls > 0
     assert conn.commit.called
+    assert [call.args[0] for call in cur.execute.call_args_list] == [
+        "SELECT column_name, COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS "
+        "WHERE table_schema = %s AND table_name = %s AND column_name IN (%s)",
+        "SAVE TRANSACTION drt_row_sp",
+        "UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK) SET [name] = %s WHERE [id] = %s",
+        "INSERT INTO [dbo].[users] ([id], [name]) VALUES (%s, %s)",
+        "SAVE TRANSACTION drt_row_sp",
+        "UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK) SET [name] = %s WHERE [id] = %s",
+        "INSERT INTO [dbo].[users] ([id], [name]) VALUES (%s, %s)",
+        "ROLLBACK TRANSACTION drt_row_sp",
+    ]
 
 
 @patch.object(SQLServerDestination, "_connect")
 def test_merge_on_error_fail_rolls_back_and_aborts(mock_connect: MagicMock) -> None:
     conn, cur = _connection()
-    cur.execute.side_effect = RuntimeError("constraint violation")
+
+    def execute(statement: str, params: Any = None) -> None:
+        if statement.startswith("UPDATE"):
+            raise RuntimeError("constraint violation")
+
+    cur.execute.side_effect = execute
     mock_connect.return_value = conn
     result = SQLServerDestination().load(
         [{"id": 1, "name": "bad"}],
@@ -378,7 +463,7 @@ def test_merge_skip_savepoint_recovery_failure_aborts(mock_connect: MagicMock) -
     def execute(statement: str, params: Any = None) -> None:
         if statement.startswith("UPDATE"):
             raise RuntimeError("deadlock")
-        if statement.startswith("ROLLBACK TO SAVEPOINT"):
+        if statement.startswith("ROLLBACK TRANSACTION"):
             raise RuntimeError("savepoint unavailable")
 
     cur.execute.side_effect = execute
@@ -400,7 +485,7 @@ def test_skip_savepoint_recovery_failure_aborts_the_whole_batch(mock_connect: Ma
     def execute(statement: str, params: Any = None) -> None:
         if statement.startswith("INSERT"):
             raise RuntimeError("bad row")
-        if statement.startswith("ROLLBACK TO SAVEPOINT"):
+        if statement.startswith("ROLLBACK TRANSACTION"):
             raise RuntimeError("transaction gone")
 
     cur.execute.side_effect = execute
@@ -446,8 +531,9 @@ def test_replace_insert_failure_and_commit_failure_paths() -> None:
 
     conn, cur = _connection()
     conn.commit.side_effect = RuntimeError("commit failed")
-    with pytest.raises(RuntimeError, match="commit failed"):
+    with pytest.raises(DeliveryUnknownError) as exc_info:
         destination._load_insert_records(conn, cur, [{"id": 1}], ["id"], _config(), SyncOptions())
+    assert str(exc_info.value.cause) == "commit failed"
     conn.rollback.assert_called_once()
 
 

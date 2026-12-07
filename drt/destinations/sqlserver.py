@@ -17,6 +17,7 @@ from drt.config.credentials import resolve_env
 from drt.config.models import DestinationConfig, SQLServerDestinationConfig, SyncOptions
 from drt.destinations._serializer import serialize_complex_value
 from drt.destinations.base import SyncResult
+from drt.destinations.retry import DeliveryUnknownError
 from drt.destinations.sql_base import (
     _ROW_SAVEPOINT,
     BaseSqlDestination,
@@ -143,6 +144,73 @@ class SQLServerDestination(BaseSqlDestination):
         return super().load(records, config, sync_options)
 
     @staticmethod
+    def _key_collation_query(key_columns: list[str]) -> str:
+        placeholders = ", ".join(["%s"] * len(key_columns))
+        return (
+            "SELECT column_name, COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS "
+            "WHERE table_schema = %s AND table_name = %s "
+            f"AND column_name IN ({placeholders})"
+        )
+
+    def _validate_sqlserver_key_equality(
+        self,
+        cur: Any,
+        records: list[dict[str, Any]],
+        config: SQLServerDestinationConfig,
+    ) -> None:
+        """Reject source duplicates using the destination's string equality."""
+        assert config.upsert_key
+        schema, table = _split_table(config.table, config.schema_)
+        cur.execute(
+            self._key_collation_query(config.upsert_key),
+            [schema, table, *config.upsert_key],
+        )
+        collations = {
+            str(row[0]).casefold(): None if row[1] is None else str(row[1]).upper()
+            for row in cur.fetchall()
+        }
+
+        def normalize(value: Any, column: str) -> Any:
+            collation = collations.get(column.casefold())
+            if isinstance(value, str) and collation is not None and "_CI_" in collation:
+                return value.rstrip().casefold()
+            return value
+
+        seen: set[tuple[Any, ...]] = set()
+        for index, record in enumerate(records):
+            key = tuple(normalize(record[column], column) for column in config.upsert_key)
+            if key in seen:
+                raise ValueError(
+                    "SQL Server upsert_key values must be unique within a batch "
+                    f"(duplicate at record {index})."
+                )
+            seen.add(key)
+
+    @staticmethod
+    def _commit_or_raise_delivery_unknown(conn: Any) -> None:
+        try:
+            conn.commit()
+        except Exception as exc:
+            try:
+                conn.rollback()
+            finally:
+                raise DeliveryUnknownError(
+                    "SQL Server transaction commit delivery is unknown: the transaction "
+                    "may have committed. Verify the destination before replay.",
+                    cause=exc,
+                    attempt=1,
+                ) from exc
+
+    def _recover_row_savepoint(self, conn: Any, cur: Any) -> bool:
+        """Recover one skipped row using SQL Server's named transactions."""
+        try:
+            cur.execute(f"ROLLBACK TRANSACTION {_ROW_SAVEPOINT}")
+            return True
+        except Exception:
+            conn.rollback()
+            return False
+
+    @staticmethod
     def _table_name(config: SQLServerDestinationConfig) -> str:
         schema, table = _split_table(config.table, config.schema_)
         return f"{schema}.{table}"
@@ -230,6 +298,14 @@ class SQLServerDestination(BaseSqlDestination):
         sync_options: SyncOptions,
     ) -> SyncResult:
         del columns
+        if config.mode == "merge" or sync_options.mode == "mirror":
+            assert config.upsert_key
+            missing = [
+                key for key in config.upsert_key if not all(key in record for record in records)
+            ]
+            if missing:
+                raise ValueError(f"upsert_key columns missing from the model output: {missing}")
+            self._validate_sqlserver_key_equality(cur, records, config)
         schema = self._resolve_schema(config)
         result = SyncResult()
         offset = 0
@@ -271,13 +347,7 @@ class SQLServerDestination(BaseSqlDestination):
                 if not completed:
                     return result
             offset += len(run_records)
-        try:
-            conn.commit()
-        except Exception:
-            try:
-                conn.rollback()
-            finally:
-                raise
+        self._commit_or_raise_delivery_unknown(conn)
         return result
 
     def _finalize_mirror(
@@ -314,14 +384,12 @@ class SQLServerDestination(BaseSqlDestination):
         for index, record in enumerate(records):
             try:
                 if use_savepoint:
-                    cur.execute(f"SAVEPOINT {_ROW_SAVEPOINT}")
+                    cur.execute(f"SAVE TRANSACTION {_ROW_SAVEPOINT}")
                 values = [
                     _serialize_config_value(record[column], column, config, schema)
                     for column in value_columns
                 ]
                 cur.execute(statement, values)
-                if use_savepoint:
-                    cur.execute(f"RELEASE SAVEPOINT {_ROW_SAVEPOINT}")
                 result.success += 1
             except Exception as exc:
                 if sync_options.on_error != "skip":
@@ -362,7 +430,7 @@ class SQLServerDestination(BaseSqlDestination):
                     for column in config.upsert_key
                 ]
                 if use_savepoint:
-                    cur.execute(f"SAVEPOINT {_ROW_SAVEPOINT}")
+                    cur.execute(f"SAVE TRANSACTION {_ROW_SAVEPOINT}")
                 update_values = [
                     _serialize_config_value(record[column], column, config, schema)
                     for column in update_columns
@@ -380,8 +448,6 @@ class SQLServerDestination(BaseSqlDestination):
                             for column in columns
                         ],
                     )
-                if use_savepoint:
-                    cur.execute(f"RELEASE SAVEPOINT {_ROW_SAVEPOINT}")
                 result.success += 1
             except Exception as exc:
                 if sync_options.on_error != "skip":
@@ -439,13 +505,7 @@ class SQLServerDestination(BaseSqlDestination):
             if not completed:
                 return result
             offset += len(run_records)
-        try:
-            conn.commit()
-        except Exception:
-            try:
-                conn.rollback()
-            finally:
-                raise
+        self._commit_or_raise_delivery_unknown(conn)
         return result
 
     def _load_replace_swap(self, *args: Any, **kwargs: Any) -> SyncResult:
