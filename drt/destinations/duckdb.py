@@ -12,7 +12,7 @@ import json
 import math
 import threading
 from pathlib import Path
-from typing import Any
+from typing import Any, NoReturn
 
 from drt.config.models import DestinationConfig, DuckDBDestinationConfig, SyncOptions
 from drt.destinations.base import SyncResult
@@ -352,6 +352,21 @@ class DuckDBDestination:
         self._execute(cur, "ROLLBACK", sync_options)
         raise DuckDBDestinationError("DuckDB rejected a batch but no failing row was identified.")
 
+    def _raise_delivery_unknown(
+        self,
+        config: DuckDBDestinationConfig,
+        sync_options: SyncOptions,
+        cause: Exception,
+    ) -> NoReturn:
+        try:
+            self.reset_write_state(config, sync_options)
+        except Exception:
+            pass
+        raise DuckDBDestinationError(
+            "DuckDB batch commit failed; delivery is unknown and no automatic write "
+            "retry was attempted. Inspect the target before replaying."
+        ) from cause
+
     def _write_batch(
         self,
         cur: Any,
@@ -360,6 +375,7 @@ class DuckDBDestination:
         record_indexes: list[int],
         sync_options: SyncOptions,
         result: SyncResult,
+        config: DuckDBDestinationConfig,
     ) -> None:
         self._execute(cur, "BEGIN", sync_options)
         try:
@@ -388,18 +404,25 @@ class DuckDBDestination:
 
             for query, values, offset in runs:
                 for index, row_values in enumerate(values):
-                    self._execute(cur, "BEGIN", sync_options)
+                    try:
+                        self._execute(cur, "BEGIN", sync_options)
+                    except Exception as begin_exc:
+                        self._raise_delivery_unknown(config, sync_options, begin_exc)
                     try:
                         self._executemany(cur, query, [row_values], sync_options)
-                        self._execute(cur, "COMMIT", sync_options)
-                        result.success += 1
                     except Exception as row_exc:
                         try:
                             self._execute(cur, "ROLLBACK", sync_options)
-                        except Exception:
-                            pass
+                        except Exception as rollback_exc:
+                            self._raise_delivery_unknown(config, sync_options, rollback_exc)
                         record_index = record_indexes[offset + index]
                         self._record_error(result, record_index, records[offset + index], row_exc)
+                        continue
+                    try:
+                        self._execute(cur, "COMMIT", sync_options)
+                    except Exception as commit_exc:
+                        self._raise_delivery_unknown(config, sync_options, commit_exc)
+                    result.success += 1
             return
         try:
             self._execute(cur, "COMMIT", sync_options)
@@ -527,7 +550,7 @@ class DuckDBDestination:
                 ]
                 runs.append((query, values, run_start))
                 run_start = run_end
-            self._write_batch(cur, runs, records, record_indexes, sync_options, result)
+            self._write_batch(cur, runs, records, record_indexes, sync_options, result, config)
             return result
         finally:
             cur.close()

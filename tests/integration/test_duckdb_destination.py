@@ -62,16 +62,21 @@ class _CursorProxy:
         cursor: Any,
         *,
         on_execute: Callable[[str], None] | None = None,
+        on_execute_after: Callable[[str], None] | None = None,
         on_executemany: Callable[[str, Any], None] | None = None,
     ) -> None:
         self._cursor = cursor
         self._on_execute = on_execute
+        self._on_execute_after = on_execute_after
         self._on_executemany = on_executemany
 
     def execute(self, query: str, *params: Any) -> Any:
         if self._on_execute is not None:
             self._on_execute(query)
-        return self._cursor.execute(query, *params)
+        result = self._cursor.execute(query, *params)
+        if self._on_execute_after is not None:
+            self._on_execute_after(query)
+        return result
 
     def executemany(self, query: str, params: Any) -> Any:
         if self._on_executemany is not None:
@@ -90,12 +95,14 @@ class _ConnectionProxy:
         connection: Any,
         *,
         on_execute: Callable[[str], None] | None = None,
+        on_execute_after: Callable[[str], None] | None = None,
         on_executemany: Callable[[str, Any], None] | None = None,
         fail_rollback: bool = False,
         fail_close: bool = False,
     ) -> None:
         self._connection = connection
         self._on_execute = on_execute
+        self._on_execute_after = on_execute_after
         self._on_executemany = on_executemany
         self._fail_rollback = fail_rollback
         self._fail_close = fail_close
@@ -104,6 +111,7 @@ class _ConnectionProxy:
         return _CursorProxy(
             self._connection.cursor(),
             on_execute=self._on_execute,
+            on_execute_after=self._on_execute_after,
             on_executemany=self._on_executemany,
         )
 
@@ -786,7 +794,7 @@ def test_diagnostic_failure_is_reported_when_no_row_reproduces_batch_error(
     assert _rows(path, "SELECT * FROM users") == []
 
 
-def test_skip_row_rollback_failure_still_records_row_error(
+def test_skip_row_rollback_failure_is_delivery_unknown_and_resets_connection(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -812,11 +820,49 @@ def test_skip_row_rollback_failure_still_records_row_error(
     )
     config = _config(path)
     try:
-        result = destination.load([{"id": 1}, {"id": 1}], config, _options("skip"))
+        with pytest.raises(DuckDBDestinationError) as caught:
+            destination.load([{"id": 1}, {"id": 1}], config, _options("skip"))
     finally:
         destination.reset_write_state(config, _options("skip"))
-    assert (result.success, result.failed, result.skipped) == (1, 1, 0)
-    assert result.row_errors[0].batch_index == 1
+    assert str(caught.value) == (
+        "DuckDB batch commit failed; delivery is unknown and no automatic write retry was "
+        "attempted. Inspect the target before replaying."
+    )
+    assert destination._connection is None
+    assert _rows(path, "SELECT * FROM users") == [(1,)]
+
+
+def test_skip_row_commit_failure_after_persist_is_delivery_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "row-commit.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    real_connection = duckdb.connect(str(path))
+
+    def fail_after_commit(query: str) -> None:
+        if "COMMIT" in query.upper():
+            raise RuntimeError("commit transport failed after persistence")
+
+    destination = DuckDBDestination()
+    _destination_with_proxy(
+        destination,
+        path,
+        real_connection,
+        monkeypatch,
+        on_execute_after=fail_after_commit,
+    )
+    config = _config(path)
+    try:
+        with pytest.raises(DuckDBDestinationError) as caught:
+            destination.load([{"id": 1}, {"id": 1}], config, _options("skip"))
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+    assert str(caught.value) == (
+        "DuckDB batch commit failed; delivery is unknown and no automatic write retry was "
+        "attempted. Inspect the target before replaying."
+    )
+    assert destination._connection is None
     assert _rows(path, "SELECT * FROM users") == [(1,)]
 
 
