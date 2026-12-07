@@ -262,7 +262,7 @@ def test_mixed_batch_update_only_counts_hits_and_skips() -> None:
         ) as patch_call,
     ):
         result = HubSpotDestination().load(
-            [_RECORD, {"email": "missing@x.com"}],
+            [_RECORD, {"email": "missing@x.com", "firstname": "Missing"}],
             _config(),
             _options("update_only"),
         )
@@ -314,6 +314,11 @@ def test_create_commit_then_failure_reconciles_without_duplicate(
     if match_policy == "upsert":
         expected.append(("PATCH", f"/crm/v3/objects/{object_type}/1"))
     assert [(request.method, request.url.path) for request in harness.requests] == expected
+    if match_policy == "upsert":
+        # The reconciled update is addressed by object ID; the id property stays out.
+        assert json.loads(harness.requests[-1].content) == {
+            "properties": {name: value for name, value in record.items() if name != id_property}
+        }
 
 
 @pytest.mark.parametrize(
@@ -838,12 +843,8 @@ def test_fill_empty_207_filters_patch_and_posts_missing_record_in_full(
         "propertiesWithHistory": [],
         "inputs": [{"id": "existing@example.com"}, {"id": "new@example.com"}],
     }
-    assert requests[2][1] == {
-        "properties": {
-            "email": "existing@example.com",
-            "lifecycle_stage": "customer",
-        }
-    }
+    # The PATCH is addressed by email in its URL, so email is not in the body.
+    assert requests[2][1] == {"properties": {"lifecycle_stage": "customer"}}
     assert requests[3][1] == {
         "properties": records[1],
         "idProperty": "email",
@@ -880,9 +881,7 @@ def test_fill_empty_writes_blank_text_but_keeps_string_zero(
         _options(write_policy="fill_empty"),
     )
 
-    assert _json_requests(httpserver)[1][1] == {
-        "properties": {"email": "a@b.com", "firstname": "Ada", "lastname": "L"}
-    }
+    assert _json_requests(httpserver)[1][1] == {"properties": {"firstname": "Ada", "lastname": "L"}}
     assert result.kept_values == 1
 
 
@@ -1312,7 +1311,7 @@ def test_valid_override_absent_from_one_engine_batch_passes_schema_validation(
     # lastname is kept (non-empty), but firstname keeps the overwrite policy and is PATCHed.
     assert (second.success, second.failed, second.kept_values) == (1, 0, 1)
     patch = [body for request, body in _json_requests_with_method(httpserver, "PATCH")]
-    assert patch == [{"properties": {"email": "b@b.com", "firstname": "B"}}]
+    assert patch == [{"properties": {"firstname": "B"}}]
 
 
 def test_default_write_policy_makes_no_batch_read_call(
@@ -1421,3 +1420,148 @@ def test_fill_empty_match_policy_interplay(
     assert [request.path for request, _ in httpserver.log] == expected_paths
     assert result.skipped_no_match == expected_no_match
     assert result.success == (1 if match_policy == "create_only" and not read_results else 0)
+
+
+# ---------------------------------------------------------------------------
+# id_property addresses an update; it is never part of the PATCH body
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("object_type", ["companies", "deals"])
+def test_update_only_by_hs_object_id_leaves_it_out_of_the_patch_body(
+    httpserver: HTTPServer, monkeypatch: pytest.MonkeyPatch, object_type: str
+) -> None:
+    """HubSpot rejects read-only properties in an update body, and hs_object_id is read-only."""
+    httpserver.expect_request(
+        f"/crm/v3/objects/{object_type}/12345",
+        method="PATCH",
+        query_string={"idProperty": "hs_object_id"},
+    ).respond_with_json({"id": "12345"})
+    _use_server(httpserver, monkeypatch)
+
+    result = HubSpotDestination().load(
+        [{"hs_object_id": "12345", "name": "Example", "industry": "SOFTWARE"}],
+        _config(object_type=object_type, id_property="hs_object_id"),
+        _options("update_only"),
+    )
+
+    assert (result.success, result.skipped, result.failed) == (1, 0, 0)
+    assert _json_requests_with_method(httpserver, "PATCH") == [
+        (
+            f"/crm/v3/objects/{object_type}/12345",
+            {"properties": {"name": "Example", "industry": "SOFTWARE"}},
+        )
+    ]
+    assert _json_requests_with_method(httpserver, "POST") == []
+
+
+def test_fill_empty_update_only_by_hs_object_id_leaves_it_out_of_the_patch_body(
+    httpserver: HTTPServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    httpserver.expect_request(
+        "/crm/v3/objects/companies/batch/read", method="POST"
+    ).respond_with_json(
+        {
+            "status": "COMPLETE",
+            "results": [
+                {
+                    "id": "12345",
+                    "properties": {
+                        "hs_object_id": "12345",
+                        "name": "Human edit",
+                        "industry": "",
+                    },
+                }
+            ],
+        }
+    )
+    httpserver.expect_request(
+        "/crm/v3/objects/companies/12345",
+        method="PATCH",
+        query_string={"idProperty": "hs_object_id"},
+    ).respond_with_json({"id": "12345"})
+    _use_server(httpserver, monkeypatch)
+
+    result = HubSpotDestination().load(
+        [{"hs_object_id": "12345", "name": "Warehouse guess", "industry": "SOFTWARE"}],
+        _config(object_type="companies", id_property="hs_object_id"),
+        _options("update_only", write_policy="fill_empty"),
+    )
+
+    requests = _json_requests(httpserver)
+    assert requests[0][1]["idProperty"] == "hs_object_id"
+    assert requests[1] == (
+        "/crm/v3/objects/companies/12345",
+        {"properties": {"industry": "SOFTWARE"}},
+    )
+    assert (result.success, result.skipped, result.failed, result.kept_values) == (1, 0, 0, 1)
+
+
+def test_email_keyed_create_keeps_email_and_409_update_leaves_it_out(
+    httpserver: HTTPServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    calls = {"post": 0}
+
+    def post_handler(_request: Any) -> Response:
+        calls["post"] += 1
+        status = 201 if calls["post"] == 1 else 409
+        return Response("{}", status=status, content_type="application/json")
+
+    httpserver.expect_request("/crm/v3/objects/contacts", method="POST").respond_with_handler(
+        post_handler
+    )
+    httpserver.expect_request(
+        "/crm/v3/objects/contacts/existing@example.com",
+        method="PATCH",
+        query_string={"idProperty": "email"},
+    ).respond_with_json({"id": "1"})
+    _use_server(httpserver, monkeypatch)
+    existing = {"email": "existing@example.com", "firstname": "Grace"}
+
+    result = HubSpotDestination().load([_RECORD, existing], _config(), _options())
+
+    assert _json_requests(httpserver) == [
+        # A create carries every rendered property, the id property included.
+        ("/crm/v3/objects/contacts", {"properties": _RECORD, "idProperty": "email"}),
+        ("/crm/v3/objects/contacts", {"properties": existing, "idProperty": "email"}),
+        ("/crm/v3/objects/contacts/existing@example.com", {"properties": {"firstname": "Grace"}}),
+    ]
+    assert (result.success, result.skipped, result.failed) == (2, 0, 0)
+
+
+@pytest.mark.parametrize("write_policy", ["overwrite", "fill_empty"])
+def test_update_only_record_with_only_the_id_is_skipped_without_a_request(
+    write_policy: str,
+) -> None:
+    with (
+        patch("httpx.Client.post") as post,
+        patch("httpx.Client.patch") as patch_call,
+    ):
+        result = HubSpotDestination().load(
+            [{"hs_object_id": "12345"}],
+            _config(object_type="companies", id_property="hs_object_id"),
+            _options("update_only", write_policy=write_policy),
+        )
+
+    # Nothing to write beyond the id: skipped, but not a match-policy no-match.
+    assert (result.success, result.skipped, result.skipped_no_match, result.failed) == (0, 1, 0, 0)
+    post.assert_not_called()
+    patch_call.assert_not_called()
+
+
+def test_upsert_409_for_a_record_with_only_the_id_sends_no_empty_patch() -> None:
+    with (
+        patch("httpx.Client.post", return_value=_response(409)) as post,
+        patch("httpx.Client.patch") as patch_call,
+    ):
+        result = HubSpotDestination().load([{"email": "a@b.com"}], _config(), _options())
+
+    # The create was attempted and HubSpot reports the object exists; with no
+    # other property there is nothing left to apply, so the write is complete.
+    assert (result.success, result.skipped, result.failed) == (1, 0, 0)
+    post.assert_called_once()
+    assert post.call_args.kwargs["json"] == {
+        "properties": {"email": "a@b.com"},
+        "idProperty": "email",
+    }
+    patch_call.assert_not_called()
