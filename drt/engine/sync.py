@@ -360,6 +360,81 @@ def batch(iterable: Iterator[Any], size: int) -> Iterator[list[Any]]:
         yield chunk
 
 
+def _preflight_ai(
+    records_iter: Iterator[dict[str, Any]],
+    sync: SyncConfig,
+    ai_adapter: AiClient,
+    lookup_maps: dict[str, tuple[LookupConfig, dict[tuple[Any, ...], Any]]],
+    *,
+    ai_preview: bool,
+) -> tuple[Iterator[dict[str, Any]], int, int, list[str]]:
+    """Render and estimate the complete AI input before any generation.
+
+    AI execution is fail-closed in this phase, but keeping this as a real
+    whole-stream preflight makes the guard contract correct when generation is
+    enabled: limits are checked once against all rows that survive the
+    preparation pipeline, rather than once per extraction batch.
+    """
+    ai_config = sync.sync.ai
+    assert ai_config is not None
+
+    raw_records = list(records_iter)
+    eligible_records: list[dict[str, Any]] = []
+    for raw_batch in batch(iter(raw_records), sync.sync.batch_size):
+        record_batch = [dict(record) for record in raw_batch]
+        if sync.contract is not None and sync.contract.enforced:
+            if sync.contract.on_extra_columns == "drop":
+                assert sync.columns is not None
+                record_batch = drop_extra_columns(record_batch, sync.columns)
+        if lookup_maps:
+            record_batch, _, lookup_fatal = apply_lookups(
+                record_batch, lookup_maps, sync.sync.on_error
+            )
+            if lookup_fatal:
+                raise ValueError(
+                    "sync.ai preflight could not establish eligible rows before model spend; "
+                    "a lookup failed closed."
+                )
+            if not record_batch:
+                continue
+        record_batch, _ = apply_computed_fields(
+            record_batch, sync.sync.computed_fields, sync.sync.on_error
+        )
+        record_batch = apply_field_mappings(record_batch, sync.sync.field_mappings)
+        record_batch = apply_mask(record_batch, sync.sync.mask)
+        eligible_records.extend(record_batch)
+
+    if len(eligible_records) > ai_config.max_rows:
+        raise ValueError(
+            "sync.ai.max_rows guard tripped before model spend: "
+            f"{len(eligible_records)} eligible rows exceeds max_rows={ai_config.max_rows}."
+        )
+
+    input_tokens = 0
+    previews: list[str] = []
+    for record in eligible_records:
+        prompt = render_sandboxed_template(ai_config.prompt, record)
+        request = ai_adapter.render_request(ai_config, prompt)
+        estimate = ai_adapter.estimate_tokens(request)
+        if estimate < 0:
+            raise ValueError(
+                "sync.ai preflight could not establish a safe input-token estimate "
+                "before model spend."
+            )
+        input_tokens += estimate
+        if ai_preview:
+            previews.append(redact_prompt_preview(prompt))
+
+    if input_tokens > ai_config.max_input_tokens:
+        raise ValueError(
+            "sync.ai.max_input_tokens guard tripped before model spend: "
+            f"{input_tokens} estimated tokens exceeds "
+            f"max_input_tokens={ai_config.max_input_tokens}."
+        )
+
+    return iter(raw_records), len(eligible_records), input_tokens, previews
+
+
 class _stage_ctx:
     """Tag any exception raised within the block with ``_drt_stage = <stage>``.
 
@@ -1852,6 +1927,19 @@ def _run_sync_body(
         getattr(sync.destination, "upsert_key", None) if window_bounds is not None else None
     )
     try:
+        if ai_config is not None:
+            assert ai_adapter is not None
+            records_iter, ai_rows, ai_tokens, ai_previews = _preflight_ai(
+                records_iter,
+                sync,
+                ai_adapter,
+                lookup_maps,
+                ai_preview=ai_preview,
+            )
+            total_result.ai_rows = ai_rows
+            total_result.ai_input_tokens_estimate = ai_tokens
+            total_result.ai_prompt_previews = ai_previews
+
         for record_batch in batch(records_iter, sync.sync.batch_size):
             batch_window_cursors: list[BackfillBound | None] = [None] * len(record_batch)
             batch_pre_metadata_records: list[dict[str, Any] | None] = [None] * len(record_batch)
@@ -2052,34 +2140,8 @@ def _run_sync_body(
             # Pure transform; no observer side effects.
             record_batch = apply_mask(record_batch, sync.sync.mask)
 
-            # AI PR 1 is deliberately dry-run only. Render each eligible row
-            # after all existing preparation and masking, then stop at the
-            # configured pre-spend guards before any model call could occur.
-            if ai_config is not None:
-                assert ai_adapter is not None
-                if total_result.ai_rows + len(record_batch) > ai_config.max_rows:
-                    raise ValueError(
-                        "sync.ai.max_rows guard tripped before model spend: "
-                        f"{total_result.ai_rows + len(record_batch)} eligible rows exceeds "
-                        f"max_rows={ai_config.max_rows}."
-                    )
-                for record in record_batch:
-                    prompt = render_sandboxed_template(ai_config.prompt, record)
-                    request = ai_adapter.render_request(ai_config, prompt)
-                    estimate = ai_adapter.estimate_tokens(request)
-                    if (
-                        total_result.ai_input_tokens_estimate + estimate
-                        > ai_config.max_input_tokens
-                    ):
-                        raise ValueError(
-                            "sync.ai.max_input_tokens guard tripped before model spend: "
-                            f"{total_result.ai_input_tokens_estimate + estimate} estimated "
-                            f"tokens exceeds max_input_tokens={ai_config.max_input_tokens}."
-                        )
-                    total_result.ai_rows += 1
-                    total_result.ai_input_tokens_estimate += estimate
-                    if ai_preview:
-                        total_result.ai_prompt_previews.append(redact_prompt_preview(prompt))
+            # AI prompt rendering and guard evaluation happen in one complete
+            # preflight before this loop, so no batch can spend past a limit.
 
             # Opt-in engine metadata columns (#762). Applied last — after
             # field_mappings and mask — since column names are already

@@ -1352,6 +1352,17 @@ class SyncConfig(BaseModel):
             *(self.sync.field_mappings or {}).values(),
             *(getattr(self.destination, "upsert_key", None) or []),
         }
+        metadata_columns = self.sync.metadata_columns
+        if metadata_columns is not None:
+            declared_names.update(
+                value
+                for value in (
+                    metadata_columns.synced_at,
+                    metadata_columns.run_id,
+                    metadata_columns.sync_name,
+                )
+                if value is not None
+            )
         if "ai" in declared_names or ai.key == "ai":
             raise ValueError(
                 "sync.ai cannot be used when the row already declares the reserved 'ai' key."

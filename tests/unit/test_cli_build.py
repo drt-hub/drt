@@ -130,6 +130,30 @@ def test_build_runs_syncs_and_their_tests(project: Path, patched_runtime: dict[s
     assert payload["succeeded"] == 2
 
 
+def test_build_fails_closed_for_ai_sync(project: Path, patched_runtime: dict[str, Any]) -> None:
+    (project / "syncs" / "ai.yml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "ai",
+                "model": "SELECT 1",
+                "destination": {"type": "rest_api", "url": "https://example.com"},
+                "sync": {
+                    "ai": {
+                        "model": "claude-sonnet-test",
+                        "prompt": "classify {{ row.id }}",
+                        "output_schema": {"type": "object"},
+                    }
+                },
+            }
+        )
+    )
+
+    result = runner.invoke(app, ["build", "--select", "ai"])
+    assert result.exit_code == 1
+    assert "not executed yet" in result.output
+    assert patched_runtime["run_calls"] == []
+
+
 def test_build_wires_the_idempotency_ledger_into_run_sync(
     project: Path, patched_runtime: dict[str, Any], monkeypatch: pytest.MonkeyPatch
 ) -> None:

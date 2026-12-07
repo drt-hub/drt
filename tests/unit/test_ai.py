@@ -8,7 +8,15 @@ from typing import Any
 
 import pytest
 
-from drt.ai import AiOutcome, FakeAiClient, ensure_ai_execution_allowed
+from drt.ai import (
+    AiOutcome,
+    AiRequest,
+    AiUsage,
+    AnthropicAdapter,
+    FakeAiClient,
+    ensure_ai_execution_allowed,
+    get_ai_client,
+)
 from drt.config.credentials import BigQueryProfile
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
 from drt.destinations.base import SyncResult
@@ -48,12 +56,13 @@ class _Destination:
 
 
 def _sync(**ai: Any) -> SyncConfig:
+    batch_size = ai.pop("batch_size", 10)
     return SyncConfig.model_validate(
         {
             "name": "enrich",
             "model": "SELECT 1",
             "destination": {"type": "rest_api", "url": "https://example.invalid"},
-            "sync": {"batch_size": 10, "ai": ai},
+            "sync": {"batch_size": batch_size, "ai": ai},
         }
     )
 
@@ -75,6 +84,10 @@ def test_ai_config_is_strict_and_validates_schema() -> None:
         _sync(**_ai(unknown=True))
     with pytest.raises(ValueError, match="valid JSON Schema"):
         _sync(**_ai(output_schema={"type": "not-a-schema-type"}))
+    with pytest.raises(ValueError, match="sync.ai.prompt"):
+        _sync(**_ai(prompt="{{ row.missing "))
+    with pytest.raises(ValueError, match="must describe a JSON object"):
+        _sync(**_ai(output_schema={"type": "string"}))
 
 
 def test_ai_config_rejects_reserved_namespace_and_unstable_skip_key() -> None:
@@ -82,6 +95,22 @@ def test_ai_config_rejects_reserved_namespace_and_unstable_skip_key() -> None:
         _sync(**_ai(key="ai"))
     with pytest.raises(ValueError, match="requires a stable key"):
         _sync(**_ai(skip_unchanged=True))
+
+
+@pytest.mark.parametrize("metadata_field", ["synced_at", "run_id", "sync_name"])
+def test_ai_config_rejects_metadata_column_named_ai(metadata_field: str) -> None:
+    with pytest.raises(ValueError, match="reserved 'ai' key"):
+        SyncConfig.model_validate(
+            {
+                "name": "enrich",
+                "model": "SELECT 1",
+                "destination": {"type": "rest_api", "url": "https://example.invalid"},
+                "sync": {
+                    "metadata_columns": {metadata_field: "ai"},
+                    "ai": _ai(),
+                },
+            }
+        )
 
 
 def test_dry_run_masks_before_prompt_rendering_and_never_generates(tmp_path: Path) -> None:
@@ -119,7 +148,7 @@ def test_dry_run_masks_before_prompt_rendering_and_never_generates(tmp_path: Pat
 
 def test_ai_dry_run_guards_are_checked_before_model_spend(tmp_path: Path) -> None:
     client = FakeAiClient(estimated_tokens=10)
-    sync = _sync(**_ai(max_rows=1))
+    sync = _sync(**_ai(batch_size=1, max_rows=1))
     with pytest.raises(ValueError, match="max_rows guard"):
         run_sync(
             sync,
@@ -131,6 +160,22 @@ def test_ai_dry_run_guards_are_checked_before_model_spend(tmp_path: Path) -> Non
             ai_client=client,
         )
     assert client.generated == 0
+    assert client.requests == []
+
+    client = FakeAiClient(estimated_tokens=6)
+    sync = _sync(**_ai(batch_size=1, max_input_tokens=10))
+    with pytest.raises(ValueError, match="max_input_tokens guard"):
+        run_sync(
+            sync,
+            _Source([{"name": "a", "email": "a"}, {"name": "b", "email": "b"}]),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            dry_run=True,
+            ai_client=client,
+        )
+    assert client.generated == 0
+    assert len(client.requests) == 2
 
     client = FakeAiClient(estimated_tokens=10)
     sync = _sync(**_ai(max_input_tokens=9))
@@ -160,6 +205,41 @@ def test_real_ai_run_fails_closed_before_extraction(tmp_path: Path) -> None:
     assert source.extracted is False
 
 
+def test_anthropic_adapter_contract_and_client_factory() -> None:
+    sync = _sync(**_ai())
+    config = sync.sync.ai
+    assert config is not None
+    adapter = AnthropicAdapter()
+    request = adapter.render_request(config, "hello")
+    assert request == AiRequest(config.model, "hello", config.output_schema)
+    assert adapter.output_schema(config) == config.output_schema
+    assert adapter.estimate_tokens(AiRequest(config.model, "é", {})) == 1
+    assert adapter.classify_error(RuntimeError(), request_sent=False) == "retryable"
+    assert adapter.classify_error(RuntimeError(), request_sent=True) == "delivery_unknown"
+    adapter.report_usage(AiUsage(input_tokens=1))
+    with pytest.raises(RuntimeError, match="not executed yet"):
+        adapter.generate(request)
+    assert isinstance(get_ai_client(config), AnthropicAdapter)
+
+
+def test_ai_execution_gate_allows_non_ai_sync_and_rejects_unknown_provider() -> None:
+    ensure_ai_execution_allowed(
+        SyncConfig.model_validate(
+            {
+                "name": "plain",
+                "model": "SELECT 1",
+                "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            }
+        ),
+        dry_run=False,
+    )
+    config = _sync(**_ai()).sync.ai
+    assert config is not None
+    invalid = config.model_copy(update={"provider": "openai"})
+    with pytest.raises(ValueError, match="Unsupported AI provider"):
+        get_ai_client(invalid)
+
+
 @pytest.mark.parametrize("entrypoint", ["mcp", "serve", "plan", "apply", "retry"])
 def test_ai_execution_is_fail_closed_for_all_other_entrypoints(entrypoint: str) -> None:
     with pytest.raises(ValueError, match="not executed yet|not executable"):
@@ -171,4 +251,8 @@ def test_fake_client_exposes_provider_neutral_outcomes() -> None:
     config = _sync(**_ai()).sync.ai
     assert config is not None
     request = client.render_request(config, "x")
+    assert client.classify_error(RuntimeError(), request_sent=False) == "retryable"
+    assert client.classify_error(RuntimeError(), request_sent=True) == "delivery_unknown"
+    client.report_usage(AiUsage(input_tokens=2))
+    assert client.reported_usage == [AiUsage(input_tokens=2)]
     assert client.generate(request).kind == "refusal"

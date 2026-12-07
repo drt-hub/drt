@@ -603,6 +603,15 @@ def test_syncs(
         print_error("Selection matched no syncs (after --exclude).")
         raise typer.Exit(1)
 
+    from drt.ai import ensure_ai_execution_allowed
+
+    try:
+        for sync in syncs:
+            ensure_ai_execution_allowed(sync, dry_run=dry_run, entrypoint="test")
+    except ValueError as e:
+        print_error(str(e))
+        raise typer.Exit(1)
+
     if unit:
         _run_unit_tests(syncs, json_mode=json_mode, fail_fast=fail_fast)
         return

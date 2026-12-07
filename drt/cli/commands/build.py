@@ -84,6 +84,7 @@ def build(
     """
     from pydantic import ValidationError
 
+    from drt.ai import ensure_ai_execution_allowed
     from drt.cli._helpers import get_source, resolve_profile_name
     from drt.cli.commands.run import _run_one, _RunContext
     from drt.cli.commands.test import execute_tests_for_sync
@@ -141,6 +142,13 @@ def build(
                 )
             raise typer.Exit()
         print_error("Selection matched no syncs (after --exclude).")
+        raise typer.Exit(1)
+
+    try:
+        for sync in syncs:
+            ensure_ai_execution_allowed(sync, dry_run=dry_run, entrypoint="build")
+    except ValueError as e:
+        print_error(str(e))
         raise typer.Exit(1)
 
     from drt.config.hooks import ensure_hook_configuration

@@ -388,8 +388,6 @@ def _run_one(
         if sync.sync.ai is not None:
             entry["ai_rows"] = result.ai_rows
             entry["ai_input_tokens_estimate"] = result.ai_input_tokens_estimate
-            if result.ai_prompt_previews:
-                entry["ai_prompt_previews"] = list(result.ai_prompt_previews)
         if result.watermark_source:
             entry["watermark_source"] = result.watermark_source
         if result.cursor_value_used is not None:
@@ -576,6 +574,8 @@ def _sanitize_entry_for_artifact(entry: dict[str, object]) -> dict[str, object]:
       existing consumers, unredacted, same as always -- this only stops
       duplicating it into a file this project documents uploading to CI
       artifact storage.
+    - ``ai_prompt_previews`` are local ``--verbose`` diagnostics and are
+      removed even if a caller supplies them in an entry.
     - ``diff.delete_preview_unavailable_reason`` (a failed mirror-delete
       preview read) is replaced with a fixed placeholder rather than
       dropped or set to null -- unlike ``error``, null already means
@@ -589,7 +589,7 @@ def _sanitize_entry_for_artifact(entry: dict[str, object]) -> dict[str, object]:
       always-safe diagnostic value for the common non-queryable-destination
       path.
     """
-    sanitized = {k: v for k, v in entry.items() if k != "error"}
+    sanitized = {k: v for k, v in entry.items() if k not in {"error", "ai_prompt_previews"}}
     diff_value = sanitized.get("diff")
     if isinstance(diff_value, dict) and diff_value.get("delete_preview_unavailable_reason"):
         sanitized["diff"] = {
