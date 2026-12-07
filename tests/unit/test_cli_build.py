@@ -348,7 +348,7 @@ def test_build_validates_project_hooks_for_the_resolved_source_before_source_cre
     # Project-level phases are not executed yet, so they are rejected before
     # any source is constructed or any sync runs.
     assert "on_run_start" in result.output
-    assert "not executed yet" in result.output
+    assert "not executed yet" in " ".join(result.output.split())
     assert patched_runtime["run_calls"] == []
 
 
