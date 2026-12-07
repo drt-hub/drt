@@ -46,6 +46,7 @@ import hashlib
 import json
 import logging
 from dataclasses import dataclass
+from enum import Enum
 from typing import Any
 
 import httpx
@@ -75,6 +76,14 @@ class _CreateOutcome:
     skipped: bool = False
     update_url: str | None = None
     reconciled: bool = False
+
+
+class _WriteOutcome(Enum):
+    WRITTEN = "written"
+    # A match-policy skip: update_only found no object, or create_only found one.
+    NO_MATCH = "no_match"
+    # An update had nothing to send beyond id_property, so no request was made.
+    NOTHING_TO_UPDATE = "nothing_to_update"
 
 
 def _is_empty(value: Any) -> bool:
@@ -180,23 +189,32 @@ class HubSpotDestination:
         *,
         known_exists: bool = False,
         fill_create_race_is_error: bool = False,
-    ) -> bool:
+    ) -> _WriteOutcome:
         """Write one object without replaying an ambiguous create blindly."""
         properties = payload["properties"]
         id_value = properties.get(config.id_property)
         property_url = f"{upsert_url}/{id_value}?idProperty={config.id_property}"
+        # Every update is addressed by the id (``idProperty`` in the URL, or the
+        # object ID found by reconciliation), so its body leaves id_property out.
+        # HubSpot rejects read-only properties in an update body, and
+        # ``hs_object_id`` — the natural key for companies and deals — is
+        # read-only. A create still sends every rendered property.
+        update_properties = {
+            name: value for name, value in properties.items() if name != config.id_property
+        }
 
-        if known_exists:
-            return self._patch_object(client, property_url, headers, properties, retry_config)
-        if policy == "update_only":
-            return self._patch_object(
+        if known_exists or policy == "update_only":
+            if not update_properties:
+                return _WriteOutcome.NOTHING_TO_UPDATE
+            found = self._patch_object(
                 client,
                 property_url,
                 headers,
-                properties,
+                update_properties,
                 retry_config,
-                missing_is_skip=True,
+                missing_is_skip=not known_exists,
             )
+            return _WriteOutcome.WRITTEN if found else _WriteOutcome.NO_MATCH
 
         def create() -> _CreateOutcome:
             response = client.post(upsert_url, json=payload, headers=headers)
@@ -276,12 +294,15 @@ class HubSpotDestination:
             on_delivery_unknown=reconcile,
         )
         if outcome.skipped:
-            return False
-        if outcome.update_url is not None:
+            return _WriteOutcome.NO_MATCH
+        # After a 409 or a reconciled create the object exists. A record with
+        # nothing beyond id_property has nothing left to apply, so the create
+        # attempt completes the write and no empty PATCH is sent.
+        if outcome.update_url is not None and update_properties:
             if outcome.reconciled:
                 rate_limiter.acquire()
-            return self._patch_object(client, outcome.update_url, headers, properties, retry_config)
-        return True
+            self._patch_object(client, outcome.update_url, headers, update_properties, retry_config)
+        return _WriteOutcome.WRITTEN
 
     def load(
         self,
@@ -334,7 +355,7 @@ class HubSpotDestination:
                     payload = {"properties": properties, "idProperty": config.id_property}
 
                     try:
-                        written = self._write_object(
+                        outcome = self._write_object(
                             client,
                             upsert_url,
                             headers,
@@ -344,9 +365,11 @@ class HubSpotDestination:
                             rate_limiter,
                             retry_config,
                         )
-                        if not written:
+                        if outcome is _WriteOutcome.NO_MATCH:
                             result.skipped += 1
                             result.skipped_no_match += 1
+                        elif outcome is _WriteOutcome.NOTHING_TO_UPDATE:
+                            result.skipped += 1
                         else:
                             result.success += 1
                     except DeliveryUnknownError as e:
@@ -518,7 +541,7 @@ class HubSpotDestination:
                     rate_limiter.acquire()
 
                     try:
-                        written = self._write_object(
+                        outcome = self._write_object(
                             client,
                             upsert_url,
                             headers,
@@ -530,9 +553,11 @@ class HubSpotDestination:
                             known_exists=exists,
                             fill_create_race_is_error=bool(fill_properties),
                         )
-                        if not written:
+                        if outcome is _WriteOutcome.NO_MATCH:
                             result.skipped += 1
                             result.skipped_no_match += 1
+                        elif outcome is _WriteOutcome.NOTHING_TO_UPDATE:
+                            result.skipped += 1
                         else:
                             result.success += 1
                             written_current_by_id.setdefault(id_key, {}).update(write_properties)

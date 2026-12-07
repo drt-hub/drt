@@ -1070,6 +1070,15 @@ properties are omitted from PATCH, while
 new records are POSTed in full; a POST-409 create race is a row error that asks
 the operator to re-run, never an unfiltered PATCH.
 
+Every HubSpot update (PATCH) is addressed by `id_property` and leaves it out of
+the body, because HubSpot rejects read-only properties in an update. The
+read-only `hs_object_id` therefore works as `id_property` for existing companies
+and deals with `match_policy: update_only` (with or without `fill_empty`).
+Creates still POST every rendered property, `id_property` included. An update
+with nothing beyond `id_property` is never sent as an empty PATCH: `update_only`
+skips the row without a request, and an `upsert` POST answered with 409
+completes the write.
+
 Property names are lowercase and case-sensitive. Override names are checked once
 per object type and resolved token through the properties API when accessible,
 and validation is skipped with a warning otherwise. Duplicate IDs within one
