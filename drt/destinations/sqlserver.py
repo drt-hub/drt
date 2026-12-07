@@ -85,6 +85,7 @@ class SQLServerDestination(BaseSqlDestination):
     def __init__(self) -> None:
         super().__init__()
         self._managed_generated_columns: set[str] = set()
+        self._validated_merge_constraints: set[tuple[str, str, tuple[str, ...]]] = set()
 
     def reset_write_state(
         self,
@@ -94,6 +95,7 @@ class SQLServerDestination(BaseSqlDestination):
         super().reset_write_state(config, sync_options)
         self._replace_truncated = False
         self._managed_generated_columns.clear()
+        self._validated_merge_constraints.clear()
 
     def supported_modes(self) -> frozenset[str]:
         """SQL Server currently supports only transactional replace."""
@@ -203,6 +205,67 @@ class SQLServerDestination(BaseSqlDestination):
                     f"(duplicate at record {index})."
                 )
             seen.add(key)
+
+    @staticmethod
+    def _merge_constraint_query() -> str:
+        return (
+            "SELECT i.name, c.name "
+            "FROM sys.indexes AS i "
+            "JOIN sys.tables AS t ON t.object_id = i.object_id "
+            "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+            "JOIN sys.index_columns AS ic ON ic.object_id = i.object_id "
+            "AND ic.index_id = i.index_id AND ic.key_ordinal > 0 "
+            "JOIN sys.columns AS c ON c.object_id = i.object_id "
+            "AND c.column_id = ic.column_id "
+            "WHERE s.name = %s AND t.name = %s "
+            "AND i.is_unique = 1 "
+            "AND (i.is_primary_key = 1 OR i.is_unique_constraint = 1) "
+            "AND i.is_disabled = 0 AND i.has_filter = 0 "
+            "ORDER BY i.name, ic.key_ordinal"
+        )
+
+    def _validate_merge_upsert_constraint(
+        self,
+        cur: Any,
+        config: SQLServerDestinationConfig,
+    ) -> None:
+        """Require an exact, unfiltered primary/unique key for UPDATE-then-INSERT."""
+        assert config.upsert_key
+        schema, table = _split_table(config.table, config.schema_)
+        signature = (schema.casefold(), table.casefold(), tuple(config.upsert_key))
+        if signature in self._validated_merge_constraints:
+            return
+        try:
+            cur.execute(self._merge_constraint_query(), [schema, table])
+            rows = cur.fetchall()
+        except Exception as exc:
+            raise ValueError(
+                f"SQL Server merge cannot verify a PRIMARY KEY or UNIQUE constraint "
+                f"exactly covering destination.upsert_key {config.upsert_key} on "
+                f"{self._table_name(config)!r}."
+            ) from exc
+
+        indexes: dict[str, list[str]] = {}
+        try:
+            for row in rows:
+                indexes.setdefault(str(row[0]), []).append(str(row[1]))
+        except Exception as exc:
+            raise ValueError(
+                f"SQL Server merge could not read key metadata for {self._table_name(config)!r}; "
+                "refusing to write."
+            ) from exc
+
+        wanted = {column.casefold() for column in config.upsert_key}
+        if not any(
+            len(columns) == len(wanted) and {column.casefold() for column in columns} == wanted
+            for columns in indexes.values()
+        ):
+            raise ValueError(
+                f"SQL Server merge requires a PRIMARY KEY or UNIQUE constraint exactly "
+                f"covering destination.upsert_key {config.upsert_key} on "
+                f"{self._table_name(config)!r}; refusing to write."
+            )
+        self._validated_merge_constraints.add(signature)
 
     @staticmethod
     def _commit_or_raise_delivery_unknown(conn: Any) -> None:
@@ -323,6 +386,8 @@ class SQLServerDestination(BaseSqlDestination):
             ]
             if missing:
                 raise ValueError(f"upsert_key columns missing from the model output: {missing}")
+            if config.mode == "merge":
+                self._validate_merge_upsert_constraint(cur, config)
             self._validate_sqlserver_key_equality(cur, records, config)
         schema = self._resolve_schema(config)
         result = SyncResult()
@@ -701,6 +766,9 @@ class SQLServerDestination(BaseSqlDestination):
                 f"Destination table {self._table_name(config)!r} must have a full PRIMARY KEY "
                 f"or UNIQUE constraint exactly covering destination.upsert_key {upsert_keys}."
             )
+        self._validated_merge_constraints.add(
+            (schema.casefold(), table.casefold(), tuple(upsert_keys))
+        )
 
     @staticmethod
     def _managed_normalize_identifier(identifier: str) -> str:

@@ -27,6 +27,11 @@ are bracket-quoted and values are parameterized.
 `mode: merge` performs a transaction-scoped `UPDATE` with `UPDLOCK, HOLDLOCK`
 followed by `INSERT` only when no row was updated. `MERGE` is intentionally not
 used. Duplicate or NULL keyed records are rejected before the first write.
+The target must already have an unfiltered PRIMARY KEY or UNIQUE constraint
+whose key columns are exactly `upsert_key`; drt checks this through SQL Server
+metadata before every merge. This constraint check is mandatory even when
+`introspect_schema: false` (that setting only disables type/schema inspection),
+so merge performs this one key-metadata read before writing.
 `mode: insert` is append-only and does not imply idempotency.
 
 `sync.mode: replace` uses a transactional SQL Server delete on the first

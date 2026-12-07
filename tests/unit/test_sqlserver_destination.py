@@ -33,6 +33,7 @@ def _connection() -> tuple[MagicMock, MagicMock]:
     conn = MagicMock()
     cur = conn.cursor.return_value
     cur.rowcount = 1
+    cur.fetchall.return_value = [("pk_users", "id")]
     return conn, cur
 
 
@@ -173,12 +174,25 @@ def test_merge_updates_existing_and_inserts_missing(mock_connect: MagicMock) -> 
     assert result.success == 2
     statements = [call.args[0] for call in cur.execute.call_args_list]
     assert statements[0] == (
+        "SELECT i.name, c.name FROM sys.indexes AS i "
+        "JOIN sys.tables AS t ON t.object_id = i.object_id "
+        "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+        "JOIN sys.index_columns AS ic ON ic.object_id = i.object_id "
+        "AND ic.index_id = i.index_id AND ic.key_ordinal > 0 "
+        "JOIN sys.columns AS c ON c.object_id = i.object_id "
+        "AND c.column_id = ic.column_id "
+        "WHERE s.name = %s AND t.name = %s AND i.is_unique = 1 "
+        "AND (i.is_primary_key = 1 OR i.is_unique_constraint = 1) "
+        "AND i.is_disabled = 0 AND i.has_filter = 0 "
+        "ORDER BY i.name, ic.key_ordinal"
+    )
+    assert statements[1] == (
         "SELECT column_name, COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS "
         "WHERE table_schema = %s AND table_name = %s AND column_name IN (%s)"
     )
-    assert statements[1].startswith("UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK)")
     assert statements[2].startswith("UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK)")
-    assert statements[3].startswith("INSERT INTO [dbo].[users]")
+    assert statements[3].startswith("UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK)")
+    assert statements[4].startswith("INSERT INTO [dbo].[users]")
     conn.commit.assert_called_once()
 
 
@@ -190,6 +204,57 @@ def test_duplicate_and_null_keys_fail_before_connect(mock_connect: MagicMock) ->
     with pytest.raises(ValueError, match="unique"):
         SQLServerDestination().load([{"id": 1}, {"id": 1}], config, SyncOptions())
     mock_connect.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [[], [("uq_users_id_tenant", "id"), ("uq_users_id_tenant", "tenant_id")]],
+)
+@patch.object(SQLServerDestination, "_connect")
+def test_merge_requires_exact_unique_or_primary_key_constraint(
+    mock_connect: MagicMock, metadata: list[tuple[str, str]]
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.return_value = metadata
+    mock_connect.return_value = conn
+
+    with pytest.raises(ValueError, match="requires a PRIMARY KEY or UNIQUE constraint"):
+        SQLServerDestination().load(
+            [{"id": 1}],
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(),
+        )
+
+    assert cur.execute.call_args.args == (
+        SQLServerDestination._merge_constraint_query(),
+        ["dbo", "users"],
+    )
+    conn.commit.assert_not_called()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_merge_accepts_exact_composite_constraint_with_schema_introspection_disabled(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.return_value = [
+        ("uq_users_tenant_id", "tenant_id"),
+        ("uq_users_tenant_id", "user_id"),
+    ]
+    mock_connect.return_value = conn
+
+    result = SQLServerDestination().load(
+        [{"tenant_id": 7, "user_id": 3}],
+        _config(mode="merge", upsert_key=["tenant_id", "user_id"], introspect_schema=False),
+        SyncOptions(),
+    )
+
+    assert result.success == 1
+    assert cur.execute.call_args_list[0].args == (
+        SQLServerDestination._merge_constraint_query(),
+        ["dbo", "users"],
+    )
+    conn.commit.assert_called_once()
 
 
 @patch.object(SQLServerDestination, "_connect")
@@ -341,7 +406,7 @@ def test_case_insensitive_collation_rejects_case_and_trailing_space_duplicates(
     mock_connect: MagicMock,
 ) -> None:
     conn, cur = _connection()
-    cur.fetchall.return_value = [("id", "Latin1_General_100_CI_AS")]
+    cur.fetchall.side_effect = [[("pk_users", "id")], [("id", "Latin1_General_100_CI_AS")]]
     mock_connect.return_value = conn
 
     with pytest.raises(ValueError, match="duplicate at record 1"):
@@ -351,7 +416,7 @@ def test_case_insensitive_collation_rejects_case_and_trailing_space_duplicates(
             SyncOptions(),
         )
 
-    assert cur.execute.call_args.args == (
+    assert cur.execute.call_args_list[1].args == (
         "SELECT column_name, COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS "
         "WHERE table_schema = %s AND table_name = %s AND column_name IN (%s)",
         ["dbo", "users", "id"],
@@ -364,7 +429,7 @@ def test_case_sensitive_collation_still_ignores_trailing_spaces(
     mock_connect: MagicMock,
 ) -> None:
     conn, cur = _connection()
-    cur.fetchall.return_value = [("id", "Latin1_General_100_CS_AS")]
+    cur.fetchall.side_effect = [[("pk_users", "id")], [("id", "Latin1_General_100_CS_AS")]]
     mock_connect.return_value = conn
 
     with pytest.raises(ValueError, match="duplicate at record 1"):
@@ -383,7 +448,7 @@ def test_non_ascii_non_binary_string_keys_fail_closed(
     mock_connect: MagicMock, collation: str
 ) -> None:
     conn, cur = _connection()
-    cur.fetchall.return_value = [("id", collation)]
+    cur.fetchall.side_effect = [[("pk_users", "id")], [("id", collation)]]
     mock_connect.return_value = conn
 
     with pytest.raises(ValueError, match="non-binary collation.*non-ASCII"):
@@ -399,7 +464,7 @@ def test_non_ascii_non_binary_string_keys_fail_closed(
 @patch.object(SQLServerDestination, "_connect")
 def test_non_ascii_binary_string_keys_are_allowed(mock_connect: MagicMock) -> None:
     conn, cur = _connection()
-    cur.fetchall.return_value = [("id", "Latin1_General_100_BIN2")]
+    cur.fetchall.side_effect = [[("pk_users", "id")], [("id", "Latin1_General_100_BIN2")]]
     mock_connect.return_value = conn
 
     result = SQLServerDestination().load(
@@ -461,6 +526,7 @@ def test_merge_on_error_skip_recovers_and_commits(mock_connect: MagicMock) -> No
     assert calls > 0
     assert conn.commit.called
     assert [call.args[0] for call in cur.execute.call_args_list] == [
+        SQLServerDestination._merge_constraint_query(),
         "SELECT column_name, COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS "
         "WHERE table_schema = %s AND table_name = %s AND column_name IN (%s)",
         "SAVE TRANSACTION drt_row_sp",
