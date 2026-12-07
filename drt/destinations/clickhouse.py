@@ -110,6 +110,7 @@ class ClickHouseDestination:
         # command/query API rather than the DB-API cursor used by the SQL base.
         self._managed_table_checked = False
         self._managed_known_columns: dict[str, str] = {}
+        self._managed_known_destination_types: dict[str, str] = {}
         self._managed_required_columns: set[str] = set()
         self._managed_allowed_columns: set[str] | None = None
         self._managed_dry_run_created = False
@@ -168,8 +169,17 @@ class ClickHouseDestination:
 
         if self._managed_table_checked:
             self._managed_validate_required_columns(records, config.table)
+            self._managed_reconstruct_encoded_columns(
+                records,
+                self._managed_destination_columns(),
+                sync_options._source_column_types,
+                config.table,
+            )
+            self._managed_validate_values_against_destination_types(
+                records, self._managed_known_destination_types, config.table
+            )
             if not unseen:
-                return TablePreparation(self._managed_filter_columns(records, config.table))
+                return TablePreparation(self._managed_records_for_write(records, config.table))
 
         table_q = self._quote_ident(config.table)
         client = self._connect(config)
@@ -198,9 +208,23 @@ class ClickHouseDestination:
                             )
                         )
                 self._managed_known_columns.update(normalized_batch)
+                if config.on_schema_change != "ignore":
+                    self._managed_known_destination_types.update(
+                        {
+                            column: self._managed_clickhouse_type(
+                                column, sync_options._source_column_types.get(column), records
+                            )
+                            for column in unseen
+                        }
+                    )
+                self._managed_validate_values_against_destination_types(
+                    records, self._managed_known_destination_types, config.table
+                )
                 self._managed_table_checked = True
                 return TablePreparation(
-                    self._managed_filter_columns(records, config.table), ddl=ddl, warnings=warnings
+                    self._managed_records_for_write(records, config.table),
+                    ddl=ddl,
+                    warnings=warnings,
                 )
 
             if not exists:
@@ -228,8 +252,23 @@ class ClickHouseDestination:
                     self._managed_required_columns = set(active_upsert_keys)
                     self._managed_validate_required_columns(records, config.table)
                     self._managed_known_columns.update(normalized_batch)
+                    self._managed_known_destination_types.update(
+                        {
+                            column: self._managed_clickhouse_type(
+                                column, sync_options._source_column_types.get(column), records
+                            )
+                            for column in normalized_batch
+                        }
+                    )
+                    self._managed_validate_values_against_destination_types(
+                        records, self._managed_known_destination_types, config.table
+                    )
                     self._managed_table_checked = True
-                    return TablePreparation(records, ddl=ddl, warnings=warnings)
+                    return TablePreparation(
+                        self._managed_records_for_write(records, config.table),
+                        ddl=ddl,
+                        warnings=warnings,
+                    )
 
                 self._execute_managed_ddl(client, statement, "CREATE", config.table)
                 sync_options._executed_ddl.append(statement)
@@ -241,6 +280,9 @@ class ClickHouseDestination:
                     f"Destination table {config.table!r} is still unavailable after CREATE."
                 )
             by_name = {column.name: column for column in destination_columns}
+            self._managed_known_destination_types = {
+                column.name: column.data_type for column in destination_columns
+            }
             self._managed_required_columns = {
                 column.name
                 for column in destination_columns
@@ -299,6 +341,9 @@ class ClickHouseDestination:
                     f"{incompatible} in {config.table!r}. Migrate the table or cast/rename the "
                     "model output; drt never retypes destination columns."
                 )
+            self._managed_validate_values_against_destination_types(
+                records, self._managed_known_destination_types, config.table
+            )
 
             new_columns = [column for column in source_columns if column not in by_name]
             sync_options._managed_new_columns.update(new_columns)
@@ -333,9 +378,19 @@ class ClickHouseDestination:
                             sync_options._executed_ddl.append(shadow_statement)
 
             self._managed_known_columns.update(normalized_batch)
+            self._managed_known_destination_types.update(
+                {
+                    column: self._managed_clickhouse_type(
+                        column, sync_options._source_column_types.get(column), records
+                    )
+                    for column in new_columns
+                }
+            )
             self._managed_table_checked = True
             return TablePreparation(
-                self._managed_filter_columns(records, config.table), ddl=ddl, warnings=warnings
+                self._managed_records_for_write(records, config.table),
+                ddl=ddl,
+                warnings=warnings,
             )
         finally:
             client.close()
@@ -391,6 +446,18 @@ class ClickHouseDestination:
                 "on_schema_change='ignore' would discard every source row."
             )
         return filtered
+
+    def _managed_records_for_write(
+        self, records: list[dict[str, Any]], table: str
+    ) -> list[dict[str, Any]]:
+        """Return the exact values that the managed insert path will send."""
+        return self._managed_encode_json_columns(self._managed_filter_columns(records, table))
+
+    def _managed_destination_columns(self) -> dict[str, _ClickHouseTableColumn]:
+        return {
+            column: _ClickHouseTableColumn(column, data_type, True, False)
+            for column, data_type in self._managed_known_destination_types.items()
+        }
 
     def _managed_validate_required_columns(self, records: list[dict[str, Any]], table: str) -> None:
         if not self._managed_required_columns:
@@ -522,6 +589,70 @@ class ClickHouseDestination:
             }
             for record in records
         ]
+
+    def _managed_validate_values_against_destination_types(
+        self,
+        records: list[dict[str, Any]],
+        destination_types: dict[str, str],
+        table: str,
+    ) -> None:
+        """Validate every batch against the types already present in ClickHouse."""
+        for column, data_type in destination_types.items():
+            values = [record[column] for record in records if column in record]
+            if not values:
+                continue
+            family = self._managed_type_family(data_type)
+            if family == "integer":
+                invalid_types = [
+                    value
+                    for value in values
+                    if value is not None and (not isinstance(value, int) or isinstance(value, bool))
+                ]
+                if invalid_types:
+                    raise ValueError(
+                        f"Values for ClickHouse column {column!r} in {table!r} must be integers "
+                        f"for destination type {data_type}; refusing the batch before INSERT."
+                    )
+                self._managed_validate_integer_values(column, data_type, values)
+            elif family == "bool" and any(
+                not isinstance(value, bool) for value in values if value is not None
+            ):
+                raise ValueError(
+                    f"Values for ClickHouse column {column!r} in {table!r} must be booleans "
+                    f"for destination type {data_type}; refusing the batch before INSERT."
+                )
+            elif family == "float" and any(
+                not isinstance(value, (int, float, Decimal)) or isinstance(value, bool)
+                for value in values
+                if value is not None
+            ):
+                raise ValueError(
+                    f"Values for ClickHouse column {column!r} in {table!r} must be numeric "
+                    f"for destination type {data_type}; refusing the batch before INSERT."
+                )
+            elif family == "decimal" and any(
+                not isinstance(value, (int, float, Decimal)) or isinstance(value, bool)
+                for value in values
+                if value is not None
+            ):
+                raise ValueError(
+                    f"Values for ClickHouse column {column!r} in {table!r} must be numeric "
+                    f"for destination type {data_type}; refusing the batch before INSERT."
+                )
+            elif family == "datetime" and any(
+                not isinstance(value, (datetime, str)) for value in values if value is not None
+            ):
+                raise ValueError(
+                    f"Values for ClickHouse column {column!r} in {table!r} must be datetimes "
+                    f"for destination type {data_type}; refusing the batch before INSERT."
+                )
+            elif family == "date" and any(
+                not isinstance(value, (date, str)) for value in values if value is not None
+            ):
+                raise ValueError(
+                    f"Values for ClickHouse column {column!r} in {table!r} must be dates "
+                    f"for destination type {data_type}; refusing the batch before INSERT."
+                )
 
     @staticmethod
     def _managed_numeric_text(value: Any) -> Any:
@@ -719,7 +850,7 @@ class ClickHouseDestination:
 
     @staticmethod
     def _managed_integer_bounds(data_type: str) -> tuple[int, int] | None:
-        normalized = data_type.strip().lower()
+        normalized, _ = ClickHouseDestination._managed_unwrap_type(data_type)
         if normalized.startswith("uint") and normalized[4:].isdigit():
             width = int(normalized[4:])
             return 0, 2**width - 1
@@ -884,7 +1015,7 @@ class ClickHouseDestination:
             elif any(isinstance(record.get(column), (dict, list)) for record in records):
                 self._managed_json_columns.add(column)
             elif data_type == "String" and any(
-                isinstance(record.get(column), Decimal) for record in records
+                isinstance(record.get(column), (bool, int, float, Decimal)) for record in records
             ):
                 self._managed_decimal_string_columns.add(column)
             nullability = "" if column in keys or column == config.version_column else "Nullable"
@@ -927,7 +1058,7 @@ class ClickHouseDestination:
         elif any(isinstance(record.get(column), (dict, list)) for record in records):
             self._managed_json_columns.add(column)
         elif data_type == "String" and any(
-            isinstance(record.get(column), Decimal) for record in records
+            isinstance(record.get(column), (bool, int, float, Decimal)) for record in records
         ):
             self._managed_decimal_string_columns.add(column)
         return (
@@ -950,6 +1081,7 @@ class ClickHouseDestination:
         del config, sync_options
         self._managed_table_checked = False
         self._managed_known_columns = {}
+        self._managed_known_destination_types = {}
         self._managed_required_columns = set()
         self._managed_allowed_columns = None
         self._managed_dry_run_created = False

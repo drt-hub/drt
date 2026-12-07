@@ -24,6 +24,7 @@ from drt.config.sync_options import (
 )
 from drt.destinations.base import TablePreparation
 from drt.destinations.clickhouse import ClickHouseDestination
+from drt.engine.diff import compute_diff
 
 
 def _config(**overrides: Any) -> ClickHouseDestinationConfig:
@@ -220,6 +221,97 @@ def test_version_column_is_validated_on_every_managed_batch(
 
 
 @pytest.mark.parametrize(
+    ("second_value", "message"),
+    [(256, "UInt8 range"), ("not an integer", "must be integers")],
+)
+def test_real_managed_load_validates_known_integer_types_on_every_batch(
+    second_value: Any, message: str
+) -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result([("id", "UInt8", "", "", "", "")]),
+    ]
+    config = _config(manage_table=True, upsert_key=["id"])
+    options = SyncOptions()
+    options._source_column_types = {"id": "integer"}
+
+    with patch.object(destination, "_connect", return_value=client):
+        destination.load([{"id": 1}], config, options)
+        with pytest.raises(ValueError, match=message):
+            destination.load([{"id": second_value}], config, options)
+
+    assert client.insert.call_count == 1
+    assert client.insert.call_args.args[1] == [[1]]
+
+
+def test_real_managed_load_validates_known_version_type_on_every_batch() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result(
+            [
+                ("id", "UInt8", "", "", "", ""),
+                ("version", "UInt8", "", "", "", ""),
+            ]
+        ),
+    ]
+    config = _config(manage_table=True, version_column="version")
+    options = SyncOptions()
+    options._source_column_types = {"id": "integer", "version": "integer"}
+
+    with patch.object(destination, "_connect", return_value=client):
+        destination.load([{"id": 1, "version": 1}], config, options)
+        with pytest.raises(ValueError, match="UInt8 range"):
+            destination.load([{"id": 1, "version": 256}], config, options)
+
+    assert client.insert.call_count == 1
+
+
+def test_managed_preparation_encodes_values_for_dry_run_and_plan_diffs() -> None:
+    destination = ClickHouseDestination()
+    prepare_client = MagicMock()
+    prepare_client.query.side_effect = [
+        _result([(1,)]),
+        _result(
+            [
+                ("id", "Int64", "", "", "", ""),
+                ("amount", "String", "", "", "", ""),
+                ("payload", "String", "", "", "", ""),
+            ]
+        ),
+    ]
+    config = _config(manage_table=True)
+    options = SyncOptions()
+    options._source_column_types = {"id": "integer", "amount": "numeric", "payload": "json"}
+
+    with patch.object(destination, "_connect", return_value=prepare_client):
+        preparation = destination.prepare_table(
+            [{"id": 1, "amount": Decimal("1.20"), "payload": {"ok": True}}],
+            config,
+            options,
+            dry_run=True,
+        )
+
+    expected = [{"id": 1, "amount": "1.20", "payload": '{"ok": true}'}]
+    assert preparation.records == expected
+
+    diff_client = MagicMock()
+    diff_result = SimpleNamespace(
+        column_names=("id", "amount", "payload"),
+        result_rows=[(1, "1.20", '{"ok": true}')],
+    )
+    diff_client.query.return_value = diff_result
+    with patch.object(ClickHouseDestination, "_connect", return_value=diff_client):
+        diff = compute_diff(preparation.records, config, options)
+
+    assert diff.added == []
+    assert diff.updated == []
+
+
+@pytest.mark.parametrize(
     "destination_type",
     ["Enum8('new' = 1)", "Array(String)", "Map(String, String)", "Tuple(String, UInt8)"],
 )
@@ -280,7 +372,7 @@ def test_existing_json_string_column_is_reconstructed_for_a_fresh_destination() 
             dry_run=False,
         )
 
-    assert preparation.records == [{"id": 1, "payload": {"ok": True}}]
+    assert preparation.records == [{"id": 1, "payload": '{"ok": true}'}]
     assert destination._managed_encode_json_columns(preparation.records) == [
         {"id": 1, "payload": '{"ok": true}'}
     ]
