@@ -190,21 +190,29 @@ class BigQuerySource:
                     )
                     job.result(timeout=statement.timeout_seconds)
                 except TimeoutError:
+                    cancellation_failed = False
                     if job is not None:
                         try:
-                            job.cancel()
+                            cancellation_failed = not bool(job.cancel())
                         except Exception:
-                            pass
+                            cancellation_failed = True
                     outcome = HookStatementOutcome(
                         phase,
                         index,
                         "timeout",
                         round(time.perf_counter() - started, 3),
-                        "hook_timed_out",
+                        "timeout_cancellation_failed" if cancellation_failed else "hook_timed_out",
                     )
                     outcomes.append(outcome)
                     raise SqlHookExecutionError(outcome) from None
-                except BaseException as exc:
+                except (KeyboardInterrupt, SystemExit):
+                    if job is not None:
+                        try:
+                            job.cancel()
+                        except Exception:
+                            pass
+                    raise
+                except Exception as exc:
                     outcome = HookStatementOutcome(
                         phase,
                         index,
@@ -222,7 +230,9 @@ class BigQuerySource:
             return outcomes
         except SqlHookExecutionError:
             raise
-        except BaseException as exc:
+        except (KeyboardInterrupt, SystemExit):
+            raise
+        except Exception as exc:
             outcome = HookStatementOutcome(
                 phase,
                 len(outcomes) + 1,

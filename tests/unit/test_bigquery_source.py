@@ -182,8 +182,28 @@ class TestSqlHookSource:
             )
 
         assert raised.value.outcome.status == "timeout"
-        assert raised.value.outcome.error_code == "hook_timed_out"
+        assert raised.value.outcome.error_code == "timeout_cancellation_failed"
         assert "secret_password" not in str(raised.value)
+        job.cancel.assert_called_once_with()
+        client.close.assert_called_once_with()
+
+    @pytest.mark.parametrize("signal", [KeyboardInterrupt, SystemExit])
+    def test_hook_signal_cancels_active_job_and_reraises(
+        self, mocked_bigquery: Any, signal: type[BaseException]
+    ) -> None:
+        client = mocked_bigquery([])
+        job = client.query.return_value
+        job.result.side_effect = signal()
+        job.cancel.return_value = True
+
+        with pytest.raises(signal):
+            BigQuerySource().execute_hook(
+                [HookExecutionStatement("SELECT 1", 1.0)],
+                _config(),
+                {"phase": "pre_extract"},
+                None,
+            )
+
         job.cancel.assert_called_once_with()
         client.close.assert_called_once_with()
 

@@ -217,7 +217,7 @@ def test_eight_remote_sources_apply_tags_and_statement_timeout(
     else:
         assert "hook_phase=pre_extract" in cursor.calls[-1][0]
         if kind == "sqlserver":
-            assert connection.timeout == 7.0
+            assert cursor.calls[-2][0] == "SET LOCK_TIMEOUT 7000"
         elif kind in {"databricks", "snowflake"}:
             assert native_tag_calls[0]["query_tags"]["hook_phase"] == "pre_extract"
 
@@ -621,6 +621,51 @@ def test_execute_hook_statements_reraises_process_cancellation_and_closes(
             close=lambda conn: conn.close(),
         )
     assert connection.closed is True
+
+
+def test_snowflake_hooks_use_execute_timeout_without_cursor_cancel(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Cursor:
+        def __init__(self) -> None:
+            self.calls: list[tuple[str, dict[str, Any]]] = []
+
+        def execute(self, sql: str, **kwargs: Any) -> None:
+            self.calls.append((sql, kwargs))
+
+        def close(self) -> None:
+            pass
+
+    class Connection:
+        def __init__(self, cursor: Cursor) -> None:
+            self.cursor_value = cursor
+
+        def cursor(self) -> Cursor:
+            return self.cursor_value
+
+        def commit(self) -> None:
+            pass
+
+        def rollback(self) -> None:
+            pass
+
+        def close(self) -> None:
+            pass
+
+    cursor = Cursor()
+    connection = Connection(cursor)
+    source = SnowflakeSource()
+    profile = SnowflakeProfile(type="snowflake", account="a", user="u")
+    monkeypatch.setattr(source, "_connect", lambda _profile, **_kwargs: connection)
+
+    source.execute_hook(
+        [HookExecutionStatement("SELECT 1", 7.0)],
+        profile,
+        {"phase": "pre_extract"},
+        None,
+    )
+
+    assert cursor.calls == [("SELECT 1", {"timeout": 7.0})]
 
 
 def test_execute_hook_statements_driver_failure_reports_only_safe_code() -> None:

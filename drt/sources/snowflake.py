@@ -273,7 +273,6 @@ class SnowflakeSource:
             close=close,
             commit=lambda conn: conn.commit(),
             rollback=lambda conn: conn.rollback(),
-            cancel=lambda _conn: holder["cursor"].cancel(),
         )
 
     def _connect(

@@ -154,10 +154,17 @@ class SQLServerSource:
     ) -> list[HookStatementOutcome]:
         assert isinstance(profile, SQLServerProfile)
 
-        def configure_timeout(conn: Any, _cur: Any, timeout: float) -> None:
-            # pymssql exposes the DB-Library command timeout on the live
-            # connection.  This is a driver timeout, not a waiting thread.
-            conn.timeout = timeout
+        def configure_timeout(_conn: Any, cur: Any, timeout: float) -> None:
+            # pymssql has no supported per-connection timeout attribute.  Use
+            # SQL Server's integer-millisecond lock timeout and let the shared
+            # watchdog close the connection for non-lock waits as well.
+            cur.execute(f"SET LOCK_TIMEOUT {int(timeout * 1000)}")
+
+        def cancel(conn: Any) -> None:
+            # pymssql exposes neither cursor.cancel() nor a mutable connection
+            # timeout.  Closing the active connection is the supported escape
+            # hatch when the watchdog fires.
+            conn.close()
 
         return dbapi_hook_executor(
             statements,
@@ -166,6 +173,7 @@ class SQLServerSource:
             connect=lambda: self._connect(profile),
             cursor=lambda conn: conn.cursor(),
             configure_timeout=configure_timeout,
+            cancel=cancel,
         )
 
     def _connect(self, config: SQLServerProfile) -> Any:
