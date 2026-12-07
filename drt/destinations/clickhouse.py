@@ -169,7 +169,7 @@ class ClickHouseDestination:
         if self._managed_table_checked:
             self._managed_validate_required_columns(records, config.table)
             if not unseen:
-                return TablePreparation(self._managed_filter_columns(records))
+                return TablePreparation(self._managed_filter_columns(records, config.table))
 
         table_q = self._quote_ident(config.table)
         client = self._connect(config)
@@ -200,7 +200,7 @@ class ClickHouseDestination:
                 self._managed_known_columns.update(normalized_batch)
                 self._managed_table_checked = True
                 return TablePreparation(
-                    self._managed_filter_columns(records), ddl=ddl, warnings=warnings
+                    self._managed_filter_columns(records, config.table), ddl=ddl, warnings=warnings
                 )
 
             if not exists:
@@ -335,7 +335,7 @@ class ClickHouseDestination:
             self._managed_known_columns.update(normalized_batch)
             self._managed_table_checked = True
             return TablePreparation(
-                self._managed_filter_columns(records), ddl=ddl, warnings=warnings
+                self._managed_filter_columns(records, config.table), ddl=ddl, warnings=warnings
             )
         finally:
             client.close()
@@ -375,13 +375,22 @@ class ClickHouseDestination:
             "only columns already shared with the table will be loaded."
         )
 
-    def _managed_filter_columns(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    def _managed_filter_columns(
+        self, records: list[dict[str, Any]], table: str
+    ) -> list[dict[str, Any]]:
         if self._managed_allowed_columns is None:
             return records
         allowed = self._managed_allowed_columns
-        return [
+        filtered = [
             {key: value for key, value in record.items() if key in allowed} for record in records
         ]
+        filtered = [record for record in filtered if record]
+        if records and not filtered:
+            raise ValueError(
+                f"Destination table {table!r} has no columns shared with the source batch; "
+                "on_schema_change='ignore' would discard every source row."
+            )
+        return filtered
 
     def _managed_validate_required_columns(self, records: list[dict[str, Any]], table: str) -> None:
         if not self._managed_required_columns:
@@ -971,7 +980,10 @@ class ClickHouseDestination:
         for warning in preparation.warnings:
             logging.getLogger(__name__).warning(warning)
         if not records:
-            return SyncResult(ddl=preparation.ddl)
+            raise ValueError(
+                f"Destination table {config.table!r} has no columns shared with the source "
+                "batch; on_schema_change='ignore' would discard every source row."
+            )
 
         client = self._connect(config)
         result = SyncResult()

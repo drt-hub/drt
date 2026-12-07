@@ -455,6 +455,60 @@ def test_ignore_filters_new_columns_from_the_insert_batch() -> None:
     assert preparation.warnings and "note" in preparation.warnings[0]
 
 
+def test_ignore_drops_empty_records_and_fails_an_all_new_later_batch() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result([("id", "Nullable(Int64)", "", "", "", "")]),
+    ]
+    config = _config(manage_table=True, on_schema_change="ignore", upsert_key=None)
+    options = SyncOptions()
+    options._source_column_types = {"id": "integer"}
+
+    with patch.object(destination, "_connect", return_value=client):
+        result = destination.load(
+            [{"id": 1}, {"note": "ignored"}],
+            config,
+            options,
+        )
+        with pytest.raises(ValueError, match="no columns shared.*discard every source row"):
+            destination.load([{"note": "ignored again"}], config, options)
+
+    assert result.success == 1
+    assert client.insert.call_count == 1
+    assert client.insert.call_args.args[1] == [[1]]
+    assert client.insert.call_args.kwargs["column_names"] == ["id"]
+    assert [call.args[0] for call in client.query.call_args_list] == [
+        "EXISTS TABLE `analytics`.`scores`",
+        "DESCRIBE TABLE `analytics`.`scores`",
+    ]
+
+
+def test_ignore_fails_dry_run_when_existing_table_shares_no_source_columns() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result([("id", "Nullable(Int64)", "", "", "", "")]),
+    ]
+
+    with patch.object(destination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="no columns shared.*discard every source row"):
+            destination.prepare_table(
+                [{"note": "ignored"}],
+                _config(manage_table=False, on_schema_change="ignore", upsert_key=None),
+                SyncOptions(),
+                dry_run=True,
+            )
+
+    assert [call.args[0] for call in client.query.call_args_list] == [
+        "EXISTS TABLE `analytics`.`scores`",
+        "DESCRIBE TABLE `analytics`.`scores`",
+    ]
+    client.command.assert_not_called()
+
+
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
@@ -965,17 +1019,16 @@ def test_signature_partition_and_empty_managed_load_are_safe() -> None:
     connect.assert_not_called()
 
 
-def test_managed_load_returns_ddl_when_ignore_filters_every_new_column() -> None:
+def test_managed_load_rejects_an_empty_prepared_batch() -> None:
     destination = ClickHouseDestination()
     preparation = TablePreparation([], ddl=["ALTER TABLE `scores` ADD COLUMN x String"])
     with patch.object(destination, "prepare_table", return_value=preparation):
-        result = destination.load(
-            [{"note": "ignored"}],
-            _config(manage_table=False, on_schema_change="ignore", upsert_key=None),
-            SyncOptions(),
-        )
-    assert result.success == 0
-    assert result.ddl == preparation.ddl
+        with pytest.raises(ValueError, match="no columns shared.*discard every source row"):
+            destination.load(
+                [{"note": "ignored"}],
+                _config(manage_table=False, on_schema_change="ignore", upsert_key=None),
+                SyncOptions(),
+            )
 
 
 def test_query_helpers_close_clients_and_return_empty_count_as_zero() -> None:
