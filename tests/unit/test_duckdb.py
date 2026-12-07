@@ -174,7 +174,19 @@ def test_execute_hook_reports_optional_dependency_error(monkeypatch: pytest.Monk
     with pytest.raises(ImportError, match=r"drt-core\[duckdb\]"):
         DuckDBSource().execute_hook(
             [HookExecutionStatement("SELECT 1", 1.0)],
-            DuckDBProfile(type="duckdb"),
+            DuckDBProfile(type="duckdb", database="hooks.duckdb"),
+            {"phase": "pre_extract"},
+            None,
+        )
+
+
+def test_execute_hook_rejects_in_memory_profile() -> None:
+    from drt.sources.base import HookExecutionStatement
+
+    with pytest.raises(ValueError, match=r"file-backed.*:memory:"):
+        DuckDBSource().execute_hook(
+            [HookExecutionStatement("SELECT 1", 1.0)],
+            DuckDBProfile(type="duckdb", database=":memory:"),
             {"phase": "pre_extract"},
             None,
         )

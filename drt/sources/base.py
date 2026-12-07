@@ -57,6 +57,10 @@ class SqlHookExecutionError(RuntimeError):
             detail = (
                 "timeout; cancellation failed, the statement may still be running on the server"
             )
+        elif self.outcome.error_code == "timeout_cancellation_unconfirmed":
+            detail = (
+                "timeout; cancellation was requested but its terminal state could not be verified"
+            )
         else:
             detail = self.outcome.error_code or self.outcome.status
         super().__init__(

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -595,6 +596,62 @@ def test_execute_hook_statements_stale_timer_cannot_cancel_later_statement(
     assert cancel_calls == []
 
 
+def test_execute_hook_statements_bounds_a_stuck_cancellation_callback(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    callback_started = threading.Event()
+    release_callback = threading.Event()
+    callback_thread: threading.Thread | None = None
+
+    class AsyncTimer:
+        def __init__(self, _seconds: float, callback: Any) -> None:
+            nonlocal callback_thread
+            callback_thread = threading.Thread(target=callback)
+
+        def start(self) -> None:
+            assert callback_thread is not None
+            callback_thread.start()
+
+        def cancel(self) -> None:
+            pass
+
+    monkeypatch.setattr("drt.sources.hooks.threading.Timer", AsyncTimer)
+
+    class Connection:
+        closed = False
+
+        def close(self) -> None:
+            self.closed = True
+
+    connection = Connection()
+
+    def cancel(_connection: object) -> None:
+        callback_started.set()
+        release_callback.wait(timeout=1.0)
+
+    def execute(_connection: object, _sql: str, _timeout: float) -> None:
+        assert callback_started.wait(timeout=1.0)
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        execute_hook_statements(
+            [HookExecutionStatement("SELECT 1", 1.0)],
+            {"phase": "pre_extract"},
+            None,
+            connect=lambda: connection,
+            execute=execute,
+            close=lambda conn: conn.close(),
+            cancel=cancel,
+            cancellation_wait_seconds=0.01,
+        )
+
+    assert raised.value.outcome.error_code == "timeout_cancellation_failed"
+    assert connection.closed is True
+    release_callback.set()
+    assert callback_thread is not None
+    callback_thread.join(timeout=1.0)
+    assert not callback_thread.is_alive()
+
+
 @pytest.mark.parametrize("signal", [KeyboardInterrupt, SystemExit])
 def test_execute_hook_statements_reraises_process_cancellation_and_closes(
     signal: type[BaseException],
@@ -984,7 +1041,13 @@ def test_mysql_hook_timeout_kills_query_over_a_second_connection(
     killer = Connection()
     source = MySQLSource()
     connections = iter([primary, killer])
-    monkeypatch.setattr(source, "_connect", lambda _profile: next(connections))
+    connect_calls: list[dict[str, Any]] = []
+
+    def connect(_profile: Any, **kwargs: Any) -> Connection:
+        connect_calls.append(kwargs)
+        return next(connections)
+
+    monkeypatch.setattr(source, "_connect", connect)
 
     class ImmediateTimer:
         def __init__(self, _seconds: float, callback: Any) -> None:
@@ -1009,6 +1072,10 @@ def test_mysql_hook_timeout_kills_query_over_a_second_connection(
     assert killer.cursor_value.calls[0] == "KILL QUERY 123"
     assert primary.closed is True
     assert killer.closed is True
+    assert connect_calls == [
+        {},
+        {"connect_timeout": 5.0, "read_timeout": 5.0, "write_timeout": 5.0},
+    ]
 
 
 @pytest.mark.parametrize("killer_failure", ["connect", "query"])
@@ -1046,7 +1113,7 @@ def test_mysql_hook_timeout_reports_failed_cancellation_and_closes_primary(
     killer = Connection(deny_kill=killer_failure == "query")
     source = MySQLSource()
     connections = iter([primary] if killer_failure == "connect" else [primary, killer])
-    monkeypatch.setattr(source, "_connect", lambda _profile: next(connections))
+    monkeypatch.setattr(source, "_connect", lambda _profile, **_kwargs: next(connections))
 
     class ImmediateTimer:
         def __init__(self, _seconds: float, callback: Any) -> None:

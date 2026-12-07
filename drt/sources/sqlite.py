@@ -75,6 +75,11 @@ class SQLiteSource:
     ) -> list[HookStatementOutcome]:
         if not isinstance(profile, SQLiteProfile):
             raise TypeError("Expected SQLiteProfile")
+        if profile.database == ":memory:":
+            raise ValueError(
+                "SQLite source hooks require a file-backed database; ':memory:' uses "
+                "separate databases for the hook and extraction connections"
+            )
 
         def execute(connection: sqlite3.Connection, sql: str, timeout: float) -> None:
             deadline = time.monotonic() + timeout

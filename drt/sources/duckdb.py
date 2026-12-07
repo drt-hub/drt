@@ -87,6 +87,11 @@ class DuckDBSource:
         query_tags: dict[str, str] | None,
     ) -> list[HookStatementOutcome]:
         assert isinstance(profile, DuckDBProfile)
+        if profile.database == ":memory:":
+            raise ValueError(
+                "DuckDB source hooks require a file-backed database; ':memory:' uses "
+                "separate databases for the hook and extraction connections"
+            )
         try:
             import duckdb
         except ImportError as e:

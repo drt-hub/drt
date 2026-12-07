@@ -30,6 +30,8 @@ from drt.sources.base import (
 from drt.sources.hooks import hook_sql, safe_error_code
 
 _SNAPSHOT_TOKEN_LABEL = "drt_snapshot_run"
+_CANCELLATION_DEADLINE_SECONDS = 5.0
+_CANCELLATION_POLL_SECONDS = 0.1
 _PROJECT_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 _DATASET_OR_TABLE_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
@@ -71,6 +73,41 @@ def _quote_column(identifier: str) -> str:
 
 def _column_ref(alias: str, column: str) -> str:
     return f"{alias}.{_quote_column(column)}"
+
+
+def _confirm_job_cancellation(job: Any) -> bool:
+    """Wait briefly until BigQuery reports a cancelled job as terminal.
+
+    ``QueryJob.cancel()`` only confirms that the cancellation request was
+    accepted by the API.  The follow-up state reads use the remaining
+    deadline as their HTTP timeout, so a broken control plane cannot leave
+    the hook worker waiting forever.
+    """
+    deadline = time.monotonic() + _CANCELLATION_DEADLINE_SECONDS
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        try:
+            if bool(job.done(reload=False, timeout=remaining)):
+                return True
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            job.reload(timeout=remaining)
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if bool(job.done(reload=False, timeout=remaining)):
+                return True
+        except Exception:
+            # A state-read failure leaves the cancellation outcome unknown.
+            # Continue until the bounded deadline in case the next poll works.
+            pass
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return False
+        time.sleep(min(_CANCELLATION_POLL_SECONDS, remaining))
 
 
 def _key_join_condition(key_columns: list[str], left: str, right: str) -> str:
@@ -191,9 +228,13 @@ class BigQuerySource:
                     job.result(timeout=statement.timeout_seconds)
                 except TimeoutError:
                     cancellation_failed = False
+                    cancellation_unconfirmed = False
                     if job is not None:
                         try:
-                            cancellation_failed = not bool(job.cancel())
+                            cancellation_requested = bool(job.cancel())
+                            cancellation_failed = not cancellation_requested
+                            if cancellation_requested and not _confirm_job_cancellation(job):
+                                cancellation_unconfirmed = True
                         except Exception:
                             cancellation_failed = True
                     outcome = HookStatementOutcome(
@@ -201,7 +242,11 @@ class BigQuerySource:
                         index,
                         "timeout",
                         round(time.perf_counter() - started, 3),
-                        "timeout_cancellation_failed" if cancellation_failed else "hook_timed_out",
+                        "timeout_cancellation_failed"
+                        if cancellation_failed
+                        else "timeout_cancellation_unconfirmed"
+                        if cancellation_unconfirmed
+                        else "hook_timed_out",
                     )
                     outcomes.append(outcome)
                     raise SqlHookExecutionError(outcome) from None

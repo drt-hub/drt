@@ -39,6 +39,7 @@ _MYSQL_TRANSIENT_ERRNOS = frozenset(
         2055,  # CR_SERVER_LOST_EXTENDED
     }
 )
+_KILL_CONNECTION_TIMEOUT_SECONDS = 5.0
 
 
 class MySQLSource:
@@ -201,7 +202,12 @@ class MySQLSource:
             killer_cursor = None
             try:
                 connection_id = int(conn.thread_id())
-                killer = self._connect(profile)
+                killer = self._connect(
+                    profile,
+                    connect_timeout=_KILL_CONNECTION_TIMEOUT_SECONDS,
+                    read_timeout=_KILL_CONNECTION_TIMEOUT_SECONDS,
+                    write_timeout=_KILL_CONNECTION_TIMEOUT_SECONDS,
+                )
                 killer_cursor = killer.cursor()
                 killer_cursor.execute(f"KILL QUERY {connection_id}")
             except Exception:
@@ -230,20 +236,35 @@ class MySQLSource:
             cursor=lambda conn: conn.cursor(),
             configure_timeout=configure_timeout,
             cancel=cancel,
+            cancellation_wait_seconds=_KILL_CONNECTION_TIMEOUT_SECONDS,
         )
 
-    def _connect(self, config: MySQLProfile) -> Any:
+    def _connect(
+        self,
+        config: MySQLProfile,
+        *,
+        connect_timeout: float | None = None,
+        read_timeout: float | None = None,
+        write_timeout: float | None = None,
+    ) -> Any:
         try:
             import pymysql
         except ImportError as e:
             raise ImportError("MySQL support requires: pip install drt-core[mysql]") from e
 
         password = resolve_env(config.password, config.password_env) or ""
-        return pymysql.connect(
-            host=config.host,
-            port=config.port,
-            database=config.dbname,
-            user=config.user,
-            password=password,
-            charset="utf8mb4",
-        )
+        connect_kwargs: dict[str, Any] = {
+            "host": config.host,
+            "port": config.port,
+            "database": config.dbname,
+            "user": config.user,
+            "password": password,
+            "charset": "utf8mb4",
+        }
+        if connect_timeout is not None:
+            connect_kwargs["connect_timeout"] = connect_timeout
+        if read_timeout is not None:
+            connect_kwargs["read_timeout"] = read_timeout
+        if write_timeout is not None:
+            connect_kwargs["write_timeout"] = write_timeout
+        return pymysql.connect(**connect_kwargs)

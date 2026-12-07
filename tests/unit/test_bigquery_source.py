@@ -187,6 +187,50 @@ class TestSqlHookSource:
         job.cancel.assert_called_once_with()
         client.close.assert_called_once_with()
 
+    def test_hook_timeout_waits_for_terminal_cancellation_state(self, mocked_bigquery: Any) -> None:
+        client = mocked_bigquery([])
+        job = client.query.return_value
+        job.result.side_effect = TimeoutError()
+        job.cancel.return_value = True
+        job.done.side_effect = [False, True]
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            BigQuerySource().execute_hook(
+                [HookExecutionStatement("CALL refresh_stage()", 1.0)],
+                _config(),
+                {"phase": "pre_extract"},
+                None,
+            )
+
+        assert raised.value.outcome.error_code == "hook_timed_out"
+        job.cancel.assert_called_once_with()
+        assert job.done.call_count == 2
+        job.reload.assert_called_once()
+        assert job.reload.call_args.kwargs["timeout"] > 0
+        assert all(call.kwargs["reload"] is False for call in job.done.call_args_list)
+        client.query.assert_called_once()
+
+    def test_hook_timeout_reports_unconfirmed_cancellation_without_replaying(
+        self, mocked_bigquery: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = mocked_bigquery([])
+        job = client.query.return_value
+        job.result.side_effect = TimeoutError()
+        job.cancel.return_value = True
+        monkeypatch.setattr("drt.sources.bigquery._CANCELLATION_DEADLINE_SECONDS", 0.0)
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            BigQuerySource().execute_hook(
+                [HookExecutionStatement("CALL refresh_stage()", 1.0)],
+                _config(),
+                {"phase": "pre_extract"},
+                None,
+            )
+
+        assert raised.value.outcome.error_code == "timeout_cancellation_unconfirmed"
+        assert "terminal state could not be verified" in str(raised.value)
+        client.query.assert_called_once()
+
     @pytest.mark.parametrize("signal", [KeyboardInterrupt, SystemExit])
     def test_hook_signal_cancels_active_job_and_reraises(
         self, mocked_bigquery: Any, signal: type[BaseException]

@@ -12,6 +12,9 @@ DuckDB, MySQL, PostgreSQL, Redshift, Snowflake, SQLite, and SQL Server.
 Registered plugin source types may opt in by implementing the optional
 `SqlHookSource.execute_hook` capability; built-in connector eligibility remains
 the static matrix below and does not import optional drivers during validation.
+SQLite and DuckDB `:memory:` profiles are rejected for source hooks because
+the hook and extraction open separate connections and therefore see different
+in-memory databases. Use a file-backed profile when hooks are needed.
 
 Configured `sync.hooks` are rejected before extraction through `drt build`,
 `drt plan`, `drt apply`, `drt serve`, MCP `run_sync`, Airflow/Prefect,
