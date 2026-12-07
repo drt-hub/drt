@@ -72,6 +72,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Local DuckDB destination** ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md)): `type: duckdb` writes to pre-created local DuckDB tables with parameterized transactional `insert` or keyed `merge` batches. MotherDuck URIs, managed tables, advanced modes and destination planning remain later slices.
 
+## [1.4.1] - 2026-12-07
+
+Patch release cut from the v1.4.0 tag with a single fix (tag `v1.4.1`, branch `release/v1.4.1`); `main` carries later, unreleased work that is not in it.
+
 ### Fixed
 
 - **HubSpot updates leave `id_property` out of the PATCH body, so `id_property: hs_object_id` works for companies and deals** ([#1407](https://github.com/drt-hub/drt/pull/1407)): every update is already addressed by the id (`/{id}?idProperty=...`, or the object ID found by reconciliation), but drt also repeated `id_property` inside `properties`. HubSpot rejects read-only properties in an update body and `hs_object_id` — the natural key for companies and deals — is read-only, so `match_policy: update_only`, the `upsert` 409 fallback and `write_policy: fill_empty` updates keyed by it failed. Contacts keyed by the writable `email` were not affected. Creates (POST) still send every rendered property. A record with nothing to update beyond `id_property` is never sent as an empty PATCH: under `update_only` it is now counted in `skipped` (not `skipped_no_match`) without a request, and under `upsert` a POST answered with 409 completes the write.
