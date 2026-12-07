@@ -131,16 +131,16 @@ def ensure_sync_hooks_allowed(
     entry_point: str,
     project: ProjectConfig | None = None,
 ) -> None:
-    """Fail closed for entry points not yet covered by ADR 0022 PR 4."""
+    """Fail closed for hook phases this release does not execute."""
     if project is not None:
         for phase, statements in (
             ("on_run_start", project.on_run_start),
             ("on_run_end", project.on_run_end),
         ):
             if statements:
-                raise ValueError(
-                    f"{phase} hooks are not supported through {entry_point} yet (ADR 0022 PR 4)"
-                )
+                raise ValueError(f"{phase} hooks are not executed yet.")
+    if sync.sync.hooks is not None and sync.sync.hooks.post_load:
+        raise ValueError("sync.hooks.post_load is not executed yet.")
     if sync.sync.hooks is not None and not allow_hooks:
         raise ValueError(f"sync.hooks are not supported through {entry_point} yet (ADR 0022 PR 4)")
 

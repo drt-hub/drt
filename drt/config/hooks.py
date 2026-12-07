@@ -53,6 +53,12 @@ SOURCE_HOOK_TYPES = frozenset(
 DESTINATION_HOOK_TYPES = frozenset({"postgres", "mysql", "clickhouse", "snowflake", "databricks"})
 
 
+def _not_executed_yet(phase: str) -> str:
+    if phase == "post_load":
+        return "sync.hooks.post_load is not executed yet."
+    return f"{phase} hooks are not executed yet."
+
+
 def source_hook_type_supported(source_type: str | None) -> bool:
     """Return the shared source-hook eligibility decision.
 
@@ -375,11 +381,8 @@ def hook_validation_errors(
         run_phases.append("on_run_start")
     if project.on_run_end:
         run_phases.append("on_run_end")
-    if run_phases and source_type is not None and not source_hook_type_supported(source_type):
-        for phase in run_phases:
-            errors.setdefault("drt_project", []).append(
-                f"{phase} hook is not supported for source connector {source_type!r}."
-            )
+    for phase in run_phases:
+        errors.setdefault("drt_project", []).append(_not_executed_yet(phase))
 
     for sync in syncs:
         hooks = sync.sync.hooks
@@ -449,6 +452,8 @@ def sync_hook_capability_errors(sync: SyncConfig, *, source_type: str | None) ->
     if hooks is None:
         return []
     errors: list[str] = []
+    if hooks.post_load:
+        errors.append(_not_executed_yet("post_load"))
     if (
         hooks.pre_extract
         and source_type is not None
@@ -456,11 +461,6 @@ def sync_hook_capability_errors(sync: SyncConfig, *, source_type: str | None) ->
     ):
         errors.append(
             f"sync.hooks.pre_extract is not supported for source connector {source_type!r}."
-        )
-    destination_type = str(sync.destination.type)
-    if hooks.post_load and destination_type not in DESTINATION_HOOK_TYPES:
-        errors.append(
-            f"sync.hooks.post_load is not supported for destination connector {destination_type!r}."
         )
     return errors
 

@@ -368,7 +368,7 @@ def test_run_hook_validation_names_phase_and_source_connector() -> None:
     errors = hook_validation_errors(project, [_sync()], source_type="iceberg")
     message = " ".join(errors["drt_project"])
     assert "on_run_start" in message
-    assert "iceberg" in message
+    assert "not executed yet" in message
 
 
 def test_run_end_hook_validation_names_phase_and_source_connector() -> None:
@@ -376,21 +376,18 @@ def test_run_end_hook_validation_names_phase_and_source_connector() -> None:
 
     errors = hook_validation_errors(project, [_sync()], source_type="rest_api")
 
-    assert errors == {
-        "drt_project": ["on_run_end hook is not supported for source connector 'rest_api'."]
-    }
+    assert errors == {"drt_project": ["on_run_end hooks are not executed yet."]}
 
 
 def test_destination_validation_names_phase_and_connector() -> None:
     sync = _sync(hooks={"post_load": [{"sql": "SELECT 1"}]})
     errors = hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="postgres")
-    assert "post_load" in errors["users"][0]
-    assert "rest_api" in errors["users"][0]
+    assert errors["users"] == ["sync.hooks.post_load is not executed yet."]
 
     supported = _sync(hooks={"post_load": [{"sql": "SELECT 1"}]}, destination_type="postgres")
-    assert not hook_validation_errors(
-        ProjectConfig(name="demo"), [supported], source_type="postgres"
-    )
+    assert hook_validation_errors(ProjectConfig(name="demo"), [supported], source_type="postgres")[
+        "users"
+    ] == ["sync.hooks.post_load is not executed yet."]
 
 
 def test_direct_engine_call_repeats_capability_validation_before_connectors(
@@ -481,7 +478,8 @@ def test_hook_validation_returns_phase_indexed_template_errors() -> None:
         "sync.hooks.pre_extract[1]: pre_extract hook template error type ValueError."
     ]
     assert errors["drt_project"] == [
-        "on_run_end[1]: on_run_end hook template error type ValueError."
+        "on_run_end hooks are not executed yet.",
+        "on_run_end[1]: on_run_end hook template error type ValueError.",
     ]
     assert "sync_missing" not in str(errors)
     assert "project_missing" not in str(errors)
@@ -630,9 +628,8 @@ def test_ensure_hook_configuration_raises_named_phase_and_connector_errors() -> 
         ensure_hook_configuration(project, [sync], source_type="rest_api")
 
     assert str(exc_info.value) == (
-        "Invalid hook configuration: drt_project: on_run_start hook is not supported for source "
-        "connector 'rest_api'.; users: sync.hooks.post_load is not supported for destination "
-        "connector 'rest_api'."
+        "Invalid hook configuration: drt_project: on_run_start hooks are not executed yet.; "
+        "users: sync.hooks.post_load is not executed yet."
     )
 
 
@@ -1039,7 +1036,9 @@ def test_offline_validation_skips_source_connector_checks_without_a_profile(
         "name: demo\nprofile: missing\non_run_start:\n  - sql: SELECT 1\n"
     )
 
-    assert project_hook_validation_errors(tmp_path, []) == {}
+    assert project_hook_validation_errors(tmp_path, []) == {
+        "drt_project": ["on_run_start hooks are not executed yet."]
+    }
 
 
 def test_offline_validation_still_checks_templates_without_a_profile(tmp_path: Path) -> None:
@@ -1050,7 +1049,8 @@ def test_offline_validation_still_checks_templates_without_a_profile(tmp_path: P
     errors = project_hook_validation_errors(tmp_path, [])
 
     assert list(errors) == ["drt_project"]
-    assert "on_run_start[1]" in errors["drt_project"][0]
+    assert "on_run_start hooks are not executed yet." in errors["drt_project"]
+    assert any("on_run_start[1]" in error for error in errors["drt_project"])
 
 
 _PROFILE_FILE_CASES = [
@@ -1087,7 +1087,9 @@ def test_broken_profile_symlink_is_offline_missing_file(
         "drt.config.credentials._config_dir", lambda override=None: tmp_path / ".drt"
     )
 
-    assert project_hook_validation_errors(tmp_path, []) == {}
+    assert project_hook_validation_errors(tmp_path, []) == {
+        "drt_project": ["on_run_start hooks are not executed yet."]
+    }
 
 
 @pytest.mark.parametrize("key", ["on_run_strat", "on_run_starts", "on_runs_end"])
@@ -1131,7 +1133,7 @@ def test_validation_resolves_the_profile_like_drt_run(
 
     errors = project_hook_validation_errors(tmp_path, [])
     assert seen == ["from_env"]
-    assert "rest_api" in errors["drt_project"][0]
+    assert errors["drt_project"] == ["on_run_start hooks are not executed yet."]
 
     seen.clear()
     project_hook_validation_errors(tmp_path, [], profile_name="from_flag")
@@ -1252,9 +1254,9 @@ sync:
 
     assert cli.exit_code == 1
     assert "post_load" in cli.output
-    assert "rest_api" in cli.output
     assert "post_load" in " ".join(mcp["errors"]["users"])
-    assert "rest_api" in " ".join(mcp["errors"]["users"])
+    assert "not executed yet" in cli.output
+    assert "not executed yet" in " ".join(mcp["errors"]["users"])
 
 
 def test_mcp_validate_strict_promotes_project_hook_secret(
@@ -1276,9 +1278,8 @@ def test_mcp_validate_strict_promotes_project_hook_secret(
 
     response = mcp_validate(McpContext(tmp_path), strict=True)
 
-    assert response["warnings"]["drt_project"] == response["errors"]["drt_project"]
-    assert "on_run_start.[0].sql" in response["errors"]["drt_project"][0]
-    assert "hardcoded secret" in response["errors"]["drt_project"][0]
+    assert response["warnings"]["drt_project"]
+    assert response["errors"]["drt_project"] == ["on_run_start hooks are not executed yet."]
 
 
 def test_docs_structurally_omit_hook_sql_even_with_full_labels(tmp_path: Path) -> None:
@@ -1461,9 +1462,10 @@ def test_unloadable_profile_skips_only_the_source_connector_check(
 
     # Template errors are still reported; no connector error, no crash, no profile text.
     assert list(errors) == ["drt_project"]
-    assert len(errors["drt_project"]) == 1
-    assert errors["drt_project"][0].startswith("on_run_end[1]")
-    assert "profile" not in errors["drt_project"][0].lower()
+    assert "on_run_start hooks are not executed yet." in errors["drt_project"]
+    assert "on_run_end hooks are not executed yet." in errors["drt_project"]
+    assert any(error.startswith("on_run_end[1]") for error in errors["drt_project"])
+    assert all("profile" not in error.lower() for error in errors["drt_project"])
 
 
 def test_directory_or_unreadable_profiles_path_never_crashes_validation(
@@ -1478,4 +1480,6 @@ def test_directory_or_unreadable_profiles_path_never_crashes_validation(
         "name: demo\nprofile: default\non_run_start:\n  - sql: SELECT 1\n"
     )
 
-    assert project_hook_validation_errors(project, []) == {}
+    assert project_hook_validation_errors(project, []) == {
+        "drt_project": ["on_run_start hooks are not executed yet."]
+    }

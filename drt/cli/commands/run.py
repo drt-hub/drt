@@ -35,7 +35,7 @@ import signal
 import sys
 import threading
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -186,6 +186,7 @@ class _RunContext:
     hook_entry_point: str = "library"
     # Loaded project, used by the engine's pre-extraction fail-closed hook gate.
     project: Any | None = None
+    full_refresh_snapshots: dict[str, Any] = field(default_factory=dict)
 
 
 def _build_observer(sync: SyncConfig, ctx: _RunContext, wm_storage: Any) -> Any:
@@ -301,6 +302,11 @@ def _run_one(
                 backfill_end=ctx.backfill_end if sync.sync.backfill is not None else None,
             )
         except Exception as e:
+            snapshot = ctx.full_refresh_snapshots.get(sync.name)
+            if snapshot is not None:
+                from drt.state.reset import restore_watermark_reset
+
+                restore_watermark_reset(ctx.state_mgr, snapshot)
             from drt.cli.errors import format_error, render_to_console
 
             elapsed = round(time.monotonic() - t0, 2)
@@ -761,7 +767,7 @@ def _reset_watermarks_for(
     json_mode: bool,
     quiet: bool,
     dry_run: bool = False,
-) -> None:
+) -> dict[str, Any]:
     """Clear stored watermarks for ``syncs`` ahead of a --full-refresh run.
 
     Clears **both** sources deliberately. ``engine/sync.py`` resolves a cursor
@@ -786,9 +792,13 @@ def _reset_watermarks_for(
     project = Path(".")
     incremental = [s for s in syncs if s.sync.mode == "incremental"]
 
+    snapshots: dict[str, Any] = {}
     if not dry_run:
+        from drt.state.reset import snapshot_watermark_reset
+
         for sync in incremental:
             storage = get_watermark_storage(sync, project)
+            snapshots[sync.name] = snapshot_watermark_reset(state_mgr, sync.name, storage)
             if storage is not None:
                 storage.delete(sync.name)
             # Also the fallback copy — see the docstring.
@@ -806,6 +816,7 @@ def _reset_watermarks_for(
                 f"[yellow]--full-refresh: watermark cleared for {names} — "
                 "re-reading from the start.[/yellow]"
             )
+    return snapshots
 
 
 @app.command()
@@ -1259,8 +1270,9 @@ def run(
             )
             raise typer.Exit(1)
 
+        full_refresh_snapshots: dict[str, Any] = {}
         if full_refresh:
-            _reset_watermarks_for(
+            full_refresh_snapshots = _reset_watermarks_for(
                 syncs,
                 state_bundle.state,
                 json_mode=json_mode,
@@ -1362,6 +1374,7 @@ def run(
             hook_entry_point="drt run",
             allow_backfill_execution=True,
             project=project,
+            full_refresh_snapshots=full_refresh_snapshots,
         )
 
         # Execute syncs — parallel if threads > 1, sequential otherwise

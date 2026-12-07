@@ -269,6 +269,40 @@ def test_run_sync_rejects_hooks_for_library_callers_before_extraction(tmp_path: 
         )
 
 
+def test_run_sync_rejects_post_load_before_extraction_even_for_sql_destination(
+    tmp_path: Path,
+) -> None:
+    sync = SyncConfig.model_validate(
+        {
+            "name": "post_load_not_ready",
+            "model": "SELECT 1 AS id",
+            "destination": {
+                "type": "postgres",
+                "host": "localhost",
+                "dbname": "drt",
+                "table": "users",
+                "upsert_key": ["id"],
+            },
+            "sync": {"hooks": {"post_load": [{"sql": "SELECT 1"}]}},
+        }
+    )
+
+    class Source:
+        def extract(self, *_args: Any, **_kwargs: Any):
+            raise AssertionError("unexecuted post_load hooks must precede extraction")
+            yield {}
+
+    with pytest.raises(ValueError, match=r"sync\.hooks\.post_load is not executed yet"):
+        run_sync(
+            sync,
+            Source(),  # type: ignore[arg-type]
+            Destination(),
+            SQLiteProfile(type="sqlite", database=":memory:"),
+            tmp_path,
+            allow_hooks=True,
+        )
+
+
 def test_run_sync_rejects_backfill_with_sync_hooks_before_state_or_extraction(
     tmp_path: Path,
 ) -> None:

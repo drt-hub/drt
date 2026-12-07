@@ -45,6 +45,7 @@ def run_sync(
     from drt.engine.observer import CompositeObserver, DlqObserver, StatePersistingObserver
     from drt.engine.sync import run_sync as engine_run_sync
     from drt.state.factory import build_state_bundle
+    from drt.state.reset import restore_watermark_reset, snapshot_watermark_reset
 
     approver = (approved_by or "").strip()
     if force_guards and (not approver or len(approver) > 200):
@@ -148,6 +149,7 @@ def run_sync(
     bundle = build_state_bundle(project, ctx.project_dir)
     state_mgr = bundle.state
     watermark_storage = get_watermark_storage(sync, ctx.project_dir)
+    full_refresh_snapshot = None
 
     if full_refresh and not dry_run:
         # Clear both watermark sources, mirroring `drt run --full-refresh`.
@@ -159,6 +161,7 @@ def run_sync(
         # preview, and a stored watermark is data — clearing it for real
         # under dry_run=True contradicted that contract (same bug as the
         # CLI's `drt run --full-refresh --dry-run`, fixed alongside this).
+        full_refresh_snapshot = snapshot_watermark_reset(state_mgr, sync_name, watermark_storage)
         if watermark_storage is not None:
             watermark_storage.delete(sync_name)
         state_mgr.reset(sync_name)
@@ -205,6 +208,8 @@ def run_sync(
             backfill_end=backfill_end,
         )
     except Exception as exc:
+        if full_refresh_snapshot is not None:
+            restore_watermark_reset(state_mgr, full_refresh_snapshot)
         from drt.engine.guards import GuardTripped, guards_outcome_of
         from drt.engine.sync import backfill_failure_metadata
 

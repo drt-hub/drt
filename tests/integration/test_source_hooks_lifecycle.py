@@ -115,9 +115,7 @@ def test_project_run_hook_fails_before_extraction(tmp_path: Path, phase: str) ->
             project=project,
         )
 
-    assert str(raised.value) == (
-        f"{phase} hooks are not supported through drt run yet (ADR 0022 PR 4)"
-    )
+    assert str(raised.value) == (f"{phase} hooks are not executed yet.")
     assert source.extracted == 0
     assert source.hooks == 0
 

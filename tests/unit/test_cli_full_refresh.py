@@ -127,7 +127,35 @@ def test_rejected_project_hook_does_not_clear_watermark(project: Path) -> None:
     result = runner.invoke(app, ["run", "--select", "users", "--full-refresh"])
 
     assert result.exit_code == 1
-    assert "on_run_start hooks are not supported through drt run" in result.output
+    assert "on_run_start hooks are not" in result.output
+    assert "executed yet" in result.output
+    after = StateManager(project).get_last_sync("users")
+    assert after is not None and after.last_cursor_value == "2026-06-01"
+
+
+def test_failed_pre_extract_hook_restores_full_refresh_watermark(project: Path) -> None:
+    (project / "syncs" / "users.yml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "users",
+                "model": "SELECT 1 AS id",
+                "destination": {
+                    "type": "file",
+                    "format": "csv",
+                    "path": str(project / "out.csv"),
+                },
+                "sync": {
+                    "mode": "incremental",
+                    "cursor_field": "id",
+                    "hooks": {"pre_extract": [{"sql": "SELECT * FROM missing_table"}]},
+                },
+            }
+        )
+    )
+
+    result = runner.invoke(app, ["run", "--select", "users", "--full-refresh"])
+
+    assert result.exit_code == 1
     after = StateManager(project).get_last_sync("users")
     assert after is not None and after.last_cursor_value == "2026-06-01"
 
