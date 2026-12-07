@@ -89,6 +89,25 @@ destination:
 
 The classic reverse-ETL activation case: push warehouse-computed scores/traits into contacts your reps already created in HubSpot, **without spraying a new contact for every warehouse row**. `update_only` PATCHes by `id_property` directly — a record with no HubSpot match (404) is **skipped**, never created. `create_only` is the inverse: POST only, and a record that already exists (409) is **skipped**, so a seed audience is never overwritten. Skipped rows are counted in the run's `skipped` total (`drt run` prints `… N skipped`), not as errors. The default `upsert` is unchanged (POST, then PATCH on 409).
 
+**Update existing companies or deals by HubSpot record ID (`id_property: hs_object_id`):**
+```yaml
+sync:
+  mode: upsert
+  match_policy: update_only
+  write_policy: fill_empty      # optional — fill only empty properties
+destination:
+  type: hubspot
+  object_type: companies        # or deals
+  id_property: hs_object_id
+  properties_template: |
+    {
+      "hs_object_id": "{{ row.hubspot_company_id }}",
+      "industry": "{{ row.industry }}"
+    }
+```
+
+`hs_object_id` is the record ID HubSpot assigns, and HubSpot treats it as read-only, so it can only address records that already exist: pair it with `match_policy: update_only`. Every update is addressed by `id_property` (in the PATCH URL, or by the object ID found after an ambiguous create), and drt leaves `id_property` out of the PATCH body because [HubSpot rejects read-only properties in an update](https://developers.hubspot.com/docs/api-reference/legacy/crm/objects/objects/update-object). Creates still send every rendered property, `id_property` included. A record with nothing to update beyond `id_property` sends no empty PATCH: under `update_only` it is skipped without a request (counted in `skipped`, not as no match), and under `upsert` a POST answered with 409 completes the write.
+
 ## Errors and retries
 
 - Batch reads, exact reconciliation searches, and ID-addressed `PATCH` updates keep ordinary configured retries. A create also retries HTTP 429 and proven connection-establishment failures because the operation was not accepted or no request bytes were sent.
@@ -129,8 +148,9 @@ For batches that contain fill-only properties, drt renders groups of at most
 `crm/v3/objects/{object_type}/batch/read`.
 An existing property's `null`, empty string, or spaces-only string is filled;
 `"0"`, numeric `0`, and `false` are values and are kept. Non-empty fill-only
-properties are removed from the PATCH, while overwrite properties and
-`id_property` remain. New objects are POSTed with every rendered property. The
+properties are removed from the PATCH, while overwrite properties remain;
+`id_property` addresses the object in the URL and is never part of a PATCH body.
+New objects are POSTed with every rendered property. The
 same behavior works with `mode: full`, `upsert`, or `incremental`, and composes
 with `match_policy: update_only` / `create_only`.
 
