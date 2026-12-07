@@ -732,7 +732,57 @@ def test_fail_fast_row_error_is_stable_and_does_not_leak_batch_values(
     assert _rows(path, "SELECT * FROM users") == []
 
 
-def test_diagnostic_rollback_failure_propagates_after_real_failed_batch(
+def test_initial_rollback_failure_is_delivery_unknown_and_resets_connection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "initial-rollback.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    real_connection = duckdb.connect(str(path))
+    calls: list[tuple[str, str]] = []
+
+    def record_execute(query: str) -> None:
+        calls.append(("execute", query))
+        if query.upper() == "ROLLBACK":
+            raise RuntimeError("initial rollback failed")
+
+    def record_executemany(query: str, _params: Any) -> None:
+        calls.append(("executemany", query))
+
+    destination = DuckDBDestination()
+    _destination_with_proxy(
+        destination,
+        path,
+        real_connection,
+        monkeypatch,
+        on_execute=record_execute,
+        on_executemany=record_executemany,
+    )
+    config = _config(path)
+    try:
+        assert destination.load([{"id": 1}], config, _options()).success == 1
+        with pytest.raises(DuckDBDestinationError) as caught:
+            destination.load([{"id": 2}, {"id": 2}], config, _options("fail"))
+    finally:
+        destination.reset_write_state(config, _options("fail"))
+
+    assert str(caught.value) == (
+        "DuckDB batch commit failed; delivery is unknown and no automatic write retry was "
+        "attempted. Inspect the target before replaying."
+    )
+    assert destination._connection is None
+    assert calls == [
+        ("execute", "BEGIN"),
+        ("executemany", 'INSERT INTO "users" ("id") VALUES (?)'),
+        ("execute", "COMMIT"),
+        ("execute", "BEGIN"),
+        ("executemany", 'INSERT INTO "users" ("id") VALUES (?)'),
+        ("execute", "ROLLBACK"),
+    ]
+    assert _rows(path, "SELECT * FROM users ORDER BY id") == [(1,)]
+
+
+def test_diagnostic_rollback_failure_is_delivery_unknown_and_resets_connection(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -740,13 +790,18 @@ def test_diagnostic_rollback_failure_propagates_after_real_failed_batch(
     _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
     real_connection = duckdb.connect(str(path))
     rollback_count = 0
+    calls: list[tuple[str, str]] = []
 
     def fail_diagnostic_rollback(query: str) -> None:
+        calls.append(("execute", query))
         nonlocal rollback_count
         if "ROLLBACK" in query.upper():
             rollback_count += 1
             if rollback_count >= 2:
                 raise RuntimeError("diagnostic rollback failed")
+
+    def record_executemany(query: str, _params: Any) -> None:
+        calls.append(("executemany", query))
 
     destination = DuckDBDestination()
     _destination_with_proxy(
@@ -755,13 +810,28 @@ def test_diagnostic_rollback_failure_propagates_after_real_failed_batch(
         real_connection,
         monkeypatch,
         on_execute=fail_diagnostic_rollback,
+        on_executemany=record_executemany,
     )
     config = _config(path)
     try:
-        with pytest.raises(RuntimeError, match="diagnostic rollback failed"):
+        with pytest.raises(DuckDBDestinationError) as caught:
             destination.load([{"id": 1}, {"id": 1}], config, _options("skip"))
     finally:
         destination.reset_write_state(config, _options("skip"))
+    assert str(caught.value) == (
+        "DuckDB batch commit failed; delivery is unknown and no automatic write retry was "
+        "attempted. Inspect the target before replaying."
+    )
+    assert destination._connection is None
+    assert calls == [
+        ("execute", "BEGIN"),
+        ("executemany", 'INSERT INTO "users" ("id") VALUES (?)'),
+        ("execute", "ROLLBACK"),
+        ("execute", "BEGIN"),
+        ("executemany", 'INSERT INTO "users" ("id") VALUES (?)'),
+        ("executemany", 'INSERT INTO "users" ("id") VALUES (?)'),
+        ("execute", "ROLLBACK"),
+    ]
     assert _rows(path, "SELECT * FROM users") == []
 
 

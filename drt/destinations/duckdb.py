@@ -332,6 +332,7 @@ class DuckDBDestination:
         cur: Any,
         runs: list[tuple[str, list[list[Any]], int]],
         sync_options: SyncOptions,
+        config: DuckDBDestinationConfig,
     ) -> tuple[int, Exception]:
         """Find the first bad row without committing diagnostic writes."""
         self._execute(cur, "BEGIN", sync_options)
@@ -341,8 +342,13 @@ class DuckDBDestination:
                     try:
                         self._executemany(cur, query, [row_values], sync_options)
                     except Exception as exc:
-                        self._execute(cur, "ROLLBACK", sync_options)
+                        try:
+                            self._execute(cur, "ROLLBACK", sync_options)
+                        except Exception as rollback_exc:
+                            self._raise_delivery_unknown(config, sync_options, rollback_exc)
                         return offset + index, exc
+        except DuckDBDestinationError:
+            raise
         except Exception:
             try:
                 self._execute(cur, "ROLLBACK", sync_options)
@@ -382,8 +388,11 @@ class DuckDBDestination:
             for query, values, _offset in runs:
                 self._executemany(cur, query, values, sync_options)
         except Exception:
-            self._execute(cur, "ROLLBACK", sync_options)
-            failure_index, failure = self._diagnose_failure(cur, runs, sync_options)
+            try:
+                self._execute(cur, "ROLLBACK", sync_options)
+            except Exception as rollback_exc:
+                self._raise_delivery_unknown(config, sync_options, rollback_exc)
+            failure_index, failure = self._diagnose_failure(cur, runs, sync_options, config)
             if sync_options.on_error == "fail":
                 for index in range(failure_index):
                     self._record_error(
