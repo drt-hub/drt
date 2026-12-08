@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from typing import Any
 
 from drt.config.models import (
@@ -343,9 +344,34 @@ def _fetch_rows_duckdb(
     try:
         result = conn.execute(query)
         cols = columns or [str(description[0]) for description in result.description]
-        return [dict(zip(cols, row)) for row in result.fetchall()]
+        return _normalize_duckdb_rows(result.fetchall(), cols, result.description)
     finally:
         conn.close()
+
+
+def _normalize_duckdb_rows(
+    rows: list[tuple[Any, ...]], columns: list[str], description: Any
+) -> list[dict[str, Any]]:
+    """Decode values returned as text for DuckDB's native JSON columns."""
+    json_positions = {
+        position
+        for position, column in enumerate(description)
+        if len(column) > 1 and str(column[1]).upper() == "JSON"
+    }
+    return [
+        dict(
+            zip(
+                columns,
+                [
+                    json.loads(value)
+                    if position in json_positions and isinstance(value, str)
+                    else value
+                    for position, value in enumerate(row)
+                ],
+            )
+        )
+        for row in rows
+    ]
 
 
 # ---------------------------------------------------------------------------
@@ -585,8 +611,10 @@ def _fetch_rows_by_keys_duckdb(
                 row = "(" + ", ".join("?" for _ in key_cols) + ")"
                 placeholders = ", ".join(row for _ in batch)
             stmt = f"SELECT {col_list} FROM {table_q} WHERE {key_expr} IN ({placeholders})"
-            rows = conn.execute(stmt, _flatten_key_params(batch)).fetchall()
-            result.extend(dict(zip(columns, row)) for row in rows)
+            query_result = conn.execute(stmt, _flatten_key_params(batch))
+            result.extend(
+                _normalize_duckdb_rows(query_result.fetchall(), columns, query_result.description)
+            )
         return result
     finally:
         conn.close()

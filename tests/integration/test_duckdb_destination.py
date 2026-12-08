@@ -641,6 +641,68 @@ def test_read_back_helpers_are_real_and_read_only(tmp_path: Path) -> None:
     assert diff.updated == [({"id": 1, "name": "Ada"}, {"id": 1, "name": "Ada Lovelace"})]
 
 
+def test_compute_diff_compares_duckdb_json_structurally(tmp_path: Path) -> None:
+    path = tmp_path / "json-diff.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, profile JSON, tags JSON, raw VARCHAR); "
+        "INSERT INTO users VALUES "
+        '(1, \'{"b": 2, "a": 1}\', \'["one", "two"]\', \'{"b": 2, "a": 1}\')',
+    )
+    config = _config(path, table="users", mode="merge", key=["id"])
+    assert fetch_rows(config, 'SELECT * FROM "users"', columns=[]) == [
+        {
+            "id": 1,
+            "profile": {"b": 2, "a": 1},
+            "tags": ["one", "two"],
+            "raw": '{"b": 2, "a": 1}',
+        }
+    ]
+
+    equal = compute_diff(
+        [
+            {
+                "id": 1,
+                "profile": {"a": 1, "b": 2},
+                "tags": ["one", "two"],
+                "raw": '{"b": 2, "a": 1}',
+            }
+        ],
+        config,
+        _options(),
+    )
+    different = compute_diff(
+        [
+            {
+                "id": 1,
+                "profile": {"a": 1, "b": 3},
+                "tags": ["one", "two"],
+                "raw": '{"b": 2, "a": 1}',
+            }
+        ],
+        config,
+        _options(),
+    )
+
+    assert equal.updated == []
+    assert different.updated == [
+        (
+            {
+                "id": 1,
+                "profile": {"a": 1, "b": 2},
+                "tags": ["one", "two"],
+                "raw": '{"b": 2, "a": 1}',
+            },
+            {
+                "id": 1,
+                "profile": {"a": 1, "b": 3},
+                "tags": ["one", "two"],
+                "raw": '{"b": 2, "a": 1}',
+            },
+        )
+    ]
+
+
 def test_read_back_does_not_create_a_missing_database(tmp_path: Path) -> None:
     path = tmp_path / "not-created.duckdb"
     config = _config(path, table="users", mode="merge", key=["id"])
