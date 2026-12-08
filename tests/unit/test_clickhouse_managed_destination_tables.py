@@ -295,6 +295,29 @@ def test_dry_run_managed_load_validates_known_types_on_later_ignore_batch() -> N
     client.command.assert_not_called()
 
 
+@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run-plan", "real-load"])
+def test_ignore_skips_type_inference_for_unwritable_columns(dry_run: bool) -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result([("id", "Int64", "", "", "", "")]),
+    ]
+    config = _config(manage_table=True, on_schema_change="ignore")
+    records = [{"id": 1, "ignored": object()}]
+
+    with patch.object(destination, "_connect", return_value=client):
+        if dry_run:
+            preparation = destination.prepare_table(records, config, SyncOptions(), dry_run=True)
+            assert preparation.records == [{"id": 1}]
+        else:
+            result = destination.load(records, config, SyncOptions())
+            assert result.success == 1
+            assert client.insert.call_args.args[1] == [[1]]
+
+    client.command.assert_not_called()
+
+
 def test_reset_write_state_starts_a_second_sync_clean_on_one_destination() -> None:
     destination = ClickHouseDestination()
     client = MagicMock()

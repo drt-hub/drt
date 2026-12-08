@@ -378,14 +378,15 @@ class ClickHouseDestination:
                             sync_options._executed_ddl.append(shadow_statement)
 
             self._managed_known_columns.update(normalized_batch)
-            self._managed_known_destination_types.update(
-                {
-                    column: self._managed_clickhouse_type(
-                        column, sync_options._source_column_types.get(column), records
-                    )
-                    for column in new_columns
-                }
-            )
+            if config.on_schema_change != "ignore":
+                self._managed_known_destination_types.update(
+                    {
+                        column: self._managed_clickhouse_type(
+                            column, sync_options._source_column_types.get(column), records
+                        )
+                        for column in new_columns
+                    }
+                )
             self._managed_table_checked = True
             return TablePreparation(
                 self._managed_records_for_write(records, config.table),
