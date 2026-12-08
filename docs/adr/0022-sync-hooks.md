@@ -236,9 +236,12 @@ destinations but has one authoritative source profile
 destination hooks are out of scope; use a sync-level `post_load` for a
 destination-specific action.
 
-The first release supports source hooks for BigQuery, ClickHouse, Databricks,
-DuckDB, MySQL, PostgreSQL, Redshift, Snowflake, SQLite and SQL Server. It rejects
-REST API, Delta Lake and Iceberg source/run hooks. Destination hooks require a
+The first release supports source hooks for BigQuery, Databricks, DuckDB, MySQL,
+PostgreSQL, Redshift, SQLite and SQL Server. ClickHouse and Snowflake source
+hooks are rejected because their source adapters do not provide a safe
+cancellation callback for a blocked execute; a native statement timeout alone
+does not give drt a bounded wait. It also rejects REST API, Delta Lake and
+Iceberg source/run hooks. Destination hooks require a
 `QueryableDestination` and a new hook executor capability; the built-in first
 release is therefore PostgreSQL, MySQL, ClickHouse, Snowflake and Databricks.
 BigQuery and every SaaS/file/queue destination are rejected. Validation names
@@ -594,12 +597,12 @@ when hooks are absent; no existing artifact ever gains SQL text.
 | PR | Slice | Main acceptance criteria |
 |---:|---|---|
 | 1 | Config, rendering and validation | **Complete (#1380).** Add strict hook models under `SyncOptions`/`ProjectConfig`, generated schemas, duration bounds, dedicated strict Jinja context, trusted hook vars, project-aware capability validation, fingerprint digests and secret-scanner coverage. No execution. |
-| 2 | Source capability and lifecycle | **Complete (this PR).** Add `SqlHookSource`, implement the ten SQL sources, query tags, transaction/timeout/cancellation behavior, and place `pre_extract` before either extraction path on the normal CLI `drt run` write path. `run_sync()` defaults to hooks disabled; unsupported entry points fail closed before extraction. Tests prove no extraction/state/finalizer on failure, validated all-success outcomes, safe errors, and MySQL cancellation. |
+| 2 | Source capability and lifecycle | **Complete (this PR).** Add `SqlHookSource`, implement the eight cancellable SQL sources, query tags, transaction/timeout/cancellation behavior, and place `pre_extract` before either extraction path on the normal CLI `drt run` write path. `run_sync()` defaults to hooks disabled; unsupported entry points fail closed before extraction. Tests prove no extraction/state/finalizer on failure, validated all-success outcomes, safe errors, and MySQL cancellation. |
 | 3 | Destination capability and partial failure | Add `SqlHookDestination` for the five `QueryableDestination` implementations, execute after all finalizers/guards but before diff/state promotion, carry partial results through exceptions, and cover zero-row, staged, mirror, replace, guard, `on_error` and timeout cases. |
 | 4 | Shared invocation runner | Move once-per-invocation orchestration behind one service used by CLI, MCP, serve, Airflow and Prefect; add run hooks, `--threads` barriers, `--fail-fast`/signal behavior and one-sync invocation semantics. |
 | 5 | Apply and exact replay | Keep plan/replan hook-free; run source hooks only after claim, reverify after them, prevent double execution, skip source hooks for exact replay, run destination `post_load`, and bind hook digests without storing SQL. |
 | 6 | Safe observability and docs | Add safe hook outcomes to results/history/run-results/alerts/spans, optional `HookObserver`, invocation summaries, and structural omission of hook SQL from docs raw YAML, manifest and every full-label path. Add leak-focused tests using secrets in templates, driver errors and block scalars. |
-| 7 | Connector smoke coverage and documentation | Exercise one local transactional source/destination and representative BigQuery-source, Snowflake/Databricks/ClickHouse timeout/tag paths; document grants, idempotence, warehouse query-history exposure and unsupported connectors. |
+| 7 | Connector smoke coverage and documentation | Exercise one local transactional source/destination and representative cancellable source timeout/tag paths; document grants, idempotence, warehouse query-history exposure and unsupported connectors. |
 
 ## Amendment 2026-11-20 (fact-check)
 

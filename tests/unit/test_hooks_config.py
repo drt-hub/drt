@@ -311,13 +311,11 @@ sync:
 def test_source_and_destination_capability_matrices_are_exact() -> None:
     assert SOURCE_HOOK_TYPES == {
         "bigquery",
-        "clickhouse",
         "databricks",
         "duckdb",
         "mysql",
         "postgres",
         "redshift",
-        "snowflake",
         "sqlite",
         "sqlserver",
     }
@@ -334,6 +332,14 @@ def test_source_and_destination_capability_matrices_are_exact() -> None:
 def test_all_supported_source_types_accept_pre_extract(source_type: str) -> None:
     sync = _sync(hooks={"pre_extract": [{"sql": "SELECT 1"}]})
     assert not hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type=source_type)
+
+
+@pytest.mark.parametrize("source_type", ["clickhouse", "snowflake"])
+def test_sources_without_cancellation_reject_pre_extract_timeout_hooks(source_type: str) -> None:
+    sync = _sync(hooks={"pre_extract": [{"sql": "SELECT 1"}]})
+    errors = hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type=source_type)
+    assert "pre_extract" in " ".join(errors["users"])
+    assert source_type in " ".join(errors["users"])
 
 
 @pytest.mark.parametrize("source_type", ["rest_api", "deltalake", "iceberg"])

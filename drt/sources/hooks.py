@@ -85,10 +85,21 @@ def execute_hook_statements(
     """Run a phase on one fresh connection, with no retry.
 
     ``execute`` is connector-specific and is responsible for applying the
-    backend's per-statement timeout.  ``cancel`` is an optional local timer
-    fallback for drivers that expose cancellation but no timeout argument.
+    backend's per-statement timeout.  ``cancel`` is required as the local
+    escape hatch: without it, a blocked driver call cannot be interrupted by
+    this function and the timeout would not be enforceable.
     """
     phase = str(context["phase"])
+    if statements and cancel is None:
+        failure = _outcome(
+            phase,
+            1,
+            "failed",
+            time.perf_counter(),
+            "timeout_unenforceable",
+        )
+        raise SqlHookExecutionError(failure) from None
+
     conn: Any | None = None
     outcomes: list[HookStatementOutcome] = []
     committed = False

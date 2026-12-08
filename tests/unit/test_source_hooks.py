@@ -57,18 +57,16 @@ class Destination:
     "source",
     [
         BigQuerySource(),
-        ClickHouseSource(),
         DatabricksSource(),
         DuckDBSource(),
         MySQLSource(),
         PostgresSource(),
         RedshiftSource(),
-        SnowflakeSource(),
         SQLiteSource(),
         SQLServerSource(),
     ],
 )
-def test_all_adr_0022_sql_sources_expose_additive_capability(source: Any) -> None:
+def test_all_cancellable_sql_hook_sources_expose_additive_capability(source: Any) -> None:
     assert is_sql_hook_capable(source)
 
 
@@ -134,18 +132,9 @@ class _HookBigQueryClient:
 
 @pytest.mark.parametrize(
     "kind",
-    [
-        "bigquery",
-        "clickhouse",
-        "databricks",
-        "mysql",
-        "postgres",
-        "redshift",
-        "snowflake",
-        "sqlserver",
-    ],
+    ["bigquery", "databricks", "mysql", "postgres", "redshift", "sqlserver"],
 )
-def test_eight_remote_sources_apply_tags_and_statement_timeout(
+def test_cancellable_remote_sources_apply_tags_and_statement_timeout(
     monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
     tags = {"app": "drt", "sync": "hook_safety", "run_id": "run123"}
@@ -162,11 +151,6 @@ def test_eight_remote_sources_apply_tags_and_statement_timeout(
         client = _HookBigQueryClient()
         monkeypatch.setattr(source, "_build_client", lambda _profile: client)
         monkeypatch.setattr(source, "_job_config", lambda value: value)
-    elif kind == "clickhouse":
-        source = ClickHouseSource()
-        profile = ClickHouseProfile(type="clickhouse")
-        client = _HookClient()
-        monkeypatch.setattr(source, "_connect", lambda _profile: client)
     elif kind == "databricks":
         source = DatabricksSource()
         profile = DatabricksProfile(
@@ -190,15 +174,6 @@ def test_eight_remote_sources_apply_tags_and_statement_timeout(
         source = RedshiftSource()
         profile = RedshiftProfile(type="redshift")
         monkeypatch.setattr(source, "_connect", lambda _profile: connection)
-    elif kind == "snowflake":
-        source = SnowflakeSource()
-        profile = SnowflakeProfile(type="snowflake", account="a", user="u")
-        connection.cursor = lambda: cursor  # type: ignore[method-assign]
-        monkeypatch.setattr(
-            source,
-            "_connect",
-            lambda _profile, **kwargs: native_tag_calls.append(kwargs) or connection,
-        )
     else:
         source = SQLServerSource()
         profile = SQLServerProfile(type="sqlserver")
@@ -210,16 +185,11 @@ def test_eight_remote_sources_apply_tags_and_statement_timeout(
         assert client.calls[0][0].startswith(
             "/* drt app=drt sync=hook_safety run_id=run123 hook_phase=pre_extract */"
         )
-    elif kind == "clickhouse":
-        sql, settings = client.calls[0]
-        assert "hook_phase=pre_extract" in sql
-        assert settings["max_execution_time"] == 7
-        assert "hook_phase=pre_extract" in settings["log_comment"]
     else:
         assert "hook_phase=pre_extract" in cursor.calls[-1][0]
         if kind == "sqlserver":
             assert cursor.calls[-2][0] == "SET LOCK_TIMEOUT 7000"
-        elif kind in {"databricks", "snowflake"}:
+        elif kind == "databricks":
             assert native_tag_calls[0]["query_tags"]["hook_phase"] == "pre_extract"
 
 
@@ -535,6 +505,7 @@ def test_execute_hook_statements_begins_commits_and_reports_success() -> None:
         commit=lambda _conn: events.append("commit"),
         rollback=lambda _conn: events.append("rollback"),
         close=lambda _conn: events.append("close"),
+        cancel=lambda _conn: None,
     )
 
     assert [outcome.status for outcome in outcomes] == ["success"]
@@ -544,6 +515,22 @@ def test_execute_hook_statements_begins_commits_and_reports_success() -> None:
         "commit",
         "close",
     ]
+
+
+def test_execute_hook_statements_fails_closed_without_cancellation() -> None:
+    calls: list[str] = []
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        execute_hook_statements(
+            [HookExecutionStatement("SELECT 1", 7.0)],
+            {"phase": "pre_extract"},
+            None,
+            connect=lambda: calls.append("connect"),
+            execute=lambda *_args: calls.append("execute"),
+        )
+
+    assert raised.value.outcome.error_code == "timeout_unenforceable"
+    assert calls == []
 
 
 def test_execute_hook_statements_timeout_cancels_and_redacts_failure(
@@ -710,12 +697,15 @@ def test_execute_hook_statements_reraises_process_cancellation_and_closes(
             connect=lambda: connection,
             execute=execute,
             close=lambda conn: conn.close(),
+            cancel=lambda _conn: None,
         )
     assert connection.closed is True
 
 
-def test_snowflake_hooks_use_execute_timeout_without_cursor_cancel(
+@pytest.mark.parametrize("source_type", ["clickhouse", "snowflake"])
+def test_sources_without_cancel_report_unenforceable_timeout(
     monkeypatch: pytest.MonkeyPatch,
+    source_type: str,
 ) -> None:
     class Cursor:
         def __init__(self) -> None:
@@ -745,18 +735,25 @@ def test_snowflake_hooks_use_execute_timeout_without_cursor_cancel(
 
     cursor = Cursor()
     connection = Connection(cursor)
-    source = SnowflakeSource()
-    profile = SnowflakeProfile(type="snowflake", account="a", user="u")
-    monkeypatch.setattr(source, "_connect", lambda _profile, **_kwargs: connection)
+    if source_type == "clickhouse":
+        source: Any = ClickHouseSource()
+        profile: Any = ClickHouseProfile(type="clickhouse")
+        monkeypatch.setattr(source, "_connect", lambda _profile: _HookClient())
+    else:
+        source = SnowflakeSource()
+        profile = SnowflakeProfile(type="snowflake", account="a", user="u")
+        monkeypatch.setattr(source, "_connect", lambda _profile, **_kwargs: connection)
 
-    source.execute_hook(
-        [HookExecutionStatement("SELECT 1", 7.0)],
-        profile,
-        {"phase": "pre_extract"},
-        None,
-    )
+    with pytest.raises(SqlHookExecutionError) as raised:
+        source.execute_hook(
+            [HookExecutionStatement("SELECT 1", 7.0)],
+            profile,
+            {"phase": "pre_extract"},
+            None,
+        )
 
-    assert cursor.calls == [("SELECT 1", {"timeout": 7.0})]
+    assert raised.value.outcome.error_code == "timeout_unenforceable"
+    assert cursor.calls == []
 
 
 def test_execute_hook_statements_driver_failure_reports_only_safe_code() -> None:
@@ -777,6 +774,7 @@ def test_execute_hook_statements_driver_failure_reports_only_safe_code() -> None
             connect=lambda: connection,
             execute=execute,
             rollback=lambda conn: rolled_back.append(conn),
+            cancel=lambda _conn: None,
         )
 
     assert raised.value.outcome.status == "failed"
@@ -817,6 +815,7 @@ def test_execute_hook_statements_commit_failure_rolls_back_and_closes_safely() -
             commit=lambda _conn: connection.commit(),
             rollback=lambda _conn: connection.rollback(),
             close=lambda _conn: connection.close(),
+            cancel=lambda _conn: None,
         )
 
     assert raised.value.outcome.error_code == "CommitError:400"
@@ -868,7 +867,7 @@ def test_dbapi_hook_executor_closes_connection_when_cursor_creation_fails() -> N
     assert connection.closed is True
 
 
-@pytest.mark.parametrize("kind", ["databricks", "snowflake"])
+@pytest.mark.parametrize("kind", ["databricks"])
 def test_native_hook_sources_close_connection_when_cursor_creation_fails(
     monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
@@ -903,7 +902,7 @@ def test_native_hook_sources_close_connection_when_cursor_creation_fails(
     assert connection.closed is True
 
 
-@pytest.mark.parametrize("kind", ["databricks", "snowflake"])
+@pytest.mark.parametrize("kind", ["databricks"])
 def test_native_hook_sources_close_connection_when_cursor_close_fails(
     monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
@@ -984,6 +983,7 @@ def test_dbapi_hook_executor_configures_timeout_and_uses_custom_executor() -> No
         configure_timeout=lambda _conn, _cursor, timeout: calls.append(("timeout", timeout)),
         execute=lambda _conn, _cursor, sql, timeout: calls.append((sql, timeout)),
         autocommit=True,
+        cancel=lambda _conn: None,
     )
 
     assert outcomes[0].status == "success"

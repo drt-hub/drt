@@ -304,6 +304,15 @@ def _run_one(
         except Exception as e:
             from drt.cli.errors import format_error, render_to_console
 
+            snapshot = ctx.full_refresh_snapshots.get(sync.name)
+            if snapshot is not None:
+                from drt.sources.base import SqlHookExecutionError
+
+                if isinstance(e, SqlHookExecutionError) and e.outcome.phase == "pre_extract":
+                    from drt.state.reset import restore_watermark_reset
+
+                    restore_watermark_reset(ctx.state_mgr, snapshot)
+
             elapsed = round(time.monotonic() - t0, 2)
             fe = format_error(sync.name, e)
             entry: dict[str, object] = {
@@ -1502,8 +1511,6 @@ def run(
         exit_code = 1
         raise
     finally:
-        if full_refresh_snapshots and exit_code != 0:
-            _restore_full_refresh_snapshots(state_bundle.state, full_refresh_snapshots)
         _write_run_results(
             target_path,
             run_id=run_id,

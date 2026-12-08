@@ -160,7 +160,7 @@ def test_failed_pre_extract_hook_restores_full_refresh_watermark(project: Path) 
     assert after is not None and after.last_cursor_value == "2026-06-01"
 
 
-def test_partial_failure_restores_all_full_refresh_watermarks(project: Path) -> None:
+def test_partial_failure_restores_only_failed_pre_extract_watermark(project: Path) -> None:
     for name, hook in (
         ("a_good", None),
         ("b_bad", {"pre_extract": [{"sql": "SELECT * FROM missing_table"}]}),
@@ -195,9 +195,10 @@ def test_partial_failure_restores_all_full_refresh_watermarks(project: Path) -> 
 
     assert result.exit_code == 1
     state = StateManager(project)
-    for name in ("a_good", "b_bad"):
-        after = state.get_last_sync(name)
-        assert after is not None and after.last_cursor_value == f"old-{name}"
+    good = state.get_last_sync("a_good")
+    bad = state.get_last_sync("b_bad")
+    assert good is not None and good.last_cursor_value != "old-a_good"
+    assert bad is not None and bad.last_cursor_value == "old-b_bad"
 
 
 def test_without_the_flag_nothing_is_reset(project: Path) -> None:

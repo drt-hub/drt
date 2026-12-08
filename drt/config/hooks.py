@@ -36,16 +36,18 @@ DEFAULT_HOOK_TIMEOUT = "5m"
 MAX_HOOK_TIMEOUT = timedelta(hours=1)
 _DURATION_JSON_PATTERN = DURATION_JSON_PATTERN
 
+# Source hooks require a cancellation path in addition to a native statement
+# timeout.  ClickHouse and Snowflake currently have native timeout settings but
+# no safe callback that can interrupt a blocked client execute, so validation
+# rejects them until their adapters provide one.
 SOURCE_HOOK_TYPES = frozenset(
     {
         "bigquery",
-        "clickhouse",
         "databricks",
         "duckdb",
         "mysql",
         "postgres",
         "redshift",
-        "snowflake",
         "sqlite",
         "sqlserver",
     }
