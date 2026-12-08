@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from drt.mcp.tools._retry_safety import is_delivery_unknown
+
 if TYPE_CHECKING:
     from drt.mcp._context import McpContext
 
@@ -24,6 +26,24 @@ def get_status(
         return {"error": "allow_empty only applies together with check=True."}
 
     bundle = build_state_bundle(ctx.load_project_for_state(), ctx.project_dir)
+    sync_configs = {sync.name: sync for sync in ctx.load_syncs()}
+
+    def state_payload(name: str, state: Any) -> dict[str, Any]:
+        sync = sync_configs.get(name)
+        payload: dict[str, Any] = {
+            "last_run_at": state.last_run_at,
+            "records_synced": state.records_synced,
+            "status": state.status,
+            "last_cursor_value": state.last_cursor_value,
+            "error": state.error,
+        }
+        if sync is not None:
+            payload["retry_creates"] = bool(getattr(sync.destination, "retry_creates", False))
+            if sync.sync.dlq is not None and sync.sync.dlq.enabled:
+                payload["delivery_unknown_count"] = sum(
+                    is_delivery_unknown(entry.error_message) for entry in bundle.dlq.read(name)
+                )
+        return payload
 
     if check:
         # Same verdict as `drt status --check` (#1224): freshness against
@@ -54,23 +74,6 @@ def get_status(
         if sync_name not in states:
             return {"error": f"No state found for sync '{sync_name}'."}
         s = states[sync_name]
-        return {
-            sync_name: {
-                "last_run_at": s.last_run_at,
-                "records_synced": s.records_synced,
-                "status": s.status,
-                "last_cursor_value": s.last_cursor_value,
-                "error": s.error,
-            }
-        }
+        return {sync_name: state_payload(sync_name, s)}
 
-    return {
-        name: {
-            "last_run_at": s.last_run_at,
-            "records_synced": s.records_synced,
-            "status": s.status,
-            "last_cursor_value": s.last_cursor_value,
-            "error": s.error,
-        }
-        for name, s in states.items()
-    }
+    return {name: state_payload(name, s) for name, s in states.items()}

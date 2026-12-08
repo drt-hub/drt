@@ -17,6 +17,8 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from drt.mcp._context import McpContext
 
+from drt.mcp.tools._retry_safety import row_error_to_dict
+
 
 def run_sync(
     ctx: McpContext,
@@ -214,6 +216,8 @@ def run_sync(
             "success": 0,
             "failed": 1,
             "errors": [str(exc)],
+            "retry_creates": bool(getattr(sync.destination, "retry_creates", False)),
+            "delivery_unknown_count": 0,
         }
         if isinstance(exc, GuardTripped):
             failure_response["guards"] = guards_outcome_of(exc)
@@ -226,7 +230,17 @@ def run_sync(
         "dry_run": dry_run,
         "success": result.success,
         "failed": result.failed,
+        "rows_extracted": result.rows_extracted,
+        "rows_synced": result.success,
+        "rows_skipped": result.skipped,
+        "rows_skipped_no_match": result.skipped_no_match,
         "errors": result.errors[:10],  # cap at 10 to avoid huge payloads
+        "row_errors": [row_error_to_dict(error) for error in result.row_errors[:100]],
+        "row_errors_truncated": len(result.row_errors) > 100,
+        "delivery_unknown_count": sum(
+            row_error_to_dict(error)["delivery_unknown"] for error in result.row_errors
+        ),
+        "retry_creates": bool(getattr(sync.destination, "retry_creates", False)),
     }
     if result.ddl:
         response["ddl"] = result.ddl

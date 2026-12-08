@@ -217,9 +217,12 @@ def create_server(project_dir: Path | None = None) -> Any:
                 exclusions as ``backfill_start``.
 
         Returns:
-            Result summary with success count, failed count, errors, and
-            (when ``compute_diff=True``) a ``diff`` field with the
-            structured preview.
+            Result summary with row counts, structured ``row_errors`` (without
+            record previews), ``delivery_unknown_count``, the configured
+            ``retry_creates`` policy, and (when ``compute_diff=True``) a
+            ``diff`` field with the structured preview. A delivery-unknown row
+            may already have been accepted by the destination; search the
+            destination before replaying its DLQ row.
         """
         return _run_sync(
             ctx,
@@ -443,7 +446,10 @@ def create_server(project_dir: Path | None = None) -> Any:
 
         Returns:
             Dict of sync_name → last run status (last_run_at, records_synced,
-            status, last_cursor_value); with ``check``, the freshness verdict.
+            status, last_cursor_value, retry_creates). When the sync has an
+            enabled DLQ, ``delivery_unknown_count`` counts delivery-unknown
+            queued rows; it is omitted when no DLQ is configured. With
+            ``check``, returns the freshness verdict instead.
         """
         return _get_status(ctx, sync_name, check, allow_empty)
 
@@ -666,7 +672,10 @@ def create_server(project_dir: Path | None = None) -> Any:
             A summary with ``status``
             ("empty" | "cleared" | "dry_run" | "ok" | "failed") and, for a
             real run, ``succeeded`` / ``still_failing`` / ``remaining_depth``
-            counts. A failed staged finalize also includes ``error``.
+            counts, ``delivery_unknown`` failures, and the configured
+            ``retry_creates`` policy. A failed staged finalize also includes
+            ``error``. Delivery-unknown rows must be checked in the destination
+            before another replay; this tool does not search the destination.
         """
         return _retry(ctx, sync_name, limit=limit, dry_run=dry_run, clear=clear)
 
@@ -706,6 +715,9 @@ def create_server(project_dir: Path | None = None) -> Any:
 
         Returns:
             The manifest as a JSON-serializable dict (schema-versioned).
+            The versioned manifest does not add destination retry policy or
+            row-level delivery-unknown fields; use ``drt_get_status`` and
+            ``drt_dlq`` for those operational details.
         """
         return _get_manifest(
             ctx,

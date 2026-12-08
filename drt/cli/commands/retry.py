@@ -22,6 +22,7 @@ import typer
 
 from drt.cli._app import app
 from drt.cli.output import console, print_error
+from drt.mcp.tools._retry_safety import is_delivery_unknown
 
 if TYPE_CHECKING:
     from drt.config.models import ProjectConfig, SyncConfig
@@ -243,6 +244,7 @@ def _replay_dead_letters(
 
     succeeded = 0
     failed_again = 0
+    delivery_unknown_again = 0
     retry_groups: Iterator[tuple[list[DeadLetter], SyncResult]]
 
     if isinstance(dest, StagedDestination) and not to_retry:
@@ -430,19 +432,22 @@ def _replay_dead_letters(
                             group_delivered_ids.add(entry.id)
                         continue
                     err = err_by_idx.get(i)
+                    error_message = (
+                        err.error_message
+                        if err is not None
+                        else (
+                            "not attempted: the destination stopped after a failure"
+                            if i in unattempted_idx
+                            or (unattempted_skips and not attributed_unattempted)
+                            else (result.errors[0] if result.errors else "retry failed")
+                        )
+                    )
+                    if is_delivery_unknown(error_message):
+                        delivery_unknown_again += 1
                     updates[entry.id] = DeadLetter(
                         id=entry.id,  # same identity — a retried entry is not a new one (#955)
                         record=entry.record,
-                        error_message=(
-                            err.error_message
-                            if err is not None
-                            else (
-                                "not attempted: the destination stopped after a failure"
-                                if i in unattempted_idx
-                                or (unattempted_skips and not attributed_unattempted)
-                                else (result.errors[0] if result.errors else "retry failed")
-                            )
-                        ),
+                        error_message=error_message,
                         http_status=err.http_status if err is not None else None,
                         timestamp=entry.timestamp,  # preserve first-seen time
                         # A row the destination never reached (attributed unattempted)
@@ -587,6 +592,7 @@ def _replay_dead_letters(
         "succeeded": succeeded,
         "still_failing": failed_again,
         "skipped_duplicate": len(duplicate_ids),
+        "delivery_unknown": delivery_unknown_again,
         "remaining_depth": len(final),
         "status": "ok",
     }

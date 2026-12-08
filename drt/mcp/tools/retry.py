@@ -28,7 +28,7 @@ def retry(
     if sync is None:
         return {"error": f"No sync named '{sync_name}' found."}
 
-    return replay_dead_letters(
+    result = replay_dead_letters(
         sync,
         project=ctx.load_project_for_state(),
         limit=limit,
@@ -36,3 +36,5 @@ def retry(
         clear=clear,
         project_dir=ctx.project_dir,
     )
+    result["retry_creates"] = bool(getattr(sync.destination, "retry_creates", False))
+    return result

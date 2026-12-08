@@ -68,6 +68,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Agent skills and MCP recovery surfaces**: retry safety now documents
+  delivery-unknown recovery, `destination.retry_creates`, keyed/reconcilable
+  creates, supported windowed backfill limits, Kafka, Zendesk bulk polling, and
+  Salesforce Bulk match policies. MCP run/retry/status responses now expose
+  structured retry-safety outcomes without row previews.
+
 ### Added
 
 - **Local DuckDB destination** ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md)): `type: duckdb` writes to pre-created local DuckDB tables with parameterized transactional `insert` or keyed `merge` batches. MotherDuck URIs, managed tables, advanced modes and destination planning remain later slices.
