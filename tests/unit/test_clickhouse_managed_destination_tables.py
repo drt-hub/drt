@@ -167,6 +167,58 @@ def test_existing_type_drift_is_rejected_before_any_ddl() -> None:
     client.command.assert_not_called()
 
 
+def test_ignore_still_rejects_type_drift_on_shared_columns() -> None:
+    """ignore applies to new columns, not incompatible shared columns."""
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result(
+            [
+                ("id", "Int64", "", "", "", ""),
+                ("name", "Int64", "", "", "", ""),
+            ]
+        ),
+    ]
+    options = SyncOptions()
+    options._source_column_types = {"id": "integer", "name": "string"}
+
+    with patch.object(destination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="incompatible.*name.*string -> Int64"):
+            destination.prepare_table(
+                [{"id": 1, "name": "wrong family"}],
+                _config(manage_table=True, on_schema_change="ignore"),
+                options,
+                dry_run=False,
+            )
+
+    client.command.assert_not_called()
+
+
+def test_managed_replacing_merge_rejects_sparse_records_before_insert() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result(
+            [
+                ("id", "Int64", "", "", "", ""),
+                ("note", "Nullable(String)", "", "", "", ""),
+            ]
+        ),
+    ]
+
+    with patch.object(destination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="ReplacingMergeTree.*sparse records.*note"):
+            destination.load(
+                [{"id": 1, "note": "kept"}, {"id": 1}],
+                _config(manage_table=True),
+                SyncOptions(),
+            )
+
+    client.insert.assert_not_called()
+
+
 def test_existing_version_column_must_have_a_supported_family() -> None:
     destination = ClickHouseDestination()
     client = MagicMock()
@@ -968,7 +1020,7 @@ def test_low_cardinality_nullable_destination_column_is_not_required() -> None:
 
     with patch.object(destination, "_connect", return_value=client):
         preparation = destination.prepare_table(
-            [{"id": 1}], _config(manage_table=True), SyncOptions(), dry_run=False
+            [{"id": 1}], _config(manage_table=True, upsert_key=None), SyncOptions(), dry_run=False
         )
 
     assert preparation.records == [{"id": 1}]

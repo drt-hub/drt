@@ -30,7 +30,7 @@ table without granting CREATE permission.
 | Table missing, `manage_table: false` | Error naming the table | Same | Same |
 | Source has a new column | Error naming columns | Warn and load only shared columns | Add nullable columns, then load |
 | Destination column absent from source | Allowed when nullable or defaulted; otherwise error | Same | Same |
-| Incompatible type, when source metadata is available | Error with migration guidance | Not checked | Error with migration guidance |
+| Incompatible type, when source metadata is available | Error with migration guidance | Error for shared columns; ignored new columns are not checked | Error with migration guidance |
 
 PostgreSQL and MySQL creation/appends use declared `sync.columns` types when present, then source
 cursor metadata when a source exposes it, then the portable `TEXT` fallback. Declarations are
@@ -84,6 +84,12 @@ drt emits that fact in the create-time log and plan. Every key and version value
 and non-null before CREATE or ALTER. Without an upsert key it uses `MergeTree ORDER BY tuple()`.
 ReplacingMergeTree settles duplicates only during merges, so reads that require one row per key
 should use `FINAL` or `argMax`.
+
+Managed ClickHouse tables with an `upsert_key` use full-row ReplacingMergeTree replacement, not
+partial updates. Every source record must therefore include every destination column, including
+nullable or defaulted columns; otherwise an omitted value can replace a destination-only value
+with its default during a merge. Sparse records fail before INSERT. Use a complete model output or
+migrate to a write path with explicit partial-update semantics.
 
 ## Dry runs and plans
 

@@ -24,6 +24,8 @@ needed.
 
 from __future__ import annotations
 
+from decimal import Decimal
+
 import pytest
 
 pytest.importorskip("clickhouse_connect")
@@ -296,6 +298,48 @@ def test_finalize_diff_mirror_skips_empty_removed_list() -> None:
 
     assert result is None
     client.command.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("source_type", "value", "expected"),
+    [
+        ("numeric", Decimal("1E+40"), "10000000000000000000000000000000000000000"),
+        ("json", {"a": 1}, '{"a": 1}'),
+    ],
+)
+def test_managed_tracked_mirror_uses_the_inserted_key_encoding(
+    source_type: str, value: Any, expected: str
+) -> None:
+    """A managed String key must use one representation for INSERT and tracking."""
+    dest = ClickHouseDestination()
+    load_client = _fake_client()
+    load_client.query.side_effect = [
+        MagicMock(result_rows=[(1,)]),
+        MagicMock(result_rows=[("id", "String", "", "", "", "")]),
+    ]
+    from drt.destinations._mirror_state import key_hash
+
+    finalize_client = _state_client(previous_exists=True)
+    config = _config(manage_table=True)
+    opts = _tracked_options()
+    opts._source_column_types = {"id": source_type}
+
+    with patch.object(ClickHouseDestination, "_connect", return_value=load_client):
+        dest.load([{"id": value}], config, opts)
+    with patch.object(ClickHouseDestination, "_connect", return_value=finalize_client):
+        dest.finalize_sync(config, opts)
+
+    assert load_client.insert.call_args.args[1] == [[expected]]
+    diff_call = next(
+        call
+        for call in finalize_client.query.call_args_list
+        if call.args and str(call.args[0]).startswith("SELECT key_hash, key_json")
+    )
+    assert diff_call.kwargs["parameters"]["current_hashes"] == [key_hash((expected,))]
+    assert not any(
+        "DELETE" in (call.args[0] if call.args else "") and "`scores`" in call.args[0]
+        for call in finalize_client.command.call_args_list
+    )
 
 
 # ---------------------------------------------------------------------------

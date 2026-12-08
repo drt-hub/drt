@@ -244,6 +244,10 @@ class ClickHouseDestination:
                 statement = self._managed_build_create_table(
                     config, source_columns, sync_options._source_column_types, records
                 )
+                if config.upsert_key:
+                    self._managed_validate_replacing_merge_records(
+                        records, source_columns, config.table
+                    )
                 ddl.append(statement)
                 if config.upsert_key and not config.version_column:
                     warnings.append(self._managed_replacing_warning(config.table))
@@ -322,6 +326,10 @@ class ClickHouseDestination:
                         "but it must be a UInt/Int or DateTime family column. Migrate the "
                         "table before loading."
                     )
+            if config.upsert_key:
+                self._managed_validate_replacing_merge_records(
+                    records, self._managed_known_destination_types, config.table
+                )
 
             self._managed_reconstruct_encoded_columns(
                 records,
@@ -479,6 +487,27 @@ class ClickHouseDestination:
             )
 
     @staticmethod
+    def _managed_validate_replacing_merge_records(
+        records: list[dict[str, Any]], destination_columns: Any, table: str
+    ) -> None:
+        """Reject sparse rows whose ReplacingMergeTree write would reset columns.
+
+        ClickHouse replaces a keyed row as a whole during a ReplacingMergeTree
+        merge. Omitting a column from INSERT therefore writes its default value
+        in the replacement row; it is not a partial update.
+        """
+        missing = sorted(
+            {column for record in records for column in destination_columns if column not in record}
+        )
+        if missing:
+            raise ValueError(
+                f"Managed ClickHouse table {table!r} uses ReplacingMergeTree with an "
+                f"upsert_key; sparse records are unsafe because omitted columns are "
+                f"replaced by their defaults. Every record must include every destination "
+                f"column; missing column(s): {missing}."
+            )
+
+    @staticmethod
     def _managed_validate_upsert_key_values(
         records: list[dict[str, Any]], keys: list[str], table: str
     ) -> None:
@@ -590,6 +619,18 @@ class ClickHouseDestination:
             }
             for record in records
         ]
+
+    def _managed_canonical_key_tuple(
+        self, columns: list[str], values: tuple[Any, ...]
+    ) -> tuple[Any, ...]:
+        """Use the exact key representation sent to a managed INSERT."""
+        encoded = self._managed_encode_json_columns([dict(zip(columns, values, strict=True))])[0]
+        return tuple(encoded[column] for column in columns)
+
+    def _managed_canonical_key_tuples(
+        self, columns: list[str], values: list[tuple[Any, ...]]
+    ) -> list[tuple[Any, ...]]:
+        return [self._managed_canonical_key_tuple(columns, value) for value in values]
 
     def _managed_validate_values_against_destination_types(
         self,
@@ -1166,10 +1207,19 @@ class ClickHouseDestination:
                     for idx, record in enumerate(records):
                         if idx in failed_indices:
                             continue
-                        self._mirror_keys.append(tuple(record.get(k) for k in config.upsert_key))
+                        self._mirror_keys.append(
+                            self._managed_canonical_key_tuple(
+                                config.upsert_key,
+                                tuple(record[k] for k in config.upsert_key),
+                            )
+                        )
                         if scope_cols:
                             assert self._mirror_scopes is not None
-                            self._mirror_scopes.add(tuple(record.get(c) for c in scope_cols))
+                            self._mirror_scopes.add(
+                                self._managed_canonical_key_tuple(
+                                    scope_cols, tuple(record[c] for c in scope_cols)
+                                )
+                            )
         finally:
             client.close()
 
@@ -1567,6 +1617,9 @@ class ClickHouseDestination:
         mutation finishes.
         """
         op = "NOT IN" if negate else "IN"
+        keys = self._managed_canonical_key_tuples(upsert_cols, keys)
+        if scope_cols and scopes:
+            scopes = self._managed_canonical_key_tuples(scope_cols, scopes)
         scope_clause, params = self._scope_clause(scope_cols, scopes)
 
         if len(upsert_cols) == 1:
@@ -1790,9 +1843,14 @@ class ClickHouseDestination:
 
         assert isinstance(config, ClickHouseDestinationConfig)
         sync_name = sync_options._sync_name or config.table
-        current = list({tuple(k) for k in self._mirror_keys or []})
         upsert_cols = config.upsert_key
         assert upsert_cols  # guarded in load()
+        current = list(
+            {
+                self._managed_canonical_key_tuple(upsert_cols, tuple(k))
+                for k in self._mirror_keys or []
+            }
+        )
         table_q = self._quote_ident(config.table)
         state_q = self._quote_ident(STATE_TABLE)
         current_by_hash = {key_hash(k): k for k in current}
@@ -1800,7 +1858,11 @@ class ClickHouseDestination:
 
         scope_cols = sync_options.mirror.scope if sync_options.mirror is not None else None
         scope_positions = [upsert_cols.index(c) for c in scope_cols] if scope_cols else None
-        observed_scopes = set(self._mirror_scopes or set()) if scope_positions else None
+        observed_scopes = (
+            set(self._managed_canonical_key_tuples(scope_cols, list(self._mirror_scopes or set())))
+            if scope_positions and scope_cols
+            else None
+        )
 
         client = self._connect(config)
         try:
