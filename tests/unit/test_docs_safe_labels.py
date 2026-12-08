@@ -37,6 +37,7 @@ from drt.config.models import (
     ClickHouseDestinationConfig,
     DatabricksDestinationConfig,
     DiscordDestinationConfig,
+    DuckDBDestinationConfig,
     EmailSmtpDestinationConfig,
     FileDestinationConfig,
     GitHubActionsDestinationConfig,
@@ -145,6 +146,9 @@ SAMPLES: dict[str, object] = {
         client_user_agent_field="user_agent",
         email_field="email",
     ),
+    "duckdb": DuckDBDestinationConfig(
+        type="duckdb", database=f"/home/{S}/warehouse.duckdb", table="scores", upsert_key=["id"]
+    ),
     "mixpanel": MixpanelDestinationConfig(type="mixpanel", token_env="T"),
     "mysql": MySQLDestinationConfig(
         type="mysql", host=f"{S}.corp", dbname="app", table="scores", upsert_key=["id"]
@@ -232,6 +236,7 @@ EXPECTED_SAFE: dict[str, str] = {
     "linear": "linear (issue)",
     "meta_conversions": "meta_conversions",  # Pixel id dropped
     "mixpanel": "mixpanel",  # endpoint/region dropped
+    "duckdb": "duckdb (scores)",
     "mysql": "mysql (scores)",
     "notion": "notion (database)",  # database uuid dropped
     "parquet": "parquet (users.parquet)",  # directory dropped

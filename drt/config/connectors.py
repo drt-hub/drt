@@ -34,6 +34,7 @@ DESTINATIONS = [
     ("bigquery", "BigQuery"),
     ("clickhouse", "ClickHouse"),
     ("databricks", "Databricks"),
+    ("duckdb", "DuckDB"),
     ("discord", "Discord"),
     ("elasticsearch", "Elasticsearch"),
     ("email_smtp", "Email"),

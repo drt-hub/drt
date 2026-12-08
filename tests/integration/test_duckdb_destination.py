@@ -1,0 +1,1121 @@
+"""Real-DuckDB integration tests for the local destination slice."""
+
+from __future__ import annotations
+
+import datetime as dt
+import os
+import subprocess
+import sys
+from collections.abc import Callable
+from decimal import Decimal
+from pathlib import Path
+from types import SimpleNamespace
+from typing import Any
+
+import pytest
+
+duckdb = pytest.importorskip("duckdb")
+
+from drt.config.models import DuckDBDestinationConfig, SyncOptions  # noqa: E402
+from drt.destinations.duckdb import (  # noqa: E402
+    DuckDBDestination,
+    DuckDBDestinationError,
+    DuckDBFileLockedError,
+)
+
+
+def _config(path: Path, *, table: str = "users", mode: str = "insert", key=None):
+    return DuckDBDestinationConfig(
+        type="duckdb",
+        database=str(path),
+        table=table,
+        mode=mode,
+        upsert_key=key,
+    )
+
+
+def _options(on_error: str = "fail", *, batch_size: int = 100) -> SyncOptions:
+    return SyncOptions(mode="full", on_error=on_error, batch_size=batch_size)
+
+
+def _seed(path: Path, ddl: str) -> None:
+    conn = duckdb.connect(str(path))
+    try:
+        conn.execute(ddl)
+    finally:
+        conn.close()
+
+
+def _rows(path: Path, query: str):
+    conn = duckdb.connect(str(path))
+    try:
+        return conn.execute(query).fetchall()
+    finally:
+        conn.close()
+
+
+class _CursorProxy:
+    """Delegate SQL to a real DuckDB cursor while faulting selected boundaries."""
+
+    def __init__(
+        self,
+        cursor: Any,
+        *,
+        on_execute: Callable[[str], None] | None = None,
+        on_execute_after: Callable[[str], None] | None = None,
+        on_executemany: Callable[[str, Any], None] | None = None,
+    ) -> None:
+        self._cursor = cursor
+        self._on_execute = on_execute
+        self._on_execute_after = on_execute_after
+        self._on_executemany = on_executemany
+
+    def execute(self, query: str, *params: Any) -> Any:
+        if self._on_execute is not None:
+            self._on_execute(query)
+        result = self._cursor.execute(query, *params)
+        if self._on_execute_after is not None:
+            self._on_execute_after(query)
+        return result
+
+    def executemany(self, query: str, params: Any) -> Any:
+        if self._on_executemany is not None:
+            self._on_executemany(query, params)
+        return self._cursor.executemany(query, params)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cursor, name)
+
+
+class _ConnectionProxy:
+    """Keep the database real while making cleanup/failure edges deterministic."""
+
+    def __init__(
+        self,
+        connection: Any,
+        *,
+        on_execute: Callable[[str], None] | None = None,
+        on_execute_after: Callable[[str], None] | None = None,
+        on_executemany: Callable[[str, Any], None] | None = None,
+        fail_rollback: bool = False,
+        fail_close: bool = False,
+    ) -> None:
+        self._connection = connection
+        self._on_execute = on_execute
+        self._on_execute_after = on_execute_after
+        self._on_executemany = on_executemany
+        self._fail_rollback = fail_rollback
+        self._fail_close = fail_close
+
+    def cursor(self) -> _CursorProxy:
+        return _CursorProxy(
+            self._connection.cursor(),
+            on_execute=self._on_execute,
+            on_execute_after=self._on_execute_after,
+            on_executemany=self._on_executemany,
+        )
+
+    def rollback(self) -> None:
+        if self._fail_rollback:
+            raise RuntimeError("rollback cleanup failed")
+        self._connection.rollback()
+
+    def close(self) -> None:
+        if self._fail_close:
+            raise RuntimeError("close cleanup failed")
+        self._connection.close()
+
+
+def _destination_with_proxy(
+    destination: DuckDBDestination,
+    path: Path,
+    connection: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    **proxy_kwargs: Any,
+) -> _ConnectionProxy:
+    proxy = _ConnectionProxy(connection, **proxy_kwargs)
+    driver = SimpleNamespace(connect=lambda _database: proxy)
+    monkeypatch.setattr(destination, "_driver", lambda: driver)
+    return proxy
+
+
+def test_insert_binds_types_sparse_rows_and_quotes_identifiers(tmp_path: Path) -> None:
+    path = tmp_path / "types.duckdb"
+    _seed(
+        path,
+        'CREATE TABLE "odd table" ("select" INTEGER PRIMARY KEY, "text value" '
+        "VARCHAR DEFAULT 'default', "
+        "flag BOOLEAN, event_date DATE, event_ts TIMESTAMP, amount DECIMAL(10, 2), payload JSON)",
+    )
+    config = _config(path, table="odd table")
+    destination = DuckDBDestination()
+    records = [
+        {
+            "select": 1,
+            "flag": True,
+            "event_date": dt.date(2026, 1, 2),
+            "payload": {"items": [1, None, "x"]},
+        },
+        {
+            "select": 2,
+            "text value": "hello",
+            "flag": False,
+            "event_ts": dt.datetime(2026, 1, 2, 3, 4, 5),
+            "amount": Decimal("12.34"),
+            "payload": [1, None, "x"],
+        },
+    ]
+    try:
+        result = destination.load(records, config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+
+    assert (result.success, result.failed) == (2, 0)
+    assert _rows(
+        path,
+        'SELECT "select", "text value", flag, event_date, event_ts, amount, payload::VARCHAR '
+        'FROM "odd table" ORDER BY "select"',
+    ) == [
+        (
+            1,
+            "default",
+            True,
+            dt.date(2026, 1, 2),
+            None,
+            None,
+            '{"items": [1, null, "x"]}',
+        ),
+        (
+            2,
+            "hello",
+            False,
+            None,
+            dt.datetime(2026, 1, 2, 3, 4, 5),
+            Decimal("12.34"),
+            '[1, null, "x"]',
+        ),
+    ]
+
+
+def test_merge_updates_and_inserts_composite_keys_and_nulls(tmp_path: Path) -> None:
+    path = tmp_path / "merge.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (tenant INTEGER, user_id INTEGER, name VARCHAR, note VARCHAR, "
+        "PRIMARY KEY (tenant, user_id))",
+    )
+    conn = duckdb.connect(str(path))
+    try:
+        conn.execute("INSERT INTO users VALUES (1, 10, 'old', 'keep')")
+    finally:
+        conn.close()
+
+    config = _config(path, mode="merge", key=["tenant", "user_id"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [
+                {"tenant": 1, "user_id": 10, "name": "new", "note": None},
+                {"tenant": 2, "user_id": 20, "name": "inserted", "note": "x"},
+            ],
+            config,
+            _options(),
+        )
+    finally:
+        destination.reset_write_state(config, _options())
+
+    assert (result.success, result.failed) == (2, 0)
+    assert _rows(path, "SELECT * FROM users ORDER BY tenant, user_id") == [
+        (1, 10, "new", None),
+        (2, 20, "inserted", "x"),
+    ]
+
+
+def test_merge_accepts_reversed_composite_key_order(tmp_path: Path) -> None:
+    path = tmp_path / "merge-reversed-key.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (a INTEGER, b INTEGER, name VARCHAR, UNIQUE (a, b))",
+    )
+    config = _config(path, mode="merge", key=["b", "a"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([{"a": 1, "b": 2, "name": "inserted"}], config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+
+    assert (result.success, result.failed) == (1, 0)
+    assert _rows(path, "SELECT a, b, name FROM users") == [(1, 2, "inserted")]
+
+
+def test_merge_rejects_case_colliding_input_names_without_record_values(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "merge-case-collision.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    config = _config(path, mode="merge", key=["id"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [{"id": 1, "ID": 2, "name": "must not be written"}],
+            config,
+            _options("skip"),
+        )
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+
+    assert (result.success, result.failed) == (0, 1)
+    error = result.row_errors[0]
+    assert "id" in error.error_message and "ID" in error.error_message
+    assert error.record_preview == '["id", "ID"]'
+    assert "must not be written" not in error.record_preview
+    assert _rows(path, "SELECT * FROM users") == []
+
+
+def test_merge_resolves_exact_and_unique_case_insensitive_column_names() -> None:
+    destination = DuckDBDestination()
+    destination._table_columns = ["id", "ID"]
+
+    assert destination._canonical_record({"id": 1}) == {"id": 1}
+    with pytest.raises(ValueError, match="ambiguous.*catalog columns"):
+        destination._canonical_record({"Id": 1})
+
+
+def test_merge_does_not_use_python_casefold_for_catalog_column_mapping(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "merge-casefold.duckdb"
+    _seed(path, 'CREATE TABLE users ("ß" INTEGER UNIQUE, "ss" INTEGER)')
+    config = _config(path, mode="merge", key=["ẞ"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([{"ẞ": 1, "ss": 2}], config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+
+    assert (result.success, result.failed) == (1, 0)
+    assert _rows(path, 'SELECT "ß", ss FROM users') == [(1, 2)]
+
+
+def test_merge_preflights_duplicate_keys_across_batches_and_keeps_first_row(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "merge-duplicate-batches.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    config = _config(path, mode="merge", key=["id"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [
+                {"id": 1, "name": "first"},
+                {"id": 2, "name": "second"},
+                {"id": 1, "name": "later must not win"},
+                {"id": 3, "name": "third"},
+            ],
+            config,
+            _options("skip", batch_size=2),
+        )
+    finally:
+        destination.reset_write_state(config, _options("skip", batch_size=2))
+
+    assert (result.success, result.failed) == (3, 1)
+    assert result.row_errors[0].batch_index == 2
+    assert result.row_errors[0].error_message == (
+        "DuckDB destination load contains duplicate merge key columns ['id']."
+    )
+    assert result.row_errors[0].record_preview == '["id"]'
+    assert _rows(path, "SELECT id, name FROM users ORDER BY id") == [
+        (1, "first"),
+        (2, "second"),
+        (3, "third"),
+    ]
+
+
+def test_merge_rejects_null_single_key_before_writing_and_skips_it(tmp_path: Path) -> None:
+    path = tmp_path / "merge-null-single.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER UNIQUE, name VARCHAR)")
+    config = _config(path, mode="merge", key=["id"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [{"id": None, "name": "not written"}, {"id": 1, "name": "valid"}],
+            config,
+            _options("skip"),
+        )
+        replay = destination.load(
+            [{"id": None, "name": "still not written"}], config, _options("skip")
+        )
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+
+    assert (result.success, result.failed) == (1, 1)
+    assert result.row_errors[0].error_message == "DuckDB upsert key column 'id' is NULL or missing."
+    assert (replay.success, replay.failed) == (0, 1)
+    assert _rows(path, "SELECT id, name FROM users ORDER BY id NULLS LAST") == [(1, "valid")]
+
+
+def test_merge_rejects_null_composite_key_before_writing_and_fails_batch(tmp_path: Path) -> None:
+    path = tmp_path / "merge-null-composite.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (tenant INTEGER, user_id INTEGER, name VARCHAR, "
+        "UNIQUE (tenant, user_id))",
+    )
+    config = _config(path, mode="merge", key=["tenant", "user_id"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [
+                {"tenant": 1, "user_id": 10, "name": "valid but rolled back"},
+                {"tenant": 1, "user_id": None, "name": "not written"},
+                {"tenant": 2, "user_id": 20, "name": "unattempted"},
+            ],
+            config,
+            _options("fail"),
+        )
+    finally:
+        destination.reset_write_state(config, _options("fail"))
+
+    assert result.success == 0
+    assert result.failed == 2
+    assert result.unattempted == [2]
+    assert result.row_errors[1].error_message == (
+        "DuckDB upsert key column 'user_id' is NULL or missing."
+    )
+    assert _rows(path, "SELECT * FROM users") == []
+
+
+def test_merge_rejects_nan_key_before_writing_and_skips_it(tmp_path: Path) -> None:
+    path = tmp_path / "merge-nan-key.duckdb"
+    _seed(path, "CREATE TABLE users (id DOUBLE UNIQUE, name VARCHAR)")
+    config = _config(path, mode="merge", key=["id"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [{"id": float("nan"), "name": "not written"}, {"id": 1.0, "name": "valid"}],
+            config,
+            _options("skip"),
+        )
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+
+    assert (result.success, result.failed) == (1, 1)
+    assert result.row_errors[0].error_message == "DuckDB upsert key column 'id' cannot be NaN."
+    assert result.row_errors[0].record_preview == '["id"]'
+    assert _rows(path, "SELECT id, name FROM users") == [(1.0, "valid")]
+
+
+def test_merge_rejects_mixed_python_key_types_before_duckdb_coercion(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "merge-mixed-key-types.duckdb"
+    _seed(path, "CREATE TABLE users (id VARCHAR UNIQUE, name VARCHAR)")
+    config = _config(path, mode="merge", key=["id"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [
+                {"id": 1, "name": "integer"},
+                {"id": "1", "name": "string"},
+                {"id": 2, "name": "another integer"},
+            ],
+            config,
+            _options("skip"),
+        )
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+
+    assert (result.success, result.failed) == (2, 1)
+    assert result.row_errors[0].error_message == (
+        "DuckDB upsert key column 'id' has inconsistent Python types across rows: int and str."
+    )
+    assert result.row_errors[0].record_preview == '["id"]'
+    assert _rows(path, "SELECT id, name FROM users ORDER BY id") == [
+        ("1", "integer"),
+        ("2", "another integer"),
+    ]
+
+
+def test_merge_requires_a_matching_unique_or_primary_constraint(tmp_path: Path) -> None:
+    path = tmp_path / "no-key.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER, name VARCHAR)")
+    config = _config(path, mode="merge", key=["id"])
+
+    with pytest.raises(ValueError, match="PRIMARY KEY or UNIQUE"):
+        DuckDBDestination().load([{"id": 1, "name": "x"}], config, _options())
+
+
+def test_merge_rejects_duplicate_upsert_key_columns(tmp_path: Path) -> None:
+    path = tmp_path / "duplicate-key-columns.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    config = _config(path, mode="merge", key=["id", "ID"])
+
+    with pytest.raises(ValueError, match="contains duplicate columns"):
+        DuckDBDestination().load([{"id": 1, "name": "x"}], config, _options())
+
+
+def test_duplicate_key_skip_reports_row_and_keeps_valid_rows(tmp_path: Path) -> None:
+    path = tmp_path / "skip.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    config = _config(path)
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [{"id": 1, "name": "a"}, {"id": 1, "name": "duplicate"}, {"id": 2, "name": "b"}],
+            config,
+            _options("skip"),
+        )
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+
+    assert (result.success, result.failed, result.skipped) == (2, 1, 0)
+    assert result.row_errors[0].batch_index == 1
+    assert _rows(path, "SELECT * FROM users ORDER BY id") == [(1, "a"), (2, "b")]
+
+
+def test_failed_batch_rolls_back_without_removing_earlier_batches(tmp_path: Path) -> None:
+    path = tmp_path / "rollback.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    config = _config(path)
+    destination = DuckDBDestination()
+    try:
+        first = destination.load([{"id": 1, "name": "committed"}], config, _options())
+        second = destination.load(
+            [{"id": 2, "name": "rolled back"}, {"id": 2}],
+            config,
+            _options("fail"),
+        )
+    finally:
+        destination.reset_write_state(config, _options())
+
+    assert first.success == 1
+    assert second.success == 0
+    assert second.failed == 2  # the first row was undone with the failed batch
+    assert second.unattempted == []
+    assert _rows(path, "SELECT * FROM users") == [(1, "committed")]
+
+
+def test_fail_fast_marks_later_rows_unattempted(tmp_path: Path) -> None:
+    path = tmp_path / "unattempted.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    config = _config(path)
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [{"id": 1, "name": "a"}, {"id": 1, "name": "bad"}, {"id": 2, "name": "never"}],
+            config,
+            _options("fail"),
+        )
+    finally:
+        destination.reset_write_state(config, _options("fail"))
+
+    assert result.row_errors[-1].batch_index == 1
+    assert result.unattempted == [2]
+    assert result.skipped == 1
+    assert _rows(path, "SELECT * FROM users") == []
+
+
+def test_same_path_mutex_is_released_by_reset(tmp_path: Path) -> None:
+    path = tmp_path / "mutex.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    config = _config(path)
+    first = DuckDBDestination()
+    second = DuckDBDestination()
+    try:
+        first.load([{"id": 1}], config, _options())
+        with pytest.raises(DuckDBFileLockedError, match="serialize writers"):
+            second.load([{"id": 2}], config, _options())
+    finally:
+        first.reset_write_state(config, _options())
+        second.reset_write_state(config, _options())
+    assert second.load([{"id": 2}], config, _options()).success == 1
+    second.reset_write_state(config, _options())
+
+
+def test_empty_batch_is_a_noop_without_claiming_the_file(tmp_path: Path) -> None:
+    path = tmp_path / "empty.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    config = _config(path)
+    first = DuckDBDestination()
+    second = DuckDBDestination()
+
+    assert first.load([], config, _options()).total == 0
+    try:
+        assert second.load([{"id": 1}], config, _options()).success == 1
+    finally:
+        first.reset_write_state(config, _options())
+        second.reset_write_state(config, _options())
+
+
+def test_cross_process_file_lock_fails_fast(tmp_path: Path) -> None:
+    path = tmp_path / "cross-process.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    script = (
+        "import duckdb, sys, time; "
+        "c=duckdb.connect(sys.argv[1]); c.execute('BEGIN'); "
+        "c.execute(\"INSERT INTO users VALUES (1)\"); print('ready', flush=True); time.sleep(10)"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", script, str(path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONUNBUFFERED": "1"},
+    )
+    try:
+        assert process.stdout is not None
+        assert process.stdout.readline().strip() == "ready"
+        with pytest.raises(DuckDBFileLockedError, match="Automatic write retry is disabled"):
+            DuckDBDestination().load([{"id": 2}], _config(path), _options())
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
+
+
+def test_qualified_merge_table_uses_real_duckdb(tmp_path: Path) -> None:
+    destination = DuckDBDestination()
+
+    path = tmp_path / "qualified-merge.duckdb"
+    _seed(
+        path,
+        "CREATE SCHEMA analytics; "
+        "CREATE TABLE analytics.users (id INTEGER PRIMARY KEY, name VARCHAR)",
+    )
+    config = _config(path, table="ANALYTICS.USERS", mode="merge", key=["id"])
+    try:
+        result = destination.load([{"id": 1, "name": "first"}], config, _options())
+        cached = destination.load([{"id": 1, "name": "updated"}], config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+    assert (result.success, cached.success) == (1, 1)
+    assert _rows(path, "SELECT * FROM analytics.users") == [(1, "updated")]
+
+
+def test_merge_key_only_row_uses_do_nothing_and_missing_inputs_are_actionable(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "merge-inputs.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    config = _config(path, mode="merge", key=["id"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([{"id": 1}], config, _options())
+        duplicate = destination.load([{"id": 1}], config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+    assert (result.success, duplicate.success) == (1, 1)
+    assert _rows(path, "SELECT * FROM users") == [(1, None)]
+
+    missing_table = DuckDBDestination()
+    missing_config = _config(path, table="does_not_exist", mode="merge", key=["id"])
+    try:
+        with pytest.raises(duckdb.CatalogException, match="does_not_exist"):
+            missing_table.load([{"id": 1}], missing_config, _options())
+    finally:
+        missing_table.reset_write_state(missing_config, _options())
+
+    missing_key = DuckDBDestination()
+    missing_key_config = _config(path, mode="merge", key=["not_a_column"])
+    try:
+        with pytest.raises(ValueError, match="not_a_column.*not present"):
+            missing_key.load([{"not_a_column": 1}], missing_key_config, _options())
+    finally:
+        missing_key.reset_write_state(missing_key_config, _options())
+
+    connection = duckdb.connect(str(path))
+    cursor = connection.cursor()
+
+    class EmptyMetadataCursor:
+        def execute(self, query: str, *params: Any) -> Any:
+            cursor.execute(query, *params)
+            return self
+
+        def fetchall(self) -> list[Any]:
+            return []
+
+    defensive_destination = DuckDBDestination()
+    try:
+        with pytest.raises(ValueError, match="users.*create the table first"):
+            defensive_destination._validate_merge_target(EmptyMetadataCursor(), config, _options())
+    finally:
+        cursor.close()
+        connection.close()
+
+
+def test_switching_database_requires_reset(tmp_path: Path) -> None:
+    first_path = tmp_path / "first.duckdb"
+    second_path = tmp_path / "second.duckdb"
+    _seed(first_path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    _seed(second_path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    destination = DuckDBDestination()
+    first_config = _config(first_path)
+    second_config = _config(second_path)
+    try:
+        assert destination.load([{"id": 1}], first_config, _options()).success == 1
+        with pytest.raises(DuckDBDestinationError, match="cannot switch database paths"):
+            destination.load([{"id": 2}], second_config, _options())
+    finally:
+        destination.reset_write_state(first_config, _options())
+
+
+def test_non_lock_connection_failure_is_not_reclassified(tmp_path: Path) -> None:
+    directory = tmp_path / "not-a-database"
+    directory.mkdir()
+    config = _config(directory)
+    destination = DuckDBDestination()
+    with pytest.raises(duckdb.IOException, match="Is a directory"):
+        destination.load([{"id": 1}], config, _options())
+
+    path = tmp_path / "after-failure.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    config = _config(path)
+    try:
+        assert destination.load([{"id": 1}], config, _options()).success == 1
+    finally:
+        destination.reset_write_state(config, _options())
+
+
+def test_empty_record_is_rejected_without_writing_or_leaking_target_details(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "empty-record.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    config = _config(path)
+    destination = DuckDBDestination()
+    try:
+        with pytest.raises(ValueError, match="index 0.*no fields to write") as caught:
+            destination.load([{}], config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+    assert str(path) not in str(caught.value)
+    assert _rows(path, "SELECT * FROM users") == []
+
+
+def test_empty_record_is_a_row_error_under_skip_and_valid_rows_are_written(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "empty-record-skip.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    config = _config(path)
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [{"id": 1}, {}, {"id": 2}],
+            config,
+            _options("skip"),
+        )
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+
+    assert (result.success, result.failed, result.skipped) == (2, 1, 0)
+    assert result.row_errors[0].batch_index == 1
+    assert "no fields to write" in result.row_errors[0].error_message
+    assert _rows(path, "SELECT * FROM users ORDER BY id") == [(1,), (2,)]
+
+
+def test_normal_batch_commit_failure_resets_connection_for_next_batch(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "batch-commit-reset.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    first_connection = duckdb.connect(str(path))
+
+    def fail_after_commit(query: str) -> None:
+        if "COMMIT" in query.upper():
+            raise RuntimeError("commit transport failed after persistence")
+
+    first_proxy = _ConnectionProxy(first_connection, on_execute_after=fail_after_commit)
+    first_connect = True
+
+    def connect(_database: str) -> Any:
+        nonlocal first_connect
+        if first_connect:
+            first_connect = False
+            return first_proxy
+        return duckdb.connect(str(path))
+
+    driver = SimpleNamespace(connect=connect)
+    destination = DuckDBDestination()
+    monkeypatch.setattr(destination, "_driver", lambda: driver)
+    config = _config(path)
+    try:
+        with pytest.raises(DuckDBDestinationError, match="delivery is unknown"):
+            destination.load([{"id": 1}], config, _options())
+        assert destination._connection is None
+    finally:
+        destination.reset_write_state(config, _options())
+
+    assert _rows(path, "SELECT * FROM users") == [(1,)]
+
+    assert destination.load([{"id": 2}], config, _options()).success == 1
+    destination.reset_write_state(config, _options())
+    assert _rows(path, "SELECT * FROM users ORDER BY id") == [(1,), (2,)]
+
+
+def test_fail_fast_row_error_is_stable_and_does_not_leak_batch_values(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "commit-error.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    real_connection = duckdb.connect(str(path))
+    rollback_count = 0
+
+    def fail_commit_then_rollback(query: str) -> None:
+        nonlocal rollback_count
+        if "COMMIT" in query.upper():
+            raise RuntimeError("commit transport failed")
+        if "ROLLBACK" in query.upper():
+            rollback_count += 1
+            if rollback_count == 1:
+                raise RuntimeError("rollback transport failed")
+
+    destination = DuckDBDestination()
+    _destination_with_proxy(
+        destination,
+        path,
+        real_connection,
+        monkeypatch,
+        on_execute=fail_commit_then_rollback,
+    )
+    config = _config(path)
+    try:
+        with pytest.raises(DuckDBDestinationError) as caught:
+            destination.load([{"id": 1, "name": "secret-value"}], config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+    assert str(caught.value) == (
+        "DuckDB batch commit failed; delivery is unknown and no automatic write retry was "
+        "attempted. Inspect the target before replaying."
+    )
+    assert str(path) not in str(caught.value)
+    assert "secret-value" not in str(caught.value)
+    assert _rows(path, "SELECT * FROM users") == []
+
+
+def test_initial_rollback_failure_is_delivery_unknown_and_resets_connection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "initial-rollback.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    real_connection = duckdb.connect(str(path))
+    calls: list[tuple[str, str]] = []
+
+    def record_execute(query: str) -> None:
+        calls.append(("execute", query))
+        if query.upper() == "ROLLBACK":
+            raise RuntimeError("initial rollback failed")
+
+    def record_executemany(query: str, _params: Any) -> None:
+        calls.append(("executemany", query))
+
+    destination = DuckDBDestination()
+    _destination_with_proxy(
+        destination,
+        path,
+        real_connection,
+        monkeypatch,
+        on_execute=record_execute,
+        on_executemany=record_executemany,
+    )
+    config = _config(path)
+    try:
+        assert destination.load([{"id": 1}], config, _options()).success == 1
+        with pytest.raises(DuckDBDestinationError) as caught:
+            destination.load([{"id": 2}, {"id": 2}], config, _options("fail"))
+    finally:
+        destination.reset_write_state(config, _options("fail"))
+
+    assert str(caught.value) == (
+        "DuckDB batch commit failed; delivery is unknown and no automatic write retry was "
+        "attempted. Inspect the target before replaying."
+    )
+    assert destination._connection is None
+    assert calls == [
+        ("execute", "BEGIN"),
+        ("executemany", 'INSERT INTO "users" ("id") VALUES (?)'),
+        ("execute", "COMMIT"),
+        ("execute", "BEGIN"),
+        ("executemany", 'INSERT INTO "users" ("id") VALUES (?)'),
+        ("execute", "ROLLBACK"),
+    ]
+    assert _rows(path, "SELECT * FROM users ORDER BY id") == [(1,)]
+
+
+def test_diagnostic_rollback_failure_is_delivery_unknown_and_resets_connection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "diagnostic-rollback.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    real_connection = duckdb.connect(str(path))
+    rollback_count = 0
+    calls: list[tuple[str, str]] = []
+
+    def fail_diagnostic_rollback(query: str) -> None:
+        calls.append(("execute", query))
+        nonlocal rollback_count
+        if "ROLLBACK" in query.upper():
+            rollback_count += 1
+            if rollback_count >= 2:
+                raise RuntimeError("diagnostic rollback failed")
+
+    def record_executemany(query: str, _params: Any) -> None:
+        calls.append(("executemany", query))
+
+    destination = DuckDBDestination()
+    _destination_with_proxy(
+        destination,
+        path,
+        real_connection,
+        monkeypatch,
+        on_execute=fail_diagnostic_rollback,
+        on_executemany=record_executemany,
+    )
+    config = _config(path)
+    try:
+        with pytest.raises(DuckDBDestinationError) as caught:
+            destination.load([{"id": 1}, {"id": 1}], config, _options("skip"))
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+    assert str(caught.value) == (
+        "DuckDB batch commit failed; delivery is unknown and no automatic write retry was "
+        "attempted. Inspect the target before replaying."
+    )
+    assert destination._connection is None
+    assert calls == [
+        ("execute", "BEGIN"),
+        ("executemany", 'INSERT INTO "users" ("id") VALUES (?)'),
+        ("execute", "ROLLBACK"),
+        ("execute", "BEGIN"),
+        ("executemany", 'INSERT INTO "users" ("id") VALUES (?)'),
+        ("executemany", 'INSERT INTO "users" ("id") VALUES (?)'),
+        ("execute", "ROLLBACK"),
+    ]
+    assert _rows(path, "SELECT * FROM users") == []
+
+
+def test_diagnostic_failure_is_reported_when_no_row_reproduces_batch_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "unidentified-failure.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    real_connection = duckdb.connect(str(path))
+
+    def fail_only_multirow_insert(_query: str, params: Any) -> None:
+        if len(params) > 1:
+            raise RuntimeError("batch-only failure")
+
+    destination = DuckDBDestination()
+    _destination_with_proxy(
+        destination,
+        path,
+        real_connection,
+        monkeypatch,
+        on_executemany=fail_only_multirow_insert,
+    )
+    config = _config(path)
+    try:
+        with pytest.raises(DuckDBDestinationError, match="no failing row was identified"):
+            destination.load([{"id": 1}, {"id": 2}], config, _options("skip"))
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+    assert _rows(path, "SELECT * FROM users") == []
+
+
+def test_skip_row_rollback_failure_is_delivery_unknown_and_resets_connection(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "row-rollback.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    real_connection = duckdb.connect(str(path))
+    rollback_count = 0
+
+    def fail_row_rollback(query: str) -> None:
+        nonlocal rollback_count
+        if "ROLLBACK" in query.upper():
+            rollback_count += 1
+            if rollback_count == 3:
+                raise RuntimeError("row rollback cleanup failed")
+
+    destination = DuckDBDestination()
+    _destination_with_proxy(
+        destination,
+        path,
+        real_connection,
+        monkeypatch,
+        on_execute=fail_row_rollback,
+    )
+    config = _config(path)
+    try:
+        with pytest.raises(DuckDBDestinationError) as caught:
+            destination.load([{"id": 1}, {"id": 1}], config, _options("skip"))
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+    assert str(caught.value) == (
+        "DuckDB batch commit failed; delivery is unknown and no automatic write retry was "
+        "attempted. Inspect the target before replaying."
+    )
+    assert destination._connection is None
+    assert _rows(path, "SELECT * FROM users") == [(1,)]
+
+
+def test_skip_row_commit_failure_after_persist_is_delivery_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "row-commit.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    real_connection = duckdb.connect(str(path))
+
+    def fail_after_commit(query: str) -> None:
+        if "COMMIT" in query.upper():
+            raise RuntimeError("commit transport failed after persistence")
+
+    destination = DuckDBDestination()
+    _destination_with_proxy(
+        destination,
+        path,
+        real_connection,
+        monkeypatch,
+        on_execute_after=fail_after_commit,
+    )
+    config = _config(path)
+    try:
+        with pytest.raises(DuckDBDestinationError) as caught:
+            destination.load([{"id": 1}, {"id": 1}], config, _options("skip"))
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+    assert str(caught.value) == (
+        "DuckDB batch commit failed; delivery is unknown and no automatic write retry was "
+        "attempted. Inspect the target before replaying."
+    )
+    assert destination._connection is None
+    assert _rows(path, "SELECT * FROM users") == [(1,)]
+
+
+def test_reset_releases_lock_even_when_connection_cleanup_fails(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "cleanup.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    destination = DuckDBDestination()
+    config = _config(path)
+    destination.load([{"id": 1}], config, _options())
+    real_connection = destination._connection
+    assert real_connection is not None
+    destination._connection = _ConnectionProxy(
+        real_connection,
+        fail_rollback=True,
+        fail_close=True,
+    )
+    try:
+        destination.reset_write_state(config, _options())
+        replacement = DuckDBDestination()
+        assert replacement.load([{"id": 2}], config, _options()).success == 1
+    finally:
+        real_connection.close()
+    assert _rows(path, "SELECT * FROM users ORDER BY id") == [(1,), (2,)]
+
+
+def test_keyboard_interrupt_can_be_reset_and_does_not_hold_file_lock(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "interrupt.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    real_connection = duckdb.connect(str(path))
+    destination = DuckDBDestination()
+    _destination_with_proxy(
+        destination,
+        path,
+        real_connection,
+        monkeypatch,
+        on_executemany=lambda _query, _params: (_ for _ in ()).throw(KeyboardInterrupt),
+    )
+    config = _config(path)
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            destination.load([{"id": 1}], config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+    replacement = DuckDBDestination()
+    try:
+        assert replacement.load([{"id": 2}], config, _options()).success == 1
+    finally:
+        replacement.reset_write_state(config, _options())
+    assert _rows(path, "SELECT * FROM users") == [(2,)]
+
+
+def test_test_connection_succeeds_and_cross_process_lock_is_classified(tmp_path: Path) -> None:
+    path = tmp_path / "test-connection.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    config = _config(path)
+    DuckDBDestination().test_connection(config)
+
+    script = (
+        "import duckdb, sys, time; "
+        "c=duckdb.connect(sys.argv[1]); c.execute('BEGIN'); "
+        "c.execute(\"INSERT INTO users VALUES (1)\"); print('ready', flush=True); time.sleep(10)"
+    )
+    process = subprocess.Popen(
+        [sys.executable, "-c", script, str(path)],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+        env={**os.environ, "PYTHONUNBUFFERED": "1"},
+    )
+    try:
+        assert process.stdout is not None
+        assert process.stdout.readline().strip() == "ready"
+        with pytest.raises(DuckDBFileLockedError, match="another process"):
+            DuckDBDestination().test_connection(config)
+    finally:
+        process.terminate()
+        process.wait(timeout=5)
+
+
+def test_test_connection_rejects_local_lock_and_non_lock_connection_failure(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "test-connection-errors.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    config = _config(path)
+    first = DuckDBDestination()
+    second = DuckDBDestination()
+    try:
+        first.load([{"id": 1}], config, _options())
+        with pytest.raises(DuckDBFileLockedError, match="another drt operation"):
+            second.test_connection(config)
+    finally:
+        first.reset_write_state(config, _options())
+        second.reset_write_state(config, _options())
+
+    directory = tmp_path / "connection-directory"
+    directory.mkdir()
+    with pytest.raises(duckdb.IOException, match="Is a directory"):
+        DuckDBDestination().test_connection(_config(directory))
+
+
+def test_test_connection_rejects_missing_database_without_creating_it(tmp_path: Path) -> None:
+    path = tmp_path / "missing-test-connection.duckdb"
+
+    with pytest.raises(FileNotFoundError, match="database file.*does not exist"):
+        DuckDBDestination().test_connection(_config(path))
+
+    assert not path.exists()
+
+
+def test_load_rejects_missing_database_without_creating_it(tmp_path: Path) -> None:
+    path = tmp_path / "missing-load.duckdb"
+    destination = DuckDBDestination()
+    config = _config(path)
+
+    with pytest.raises(FileNotFoundError, match="database file.*does not exist"):
+        destination.load([{"id": 1}], config, _options())
+
+    assert not path.exists()
