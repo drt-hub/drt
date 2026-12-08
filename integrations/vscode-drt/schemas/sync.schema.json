@@ -1296,6 +1296,55 @@
       "title": "DiscordDestinationConfig",
       "type": "object"
     },
+    "DuckDBDestinationConfig": {
+      "description": "Local-file DuckDB destination configuration (ADR 0026, PRs 1-3).",
+      "properties": {
+        "type": {
+          "const": "duckdb",
+          "title": "Type",
+          "type": "string"
+        },
+        "database": {
+          "title": "Database",
+          "type": "string"
+        },
+        "table": {
+          "title": "Table",
+          "type": "string"
+        },
+        "mode": {
+          "default": "insert",
+          "enum": [
+            "insert",
+            "merge"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "upsert_key": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Upsert Key"
+        }
+      },
+      "required": [
+        "type",
+        "database",
+        "table"
+      ],
+      "title": "DuckDBDestinationConfig",
+      "type": "object"
+    },
     "ElasticsearchDestinationConfig": {
       "description": "Elasticsearch / OpenSearch destination \u2014 bulk-index records via the ``_bulk`` API.",
       "properties": {
@@ -6623,6 +6672,9 @@
         },
         {
           "$ref": "#/$defs/DatabricksDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/DuckDBDestinationConfig"
         },
         {
           "$ref": "#/$defs/ElasticsearchDestinationConfig"

@@ -189,7 +189,7 @@ Proposed destination shape:
 ```yaml
 destination:
   type: duckdb
-  database: ./data/warehouse.duckdb  # or :memory:, md:analytics, motherduck:analytics
+  database: ./data/warehouse.duckdb  # local file in the first destination slice
   table: mart.users
   mode: merge                         # insert | merge
   upsert_key: [id]                    # required for merge and sync.mode: mirror
@@ -199,8 +199,10 @@ destination:
 ```
 
 `database` is a path/URI, not a free-form SQL identifier. Relative local paths
-resolve against the project directory using the existing path rules; `:memory:`
-is valid for tests but is not a durable production destination. `md:` and
+resolve against the project directory using the existing path rules. In the
+current local-file destination slice, empty and `:memory:` databases are
+rejected because each load opens a fresh connection; the source profile may
+still use `:memory:`. `md:` and
 `motherduck:` are accepted as remote forms only after a live driver check proves
 both forms and their normalization rules. Until then, the implementation must
 fail with a clear "remote URI semantics unverified" error rather than silently
