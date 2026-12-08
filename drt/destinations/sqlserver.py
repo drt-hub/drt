@@ -147,7 +147,7 @@ class SQLServerDestination(BaseSqlDestination):
                 "SQL Server replace_strategy: swap/staging is not supported yet; "
                 "use the default first-batch DELETE replace path."
             )
-        if config.mode == "merge":
+        if mode != "replace" and config.mode == "merge":
             assert config.upsert_key
             seen: set[tuple[Any, ...]] = set()
             for index, record in enumerate(records):

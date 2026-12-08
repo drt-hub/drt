@@ -695,6 +695,30 @@ def test_replace_deletes_only_on_first_batch_and_reset_starts_new_sync(
 
 
 @patch.object(SQLServerDestination, "_connect")
+def test_replace_ignores_merge_key_validation_across_batches(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    mock_connect.return_value = conn
+    destination = SQLServerDestination()
+    config = _config(mode="merge", upsert_key=["id"])
+    options = SyncOptions(mode="replace")
+
+    first = destination.load([{"name": "Ada"}], config, options)
+    second = destination.load([{"name": "Bob"}], config, options)
+
+    assert first.success == 1
+    assert second.success == 1
+    assert [call.args[0] for call in cur.execute.call_args_list] == [
+        "DELETE FROM [dbo].[users]",
+        "INSERT INTO [dbo].[users] ([name]) VALUES (%s)",
+        "INSERT INTO [dbo].[users] ([name]) VALUES (%s)",
+    ]
+    assert [call.args[1] for call in cur.execute.call_args_list[1:]] == [["Ada"], ["Bob"]]
+    assert conn.commit.call_count == 2
+
+
+@patch.object(SQLServerDestination, "_connect")
 def test_replace_first_batch_rollback_restores_delete_state(mock_connect: MagicMock) -> None:
     conn, cur = _connection()
     mock_connect.return_value = conn
