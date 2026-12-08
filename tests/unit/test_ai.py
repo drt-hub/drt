@@ -146,6 +146,27 @@ def test_dry_run_masks_before_prompt_rendering_and_never_generates(tmp_path: Pat
     assert client.requests[0].prompt == "Ada|[REDACTED]"
 
 
+def test_ai_preflight_does_not_retain_generator_rows() -> None:
+    from drt.engine.sync import _preflight_ai
+
+    sync = _sync(**_ai())
+    client = FakeAiClient(estimated_tokens=1)
+    source_rows = ({"name": name, "email": f"{name}@example.com"} for name in ("a", "b"))
+
+    replay, ai_rows, ai_tokens, previews = _preflight_ai(
+        source_rows,
+        sync,
+        client,
+        {},
+        ai_preview=False,
+    )
+
+    assert list(replay) == []
+    assert ai_rows == 2
+    assert ai_tokens == 2
+    assert previews == []
+
+
 def test_ai_dry_run_guards_are_checked_before_model_spend(tmp_path: Path) -> None:
     client = FakeAiClient(estimated_tokens=10)
     sync = _sync(**_ai(batch_size=1, max_rows=1))
@@ -160,7 +181,9 @@ def test_ai_dry_run_guards_are_checked_before_model_spend(tmp_path: Path) -> Non
             ai_client=client,
         )
     assert client.generated == 0
-    assert client.requests == []
+    # The first row is rendered before the streaming preflight can observe
+    # that the next batch would exceed max_rows.
+    assert len(client.requests) == 1
 
     client = FakeAiClient(estimated_tokens=6)
     sync = _sync(**_ai(batch_size=1, max_input_tokens=10))
@@ -213,7 +236,25 @@ def test_anthropic_adapter_contract_and_client_factory() -> None:
     request = adapter.render_request(config, "hello")
     assert request == AiRequest(config.model, "hello", config.output_schema)
     assert adapter.output_schema(config) == config.output_schema
-    assert adapter.estimate_tokens(AiRequest(config.model, "é", {})) == 1
+    prompt_only = adapter.estimate_tokens(AiRequest(config.model, "é", {}))
+    schema_only = adapter.estimate_tokens(
+        AiRequest(config.model, "é", {"type": "object", "properties": {"label": {}}})
+    )
+    system_only = adapter.estimate_tokens(
+        AiRequest(config.model, "é", {}, system_prompt="Return JSON.")
+    )
+    request_with_schema_and_system = adapter.estimate_tokens(
+        AiRequest(
+            config.model,
+            "é",
+            {"type": "object", "properties": {"label": {}}},
+            system_prompt="Return JSON.",
+        )
+    )
+    assert schema_only > prompt_only
+    assert system_only > prompt_only
+    assert request_with_schema_and_system > schema_only
+    assert request_with_schema_and_system > system_only
     assert adapter.classify_error(RuntimeError(), request_sent=False) == "retryable"
     assert adapter.classify_error(RuntimeError(), request_sent=True) == "delivery_unknown"
     adapter.report_usage(AiUsage(input_tokens=1))

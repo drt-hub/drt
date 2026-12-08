@@ -373,14 +373,18 @@ def _preflight_ai(
     AI execution is fail-closed in this phase, but keeping this as a real
     whole-stream preflight makes the guard contract correct when generation is
     enabled: limits are checked once against all rows that survive the
-    preparation pipeline, rather than once per extraction batch.
+    preparation pipeline, rather than once per extraction batch. The source
+    stream is consumed without retaining its rows; once the guards pass, the
+    execution phase in PR 2 must re-extract the source instead of replaying
+    this iterator.
     """
     ai_config = sync.sync.ai
     assert ai_config is not None
 
-    raw_records = list(records_iter)
-    eligible_records: list[dict[str, Any]] = []
-    for raw_batch in batch(iter(raw_records), sync.sync.batch_size):
+    eligible_rows = 0
+    input_tokens = 0
+    previews: list[str] = []
+    for raw_batch in batch(records_iter, sync.sync.batch_size):
         record_batch = [dict(record) for record in raw_batch]
         if sync.contract is not None and sync.contract.enforced:
             if sync.contract.on_extra_columns == "drop":
@@ -402,37 +406,35 @@ def _preflight_ai(
         )
         record_batch = apply_field_mappings(record_batch, sync.sync.field_mappings)
         record_batch = apply_mask(record_batch, sync.sync.mask)
-        eligible_records.extend(record_batch)
-
-    if len(eligible_records) > ai_config.max_rows:
-        raise ValueError(
-            "sync.ai.max_rows guard tripped before model spend: "
-            f"{len(eligible_records)} eligible rows exceeds max_rows={ai_config.max_rows}."
-        )
-
-    input_tokens = 0
-    previews: list[str] = []
-    for record in eligible_records:
-        prompt = render_sandboxed_template(ai_config.prompt, record)
-        request = ai_adapter.render_request(ai_config, prompt)
-        estimate = ai_adapter.estimate_tokens(request)
-        if estimate < 0:
+        eligible_rows += len(record_batch)
+        if eligible_rows > ai_config.max_rows:
             raise ValueError(
-                "sync.ai preflight could not establish a safe input-token estimate "
-                "before model spend."
+                "sync.ai.max_rows guard tripped before model spend: "
+                f"{eligible_rows} eligible rows exceeds max_rows={ai_config.max_rows}."
             )
-        input_tokens += estimate
-        if ai_preview:
-            previews.append(redact_prompt_preview(prompt))
 
-    if input_tokens > ai_config.max_input_tokens:
-        raise ValueError(
-            "sync.ai.max_input_tokens guard tripped before model spend: "
-            f"{input_tokens} estimated tokens exceeds "
-            f"max_input_tokens={ai_config.max_input_tokens}."
-        )
+        for record in record_batch:
+            prompt = render_sandboxed_template(ai_config.prompt, record)
+            request = ai_adapter.render_request(ai_config, prompt)
+            estimate = ai_adapter.estimate_tokens(request)
+            if estimate < 0:
+                raise ValueError(
+                    "sync.ai preflight could not establish a safe input-token estimate "
+                    "before model spend."
+                )
+            input_tokens += estimate
+            if input_tokens > ai_config.max_input_tokens:
+                raise ValueError(
+                    "sync.ai.max_input_tokens guard tripped before model spend: "
+                    f"{input_tokens} estimated tokens exceeds "
+                    f"max_input_tokens={ai_config.max_input_tokens}."
+                )
+            if ai_preview:
+                previews.append(redact_prompt_preview(prompt))
 
-    return iter(raw_records), len(eligible_records), input_tokens, previews
+    # Phase 1 only preflights. PR 2 will re-extract after the guards pass for
+    # the execution/generation pass; never retain the first source stream here.
+    return iter(()), eligible_rows, input_tokens, previews
 
 
 class _stage_ctx:

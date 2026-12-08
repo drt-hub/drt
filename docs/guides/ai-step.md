@@ -50,9 +50,12 @@ previews are omitted unless `--verbose` is requested, and are bounded and
 redacted. `--dry-run --diff` may still show deterministic source changes, but
 does not invent an AI result.
 
+The preflight consumes the source stream without retaining its rows. Once the
+guards pass, the execution/generation phase in PR 2 will re-extract the source
+for its load pass.
+
 The provider contract is internal and provider-neutral. It covers request
 rendering, output schema, token estimation, error classification, usage
 reporting, and the outcomes `success`, `refusal`, `invalid_output`,
 `retryable`, and `delivery_unknown`. The Anthropic SDK is not a phase-one
 dependency or import.
-

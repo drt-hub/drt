@@ -7,6 +7,7 @@ will add the generation implementation behind this same contract.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
@@ -23,6 +24,7 @@ class AiRequest:
     model: str
     prompt: str
     output_schema: dict[str, Any]
+    system_prompt: str = ""
 
 
 @dataclass(frozen=True)
@@ -67,7 +69,17 @@ class AnthropicAdapter:
 
     def estimate_tokens(self, request: AiRequest) -> int:
         # PR 2 replaces this with Anthropic's count-tokens operation.
-        return max(1, (len(request.prompt.encode("utf-8")) + 3) // 4)
+        request_input = json.dumps(
+            {
+                "system_prompt": request.system_prompt,
+                "prompt": request.prompt,
+                "output_schema": request.output_schema,
+            },
+            ensure_ascii=False,
+            separators=(",", ":"),
+            sort_keys=True,
+        )
+        return max(1, (len(request_input.encode("utf-8")) + 3) // 4)
 
     def classify_error(self, error: BaseException, *, request_sent: bool) -> AiErrorKind:
         del error
