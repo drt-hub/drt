@@ -7,6 +7,8 @@ pattern in test_bigquery_destination.py).
 
 from __future__ import annotations
 
+import threading
+import time
 from types import SimpleNamespace
 from typing import Any, Literal
 from unittest.mock import MagicMock, patch
@@ -232,6 +234,38 @@ class TestSqlHookSource:
         assert "terminal state could not be verified" in str(raised.value)
         client.query.assert_called_once()
 
+    def test_hook_timeout_bounds_a_blocking_cancel_call(
+        self, mocked_bigquery: Any, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = mocked_bigquery([])
+        job = client.query.return_value
+        job.result.side_effect = TimeoutError()
+        cancel_started = threading.Event()
+        release_cancel = threading.Event()
+
+        def blocking_cancel() -> bool:
+            cancel_started.set()
+            release_cancel.wait()
+            return True
+
+        job.cancel.side_effect = blocking_cancel
+        monkeypatch.setattr("drt.sources.bigquery._CANCELLATION_DEADLINE_SECONDS", 0.01)
+
+        started = time.monotonic()
+        try:
+            with pytest.raises(SqlHookExecutionError) as raised:
+                BigQuerySource().execute_hook(
+                    [HookExecutionStatement("CALL refresh_stage()", 1.0)],
+                    _config(),
+                    {"phase": "pre_extract"},
+                    None,
+                )
+            assert cancel_started.wait(1.0)
+            assert raised.value.outcome.error_code == "timeout_cancellation_unconfirmed"
+            assert time.monotonic() - started < 0.5
+        finally:
+            release_cancel.set()
+
     def test_hook_timeout_stops_polling_at_cancellation_deadline(
         self, mocked_bigquery: Any, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -240,7 +274,7 @@ class TestSqlHookSource:
         job.result.side_effect = TimeoutError()
         job.cancel.return_value = True
         job.done.side_effect = [False, False]
-        clock = iter((0.0, 0.0, 0.0, 0.0, 1.1))
+        clock = iter((0.0, 0.0, 0.0, 0.0, 1.1, 1.1, 1.1))
         monkeypatch.setattr("drt.sources.bigquery.time.monotonic", lambda: next(clock))
         monkeypatch.setattr("drt.sources.bigquery._CANCELLATION_DEADLINE_SECONDS", 1.0)
 
@@ -253,7 +287,7 @@ class TestSqlHookSource:
             )
 
         assert raised.value.outcome.error_code == "timeout_cancellation_unconfirmed"
-        assert job.done.call_count == 2
+        assert job.done.call_count == 1
         assert job.reload.call_count == 1
         client.query.assert_called_once()
 

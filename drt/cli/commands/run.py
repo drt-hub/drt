@@ -302,11 +302,6 @@ def _run_one(
                 backfill_end=ctx.backfill_end if sync.sync.backfill is not None else None,
             )
         except Exception as e:
-            snapshot = ctx.full_refresh_snapshots.get(sync.name)
-            if snapshot is not None:
-                from drt.state.reset import restore_watermark_reset
-
-                restore_watermark_reset(ctx.state_mgr, snapshot)
             from drt.cli.errors import format_error, render_to_console
 
             elapsed = round(time.monotonic() - t0, 2)
@@ -796,13 +791,21 @@ def _reset_watermarks_for(
     if not dry_run:
         from drt.state.reset import snapshot_watermark_reset
 
+        # Read every previous value before mutating any of them. This makes a
+        # failure while preparing the selection unable to leave a partial reset.
         for sync in incremental:
             storage = get_watermark_storage(sync, project)
             snapshots[sync.name] = snapshot_watermark_reset(state_mgr, sync.name, storage)
-            if storage is not None:
-                storage.delete(sync.name)
-            # Also the fallback copy — see the docstring.
-            state_mgr.reset(sync.name)
+        try:
+            for sync in incremental:
+                storage = snapshots[sync.name].storage
+                if storage is not None:
+                    storage.delete(sync.name)
+                # Also the fallback copy — see the docstring.
+                state_mgr.reset(sync.name)
+        except BaseException:
+            _restore_full_refresh_snapshots(state_mgr, snapshots)
+            raise
 
     if incremental and not json_mode and not quiet:
         names = ", ".join(s.name for s in incremental)
@@ -817,6 +820,14 @@ def _reset_watermarks_for(
                 "re-reading from the start.[/yellow]"
             )
     return snapshots
+
+
+def _restore_full_refresh_snapshots(state_mgr: StateStore, snapshots: dict[str, Any]) -> None:
+    """Restore every watermark changed by one ``--full-refresh`` invocation."""
+    from drt.state.reset import restore_watermark_reset
+
+    for snapshot in snapshots.values():
+        restore_watermark_reset(state_mgr, snapshot)
 
 
 @app.command()
@@ -1105,6 +1116,7 @@ def run(
     # empty-results artifacts.
     exit_code = 0
     range_override = backfill_start is not None or backfill_end is not None
+    full_refresh_snapshots: dict[str, Any] = {}
 
     try:
         if not syncs:
@@ -1270,7 +1282,6 @@ def run(
             )
             raise typer.Exit(1)
 
-        full_refresh_snapshots: dict[str, Any] = {}
         if full_refresh:
             full_refresh_snapshots = _reset_watermarks_for(
                 syncs,
@@ -1491,6 +1502,8 @@ def run(
         exit_code = 1
         raise
     finally:
+        if full_refresh_snapshots and exit_code != 0:
+            _restore_full_refresh_snapshots(state_bundle.state, full_refresh_snapshots)
         _write_run_results(
             target_path,
             run_id=run_id,

@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import os
 import re
+import threading
 import time
 import uuid
 from collections.abc import Iterator
@@ -75,7 +76,28 @@ def _column_ref(alias: str, column: str) -> str:
     return f"{alias}.{_quote_column(column)}"
 
 
-def _confirm_job_cancellation(job: Any) -> bool:
+def _request_job_cancellation(job: Any, deadline: float) -> bool | None:
+    """Request cancellation without allowing a stuck client call to hang."""
+    result: list[bool] = []
+    error: list[BaseException] = []
+
+    def cancel() -> None:
+        try:
+            result.append(bool(job.cancel()))
+        except BaseException as exc:
+            error.append(exc)
+
+    worker = threading.Thread(target=cancel, daemon=True)
+    worker.start()
+    worker.join(max(0.0, deadline - time.monotonic()))
+    if worker.is_alive():
+        return None
+    if error:
+        return False
+    return result[0]
+
+
+def _confirm_job_cancellation(job: Any, deadline: float | None = None) -> bool:
     """Wait briefly until BigQuery reports a cancelled job as terminal.
 
     ``QueryJob.cancel()`` only confirms that the cancellation request was
@@ -83,7 +105,8 @@ def _confirm_job_cancellation(job: Any) -> bool:
     deadline as their HTTP timeout, so a broken control plane cannot leave
     the hook worker waiting forever.
     """
-    deadline = time.monotonic() + _CANCELLATION_DEADLINE_SECONDS
+    if deadline is None:
+        deadline = time.monotonic() + _CANCELLATION_DEADLINE_SECONDS
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -234,13 +257,14 @@ class BigQuerySource:
                     cancellation_failed = False
                     cancellation_unconfirmed = False
                     if job is not None:
-                        try:
-                            cancellation_requested = bool(job.cancel())
-                            cancellation_failed = not cancellation_requested
-                            if cancellation_requested and not _confirm_job_cancellation(job):
-                                cancellation_unconfirmed = True
-                        except Exception:
+                        deadline = time.monotonic() + _CANCELLATION_DEADLINE_SECONDS
+                        cancellation_requested = _request_job_cancellation(job, deadline)
+                        if cancellation_requested is None:
+                            cancellation_unconfirmed = True
+                        elif not cancellation_requested:
                             cancellation_failed = True
+                        elif not _confirm_job_cancellation(job, deadline):
+                            cancellation_unconfirmed = True
                     outcome = HookStatementOutcome(
                         phase,
                         index,
@@ -256,10 +280,10 @@ class BigQuerySource:
                     raise SqlHookExecutionError(outcome) from None
                 except (KeyboardInterrupt, SystemExit):
                     if job is not None:
-                        try:
-                            job.cancel()
-                        except Exception:
-                            pass
+                        _request_job_cancellation(
+                            job,
+                            time.monotonic() + _CANCELLATION_DEADLINE_SECONDS,
+                        )
                     raise
                 except Exception as exc:
                     outcome = HookStatementOutcome(

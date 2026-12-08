@@ -160,6 +160,46 @@ def test_failed_pre_extract_hook_restores_full_refresh_watermark(project: Path) 
     assert after is not None and after.last_cursor_value == "2026-06-01"
 
 
+def test_partial_failure_restores_all_full_refresh_watermarks(project: Path) -> None:
+    for name, hook in (
+        ("a_good", None),
+        ("b_bad", {"pre_extract": [{"sql": "SELECT * FROM missing_table"}]}),
+    ):
+        config = {
+            "name": name,
+            "model": "SELECT 1 AS id",
+            "destination": {
+                "type": "file",
+                "format": "csv",
+                "path": str(project / f"{name}.csv"),
+            },
+            "sync": {"mode": "incremental", "cursor_field": "id"},
+        }
+        if hook is not None:
+            config["sync"]["hooks"] = hook
+        (project / "syncs" / f"{name}.yml").write_text(yaml.safe_dump(config))
+        StateManager(project).save_sync(
+            SyncState(
+                sync_name=name,
+                last_run_at="2026-01-01T00:00:00Z",
+                records_synced=1,
+                status="success",
+                last_cursor_value=f"old-{name}",
+            )
+        )
+
+    result = runner.invoke(
+        app,
+        ["run", "--select", "a_good", "--select", "b_bad", "--full-refresh"],
+    )
+
+    assert result.exit_code == 1
+    state = StateManager(project)
+    for name in ("a_good", "b_bad"):
+        after = state.get_last_sync(name)
+        assert after is not None and after.last_cursor_value == f"old-{name}"
+
+
 def test_without_the_flag_nothing_is_reset(project: Path) -> None:
     storage = MagicMock()
     with patch("drt.cli.commands.run.get_watermark_storage", return_value=storage):
