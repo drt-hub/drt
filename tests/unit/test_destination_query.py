@@ -11,6 +11,7 @@ import pytest
 from drt.config.models import (
     ClickHouseDestinationConfig,
     DatabricksDestinationConfig,
+    DuckDBDestinationConfig,
     MySQLDestinationConfig,
     PostgresDestinationConfig,
     RestApiDestinationConfig,
@@ -38,10 +39,11 @@ from drt.destinations.query import (
 # ---------------------------------------------------------------------------
 
 
-def test_queryable_destination_isinstance_all_five_sql_dialects() -> None:
+def test_queryable_destination_isinstance_all_sql_destinations() -> None:
     from drt.destinations.base import QueryableDestination
     from drt.destinations.clickhouse import ClickHouseDestination
     from drt.destinations.databricks import DatabricksDestination
+    from drt.destinations.duckdb import DuckDBDestination
     from drt.destinations.mysql import MySQLDestination
     from drt.destinations.postgres import PostgresDestination
     from drt.destinations.snowflake import SnowflakeDestination
@@ -51,6 +53,19 @@ def test_queryable_destination_isinstance_all_five_sql_dialects() -> None:
     assert isinstance(ClickHouseDestination(), QueryableDestination)
     assert isinstance(SnowflakeDestination(), QueryableDestination)
     assert isinstance(DatabricksDestination(), QueryableDestination)
+    assert isinstance(DuckDBDestination(), QueryableDestination)
+
+
+def test_duckdb_is_queryable_and_quotes_table_name() -> None:
+    config = DuckDBDestinationConfig(
+        type="duckdb",
+        database="warehouse.duckdb",
+        table="analytics.users",
+        mode="merge",
+        upsert_key=["id"],
+    )
+    assert is_queryable(config) is True
+    assert get_table_name(config) == '"analytics"."users"'
 
 
 def test_queryable_destination_isinstance_false_for_non_sql_destination() -> None:

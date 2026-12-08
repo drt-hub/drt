@@ -1,9 +1,9 @@
-"""Local-file DuckDB destination (ADR 0026, PRs 1-3).
+"""Local-file DuckDB destination (ADR 0026, PRs 1-4).
 
 This first slice deliberately keeps the contract small: pre-created local DuckDB
-tables, append-only INSERT, and keyed INSERT ... ON CONFLICT DO UPDATE. Managed
-tables, advanced sync modes, read-back, planning and remote URIs are later ADR
-0026 slices.
+tables, append-only INSERT, keyed INSERT ... ON CONFLICT DO UPDATE, and
+read-only target queries for validation and planning. Managed tables, advanced
+sync modes and remote URIs are later ADR 0026 slices.
 """
 
 from __future__ import annotations
@@ -75,7 +75,7 @@ def _table_parts(table: str) -> tuple[str, str]:
 
 
 class DuckDBDestination:
-    """Write rows to a pre-created local DuckDB table."""
+    """Write rows to, and read back rows from, a pre-created local DuckDB table."""
 
     def __init__(self) -> None:
         self._connection: Any | None = None
@@ -109,6 +109,34 @@ class DuckDBDestination:
                 f"DuckDB destination database file {database!r} does not exist; "
                 "create it before using this destination."
             )
+
+    @classmethod
+    def _connect_read_only(cls, config: DuckDBDestinationConfig) -> Any:
+        """Open an existing local database without acquiring the writer lock.
+
+        DuckDB creates a file when connecting to a missing path. Read-back is
+        used by validation, dry-run diff, and planning, so checking the path
+        before opening it is part of the read-only contract rather than just a
+        nicer error message.
+        """
+        database = _database_key(config.database)
+        cls._require_database_file(database)
+        return cls._driver().connect(database, read_only=True)
+
+    def get_table_name(self, config: DestinationConfig) -> str:
+        """Return the safely quoted target relation for query construction."""
+        assert isinstance(config, DuckDBDestinationConfig)
+        return double_quote_ident(config.table)
+
+    def execute_test_query(self, config: DestinationConfig, query: str) -> int:
+        """Execute a scalar validation query against a read-only connection."""
+        assert isinstance(config, DuckDBDestinationConfig)
+        conn = self._connect_read_only(config)
+        try:
+            row = conn.execute(query).fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            conn.close()
 
     def _connect_for_write(self, config: DuckDBDestinationConfig) -> Any:
         database = _database_key(config.database)

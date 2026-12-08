@@ -22,6 +22,15 @@ from drt.destinations.duckdb import (  # noqa: E402
     DuckDBDestinationError,
     DuckDBFileLockedError,
 )
+from drt.destinations.query import (  # noqa: E402
+    execute_test_query,
+    fetch_all_keys,
+    fetch_rows,
+    fetch_rows_by_keys,
+    get_table_name,
+    is_queryable,
+)
+from drt.engine.diff import compute_diff  # noqa: E402
 
 
 def _config(path: Path, *, table: str = "users", mode: str = "insert", key=None):
@@ -589,6 +598,56 @@ def test_qualified_merge_table_uses_real_duckdb(tmp_path: Path) -> None:
         destination.reset_write_state(config, _options())
     assert (result.success, cached.success) == (1, 1)
     assert _rows(path, "SELECT * FROM analytics.users") == [(1, "updated")]
+
+
+def test_read_back_helpers_are_real_and_read_only(tmp_path: Path) -> None:
+    path = tmp_path / "read-back.duckdb"
+    _seed(
+        path,
+        "CREATE SCHEMA analytics; "
+        "CREATE TABLE analytics.users "
+        "(id INTEGER PRIMARY KEY, region VARCHAR, name VARCHAR); "
+        "INSERT INTO analytics.users VALUES (1, 'apac', 'Ada'), (2, 'emea', 'Bea')",
+    )
+    config = _config(path, table="analytics.users", mode="merge", key=["id"])
+
+    from drt.destinations.base import QueryableDestination
+
+    assert isinstance(DuckDBDestination(), QueryableDestination)
+    assert is_queryable(config)
+    assert get_table_name(config) == '"analytics"."users"'
+    assert execute_test_query(config, 'SELECT COUNT(*) FROM "analytics"."users"') == 2
+    assert fetch_rows(config, 'SELECT * FROM "analytics"."users"', columns=[]) == [
+        {"id": 1, "region": "apac", "name": "Ada"},
+        {"id": 2, "region": "emea", "name": "Bea"},
+    ]
+    assert fetch_rows_by_keys(
+        config,
+        ["id"],
+        [(2,), (1,)],
+        columns=["id", "name"],
+        batch_size=1,
+    ) == [{"id": 2, "name": "Bea"}, {"id": 1, "name": "Ada"}]
+    assert fetch_all_keys(config, ["id"], ["region"], [("apac",)]) == [(1,)]
+
+    diff = compute_diff(
+        [{"id": 1, "name": "Ada Lovelace"}, {"id": 3, "name": "Cy"}],
+        config,
+        _options(),
+        limit=20,
+    )
+    assert diff.supported is True
+    assert diff.added == [{"id": 3, "name": "Cy"}]
+    assert diff.updated == [({"id": 1, "name": "Ada"}, {"id": 1, "name": "Ada Lovelace"})]
+
+
+def test_read_back_does_not_create_a_missing_database(tmp_path: Path) -> None:
+    path = tmp_path / "not-created.duckdb"
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    with pytest.raises(FileNotFoundError, match="does not exist"):
+        execute_test_query(config, "SELECT 1")
+    assert not path.exists()
 
 
 def test_merge_key_only_row_uses_do_nothing_and_missing_inputs_are_actionable(

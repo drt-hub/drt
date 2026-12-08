@@ -77,10 +77,9 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     "snowflake": _SQL_READ,
     "databricks": _SQL_READ,
     "duckdb": PlanCoverage(
-        "partial",
-        "Only the generic append-only `mode: insert` shape is represented; keyed target "
-        "read-back and DuckDB-specific plan/diff support are not yet implemented "
-        "(later ADR 0026 slices).",
+        "available",
+        "Read-only keyed target rows are available for DuckDB's local insert/merge "
+        "destination shapes.",
     ),
     "clickhouse": _SQL_READ,
     "bigquery": PlanCoverage(
