@@ -270,6 +270,75 @@ def test_real_managed_load_validates_known_version_type_on_every_batch() -> None
     assert client.insert.call_count == 1
 
 
+def test_dry_run_managed_load_validates_known_types_on_later_ignore_batch() -> None:
+    """Previewing a later batch must match the real load's type guard."""
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result([("id", "UInt8", "", "", "", "")]),
+    ]
+    config = _config(manage_table=True, on_schema_change="ignore")
+    options = SyncOptions()
+    options._source_column_types = {"id": "integer", "ignored": "string"}
+
+    with patch.object(destination, "_connect", return_value=client):
+        destination.prepare_table([{"id": 1}], config, options, dry_run=True)
+        with pytest.raises(ValueError, match="UInt8 range"):
+            destination.prepare_table(
+                [{"id": 256, "ignored": "not loaded"}],
+                config,
+                options,
+                dry_run=True,
+            )
+
+    client.command.assert_not_called()
+
+
+def test_reset_write_state_starts_a_second_sync_clean_on_one_destination() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+
+    def describe(sql: str) -> SimpleNamespace:
+        if sql == "EXISTS TABLE `analytics`.`first_scores`":
+            return _result([(1,)])
+        if sql == "DESCRIBE TABLE `analytics`.`first_scores`":
+            return _result([("id", "UInt8", "", "", "", "")])
+        if sql == "EXISTS TABLE `analytics`.`second_scores`":
+            return _result([(1,)])
+        if sql == "DESCRIBE TABLE `analytics`.`second_scores`":
+            return _result([("id", "String", "", "", "", "")])
+        raise AssertionError(f"unexpected query: {sql}")
+
+    client.query.side_effect = describe
+    first_config = _config(
+        table="analytics.first_scores",
+        manage_table=True,
+        on_schema_change="ignore",
+        upsert_key=["id"],
+    )
+    second_config = _config(
+        table="analytics.second_scores",
+        manage_table=True,
+        on_schema_change="ignore",
+        upsert_key=["id"],
+    )
+
+    with patch.object(destination, "_connect", return_value=client):
+        first = destination.load([{"id": 1}], first_config, SyncOptions(mode="mirror"))
+        destination.reset_write_state(first_config, SyncOptions(mode="mirror"))
+        second = destination.load([{"id": "second"}], second_config, SyncOptions(mode="mirror"))
+
+    assert first.success == 1
+    assert second.success == 1
+    assert [call.args[1] for call in client.insert.call_args_list] == [[[1]], [["second"]]]
+    assert destination._managed_table_checked is True
+    assert destination._managed_known_columns == {"id": "id"}
+    assert destination._managed_known_destination_types == {"id": "String"}
+    assert destination._mirror_keys == [("second",)]
+    assert destination._mirror_scopes is None
+
+
 def test_managed_preparation_encodes_values_for_dry_run_and_plan_diffs() -> None:
     destination = ClickHouseDestination()
     prepare_client = MagicMock()

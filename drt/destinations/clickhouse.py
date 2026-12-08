@@ -1079,6 +1079,11 @@ class ClickHouseDestination:
     def reset_write_state(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
         """Clear per-run managed-table state after real or preview runs."""
         del config, sync_options
+        self._replace_truncated = False
+        self._swap_shadow_created = False
+        self._swap_table = None
+        self._mirror_keys = None
+        self._mirror_scopes = None
         self._managed_table_checked = False
         self._managed_known_columns = {}
         self._managed_known_destination_types = {}
