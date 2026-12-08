@@ -102,8 +102,17 @@ class DuckDBDestination:
             "serialize writers or use a separate file. Automatic write retry is disabled."
         )
 
+    @staticmethod
+    def _require_database_file(database: str) -> None:
+        if not Path(database).exists():
+            raise FileNotFoundError(
+                f"DuckDB destination database file {database!r} does not exist; "
+                "create it before using this destination."
+            )
+
     def _connect_for_write(self, config: DuckDBDestinationConfig) -> Any:
         database = _database_key(config.database)
+        self._require_database_file(database)
         if self._connection is not None:
             if self._database != database:
                 raise DuckDBDestinationError(
@@ -450,6 +459,7 @@ class DuckDBDestination:
         sync_options: SyncOptions,
     ) -> SyncResult:
         assert isinstance(config, DuckDBDestinationConfig)
+        self._require_database_file(_database_key(config.database))
         result = SyncResult()
         if not records:
             return result
@@ -608,6 +618,7 @@ class DuckDBDestination:
     def test_connection(self, config: DestinationConfig) -> None:
         assert isinstance(config, DuckDBDestinationConfig)
         database = _database_key(config.database)
+        self._require_database_file(database)
         path_lock = _lock_for(database)
         if not path_lock.acquire(blocking=False):
             raise DuckDBFileLockedError(self._locked_message(database, process_local=True))

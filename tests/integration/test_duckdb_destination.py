@@ -1099,3 +1099,23 @@ def test_test_connection_rejects_local_lock_and_non_lock_connection_failure(
     directory.mkdir()
     with pytest.raises(duckdb.IOException, match="Is a directory"):
         DuckDBDestination().test_connection(_config(directory))
+
+
+def test_test_connection_rejects_missing_database_without_creating_it(tmp_path: Path) -> None:
+    path = tmp_path / "missing-test-connection.duckdb"
+
+    with pytest.raises(FileNotFoundError, match="database file.*does not exist"):
+        DuckDBDestination().test_connection(_config(path))
+
+    assert not path.exists()
+
+
+def test_load_rejects_missing_database_without_creating_it(tmp_path: Path) -> None:
+    path = tmp_path / "missing-load.duckdb"
+    destination = DuckDBDestination()
+    config = _config(path)
+
+    with pytest.raises(FileNotFoundError, match="database file.*does not exist"):
+        destination.load([{"id": 1}], config, _options())
+
+    assert not path.exists()
