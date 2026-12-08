@@ -7,6 +7,7 @@ of the :data:`~drt.config.sync_options.DestinationConfig` union.
 
 from __future__ import annotations
 
+import re
 from typing import Literal
 
 from pydantic import Field, StrictBool, model_validator
@@ -18,6 +19,49 @@ from drt.config.base import (
     RetryConfig,
     SslConfig,
 )
+
+_DUCKDB_REMOTE_DATABASE = re.compile(
+    r"^(?:md|motherduck):|^[A-Za-z][A-Za-z0-9+.-]*://", re.IGNORECASE
+)
+_DUCKDB_MEMORY_DATABASES = {"", ":memory:"}
+
+
+class DuckDBDestinationConfig(DescribableConfig):
+    """Local-file DuckDB destination configuration (ADR 0026, PRs 1-3)."""
+
+    _detail_is_public = True
+
+    type: Literal["duckdb"]
+    database: str
+    table: str
+    mode: Literal["insert", "merge"] = "insert"
+    upsert_key: list[str] | None = None
+
+    @model_validator(mode="after")
+    def _check_local_database(self) -> DuckDBDestinationConfig:
+        if self.database != self.database.strip():
+            raise ValueError(
+                "DuckDB destination database must not have leading or trailing whitespace."
+            )
+        database = self.database.strip()
+        if database in _DUCKDB_MEMORY_DATABASES:
+            raise ValueError(
+                "DuckDB destination requires a local file path; in-memory databases are not "
+                "supported because each load opens a fresh connection."
+            )
+        if _DUCKDB_REMOTE_DATABASE.match(database) or database.casefold().startswith("file:"):
+            raise ValueError(
+                "DuckDB destination supports local file paths only; MotherDuck support "
+                "lands after live verification (ADR 0026 PR 7)."
+            )
+        if self.mode == "merge" and not self.upsert_key:
+            raise ValueError("DuckDB destination mode 'merge' requires a non-empty upsert_key.")
+        if self.upsert_key is not None and not self.upsert_key:
+            raise ValueError("DuckDB destination upsert_key must contain at least one column.")
+        return self
+
+    def _describe_detail(self) -> str:
+        return self.table
 
 
 class SnowflakeDestinationConfig(DescribableConfig):
