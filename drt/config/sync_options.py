@@ -1344,6 +1344,11 @@ class SyncConfig(BaseModel):
         ai = self.sync.ai
         if ai is None:
             return self
+        if self.sync.backfill is not None:
+            raise ValueError(
+                "sync.ai cannot be combined with sync.backfill; windowed backfill "
+                "does not support AI prompt preflight."
+            )
 
         declared_names = {
             *(column.name for column in self.columns or []),

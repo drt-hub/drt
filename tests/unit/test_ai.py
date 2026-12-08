@@ -26,7 +26,7 @@ from drt.engine.sync import run_sync
 class _Source:
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self.rows = rows
-        self.extracted = False
+        self.extract_calls = 0
 
     def extract(
         self,
@@ -36,7 +36,7 @@ class _Source:
         query_tags: dict[str, str] | None = None,
     ) -> Iterator[dict[str, Any]]:
         del query, config, query_tags
-        self.extracted = True
+        self.extract_calls += 1
         yield from self.rows
 
 
@@ -146,6 +146,48 @@ def test_dry_run_masks_before_prompt_rendering_and_never_generates(tmp_path: Pat
     assert client.requests[0].prompt == "Ada|[REDACTED]"
 
 
+def test_ai_preflight_reextracts_generator_for_dry_run_results(tmp_path: Path) -> None:
+    rows = [{"name": name, "email": f"{name}@example.com"} for name in ("a", "b")]
+    plain_sync = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "sync": {"batch_size": 1},
+        }
+    )
+    plain_result = run_sync(
+        plain_sync,
+        _Source(rows),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        dry_run=True,
+        compute_diff=True,
+    )
+
+    source = _Source(rows)
+    client = FakeAiClient(estimated_tokens=1)
+    ai_result = run_sync(
+        _sync(**_ai(batch_size=1, prompt="classify {{ row.name }}")),
+        source,
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        dry_run=True,
+        compute_diff=True,
+        ai_client=client,
+        ai_preview=True,
+    )
+
+    assert source.extract_calls == 2
+    assert ai_result.rows_extracted == plain_result.rows_extracted == 2
+    assert ai_result.success == plain_result.success == 2
+    assert ai_result.diff == plain_result.diff
+    assert ai_result.ai_prompt_previews == ["classify a", "classify b"]
+    assert client.generated == 0
+
+
 def test_ai_preflight_does_not_retain_generator_rows() -> None:
     from drt.engine.sync import _preflight_ai
 
@@ -165,6 +207,23 @@ def test_ai_preflight_does_not_retain_generator_rows() -> None:
     assert ai_rows == 2
     assert ai_tokens == 2
     assert previews == []
+
+
+def test_ai_rejects_windowed_backfill() -> None:
+    with pytest.raises(ValueError, match=r"sync\.ai.*sync\.backfill"):
+        SyncConfig.model_validate(
+            {
+                "name": "enrich",
+                "model": "SELECT 1",
+                "destination": {"type": "rest_api", "url": "https://example.invalid"},
+                "sync": {
+                    "mode": "incremental",
+                    "cursor_field": "id",
+                    "backfill": {"start": 0, "end": 10, "window": 5},
+                    "ai": _ai(),
+                },
+            }
+        )
 
 
 def test_ai_dry_run_guards_are_checked_before_model_spend(tmp_path: Path) -> None:
@@ -225,7 +284,7 @@ def test_real_ai_run_fails_closed_before_extraction(tmp_path: Path) -> None:
             BigQueryProfile(type="bigquery", project="p", dataset="d"),
             tmp_path,
         )
-    assert source.extracted is False
+    assert source.extract_calls == 0
 
 
 def test_anthropic_adapter_contract_and_client_factory() -> None:

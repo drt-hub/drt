@@ -375,8 +375,8 @@ def _preflight_ai(
     enabled: limits are checked once against all rows that survive the
     preparation pipeline, rather than once per extraction batch. The source
     stream is consumed without retaining its rows; once the guards pass, the
-    execution phase in PR 2 must re-extract the source instead of replaying
-    this iterator.
+    caller re-extracts the source for the ordinary dry-run pipeline instead of
+    replaying this iterator.
     """
     ai_config = sync.sync.ai
     assert ai_config is not None
@@ -1840,6 +1840,45 @@ def _run_sync_body(
             incremental=cursor_field is not None,
             query_tags=query_tags,
         )
+
+    def _reextract_for_ai() -> Iterator[dict[str, Any]]:
+        """Create a fresh source stream after AI preflight consumes the first."""
+        nonlocal diff_removed_keys
+        if sync.sync.incremental_strategy == "diff":
+            assert isinstance(source, SnapshotDiffSource)
+            assert sync.sync.diff is not None
+            key_columns = getattr(sync.destination, "upsert_key", None)
+            assert key_columns
+            with _stage_ctx("source"):
+                diff_result = source.extract_snapshot_diff(
+                    query,
+                    profile,
+                    sync_name=sync.name,
+                    key_columns=key_columns,
+                    hash_columns=sync.sync.diff.hash_columns,
+                    query_tags=query_tags,
+                )
+            diff_removed_keys = apply_mask(list(diff_result.removed_keys), sync.sync.mask)
+            return _wrap_stage_ctx(
+                chain(diff_result.added, diff_result.changed),
+                "source",
+            )
+        if window_bounds is not None and not is_sql_source_profile(profile):
+            assert is_window_capable(source)
+            low, high = window_bounds
+            return _wrap_stage_ctx(
+                source.extract_window(query, profile, low, high, query_tags=query_tags),
+                "source",
+            )
+        return _staged_source_iter(
+            source,
+            query,
+            profile,
+            cursor_value=effective_cursor_value,
+            incremental=cursor_field is not None,
+            query_tags=query_tags,
+        )
+
     # Sampling (#774): cap extraction engine-side — dialect-agnostic (works
     # for REST/file sources and avoids per-dialect LIMIT/TOP SQL rendering).
     if extract_limit is not None:
@@ -1941,6 +1980,10 @@ def _run_sync_body(
             total_result.ai_rows = ai_rows
             total_result.ai_input_tokens_estimate = ai_tokens
             total_result.ai_prompt_previews = ai_previews
+            if not contract_failed:
+                records_iter = _reextract_for_ai()
+                if extract_limit is not None:
+                    records_iter = islice(records_iter, extract_limit)
 
         for record_batch in batch(records_iter, sync.sync.batch_size):
             batch_window_cursors: list[BackfillBound | None] = [None] * len(record_batch)
