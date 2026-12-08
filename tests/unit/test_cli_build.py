@@ -366,6 +366,27 @@ def test_build_rejects_invalid_hook_templates_before_running_any_selected_sync(
     assert patched_runtime["run_calls"] == []
 
 
+def test_build_preflights_hook_support_for_all_selected_syncs(
+    project: Path, patched_runtime: dict[str, Any]
+) -> None:
+    (project / "syncs" / "b_plain.yml").write_text(
+        yaml.dump(
+            {
+                "name": "b_plain",
+                "model": "SELECT 2",
+                "destination": {"type": "rest_api", "url": "https://example.com"},
+                "sync": {"hooks": {"pre_extract": [{"sql": "SELECT 1"}]}},
+            }
+        )
+    )
+
+    result = runner.invoke(app, ["build", "--output", "json"])
+
+    assert result.exit_code == 1, result.output
+    assert "sync.hooks are not supported through drt build yet" in result.output
+    assert patched_runtime["run_calls"] == []
+
+
 def test_build_only_validates_hooks_for_the_final_selection(
     project: Path, patched_runtime: dict[str, Any]
 ) -> None:

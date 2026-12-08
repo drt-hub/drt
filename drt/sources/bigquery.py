@@ -94,7 +94,11 @@ def _confirm_job_cancellation(job: Any) -> bool:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False
-            job.reload(timeout=remaining)
+            # Do not let the client's default retry policy outlive the
+            # cancellation deadline.  ``timeout`` bounds one request; the
+            # explicit ``retry=None`` keeps a failed poll from retrying
+            # indefinitely before the loop can re-check the deadline.
+            job.reload(retry=None, timeout=remaining)
             remaining = deadline - time.monotonic()
             if remaining <= 0:
                 return False

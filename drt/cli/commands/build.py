@@ -89,6 +89,7 @@ def build(
     from drt.cli.commands.test import execute_tests_for_sync
     from drt.config.credentials import load_profile
     from drt.config.parser import format_validation_error, load_project, load_syncs
+    from drt.engine.sync import ensure_sync_hooks_allowed
     from drt.state.factory import build_state_bundle
 
     json_mode = output == "json"
@@ -147,6 +148,13 @@ def build(
 
     try:
         ensure_hook_configuration(project, syncs, source_type=getattr(profile, "type", ""))
+        for sync in syncs:
+            ensure_sync_hooks_allowed(
+                sync,
+                allow_hooks=False,
+                entry_point="drt build",
+                project=project,
+            )
     except ValueError as e:
         print_error(str(e))
         raise typer.Exit(1)
