@@ -17,6 +17,7 @@ from drt.ai import (
     ensure_ai_execution_allowed,
     get_ai_client,
 )
+from drt.cli.output import print_dry_run_summary
 from drt.config.credentials import BigQueryProfile
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
 from drt.destinations.base import SyncResult
@@ -188,6 +189,22 @@ def test_ai_preflight_reextracts_generator_for_dry_run_results(tmp_path: Path) -
     assert client.generated == 0
 
 
+def test_ai_dry_run_output_documents_second_extraction_and_execution_guards(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    print_dry_run_summary(
+        _sync(**_ai()),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        rows=1,
+        ai_rows=1,
+        ai_input_tokens_estimate=1,
+    )
+
+    output = capsys.readouterr().out
+    assert "second source extraction" in output
+    assert "guards are enforced again at execution" in output
+
+
 def test_ai_preflight_does_not_retain_generator_rows() -> None:
     from drt.engine.sync import _preflight_ai
 
@@ -207,6 +224,61 @@ def test_ai_preflight_does_not_retain_generator_rows() -> None:
     assert ai_rows == 2
     assert ai_tokens == 2
     assert previews == []
+
+
+def test_ai_preflight_enforces_column_contract_before_counting_rows(tmp_path: Path) -> None:
+    sync = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "columns": [{"name": "name", "type": "string"}],
+            "contract": {"enforced": True, "on_extra_columns": "fail"},
+            "sync": {"ai": _ai()},
+        }
+    )
+    client = FakeAiClient(estimated_tokens=1)
+
+    with pytest.raises(ValueError, match="Column contract violation"):
+        run_sync(
+            sync,
+            _Source([{"name": 123}]),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            dry_run=True,
+            ai_client=client,
+        )
+
+    assert client.requests == []
+
+
+def test_ai_preflight_applies_drop_extra_columns_before_prompt_rendering() -> None:
+    from drt.engine.sync import _preflight_ai
+
+    sync = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "columns": [{"name": "name", "type": "string"}],
+            "contract": {"enforced": True, "on_extra_columns": "drop"},
+            "sync": {"ai": _ai(prompt="{{ row.name }}")},
+        }
+    )
+    client = FakeAiClient(estimated_tokens=1)
+
+    _, ai_rows, _, previews = _preflight_ai(
+        iter([{"name": "Ada", "extra": "secret"}]),
+        sync,
+        client,
+        {},
+        ai_preview=True,
+    )
+
+    assert ai_rows == 1
+    assert previews == ["Ada"]
+    assert client.requests[0].prompt == "Ada"
 
 
 def test_ai_rejects_windowed_backfill() -> None:

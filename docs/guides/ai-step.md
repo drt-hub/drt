@@ -51,8 +51,13 @@ redacted. `--dry-run --diff` may still show deterministic source changes, but
 does not invent an AI result.
 
 The preflight consumes the source stream without retaining its rows. Once the
-guards pass, the execution/generation phase in PR 2 will re-extract the source
-for its load pass.
+guards pass, the ordinary dry-run pipeline re-extracts the source for its load
+pass. This means preflight and dry-run can observe different source snapshots
+if the source changes between extractions: the AI prompt count and token
+estimate come from the preflight extraction, while the dry-run rows and diff
+come from the second extraction. This is a known phase-one limitation. The
+execution/generation phase in PR 2 will also re-extract the source, and will
+enforce the AI guards again during execution.
 
 The provider contract is internal and provider-neutral. It covers request
 rendering, output schema, token estimation, error classification, usage

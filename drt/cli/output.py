@@ -89,6 +89,10 @@ def print_dry_run_summary(
     if sync.sync.ai is not None:
         console.print(f"  AI prompts rendered: {ai_rows}")
         console.print(f"  AI input token estimate: {ai_input_tokens_estimate}")
+        console.print(
+            "  AI dry-run note: sync results are computed from a second source extraction; "
+            "guards are enforced again at execution."
+        )
         for preview in ai_prompt_previews or []:
             console.print(f"  AI prompt preview: {preview}", markup=False)
     if sync.sync.mode == "replace":

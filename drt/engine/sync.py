@@ -384,10 +384,18 @@ def _preflight_ai(
     eligible_rows = 0
     input_tokens = 0
     previews: list[str] = []
+    contract = sync.contract if sync.columns is not None else None
+    contract_checked = False
     for raw_batch in batch(records_iter, sync.sync.batch_size):
         record_batch = [dict(record) for record in raw_batch]
-        if sync.contract is not None and sync.contract.enforced:
-            if sync.contract.on_extra_columns == "drop":
+        if contract is not None and contract.enforced and not contract_checked:
+            contract_checked = True
+            assert sync.columns is not None
+            contract_check = check_contract(record_batch, sync.columns, contract.on_extra_columns)
+            if not contract_check.passed:
+                raise ValueError(contract_check.message())
+        if contract is not None and contract.enforced:
+            if contract.on_extra_columns == "drop":
                 assert sync.columns is not None
                 record_batch = drop_extra_columns(record_batch, sync.columns)
         if lookup_maps:
