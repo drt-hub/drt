@@ -13,7 +13,7 @@ import yaml
 from pydantic import ValidationError
 from pydantic_core import InitErrorDetails, PydanticCustomError
 
-from drt.config.models import ColumnConfig, ProjectConfig, SyncConfig
+from drt.config.models import ColumnConfig, DuckDBDestinationConfig, ProjectConfig, SyncConfig
 from drt.config.vars import expand_vars, has_var_template, render_vars, resolve_vars
 
 if TYPE_CHECKING:
@@ -222,6 +222,38 @@ def _manifest_path(project_dir: Path, manifest_path: Path | None) -> Path:
     if manifest_path is None:
         return project_dir / "target" / "manifest.json"
     return manifest_path if manifest_path.is_absolute() else project_dir / manifest_path
+
+
+def _resolve_destination_paths(sync: SyncConfig, project_dir: Path) -> SyncConfig:
+    """Resolve local DuckDB destination paths against the project root.
+
+    This mirrors ``resolve_profile_paths`` for the source profile. The
+    destination protocol intentionally receives only its config, so resolving
+    at project-load time keeps direct destination calls simple and makes every
+    CLI/MCP/integration entry point use the same path.
+    """
+    destination = sync.destination
+    if not isinstance(destination, DuckDBDestinationConfig):
+        return sync
+    database = destination.database
+    if database == ":memory:" or Path(database).is_absolute():
+        return sync
+    try:
+        base = project_dir.resolve()
+        resolved = (base / database).resolve()
+    except (OSError, RuntimeError) as exc:
+        raise ValueError(
+            f"Cannot resolve DuckDB destination database path {database!r} under "
+            f"{project_dir}: {exc}"
+        ) from exc
+    if not resolved.is_relative_to(base):
+        raise ValueError(
+            f"Relative DuckDB destination database path {database!r} escapes project "
+            f"directory {project_dir}."
+        )
+    return sync.model_copy(
+        update={"destination": destination.model_copy(update={"database": str(resolved)})}
+    )
 
 
 def _dbt_disagreement(
@@ -523,7 +555,7 @@ def load_syncs(
         data = expand_sync_vars(data, resolved)
         hook_error: HookValidationError | None = None
         try:
-            sync = SyncConfig.model_validate(data)
+            sync = _resolve_destination_paths(SyncConfig.model_validate(data), project_dir)
         except ValidationError as exc:
             if _sync_has_hooks(data):
                 hook_error = safe_hook_validation_error(exc)
@@ -567,7 +599,7 @@ def load_syncs_safe(
             data = expand_sync_vars(data, resolved)
             # Check for deprecated keys before validation
             deprecations = _check_deprecated_keys(data)
-            sync = SyncConfig.model_validate(data)
+            sync = _resolve_destination_paths(SyncConfig.model_validate(data), project_dir)
             candidate = sync
             result.selection_candidates.append(candidate)
             sync, dbt_warning = _resolve_dbt_contract(

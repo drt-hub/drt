@@ -68,6 +68,7 @@ duplicate the object or message; the planned ADR step is noted.
 | `clickhouse` | Warehouse insert | One retry with the same `insert_deduplication_token`; best effort, only effective when the table's deduplication window is enabled | Documented (ADR 0023 item 5) |
 | `databricks` | Warehouse write | Nothing: as for `bigquery` | Documented only |
 | `discord` | Webhook message | Blind (see above) | Classified |
+| `duckdb` | Local DuckDB table insert / keyed merge | No HTTP retry; each synchronous batch uses an explicit transaction and driver errors surface for operator inspection/replay | Documented only; local-file support only in this slice |
 | `elasticsearch` | Document index | A bulk request is keyed only when every item has an explicit `_id`; otherwise the whole request is blind (see above) | Classified |
 | `email_smtp` | Email send | Nothing: drt does not retry SMTP sends | Documented only (ADR 0023 item 4) |
 | `file` | Local file write | Nothing | Not applicable: no remote side effect |

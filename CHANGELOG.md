@@ -76,6 +76,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   first-batch `DELETE` followed by inserts. Managed DDL (`manage_table` /
   `on_schema_change`), mirror, replace swap/staging strategies, destination hooks, and
   windowed backfill are not supported yet and fail closed. No cloud smoke test is included.
+### Added
+
+- **Local DuckDB destination** ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md)): `type: duckdb` writes to pre-created local DuckDB tables with parameterized transactional `insert` or keyed `merge` batches. MotherDuck URIs, managed tables, advanced modes and destination planning remain later slices.
 
 ## [1.4.1] - 2026-12-07
 

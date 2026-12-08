@@ -893,6 +893,23 @@ alerts:
 
 ## Destination Configs
 
+### `type: duckdb` (local destination)
+
+```yaml
+destination:
+  type: duckdb
+  database: ./data/warehouse.duckdb  # local file path; in-memory is unsupported
+  table: main.users                  # pre-created table in this slice
+  mode: merge                        # insert (default) | merge
+  upsert_key: [id]                   # required for merge; PRIMARY KEY or UNIQUE
+```
+
+Relative paths resolve against the project directory. Empty and `:memory:`
+databases are rejected because each load opens a fresh connection. `md:`,
+`motherduck:` and `scheme://` URIs are rejected; MotherDuck support lands only
+after the live verification planned in ADR 0026 PR 7. Managed tables, replace/mirror,
+destination plan/diff, backfill and hooks are later slices.
+
 ### `type: rest_api`
 
 ```yaml

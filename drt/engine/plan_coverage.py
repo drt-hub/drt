@@ -81,6 +81,12 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
         "Append-only insert, merge, and first-batch DELETE replace can be planned; "
         "managed DDL, mirror, and replace swap/staging are not supported yet.",
     ),
+    "duckdb": PlanCoverage(
+        "partial",
+        "Only the generic append-only `mode: insert` shape is represented; keyed target "
+        "read-back and DuckDB-specific plan/diff support are not yet implemented "
+        "(later ADR 0026 slices).",
+    ),
     "clickhouse": _SQL_READ,
     "bigquery": PlanCoverage(
         "partial",
