@@ -321,6 +321,17 @@ class SQLServerDestinationConfig(DescribableConfig):
                 )
             if len(set(self.upsert_key)) != len(self.upsert_key):
                 raise ValueError("SQL Server destination.upsert_key must not contain duplicates.")
+        unsupported = sorted(
+            field
+            for field in ("manage_table", "on_schema_change")
+            if field in self.model_fields_set
+        )
+        if unsupported:
+            raise ValueError(
+                "SQL Server destination managed DDL is not supported yet; remove "
+                + ", ".join(unsupported)
+                + "."
+            )
         return self
 
     def _describe_detail(self) -> str:

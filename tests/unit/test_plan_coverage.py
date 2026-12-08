@@ -12,6 +12,7 @@ import drt.connectors  # noqa: F401 — registers the built-in destinations
 from drt.config.models import SyncOptions
 from drt.connectors import registry
 from drt.destinations import query
+from drt.destinations.base import ModeCapable
 from drt.engine.diff import _is_append_only
 from drt.engine.plan_coverage import PLAN_COVERAGE, PLAN_STATUSES, plan_coverage
 
@@ -69,6 +70,9 @@ def _offers_profile_mode(destination_type: str) -> bool:
 
 def _derived_group(destination_type: str) -> str:
     if _reads_target(destination_type):
+        destination = registry.get_destination(_config(destination_type))
+        if isinstance(destination, ModeCapable) and "mirror" not in destination.supported_modes():
+            return "partial"
         return "available"
     if _append_only(destination_type):
         return "partial"

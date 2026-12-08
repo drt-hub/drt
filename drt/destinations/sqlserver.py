@@ -98,7 +98,7 @@ class SQLServerDestination(BaseSqlDestination):
         self._validated_merge_constraints.clear()
 
     def supported_modes(self) -> frozenset[str]:
-        """SQL Server currently supports only transactional replace."""
+        """SQL Server supports the first-batch DELETE replace path."""
         return frozenset({"replace"})
 
     def get_table_name(self, config: DestinationConfig) -> str:
@@ -134,9 +134,20 @@ class SQLServerDestination(BaseSqlDestination):
         sync_options: SyncOptions,
     ) -> SyncResult:
         assert isinstance(config, SQLServerDestinationConfig)
-        if str(sync_options.mode) == "mirror":
+        mode = str(sync_options.mode)
+        if mode == "mirror":
             raise ValueError(_MIRROR_UNSUPPORTED_REASON)
-        if config.mode == "merge" or sync_options.mode == "mirror":
+        if mode not in {"full", "incremental", "upsert", "replace"}:
+            raise ValueError(
+                f"SQL Server sync.mode: {mode} is not supported yet; use full, "
+                "incremental, upsert, or replace."
+            )
+        if mode == "replace" and str(sync_options.replace_strategy) != "truncate":
+            raise ValueError(
+                "SQL Server replace_strategy: swap/staging is not supported yet; "
+                "use the default first-batch DELETE replace path."
+            )
+        if config.mode == "merge":
             assert config.upsert_key
             seen: set[tuple[Any, ...]] = set()
             for index, record in enumerate(records):

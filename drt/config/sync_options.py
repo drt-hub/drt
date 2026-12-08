@@ -1385,6 +1385,22 @@ class SyncConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _check_sqlserver_supported_shape(self) -> SyncConfig:
+        if not isinstance(self.destination, SQLServerDestinationConfig):
+            return self
+        if self.sync.mode == "mirror":
+            raise ValueError(
+                "SQL Server sync.mode: mirror is not supported yet; use append-only "
+                "insert, merge, or replace with the first-batch DELETE path."
+            )
+        if self.sync.mode == "replace" and self.sync.replace_strategy != "truncate":
+            raise ValueError(
+                "SQL Server replace_strategy: swap/staging is not supported yet; "
+                "use the default first-batch DELETE replace path."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _check_salesforce_bulk_match_policy(self) -> SyncConfig:
         """Validate Salesforce's match-policy/write-operation pairing eagerly."""
         if not isinstance(self.destination, SalesforceBulkDestinationConfig):

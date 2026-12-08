@@ -34,18 +34,15 @@ metadata before every merge. This constraint check is mandatory even when
 so merge performs this one key-metadata read before writing.
 `mode: insert` is append-only and does not imply idempotency.
 
-`sync.mode: replace` uses a transactional SQL Server delete on the first
-destination batch, followed by inserts across all batches. Mirror mode is not
-supported in this release because bounded finalization staging has not been
-implemented; it fails before the first write. `replace_strategy: swap`, custom
-destination hooks, and windowed backfill are also not supported in this first
-release. Managed tables are opt-in with `manage_table: true`; drt only creates
-missing tables and nullable new columns, and never alters existing constraints,
-types, generated columns, or identity behavior.
+`sync.mode: replace` uses a transactional SQL Server `DELETE` on the first
+destination batch, followed by inserts across all batches. Mirror mode,
+`replace_strategy: swap` and other staging strategies, managed DDL
+(`manage_table` / `on_schema_change`), custom destination hooks, and windowed
+backfill are not supported yet; configuration is rejected before any write.
 
 The connector reserves a conservative 2,000 bound-value budget. Complex Python
-dict/list values are encoded as canonical JSON text (`nvarchar(max)` for managed
-tables); SQL Server has no native JSON type claim here.
+dict/list values are encoded as canonical JSON text; SQL Server has no native
+JSON type claim here.
 
 Requires: `pip install drt-core[sqlserver]`.
 

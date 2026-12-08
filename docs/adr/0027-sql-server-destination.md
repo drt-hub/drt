@@ -397,21 +397,12 @@ The first-release behavior is:
   unsupported until conditional update semantics, NULL/empty-string behavior,
   generated columns, and row counts are tested on SQL Server.
 
-### 7. Implement managed tables, query read-back, and plan coverage separately
+### 7. Keep managed DDL out of the first release; add query read-back and plan coverage separately
 
-`manage_table` defaults to false and `on_schema_change` defaults to `fail`,
-following ADR 0016. With `manage_table: true`, a missing table can be created;
-`append_new_columns` adds nullable columns only; `ignore` filters to shared
-columns and warns; and `fail` names the mismatch. drt never drops/renames
-columns, migrates types, or creates a constraint on an existing table. A merge
-target must already have a full, non-null primary/unique key matching
-`upsert_key`, unless managed creation is creating the table in that same
-opt-in path.
-
-Implement `ManagedDestinationTableCapable` only when `prepare_table(dry_run=True)`
-can introspect and report DDL without executing it, and when
-`reset_write_state()` clears all cached metadata on success, failure, dry-run,
-and plan paths. Record executed DDL through the existing result/history seam.
+`manage_table` and `on_schema_change` are not supported yet and are rejected at
+configuration validation. SQL Server requires operators to create and migrate
+the destination table themselves. A merge target must already have a full,
+non-null primary/unique key matching `upsert_key`.
 
 Implement `QueryableDestination` for `drt test`, then add SQL Server cases to
 the destination read paths used by true diff and failure-row sampling. A
@@ -544,8 +535,7 @@ The destination must fail closed when an unsupported capability is requested:
 - `replace` fails unless `ModeCapable` declares the requested value; SQL Server
   deliberately does not declare `mirror` until bounded finalization staging is
   implemented;
-- `manage_table`/`on_schema_change` fail or are absent unless
-  `ManagedDestinationTableCapable` is complete;
+- `manage_table`/`on_schema_change` are rejected as not supported yet;
 - `drt plan` reports unavailable/degraded coverage when read-back is not
   implemented; and
 - Azure SQL/Synapse/Fabric Warehouse are documented as **not verified**, not as

@@ -8,7 +8,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 from pydantic import ValidationError
 
-from drt.config.models import SQLServerDestinationConfig, SyncOptions
+from drt.config.models import SQLServerDestinationConfig, SyncConfig, SyncOptions
 from drt.destinations.base import ModeCapable, QueryableDestination
 from drt.destinations.retry import DeliveryUnknownError
 from drt.destinations.sql_utils import bracket_quote_ident
@@ -55,6 +55,14 @@ class TestSQLServerConfig:
     def test_managed_fields_use_strict_bool(self) -> None:
         with pytest.raises(ValidationError):
             _config(manage_table="false")
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [("manage_table", True), ("on_schema_change", "ignore")],
+    )
+    def test_managed_ddl_fields_are_not_supported_yet(self, field: str, value: Any) -> None:
+        with pytest.raises(ValidationError, match="managed DDL is not supported yet"):
+            _config(**{field: value})
 
     @pytest.mark.parametrize(
         ("overrides", "message"),
@@ -302,6 +310,45 @@ def test_capabilities_are_explicit() -> None:
     assert destination.supported_modes() == frozenset({"replace"})
     assert isinstance(destination, QueryableDestination)
     assert SQLServerDestination._rows_per_statement(3) == 666
+
+
+@pytest.mark.parametrize(
+    ("mode", "replace_strategy", "message"),
+    [
+        ("mirror", "truncate", "mirror mode is not supported"),
+        ("replace", "swap", "swap/staging is not supported yet"),
+    ],
+)
+@patch.object(SQLServerDestination, "_connect")
+def test_unsupported_modes_fail_before_connect(
+    mock_connect: MagicMock, mode: str, replace_strategy: str, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        SQLServerDestination().load(
+            [{"id": 1}],
+            _config(),
+            SyncOptions(mode=mode, replace_strategy=replace_strategy),  # type: ignore[arg-type]
+        )
+    mock_connect.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("mode", "replace_strategy", "message"),
+    [
+        ("mirror", "truncate", "sync.mode: mirror is not supported yet"),
+        ("replace", "swap", "replace_strategy: swap/staging is not supported yet"),
+    ],
+)
+def test_unsupported_modes_are_rejected_by_sync_config(
+    mode: str, replace_strategy: str, message: str
+) -> None:
+    with pytest.raises(ValidationError, match=message):
+        SyncConfig(
+            name="sqlserver_sync",
+            model="select 1",
+            destination=_config(),
+            sync=SyncOptions(mode=mode, replace_strategy=replace_strategy),  # type: ignore[arg-type]
+        )
 
 
 def test_table_helpers_and_key_only_sql() -> None:
@@ -719,56 +766,6 @@ def test_mirror_delete_validation_and_positive_predicate() -> None:
         destination._build_mirror_delete("dbo.users", ["id"], [])
     with pytest.raises(ValueError, match="2000-parameter"):
         destination._build_mirror_delete("dbo.users", ["id"], [(i,) for i in range(2001)])
-
-
-def test_managed_metadata_and_ddl_are_sql_server_specific() -> None:
-    destination = SQLServerDestination()
-    _, cur = _connection()
-    cur.fetchall.return_value = [
-        ("id", "int", "NO", None, 1, 0),
-        ("payload", "nvarchar", "YES", "('x')", 0, 0),
-        ("stamp", "timestamp", "NO", None, 0, 0),
-    ]
-    config = _config(manage_table=True)
-    columns = destination._managed_describe_table(cur, config)
-    assert [column.name for column in columns] == ["id", "payload", "stamp"]
-    assert [column.has_default for column in columns] == [True, True, True]
-    assert destination._filter_managed_columns([{"ID": 1, "payload": {}, "stamp": "ignored"}]) == [
-        {"payload": {}}
-    ]
-    assert destination._managed_validate_upsert_constraint(cur, config, []) is None
-    cur.fetchall.return_value = [("pk_users", "ID", 1, 0, "int")]
-    destination._managed_validate_upsert_constraint(cur, config, ["id"])
-    cur.fetchall.return_value = []
-    with pytest.raises(ValueError, match="exactly covering"):
-        destination._managed_validate_upsert_constraint(cur, config, ["id"])
-    assert destination._managed_normalize_identifier("ID") == "id"
-    assert SQLServerDestination._managed_sqlserver_type("varchar", key=True) == "nvarchar(450)"
-    assert SQLServerDestination._managed_sqlserver_type("unknown", key=False) == "nvarchar(max)"
-    create = destination._managed_build_create_table(
-        config,
-        ["id", "amount", "active", "when", "payload", "blob", "items", "label"],
-        {
-            "id": "varchar",
-            "amount": "decimal",
-            "active": "boolean",
-            "when": "timestamp",
-            "payload": "json",
-            "blob": "binary",
-            "items": "array",
-            "label": "text",
-        },
-        ["id"],
-    )
-    assert "PRIMARY KEY ([id])" in create
-    assert "[amount] decimal(38, 18) NULL" in create
-    assert destination._managed_build_add_column(config, "new", "int") == (
-        "ALTER TABLE [dbo].[users] ADD [new] bigint NULL"
-    )
-    destination._managed_generated_columns.clear()
-    records = [{"id": 1}]
-    assert destination._filter_managed_columns(records) is records
-    assert destination._build_table_count("dbo.users") == "SELECT COUNT(*) FROM [dbo].[users]"
 
 
 def test_managed_ddl_errors_are_actionable_and_redacted() -> None:

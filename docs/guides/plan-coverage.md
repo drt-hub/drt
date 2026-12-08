@@ -13,13 +13,13 @@
 | `mysql` | Managed-table CREATE/ALTER statements are previewed without execution. |
 | `postgres` | Managed-table CREATE/ALTER statements are previewed without execution. |
 | `snowflake` | True keyed target diff. |
-| `sqlserver` | Managed-table CREATE/ALTER statements are previewed without execution. |
 
 ## Partly planned
 
 | Destination | Why |
 |---|---|
 | `bigquery` | Only `mode: insert` (append-only) can be planned. `merge`, mirror and replace need a target read that BigQuery does not implement yet. |
+| `sqlserver` | Append-only insert, merge, and first-batch DELETE replace can be planned; managed DDL, mirror, and replace swap/staging are not supported yet. |
 
 ## Planned through bounded API reads
 
