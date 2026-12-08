@@ -314,16 +314,21 @@ Released as **v1.3.0** on 2026-11-06. See [CHANGELOG.md](CHANGELOG.md#130---2026
 
 ---
 
-## v1.5 — Warehouse parity, second wave (candidate)
+## v1.5 — Warehouse parity, second wave and the `ai:` step (candidate)
 
-**Theme: bring the remaining warehouses to the BigQuery/Snowflake/Databricks tier, and finish SQL hooks.** Capability baseline and rationale: [ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md) (proposed).
+**Theme: bring the remaining warehouses to the BigQuery/Snowflake/Databricks tier, add the first AI enrichment step, and finish the first part of SQL hooks.** Tracking issue: [#1404](https://github.com/drt-hub/drt/issues/1404). Capability baselines: [ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md), [ADR 0027](docs/adr/0027-sql-server-destination.md), [ADR 0028](docs/adr/0028-ai-enrichment-step.md).
 
-| Area | Scope |
+**Release approach (decided 2026-12-08):** v1.5 ships the core below as soon as it is reviewed and verified. Everything under "Follow-ups" is released afterwards as small v1.5.x releases, each cut when its slice is done, instead of holding v1.5 for it.
+
+| Area | v1.5 scope |
 |---|---|
-| destinations | DuckDB + MotherDuck destination ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md)); then Redshift and SQL Server destinations; Athena and Delta/Iceberg writers need a feasibility decision first |
-| destinations | ClickHouse `manage_table` / `on_schema_change` (Postgres and MySQL have it; ClickHouse does not) |
-| engine | SQL hooks, PRs 2-7 of [ADR 0022](docs/adr/0022-sync-hooks.md) |
-| plan/apply | HubSpot API-based plan reads and human-edit preservation (live account required); `--diff-fields` (feedback-gated) |
+| ai | `ai:` step phase 1 ([#1406](https://github.com/drt-hub/drt/issues/1406)): `anthropic` provider, realtime, structured outputs, cost guards, `skip_unchanged`, dry-run prompt rendering |
+| destinations | DuckDB destination, local file, insert and keyed merge ([#1400](https://github.com/drt-hub/drt/issues/1400)); MotherDuck URIs stay rejected |
+| destinations | ClickHouse `manage_table` / `on_schema_change` ([#760](https://github.com/drt-hub/drt/issues/760)) |
+| destinations | SQL Server destination, narrowed to insert, keyed merge and first-batch replace ([#1401](https://github.com/drt-hub/drt/issues/1401)) |
+| engine | SQL hooks, [ADR 0022](docs/adr/0022-sync-hooks.md) PRs 2-4: source `pre_extract`, destination `post_load`, shared invocation runner and run-level hooks ([#764](https://github.com/drt-hub/drt/issues/764)) |
+
+**Follow-ups, released as v1.5.x:** `ai:` phase 2 and 3 (more providers each as its own decision, batch mode, server tools); SQL hooks PRs 5-7 (apply and exact replay, safe observability, smoke coverage); DuckDB managed tables, replace/mirror and plan/diff; SQL Server managed tables, swap and mirror; Redshift destination ([#1402](https://github.com/drt-hub/drt/issues/1402), ADR first); Athena and Delta/Iceberg writers (feasibility decision, [#1403](https://github.com/drt-hub/drt/issues/1403)); MotherDuck live verification (owner decision, no account yet); HubSpot API-based plan reads and human-edit preservation ([#472](https://github.com/drt-hub/drt/issues/472), [#1237](https://github.com/drt-hub/drt/issues/1237), live account required); `--diff-fields` (feedback-gated).
 
 **Cost rule:** a connector that is not a priority adds no new cloud spend. Each connector declares an evidence tier (local, cheap live, expensive live) up front; local tiers run on every PR, live tiers need explicit owner approval ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md#test-tiers-and-cost-policy)).
 

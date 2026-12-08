@@ -71,6 +71,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **AI enrichment step, PR 1** ([#1406](https://github.com/drt-hub/drt/issues/1406), [ADR 0028](docs/adr/0028-ai-enrichment-step.md)): strict `sync.ai` configuration for the Anthropic/realtime shape, JSON Schema and prompt validation, a provider-neutral internal adapter contract with a fake client, and masked prompt rendering with adapter token estimates in `drt run --dry-run`. `max_rows` and `max_input_tokens` are checked before spend; all non-dry-run, plan/apply, MCP, serve, and library/orchestrator paths fail closed. **Status: dry-run only until PR 2; no provider SDK is imported.** See [the AI step guide](docs/guides/ai-step.md).
+- **Local DuckDB destination** ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md)): `type: duckdb` writes to pre-created local DuckDB tables with parameterized transactional `insert` or keyed `merge` batches. MotherDuck URIs, managed tables, advanced modes and destination planning remain later slices.
 
 ## [1.4.1] - 2026-12-07
 

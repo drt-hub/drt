@@ -70,6 +70,7 @@ from drt.config.destinations_sql import (
     BigQueryDestinationConfig,
     ClickHouseDestinationConfig,
     DatabricksDestinationConfig,
+    DuckDBDestinationConfig,
     ElasticsearchDestinationConfig,
     MySQLDestinationConfig,
     PostgresDestinationConfig,
@@ -1212,6 +1213,7 @@ DestinationConfig = Annotated[
     | Annotated[TwilioDestinationConfig, Tag("twilio")]
     | Annotated[SnowflakeDestinationConfig, Tag("snowflake")]
     | Annotated[DatabricksDestinationConfig, Tag("databricks")]
+    | Annotated[DuckDBDestinationConfig, Tag("duckdb")]
     | Annotated[ElasticsearchDestinationConfig, Tag("elasticsearch")]
     | Annotated[BigQueryDestinationConfig, Tag("bigquery")]
     | Annotated[AirtableDestinationConfig, Tag("airtable")]
@@ -1412,6 +1414,10 @@ class SyncConfig(BaseModel):
             return self
 
         destination_type = destination_type_of(self.destination)
+        if destination_type == "duckdb":
+            raise ValueError(
+                "sync.write_policy: fill_empty is not supported by the duckdb destination yet."
+            )
         if destination_type not in _WRITE_POLICY_SQL_DESTINATION_TYPES:
             return self
 

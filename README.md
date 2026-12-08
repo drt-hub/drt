@@ -38,7 +38,7 @@ dlt loads data in, dbt transforms it, and **drt** activates it back out — reve
 </p>
 
 ```bash
-pip install drt-core          # core (DuckDB included)
+pip install drt-core          # core; install drt-core[duckdb] for DuckDB
 drt init && drt run
 ```
 
@@ -375,7 +375,7 @@ Copy the files from `.claude/commands/` into your drt project's `.claude/command
 | Connector  | Status    | Install                            | Auth                                          |
 | ---------- | --------- | ---------------------------------- | --------------------------------------------- |
 | BigQuery   | ✅ v0.1   | `pip install drt-core[bigquery]`   | Application Default / Service Account Keyfile |
-| DuckDB     | ✅ v0.1   | (core)                             | File path                                     |
+| DuckDB     | ✅ v0.1   | `pip install drt-core[duckdb]`     | File path                                     |
 | PostgreSQL | ✅ v0.1   | `pip install drt-core[postgres]`   | Password (env var)                            |
 | Snowflake  | ✅ v0.5   | `pip install drt-core[snowflake]`  | Password (env var)                            |
 | SQLite     | ✅ v0.4.2 | (core)                             | File path                                     |
@@ -391,7 +391,7 @@ Copy the files from `.claude/commands/` into your drt project's `.claude/command
 ### Destinations
 
 <details>
-<summary><b>38 destinations</b> — warehouses, SaaS APIs, cloud storage, files &amp; webhooks (click to expand)</summary>
+<summary><b>39 destinations</b> — warehouses, SaaS APIs, cloud storage, files &amp; webhooks (click to expand)</summary>
 
 | Connector               | Status    | Install                            | Auth                              |
 | ----------------------- | --------- | ---------------------------------- | --------------------------------- |
@@ -433,6 +433,7 @@ Copy the files from `.claude/commands/` into your drt project's `.claude/command
 | Snowflake               | ✅ v0.7   | `pip install drt-core[snowflake]`  | Password (env var)                |
 | Databricks Delta Lake   | ✅ v0.7.9 | `pip install drt-core[databricks]` | Personal Access Token (env var)   |
 | BigQuery                | ✅ v0.8   | `pip install drt-core[bigquery]`   | ADC / Service Account keyfile     |
+| DuckDB (local destination) | ✅ next | `pip install drt-core[duckdb]` | Local file path; pre-created table |
 
 </details>
 
