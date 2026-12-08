@@ -1397,12 +1397,12 @@ class SyncConfig(BaseModel):
         if self.sync.mode == "mirror":
             raise ValueError(
                 "SQL Server sync.mode: mirror is not supported yet; use append-only "
-                "insert, merge, or replace with the first-batch DELETE path."
+                "insert or merge."
             )
-        if self.sync.mode == "replace" and self.sync.replace_strategy != "truncate":
+        if self.sync.mode == "replace":
             raise ValueError(
-                "SQL Server replace_strategy: swap/staging is not supported yet; "
-                "use the default first-batch DELETE replace path."
+                "SQL Server sync.mode: replace is not supported yet; use destination.mode: "
+                "merge or insert."
             )
         return self
 

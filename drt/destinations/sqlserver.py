@@ -32,6 +32,9 @@ _MIRROR_UNSUPPORTED_REASON = (
     "SQL Server mirror mode is not supported in this release: bounded mirror "
     "finalization staging has not been implemented."
 )
+_REPLACE_UNSUPPORTED_REASON = (
+    "SQL Server sync.mode: replace is not supported yet; use destination.mode: merge or insert."
+)
 
 
 def _split_table(table: str, schema: str) -> tuple[str, str]:
@@ -93,13 +96,12 @@ class SQLServerDestination(BaseSqlDestination):
         sync_options: SyncOptions,
     ) -> None:
         super().reset_write_state(config, sync_options)
-        self._replace_truncated = False
         self._managed_generated_columns.clear()
         self._validated_merge_constraints.clear()
 
     def supported_modes(self) -> frozenset[str]:
-        """SQL Server supports the first-batch DELETE replace path."""
-        return frozenset({"replace"})
+        """SQL Server declares no advanced mode until atomic paths are available."""
+        return frozenset()
 
     def get_table_name(self, config: DestinationConfig) -> str:
         assert isinstance(config, SQLServerDestinationConfig)
@@ -137,15 +139,12 @@ class SQLServerDestination(BaseSqlDestination):
         mode = str(sync_options.mode)
         if mode == "mirror":
             raise ValueError(_MIRROR_UNSUPPORTED_REASON)
+        if mode == "replace":
+            raise ValueError(_REPLACE_UNSUPPORTED_REASON)
         if mode not in {"full", "incremental", "upsert", "replace"}:
             raise ValueError(
                 f"SQL Server sync.mode: {mode} is not supported yet; use full, "
                 "incremental, upsert, or replace."
-            )
-        if mode == "replace" and str(sync_options.replace_strategy) != "truncate":
-            raise ValueError(
-                "SQL Server replace_strategy: swap/staging is not supported yet; "
-                "use the default first-batch DELETE replace path."
             )
         if mode != "replace" and config.mode == "merge":
             assert config.upsert_key
@@ -564,32 +563,8 @@ class SQLServerDestination(BaseSqlDestination):
         sync_options: SyncOptions,
         config: SQLServerDestinationConfig,
     ) -> SyncResult:
-        del table
-        first_batch = not self._replace_truncated
-        if first_batch:
-            cur.execute(f"DELETE FROM {self._table_ident(config)}")
-            self._replace_truncated = True
-
-        def restore_first_batch_state() -> None:
-            if first_batch:
-                self._replace_truncated = False
-
-        try:
-            return self._load_insert_records(
-                conn,
-                cur,
-                records,
-                columns,
-                config,
-                sync_options,
-                on_transaction_rollback=restore_first_batch_state,
-            )
-        except Exception:
-            # DELETE and the first batch's inserts share one transaction. If
-            # the transaction fails before the helper returns a result, the
-            # next batch must issue the DELETE again.
-            restore_first_batch_state()
-            raise
+        del conn, cur, records, columns, table, sync_options, config
+        raise ValueError(_REPLACE_UNSUPPORTED_REASON)
 
     def _load_insert_records(
         self,

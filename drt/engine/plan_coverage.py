@@ -78,8 +78,8 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     "databricks": _SQL_READ,
     "sqlserver": PlanCoverage(
         "partial",
-        "Append-only insert, merge, and first-batch DELETE replace can be planned; "
-        "managed DDL, mirror, and replace swap/staging are not supported yet.",
+        "Append-only insert and merge can be planned; replace, mirror, managed DDL, "
+        "and replace staging are not supported yet.",
     ),
     "duckdb": PlanCoverage(
         "partial",

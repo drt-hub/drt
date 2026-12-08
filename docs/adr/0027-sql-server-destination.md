@@ -373,15 +373,13 @@ columns are **verify before implementation**.
 The destination may declare `ModeCapable` only for modes with concrete tests.
 The first-release behavior is:
 
-- `sync.mode: replace` defaults to the existing `replace_strategy: truncate`
-  vocabulary, but the SQL Server implementation must first prove whether
-  `TRUNCATE TABLE` is permitted, transactional for the chosen path, compatible
-  with foreign keys/triggers, and safe for identity semantics. Until then,
-  `DELETE` in the explicit batch transaction is the conservative fallback.
-  These SQL Server facts are **verify before implementation**. `replace_strategy:
-  swap` is rejected in the first release; do not use `sp_rename` as a claimed
-  atomic swap until dependent objects, permissions, locks, triggers, schema
-  ownership, and rollback have been live-verified.
+- `sync.mode: replace` is rejected in this release. The shared SQL destination
+  opens and commits one transaction per batch, so a first-batch `DELETE` cannot
+  be atomic with later inserts. Use destination `mode: merge` or `insert` until
+  an atomic multi-batch or staging path is verified. `replace_strategy: swap`
+  is also rejected; do not use `sp_rename` as a claimed atomic swap until
+  dependent objects, permissions, locks, triggers, schema ownership, and
+  rollback have been live-verified.
 - `sync.mode: mirror` is rejected in this release. `BaseSqlDestination`
   finalizes mirror on a separate connection, so the SQL Server destination
   cannot safely use a temporary relation, and its current parameterized
@@ -515,10 +513,10 @@ Costs and risks:
   collations.
 - SQL-auth-only and no TLS-control claim may be insufficient for some operators;
   the correct response is a verified additive capability, not guessed flags.
-- Replace is implemented with first-batch state across the current
-  `BaseSqlDestination` connection lifecycle. Mirror and true diff require more
-  than a basic `load()` method and remain unsupported until SQL Server has a
-  bounded staging design.
+- Replace remains unsupported because the current `BaseSqlDestination`
+  connection lifecycle cannot keep a destructive first-batch operation atomic
+  across later batches. Mirror and true diff require more than a basic `load()`
+  method and remain unsupported until SQL Server has a bounded staging design.
 
 ## Compatibility
 

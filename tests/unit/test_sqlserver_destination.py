@@ -307,7 +307,7 @@ def test_fail_rolls_back_and_marks_the_batch(mock_connect: MagicMock) -> None:
 def test_capabilities_are_explicit() -> None:
     destination = SQLServerDestination()
     assert isinstance(destination, ModeCapable)
-    assert destination.supported_modes() == frozenset({"replace"})
+    assert destination.supported_modes() == frozenset()
     assert isinstance(destination, QueryableDestination)
     assert SQLServerDestination._rows_per_statement(3) == 666
 
@@ -316,7 +316,7 @@ def test_capabilities_are_explicit() -> None:
     ("mode", "replace_strategy", "message"),
     [
         ("mirror", "truncate", "mirror mode is not supported"),
-        ("replace", "swap", "swap/staging is not supported yet"),
+        ("replace", "truncate", "replace is not supported yet; use destination.mode"),
     ],
 )
 @patch.object(SQLServerDestination, "_connect")
@@ -336,7 +336,11 @@ def test_unsupported_modes_fail_before_connect(
     ("mode", "replace_strategy", "message"),
     [
         ("mirror", "truncate", "sync.mode: mirror is not supported yet"),
-        ("replace", "swap", "replace_strategy: swap/staging is not supported yet"),
+        (
+            "replace",
+            "truncate",
+            "sync.mode: replace is not supported yet; use destination.mode: merge or insert",
+        ),
     ],
 )
 def test_unsupported_modes_are_rejected_by_sync_config(
@@ -648,14 +652,14 @@ def test_skip_savepoint_recovery_failure_aborts_the_whole_batch(mock_connect: Ma
     conn.rollback.assert_called_once()
 
 
-def test_replace_and_swap_guards() -> None:
+def test_unsupported_replace_and_swap_paths() -> None:
     destination = SQLServerDestination()
     conn, cur = _connection()
-    result = destination._load_replace(
-        conn, cur, [{"id": 1}], ["id"], "ignored", SyncOptions(), _config()
-    )
-    assert result.success == 1
-    assert cur.execute.call_args_list[0].args == ("DELETE FROM [dbo].[users]",)
+    with pytest.raises(ValueError, match="replace is not supported yet"):
+        destination._load_replace(
+            conn, cur, [{"id": 1}], ["id"], "ignored", SyncOptions(), _config()
+        )
+    cur.execute.assert_not_called()
     assert destination._supports_runtime_delete_guards() is True
     for method, args in (
         (destination._load_replace_swap, ()),
@@ -670,81 +674,6 @@ def test_replace_and_swap_guards() -> None:
 
 
 @patch.object(SQLServerDestination, "_connect")
-def test_replace_deletes_only_on_first_batch_and_reset_starts_new_sync(
-    mock_connect: MagicMock,
-) -> None:
-    conn, cur = _connection()
-    mock_connect.return_value = conn
-    destination = SQLServerDestination()
-    config = _config()
-    options = SyncOptions(mode="replace")
-
-    assert destination.load([{"id": 1}], config, options).success == 1
-    assert destination.load([{"id": 2}], config, options).success == 1
-    assert [call.args[0] for call in cur.execute.call_args_list] == [
-        "DELETE FROM [dbo].[users]",
-        "INSERT INTO [dbo].[users] ([id]) VALUES (%s)",
-        "INSERT INTO [dbo].[users] ([id]) VALUES (%s)",
-    ]
-
-    destination.reset_write_state(config, options)
-    assert destination.load([{"id": 3}], config, options).success == 1
-    assert [call.args[0] for call in cur.execute.call_args_list].count(
-        "DELETE FROM [dbo].[users]"
-    ) == 2
-
-
-@patch.object(SQLServerDestination, "_connect")
-def test_replace_ignores_merge_key_validation_across_batches(
-    mock_connect: MagicMock,
-) -> None:
-    conn, cur = _connection()
-    mock_connect.return_value = conn
-    destination = SQLServerDestination()
-    config = _config(mode="merge", upsert_key=["id"])
-    options = SyncOptions(mode="replace")
-
-    first = destination.load([{"name": "Ada"}], config, options)
-    second = destination.load([{"name": "Bob"}], config, options)
-
-    assert first.success == 1
-    assert second.success == 1
-    assert [call.args[0] for call in cur.execute.call_args_list] == [
-        "DELETE FROM [dbo].[users]",
-        "INSERT INTO [dbo].[users] ([name]) VALUES (%s)",
-        "INSERT INTO [dbo].[users] ([name]) VALUES (%s)",
-    ]
-    assert [call.args[1] for call in cur.execute.call_args_list[1:]] == [["Ada"], ["Bob"]]
-    assert conn.commit.call_count == 2
-
-
-@patch.object(SQLServerDestination, "_connect")
-def test_replace_first_batch_rollback_restores_delete_state(mock_connect: MagicMock) -> None:
-    conn, cur = _connection()
-    mock_connect.return_value = conn
-    destination = SQLServerDestination()
-    config = _config()
-    options = SyncOptions(mode="replace")
-    fail_insert = True
-
-    def execute(statement: str, params: Any = None) -> None:
-        nonlocal fail_insert
-        if statement.startswith("INSERT") and fail_insert:
-            fail_insert = False
-            raise RuntimeError("bad insert")
-
-    cur.execute.side_effect = execute
-    failed = destination.load([{"id": 1}], config, options)
-    assert failed.failed == 1
-    assert destination._replace_truncated is False
-
-    destination.load([{"id": 2}], config, options)
-    assert [call.args[0] for call in cur.execute.call_args_list].count(
-        "DELETE FROM [dbo].[users]"
-    ) == 2
-
-
-@patch.object(SQLServerDestination, "_connect")
 def test_mirror_fails_before_connect(mock_connect: MagicMock) -> None:
     with pytest.raises(ValueError, match="mirror mode is not supported"):
         SQLServerDestination().load(
@@ -755,7 +684,7 @@ def test_mirror_fails_before_connect(mock_connect: MagicMock) -> None:
     mock_connect.assert_not_called()
 
 
-def test_replace_insert_failure_and_commit_failure_paths() -> None:
+def test_insert_failure_and_commit_failure_paths() -> None:
     destination = SQLServerDestination()
     conn, cur = _connection()
     cur.execute.side_effect = RuntimeError("bad insert")
@@ -815,10 +744,8 @@ def test_managed_ddl_errors_are_actionable_and_redacted() -> None:
 def test_reset_write_state_clears_generated_columns_and_mirror_strategy_rejection() -> None:
     destination = SQLServerDestination()
     destination._managed_generated_columns = {"stamp"}
-    destination._replace_truncated = True
     destination.reset_write_state(_config(), SyncOptions())
     assert destination._managed_generated_columns == set()
-    assert destination._replace_truncated is False
     with pytest.raises(ValueError, match="mirror mode is not supported"):
         destination._finalize_mirror(
             _config(mode="merge", upsert_key=["id"]),

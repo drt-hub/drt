@@ -34,11 +34,12 @@ metadata before every merge. This constraint check is mandatory even when
 so merge performs this one key-metadata read before writing.
 `mode: insert` is append-only and does not imply idempotency.
 
-`sync.mode: replace` uses a transactional SQL Server `DELETE` on the first
-destination batch, followed by inserts across all batches. Mirror mode,
-`replace_strategy: swap` and other staging strategies, managed DDL
+`sync.mode: replace` is not supported yet: the destination opens a separate
+transaction for each batch, so a destructive `DELETE` cannot be committed
+atomically with all later inserts. Use destination `mode: merge` or `insert`.
+Mirror mode, `replace_strategy: swap` and other staging strategies, managed DDL
 (`manage_table` / `on_schema_change`), custom destination hooks, and windowed
-backfill are not supported yet; configuration is rejected before any write.
+backfill are also not supported yet; configuration is rejected before any write.
 
 The connector reserves a conservative 2,000 bound-value budget. Complex Python
 dict/list values are encoded as canonical JSON text; SQL Server has no native

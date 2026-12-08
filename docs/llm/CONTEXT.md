@@ -327,17 +327,17 @@ same-sync runs must not overlap.
 - Set `sync.mode: replace`
 - `upsert_key` is not required (no conflict resolution needed)
 - Useful for junction/mapping tables where deleted source rows must be removed from destination
-- Supported by Postgres, MySQL, SQL Server, ClickHouse, Snowflake, Databricks, and
-  BigQuery. BigQuery uses load/copy jobs rather than `TRUNCATE TABLE`; SQL Server uses
-  transactional `DELETE` and rejects `replace_strategy: swap`.
+- Supported by Postgres, MySQL, ClickHouse, Snowflake, Databricks, and BigQuery.
+  SQL Server rejects replace until it can atomically combine the destructive
+  delete with all batches.
 - `replace_strategy: swap` uses a staging/shadow table for an atomic cutover
   on supported warehouse destinations.
 
 **Mirror mode** (#340 — v0.7.7): Upsert every source row, then DELETE destination rows whose `upsert_key` tuple was not observed in the source — application-side differential delete. Lighter than `replace` (no TRUNCATE / re-insert), heavier than `upsert` (extra DELETE pass).
 - Set `sync.mode: mirror`
 - `destination.upsert_key` is **required** (used to identify which rows to DELETE)
-- Supported destinations: Postgres, MySQL, SQL Server, ClickHouse, Snowflake,
-  Databricks, and BigQuery.
+- Supported destinations: Postgres, MySQL, ClickHouse, Snowflake, Databricks,
+  and BigQuery.
 - **`strategy: destination` (default):** compares with the destination and is
   correct when drt owns the whole target. `scope: [parent_id]` can narrow
   deletes to parents observed in this run.
