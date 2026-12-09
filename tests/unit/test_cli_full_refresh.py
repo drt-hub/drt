@@ -112,7 +112,7 @@ def test_dry_run_previews_without_actually_clearing(project: Path) -> None:
     )
 
 
-def test_rejected_project_hook_does_not_clear_watermark(project: Path) -> None:
+def test_project_hook_rejects_full_refresh_before_clearing_watermark(project: Path) -> None:
     (project / "drt_project.yml").write_text(
         yaml.safe_dump(
             {
@@ -127,13 +127,15 @@ def test_rejected_project_hook_does_not_clear_watermark(project: Path) -> None:
     result = runner.invoke(app, ["run", "--select", "users", "--full-refresh"])
 
     assert result.exit_code == 1
-    assert "on_run_start hooks are not" in result.output
-    assert "executed yet" in result.output
+    assert "--full-refresh is not allowed" in result.output
+    output = " ".join(result.output.split())
+    assert "source hooks are configured" in output
+    assert "reset the watermark explicitly first" in output
     after = StateManager(project).get_last_sync("users")
     assert after is not None and after.last_cursor_value == "2026-06-01"
 
 
-def test_failed_pre_extract_hook_restores_full_refresh_watermark(project: Path) -> None:
+def test_pre_extract_hook_rejects_full_refresh_before_clearing_watermark(project: Path) -> None:
     (project / "syncs" / "users.yml").write_text(
         yaml.safe_dump(
             {
@@ -156,135 +158,10 @@ def test_failed_pre_extract_hook_restores_full_refresh_watermark(project: Path) 
     result = runner.invoke(app, ["run", "--select", "users", "--full-refresh"])
 
     assert result.exit_code == 1
+    assert "--full-refresh is not allowed" in result.output
+    assert "source hooks are configured" in " ".join(result.output.split())
     after = StateManager(project).get_last_sync("users")
     assert after is not None and after.last_cursor_value == "2026-06-01"
-
-
-def test_partial_failure_restores_only_failed_pre_extract_watermark(project: Path) -> None:
-    for name, hook in (
-        ("a_good", None),
-        ("b_bad", {"pre_extract": [{"sql": "SELECT * FROM missing_table"}]}),
-    ):
-        config = {
-            "name": name,
-            "model": "SELECT 1 AS id",
-            "destination": {
-                "type": "file",
-                "format": "csv",
-                "path": str(project / f"{name}.csv"),
-            },
-            "sync": {"mode": "incremental", "cursor_field": "id"},
-        }
-        if hook is not None:
-            config["sync"]["hooks"] = hook
-        (project / "syncs" / f"{name}.yml").write_text(yaml.safe_dump(config))
-        StateManager(project).save_sync(
-            SyncState(
-                sync_name=name,
-                last_run_at="2026-01-01T00:00:00Z",
-                records_synced=1,
-                status="success",
-                last_cursor_value=f"old-{name}",
-            )
-        )
-
-    result = runner.invoke(
-        app,
-        ["run", "--select", "a_good", "--select", "b_bad", "--full-refresh"],
-    )
-
-    assert result.exit_code == 1
-    state = StateManager(project)
-    good = state.get_last_sync("a_good")
-    bad = state.get_last_sync("b_bad")
-    assert good is not None and good.last_cursor_value != "old-a_good"
-    assert bad is not None and bad.last_cursor_value == "old-b_bad"
-
-
-def test_partial_extraction_failure_restores_only_failed_watermark(project: Path) -> None:
-    for name, model in (
-        ("a_good", "SELECT 7 AS id"),
-        ("b_bad", "SELECT * FROM missing_table"),
-    ):
-        (project / "syncs" / f"{name}.yml").write_text(
-            yaml.safe_dump(
-                {
-                    "name": name,
-                    "model": model,
-                    "destination": {
-                        "type": "file",
-                        "format": "csv",
-                        "path": str(project / f"{name}.csv"),
-                    },
-                    "sync": {"mode": "incremental", "cursor_field": "id"},
-                }
-            )
-        )
-        StateManager(project).save_sync(
-            SyncState(
-                sync_name=name,
-                last_run_at="2026-01-01T00:00:00Z",
-                records_synced=1,
-                status="success",
-                last_cursor_value=f"old-{name}",
-            )
-        )
-
-    result = runner.invoke(
-        app,
-        ["run", "--select", "a_good", "--select", "b_bad", "--full-refresh"],
-    )
-
-    assert result.exit_code == 1
-    state = StateManager(project)
-    good = state.get_last_sync("a_good")
-    bad = state.get_last_sync("b_bad")
-    assert good is not None and good.last_cursor_value == "7"
-    assert bad is not None and bad.last_cursor_value == "old-b_bad"
-
-
-def test_partial_destination_failure_restores_only_failed_watermark(project: Path) -> None:
-    destination_dir = project / "destination_dir"
-    destination_dir.mkdir()
-    for name, path in (
-        ("a_good", project / "a_good.csv"),
-        ("b_bad", destination_dir),
-    ):
-        (project / "syncs" / f"{name}.yml").write_text(
-            yaml.safe_dump(
-                {
-                    "name": name,
-                    "model": "SELECT 7 AS id",
-                    "destination": {
-                        "type": "file",
-                        "format": "csv",
-                        "path": str(path),
-                    },
-                    "sync": {"mode": "incremental", "cursor_field": "id"},
-                }
-            )
-        )
-        StateManager(project).save_sync(
-            SyncState(
-                sync_name=name,
-                last_run_at="2026-01-01T00:00:00Z",
-                records_synced=1,
-                status="success",
-                last_cursor_value=f"old-{name}",
-            )
-        )
-
-    result = runner.invoke(
-        app,
-        ["run", "--select", "a_good", "--select", "b_bad", "--full-refresh"],
-    )
-
-    assert result.exit_code == 1
-    state = StateManager(project)
-    good = state.get_last_sync("a_good")
-    bad = state.get_last_sync("b_bad")
-    assert good is not None and good.last_cursor_value == "7"
-    assert bad is not None and bad.last_cursor_value == "old-b_bad"
 
 
 def test_successful_multi_sync_full_refresh_keeps_new_watermarks(project: Path) -> None:

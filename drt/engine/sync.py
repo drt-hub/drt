@@ -130,8 +130,17 @@ def ensure_sync_hooks_allowed(
     allow_hooks: bool,
     entry_point: str,
     project: ProjectConfig | None = None,
+    full_refresh: bool = False,
 ) -> None:
     """Fail closed for hook phases this release does not execute."""
+    has_project_hooks = project is not None and bool(project.on_run_start or project.on_run_end)
+    has_pre_extract_hook = bool(sync.sync.hooks is not None and sync.sync.hooks.pre_extract)
+    if full_refresh and (has_project_hooks or has_pre_extract_hook):
+        raise ValueError(
+            f"--full-refresh is not allowed for sync {sync.name!r} when source hooks "
+            "are configured; use `drt run` without `--full-refresh`; reset the "
+            "watermark explicitly first if you need to."
+        )
     if project is not None:
         for phase, statements in (
             ("on_run_start", project.on_run_start),
@@ -607,7 +616,11 @@ def run_sync(
         ``sync_run_id`` stamped on it.
     """
     ensure_sync_hooks_allowed(
-        sync, allow_hooks=allow_hooks, entry_point=hook_entry_point, project=project
+        sync,
+        allow_hooks=allow_hooks,
+        entry_point=hook_entry_point,
+        project=project,
+        full_refresh=full_refresh,
     )
     backfill = sync.sync.backfill
     if backfill is not None and sync.sync.hooks is not None:

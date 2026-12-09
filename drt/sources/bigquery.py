@@ -12,7 +12,6 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-import threading
 import time
 import uuid
 from collections.abc import Iterator
@@ -31,8 +30,6 @@ from drt.sources.base import (
 from drt.sources.hooks import hook_sql, safe_error_code
 
 _SNAPSHOT_TOKEN_LABEL = "drt_snapshot_run"
-_CANCELLATION_DEADLINE_SECONDS = 5.0
-_CANCELLATION_POLL_SECONDS = 0.1
 _PROJECT_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
 _DATASET_OR_TABLE_RE = re.compile(r"^[A-Za-z0-9_]+$")
 
@@ -74,67 +71,6 @@ def _quote_column(identifier: str) -> str:
 
 def _column_ref(alias: str, column: str) -> str:
     return f"{alias}.{_quote_column(column)}"
-
-
-def _request_job_cancellation(job: Any, deadline: float) -> bool | None:
-    """Request cancellation without allowing a stuck client call to hang."""
-    result: list[bool] = []
-    error: list[BaseException] = []
-
-    def cancel() -> None:
-        try:
-            result.append(bool(job.cancel()))
-        except BaseException as exc:
-            error.append(exc)
-
-    worker = threading.Thread(target=cancel, daemon=True)
-    worker.start()
-    worker.join(max(0.0, deadline - time.monotonic()))
-    if worker.is_alive():
-        return None
-    if error:
-        return False
-    return result[0]
-
-
-def _confirm_job_cancellation(job: Any, deadline: float | None = None) -> bool:
-    """Wait briefly until BigQuery reports a cancelled job as terminal.
-
-    ``QueryJob.cancel()`` only confirms that the cancellation request was
-    accepted by the API.  The follow-up state reads use the remaining
-    deadline as their HTTP timeout, so a broken control plane cannot leave
-    the hook worker waiting forever.
-    """
-    if deadline is None:
-        deadline = time.monotonic() + _CANCELLATION_DEADLINE_SECONDS
-    while True:
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False
-        try:
-            if bool(job.done(reload=False, timeout=remaining)):
-                return True
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            # Do not let the client's default retry policy outlive the
-            # cancellation deadline.  ``timeout`` bounds one request; the
-            # explicit ``retry=None`` keeps a failed poll from retrying
-            # indefinitely before the loop can re-check the deadline.
-            job.reload(retry=None, timeout=remaining)
-            remaining = deadline - time.monotonic()
-            if remaining <= 0:
-                return False
-            if bool(job.done(reload=False, timeout=remaining)):
-                return True
-        except Exception:
-            # A state-read failure leaves the cancellation outcome unknown.
-            # Continue until the bounded deadline in case the next poll works.
-            pass
-        remaining = deadline - time.monotonic()
-        if remaining <= 0:
-            return False
-        time.sleep(min(_CANCELLATION_POLL_SECONDS, remaining))
 
 
 def _key_join_condition(key_columns: list[str], left: str, right: str) -> str:
@@ -200,23 +136,32 @@ class BigQuerySource:
         for row in rows:
             yield dict(row)
 
-    def _job_config(self, query_tags: dict[str, str] | None) -> Any:
-        """``QueryJobConfig(labels=...)``, or ``None`` when tagging is off.
+    def _job_config(
+        self, query_tags: dict[str, str] | None, timeout_seconds: float | None = None
+    ) -> Any:
+        """Build ``QueryJobConfig`` for labels and an optional job timeout.
 
         BigQuery labels are queryable key-value pairs, not free text — both
         key and value are lowercase ``[a-z0-9_-]``, <=63 chars
-        (:func:`normalize_bigquery_label`). ``client.query(query,
-        job_config=None)`` behaves identically to omitting ``job_config``,
-        so ``None`` here is not a special case downstream.
+        (:func:`normalize_bigquery_label`). With neither labels nor a timeout,
+        ``None`` behaves identically to omitting ``job_config`` downstream.
         """
-        if not query_tags:
+        if not query_tags and timeout_seconds is None:
             return None
         from google.cloud import bigquery
 
-        labels = {
-            normalize_bigquery_label(k): normalize_bigquery_label(v) for k, v in query_tags.items()
-        }
-        return bigquery.QueryJobConfig(labels=labels)
+        labels = (
+            {
+                normalize_bigquery_label(k): normalize_bigquery_label(v)
+                for k, v in query_tags.items()
+            }
+            if query_tags
+            else {}
+        )
+        job_config = bigquery.QueryJobConfig(labels=labels)
+        if timeout_seconds is not None:
+            job_config.job_timeout_ms = max(1, int(timeout_seconds * 1000))
+        return job_config
 
     def test_connection(self, config: ProfileConfigLike) -> bool:
         """Return True if BigQuery is reachable with the given profile."""
@@ -250,21 +195,22 @@ class BigQuerySource:
                 try:
                     job = client.query(
                         hook_sql(statement.sql, phase, query_tags),
-                        job_config=self._job_config(tags),
+                        job_config=self._job_config(tags, statement.timeout_seconds),
                     )
                     job.result(timeout=statement.timeout_seconds)
                 except TimeoutError:
                     cancellation_failed = False
-                    cancellation_unconfirmed = False
+                    cancellation_unconfirmed = job is None
                     if job is not None:
-                        deadline = time.monotonic() + _CANCELLATION_DEADLINE_SECONDS
-                        cancellation_requested = _request_job_cancellation(job, deadline)
-                        if cancellation_requested is None:
-                            cancellation_unconfirmed = True
-                        elif not cancellation_requested:
+                        try:
+                            cancellation_requested = bool(job.cancel())
+                        except Exception:
                             cancellation_failed = True
-                        elif not _confirm_job_cancellation(job, deadline):
-                            cancellation_unconfirmed = True
+                        else:
+                            if not cancellation_requested:
+                                cancellation_failed = True
+                            else:
+                                cancellation_unconfirmed = True
                     outcome = HookStatementOutcome(
                         phase,
                         index,
@@ -280,10 +226,10 @@ class BigQuerySource:
                     raise SqlHookExecutionError(outcome) from None
                 except (KeyboardInterrupt, SystemExit):
                     if job is not None:
-                        _request_job_cancellation(
-                            job,
-                            time.monotonic() + _CANCELLATION_DEADLINE_SECONDS,
-                        )
+                        try:
+                            job.cancel()
+                        except Exception:
+                            pass
                     raise
                 except Exception as exc:
                     outcome = HookStatementOutcome(

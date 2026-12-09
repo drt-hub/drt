@@ -35,7 +35,7 @@ import signal
 import sys
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -186,7 +186,6 @@ class _RunContext:
     hook_entry_point: str = "library"
     # Loaded project, used by the engine's pre-extraction fail-closed hook gate.
     project: Any | None = None
-    full_refresh_snapshots: dict[str, Any] = field(default_factory=dict)
 
 
 def _build_observer(sync: SyncConfig, ctx: _RunContext, wm_storage: Any) -> Any:
@@ -218,14 +217,6 @@ def _build_observer(sync: SyncConfig, ctx: _RunContext, wm_storage: Any) -> Any:
     # built-in observers above. Empty by default (no OSS behavior change).
     observers.extend(registered_extra_observers())
     return CompositeObserver(observers, checkpoint_observer=checkpoint_observer)
-
-
-def _restore_full_refresh_snapshot(ctx: _RunContext, sync_name: str) -> None:
-    snapshot = ctx.full_refresh_snapshots.get(sync_name)
-    if snapshot is not None:
-        from drt.state.reset import restore_watermark_reset
-
-        restore_watermark_reset(ctx.state_mgr, snapshot)
 
 
 def _run_one(
@@ -312,8 +303,6 @@ def _run_one(
         except Exception as e:
             from drt.cli.errors import format_error, render_to_console
 
-            _restore_full_refresh_snapshot(ctx, sync.name)
-
             elapsed = round(time.monotonic() - t0, 2)
             fe = format_error(sync.name, e)
             entry: dict[str, object] = {
@@ -385,8 +374,6 @@ def _run_one(
             if result.success > 0
             else "failed"
         )
-        if status_str != "success":
-            _restore_full_refresh_snapshot(ctx, sync.name)
         rows_synced = result.success
         entry = {
             "name": sync.name,
@@ -774,7 +761,7 @@ def _reset_watermarks_for(
     json_mode: bool,
     quiet: bool,
     dry_run: bool = False,
-) -> dict[str, Any]:
+) -> None:
     """Clear stored watermarks for ``syncs`` ahead of a --full-refresh run.
 
     Clears **both** sources deliberately. ``engine/sync.py`` resolves a cursor
@@ -799,25 +786,13 @@ def _reset_watermarks_for(
     project = Path(".")
     incremental = [s for s in syncs if s.sync.mode == "incremental"]
 
-    snapshots: dict[str, Any] = {}
     if not dry_run:
-        from drt.state.reset import snapshot_watermark_reset
-
-        # Read every previous value before mutating any of them. This makes a
-        # failure while preparing the selection unable to leave a partial reset.
         for sync in incremental:
             storage = get_watermark_storage(sync, project)
-            snapshots[sync.name] = snapshot_watermark_reset(state_mgr, sync.name, storage)
-        try:
-            for sync in incremental:
-                storage = snapshots[sync.name].storage
-                if storage is not None:
-                    storage.delete(sync.name)
-                # Also the fallback copy — see the docstring.
-                state_mgr.reset(sync.name)
-        except BaseException:
-            _restore_full_refresh_snapshots(state_mgr, snapshots)
-            raise
+            if storage is not None:
+                storage.delete(sync.name)
+            # Also the fallback copy — see the docstring.
+            state_mgr.reset(sync.name)
 
     if incremental and not json_mode and not quiet:
         names = ", ".join(s.name for s in incremental)
@@ -831,15 +806,6 @@ def _reset_watermarks_for(
                 f"[yellow]--full-refresh: watermark cleared for {names} — "
                 "re-reading from the start.[/yellow]"
             )
-    return snapshots
-
-
-def _restore_full_refresh_snapshots(state_mgr: StateStore, snapshots: dict[str, Any]) -> None:
-    """Restore every watermark changed by one ``--full-refresh`` invocation."""
-    from drt.state.reset import restore_watermark_reset
-
-    for snapshot in snapshots.values():
-        restore_watermark_reset(state_mgr, snapshot)
 
 
 @app.command()
@@ -1128,7 +1094,6 @@ def run(
     # empty-results artifacts.
     exit_code = 0
     range_override = backfill_start is not None or backfill_end is not None
-    full_refresh_snapshots: dict[str, Any] = {}
 
     try:
         if not syncs:
@@ -1228,7 +1193,6 @@ def run(
         from drt.engine.sync import ensure_sync_hooks_allowed
 
         try:
-            ensure_hook_configuration(project, syncs, source_type=getattr(profile, "type", ""))
             # The entry-point gate must run before --full-refresh can clear a
             # watermark, and before source/destination setup or worker
             # submission. Keep this at invocation scope so a rejected run is
@@ -1239,7 +1203,9 @@ def run(
                     allow_hooks=True,
                     entry_point="drt run",
                     project=project,
+                    full_refresh=full_refresh,
                 )
+            ensure_hook_configuration(project, syncs, source_type=getattr(profile, "type", ""))
         except ValueError as e:
             print_error(str(e))
             raise typer.Exit(1)
@@ -1295,7 +1261,7 @@ def run(
             raise typer.Exit(1)
 
         if full_refresh:
-            full_refresh_snapshots = _reset_watermarks_for(
+            _reset_watermarks_for(
                 syncs,
                 state_bundle.state,
                 json_mode=json_mode,
@@ -1397,7 +1363,6 @@ def run(
             hook_entry_point="drt run",
             allow_backfill_execution=True,
             project=project,
-            full_refresh_snapshots=full_refresh_snapshots,
         )
 
         # Execute syncs — parallel if threads > 1, sequential otherwise

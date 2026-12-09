@@ -7,6 +7,13 @@ but only for the normal write path of `drt run` in this release. `drt run
 Statements run in order, do not retry internally, and use the configured
 per-statement timeout (default `5m`, maximum `1h`). A failure or timeout fails
 the sync before extraction and does not advance state or the watermark. The
+watchdog is best effort: when the driver exposes cancellation, drt requests
+that the statement be cancelled; otherwise the error is reported as
+`timeout not enforceable; the statement may still be running`. A timeout never
+claims that the statement was stopped. BigQuery also puts the timeout on the
+query job configuration, including job submission, but BigQuery cancellation
+remains unconfirmed because a cancellation request is not proof that the job
+is terminal.
 source hook capability is available for BigQuery, ClickHouse, Databricks,
 DuckDB, MySQL, PostgreSQL, Redshift, Snowflake, SQLite, and SQL Server.
 Registered plugin source types may opt in by implementing the optional
@@ -15,6 +22,10 @@ the static matrix below and does not import optional drivers during validation.
 SQLite and DuckDB `:memory:` profiles are rejected for source hooks because
 the hook and extraction open separate connections and therefore see different
 in-memory databases. Use a file-backed profile when hooks are needed.
+
+`--full-refresh` is rejected for a sync with `sync.hooks.pre_extract` or
+project hooks. Use `drt run` without `--full-refresh`; reset the watermark
+explicitly first if you need to.
 
 Configured `sync.hooks` are rejected before extraction through `drt build`,
 `drt plan`, `drt apply`, `drt serve`, MCP `run_sync`, Airflow/Prefect,

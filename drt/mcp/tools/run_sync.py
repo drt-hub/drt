@@ -43,9 +43,9 @@ def run_sync(
     from drt.config.parser import format_validation_error
     from drt.config.parser import project_vars as resolve_project_vars
     from drt.engine.observer import CompositeObserver, DlqObserver, StatePersistingObserver
+    from drt.engine.sync import ensure_sync_hooks_allowed
     from drt.engine.sync import run_sync as engine_run_sync
     from drt.state.factory import build_state_bundle
-    from drt.state.reset import restore_watermark_reset, snapshot_watermark_reset
 
     approver = (approved_by or "").strip()
     if force_guards and (not approver or len(approver) > 200):
@@ -141,6 +141,16 @@ def run_sync(
     from drt.config.hooks import ensure_hook_configuration
 
     try:
+        ensure_sync_hooks_allowed(
+            sync,
+            allow_hooks=False,
+            entry_point="MCP run_sync",
+            project=project,
+            full_refresh=full_refresh,
+        )
+    except ValueError as exc:
+        return {"error": str(exc)}
+    try:
         ensure_hook_configuration(project, [sync], source_type=getattr(profile, "type", ""))
     except ValueError as exc:
         return {"error": str(exc)}
@@ -149,8 +159,6 @@ def run_sync(
     bundle = build_state_bundle(project, ctx.project_dir)
     state_mgr = bundle.state
     watermark_storage = get_watermark_storage(sync, ctx.project_dir)
-    full_refresh_snapshot = None
-
     if full_refresh and not dry_run:
         # Clear both watermark sources, mirroring `drt run --full-refresh`.
         # engine/sync.py reads watermark_storage first and the state manager's
@@ -161,7 +169,6 @@ def run_sync(
         # preview, and a stored watermark is data — clearing it for real
         # under dry_run=True contradicted that contract (same bug as the
         # CLI's `drt run --full-refresh --dry-run`, fixed alongside this).
-        full_refresh_snapshot = snapshot_watermark_reset(state_mgr, sync_name, watermark_storage)
         if watermark_storage is not None:
             watermark_storage.delete(sync_name)
         state_mgr.reset(sync_name)
@@ -208,8 +215,6 @@ def run_sync(
             backfill_end=backfill_end,
         )
     except Exception as exc:
-        if full_refresh_snapshot is not None:
-            restore_watermark_reset(state_mgr, full_refresh_snapshot)
         from drt.engine.guards import GuardTripped, guards_outcome_of
         from drt.engine.sync import backfill_failure_metadata
 

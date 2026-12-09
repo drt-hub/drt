@@ -10,40 +10,6 @@ from drt.state.watermark import WatermarkStorage
 
 
 @dataclass(frozen=True)
-class WatermarkResetSnapshot:
-    """State needed to undo a failed full-refresh reset."""
-
-    sync_name: str
-    state: SyncState | None
-    storage: WatermarkStorage | None
-    watermark: str | None
-
-
-def snapshot_watermark_reset(
-    state: StateStore, sync_name: str, storage: WatermarkStorage | None
-) -> WatermarkResetSnapshot:
-    return WatermarkResetSnapshot(
-        sync_name=sync_name,
-        state=state.get_last_sync(sync_name),
-        storage=storage,
-        watermark=storage.get(sync_name) if storage is not None else None,
-    )
-
-
-def restore_watermark_reset(state: StateStore, snapshot: WatermarkResetSnapshot) -> None:
-    """Restore both full-refresh watermark sources after a failed run."""
-    if snapshot.storage is not None:
-        if snapshot.watermark is None:
-            snapshot.storage.delete(snapshot.sync_name)
-        else:
-            snapshot.storage.save(snapshot.sync_name, snapshot.watermark)
-    if snapshot.state is None:
-        state.reset(snapshot.sync_name)
-    else:
-        state.save_sync(snapshot.state)
-
-
-@dataclass(frozen=True)
 class StateResetResult:
     watermark_cleared: bool = False
     runs_removed: bool = False

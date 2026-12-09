@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -150,7 +149,7 @@ def test_cancellable_remote_sources_apply_tags_and_statement_timeout(
         profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
         client = _HookBigQueryClient()
         monkeypatch.setattr(source, "_build_client", lambda _profile: client)
-        monkeypatch.setattr(source, "_job_config", lambda value: value)
+        monkeypatch.setattr(source, "_job_config", lambda value, _timeout=None: value)
     elif kind == "databricks":
         source = DatabricksSource()
         profile = DatabricksProfile(
@@ -237,6 +236,30 @@ def test_run_sync_rejects_hooks_for_library_callers_before_extraction(tmp_path: 
             SQLiteProfile(type="sqlite", database=":memory:"),
             tmp_path,
         )
+
+
+def test_run_sync_rejects_full_refresh_with_source_hooks_before_state_change(
+    tmp_path: Path,
+) -> None:
+    class Source:
+        def extract(self, *_args: Any, **_kwargs: Any):
+            raise AssertionError("full-refresh hook rejection must precede extraction")
+            yield {}
+
+    state = MagicMock()
+    with pytest.raises(ValueError, match=r"--full-refresh is not allowed.*source hooks"):
+        run_sync(
+            _sync("SELECT 1"),
+            Source(),  # type: ignore[arg-type]
+            Destination(),
+            SQLiteProfile(type="sqlite", database=":memory:"),
+            tmp_path,
+            state_manager=state,
+            full_refresh=True,
+            allow_hooks=True,
+        )
+
+    state.get_last_sync.assert_not_called()
 
 
 def test_run_sync_rejects_post_load_before_extraction_even_for_sql_destination(
@@ -445,7 +468,7 @@ class TimeoutSource(RedactingFailureSource):
 
 
 def test_timeout_failure_is_stable_and_precedes_extraction(tmp_path: Path) -> None:
-    with pytest.raises(SqlHookExecutionError, match="hook_timed_out"):
+    with pytest.raises(SqlHookExecutionError, match="statement termination was not confirmed"):
         run_sync(
             _sync("SELECT pg_sleep(30)"),
             TimeoutSource(),  # type: ignore[arg-type]
@@ -568,9 +591,7 @@ def test_execute_hook_statements_timeout_cancels_and_redacts_failure(
     assert len(cancel_calls) == 1
     assert raised.value.outcome.status == "timeout"
     assert raised.value.outcome.error_code == "timeout_cancellation_failed"
-    assert "timeout; cancellation failed, the statement may still be running on the server" in str(
-        raised.value
-    )
+    assert "timeout not enforceable; the statement may still be running" in str(raised.value)
     assert "secret_password" not in str(raised.value)
 
 
@@ -615,62 +636,6 @@ def test_execute_hook_statements_stale_timer_cannot_cancel_later_statement(
 
     assert execute_calls == ["SELECT 1", "SELECT 2"]
     assert cancel_calls == []
-
-
-def test_execute_hook_statements_bounds_a_stuck_cancellation_callback(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    callback_started = threading.Event()
-    release_callback = threading.Event()
-    callback_thread: threading.Thread | None = None
-
-    class AsyncTimer:
-        def __init__(self, _seconds: float, callback: Any) -> None:
-            nonlocal callback_thread
-            callback_thread = threading.Thread(target=callback)
-
-        def start(self) -> None:
-            assert callback_thread is not None
-            callback_thread.start()
-
-        def cancel(self) -> None:
-            pass
-
-    monkeypatch.setattr("drt.sources.hooks.threading.Timer", AsyncTimer)
-
-    class Connection:
-        closed = False
-
-        def close(self) -> None:
-            self.closed = True
-
-    connection = Connection()
-
-    def cancel(_connection: object) -> None:
-        callback_started.set()
-        release_callback.wait(timeout=1.0)
-
-    def execute(_connection: object, _sql: str, _timeout: float) -> None:
-        assert callback_started.wait(timeout=1.0)
-
-    with pytest.raises(SqlHookExecutionError) as raised:
-        execute_hook_statements(
-            [HookExecutionStatement("SELECT 1", 1.0)],
-            {"phase": "pre_extract"},
-            None,
-            connect=lambda: connection,
-            execute=execute,
-            close=lambda conn: conn.close(),
-            cancel=cancel,
-            cancellation_wait_seconds=0.01,
-        )
-
-    assert raised.value.outcome.error_code == "timeout_cancellation_failed"
-    assert connection.closed is True
-    release_callback.set()
-    assert callback_thread is not None
-    callback_thread.join(timeout=1.0)
-    assert not callback_thread.is_alive()
 
 
 @pytest.mark.parametrize("signal", [KeyboardInterrupt, SystemExit])
@@ -1170,7 +1135,7 @@ def test_mysql_hook_timeout_reports_failed_cancellation_and_closes_primary(
 
     assert raised.value.outcome.status == "timeout"
     assert raised.value.outcome.error_code == "timeout_cancellation_failed"
-    assert "statement may still be running on the server" in str(raised.value)
+    assert "timeout not enforceable; the statement may still be running" in str(raised.value)
     assert primary.closed is True
     if killer_failure == "query":
         assert killer.closed is True

@@ -236,7 +236,6 @@ class MySQLSource:
             cursor=lambda conn: conn.cursor(),
             configure_timeout=configure_timeout,
             cancel=cancel,
-            cancellation_wait_seconds=_KILL_CONNECTION_TIMEOUT_SECONDS,
         )
 
     def _connect(

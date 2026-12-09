@@ -21,7 +21,6 @@ from drt.sources.base import (
 )
 
 _SAFE_CODE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
-_CANCELLATION_WAIT_SECONDS = 1.0
 
 
 def hook_sql(sql: str, phase: str, query_tags: dict[str, str] | None) -> str:
@@ -80,7 +79,6 @@ def execute_hook_statements(
     commit: Callable[[Any], None] | None = None,
     rollback: Callable[[Any], None] | None = None,
     cancel: Callable[[Any], None] | None = None,
-    cancellation_wait_seconds: float = _CANCELLATION_WAIT_SECONDS,
 ) -> list[HookStatementOutcome]:
     """Run a phase on one fresh connection, with no retry.
 
@@ -116,38 +114,21 @@ def execute_hook_statements(
             watchdog_lock = threading.Lock()
             statement_token = object()
             watchdog_active = True
-            cancellation_running = False
-            cancellation_finished = threading.Event()
-            cancellation_waited = False
 
             def stop_watchdog() -> None:
-                nonlocal watchdog_active, cancellation_waited
+                nonlocal watchdog_active
                 if timer is None:
                     return
                 with watchdog_lock:
                     watchdog_active = False
-                    wait_for_cancellation = cancellation_running and not cancellation_waited
-                    cancellation_waited = True
                 timer.cancel()
-                if wait_for_cancellation:
-                    if not cancellation_finished.wait(timeout=cancellation_wait_seconds):
-                        cancellation_failed.set()
-                        # The cancellation callback may be blocked in a
-                        # driver's control connection. Closing the primary
-                        # connection is the bounded local fallback.
-                        try:
-                            conn.close()
-                        except Exception:
-                            pass
 
             if cancel is not None:
 
                 def interrupt(callback_token: object = statement_token) -> None:
-                    nonlocal cancellation_running
                     with watchdog_lock:
                         if callback_token is not statement_token or not watchdog_active:
                             return
-                        cancellation_running = True
                         timed_out.set()
                     try:
                         cancelled = cancel(conn)
@@ -155,10 +136,6 @@ def execute_hook_statements(
                             cancellation_failed.set()
                     except Exception:
                         cancellation_failed.set()
-                    finally:
-                        with watchdog_lock:
-                            cancellation_running = False
-                            cancellation_finished.set()
 
                 timer = threading.Timer(statement.timeout_seconds, interrupt)
                 timer.daemon = True
@@ -246,7 +223,6 @@ def dbapi_hook_executor(
     configure_timeout: Callable[[Any, Any, float], None] | None = None,
     cancel: Callable[[Any], None] | None = None,
     autocommit: bool = False,
-    cancellation_wait_seconds: float = 1.0,
 ) -> list[HookStatementOutcome]:
     """Adapt a DB-API cursor to :func:`execute_hook_statements`."""
     holder: dict[str, Any] = {}
@@ -310,5 +286,4 @@ def dbapi_hook_executor(
         cancel=do_cancel
         if cancel is not None or callable(getattr(holder["cursor"], "cancel", None))
         else None,
-        cancellation_wait_seconds=cancellation_wait_seconds,
     )
