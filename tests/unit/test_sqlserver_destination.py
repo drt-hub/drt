@@ -34,6 +34,7 @@ def _connection() -> tuple[MagicMock, MagicMock]:
     conn = MagicMock()
     cur = conn.cursor.return_value
     cur.rowcount = 1
+    cur.fetchone.return_value = (1,)
     # The same lightweight rows serve the writable-column and unique-key
     # metadata queries used by the normal write path.
     cur.fetchall.return_value = [("id", "id", 0, 0, 0)]
@@ -184,8 +185,9 @@ def test_merge_updates_existing_and_inserts_missing(mock_connect: MagicMock) -> 
     )
     assert result.success == 2
     statements = [call.args[0] for call in cur.execute.call_args_list]
-    assert statements[0] == (SQLServerDestination._writable_columns_query())
-    assert statements[1] == (
+    assert statements[0] == SQLServerDestination._generated_always_type_support_query()
+    assert statements[1] == SQLServerDestination._writable_columns_query()
+    assert statements[2] == (
         "SELECT i.name, c.name FROM sys.indexes AS i "
         "JOIN sys.tables AS t ON t.object_id = i.object_id "
         "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
@@ -198,13 +200,13 @@ def test_merge_updates_existing_and_inserts_missing(mock_connect: MagicMock) -> 
         "AND i.is_disabled = 0 AND i.has_filter = 0 "
         "ORDER BY i.name, ic.key_ordinal"
     )
-    assert statements[2] == (
+    assert statements[3] == (
         "SELECT column_name, COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS "
         "WHERE table_schema = %s AND table_name = %s AND column_name IN (%s)"
     )
-    assert statements[3].startswith("UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK)")
     assert statements[4].startswith("UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK)")
-    assert statements[5].startswith("INSERT INTO [dbo].[users]")
+    assert statements[5].startswith("UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK)")
+    assert statements[6].startswith("INSERT INTO [dbo].[users]")
     conn.commit.assert_called_once()
 
 
@@ -254,7 +256,29 @@ def test_generated_columns_are_rejected_before_the_first_write(
         SQLServerDestination().load([{column: 1}], _config(mode="insert"), SyncOptions())
 
     assert [call.args[0] for call in cur.execute.call_args_list] == [
-        SQLServerDestination._writable_columns_query()
+        SQLServerDestination._generated_always_type_support_query(),
+        SQLServerDestination._writable_columns_query(),
+    ]
+    conn.commit.assert_not_called()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_legacy_sqlserver_writable_column_metadata_omits_generated_always_type(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchone.return_value = (0,)
+    cur.fetchall.return_value = [("computed_name", "nvarchar", 0, 1)]
+    mock_connect.return_value = conn
+
+    with pytest.raises(ValueError, match="computed_name.*computed"):
+        SQLServerDestination().load(
+            [{"computed_name": "value"}], _config(mode="insert"), SyncOptions()
+        )
+
+    assert [call.args[0] for call in cur.execute.call_args_list] == [
+        SQLServerDestination._generated_always_type_support_query(),
+        SQLServerDestination._writable_columns_query(include_generated_always_type=False),
     ]
     conn.commit.assert_not_called()
 
@@ -319,7 +343,7 @@ def test_merge_accepts_exact_composite_constraint_with_schema_introspection_disa
     )
 
     assert result.success == 1
-    assert cur.execute.call_args_list[1].args == (
+    assert cur.execute.call_args_list[2].args == (
         SQLServerDestination._merge_constraint_query(),
         ["dbo", "users"],
     )
@@ -343,6 +367,7 @@ def test_skip_uses_savepoint_and_preserves_other_rows(mock_connect: MagicMock) -
     assert result.failed == 1
     assert result.row_errors[0].batch_index == 1
     assert [call.args[0] for call in cur.execute.call_args_list] == [
+        SQLServerDestination._generated_always_type_support_query(),
         SQLServerDestination._writable_columns_query(),
         "SAVE TRANSACTION drt_row_sp",
         "INSERT INTO [dbo].[users] ([id]) VALUES (%s)",
@@ -484,11 +509,12 @@ def test_insert_handles_contiguous_record_signatures(mock_connect: MagicMock) ->
     statements = [call.args[0] for call in cur.execute.call_args_list]
     assert result.success == 2
     assert statements == [
+        SQLServerDestination._generated_always_type_support_query(),
         SQLServerDestination._writable_columns_query(),
         "INSERT INTO [dbo].[users] ([id], [name]) VALUES (%s, %s)",
         "INSERT INTO [dbo].[users] ([id]) VALUES (%s)",
     ]
-    assert [call.args[1] for call in cur.execute.call_args_list[1:]] == [[1, "Ada"], [2]]
+    assert [call.args[1] for call in cur.execute.call_args_list[2:]] == [[1, "Ada"], [2]]
 
 
 @patch.object(SQLServerDestination, "_connect")
@@ -539,7 +565,7 @@ def test_case_insensitive_collation_rejects_case_and_trailing_space_duplicates(
             SyncOptions(),
         )
 
-    assert cur.execute.call_args_list[2].args == (
+    assert cur.execute.call_args_list[3].args == (
         "SELECT column_name, COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS "
         "WHERE table_schema = %s AND table_name = %s AND column_name IN (%s)",
         ["dbo", "users", "id"],
@@ -681,6 +707,7 @@ def test_merge_on_error_skip_recovers_and_commits(mock_connect: MagicMock) -> No
     assert calls > 0
     assert conn.commit.called
     assert [call.args[0] for call in cur.execute.call_args_list] == [
+        SQLServerDestination._generated_always_type_support_query(),
         SQLServerDestination._writable_columns_query(),
         SQLServerDestination._merge_constraint_query(),
         "SELECT column_name, COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS "
@@ -693,6 +720,51 @@ def test_merge_on_error_skip_recovers_and_commits(mock_connect: MagicMock) -> No
         "INSERT INTO [dbo].[users] ([id], [name]) VALUES (%s, %s)",
         "ROLLBACK TRANSACTION drt_row_sp",
     ]
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_merge_skip_savepoint_precedes_key_serialization_and_preserves_prior_row(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = [
+        [("id", "int", 0, 0, 0)],
+        [("pk_users", "id")],
+        [("id", None)],
+    ]
+    persisted: list[int] = []
+    savepoint_state: list[int] = []
+
+    def execute(statement: str, params: Any = None) -> None:
+        if statement.startswith("SAVE TRANSACTION"):
+            savepoint_state[:] = persisted
+        elif statement.startswith("UPDATE"):
+            assert params is not None
+            persisted.append(params[-1])
+            cur.rowcount = 1
+        elif statement.startswith("ROLLBACK TRANSACTION"):
+            persisted[:] = savepoint_state
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+
+    def serialize(value: Any, column: str, config: Any, schema: Any) -> Any:
+        del config, schema
+        if column == "id" and value == 2:
+            raise RuntimeError("key serialization failed")
+        return value
+
+    with patch("drt.destinations.sqlserver._serialize_config_value", side_effect=serialize):
+        result = SQLServerDestination().load(
+            [{"id": 1}, {"id": 2}],
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(on_error="skip"),
+        )
+
+    assert result.success == 1
+    assert result.failed == 1
+    assert persisted == [1]
+    conn.commit.assert_called_once()
 
 
 @patch.object(SQLServerDestination, "_connect")

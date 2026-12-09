@@ -286,9 +286,18 @@ class SQLServerDestination(BaseSqlDestination):
             )
 
     @staticmethod
-    def _writable_columns_query() -> str:
+    def _generated_always_type_support_query() -> str:
         return (
-            "SELECT c.name, ty.name, c.is_identity, c.is_computed, c.generated_always_type "
+            "SELECT CASE WHEN COL_LENGTH('sys.columns', 'generated_always_type') "
+            "IS NULL THEN 0 ELSE 1 END"
+        )
+
+    @staticmethod
+    def _writable_columns_query(*, include_generated_always_type: bool = True) -> str:
+        generated_always_type = ", c.generated_always_type" if include_generated_always_type else ""
+        return (
+            "SELECT c.name, ty.name, c.is_identity, c.is_computed"
+            f"{generated_always_type} "
             "FROM sys.columns AS c "
             "JOIN sys.tables AS t ON t.object_id = c.object_id "
             "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
@@ -306,7 +315,15 @@ class SQLServerDestination(BaseSqlDestination):
         """Reject source fields SQL Server generates instead of accepting writes."""
         schema, table = _split_table(config.table, config.schema_)
         try:
-            cur.execute(self._writable_columns_query(), [schema, table])
+            cur.execute(self._generated_always_type_support_query())
+            support_row = cur.fetchone()
+            include_generated_always_type = bool(support_row and support_row[0])
+            cur.execute(
+                self._writable_columns_query(
+                    include_generated_always_type=include_generated_always_type
+                ),
+                [schema, table],
+            )
             rows = cur.fetchall()
         except Exception as exc:
             raise ValueError(
@@ -323,7 +340,7 @@ class SQLServerDestination(BaseSqlDestination):
                     reason = "identity"
                 elif bool(row[3]):
                     reason = "computed"
-                elif bool(row[4]):
+                elif include_generated_always_type and bool(row[4]):
                     reason = "generated always"
                 elif data_type in {"timestamp", "rowversion"}:
                     reason = "rowversion/timestamp"
@@ -591,12 +608,12 @@ class SQLServerDestination(BaseSqlDestination):
         use_savepoint = sync_options.on_error == "skip"
         for index, record in enumerate(records):
             try:
+                if use_savepoint:
+                    cur.execute(f"SAVE TRANSACTION {_ROW_SAVEPOINT}")
                 key_values = [
                     _serialize_config_value(record[column], column, config, schema)
                     for column in config.upsert_key
                 ]
-                if use_savepoint:
-                    cur.execute(f"SAVE TRANSACTION {_ROW_SAVEPOINT}")
                 update_values = [
                     _serialize_config_value(record[column], column, config, schema)
                     for column in update_columns
