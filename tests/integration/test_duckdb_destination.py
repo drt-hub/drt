@@ -732,6 +732,43 @@ def test_compute_diff_compares_duckdb_json_structurally(tmp_path: Path) -> None:
     ]
 
 
+def test_compute_diff_compares_duckdb_json_scalars_as_values(tmp_path: Path) -> None:
+    path = tmp_path / "json-scalar-diff.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users ("
+        "id INTEGER PRIMARY KEY, number_value JSON, bool_value JSON, string_value JSON"
+        "); INSERT INTO users VALUES (1, '1', 'true', '\"x\"')",
+    )
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    equal = compute_diff(
+        [{"id": 1, "number_value": "1", "bool_value": "true", "string_value": '"x"'}],
+        config,
+        _options(),
+    )
+    changed = compute_diff(
+        [{"id": 1, "number_value": "2", "bool_value": "true", "string_value": '"x"'}],
+        config,
+        _options(),
+    )
+
+    assert equal.updated == []
+    assert changed.updated == [
+        (
+            {"id": 1, "number_value": 1, "bool_value": True, "string_value": "x"},
+            {"id": 1, "number_value": "2", "bool_value": "true", "string_value": '"x"'},
+        )
+    ]
+
+
+def test_compute_diff_rejects_json_object_upsert_key(tmp_path: Path) -> None:
+    config = _config(tmp_path / "json-key.duckdb", table="users", mode="merge", key=["id"])
+
+    with pytest.raises(ValueError, match="JSON object/array values.*upsert_key"):
+        compute_diff([{"id": {"tenant": "acme"}, "name": "Alice"}], config, _options())
+
+
 def test_read_back_does_not_create_a_missing_database(tmp_path: Path) -> None:
     path = tmp_path / "not-created.duckdb"
     config = _config(path, table="users", mode="merge", key=["id"])

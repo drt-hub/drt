@@ -330,6 +330,14 @@ def _fetch_rows_databricks(
         conn.close()
 
 
+class _DuckDBRows(list[dict[str, Any]]):
+    """Rows plus the native JSON columns found in the DuckDB result."""
+
+    def __init__(self, rows: list[dict[str, Any]], json_columns: set[str]) -> None:
+        super().__init__(rows)
+        self.json_columns = json_columns
+
+
 def _fetch_rows_duckdb(
     config: DuckDBDestinationConfig,
     query: str,
@@ -351,25 +359,28 @@ def _fetch_rows_duckdb(
 
 def _normalize_duckdb_rows(
     rows: list[tuple[Any, ...]], columns: list[str], description: Any
-) -> list[dict[str, Any]]:
+) -> _DuckDBRows:
     """Decode values returned as text for DuckDB's native JSON columns."""
     json_positions = {
         position
         for position, column in enumerate(description)
         if len(column) > 1 and str(column[1]).upper() == "JSON"
     }
-    return [
-        dict(
-            zip(
-                columns,
-                [
-                    _canonicalize_duckdb_json(value) if position in json_positions else value
-                    for position, value in enumerate(row)
-                ],
+    return _DuckDBRows(
+        [
+            dict(
+                zip(
+                    columns,
+                    [
+                        _canonicalize_duckdb_json(value) if position in json_positions else value
+                        for position, value in enumerate(row)
+                    ],
+                )
             )
-        )
-        for row in rows
-    ]
+            for row in rows
+        ],
+        {columns[position] for position in json_positions},
+    )
 
 
 def _canonicalize_duckdb_json(value: Any) -> Any:
@@ -612,6 +623,7 @@ def _fetch_rows_by_keys_duckdb(
     conn = DuckDBDestination._connect_read_only(config)
     try:
         result: list[dict[str, Any]] = []
+        json_columns: set[str] = set()
         for batch in _chunks(key_tuples, batch_size):
             if len(key_cols) == 1:
                 placeholders = ", ".join("?" for _ in batch)
@@ -620,10 +632,12 @@ def _fetch_rows_by_keys_duckdb(
                 placeholders = ", ".join(row for _ in batch)
             stmt = f"SELECT {col_list} FROM {table_q} WHERE {key_expr} IN ({placeholders})"
             query_result = conn.execute(stmt, _flatten_key_params(batch))
-            result.extend(
-                _normalize_duckdb_rows(query_result.fetchall(), columns, query_result.description)
+            rows = _normalize_duckdb_rows(
+                query_result.fetchall(), columns, query_result.description
             )
-        return result
+            result.extend(rows)
+            json_columns.update(rows.json_columns)
+        return _DuckDBRows(result, json_columns)
     finally:
         conn.close()
 

@@ -192,20 +192,15 @@ def _changed_fields_for_config(
     old: dict[str, Any],
     new: dict[str, Any],
     *,
+    json_columns: set[str] | None = None,
     include_removed: bool = False,
 ) -> dict[str, tuple[Any, Any]]:
     """Compare rows using the destination's value representation."""
     if isinstance(config, DuckDBDestinationConfig):
         # The query helper has already canonicalized native JSON columns using
-        # the type from DuckDB's result description. Only those structured
-        # values, plus source dict/list values, should make a string eligible
-        # for JSON parsing; VARCHAR values that happen to contain JSON remain
-        # ordinary strings.
-        json_columns = {
-            column
-            for column in new
-            if isinstance(new[column], (dict, list)) or isinstance(old.get(column), (dict, list))
-        }
+        # the type from DuckDB's result description. VARCHAR values that happen
+        # to contain JSON remain ordinary strings.
+        json_columns = set(json_columns or ())
         old = {
             column: _canonicalize_duckdb_json(value) if column in json_columns else value
             for column, value in old.items()
@@ -247,6 +242,23 @@ def _is_tracked_mirror(sync_options: SyncOptions) -> bool:
         and sync_options.mirror is not None
         and sync_options.mirror.strategy == "tracked"
     )
+
+
+def _reject_json_upsert_keys(records: list[dict[str, Any]], upsert_key: list[str]) -> None:
+    """Reject object/array key values before they reach Python key containers."""
+    json_keys = sorted(
+        {
+            column
+            for record in records
+            for column in upsert_key
+            if isinstance(record.get(column), (dict, list))
+        }
+    )
+    if json_keys:
+        raise ValueError(
+            "JSON object/array values are not supported in destination.upsert_key "
+            f"column(s) {json_keys}; use scalar key values instead."
+        )
 
 
 def _is_destination_mirror(sync_options: SyncOptions) -> bool:
@@ -428,6 +440,8 @@ def _append_only_diff(
     writes additionally need their independent DELETE preview, but that key
     read must not turn the appended source rows into matches.
     """
+    if upsert_key:
+        _reject_json_upsert_keys(records, upsert_key)
     source_keys = (
         {tuple(record.get(column) for column in upsert_key) for record in records}
         if upsert_key
@@ -561,6 +575,8 @@ def compute_diff(
             ),
         )
 
+    _reject_json_upsert_keys(records, upsert_key)
+
     # Identifier folding is a destination behavior, not a config-model
     # behavior. Resolve the same registered implementation the engine writes
     # through so override validation and application cannot diverge from the
@@ -654,6 +670,7 @@ def compute_diff(
         )
 
     # Build dest lookup keyed on upsert_key tuple
+    _reject_json_upsert_keys(dest_rows, upsert_key)
     dest_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
     for row in dest_rows:
         key = tuple(row.get(c) for c in upsert_key)
@@ -663,6 +680,7 @@ def compute_diff(
     updated: list[tuple[dict[str, Any], dict[str, Any]]] = []
     replaced: list[tuple[dict[str, Any], dict[str, Any]]] = []
     writes_full_row = _writes_full_row(config, sync_options)
+    json_columns = set(getattr(dest_rows, "json_columns", set()))
 
     kept_values = 0
     # With fill_empty the writes are order-dependent when a key repeats in the source: the
@@ -678,7 +696,11 @@ def compute_diff(
                 dest_by_key[key] = record  # a later duplicate sees the inserted row
             continue
         changed = _changed_fields_for_config(
-            config, existing, record, include_removed=writes_full_row
+            config,
+            existing,
+            record,
+            json_columns=json_columns,
+            include_removed=writes_full_row,
         )
         if not changed:
             continue  # row matches destination exactly — no entry
@@ -697,7 +719,7 @@ def compute_diff(
         if kept:
             kept_values += len(kept)
             record = {**record, **{column: existing.get(column) for column in kept}}
-            if not _changed_fields_for_config(config, existing, record):
+            if not _changed_fields_for_config(config, existing, record, json_columns=json_columns):
                 continue  # every difference was a kept value: nothing is written
         updated.append((existing, record))
         if track_writes:
