@@ -220,6 +220,14 @@ def _build_observer(sync: SyncConfig, ctx: _RunContext, wm_storage: Any) -> Any:
     return CompositeObserver(observers, checkpoint_observer=checkpoint_observer)
 
 
+def _restore_full_refresh_snapshot(ctx: _RunContext, sync_name: str) -> None:
+    snapshot = ctx.full_refresh_snapshots.get(sync_name)
+    if snapshot is not None:
+        from drt.state.reset import restore_watermark_reset
+
+        restore_watermark_reset(ctx.state_mgr, snapshot)
+
+
 def _run_one(
     sync: SyncConfig,
     ctx: _RunContext,
@@ -304,14 +312,7 @@ def _run_one(
         except Exception as e:
             from drt.cli.errors import format_error, render_to_console
 
-            snapshot = ctx.full_refresh_snapshots.get(sync.name)
-            if snapshot is not None:
-                from drt.sources.base import SqlHookExecutionError
-
-                if isinstance(e, SqlHookExecutionError) and e.outcome.phase == "pre_extract":
-                    from drt.state.reset import restore_watermark_reset
-
-                    restore_watermark_reset(ctx.state_mgr, snapshot)
+            _restore_full_refresh_snapshot(ctx, sync.name)
 
             elapsed = round(time.monotonic() - t0, 2)
             fe = format_error(sync.name, e)
@@ -384,6 +385,8 @@ def _run_one(
             if result.success > 0
             else "failed"
         )
+        if status_str != "success":
+            _restore_full_refresh_snapshot(ctx, sync.name)
         rows_synced = result.success
         entry = {
             "name": sync.name,
