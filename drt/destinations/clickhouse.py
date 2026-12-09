@@ -169,6 +169,10 @@ class ClickHouseDestination:
 
         if self._managed_table_checked:
             self._managed_validate_required_columns(records, config.table)
+            if config.upsert_key:
+                self._managed_validate_replacing_merge_records(
+                    records, self._managed_known_destination_types, config.table
+                )
             self._managed_reconstruct_encoded_columns(
                 records,
                 self._managed_destination_columns(),
@@ -631,6 +635,12 @@ class ClickHouseDestination:
         self, columns: list[str], values: list[tuple[Any, ...]]
     ) -> list[tuple[Any, ...]]:
         return [self._managed_canonical_key_tuple(columns, value) for value in values]
+
+    def _managed_mirror_target_key_tuple(
+        self, columns: list[str], values: tuple[Any, ...]
+    ) -> tuple[str, ...]:
+        """Return the representation used by ClickHouse mirror predicates."""
+        return tuple(str(value) for value in self._managed_canonical_key_tuple(columns, values))
 
     def _managed_validate_values_against_destination_types(
         self,
@@ -1617,9 +1627,9 @@ class ClickHouseDestination:
         mutation finishes.
         """
         op = "NOT IN" if negate else "IN"
-        keys = self._managed_canonical_key_tuples(upsert_cols, keys)
+        keys = [self._managed_mirror_target_key_tuple(upsert_cols, key) for key in keys]
         if scope_cols and scopes:
-            scopes = self._managed_canonical_key_tuples(scope_cols, scopes)
+            scopes = [self._managed_mirror_target_key_tuple(scope_cols, scope) for scope in scopes]
         scope_clause, params = self._scope_clause(scope_cols, scopes)
 
         if len(upsert_cols) == 1:
@@ -1863,6 +1873,14 @@ class ClickHouseDestination:
             if scope_positions and scope_cols
             else None
         )
+        observed_target_scopes = (
+            {
+                self._managed_mirror_target_key_tuple(scope_cols, scope)
+                for scope in self._mirror_scopes or set()
+            }
+            if scope_positions and scope_cols
+            else None
+        )
 
         client = self._connect(config)
         try:
@@ -1979,16 +1997,44 @@ class ClickHouseDestination:
             diff_result = client.query(tag_query(diff_sql, sync_options), parameters=diff_params)
             raw_diff = diff_result.result_rows
 
-            if scope_positions is not None and observed_scopes is not None:
-                to_delete = [
+            if (
+                scope_positions is not None
+                and observed_scopes is not None
+                and observed_target_scopes is not None
+            ):
+                state_to_delete = [
                     decode_key(kj)
                     for _h, kj in raw_diff
-                    if tuple(decode_key(kj)[p] for p in scope_positions) in observed_scopes
+                    if tuple(
+                        self._managed_mirror_target_key_tuple(
+                            scope_cols or [],
+                            tuple(decode_key(kj)[p] for p in scope_positions),
+                        )
+                    )
+                    in observed_target_scopes
                 ]
             else:
-                to_delete = [decode_key(kj) for _h, kj in raw_diff]
+                state_to_delete = [decode_key(kj) for _h, kj in raw_diff]
 
-            if to_delete:
+            # State written before managed String-key canonicalisation can
+            # contain a different JSON type for the same destination value
+            # (for example, ``[1]`` versus ``["1"]``).  The old state row
+            # still needs removing, but its decoded value must not be allowed
+            # to delete the current row after conversion to the destination's
+            # canonical representation.
+            current_key_set = {
+                self._managed_mirror_target_key_tuple(upsert_cols, key) for key in current
+            }
+            target_to_delete = list(
+                dict.fromkeys(
+                    canonical
+                    for key in state_to_delete
+                    if (canonical := self._managed_mirror_target_key_tuple(upsert_cols, key))
+                    not in current_key_set
+                )
+            )
+
+            if target_to_delete:
                 tracked_baseline: int | None = None
                 limits = sync_options.guards
                 if (
@@ -2009,14 +2055,14 @@ class ClickHouseDestination:
                     sync_options,
                     table_q,
                     upsert_cols,
-                    to_delete,
+                    target_to_delete,
                     None,
                     None,
                     False,
                     tracked_baseline,
                 )
                 sql, params = self._build_mirror_delete(
-                    table_q, upsert_cols, to_delete, None, None, negate=False
+                    table_q, upsert_cols, target_to_delete, None, None, negate=False
                 )
                 client.command(
                     tag_query(sql, sync_options),
@@ -2032,7 +2078,7 @@ class ClickHouseDestination:
                     len(current),
                 )
 
-            if to_delete:
+            if state_to_delete:
                 client.command(
                     tag_query(
                         f"ALTER TABLE {state_q} DELETE WHERE sync_name = {{sync_name:String}} "
@@ -2041,7 +2087,7 @@ class ClickHouseDestination:
                     ),
                     parameters={
                         "sync_name": sync_name,
-                        "hashes": [key_hash(k) for k in to_delete],
+                        "hashes": [key_hash(k) for k in state_to_delete],
                     },
                     settings={"mutations_sync": 1},
                 )

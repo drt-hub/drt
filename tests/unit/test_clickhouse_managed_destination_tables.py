@@ -219,6 +219,28 @@ def test_managed_replacing_merge_rejects_sparse_records_before_insert() -> None:
     client.insert.assert_not_called()
 
 
+def test_managed_replacing_merge_rejects_sparse_records_on_later_batch() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(0,)]),
+        _result(
+            [
+                ("id", "Int64", "", "", "", ""),
+                ("note", "Nullable(String)", "", "", "", ""),
+            ]
+        ),
+    ]
+    config = _config(manage_table=True)
+
+    with patch.object(destination, "_connect", return_value=client):
+        destination.load([{"id": 1, "note": "kept"}], config, SyncOptions())
+        with pytest.raises(ValueError, match="ReplacingMergeTree.*sparse records.*note"):
+            destination.load([{"id": 2}], config, SyncOptions())
+
+    assert client.insert.call_count == 1
+
+
 def test_existing_version_column_must_have_a_supported_family() -> None:
     destination = ClickHouseDestination()
     client = MagicMock()

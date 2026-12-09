@@ -117,7 +117,17 @@ def test_managed_clickhouse_create_append_drift_dedup_and_swap() -> None:
         append_options = SyncOptions()
         append_options._source_column_types = {"note": "string"}
         appended = ClickHouseDestination().load(
-            [{"id": 3, "note": "added"}], append_config, append_options
+            [
+                {
+                    "id": 3,
+                    "score": 3.0,
+                    "active": True,
+                    "seen_at": datetime(2026, 1, 3),
+                    "note": "added",
+                }
+            ],
+            append_config,
+            append_options,
         )
         assert appended.success == 1
         assert any(
@@ -134,7 +144,15 @@ def test_managed_clickhouse_create_append_drift_dedup_and_swap() -> None:
 
         # ReplacingMergeTree collapses duplicate keys only during a merge.
         ClickHouseDestination().load(
-            [{"id": 1, "score": 9.0, "active": True, "seen_at": datetime(2026, 1, 3)}],
+            [
+                {
+                    "id": 1,
+                    "score": 9.0,
+                    "active": True,
+                    "seen_at": datetime(2026, 1, 3),
+                    "note": "updated",
+                }
+            ],
             _config(table, host, port, manage_table=False),
             SyncOptions(),
         )
@@ -148,7 +166,15 @@ def test_managed_clickhouse_create_append_drift_dedup_and_swap() -> None:
         swap_destination = ClickHouseDestination()
         swap_options = SyncOptions(mode="replace", replace_strategy="swap")
         swap = swap_destination.load(
-            [{"id": 10, "score": 10.0, "active": True, "seen_at": datetime(2026, 1, 4)}],
+            [
+                {
+                    "id": 10,
+                    "score": 10.0,
+                    "active": True,
+                    "seen_at": datetime(2026, 1, 4),
+                    "note": "swap",
+                }
+            ],
             _config(table, host, port, manage_table=True),
             swap_options,
         )
@@ -158,6 +184,29 @@ def test_managed_clickhouse_create_append_drift_dedup_and_swap() -> None:
         assert (
             "ReplacingMergeTree" in client.query(f"SHOW CREATE TABLE `{table}`").result_rows[0][0]
         )
+    finally:
+        client.close()
+        container.stop()
+
+
+def test_managed_clickhouse_rejects_sparse_replacing_merge_batch() -> None:
+    container, client, host, port = _start_client()
+    try:
+        table = "drt_managed_clickhouse_sparse_batch"
+        client.command(f"DROP TABLE IF EXISTS `{table}`")
+        config = _config(table, host, port, manage_table=True)
+        destination = ClickHouseDestination()
+        first = destination.load(
+            [{"id": 1, "value": "kept"}],
+            config,
+            SyncOptions(),
+        )
+        assert first.success == 1
+
+        with pytest.raises(ValueError, match="ReplacingMergeTree.*sparse records.*value"):
+            destination.load([{"id": 2}], config, SyncOptions())
+
+        assert client.query(f"SELECT count() FROM `{table}`").result_rows[0][0] == 1
     finally:
         client.close()
         container.stop()
@@ -304,6 +353,43 @@ def test_managed_clickhouse_mirror_quotes_embedded_backtick_key() -> None:
         assert client.query(
             f"SELECT `back``tick`, value FROM `{table}` FINAL ORDER BY value"
         ).result_rows == [("keep", 1)]
+    finally:
+        client.close()
+        container.stop()
+
+
+def test_managed_clickhouse_tracked_mirror_keeps_loaded_row_after_key_migration() -> None:
+    container, client, host, port = _start_client()
+    try:
+        from drt.destinations._mirror_state import key_hash, key_json
+
+        table = "drt_managed_clickhouse_tracked_key_migration"
+        client.command(f"DROP TABLE IF EXISTS `{table}`")
+        client.command("DROP TABLE IF EXISTS `_drt_synced_keys`")
+        client.command(
+            f"CREATE TABLE `{table}` (`id` String, `value` String) "
+            "ENGINE = ReplacingMergeTree ORDER BY `id`"
+        )
+        client.command(
+            "CREATE TABLE `_drt_synced_keys` ("
+            "sync_name String, key_hash String, key_json String"
+            ") ENGINE = MergeTree ORDER BY (sync_name, key_hash)"
+        )
+        client.insert(
+            "_drt_synced_keys",
+            [[table, key_hash((1,)), key_json((1,))]],
+            column_names=["sync_name", "key_hash", "key_json"],
+        )
+
+        config = _config(table, host, port, manage_table=True)
+        options = SyncOptions(mode="mirror", mirror={"strategy": "tracked"})
+        options._source_column_types = {"id": "string", "value": "string"}
+        destination = ClickHouseDestination()
+        assert destination.load([{"id": "1", "value": "new"}], config, options).success == 1
+
+        destination.finalize_sync(config, options)
+
+        assert client.query(f"SELECT id, value FROM `{table}` FINAL").result_rows == [("1", "new")]
     finally:
         client.close()
         container.stop()

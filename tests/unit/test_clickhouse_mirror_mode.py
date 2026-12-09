@@ -342,6 +342,43 @@ def test_managed_tracked_mirror_uses_the_inserted_key_encoding(
     )
 
 
+def test_managed_tracked_mirror_migrates_key_representation_without_deleting_current_row() -> None:
+    """A legacy state key must not delete its canonical replacement row."""
+    from drt.destinations._mirror_state import key_hash, key_json
+
+    dest = ClickHouseDestination()
+    load_client = _fake_client()
+    load_client.query.side_effect = [
+        MagicMock(result_rows=[(1,)]),
+        MagicMock(result_rows=[("id", "String", "", "", "", "")]),
+    ]
+    finalize_client = _state_client(
+        raw_diff=[(key_hash((1,)), key_json((1,)))],
+        new_hashes=[key_hash(("1",))],
+        previous_exists=True,
+    )
+    config = _config(manage_table=True)
+    opts = _tracked_options()
+    opts._source_column_types = {"id": "string"}
+
+    with patch.object(ClickHouseDestination, "_connect", return_value=load_client):
+        dest.load([{"id": "1"}], config, opts)
+    with patch.object(ClickHouseDestination, "_connect", return_value=finalize_client):
+        dest.finalize_sync(config, opts)
+
+    assert not any(
+        "DELETE" in (call.args[0] if call.args else "") and "`scores`" in call.args[0]
+        for call in finalize_client.command.call_args_list
+    )
+    state_delete = next(
+        call
+        for call in finalize_client.command.call_args_list
+        if "key_hash IN" in (call.args[0] if call.args else "")
+    )
+    assert state_delete.kwargs["parameters"]["hashes"] == [key_hash((1,))]
+    assert finalize_client.insert.call_args.args[1] == [["scores_sync", key_hash(("1",)), '["1"]']]
+
+
 # ---------------------------------------------------------------------------
 # Safety paths
 # ---------------------------------------------------------------------------
