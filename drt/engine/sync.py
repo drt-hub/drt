@@ -20,7 +20,12 @@ from typing import Any, Literal
 from drt._identifiers import new_run_id as new_correlation_id
 from drt.config.base import QueryTaggingConfig
 from drt.config.duration import parse_duration
-from drt.config.hooks import HookPhase, ensure_sync_hook_capabilities, render_hook_sql
+from drt.config.hooks import (
+    BIGQUERY_SOURCE_HOOKS_UNSUPPORTED,
+    HookPhase,
+    ensure_sync_hook_capabilities,
+    render_hook_sql,
+)
 from drt.config.models import LookupConfig, ProjectConfig, SyncConfig
 from drt.config.profiles import ProfileConfigLike
 from drt.config.query_tags import build_query_tags, new_run_id, render_comment_header
@@ -130,11 +135,14 @@ def ensure_sync_hooks_allowed(
     allow_hooks: bool,
     entry_point: str,
     project: ProjectConfig | None = None,
+    source_type: str | None = None,
     full_refresh: bool = False,
 ) -> None:
     """Fail closed for hook phases this release does not execute."""
     has_project_hooks = project is not None and bool(project.on_run_start or project.on_run_end)
     has_pre_extract_hook = bool(sync.sync.hooks is not None and sync.sync.hooks.pre_extract)
+    if source_type == "bigquery" and (has_project_hooks or sync.sync.hooks is not None):
+        raise ValueError(BIGQUERY_SOURCE_HOOKS_UNSUPPORTED)
     if full_refresh and (has_project_hooks or has_pre_extract_hook):
         raise ValueError(
             f"--full-refresh is not allowed for sync {sync.name!r} when source hooks "
@@ -620,6 +628,7 @@ def run_sync(
         allow_hooks=allow_hooks,
         entry_point=hook_entry_point,
         project=project,
+        source_type=profile.type,
         full_refresh=full_refresh,
     )
     backfill = sync.sync.backfill

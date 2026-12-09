@@ -12,7 +12,6 @@ from __future__ import annotations
 import hashlib
 import os
 import re
-import time
 import uuid
 from collections.abc import Iterator
 from typing import Any, Literal
@@ -22,12 +21,8 @@ from drt.config.models import RetryConfig
 from drt.config.query_tags import normalize_bigquery_label
 from drt.destinations.retry import with_retry
 from drt.sources.base import (
-    HookExecutionStatement,
-    HookStatementOutcome,
     SnapshotDiffResult,
-    SqlHookExecutionError,
 )
-from drt.sources.hooks import hook_sql, safe_error_code
 
 _SNAPSHOT_TOKEN_LABEL = "drt_snapshot_run"
 _PROJECT_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
@@ -136,17 +131,15 @@ class BigQuerySource:
         for row in rows:
             yield dict(row)
 
-    def _job_config(
-        self, query_tags: dict[str, str] | None, timeout_seconds: float | None = None
-    ) -> Any:
-        """Build ``QueryJobConfig`` for labels and an optional job timeout.
+    def _job_config(self, query_tags: dict[str, str] | None) -> Any:
+        """Build ``QueryJobConfig`` for query labels.
 
         BigQuery labels are queryable key-value pairs, not free text — both
         key and value are lowercase ``[a-z0-9_-]``, <=63 chars
-        (:func:`normalize_bigquery_label`). With neither labels nor a timeout,
+        (:func:`normalize_bigquery_label`). With no labels,
         ``None`` behaves identically to omitting ``job_config`` downstream.
         """
-        if not query_tags and timeout_seconds is None:
+        if not query_tags:
             return None
         from google.cloud import bigquery
 
@@ -159,8 +152,6 @@ class BigQuerySource:
             else {}
         )
         job_config = bigquery.QueryJobConfig(labels=labels)
-        if timeout_seconds is not None:
-            job_config.job_timeout_ms = max(1, int(timeout_seconds * 1000))
         return job_config
 
     def test_connection(self, config: ProfileConfigLike) -> bool:
@@ -172,89 +163,6 @@ class BigQuerySource:
             return True
         except Exception:
             return False
-
-    def execute_hook(
-        self,
-        statements: list[HookExecutionStatement],
-        profile: ProfileConfigLike,
-        context: dict[str, Any],
-        query_tags: dict[str, str] | None,
-    ) -> list[HookStatementOutcome]:
-        assert isinstance(profile, BigQueryProfile)
-        from concurrent.futures import TimeoutError as FuturesTimeoutError
-
-        from google.api_core.exceptions import DeadlineExceeded, GatewayTimeout
-
-        phase = str(context["phase"])
-        tags = dict(query_tags or {})
-        if query_tags is not None:
-            tags["hook_phase"] = phase
-        client: Any | None = None
-        outcomes: list[HookStatementOutcome] = []
-        try:
-            client = self._build_client(profile)
-            for index, statement in enumerate(statements, start=1):
-                started = time.perf_counter()
-                job = None
-                try:
-                    job = client.query(
-                        hook_sql(statement.sql, phase, query_tags),
-                        job_config=self._job_config(tags, statement.timeout_seconds),
-                    )
-                    job.result(timeout=statement.timeout_seconds)
-                except (DeadlineExceeded, GatewayTimeout, FuturesTimeoutError, TimeoutError):
-                    if job is not None:
-                        try:
-                            job.cancel()
-                        except Exception:
-                            pass
-                    outcome = HookStatementOutcome(
-                        phase,
-                        index,
-                        "timeout",
-                        round(time.perf_counter() - started, 3),
-                        "hook_timed_out",
-                    )
-                    outcomes.append(outcome)
-                    raise SqlHookExecutionError(outcome) from None
-                except Exception as exc:
-                    outcome = HookStatementOutcome(
-                        phase,
-                        index,
-                        "failed",
-                        round(time.perf_counter() - started, 3),
-                        safe_error_code(exc),
-                    )
-                    outcomes.append(outcome)
-                    raise SqlHookExecutionError(outcome) from None
-                outcomes.append(
-                    HookStatementOutcome(
-                        phase, index, "success", round(time.perf_counter() - started, 3)
-                    )
-                )
-            return outcomes
-        except SqlHookExecutionError:
-            raise
-        except (KeyboardInterrupt, SystemExit):
-            raise
-        except Exception as exc:
-            outcome = HookStatementOutcome(
-                phase,
-                len(outcomes) + 1,
-                "failed",
-                0.0,
-                safe_error_code(exc),
-            )
-            outcomes.append(outcome)
-            raise SqlHookExecutionError(outcome) from None
-        finally:
-            if client is not None:
-                close = getattr(client, "close", None)
-                if callable(close):
-                    try:
-                        close()
-                    except Exception:
-                        pass
 
     def _build_client(self, config: BigQueryProfile) -> Any:
         try:

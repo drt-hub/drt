@@ -1203,6 +1203,7 @@ def run(
                     allow_hooks=True,
                     entry_point="drt run",
                     project=project,
+                    source_type=getattr(profile, "type", ""),
                     full_refresh=full_refresh,
                 )
             ensure_hook_configuration(project, syncs, source_type=getattr(profile, "type", ""))

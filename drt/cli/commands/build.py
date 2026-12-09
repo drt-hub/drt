@@ -154,6 +154,7 @@ def build(
                 allow_hooks=False,
                 entry_point="drt build",
                 project=project,
+                source_type=getattr(profile, "type", ""),
             )
     except ValueError as e:
         print_error(str(e))

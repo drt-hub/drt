@@ -146,6 +146,7 @@ def run_sync(
             allow_hooks=False,
             entry_point="MCP run_sync",
             project=project,
+            source_type=getattr(profile, "type", ""),
             full_refresh=full_refresh,
         )
     except ValueError as exc:

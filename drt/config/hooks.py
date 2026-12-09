@@ -42,7 +42,6 @@ _DURATION_JSON_PATTERN = DURATION_JSON_PATTERN
 # rejects them until their adapters provide one.
 SOURCE_HOOK_TYPES = frozenset(
     {
-        "bigquery",
         "databricks",
         "duckdb",
         "mysql",
@@ -53,6 +52,7 @@ SOURCE_HOOK_TYPES = frozenset(
     }
 )
 DESTINATION_HOOK_TYPES = frozenset({"postgres", "mysql", "clickhouse", "snowflake", "databricks"})
+BIGQUERY_SOURCE_HOOKS_UNSUPPORTED = "BigQuery source hooks are not supported yet"
 
 
 def _not_executed_yet(phase: str) -> str:
@@ -383,8 +383,11 @@ def hook_validation_errors(
         run_phases.append("on_run_start")
     if project.on_run_end:
         run_phases.append("on_run_end")
-    for phase in run_phases:
-        errors.setdefault("drt_project", []).append(_not_executed_yet(phase))
+    if source_type == "bigquery" and run_phases:
+        errors["drt_project"] = [BIGQUERY_SOURCE_HOOKS_UNSUPPORTED]
+    else:
+        for phase in run_phases:
+            errors.setdefault("drt_project", []).append(_not_executed_yet(phase))
 
     for sync in syncs:
         hooks = sync.sync.hooks
@@ -454,6 +457,9 @@ def sync_hook_capability_errors(sync: SyncConfig, *, source_type: str | None) ->
     if hooks is None:
         return []
     errors: list[str] = []
+    if source_type == "bigquery":
+        errors.append(BIGQUERY_SOURCE_HOOKS_UNSUPPORTED)
+        return errors
     if hooks.post_load:
         errors.append(_not_executed_yet("post_load"))
     if (

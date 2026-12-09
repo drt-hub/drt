@@ -18,7 +18,7 @@ from drt.config.credentials import (
     SQLServerProfile,
 )
 from drt.config.hooks import HookStatement, SyncHooksConfig
-from drt.config.models import SyncConfig
+from drt.config.models import ProjectConfig, SyncConfig
 from drt.destinations.base import SyncResult
 from drt.engine.sync import run_sync
 from drt.sources.base import (
@@ -52,10 +52,13 @@ class Destination:
         return SyncResult(success=len(records))
 
 
+def test_bigquery_source_does_not_expose_sql_hook_capability() -> None:
+    assert not is_sql_hook_capable(BigQuerySource())
+
+
 @pytest.mark.parametrize(
     "source",
     [
-        BigQuerySource(),
         DatabricksSource(),
         DuckDBSource(),
         MySQLSource(),
@@ -111,27 +114,9 @@ class _HookClient:
     def close(self) -> None: ...
 
 
-class _HookJob:
-    def result(self, *, timeout: float) -> None:
-        assert timeout == 7.0
-
-    def cancel(self) -> None: ...
-
-
-class _HookBigQueryClient:
-    def __init__(self) -> None:
-        self.calls: list[tuple[str, Any]] = []
-
-    def query(self, sql: str, *, job_config: Any) -> _HookJob:
-        self.calls.append((sql, job_config))
-        return _HookJob()
-
-    def close(self) -> None: ...
-
-
 @pytest.mark.parametrize(
     "kind",
-    ["bigquery", "databricks", "mysql", "postgres", "redshift", "sqlserver"],
+    ["databricks", "mysql", "postgres", "redshift", "sqlserver"],
 )
 def test_cancellable_remote_sources_apply_tags_and_statement_timeout(
     monkeypatch: pytest.MonkeyPatch, kind: str
@@ -144,13 +129,7 @@ def test_cancellable_remote_sources_apply_tags_and_statement_timeout(
     connection = _HookConnection(cursor)
     native_tag_calls: list[dict[str, Any]] = []
 
-    if kind == "bigquery":
-        source = BigQuerySource()
-        profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
-        client = _HookBigQueryClient()
-        monkeypatch.setattr(source, "_build_client", lambda _profile: client)
-        monkeypatch.setattr(source, "_job_config", lambda value, _timeout=None: value)
-    elif kind == "databricks":
+    if kind == "databricks":
         source = DatabricksSource()
         profile = DatabricksProfile(
             type="databricks", server_hostname="h", http_path="/sql", catalog="main"
@@ -180,16 +159,11 @@ def test_cancellable_remote_sources_apply_tags_and_statement_timeout(
 
     outcomes = source.execute_hook([statement], profile, {"phase": "pre_extract"}, tags)
     assert outcomes[0].status == "success"
-    if kind == "bigquery":
-        assert client.calls[0][0].startswith(
-            "/* drt app=drt sync=hook_safety run_id=run123 hook_phase=pre_extract */"
-        )
-    else:
-        assert "hook_phase=pre_extract" in cursor.calls[-1][0]
-        if kind == "sqlserver":
-            assert cursor.calls[-2][0] == "SET LOCK_TIMEOUT 7000"
-        elif kind == "databricks":
-            assert native_tag_calls[0]["query_tags"]["hook_phase"] == "pre_extract"
+    assert "hook_phase=pre_extract" in cursor.calls[-1][0]
+    if kind == "sqlserver":
+        assert cursor.calls[-2][0] == "SET LOCK_TIMEOUT 7000"
+    elif kind == "databricks":
+        assert native_tag_calls[0]["query_tags"]["hook_phase"] == "pre_extract"
 
 
 def test_dbapi_hook_failure_redacts_driver_sql(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -235,6 +209,45 @@ def test_run_sync_rejects_hooks_for_library_callers_before_extraction(tmp_path: 
             Destination(),
             SQLiteProfile(type="sqlite", database=":memory:"),
             tmp_path,
+        )
+
+
+@pytest.mark.parametrize("project_hooks", [False, True])
+def test_bigquery_source_hooks_fail_closed_before_extraction(
+    tmp_path: Path, project_hooks: bool
+) -> None:
+    class Source:
+        def extract(self, *_args: Any, **_kwargs: Any):
+            raise AssertionError("BigQuery hook rejection must precede extraction")
+            yield {}
+
+    sync = (
+        _sync("SELECT 1")
+        if not project_hooks
+        else SyncConfig.model_validate(
+            {
+                "name": "project_hook",
+                "model": "SELECT 1",
+                "destination": {"type": "rest_api", "url": "https://example.test"},
+            }
+        )
+    )
+    project = (
+        ProjectConfig.model_validate({"name": "demo", "on_run_start": [{"sql": "SELECT 1"}]})
+        if project_hooks
+        else None
+    )
+
+    with pytest.raises(ValueError, match="^BigQuery source hooks are not supported yet$"):
+        run_sync(
+            sync,
+            Source(),  # type: ignore[arg-type]
+            Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            allow_hooks=True,
+            hook_entry_point="test",
+            project=project,
         )
 
 

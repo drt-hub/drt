@@ -7,7 +7,6 @@ pattern in test_bigquery_destination.py).
 
 from __future__ import annotations
 
-from concurrent.futures import TimeoutError as FuturesTimeoutError
 from types import SimpleNamespace
 from typing import Any, Literal
 from unittest.mock import MagicMock, patch
@@ -15,7 +14,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from drt.config.credentials import BigQueryProfile
-from drt.sources.base import HookExecutionStatement, SqlHookExecutionError
 from drt.sources.bigquery import BigQuerySource
 
 
@@ -32,14 +30,6 @@ class _NotFound(Exception):
 
 class _Conflict(Exception):
     """Stand-in for google.api_core.exceptions.Conflict (dataset-create race)."""
-
-
-class _GatewayTimeout(Exception):
-    """Stand-in for google.api_core.exceptions.GatewayTimeout."""
-
-
-class _DeadlineExceeded(_GatewayTimeout):
-    """Stand-in for google.api_core.exceptions.DeadlineExceeded."""
 
 
 class _Transient(Exception):
@@ -84,8 +74,6 @@ def _mocked_bq_modules(client: MagicMock) -> dict[str, MagicMock]:
     api_core_exceptions = MagicMock()
     api_core_exceptions.NotFound = _NotFound
     api_core_exceptions.Conflict = _Conflict
-    api_core_exceptions.GatewayTimeout = _GatewayTimeout
-    api_core_exceptions.DeadlineExceeded = _DeadlineExceeded
     api_core = MagicMock()
     api_core.exceptions = api_core_exceptions
     google.api_core = api_core
@@ -150,149 +138,6 @@ class TestJobConfig:
         )
         _, kwargs = client.query.call_args
         assert kwargs["job_config"] == {"labels": {"app": "drt", "run_id": "abc123"}}
-
-
-class TestSqlHookSource:
-    def test_hook_renders_comment_and_labels_and_applies_job_timeout(
-        self, mocked_bigquery: Any
-    ) -> None:
-        client = mocked_bigquery([])
-        source = BigQuerySource()
-
-        outcomes = source.execute_hook(
-            [HookExecutionStatement("SELECT 1", 4.5)],
-            _config(),
-            {"phase": "pre_extract"},
-            {"app": "drt", "sync": "Users -> HubSpot"},
-        )
-
-        assert outcomes[0].status == "success"
-        sql = client.query.call_args.args[0]
-        job_config = client.query.call_args.kwargs["job_config"]
-        assert sql == "/* drt app=drt sync=Users -> HubSpot hook_phase=pre_extract */\nSELECT 1"
-        assert job_config == {
-            "labels": {"app": "drt", "sync": "users----hubspot", "hook_phase": "pre_extract"},
-            "job_timeout_ms": 4500,
-        }
-        client.query.return_value.result.assert_called_once_with(timeout=4.5)
-        client.close.assert_called_once_with()
-
-    def test_hook_timeout_cancels_job_and_returns_unconfirmed_diagnostic(
-        self, mocked_bigquery: Any
-    ) -> None:
-        client = mocked_bigquery([])
-        job = client.query.return_value
-        job.result.side_effect = TimeoutError("query contains SELECT secret_password")
-        job.cancel.side_effect = RuntimeError("cancel failed")
-
-        with pytest.raises(SqlHookExecutionError) as raised:
-            BigQuerySource().execute_hook(
-                [HookExecutionStatement("SELECT secret_password", 1.0)],
-                _config(),
-                {"phase": "pre_extract"},
-                None,
-            )
-
-        assert raised.value.outcome.status == "timeout"
-        assert raised.value.outcome.error_code == "hook_timed_out"
-        assert "secret_password" not in str(raised.value)
-        assert "hook_timed_out; statement termination was not confirmed" in str(raised.value)
-        job.cancel.assert_called_once_with()
-        client.close.assert_called_once_with()
-
-    def test_hook_submission_timeout_uses_job_timeout_and_is_unconfirmed(
-        self, mocked_bigquery: Any
-    ) -> None:
-        client = mocked_bigquery([])
-        client.query.side_effect = TimeoutError()
-
-        with pytest.raises(SqlHookExecutionError) as raised:
-            BigQuerySource().execute_hook(
-                [HookExecutionStatement("CALL refresh_stage()", 1.25)],
-                _config(),
-                {"phase": "pre_extract"},
-                None,
-            )
-
-        assert raised.value.outcome.error_code == "hook_timed_out"
-        assert client.query.call_args.kwargs["job_config"] == {"labels": {}, "job_timeout_ms": 1250}
-        client.close.assert_called_once_with()
-
-    @pytest.mark.parametrize(
-        "timeout_type",
-        [FuturesTimeoutError, TimeoutError, _GatewayTimeout, _DeadlineExceeded],
-    )
-    def test_hook_timeout_types_always_report_unconfirmed(
-        self, mocked_bigquery: Any, timeout_type: type[Exception]
-    ) -> None:
-        client = mocked_bigquery([])
-        job = client.query.return_value
-        job.result.side_effect = timeout_type()
-
-        with pytest.raises(SqlHookExecutionError) as raised:
-            BigQuerySource().execute_hook(
-                [HookExecutionStatement("CALL refresh_stage()", 1.0)],
-                _config(),
-                {"phase": "pre_extract"},
-                None,
-            )
-
-        assert raised.value.outcome.status == "timeout"
-        assert raised.value.outcome.error_code == "hook_timed_out"
-        job.cancel.assert_called_once_with()
-        client.close.assert_called_once_with()
-
-    def test_hook_driver_failure_redacts_sql_and_keeps_exception_type(
-        self, mocked_bigquery: Any
-    ) -> None:
-        client = mocked_bigquery([])
-        client.query.side_effect = RuntimeError("driver echoed SELECT credential_secret")
-
-        with pytest.raises(SqlHookExecutionError) as raised:
-            BigQuerySource().execute_hook(
-                [HookExecutionStatement("SELECT credential_secret", 1.0)],
-                _config(),
-                {"phase": "pre_extract"},
-                None,
-            )
-
-        assert raised.value.outcome.status == "failed"
-        assert raised.value.outcome.error_code == "RuntimeError"
-        assert "credential_secret" not in str(raised.value)
-        client.close.assert_called_once_with()
-
-    def test_hook_client_build_failure_is_classified_and_close_is_optional(
-        self, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        source = BigQuerySource()
-        monkeypatch.setattr(
-            source, "_build_client", lambda _profile: (_ for _ in ()).throw(OSError("secret SQL"))
-        )
-
-        with pytest.raises(SqlHookExecutionError) as raised:
-            source.execute_hook(
-                [HookExecutionStatement("SELECT 1", 1.0)],
-                _config(),
-                {"phase": "pre_extract"},
-                None,
-            )
-
-        assert raised.value.outcome.error_code == "OSError"
-        assert "secret SQL" not in str(raised.value)
-
-    def test_hook_close_failure_does_not_change_success(self, mocked_bigquery: Any) -> None:
-        client = mocked_bigquery([])
-        client.close.side_effect = OSError("close SQL secret")
-
-        outcomes = BigQuerySource().execute_hook(
-            [HookExecutionStatement("SELECT 1", 1.0)],
-            _config(),
-            {"phase": "pre_extract"},
-            None,
-        )
-
-        assert outcomes[0].status == "success"
-        client.close.assert_called_once_with()
 
     def test_build_client_uses_keyfile_credentials(self, monkeypatch: pytest.MonkeyPatch) -> None:
         client = MagicMock()

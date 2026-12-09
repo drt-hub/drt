@@ -36,6 +36,20 @@ def _chunks(items: list[DeadLetter], size: int) -> list[list[DeadLetter]]:
     return [items[i : i + size] for i in range(0, len(items), size)]
 
 
+def _hook_source_type(project: ProjectConfig | None, sync: SyncConfig) -> str | None:
+    """Resolve only the source type needed for a BigQuery hook rejection."""
+    if project is None or not (
+        sync.sync.hooks is not None or project.on_run_start or project.on_run_end
+    ):
+        return None
+    try:
+        from drt.config.credentials import load_profile
+
+        return load_profile(project.profile).type
+    except Exception:  # noqa: BLE001 - retry must retain its existing fallback
+        return None
+
+
 def replay_dead_letters(
     sync: SyncConfig,
     *,
@@ -59,7 +73,11 @@ def replay_dead_letters(
     from drt.engine.sync import ensure_sync_hooks_allowed
 
     ensure_sync_hooks_allowed(
-        sync, allow_hooks=False, entry_point=hook_entry_point, project=project
+        sync,
+        allow_hooks=False,
+        entry_point=hook_entry_point,
+        project=project,
+        source_type=_hook_source_type(project, sync),
     )
     from drt.cli._helpers import get_destination
 
@@ -143,7 +161,11 @@ def _replay_dead_letters(
     from drt.engine.sync import ensure_sync_hooks_allowed
 
     ensure_sync_hooks_allowed(
-        sync, allow_hooks=False, entry_point=hook_entry_point, project=project
+        sync,
+        allow_hooks=False,
+        entry_point=hook_entry_point,
+        project=project,
+        source_type=_hook_source_type(project, sync),
     )
     bundle = build_state_bundle(project, project_dir)
     store = bundle.dlq

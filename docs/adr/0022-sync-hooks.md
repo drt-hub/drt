@@ -1,5 +1,11 @@
 # ADR 0022 — Pre/post-sync hooks and run-level hooks
 
+## Status amendment — 2026-12-09 (BigQuery deferred)
+
+BigQuery source hooks are deferred to a later slice. BigQuery query hooks are
+job-based, so their timeout, submission, cancellation, and termination-confirmation
+semantics need a dedicated design before the source can claim the hook capability.
+
 ## Status amendment — 2026-12-06 (PR 2 review)
 
 PR 2 executes only `sync.hooks.pre_extract` on the normal CLI `drt run` write
@@ -236,11 +242,12 @@ destinations but has one authoritative source profile
 destination hooks are out of scope; use a sync-level `post_load` for a
 destination-specific action.
 
-The first release supports source hooks for BigQuery, Databricks, DuckDB, MySQL,
-PostgreSQL, Redshift, SQLite and SQL Server. ClickHouse and Snowflake source
-hooks are rejected because their source adapters do not provide a safe
+The first release supports source hooks for Databricks, DuckDB, MySQL,
+PostgreSQL, Redshift, SQLite and SQL Server. BigQuery, ClickHouse and Snowflake
+source hooks are rejected because their source adapters do not provide a safe
 cancellation callback for a blocked execute; a native statement timeout alone
-does not give drt a bounded wait. It also rejects REST API, Delta Lake and
+does not give drt a bounded wait. BigQuery's job-based timeout and cancellation
+semantics need a separate design. It also rejects REST API, Delta Lake and
 Iceberg source/run hooks. Destination hooks require a
 `QueryableDestination` and a new hook executor capability; the built-in first
 release is therefore PostgreSQL, MySQL, ClickHouse, Snowflake and Databricks.
@@ -597,7 +604,7 @@ when hooks are absent; no existing artifact ever gains SQL text.
 | PR | Slice | Main acceptance criteria |
 |---:|---|---|
 | 1 | Config, rendering and validation | **Complete (#1380).** Add strict hook models under `SyncOptions`/`ProjectConfig`, generated schemas, duration bounds, dedicated strict Jinja context, trusted hook vars, project-aware capability validation, fingerprint digests and secret-scanner coverage. No execution. |
-| 2 | Source capability and lifecycle | **Complete (this PR).** Add `SqlHookSource`, implement the eight cancellable SQL sources, query tags, transaction/timeout/cancellation behavior, and place `pre_extract` before either extraction path on the normal CLI `drt run` write path. `run_sync()` defaults to hooks disabled; unsupported entry points fail closed before extraction. Tests prove no extraction/state/finalizer on failure, validated all-success outcomes, safe errors, and MySQL cancellation. |
+| 2 | Source capability and lifecycle | **Complete (this PR).** Add `SqlHookSource`, implement the seven cancellable SQL sources, query tags, transaction/timeout/cancellation behavior, and place `pre_extract` before either extraction path on the normal CLI `drt run` write path. BigQuery is deferred because its job-based timeout and cancellation semantics need a separate design. `run_sync()` defaults to hooks disabled; unsupported entry points fail closed before extraction. Tests prove no extraction/state/finalizer on failure, validated all-success outcomes, safe errors, and MySQL cancellation. |
 | 3 | Destination capability and partial failure | Add `SqlHookDestination` for the five `QueryableDestination` implementations, execute after all finalizers/guards but before diff/state promotion, carry partial results through exceptions, and cover zero-row, staged, mirror, replace, guard, `on_error` and timeout cases. |
 | 4 | Shared invocation runner | Move once-per-invocation orchestration behind one service used by CLI, MCP, serve, Airflow and Prefect; add run hooks, `--threads` barriers, `--fail-fast`/signal behavior and one-sync invocation semantics. |
 | 5 | Apply and exact replay | Keep plan/replan hook-free; run source hooks only after claim, reverify after them, prevent double execution, skip source hooks for exact replay, run destination `post_load`, and bind hook digests without storing SQL. |

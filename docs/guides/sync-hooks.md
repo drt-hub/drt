@@ -10,12 +10,10 @@ the sync before extraction and does not advance state or the watermark. The
 Timeout enforcement is best effort: when the driver exposes cancellation, drt
 requests that the statement be cancelled; otherwise the error is reported as
 `timeout not enforceable; the statement may still be running`. A timeout never
-claims that the statement was stopped. BigQuery puts the timeout on the query
-job configuration, including job submission, and makes one best-effort cancel
-request after a timeout. It does not wait for or confirm termination, so the
-stable outcome is `hook_timed_out`; the statement may still be running.
-source hook capability is available for BigQuery, Databricks, DuckDB, MySQL,
-PostgreSQL, Redshift, SQLite, and SQL Server.
+claims that the statement was stopped. BigQuery source hooks are not supported
+yet; its job-based timeout and cancellation semantics need a separate design.
+Source hook capability is available for Databricks, DuckDB, MySQL, PostgreSQL,
+Redshift, SQLite, and SQL Server.
 Registered plugin source types may opt in by implementing the optional
 `SqlHookSource.execute_hook` capability; built-in connector eligibility remains
 the static matrix below and does not import optional drivers during validation.
@@ -76,12 +74,12 @@ is supported.
 
 The accepted connector matrix is deliberately narrow:
 
-- `pre_extract`, `on_run_start`, and `on_run_end`: BigQuery, Databricks, DuckDB,
-  MySQL, PostgreSQL, Redshift, SQLite, SQL Server.
+- `pre_extract`, `on_run_start`, and `on_run_end`: Databricks, DuckDB, MySQL,
+  PostgreSQL, Redshift, SQLite, SQL Server.
 - `post_load`: PostgreSQL, MySQL, ClickHouse, Snowflake, Databricks.
 
-REST API, Delta Lake, and Iceberg sources are rejected for source/run hooks.
-BigQuery and non-queryable destinations are rejected for `post_load`. Hook
+BigQuery, REST API, Delta Lake, and Iceberg sources are rejected for source/run
+hooks. BigQuery and non-queryable destinations are rejected for `post_load`. Hook
 configuration cannot be combined with `sync.backfill` in v1.
 
 Raw hook SQL is omitted from generated docs artifacts. Plans and fingerprints
