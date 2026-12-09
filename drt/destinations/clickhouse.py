@@ -1074,6 +1074,8 @@ class ClickHouseDestination:
             source_family = cls._managed_source_family(column, source_types.get(column), records)
             destination_family = cls._managed_type_family(destination.data_type)
             if not source_family or destination_family == "unsupported":
+                if not source_family and destination.nullable:
+                    continue
                 detail = source_family or "unknown source"
                 if destination_family == "unsupported":
                     detail += "; unsupported destination type family"

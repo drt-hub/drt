@@ -195,6 +195,49 @@ def test_ignore_still_rejects_type_drift_on_shared_columns() -> None:
     client.command.assert_not_called()
 
 
+@pytest.mark.parametrize("destination_type", ["Nullable(String)", "Nullable(Int64)"])
+def test_none_only_source_values_are_compatible_with_nullable_destinations(
+    destination_type: str,
+) -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result([("value", destination_type, "", "", "", "")]),
+    ]
+
+    with patch.object(destination, "_connect", return_value=client):
+        preparation = destination.prepare_table(
+            [{"value": None}],
+            _config(manage_table=True, upsert_key=None),
+            SyncOptions(),
+            dry_run=False,
+        )
+
+    assert preparation.records == [{"value": None}]
+    client.command.assert_not_called()
+
+
+def test_none_only_source_values_are_rejected_by_non_nullable_destination() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result([("value", "String", "", "", "", "")]),
+    ]
+
+    with patch.object(destination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="incompatible.*value.*unknown source -> String"):
+            destination.prepare_table(
+                [{"value": None}],
+                _config(manage_table=True, upsert_key=None),
+                SyncOptions(),
+                dry_run=False,
+            )
+
+    client.command.assert_not_called()
+
+
 def test_managed_replacing_merge_rejects_sparse_records_before_insert() -> None:
     destination = ClickHouseDestination()
     client = MagicMock()
@@ -1222,8 +1265,8 @@ def test_clickhouse_type_families_are_explicit(type_name: str, family: str) -> N
 def test_incompatible_columns_report_unknown_and_unsupported_families() -> None:
     destination = ClickHouseDestination()
     columns = {
-        "unknown": SimpleNamespace(data_type="String"),
-        "unsupported": SimpleNamespace(data_type="Nothing"),
+        "unknown": SimpleNamespace(data_type="String", nullable=False, has_default=False),
+        "unsupported": SimpleNamespace(data_type="Nothing", nullable=False, has_default=False),
     }
     incompatible = destination._managed_incompatible_columns(
         ["unknown", "unsupported"], columns, {}, [{"unknown": None, "unsupported": "x"}]
