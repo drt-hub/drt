@@ -63,7 +63,7 @@ class SqlHookExecutionError(RuntimeError):
                 "the statement may still be running"
             )
         elif self.outcome.error_code == "hook_timed_out":
-            detail = "timeout; statement termination was not confirmed; it may still be running"
+            detail = "hook_timed_out; statement termination was not confirmed; it may still be running"
         else:
             detail = self.outcome.error_code or self.outcome.status
         super().__init__(
