@@ -206,6 +206,7 @@ def test_managed_replacing_merge_rejects_sparse_records_before_insert() -> None:
                 ("note", "Nullable(String)", "", "", "", ""),
             ]
         ),
+        _result([("CREATE TABLE scores ENGINE = ReplacingMergeTree ORDER BY id",)]),
     ]
 
     with patch.object(destination, "_connect", return_value=client):
@@ -230,6 +231,15 @@ def test_managed_replacing_merge_rejects_sparse_records_on_later_batch() -> None
                 ("note", "Nullable(String)", "", "", "", ""),
             ]
         ),
+        _result([("CREATE TABLE scores ENGINE = ReplacingMergeTree ORDER BY id",)]),
+        _result([(1,)]),
+        _result(
+            [
+                ("id", "Int64", "", "", "", ""),
+                ("note", "Nullable(String)", "", "", "", ""),
+            ]
+        ),
+        _result([("CREATE TABLE scores ENGINE = ReplacingMergeTree ORDER BY id",)]),
     ]
     config = _config(manage_table=True)
 
@@ -390,6 +400,51 @@ def test_ignore_skips_type_inference_for_unwritable_columns(dry_run: bool) -> No
             assert client.insert.call_args.args[1] == [[1]]
 
     client.command.assert_not_called()
+
+
+def test_dry_run_ignore_does_not_reintroduce_an_earlier_ignored_column() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.return_value = _result([(0,)])
+    config = _config(manage_table=True, on_schema_change="ignore", upsert_key=None)
+    options = SyncOptions()
+
+    with patch.object(destination, "_connect", return_value=client):
+        destination.prepare_table([{"id": 1}], config, options, dry_run=True)
+        second = destination.prepare_table(
+            [{"id": 2, "first_ignored": "x"}], config, options, dry_run=True
+        )
+        third = destination.prepare_table(
+            [{"id": 3, "first_ignored": "y", "second_ignored": "z"}],
+            config,
+            options,
+            dry_run=True,
+        )
+
+    assert second.records == [{"id": 2}]
+    assert third.records == [{"id": 3}]
+
+
+def test_existing_merge_tree_allows_sparse_keyed_batches() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result(
+            [
+                ("id", "Int64", "", "", "", ""),
+                ("note", "Nullable(String)", "", "", "", ""),
+            ]
+        ),
+        _result([("CREATE TABLE scores ENGINE = MergeTree ORDER BY id",)]),
+    ]
+    config = _config(manage_table=True)
+
+    with patch.object(destination, "_connect", return_value=client):
+        result = destination.load([{"id": 1}], config, SyncOptions())
+
+    assert result.success == 1
+    assert client.insert.call_args.kwargs["column_names"] == ["id"]
 
 
 def test_reset_write_state_starts_a_second_sync_clean_on_one_destination() -> None:
@@ -905,6 +960,13 @@ def test_dry_run_missing_table_reconciles_later_columns(
             preparation = destination.prepare_table(
                 [{"id": 1, "note": "x"}], config, options, dry_run=True
             )
+            if change == "ignore":
+                later = destination.prepare_table(
+                    [{"id": 1, "note": "x", "later": "y"}],
+                    config,
+                    options,
+                    dry_run=True,
+                )
 
     if change == "fail":
         assert options._managed_new_columns == {"note"}
@@ -917,6 +979,8 @@ def test_dry_run_missing_table_reconciles_later_columns(
         assert (
             preparation.records == [{"id": 1}] if change == "ignore" else [{"id": 1, "note": "x"}]
         )
+        if change == "ignore":
+            assert later.records == [{"id": 1}]
 
 
 def test_managed_reconciliation_reuses_checked_schema_and_rejects_missing_key() -> None:

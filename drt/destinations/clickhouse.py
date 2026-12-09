@@ -52,6 +52,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -114,6 +115,7 @@ class ClickHouseDestination:
         self._managed_required_columns: set[str] = set()
         self._managed_allowed_columns: set[str] | None = None
         self._managed_dry_run_created = False
+        self._managed_is_replacing_merge_tree: bool | None = None
         self._managed_json_columns: set[str] = set()
         self._managed_decimal_string_columns: set[str] = set()
 
@@ -169,7 +171,10 @@ class ClickHouseDestination:
 
         if self._managed_table_checked:
             self._managed_validate_required_columns(records, config.table)
-            if config.upsert_key:
+            sparse = bool(config.upsert_key) and self._managed_batch_is_sparse(
+                records, self._managed_known_destination_types
+            )
+            if self._managed_is_replacing_merge_tree:
                 self._managed_validate_replacing_merge_records(
                     records, self._managed_known_destination_types, config.table
                 )
@@ -182,7 +187,7 @@ class ClickHouseDestination:
             self._managed_validate_values_against_destination_types(
                 records, self._managed_known_destination_types, config.table
             )
-            if not unseen:
+            if not unseen and not (sparse and self._managed_is_replacing_merge_tree is None):
                 return TablePreparation(self._managed_records_for_write(records, config.table))
 
         table_q = self._quote_ident(config.table)
@@ -199,7 +204,8 @@ class ClickHouseDestination:
                 if config.on_schema_change == "fail" and new_columns:
                     raise self._managed_new_columns_error(config.table, new_columns)
                 if config.on_schema_change == "ignore" and new_columns:
-                    self._managed_allowed_columns = set(self._managed_known_columns)
+                    if self._managed_allowed_columns is None:
+                        self._managed_allowed_columns = set(self._managed_known_columns)
                     warnings.append(self._managed_ignore_warning(config.table, new_columns))
                 elif new_columns:
                     for column in new_columns:
@@ -249,6 +255,7 @@ class ClickHouseDestination:
                     config, source_columns, sync_options._source_column_types, records
                 )
                 if config.upsert_key:
+                    self._managed_is_replacing_merge_tree = True
                     self._managed_validate_replacing_merge_records(
                         records, source_columns, config.table
                     )
@@ -330,10 +337,13 @@ class ClickHouseDestination:
                         "but it must be a UInt/Int or DateTime family column. Migrate the "
                         "table before loading."
                     )
-            if config.upsert_key:
-                self._managed_validate_replacing_merge_records(
-                    records, self._managed_known_destination_types, config.table
-                )
+            if config.upsert_key and self._managed_batch_is_sparse(
+                records, self._managed_known_destination_types
+            ):
+                if self._managed_table_uses_replacing_merge_tree(client, table_q, config.table):
+                    self._managed_validate_replacing_merge_records(
+                        records, self._managed_known_destination_types, config.table
+                    )
 
             self._managed_reconstruct_encoded_columns(
                 records,
@@ -465,6 +475,33 @@ class ClickHouseDestination:
     ) -> list[dict[str, Any]]:
         """Return the exact values that the managed insert path will send."""
         return self._managed_encode_json_columns(self._managed_filter_columns(records, table))
+
+    @staticmethod
+    def _managed_batch_is_sparse(
+        records: list[dict[str, Any]], destination_columns: dict[str, str]
+    ) -> bool:
+        return any(column not in record for record in records for column in destination_columns)
+
+    def _managed_table_uses_replacing_merge_tree(
+        self, client: Any, table_q: str, table: str
+    ) -> bool:
+        """Inspect the existing table before applying replacement semantics."""
+        if self._managed_is_replacing_merge_tree is None:
+            result = client.query(f"SHOW CREATE TABLE {table_q}")
+            if not result.result_rows:
+                raise RuntimeError(
+                    f"Could not inspect the engine for managed ClickHouse table {table!r}."
+                )
+            statement = str(result.result_rows[0][0])
+            match = re.search(r"\bENGINE\s*=\s*([A-Za-z][A-Za-z0-9_]*)", statement, re.IGNORECASE)
+            if match is None:
+                raise RuntimeError(
+                    f"Could not determine the engine for managed ClickHouse table {table!r}."
+                )
+            self._managed_is_replacing_merge_tree = (
+                match.group(1).casefold().endswith("replacingmergetree")
+            )
+        return self._managed_is_replacing_merge_tree
 
     def _managed_destination_columns(self) -> dict[str, _ClickHouseTableColumn]:
         return {
@@ -1142,6 +1179,7 @@ class ClickHouseDestination:
         self._managed_required_columns = set()
         self._managed_allowed_columns = None
         self._managed_dry_run_created = False
+        self._managed_is_replacing_merge_tree = None
         self._managed_json_columns = set()
         self._managed_decimal_string_columns = set()
 

@@ -137,7 +137,16 @@ def test_managed_clickhouse_create_append_drift_dedup_and_swap() -> None:
 
         with pytest.raises(ValueError, match="new column.*rejected"):
             ClickHouseDestination().load(
-                [{"id": 4, "rejected": "no"}],
+                [
+                    {
+                        "id": 4,
+                        "score": 4.0,
+                        "active": False,
+                        "seen_at": datetime(2026, 1, 4),
+                        "note": "complete",
+                        "rejected": "no",
+                    }
+                ],
                 _config(table, host, port, manage_table=False, on_schema_change="fail"),
                 SyncOptions(),
             )
@@ -207,6 +216,30 @@ def test_managed_clickhouse_rejects_sparse_replacing_merge_batch() -> None:
             destination.load([{"id": 2}], config, SyncOptions())
 
         assert client.query(f"SELECT count() FROM `{table}`").result_rows[0][0] == 1
+    finally:
+        client.close()
+        container.stop()
+
+
+def test_managed_clickhouse_allows_sparse_batch_on_existing_merge_tree() -> None:
+    container, client, host, port = _start_client()
+    try:
+        table = "drt_managed_clickhouse_sparse_merge_tree"
+        client.command(f"DROP TABLE IF EXISTS `{table}`")
+        client.command(
+            f"CREATE TABLE `{table}` (`id` Int64, `value` Nullable(String)) "
+            "ENGINE = MergeTree ORDER BY `id`"
+        )
+        config = _config(table, host, port, manage_table=True)
+        destination = ClickHouseDestination()
+
+        assert destination.load([{"id": 1, "value": "kept"}], config, SyncOptions()).success == 1
+        assert destination.load([{"id": 2}], config, SyncOptions()).success == 1
+
+        assert client.query(f"SELECT id, value FROM `{table}` ORDER BY id").result_rows == [
+            (1, "kept"),
+            (2, None),
+        ]
     finally:
         client.close()
         container.stop()
