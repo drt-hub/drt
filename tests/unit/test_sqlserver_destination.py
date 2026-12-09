@@ -284,6 +284,57 @@ def test_legacy_sqlserver_writable_column_metadata_omits_generated_always_type(
 
 
 @patch.object(SQLServerDestination, "_connect")
+def test_missing_generated_always_type_error_uses_legacy_metadata_query(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.return_value = [("id", "int", 0, 0)]
+
+    def execute(statement: str, params: Any = None) -> None:
+        if statement == SQLServerDestination._generated_always_type_support_query():
+            raise RuntimeError((207, b"Invalid column name 'generated_always_type'."))
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+
+    result = SQLServerDestination().load([{"id": 1}], _config(mode="insert"), SyncOptions())
+
+    assert result.success == 1
+    assert [call.args[0] for call in cur.execute.call_args_list] == [
+        SQLServerDestination._generated_always_type_support_query(),
+        SQLServerDestination._writable_columns_query(include_generated_always_type=False),
+        "INSERT INTO [dbo].[users] ([id]) VALUES (%s)",
+    ]
+    conn.commit.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "probe_error",
+    [
+        PermissionError("SELECT permission was denied"),
+        ConnectionError("connection reset"),
+        RuntimeError((207, b"The permission was denied")),
+    ],
+)
+@patch.object(SQLServerDestination, "_connect")
+def test_unknown_generated_always_type_support_fails_closed(
+    mock_connect: MagicMock, probe_error: Exception
+) -> None:
+    conn, cur = _connection()
+    cur.execute.side_effect = probe_error
+    mock_connect.return_value = conn
+
+    with pytest.raises(ValueError, match="cannot verify writable columns") as exc_info:
+        SQLServerDestination().load([{"id": 1}], _config(mode="insert"), SyncOptions())
+
+    assert exc_info.value.__cause__ is probe_error
+    assert [call.args[0] for call in cur.execute.call_args_list] == [
+        SQLServerDestination._generated_always_type_support_query()
+    ]
+    conn.commit.assert_not_called()
+
+
+@patch.object(SQLServerDestination, "_connect")
 def test_writable_column_metadata_failure_is_fail_closed(mock_connect: MagicMock) -> None:
     conn, cur = _connection()
     cur.fetchall.side_effect = RuntimeError("catalog unavailable")

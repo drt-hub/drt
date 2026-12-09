@@ -306,6 +306,22 @@ class SQLServerDestination(BaseSqlDestination):
             "ORDER BY c.column_id"
         )
 
+    @staticmethod
+    def _is_missing_generated_always_type_error(exc: Exception) -> bool:
+        """Recognize only SQL Server's missing-column error for the legacy fallback."""
+        if len(exc.args) == 1 and isinstance(exc.args[0], tuple):
+            error_details = exc.args[0]
+        else:
+            error_details = exc.args
+        if len(error_details) < 2:
+            return False
+        number, message = error_details[:2]
+        if number != 207:
+            return False
+        if isinstance(message, bytes):
+            message = message.decode(errors="replace")
+        return "invalid column name" in str(message).casefold()
+
     def _validate_writable_columns(
         self,
         cur: Any,
@@ -317,7 +333,19 @@ class SQLServerDestination(BaseSqlDestination):
         try:
             cur.execute(self._generated_always_type_support_query())
             support_row = cur.fetchone()
-            include_generated_always_type = bool(support_row and support_row[0])
+            support_value = support_row[0] if support_row else None
+            if support_value not in (0, 1):
+                raise RuntimeError("SQL Server generated-always support probe was inconclusive")
+            include_generated_always_type = bool(support_value)
+        except Exception as exc:
+            if not self._is_missing_generated_always_type_error(exc):
+                raise ValueError(
+                    f"SQL Server cannot verify writable columns for {self._table_name(config)!r}; "
+                    "refusing to write."
+                ) from exc
+            include_generated_always_type = False
+
+        try:
             cur.execute(
                 self._writable_columns_query(
                     include_generated_always_type=include_generated_always_type
