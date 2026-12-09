@@ -363,15 +363,23 @@ def _normalize_duckdb_rows(
             zip(
                 columns,
                 [
-                    json.loads(value)
-                    if position in json_positions and isinstance(value, str)
-                    else value
+                    _canonicalize_duckdb_json(value) if position in json_positions else value
                     for position, value in enumerate(row)
                 ],
             )
         )
         for row in rows
     ]
+
+
+def _canonicalize_duckdb_json(value: Any) -> Any:
+    """Use one comparable shape for DuckDB JSON text and parsed JSON values."""
+    if not isinstance(value, str):
+        return value
+    try:
+        return json.loads(value)
+    except json.JSONDecodeError:
+        return value
 
 
 # ---------------------------------------------------------------------------

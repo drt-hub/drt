@@ -14,8 +14,8 @@ sync is reported unavailable whatever the destination.
 Status values:
 
 ``available``
-    The destination can be read back, so every sync mode (append, upsert/merge,
-    mirror, replace) can be planned with a true create/update/delete change set.
+    The destination can be read back, so every sync mode it implements can be
+    planned with a true create/update/delete change set.
 ``partial``
     Only some write shapes can be planned (an append-only ``mode: insert``, whose
     write is known exactly without reading the target).
@@ -78,8 +78,9 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     "databricks": _SQL_READ,
     "duckdb": PlanCoverage(
         "available",
-        "Read-only keyed target rows are available for DuckDB's local insert/merge "
-        "destination shapes.",
+        "Read-only keyed target rows make plans available for DuckDB's supported "
+        "destination modes (`insert` and `merge`) and sync modes (`full`, "
+        "`incremental`, and `upsert`); `replace` and `mirror` are not implemented yet.",
     ),
     "clickhouse": _SQL_READ,
     "bigquery": PlanCoverage(

@@ -12,8 +12,10 @@ import drt.connectors  # noqa: F401 — registers the built-in destinations
 from drt.config.models import SyncOptions
 from drt.connectors import registry
 from drt.destinations import query
+from drt.destinations.duckdb import DuckDBDestination
 from drt.engine.diff import _is_append_only
 from drt.engine.plan_coverage import PLAN_COVERAGE, PLAN_STATUSES, plan_coverage
+from drt.engine.sync import _check_mode_supported
 
 
 def _is_builtin(destination_type: str) -> bool:
@@ -111,6 +113,18 @@ def test_anything_short_of_available_says_why(destination_type: str) -> None:
 def test_an_undeclared_type_has_no_declaration_rather_than_a_wrong_one() -> None:
     assert plan_coverage("some_third_party_destination") is None
     assert plan_coverage("postgres") is PLAN_COVERAGE["postgres"]
+
+
+@pytest.mark.parametrize("mode", ["replace", "mirror"])
+def test_duckdb_coverage_matches_unsupported_advanced_mode(mode: str) -> None:
+    coverage = PLAN_COVERAGE["duckdb"]
+    assert coverage.status == "available"
+    assert "`insert` and `merge`" in coverage.reason
+    assert "`full`, `incremental`, and `upsert`" in coverage.reason
+    assert "`replace` and `mirror` are not implemented yet" in coverage.reason
+
+    with pytest.raises(ValueError, match=rf"sync\.mode: {mode} is not supported"):
+        _check_mode_supported(mode, DuckDBDestination())
 
 
 def test_the_generated_coverage_page_is_current() -> None:

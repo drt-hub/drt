@@ -663,7 +663,7 @@ def test_compute_diff_compares_duckdb_json_structurally(tmp_path: Path) -> None:
         [
             {
                 "id": 1,
-                "profile": {"a": 1, "b": 2},
+                "profile": '{"a": 1, "b": 2}',
                 "tags": ["one", "two"],
                 "raw": '{"b": 2, "a": 1}',
             }
@@ -675,7 +675,7 @@ def test_compute_diff_compares_duckdb_json_structurally(tmp_path: Path) -> None:
         [
             {
                 "id": 1,
-                "profile": {"a": 1, "b": 3},
+                "profile": '{"a": 1, "b": 3}',
                 "tags": ["one", "two"],
                 "raw": '{"b": 2, "a": 1}',
             }
@@ -695,7 +695,7 @@ def test_compute_diff_compares_duckdb_json_structurally(tmp_path: Path) -> None:
             },
             {
                 "id": 1,
-                "profile": {"a": 1, "b": 3},
+                "profile": '{"a": 1, "b": 3}',
                 "tags": ["one", "two"],
                 "raw": '{"b": 2, "a": 1}',
             },

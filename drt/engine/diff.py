@@ -22,11 +22,13 @@ from typing import Any
 from drt.config.models import (
     ClickHouseDestinationConfig,
     DestinationConfig,
+    DuckDBDestinationConfig,
     PostgresDestinationConfig,
     SyncOptions,
 )
 from drt.destinations._mirror_state import decode_key, diff_keys
 from drt.destinations.query import (
+    _canonicalize_duckdb_json,
     fetch_all_keys,
     fetch_rows,
     fetch_rows_by_keys,
@@ -183,6 +185,20 @@ def _writes_full_row(config: DestinationConfig, sync_options: SyncOptions) -> bo
     """
     del config
     return sync_options.mode == "replace"
+
+
+def _changed_fields_for_config(
+    config: DestinationConfig,
+    old: dict[str, Any],
+    new: dict[str, Any],
+    *,
+    include_removed: bool = False,
+) -> dict[str, tuple[Any, Any]]:
+    """Compare rows using the destination's value representation."""
+    if isinstance(config, DuckDBDestinationConfig):
+        old = {column: _canonicalize_duckdb_json(value) for column, value in old.items()}
+        new = {column: _canonicalize_duckdb_json(value) for column, value in new.items()}
+    return DiffResult.changed_fields(old, new, include_removed=include_removed)
 
 
 def _full_scan_relation(config: DestinationConfig, table: str) -> str:
@@ -645,7 +661,9 @@ def compute_diff(
             if track_writes:
                 dest_by_key[key] = record  # a later duplicate sees the inserted row
             continue
-        changed = DiffResult.changed_fields(existing, record, include_removed=writes_full_row)
+        changed = _changed_fields_for_config(
+            config, existing, record, include_removed=writes_full_row
+        )
         if not changed:
             continue  # row matches destination exactly — no entry
         if writes_full_row:
@@ -663,7 +681,7 @@ def compute_diff(
         if kept:
             kept_values += len(kept)
             record = {**record, **{column: existing.get(column) for column in kept}}
-            if not DiffResult.changed_fields(existing, record):
+            if not _changed_fields_for_config(config, existing, record):
                 continue  # every difference was a kept value: nothing is written
         updated.append((existing, record))
         if track_writes:

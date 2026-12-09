@@ -10,7 +10,7 @@
 |---|---|
 | `clickhouse` | True keyed target diff. |
 | `databricks` | True keyed target diff. |
-| `duckdb` | Read-only keyed target rows are available for DuckDB's local insert/merge destination shapes. |
+| `duckdb` | Read-only keyed target rows make plans available for DuckDB's supported destination modes (`insert` and `merge`) and sync modes (`full`, `incremental`, and `upsert`); `replace` and `mirror` are not implemented yet. |
 | `mysql` | Managed-table CREATE/ALTER statements are previewed without execution. |
 | `postgres` | Managed-table CREATE/ALTER statements are previewed without execution. |
 | `snowflake` | True keyed target diff. |
