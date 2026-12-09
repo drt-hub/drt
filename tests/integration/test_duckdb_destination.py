@@ -756,7 +756,7 @@ def test_compute_diff_compares_duckdb_json_scalars_as_values(tmp_path: Path) -> 
     assert equal.updated == []
     assert changed.updated == [
         (
-            {"id": 1, "number_value": 1, "bool_value": True, "string_value": "x"},
+            {"id": 1, "number_value": "1", "bool_value": "true", "string_value": '"x"'},
             {"id": 1, "number_value": "2", "bool_value": "true", "string_value": '"x"'},
         )
     ]
@@ -798,11 +798,51 @@ def test_compute_diff_resolves_duckdb_upsert_key_case_insensitively(tmp_path: Pa
     assert diff.replaced == []
 
 
-def test_compute_diff_rejects_json_object_upsert_key(tmp_path: Path) -> None:
-    config = _config(tmp_path / "json-key.duckdb", table="users", mode="merge", key=["id"])
+def test_compute_diff_rejects_ambiguous_case_insensitive_key(tmp_path: Path) -> None:
+    path = tmp_path / "ambiguous-key-diff.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    config = _config(path, table="users", mode="merge", key=["id"])
 
-    with pytest.raises(ValueError, match="JSON object/array values.*upsert_key"):
-        compute_diff([{"id": {"tenant": "acme"}, "name": "Alice"}], config, _options())
+    with pytest.raises(ValueError, match="ambiguous.*case-insensitive"):
+        compute_diff([{"id": 1, "ID": 1, "name": "Ada"}], config, _options())
+
+
+def test_compute_diff_json_comparison_falls_back_for_unserializable_values(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "json-fallback-diff.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, payload JSON); "
+        "INSERT INTO users VALUES (1, '{\"a\": 1}')",
+    )
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    diff = compute_diff([{"id": 1, "payload": object()}], config, _options())
+
+    assert len(diff.updated) == 1
+
+
+def test_compute_diff_rejects_json_object_upsert_key(tmp_path: Path) -> None:
+    path = tmp_path / "json-key.duckdb"
+    _seed(path, "CREATE TABLE users (id JSON UNIQUE, name VARCHAR)")
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    with pytest.raises(ValueError, match="JSON-typed columns.*upsert_key"):
+        compute_diff([{"id": "1", "name": "Alice"}], config, _options())
+
+
+def test_merge_rejects_json_typed_upsert_key_at_validation(tmp_path: Path) -> None:
+    path = tmp_path / "json-key-load.duckdb"
+    _seed(path, "CREATE TABLE users (id JSON UNIQUE, name VARCHAR)")
+    config = _config(path, table="users", mode="merge", key=["id"])
+    destination = DuckDBDestination()
+
+    try:
+        with pytest.raises(ValueError, match="JSON-typed columns.*upsert_key"):
+            destination.load([{"id": "1", "name": "Alice"}], config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
 
 
 def test_read_back_does_not_create_a_missing_database(tmp_path: Path) -> None:

@@ -64,6 +64,53 @@ def execute_test_query(config: DestinationConfig, query: str) -> int:
     return dest.execute_test_query(config, query)
 
 
+def validate_read_back_keys(config: DestinationConfig, key_cols: list[str]) -> list[str]:
+    """Validate and resolve columns used to read destination keys.
+
+    DuckDB's JSON values are deliberately not supported as diff keys: their
+    Python representation is not a stable key contract, and binding them in
+    a keyed read is needlessly dialect-specific.  Return the catalog spelling
+    so callers can use the same resolved names for the read.
+    """
+    if not isinstance(config, DuckDBDestinationConfig):
+        return key_cols
+
+    from drt.destinations.duckdb import DuckDBDestination
+
+    conn = DuckDBDestination._connect_read_only(config)
+    try:
+        result = conn.execute(f"SELECT * FROM {get_table_name(config)} LIMIT 0")
+        description = result.description
+        columns = [str(item[0]) for item in description]
+        resolved: list[str] = []
+        for key in key_cols:
+            if key in columns:
+                actual = key
+            else:
+                matches = [column for column in columns if column.lower() == key.lower()]
+                if len(matches) > 1:
+                    raise ValueError(
+                        f"DuckDB destination read-back key column {key!r} is ambiguous; "
+                        f"it matches catalog columns {matches!r}. Use the exact column name."
+                    )
+                if not matches:
+                    raise ValueError(
+                        f"DuckDB destination read-back key column {key!r} is not present "
+                        "in the target table."
+                    )
+                actual = matches[0]
+            position = columns.index(actual)
+            if len(description[position]) > 1 and str(description[position][1]).upper() == "JSON":
+                raise ValueError(
+                    f"DuckDB destination read-back key column {actual!r} has JSON type; "
+                    "JSON-typed columns cannot be used as upsert_key or read-back keys."
+                )
+            resolved.append(actual)
+        return resolved
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------------------
 # fetch_failing_rows — capped row sample for `drt test --store-failures` (#779)
 # ---------------------------------------------------------------------------
@@ -208,7 +255,13 @@ def _reconcile_column_case(metadata_names: list[str], field_hint: list[str] | No
     onto ``field_hint``'s casing wherever a case-insensitive match exists,
     falling back to lowercase for the rest (the common, non-hinted case)."""
     hint_by_lower = {c.lower(): c for c in field_hint} if field_hint else {}
-    return [hint_by_lower.get(name.lower(), name.lower()) for name in metadata_names]
+    resolved = [hint_by_lower.get(name.lower(), name.lower()) for name in metadata_names]
+    collisions = sorted({name for name in resolved if resolved.count(name) > 1})
+    if collisions:
+        raise ValueError(
+            f"destination columns are ambiguous after case-insensitive matching: {collisions}"
+        )
+    return resolved
 
 
 def _fetch_rows_postgres(
@@ -338,22 +391,6 @@ class _DuckDBRows(list[dict[str, Any]]):
         self.json_columns = json_columns
 
 
-class _DuckDBJsonNull:
-    """Marker for JSON null, which is distinct from SQL NULL."""
-
-    def __repr__(self) -> str:
-        return "<JSON null>"
-
-    def __eq__(self, other: object) -> bool:
-        return isinstance(other, _DuckDBJsonNull)
-
-    def __hash__(self) -> int:
-        return hash(_DuckDBJsonNull)
-
-
-_DUCKDB_JSON_NULL = _DuckDBJsonNull()
-
-
 def _fetch_rows_duckdb(
     config: DuckDBDestinationConfig,
     query: str,
@@ -361,13 +398,13 @@ def _fetch_rows_duckdb(
     field_hint: list[str] | None = None,
 ) -> list[dict[str, Any]]:
     """DuckDB leg — read target rows through an existing read-only file handle."""
-    del field_hint
     from drt.destinations.duckdb import DuckDBDestination
 
     conn = DuckDBDestination._connect_read_only(config)
     try:
         result = conn.execute(query)
-        cols = columns or [str(description[0]) for description in result.description]
+        metadata_columns = [str(description[0]) for description in result.description]
+        cols = columns or _reconcile_column_case(metadata_columns, field_hint)
         return _normalize_duckdb_rows(result.fetchall(), cols, result.description)
     finally:
         conn.close()
@@ -388,7 +425,7 @@ def _normalize_duckdb_rows(
                 zip(
                     columns,
                     [
-                        _canonicalize_duckdb_json(value) if position in json_positions else value
+                        _decode_duckdb_json(value) if position in json_positions else value
                         for position, value in enumerate(row)
                     ],
                 )
@@ -399,15 +436,15 @@ def _normalize_duckdb_rows(
     )
 
 
-def _canonicalize_duckdb_json(value: Any) -> Any:
-    """Use one comparable shape for DuckDB JSON text and parsed JSON values."""
+def _decode_duckdb_json(value: Any) -> Any:
+    """Decode native DuckDB JSON for the existing read-back row contract."""
     if not isinstance(value, str):
         return value
     try:
         parsed = json.loads(value)
+        return parsed if isinstance(parsed, (dict, list)) else value
     except json.JSONDecodeError:
         return value
-    return _DUCKDB_JSON_NULL if parsed is None else parsed
 
 
 # ---------------------------------------------------------------------------

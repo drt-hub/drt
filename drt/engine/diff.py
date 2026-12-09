@@ -16,6 +16,7 @@ Out of scope (tracked separately):
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -28,13 +29,13 @@ from drt.config.models import (
 )
 from drt.destinations._mirror_state import decode_key, diff_keys
 from drt.destinations.query import (
-    _canonicalize_duckdb_json,
     fetch_all_keys,
     fetch_rows,
     fetch_rows_by_keys,
     fetch_tracked_state,
     get_table_name,
     is_queryable,
+    validate_read_back_keys,
 )
 
 
@@ -58,6 +59,16 @@ class _ResetToDestinationDefault:
 
 
 RESET_TO_DESTINATION_DEFAULT = _ResetToDestinationDefault()
+
+
+class _SqlNull:
+    def __repr__(self) -> str:
+        return "SQL NULL"
+
+    __str__ = __repr__
+
+
+SQL_NULL = _SqlNull()
 
 
 @dataclass
@@ -187,34 +198,59 @@ def _writes_full_row(config: DestinationConfig, sync_options: SyncOptions) -> bo
     return sync_options.mode == "replace"
 
 
-def _row_value(row: dict[str, Any], column: str, *, case_insensitive: bool) -> Any:
-    """Read a row field using the destination's identifier matching rules."""
-    if column in row or not case_insensitive:
-        return row.get(column)
-    matches = [name for name in row if name.lower() == column.lower()]
-    return row[matches[0]] if len(matches) == 1 else row.get(column)
-
-
-def _reconcile_row_case(
-    old: dict[str, Any], new: dict[str, Any], *, case_insensitive: bool
-) -> dict[str, Any]:
-    """Align destination fields with source casing for value comparison."""
+def _resolve_key_columns(
+    row: dict[str, Any], key_columns: list[str], *, case_insensitive: bool
+) -> list[str]:
+    """Resolve a row's key names once and reject case-folding collisions."""
     if not case_insensitive:
-        return old
+        return key_columns
+    resolved: list[str] = []
+    for key in key_columns:
+        matches = [name for name in row if name.lower() == key.lower()]
+        if len(matches) > 1:
+            raise ValueError(
+                f"destination.upsert_key column {key!r} is ambiguous after "
+                "case-insensitive matching in row columns "
+                f"{matches!r}; use one casing only."
+            )
+        resolved.append(matches[0] if matches else key)
+    return resolved
 
-    reconciled: dict[str, Any] = {}
+
+def _canonical_json_value(value: Any) -> str | _SqlNull:
+    """Return one comparison form for a non-key JSON column."""
+    if value is None:
+        return SQL_NULL
+    try:
+        if isinstance(value, (dict, list)):
+            parsed = value
+        elif isinstance(value, str):
+            parsed = json.loads(value)
+        else:
+            return str(value)
+        return json.dumps(parsed, sort_keys=True, separators=(",", ":"))
+    except Exception:  # noqa: BLE001 - malformed JSON must not break a diff
+        try:
+            return str(value)
+        except Exception:  # noqa: BLE001 - comparison remains best-effort
+            return "<unprintable>"
+
+
+def _align_case_insensitive(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    """Align destination field names with source names for comparison."""
+    aligned: dict[str, Any] = {}
     used: set[str] = set()
     for column in new:
-        if column in old:
-            reconciled[column] = old[column]
-            used.add(column)
-            continue
-        matches = [name for name in old if name not in used and name.lower() == column.lower()]
-        if len(matches) == 1:
-            reconciled[column] = old[matches[0]]
+        matches = [name for name in old if name.lower() == column.lower()]
+        if len(matches) > 1:
+            raise ValueError(
+                f"destination columns are ambiguous after case-insensitive matching: {matches}"
+            )
+        if matches:
+            aligned[column] = old[matches[0]]
             used.add(matches[0])
-    reconciled.update({column: value for column, value in old.items() if column not in used})
-    return reconciled
+    aligned.update({column: value for column, value in old.items() if column not in used})
+    return aligned
 
 
 def _changed_fields_for_config(
@@ -227,17 +263,14 @@ def _changed_fields_for_config(
 ) -> dict[str, tuple[Any, Any]]:
     """Compare rows using the destination's value representation."""
     if isinstance(config, DuckDBDestinationConfig):
-        old = _reconcile_row_case(old, new, case_insensitive=True)
-        # The query helper has already canonicalized native JSON columns using
-        # the type from DuckDB's result description. VARCHAR values that happen
-        # to contain JSON remain ordinary strings.
+        old = _align_case_insensitive(old, new)
         json_columns = set(json_columns or ())
         old = {
-            column: _canonicalize_duckdb_json(value) if column in json_columns else value
+            column: _canonical_json_value(value) if column in json_columns else value
             for column, value in old.items()
         }
         new = {
-            column: _canonicalize_duckdb_json(value) if column in json_columns else value
+            column: _canonical_json_value(value) if column in json_columns else value
             for column, value in new.items()
         }
     return DiffResult.changed_fields(old, new, include_removed=include_removed)
@@ -273,23 +306,6 @@ def _is_tracked_mirror(sync_options: SyncOptions) -> bool:
         and sync_options.mirror is not None
         and sync_options.mirror.strategy == "tracked"
     )
-
-
-def _reject_json_upsert_keys(records: list[dict[str, Any]], upsert_key: list[str]) -> None:
-    """Reject object/array key values before they reach Python key containers."""
-    json_keys = sorted(
-        {
-            column
-            for record in records
-            for column in upsert_key
-            if isinstance(record.get(column), (dict, list))
-        }
-    )
-    if json_keys:
-        raise ValueError(
-            "JSON object/array values are not supported in destination.upsert_key "
-            f"column(s) {json_keys}; use scalar key values instead."
-        )
 
 
 def _is_destination_mirror(sync_options: SyncOptions) -> bool:
@@ -471,10 +487,24 @@ def _append_only_diff(
     writes additionally need their independent DELETE preview, but that key
     read must not turn the appended source rows into matches.
     """
-    if upsert_key:
-        _reject_json_upsert_keys(records, upsert_key)
+    from drt.connectors import get_destination
+
+    case_insensitive = bool(getattr(get_destination(config), "identifiers_case_insensitive", False))
+    if upsert_key and isinstance(config, DuckDBDestinationConfig):
+        upsert_key = validate_read_back_keys(config, upsert_key)
+    source_key_columns = (
+        [
+            _resolve_key_columns(record, upsert_key, case_insensitive=case_insensitive)
+            for record in records
+        ]
+        if upsert_key
+        else []
+    )
     source_keys = (
-        {tuple(record.get(column) for column in upsert_key) for record in records}
+        {
+            tuple(record.get(column) for column in key_columns)
+            for record, key_columns in zip(records, source_key_columns)
+        }
         if upsert_key
         else set()
     )
@@ -606,8 +636,6 @@ def compute_diff(
             ),
         )
 
-    _reject_json_upsert_keys(records, upsert_key)
-
     # Identifier folding is a destination behavior, not a config-model
     # behavior. Resolve the same registered implementation the engine writes
     # through so override validation and application cannot diverge from the
@@ -616,6 +644,18 @@ def compute_diff(
     from drt.connectors import get_destination
 
     case_insensitive = bool(getattr(get_destination(config), "identifiers_case_insensitive", False))
+    try:
+        upsert_key = validate_read_back_keys(config, upsert_key)
+    except ValueError:
+        raise
+    except Exception:
+        # The actual read below preserves the existing unsupported-diff
+        # fallback for unavailable databases/tables.
+        pass
+    source_key_columns = [
+        _resolve_key_columns(record, upsert_key, case_insensitive=case_insensitive)
+        for record in records
+    ]
     unseen = sync_options.unseen_write_policy_overrides(
         {c for r in records for c in r}, case_insensitive=case_insensitive
     )
@@ -641,10 +681,8 @@ def compute_diff(
     # whole table (deleted = dest rows whose key is NOT in the source), which a
     # keyed fetch can never see — so that path keeps the full ``SELECT *`` scan.
     source_keys: set[tuple[Any, ...]] = set()
-    for record in records:
-        source_keys.add(
-            tuple(_row_value(record, c, case_insensitive=case_insensitive) for c in upsert_key)
-        )
+    for record, key_columns in zip(records, source_key_columns):
+        source_keys.add(tuple(record.get(column) for column in key_columns))
 
     # keyed fetch is sound only when ``deleted`` is not the source-key
     # complement (mode != "replace") and there are records to key on (we read
@@ -703,10 +741,12 @@ def compute_diff(
         )
 
     # Build dest lookup keyed on upsert_key tuple
-    _reject_json_upsert_keys(dest_rows, upsert_key)
     dest_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
+    dest_key_values: list[tuple[Any, ...]] = []
     for row in dest_rows:
-        key = tuple(_row_value(row, c, case_insensitive=case_insensitive) for c in upsert_key)
+        key_columns = _resolve_key_columns(row, upsert_key, case_insensitive=case_insensitive)
+        key = tuple(row.get(column) for column in key_columns)
+        dest_key_values.append(key)
         dest_by_key[key] = row
 
     added: list[dict[str, Any]] = []
@@ -720,8 +760,8 @@ def compute_diff(
     # first row fills an empty column and the next row finds it taken. Track the destination
     # as the writes would leave it so the diff (and the plan hashes) match the real run.
     track_writes = sync_options.uses_fill_empty and not writes_full_row
-    for record in records:
-        key = tuple(_row_value(record, c, case_insensitive=case_insensitive) for c in upsert_key)
+    for record, key_columns in zip(records, source_key_columns):
+        key = tuple(record.get(column) for column in key_columns)
         existing = dest_by_key.get(key)
         if existing is None:
             added.append(record)
@@ -778,12 +818,7 @@ def compute_diff(
         # Physical rows, not distinct keys: replace removes every destination row
         # whose key the source lacks, including duplicates of one key, and a
         # delete guard must not undercount a table without a unique key.
-        deleted = [
-            row
-            for row in dest_rows
-            if tuple(_row_value(row, c, case_insensitive=case_insensitive) for c in upsert_key)
-            not in source_keys
-        ]
+        deleted = [row for row, key in zip(dest_rows, dest_key_values) if key not in source_keys]
         delete_reason = "replace"
         delete_baseline = len(dest_rows)
     # ``and records`` on both mirror legs: ``_finalize_mirror`` returns early

@@ -203,6 +203,7 @@ class DuckDBDestination:
                 "are not implemented in this slice, so create the table first."
             )
         columns = [str(name) for name, _type in info]
+        types = {str(name): str(column_type).upper() for name, column_type in info}
 
         schema, table = _table_parts(config.table)
         self._execute(
@@ -224,6 +225,11 @@ class DuckDBDestination:
         key_columns: list[str] = []
         for key in config.upsert_key or []:
             actual = self._resolve_catalog_column(key, columns, context="upsert_key")
+            if types[actual] == "JSON":
+                raise ValueError(
+                    f"DuckDB destination upsert_key column {actual!r} has JSON type; "
+                    "JSON-typed columns cannot be used as upsert_key or read-back keys."
+                )
             key_columns.append(actual)
         if len(set(key_columns)) != len(key_columns):
             raise ValueError(

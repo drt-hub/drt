@@ -190,6 +190,20 @@ def _deleting_diff(delete_reason: str | None) -> Any:
     )
 
 
+def test_print_diff_table_renders_sql_null_literally() -> None:
+    from drt.engine import diff as diff_mod
+
+    diff = diff_mod.DiffResult(
+        updated=[({"id": 1, "payload": None}, {"id": 1, "payload": "null"})],
+        total_source_rows=1,
+        total_destination_rows=1,
+        supported=True,
+    )
+
+    out = _rendered(diff)
+    assert "payload: SQL NULL → null" in out
+
+
 def test_print_diff_table_labels_append_only_rows_as_inserts() -> None:
     """A duplicate append key is still shown as a new physical INSERT."""
     from drt.cli.output import diff_to_dict
