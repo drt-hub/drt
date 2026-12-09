@@ -120,8 +120,13 @@ keyed-write retries.
 
 Assume the first request may have succeeded. Inspect the destination using safe
 business context, timestamps, recipients, or the configured natural key. Remove
-or merge duplicates if necessary, then decide whether to replay the DLQ row. Do
-not automatically call `drt retry` merely because drt did not receive success.
+or merge duplicates if necessary before taking any further action.
+
+Both `drt retry` and MCP `drt_retry` leave delivery-unknown rows queued and
+report how many were skipped; they do not blindly replay them. The
+`destination.retry_creates` setting controls ambiguous retries during the
+original sync, not this DLQ safety decision. Do not automatically replay a
+delivery-unknown row merely because drt did not receive success.
 
 The optional warehouse idempotency ledger is useful across later runs and DLQ
 replays, but it cannot settle this immediate ambiguity: drt marks the ledger only

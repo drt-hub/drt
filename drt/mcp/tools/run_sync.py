@@ -20,6 +20,26 @@ if TYPE_CHECKING:
 from drt.mcp.tools._retry_safety import row_error_to_dict
 
 
+def _error_summary(
+    row_errors: list[Any],
+    sync_error_count: int = 0,
+    execution_category: str | None = None,
+) -> dict[str, Any]:
+    """Return MCP-safe error counts without carrying exception/row text."""
+    categories: dict[str, int] = {}
+    for error in row_errors:
+        category = row_error_to_dict(error)["category"]
+        categories[category] = categories.get(category, 0) + 1
+    if sync_error_count:
+        categories["sync_error"] = sync_error_count
+    if execution_category is not None:
+        categories[execution_category] = categories.get(execution_category, 0) + 1
+    return {
+        "error_count": sum(categories.values()),
+        "error_categories": categories,
+    }
+
+
 def run_sync(
     ctx: McpContext,
     sync_name: str,
@@ -208,17 +228,26 @@ def run_sync(
         from drt.engine.sync import backfill_failure_metadata
 
         failure_metadata = backfill_failure_metadata(exc)
-        if not isinstance(exc, GuardTripped) and failure_metadata is None:
-            raise
         failure_response: dict[str, Any] = {
             "sync_name": sync_name,
             "dry_run": dry_run,
             "success": 0,
             "failed": 1,
-            "errors": [str(exc)],
             "retry_creates": bool(getattr(sync.destination, "retry_creates", False)),
             "delivery_unknown_count": 0,
         }
+        failure_response.update(
+            _error_summary(
+                [],
+                execution_category=(
+                    "guard_error"
+                    if isinstance(exc, GuardTripped)
+                    else "backfill_error"
+                    if failure_metadata is not None
+                    else "execution_error"
+                ),
+            )
+        )
         if isinstance(exc, GuardTripped):
             failure_response["guards"] = guards_outcome_of(exc)
         if failure_metadata is not None:
@@ -235,12 +264,12 @@ def run_sync(
         "rows_synced": result.success,
         "rows_skipped": result.skipped,
         "rows_skipped_no_match": result.skipped_no_match,
-        "errors": result.errors[:10],  # cap at 10 to avoid huge payloads
         "row_errors": row_error_details[:100],
         "row_errors_truncated": len(result.row_errors) > 100,
         "delivery_unknown_count": sum(detail["delivery_unknown"] for detail in row_error_details),
         "retry_creates": bool(getattr(sync.destination, "retry_creates", False)),
     }
+    response.update(_error_summary(result.row_errors, sync_error_count=len(result.errors)))
     if result.ddl:
         response["ddl"] = result.ddl
     if getattr(result, "limit_applied", None) is not None:
@@ -268,7 +297,12 @@ def run_sync(
     if force_guards:
         response["approved_by"] = approver
     diff_value = getattr(result, "diff", None)
-    if compute_diff and diff_value is not None:
+    if (
+        compute_diff
+        and diff_value is not None
+        and response["error_count"] == 0
+        and result.failed == 0
+    ):
         from drt.cli.output import diff_to_dict
 
         response["diff"] = diff_to_dict(diff_value)

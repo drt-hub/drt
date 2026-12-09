@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
@@ -69,16 +70,71 @@ def test_get_status_uses_dlq_count_capability_without_reading_records(
     ctx = SimpleNamespace(
         project_dir=None,
         load_project_for_state=lambda: SimpleNamespace(),
-        load_syncs=lambda: [
-            SimpleNamespace(
-                name="customers",
-                destination=SimpleNamespace(retry_creates=False),
-                sync=SimpleNamespace(dlq=SimpleNamespace(enabled=True)),
-            )
-        ],
+        load_syncs_safe=lambda: SimpleNamespace(
+            syncs=[
+                SimpleNamespace(
+                    name="customers",
+                    destination=SimpleNamespace(retry_creates=False),
+                    sync=SimpleNamespace(dlq=SimpleNamespace(enabled=True)),
+                )
+            ],
+            errors={"broken": ["invalid configuration"]},
+        ),
     )
 
     result = get_status(ctx)
 
     assert result["customers"]["delivery_unknown_count"] == 7
     assert calls == ["customers"]
+
+
+def test_get_status_skips_retry_details_for_malformed_sync(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from drt.mcp._context import McpContext
+
+    (tmp_path / "drt_project.yml").write_text("name: test\nprofile: default\n")
+    syncs_dir = tmp_path / "syncs"
+    syncs_dir.mkdir()
+    (syncs_dir / "customers.yml").write_text(
+        "name: customers\n"
+        "model: SELECT 1\n"
+        "destination:\n"
+        "  type: rest_api\n"
+        "  url: https://example.com/hook\n"
+    )
+    (syncs_dir / "broken.yml").write_text("name: broken\ndestination: [\n")
+
+    class States:
+        def get_all(self) -> dict[str, Any]:
+            return {
+                "customers": SimpleNamespace(
+                    last_run_at=None,
+                    records_synced=2,
+                    status="success",
+                    last_cursor_value=None,
+                    error=None,
+                ),
+                "broken": SimpleNamespace(
+                    last_run_at=None,
+                    records_synced=0,
+                    status="failed",
+                    last_cursor_value=None,
+                    error="configuration failed",
+                ),
+            }
+
+    bundle = SimpleNamespace(
+        state=States(),
+        dlq=SimpleNamespace(),
+        history=SimpleNamespace(),
+    )
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", lambda project, path: bundle)
+
+    ctx = McpContext(tmp_path)
+
+    result = get_status(ctx)
+
+    assert result["customers"]["retry_creates"] is False
+    assert "retry_creates" not in result["broken"]

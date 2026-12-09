@@ -26,7 +26,10 @@ def get_status(
         return {"error": "allow_empty only applies together with check=True."}
 
     bundle = build_state_bundle(ctx.load_project_for_state(), ctx.project_dir)
-    sync_configs = {sync.name: sync for sync in ctx.load_syncs()}
+    # Status is still useful when one unrelated sync is malformed. The safe
+    # loader keeps valid configs available and lets us omit only the details
+    # that require parsing the invalid sync.
+    sync_configs = {sync.name: sync for sync in ctx.load_syncs_safe().syncs}
 
     def state_payload(name: str, state: Any) -> dict[str, Any]:
         sync = sync_configs.get(name)
@@ -57,7 +60,7 @@ def get_status(
         from drt.engine.freshness import evaluate_freshness, has_failure
         from drt.state._integrity import collect_unreadable as collect_unreadable_evidence
 
-        syncs = ctx.load_syncs()
+        syncs = ctx.load_syncs_safe().syncs
         if sync_name:
             syncs = [s for s in syncs if s.name == sync_name]
             if not syncs:

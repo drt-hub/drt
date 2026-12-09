@@ -218,11 +218,11 @@ def create_server(project_dir: Path | None = None) -> Any:
 
         Returns:
             Result summary with row counts, structured ``row_errors`` (without
-            record previews), ``delivery_unknown_count``, the configured
-            ``retry_creates`` policy, and (when ``compute_diff=True``) a
-            ``diff`` field with the structured preview. A delivery-unknown row
-            may already have been accepted by the destination; search the
-            destination before replaying its DLQ row.
+            record previews), error categories/counts,
+            ``delivery_unknown_count``, the configured ``retry_creates`` policy,
+            and (when ``compute_diff=True``) a ``diff`` field with the structured
+            preview. A delivery-unknown row may already have been accepted by
+            the destination; search the destination before replaying its DLQ row.
         """
         return _run_sync(
             ctx,
@@ -656,11 +656,12 @@ def create_server(project_dir: Path | None = None) -> Any:
         dry_run: bool = False,
         clear: bool = False,
     ) -> dict[str, Any]:
-        """Replay records from a sync's Dead Letter Queue (mirrors ``drt retry``).
+        """Replay retryable records from a sync's Dead Letter Queue (mirrors ``drt retry``).
 
         Re-sends queued records (stored post-mapping, so they replay verbatim),
-        drops the ones that now succeed, and writes the rest back with a bumped
-        attempt count.
+        except delivery-unknown rows, which stay queued for destination
+        inspection. Drops records that now succeed and writes other failures
+        back with a bumped attempt count.
 
         Args:
             sync_name: Sync whose DLQ to replay.
@@ -672,10 +673,10 @@ def create_server(project_dir: Path | None = None) -> Any:
             A summary with ``status``
             ("empty" | "cleared" | "dry_run" | "ok" | "failed") and, for a
             real run, ``succeeded`` / ``still_failing`` / ``remaining_depth``
-            counts, ``delivery_unknown`` failures, and the configured
-            ``retry_creates`` policy. A failed staged finalize also includes
-            ``error``. Delivery-unknown rows must be checked in the destination
-            before another replay; this tool does not search the destination.
+            counts, ``skipped_delivery_unknown`` / ``delivery_unknown`` counts,
+            and the configured ``retry_creates`` policy. A failed staged finalize
+            also includes ``error``. Delivery-unknown rows stay queued until
+            checked in the destination; this tool does not search or replay them.
         """
         return _retry(ctx, sync_name, limit=limit, dry_run=dry_run, clear=clear)
 
