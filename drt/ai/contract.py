@@ -156,7 +156,7 @@ def ensure_ai_execution_allowed(
 
 
 def redact_prompt_preview(prompt: str, *, max_chars: int = 500) -> str:
-    """Return a bounded, explicitly requested local diagnostic preview."""
+    """Return a bounded, redacted, explicitly requested local preview."""
     preview = redact_error_text(prompt)
     return preview if len(preview) <= max_chars else preview[: max_chars - 1] + "…"
 

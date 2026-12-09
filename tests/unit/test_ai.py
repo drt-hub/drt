@@ -16,6 +16,7 @@ from drt.ai import (
     FakeAiClient,
     ensure_ai_execution_allowed,
     get_ai_client,
+    redact_prompt_preview,
 )
 from drt.cli.output import print_dry_run_summary
 from drt.config.credentials import BigQueryProfile
@@ -182,6 +183,15 @@ def test_dry_run_masks_before_prompt_rendering_and_never_generates(tmp_path: Pat
     assert result.ai_prompt_previews == ["Ada|[REDACTED]"]
     assert client.generated == 0
     assert client.requests[0].prompt == "Ada|[REDACTED]"
+
+
+def test_ai_prompt_preview_redacts_token_looking_values() -> None:
+    token = "sk-test-token-1234567890123456"
+
+    preview = redact_prompt_preview(f"classify {token}")
+
+    assert token not in preview
+    assert "« redacted »" in preview
 
 
 def test_ai_preflight_reextracts_generator_for_dry_run_results(tmp_path: Path) -> None:

@@ -106,7 +106,7 @@ def test_verbose_ai_prompt_preview_is_console_only(project: Path) -> None:
                 "sync": {
                     "ai": {
                         "model": "claude-sonnet-test",
-                        "prompt": "SECRET_PROMPT {{ row.id }}",
+                        "prompt": "sk-test-token-1234567890123456 {{ row.id }}",
                         "output_schema": {"type": "object"},
                     }
                 },
@@ -116,10 +116,11 @@ def test_verbose_ai_prompt_preview_is_console_only(project: Path) -> None:
 
     result = runner.invoke(app, ["run", "--select", "users", "--dry-run", "--verbose"])
     assert result.exit_code == 0, result.output
-    assert "SECRET_PROMPT 1" in result.output
+    assert "sk-test-token-1234567890123456" not in result.output
+    assert "« redacted » 1" in result.output
 
     artifact = (project / "target" / "drt" / "run_results.json").read_text()
-    assert "SECRET_PROMPT" not in artifact
+    assert "sk-test-token-1234567890123456" not in artifact
     assert "ai_prompt_previews" not in artifact
 
 

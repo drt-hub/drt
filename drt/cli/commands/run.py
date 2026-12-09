@@ -433,8 +433,12 @@ def _run_one(
                         dest,
                         ai_rows=getattr(result, "ai_rows", 0),
                         ai_input_tokens_estimate=getattr(result, "ai_input_tokens_estimate", 0),
-                        ai_prompt_previews=getattr(result, "ai_prompt_previews", []),
+                        ai_prompt_previews=(
+                            getattr(result, "ai_prompt_previews", []) if ctx.verbose else []
+                        ),
                     )
+                for error in getattr(result, "errors", [])[:5]:
+                    print_error(error)
                 if result_ddl:
                     from drt.cli.output import print_ddl_preview
 
