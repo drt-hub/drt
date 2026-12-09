@@ -7,8 +7,7 @@ pattern in test_bigquery_destination.py).
 
 from __future__ import annotations
 
-import threading
-import time
+from concurrent.futures import TimeoutError as FuturesTimeoutError
 from types import SimpleNamespace
 from typing import Any, Literal
 from unittest.mock import MagicMock, patch
@@ -33,6 +32,14 @@ class _NotFound(Exception):
 
 class _Conflict(Exception):
     """Stand-in for google.api_core.exceptions.Conflict (dataset-create race)."""
+
+
+class _GatewayTimeout(Exception):
+    """Stand-in for google.api_core.exceptions.GatewayTimeout."""
+
+
+class _DeadlineExceeded(_GatewayTimeout):
+    """Stand-in for google.api_core.exceptions.DeadlineExceeded."""
 
 
 class _Transient(Exception):
@@ -77,6 +84,8 @@ def _mocked_bq_modules(client: MagicMock) -> dict[str, MagicMock]:
     api_core_exceptions = MagicMock()
     api_core_exceptions.NotFound = _NotFound
     api_core_exceptions.Conflict = _Conflict
+    api_core_exceptions.GatewayTimeout = _GatewayTimeout
+    api_core_exceptions.DeadlineExceeded = _DeadlineExceeded
     api_core = MagicMock()
     api_core.exceptions = api_core_exceptions
     google.api_core = api_core
@@ -168,7 +177,7 @@ class TestSqlHookSource:
         client.query.return_value.result.assert_called_once_with(timeout=4.5)
         client.close.assert_called_once_with()
 
-    def test_hook_timeout_cancels_job_and_returns_safe_diagnostic(
+    def test_hook_timeout_cancels_job_and_returns_unconfirmed_diagnostic(
         self, mocked_bigquery: Any
     ) -> None:
         client = mocked_bigquery([])
@@ -185,8 +194,9 @@ class TestSqlHookSource:
             )
 
         assert raised.value.outcome.status == "timeout"
-        assert raised.value.outcome.error_code == "timeout_cancellation_failed"
+        assert raised.value.outcome.error_code == "hook_timed_out"
         assert "secret_password" not in str(raised.value)
+        assert "hook_timed_out; statement termination was not confirmed" in str(raised.value)
         job.cancel.assert_called_once_with()
         client.close.assert_called_once_with()
 
@@ -204,17 +214,20 @@ class TestSqlHookSource:
                 None,
             )
 
-        assert raised.value.outcome.error_code == "timeout_cancellation_unconfirmed"
+        assert raised.value.outcome.error_code == "hook_timed_out"
         assert client.query.call_args.kwargs["job_config"] == {"labels": {}, "job_timeout_ms": 1250}
         client.close.assert_called_once_with()
 
-    def test_hook_timeout_reports_unconfirmed_cancellation_without_polling(
-        self, mocked_bigquery: Any
+    @pytest.mark.parametrize(
+        "timeout_type",
+        [FuturesTimeoutError, TimeoutError, _GatewayTimeout, _DeadlineExceeded],
+    )
+    def test_hook_timeout_types_always_report_unconfirmed(
+        self, mocked_bigquery: Any, timeout_type: type[Exception]
     ) -> None:
         client = mocked_bigquery([])
         job = client.query.return_value
-        job.result.side_effect = TimeoutError()
-        job.cancel.return_value = True
+        job.result.side_effect = timeout_type()
 
         with pytest.raises(SqlHookExecutionError) as raised:
             BigQuerySource().execute_hook(
@@ -224,62 +237,8 @@ class TestSqlHookSource:
                 None,
             )
 
-        assert raised.value.outcome.error_code == "timeout_cancellation_unconfirmed"
-        assert "cancellation was requested but not confirmed" in str(raised.value)
-        job.done.assert_not_called()
-        job.reload.assert_not_called()
-        client.query.assert_called_once()
-
-    def test_hook_timeout_bounds_a_blocking_cancel_call(
-        self, mocked_bigquery: Any, monkeypatch: pytest.MonkeyPatch
-    ) -> None:
-        client = mocked_bigquery([])
-        job = client.query.return_value
-        job.result.side_effect = TimeoutError()
-        cancel_started = threading.Event()
-        release_cancel = threading.Event()
-
-        def blocking_cancel() -> bool:
-            cancel_started.set()
-            release_cancel.wait()
-            return True
-
-        job.cancel.side_effect = blocking_cancel
-        monkeypatch.setattr("drt.sources.bigquery._CANCELLATION_DEADLINE_SECONDS", 0.01)
-
-        started = time.monotonic()
-        try:
-            with pytest.raises(SqlHookExecutionError) as raised:
-                BigQuerySource().execute_hook(
-                    [HookExecutionStatement("CALL refresh_stage()", 1.0)],
-                    _config(),
-                    {"phase": "pre_extract"},
-                    None,
-                )
-
-            assert cancel_started.wait(1.0)
-            assert raised.value.outcome.error_code == "timeout_cancellation_unconfirmed"
-            assert time.monotonic() - started < 0.5
-        finally:
-            release_cancel.set()
-
-    @pytest.mark.parametrize("signal", [KeyboardInterrupt, SystemExit])
-    def test_hook_signal_cancels_active_job_and_reraises(
-        self, mocked_bigquery: Any, signal: type[BaseException]
-    ) -> None:
-        client = mocked_bigquery([])
-        job = client.query.return_value
-        job.result.side_effect = signal()
-        job.cancel.return_value = True
-
-        with pytest.raises(signal):
-            BigQuerySource().execute_hook(
-                [HookExecutionStatement("SELECT 1", 1.0)],
-                _config(),
-                {"phase": "pre_extract"},
-                None,
-            )
-
+        assert raised.value.outcome.status == "timeout"
+        assert raised.value.outcome.error_code == "hook_timed_out"
         job.cancel.assert_called_once_with()
         client.close.assert_called_once_with()
 

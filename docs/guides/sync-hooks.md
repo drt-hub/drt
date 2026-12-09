@@ -7,13 +7,13 @@ but only for the normal write path of `drt run` in this release. `drt run
 Statements run in order, do not retry internally, and use the configured
 per-statement timeout (default `5m`, maximum `1h`). A failure or timeout fails
 the sync before extraction and does not advance state or the watermark. The
-watchdog is best effort: when the driver exposes cancellation, drt requests
-that the statement be cancelled; otherwise the error is reported as
+Timeout enforcement is best effort: when the driver exposes cancellation, drt
+requests that the statement be cancelled; otherwise the error is reported as
 `timeout not enforceable; the statement may still be running`. A timeout never
-claims that the statement was stopped. BigQuery also puts the timeout on the
-query job configuration, including job submission, but BigQuery cancellation
-remains unconfirmed because a cancellation request is not proof that the job
-is terminal.
+claims that the statement was stopped. BigQuery puts the timeout on the query
+job configuration, including job submission, and makes one best-effort cancel
+request after a timeout. It does not wait for or confirm termination, so the
+stable outcome is `hook_timed_out`; the statement may still be running.
 source hook capability is available for BigQuery, Databricks, DuckDB, MySQL,
 PostgreSQL, Redshift, SQLite, and SQL Server.
 Registered plugin source types may opt in by implementing the optional
