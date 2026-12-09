@@ -179,14 +179,28 @@ class SQLServerDestination(BaseSqlDestination):
         """Reject source duplicates using the destination's string equality."""
         assert config.upsert_key
         schema, table = _split_table(config.table, config.schema_)
-        cur.execute(
-            self._key_collation_query(config.upsert_key),
-            [schema, table, *config.upsert_key],
-        )
-        collations = {
-            str(row[0]).casefold(): None if row[1] is None else str(row[1]).upper()
-            for row in cur.fetchall()
-        }
+        try:
+            cur.execute(
+                self._key_collation_query(config.upsert_key),
+                [schema, table, *config.upsert_key],
+            )
+            rows = cur.fetchall()
+            collations = {
+                str(row[0]).casefold(): None if row[1] is None else str(row[1]).upper()
+                for row in rows
+            }
+        except Exception as exc:
+            raise ValueError(
+                f"SQL Server merge could not read collation metadata for "
+                f"{self._table_name(config)!r}; refusing to write."
+            ) from exc
+
+        missing = [column for column in config.upsert_key if column.casefold() not in collations]
+        if missing:
+            raise ValueError(
+                f"SQL Server merge could not read collation metadata for key column(s) "
+                f"{missing!r} on {self._table_name(config)!r}; refusing to write."
+            )
 
         def normalize(value: Any, column: str) -> Any:
             collation = collations.get(column.casefold())
@@ -274,7 +288,7 @@ class SQLServerDestination(BaseSqlDestination):
     @staticmethod
     def _writable_columns_query() -> str:
         return (
-            "SELECT c.name, ty.name, c.is_identity, c.is_computed "
+            "SELECT c.name, ty.name, c.is_identity, c.is_computed, c.generated_always_type "
             "FROM sys.columns AS c "
             "JOIN sys.tables AS t ON t.object_id = c.object_id "
             "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
@@ -309,6 +323,8 @@ class SQLServerDestination(BaseSqlDestination):
                     reason = "identity"
                 elif bool(row[3]):
                     reason = "computed"
+                elif bool(row[4]):
+                    reason = "generated always"
                 elif data_type in {"timestamp", "rowversion"}:
                     reason = "rowversion/timestamp"
                 else:
@@ -329,7 +345,8 @@ class SQLServerDestination(BaseSqlDestination):
             raise ValueError(
                 f"SQL Server destination table {self._table_name(config)!r} has non-writable "
                 f"column(s) in the model output: {details}. Omit computed and "
-                "rowversion/timestamp columns; identity writes require IDENTITY_INSERT, "
+                "generated always and rowversion/timestamp columns; identity writes require "
+                "IDENTITY_INSERT, "
                 "which drt does not enable."
             )
 

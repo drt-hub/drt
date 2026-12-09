@@ -79,7 +79,9 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     "sqlserver": PlanCoverage(
         "partial",
         "Append-only insert and merge can be planned; replace, mirror, managed DDL, "
-        "and replace staging are not supported yet.",
+        "and replace staging are not supported yet. Merge diffs use exact-match-only "
+        "key comparisons for string keys; SQL Server collation-equivalent keys are not "
+        "identified in the dry-run diff.",
     ),
     "duckdb": PlanCoverage(
         "partial",

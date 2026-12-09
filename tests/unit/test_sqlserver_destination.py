@@ -36,7 +36,7 @@ def _connection() -> tuple[MagicMock, MagicMock]:
     cur.rowcount = 1
     # The same lightweight rows serve the writable-column and unique-key
     # metadata queries used by the normal write path.
-    cur.fetchall.return_value = [("id", "id", 0, 0)]
+    cur.fetchall.return_value = [("id", "id", 0, 0, 0)]
     return conn, cur
 
 
@@ -219,11 +219,19 @@ def test_duplicate_and_null_keys_fail_before_connect(mock_connect: MagicMock) ->
 
 
 @pytest.mark.parametrize(
-    ("column", "data_type", "is_identity", "is_computed", "reason"),
+    (
+        "column",
+        "data_type",
+        "is_identity",
+        "is_computed",
+        "generated_always_type",
+        "reason",
+    ),
     [
-        ("computed_name", "nvarchar", 0, 1, "computed"),
-        ("id", "int", 1, 0, "identity"),
-        ("version", "timestamp", 0, 0, "rowversion/timestamp"),
+        ("computed_name", "nvarchar", 0, 1, 0, "computed"),
+        ("id", "int", 1, 0, 0, "identity"),
+        ("version", "timestamp", 0, 0, 0, "rowversion/timestamp"),
+        ("period_start", "datetime2", 0, 0, 1, "generated always"),
     ],
 )
 @patch.object(SQLServerDestination, "_connect")
@@ -233,10 +241,13 @@ def test_generated_columns_are_rejected_before_the_first_write(
     data_type: str,
     is_identity: int,
     is_computed: int,
+    generated_always_type: int,
     reason: str,
 ) -> None:
     conn, cur = _connection()
-    cur.fetchall.return_value = [(column, data_type, is_identity, is_computed)]
+    cur.fetchall.return_value = [
+        (column, data_type, is_identity, is_computed, generated_always_type)
+    ]
     mock_connect.return_value = conn
 
     with pytest.raises(ValueError, match=rf"{re.escape(column)}.*{re.escape(reason)}"):
@@ -269,7 +280,7 @@ def test_merge_requires_exact_unique_or_primary_key_constraint(
     mock_connect: MagicMock, metadata: list[tuple[str, str]]
 ) -> None:
     conn, cur = _connection()
-    cur.fetchall.side_effect = [[("id", "int", 0, 0)], metadata]
+    cur.fetchall.side_effect = [[("id", "int", 0, 0, 0)], metadata]
     mock_connect.return_value = conn
 
     with pytest.raises(ValueError, match="requires a PRIMARY KEY or UNIQUE constraint"):
@@ -292,7 +303,7 @@ def test_merge_accepts_exact_composite_constraint_with_schema_introspection_disa
 ) -> None:
     conn, cur = _connection()
     cur.fetchall.side_effect = [
-        [("tenant_id", "int", 0, 0), ("user_id", "int", 0, 0)],
+        [("tenant_id", "int", 0, 0, 0), ("user_id", "int", 0, 0, 0)],
         [
             ("uq_users_tenant_id", "tenant_id"),
             ("uq_users_tenant_id", "user_id"),
@@ -515,7 +526,7 @@ def test_case_insensitive_collation_rejects_case_and_trailing_space_duplicates(
 ) -> None:
     conn, cur = _connection()
     cur.fetchall.side_effect = [
-        [("id", "nvarchar", 0, 0)],
+        [("id", "nvarchar", 0, 0, 0)],
         [("pk_users", "id")],
         [("id", "Latin1_General_100_CI_AS")],
     ]
@@ -537,12 +548,32 @@ def test_case_insensitive_collation_rejects_case_and_trailing_space_duplicates(
 
 
 @patch.object(SQLServerDestination, "_connect")
+def test_missing_key_collation_metadata_fails_closed(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = [
+        [("tenant_id", "int", 0, 0, 0), ("user_id", "nvarchar", 0, 0, 0)],
+        [("pk_users", "tenant_id"), ("pk_users", "user_id")],
+        [("tenant_id", None)],
+    ]
+    mock_connect.return_value = conn
+
+    with pytest.raises(ValueError, match="could not read collation metadata.*user_id"):
+        SQLServerDestination().load(
+            [{"tenant_id": 7, "user_id": "Ada"}],
+            _config(mode="merge", upsert_key=["tenant_id", "user_id"]),
+            SyncOptions(),
+        )
+
+    conn.commit.assert_not_called()
+
+
+@patch.object(SQLServerDestination, "_connect")
 def test_case_sensitive_collation_still_ignores_trailing_spaces(
     mock_connect: MagicMock,
 ) -> None:
     conn, cur = _connection()
     cur.fetchall.side_effect = [
-        [("id", "nvarchar", 0, 0)],
+        [("id", "nvarchar", 0, 0, 0)],
         [("pk_users", "id")],
         [("id", "Latin1_General_100_CS_AS")],
     ]
@@ -565,7 +596,7 @@ def test_non_ascii_non_binary_string_keys_fail_closed(
 ) -> None:
     conn, cur = _connection()
     cur.fetchall.side_effect = [
-        [("id", "nvarchar", 0, 0)],
+        [("id", "nvarchar", 0, 0, 0)],
         [("pk_users", "id")],
         [("id", collation)],
     ]
@@ -585,7 +616,7 @@ def test_non_ascii_non_binary_string_keys_fail_closed(
 def test_non_ascii_binary_string_keys_are_allowed(mock_connect: MagicMock) -> None:
     conn, cur = _connection()
     cur.fetchall.side_effect = [
-        [("id", "nvarchar", 0, 0)],
+        [("id", "nvarchar", 0, 0, 0)],
         [("pk_users", "id")],
         [("id", "Latin1_General_100_BIN2")],
     ]
@@ -668,13 +699,13 @@ def test_merge_on_error_skip_recovers_and_commits(mock_connect: MagicMock) -> No
 def test_merge_constraint_is_revalidated_for_each_load(mock_connect: MagicMock) -> None:
     first_conn, first_cur = _connection()
     first_cur.fetchall.side_effect = [
-        [("id", "int", 0, 0)],
+        [("id", "int", 0, 0, 0)],
         [("pk_users", "id")],
         [("id", None)],
     ]
     second_conn, second_cur = _connection()
     second_cur.fetchall.side_effect = [
-        [("id", "int", 0, 0)],
+        [("id", "int", 0, 0, 0)],
         [],
     ]
     mock_connect.side_effect = [first_conn, second_conn]

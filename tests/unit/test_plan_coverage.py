@@ -117,6 +117,12 @@ def test_an_undeclared_type_has_no_declaration_rather_than_a_wrong_one() -> None
     assert plan_coverage("postgres") is PLAN_COVERAGE["postgres"]
 
 
+def test_sqlserver_plan_coverage_documents_exact_string_key_diff() -> None:
+    coverage = PLAN_COVERAGE["sqlserver"]
+    assert "exact-match-only" in coverage.reason
+    assert "collation-equivalent keys" in coverage.reason
+
+
 def test_the_generated_coverage_page_is_current() -> None:
     import importlib.util
     from pathlib import Path
