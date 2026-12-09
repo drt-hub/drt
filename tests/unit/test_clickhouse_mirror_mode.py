@@ -316,6 +316,7 @@ def test_managed_tracked_mirror_uses_the_inserted_key_encoding(
     load_client.query.side_effect = [
         MagicMock(result_rows=[(1,)]),
         MagicMock(result_rows=[("id", "String", "", "", "", "")]),
+        MagicMock(result_rows=[("ReplacingMergeTree", "ReplacingMergeTree")]),
     ]
     from drt.destinations._mirror_state import key_hash
 
@@ -351,6 +352,7 @@ def test_managed_tracked_mirror_migrates_key_representation_without_deleting_cur
     load_client.query.side_effect = [
         MagicMock(result_rows=[(1,)]),
         MagicMock(result_rows=[("id", "String", "", "", "", "")]),
+        MagicMock(result_rows=[("ReplacingMergeTree", "ReplacingMergeTree")]),
     ]
     finalize_client = _state_client(
         raw_diff=[(key_hash((1,)), key_json((1,)))],

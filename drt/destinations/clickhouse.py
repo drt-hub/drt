@@ -262,10 +262,15 @@ class ClickHouseDestination:
                     config, source_columns, sync_options._source_column_types, records
                 )
                 if config.upsert_key:
+                    self._managed_engine_name = "ReplacingMergeTree"
                     self._managed_is_replacing_merge_tree = True
+                    self._managed_engine_version_column = config.version_column
                     self._managed_validate_replacing_merge_records(
                         records, source_columns, config.table
                     )
+                else:
+                    self._managed_engine_name = "MergeTree"
+                    self._managed_is_replacing_merge_tree = False
                 ddl.append(statement)
                 if config.upsert_key and not config.version_column:
                     warnings.append(self._managed_replacing_warning(config.table))
@@ -337,32 +342,29 @@ class ClickHouseDestination:
                         for column in new_columns
                     }
                 )
-            needs_engine = config.version_column is not None or (
-                bool(config.upsert_key) and self._managed_batch_is_sparse(records, sparse_columns)
-            )
-            if needs_engine:
-                engine_name, engine_version_column = self._managed_describe_engine(
-                    client, table_q, config.table
+            engine_name, engine_version_column = self._managed_describe_engine(client, config.table)
+            if config.version_column and (
+                not self._managed_is_replacing_merge_tree
+                or engine_version_column != config.version_column
+            ):
+                configured = config.version_column
+                actual = engine_version_column or "no version column"
+                raise ValueError(
+                    f"Managed ClickHouse table {config.table!r} uses engine "
+                    f"{engine_name} with {actual}, not the configured version_column "
+                    f"{configured!r}; it must use ReplacingMergeTree({configured})."
                 )
-                if config.version_column and (
-                    not self._managed_is_replacing_merge_tree
-                    or engine_version_column != config.version_column
-                ):
-                    configured = config.version_column
-                    actual = engine_version_column or "no version column"
-                    raise ValueError(
-                        f"Managed ClickHouse table {config.table!r} uses engine "
-                        f"{engine_name} with {actual}, not the configured version_column "
-                        f"{configured!r}; it must use ReplacingMergeTree({configured})."
-                    )
-                if config.upsert_key and not self._managed_is_replacing_merge_tree:
-                    raise ValueError(
-                        f"Managed ClickHouse table {config.table!r} has engine {engine_name}, but "
-                        "destination.upsert_key requires ReplacingMergeTree."
-                    )
-            else:
-                engine_name = ""
-                engine_version_column = None
+            if config.upsert_key and not self._managed_is_replacing_merge_tree:
+                raise ValueError(
+                    f"Managed ClickHouse table {config.table!r} has engine {engine_name}, but "
+                    "destination.upsert_key requires ReplacingMergeTree."
+                )
+            if not config.upsert_key and self._managed_is_replacing_merge_tree:
+                raise ValueError(
+                    f"Managed ClickHouse table {config.table!r} has engine {engine_name}, but "
+                    "destination.upsert_key is not configured; use the table's ReplacingMergeTree "
+                    "key or migrate the table to MergeTree."
+                )
             if config.version_column:
                 destination_version = by_name.get(config.version_column)
                 if destination_version is None:
@@ -512,35 +514,36 @@ class ClickHouseDestination:
         """Return the exact values that the managed insert path will send."""
         return self._managed_encode_json_columns(self._managed_filter_columns(records, table))
 
-    def _managed_describe_engine(
-        self, client: Any, table_q: str, table: str
-    ) -> tuple[str, str | None]:
+    def _managed_describe_engine(self, client: Any, table: str) -> tuple[str, str | None]:
         """Inspect the existing table engine and ReplacingMergeTree version."""
         if self._managed_engine_name is None:
-            result = client.query(f"SHOW CREATE TABLE {table_q}")
+            table_name = table.rsplit(".", 1)[-1]
+            result = client.query(
+                "SELECT engine, engine_full FROM system.tables "
+                "WHERE database = currentDatabase() AND name = {table_name:String}",
+                parameters={"table_name": table_name},
+            )
             if not result.result_rows:
                 raise RuntimeError(
                     f"Could not inspect the engine for managed ClickHouse table {table!r}."
                 )
-            statement = str(result.result_rows[0][0])
-            match = re.search(
-                r"\bENGINE\s*=\s*([A-Za-z][A-Za-z0-9_]*)(?:\s*\(([^)]*)\))?",
-                statement,
-                re.IGNORECASE,
-            )
-            if match is None:
+            row = result.result_rows[0]
+            engine_name = str(row[0]).strip() if row else ""
+            if not engine_name:
                 raise RuntimeError(
                     f"Could not determine the engine for managed ClickHouse table {table!r}."
                 )
-            self._managed_engine_name = match.group(1)
+            engine_full = str(row[1]).strip() if len(row) > 1 else engine_name
+            self._managed_engine_name = engine_name
             self._managed_is_replacing_merge_tree = self._managed_engine_name.casefold().endswith(
                 "replacingmergetree"
             )
-            if self._managed_is_replacing_merge_tree and match.group(2):
-                version = match.group(2).strip().split(",", 1)[-1].strip()
+            if self._managed_is_replacing_merge_tree:
+                match = re.search(r"\(([^()]*)\)\s*$", engine_full)
+                version = match.group(1).strip().split(",")[-1].strip() if match else ""
                 if version.startswith("`") and version.endswith("`"):
                     version = version[1:-1].replace("``", "`")
-                self._managed_engine_version_column = version
+                self._managed_engine_version_column = version or None
         assert self._managed_is_replacing_merge_tree is not None
         return self._managed_engine_name, self._managed_engine_version_column
 

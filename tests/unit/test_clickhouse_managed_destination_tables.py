@@ -43,6 +43,10 @@ def _result(rows: list[tuple[Any, ...]]) -> SimpleNamespace:
     return SimpleNamespace(result_rows=rows)
 
 
+def _engine_result(name: str = "MergeTree", engine_full: str | None = None) -> SimpleNamespace:
+    return _result([(name, engine_full or name)])
+
+
 def test_clickhouse_managed_config_is_opt_in_and_strict() -> None:
     assert _config().manage_table is False
     assert _config().on_schema_change == "fail"
@@ -122,6 +126,7 @@ def test_append_new_columns_is_nullable_and_uses_existing_qualification() -> Non
     client.query.side_effect = [
         _result([(1,)]),
         _result([("id", "Int64", "", "", "", "")]),
+        _engine_result("ReplacingMergeTree"),
     ]
     options = SyncOptions()
     options._source_column_types = {"note": "string"}
@@ -151,6 +156,7 @@ def test_existing_type_drift_is_rejected_before_any_ddl() -> None:
                 ("name", "Int64", "", "", "", ""),
             ]
         ),
+        _engine_result("ReplacingMergeTree"),
     ]
     options = SyncOptions()
     options._source_column_types = {"id": "integer", "name": "string"}
@@ -179,6 +185,7 @@ def test_ignore_still_rejects_type_drift_on_shared_columns() -> None:
                 ("name", "Int64", "", "", "", ""),
             ]
         ),
+        _engine_result("ReplacingMergeTree"),
     ]
     options = SyncOptions()
     options._source_column_types = {"id": "integer", "name": "string"}
@@ -204,6 +211,7 @@ def test_none_only_source_values_are_compatible_with_nullable_destinations(
     client.query.side_effect = [
         _result([(1,)]),
         _result([("value", destination_type, "", "", "", "")]),
+        _engine_result("MergeTree"),
     ]
 
     with patch.object(destination, "_connect", return_value=client):
@@ -224,6 +232,7 @@ def test_none_only_source_values_are_rejected_by_non_nullable_destination() -> N
     client.query.side_effect = [
         _result([(1,)]),
         _result([("value", "String", "", "", "", "")]),
+        _engine_result("MergeTree"),
     ]
 
     with patch.object(destination, "_connect", return_value=client):
@@ -249,7 +258,7 @@ def test_managed_replacing_merge_rejects_sparse_records_before_insert() -> None:
                 ("note", "Nullable(String)", "", "", "", ""),
             ]
         ),
-        _result([("CREATE TABLE scores ENGINE = ReplacingMergeTree ORDER BY id",)]),
+        _engine_result("ReplacingMergeTree"),
     ]
 
     with patch.object(destination, "_connect", return_value=client):
@@ -274,7 +283,7 @@ def test_managed_replacing_merge_rejects_sparse_records_on_later_batch() -> None
                 ("note", "Nullable(String)", "", "", "", ""),
             ]
         ),
-        _result([("CREATE TABLE scores ENGINE = ReplacingMergeTree ORDER BY id",)]),
+        _engine_result("ReplacingMergeTree"),
         _result([(1,)]),
         _result(
             [
@@ -282,7 +291,8 @@ def test_managed_replacing_merge_rejects_sparse_records_on_later_batch() -> None
                 ("note", "Nullable(String)", "", "", "", ""),
             ]
         ),
-        _result([("CREATE TABLE scores ENGINE = ReplacingMergeTree ORDER BY id",)]),
+        _engine_result("ReplacingMergeTree"),
+        _engine_result("ReplacingMergeTree"),
     ]
     config = _config(manage_table=True)
 
@@ -305,7 +315,7 @@ def test_existing_version_column_must_have_a_supported_family() -> None:
                 ("updated_at", "Float64", "", "", "", ""),
             ]
         ),
-        _result([("CREATE TABLE scores ENGINE = ReplacingMergeTree(updated_at) ORDER BY id",)]),
+        _engine_result("ReplacingMergeTree", "ReplacingMergeTree(updated_at)"),
     ]
     options = SyncOptions()
     options._source_column_types = {"id": "integer", "updated_at": "timestamp"}
@@ -333,7 +343,7 @@ def test_existing_version_column_requires_matching_replacing_merge_engine() -> N
                 ("updated_at", "DateTime64(6)", "", "", "", ""),
             ]
         ),
-        _result([("CREATE TABLE scores ENGINE = MergeTree ORDER BY id",)]),
+        _engine_result("MergeTree"),
     ]
     options = SyncOptions()
     options._source_column_types = {"id": "integer", "updated_at": "timestamp"}
@@ -388,6 +398,7 @@ def test_real_managed_load_validates_known_integer_types_on_every_batch(
     client.query.side_effect = [
         _result([(1,)]),
         _result([("id", "UInt8", "", "", "", "")]),
+        _engine_result("ReplacingMergeTree"),
     ]
     config = _config(manage_table=True, upsert_key=["id"])
     options = SyncOptions()
@@ -413,7 +424,7 @@ def test_real_managed_load_validates_known_version_type_on_every_batch() -> None
                 ("version", "UInt8", "", "", "", ""),
             ]
         ),
-        _result([("CREATE TABLE scores ENGINE = ReplacingMergeTree(version) ORDER BY id",)]),
+        _engine_result("ReplacingMergeTree", "ReplacingMergeTree(version)"),
     ]
     config = _config(manage_table=True, version_column="version")
     options = SyncOptions()
@@ -434,6 +445,7 @@ def test_dry_run_managed_load_validates_known_types_on_later_ignore_batch() -> N
     client.query.side_effect = [
         _result([(1,)]),
         _result([("id", "UInt8", "", "", "", "")]),
+        _engine_result("ReplacingMergeTree"),
     ]
     config = _config(manage_table=True, on_schema_change="ignore")
     options = SyncOptions()
@@ -459,6 +471,7 @@ def test_ignore_skips_type_inference_for_unwritable_columns(dry_run: bool) -> No
     client.query.side_effect = [
         _result([(1,)]),
         _result([("id", "Int64", "", "", "", "")]),
+        _engine_result("ReplacingMergeTree"),
     ]
     config = _config(manage_table=True, on_schema_change="ignore")
     records = [{"id": 1, "ignored": object()}]
@@ -509,7 +522,7 @@ def test_existing_merge_tree_rejects_sparse_keyed_batches() -> None:
                 ("note", "Nullable(String)", "", "", "", ""),
             ]
         ),
-        _result([("CREATE TABLE scores ENGINE = MergeTree ORDER BY id",)]),
+        _engine_result("MergeTree"),
     ]
     config = _config(manage_table=True)
 
@@ -520,15 +533,70 @@ def test_existing_merge_tree_rejects_sparse_keyed_batches() -> None:
     client.insert.assert_not_called()
 
 
+@pytest.mark.parametrize(
+    ("engine", "upsert_key", "records", "message"),
+    [
+        ("ReplacingMergeTree", ["id"], [{"id": 1, "note": "kept"}], None),
+        (
+            "ReplacingMergeTree",
+            ["id"],
+            [{"id": 1}],
+            "ReplacingMergeTree.*sparse records.*note",
+        ),
+        (
+            "ReplacingMergeTree",
+            None,
+            [{"id": 1, "note": "kept"}],
+            "upsert_key is not configured",
+        ),
+        (
+            "ReplacingMergeTree",
+            None,
+            [{"id": 1}],
+            "upsert_key is not configured",
+        ),
+        ("MergeTree", ["id"], [{"id": 1, "note": "kept"}], "requires ReplacingMergeTree"),
+        ("MergeTree", None, [{"id": 1, "note": "kept"}], None),
+    ],
+)
+def test_existing_engine_is_checked_for_dense_keyless_and_sparse_batches(
+    engine: str,
+    upsert_key: list[str] | None,
+    records: list[dict[str, Any]],
+    message: str | None,
+) -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result(
+            [
+                ("id", "Int64", "", "", "", ""),
+                ("note", "Nullable(String)", "", "", "", ""),
+            ]
+        ),
+        _engine_result(engine),
+    ]
+    config = _config(manage_table=True, upsert_key=upsert_key)
+
+    with patch.object(destination, "_connect", return_value=client):
+        if message:
+            with pytest.raises(ValueError, match=message):
+                destination.prepare_table(records, config, SyncOptions(), dry_run=False)
+        else:
+            preparation = destination.prepare_table(records, config, SyncOptions(), dry_run=False)
+            assert preparation.records == records
+
+    assert client.query.call_count == 3
+
+
 def test_appending_new_column_does_not_bypass_sparse_replacing_merge_guard() -> None:
     destination = ClickHouseDestination()
     client = MagicMock()
     client.query.side_effect = [
         _result([(1,)]),
         _result([("id", "Int64", "", "", "", ""), ("note", "Nullable(String)", "", "", "", "")]),
-        _result([(1,)]),
-        _result([("id", "Int64", "", "", "", ""), ("note", "Nullable(String)", "", "", "", "")]),
-        _result([("CREATE TABLE scores ENGINE = ReplacingMergeTree ORDER BY id",)]),
+        _engine_result("ReplacingMergeTree"),
     ]
     config = _config(manage_table=True, on_schema_change="append_new_columns")
 
@@ -545,11 +613,13 @@ def test_reset_write_state_starts_a_second_sync_clean_on_one_destination() -> No
     destination = ClickHouseDestination()
     client = MagicMock()
 
-    def describe(sql: str) -> SimpleNamespace:
+    def describe(sql: str, **_: Any) -> SimpleNamespace:
         if sql == "EXISTS TABLE `analytics`.`first_scores`":
             return _result([(1,)])
         if sql == "DESCRIBE TABLE `analytics`.`first_scores`":
             return _result([("id", "UInt8", "", "", "", "")])
+        if sql.startswith("SELECT engine, engine_full FROM system.tables"):
+            return _engine_result("ReplacingMergeTree")
         if sql == "EXISTS TABLE `analytics`.`second_scores`":
             return _result([(1,)])
         if sql == "DESCRIBE TABLE `analytics`.`second_scores`":
@@ -597,6 +667,7 @@ def test_managed_preparation_encodes_values_for_dry_run_and_plan_diffs() -> None
                 ("payload", "String", "", "", "", ""),
             ]
         ),
+        _engine_result("ReplacingMergeTree"),
     ]
     config = _config(manage_table=True)
     options = SyncOptions()
@@ -636,6 +707,7 @@ def test_unsupported_destination_families_fail_closed_before_write(destination_t
     client.query.side_effect = [
         _result([(1,)]),
         _result([("value", destination_type, "", "", "", "")]),
+        _engine_result("MergeTree"),
     ]
     options = SyncOptions()
 
@@ -675,6 +747,7 @@ def test_existing_json_string_column_is_reconstructed_for_a_fresh_destination() 
                 ("payload", "Nullable(String)", "", "", "", ""),
             ]
         ),
+        _engine_result("ReplacingMergeTree"),
     ]
     options = SyncOptions()
     options._source_column_types = {"id": "integer", "payload": "json"}
@@ -699,6 +772,7 @@ def test_existing_json_string_without_declaration_is_refused() -> None:
     client.query.side_effect = [
         _result([(1,)]),
         _result([("payload", "Nullable(String)", "", "", "", "")]),
+        _engine_result("MergeTree"),
     ]
 
     with patch.object(destination, "_connect", return_value=client):
@@ -733,6 +807,7 @@ def test_existing_string_columns_encode_numeric_values_before_insert(
                 ("value", "String", "", "", "", ""),
             ]
         ),
+        _engine_result("ReplacingMergeTree"),
     ]
     config = _config(manage_table=True)
 
@@ -828,6 +903,7 @@ def test_fail_refuses_schema_drift_before_any_ddl_or_write() -> None:
     client.query.side_effect = [
         _result([(1,)]),
         _result([("id", "Int64", "", "", "", "")]),
+        _engine_result("ReplacingMergeTree"),
     ]
 
     with patch.object(destination, "_connect", return_value=client):
@@ -848,6 +924,7 @@ def test_ignore_filters_new_columns_from_the_insert_batch() -> None:
     client.query.side_effect = [
         _result([(1,)]),
         _result([("id", "Int64", "", "", "", "")]),
+        _engine_result("ReplacingMergeTree"),
     ]
 
     with patch.object(destination, "_connect", return_value=client):
@@ -868,6 +945,7 @@ def test_ignore_drops_empty_records_and_fails_an_all_new_later_batch() -> None:
     client.query.side_effect = [
         _result([(1,)]),
         _result([("id", "Nullable(Int64)", "", "", "", "")]),
+        _engine_result("MergeTree"),
     ]
     config = _config(manage_table=True, on_schema_change="ignore", upsert_key=None)
     options = SyncOptions()
@@ -889,6 +967,8 @@ def test_ignore_drops_empty_records_and_fails_an_all_new_later_batch() -> None:
     assert [call.args[0] for call in client.query.call_args_list] == [
         "EXISTS TABLE `analytics`.`scores`",
         "DESCRIBE TABLE `analytics`.`scores`",
+        "SELECT engine, engine_full FROM system.tables WHERE database = currentDatabase() "
+        "AND name = {table_name:String}",
     ]
 
 
@@ -898,6 +978,7 @@ def test_ignore_fails_dry_run_when_existing_table_shares_no_source_columns() -> 
     client.query.side_effect = [
         _result([(1,)]),
         _result([("id", "Nullable(Int64)", "", "", "", "")]),
+        _engine_result("MergeTree"),
     ]
 
     with patch.object(destination, "_connect", return_value=client):
@@ -912,6 +993,8 @@ def test_ignore_fails_dry_run_when_existing_table_shares_no_source_columns() -> 
     assert [call.args[0] for call in client.query.call_args_list] == [
         "EXISTS TABLE `analytics`.`scores`",
         "DESCRIBE TABLE `analytics`.`scores`",
+        "SELECT engine, engine_full FROM system.tables WHERE database = currentDatabase() "
+        "AND name = {table_name:String}",
     ]
     client.command.assert_not_called()
 
@@ -1113,9 +1196,7 @@ def test_existing_table_missing_key_or_version_is_refused() -> None:
         query_results = [_result([(1,)]), _result(rows)]
         if overrides:
             query_results.append(
-                _result(
-                    [("CREATE TABLE scores ENGINE = ReplacingMergeTree(updated_at) ORDER BY id",)]
-                )
+                _engine_result("ReplacingMergeTree", "ReplacingMergeTree(updated_at)")
             )
         client.query.side_effect = query_results
         with patch.object(destination, "_connect", return_value=client):
@@ -1135,6 +1216,7 @@ def test_required_destination_column_is_checked_before_insert() -> None:
     client.query.side_effect = [
         _result([(1,)]),
         _result([("required", "String", "", "", "", "")]),
+        _engine_result("MergeTree"),
     ]
     with patch.object(destination, "_connect", return_value=client):
         with pytest.raises(ValueError, match="required column.*required"):
@@ -1157,6 +1239,7 @@ def test_low_cardinality_nullable_destination_column_is_not_required() -> None:
                 ("note", "LowCardinality(Nullable(String))", "", "", "", ""),
             ]
         ),
+        _engine_result("MergeTree"),
     ]
 
     with patch.object(destination, "_connect", return_value=client):
@@ -1173,6 +1256,7 @@ def test_ignore_rejects_missing_destination_mirror_scope_before_insert() -> None
     client.query.side_effect = [
         _result([(1,)]),
         _result([("id", "Int64", "", "", "", "")]),
+        _engine_result("ReplacingMergeTree"),
     ]
     options = SyncOptions(mode="mirror", mirror={"scope": ["tenant_id"]})
 
