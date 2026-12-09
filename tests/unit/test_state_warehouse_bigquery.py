@@ -580,6 +580,52 @@ class TestBigQueryWarehouseDlqBackend:
             assert backend.depth("s") == 0
             assert backend.all_depths() == {}
 
+    def test_count_delivery_unknown_returns_count_and_generated_sql(self) -> None:
+        backend = BigQueryWarehouseDlqBackend(_profile())
+        client = _client([(6,)])
+        with (
+            patch("drt.state.warehouse_bigquery._table_exists", return_value=True),
+            patch("drt.state.warehouse_bigquery._connect", return_value=client),
+        ):
+            assert backend.count_delivery_unknown("customers") == 6
+
+        assert _sqls(client) == [
+            "SELECT COUNT(*) FROM `my-proj._drt._drt_dlq` "
+            "WHERE sync_name = @sync_name AND ("
+            "LOWER(error_message) LIKE '%delivery is unknown%' OR "
+            "LOWER(error_message) LIKE '%delivery-unknown%' OR "
+            "LOWER(error_message) LIKE '%delivery unknown%')"
+        ]
+        params = _params(client.query.call_args)
+        assert len(params) == 1
+        assert params[0].name == "sync_name"
+        assert params[0].type_ == "STRING"
+        assert params[0].value == "customers"
+
+    def test_count_delivery_unknown_returns_zero_for_empty_or_missing_table(self) -> None:
+        backend = BigQueryWarehouseDlqBackend(_profile())
+        with patch("drt.state.warehouse_bigquery._table_exists", return_value=False):
+            assert backend.count_delivery_unknown("s") == 0
+
+        client = _client([])
+        with (
+            patch("drt.state.warehouse_bigquery._table_exists", return_value=True),
+            patch("drt.state.warehouse_bigquery._connect", return_value=client),
+        ):
+            assert backend.count_delivery_unknown("s") == 0
+
+        assert _sqls(client)
+
+    def test_count_delivery_unknown_propagates_query_errors(self) -> None:
+        client = _client([])
+        client.query.return_value.result.side_effect = RuntimeError("query failed")
+        with (
+            patch("drt.state.warehouse_bigquery._table_exists", return_value=True),
+            patch("drt.state.warehouse_bigquery._connect", return_value=client),
+            pytest.raises(RuntimeError, match="query failed"),
+        ):
+            BigQueryWarehouseDlqBackend(_profile()).count_delivery_unknown("s")
+
     def test_append_empty_is_depth_only(self) -> None:
         backend = BigQueryWarehouseDlqBackend(_profile())
         with patch.object(backend, "depth", return_value=4) as depth:

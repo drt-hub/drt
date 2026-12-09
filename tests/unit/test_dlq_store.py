@@ -178,6 +178,24 @@ def test_count_delivery_unknown_does_not_decode_records(tmp_path: Path) -> None:
     assert store.count_delivery_unknown("s") == 1
 
 
+def test_count_delivery_unknown_skips_blank_and_invalid_json_lines(tmp_path: Path) -> None:
+    store = DlqStore(tmp_path)
+    store._path("s").parent.mkdir(parents=True)
+    store._path("s").write_text(
+        "\n"
+        "not-json\n"
+        '{"error_message": "delivery-unknown"}\n'
+        '{"error_message": "ordinary failure"}\n'
+        '{"record": {"secret": "not decoded"}}\n'
+    )
+
+    assert store.count_delivery_unknown("s") == 1
+
+
+def test_count_delivery_unknown_returns_zero_for_missing_file(tmp_path: Path) -> None:
+    assert DlqStore(tmp_path).count_delivery_unknown("missing") == 0
+
+
 # --- Correlation ID (#762) ----------------------------------------------------
 
 

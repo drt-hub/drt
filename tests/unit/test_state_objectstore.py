@@ -100,6 +100,24 @@ def test_object_dlq_append_is_idempotent_per_entry_id() -> None:
     assert entries[0].error_message == "retried"
 
 
+def test_object_dlq_count_delivery_unknown_returns_count_without_decoding_records() -> None:
+    client = MemoryObjectClient()
+    store = ObjectStoreDlqBackend(client)
+    store.append(
+        "s",
+        [
+            DeadLetter(record={"secret": "not decoded"}, error_message="delivery is unknown"),
+            DeadLetter(record={"id": 2}, error_message="ordinary failure"),
+        ],
+    )
+
+    assert store.count_delivery_unknown("s") == 1
+
+
+def test_object_dlq_count_delivery_unknown_returns_zero_for_missing_object() -> None:
+    assert ObjectStoreDlqBackend(MemoryObjectClient()).count_delivery_unknown("missing") == 0
+
+
 def test_state_retries_conflicts_with_exponential_nonzero_backoff() -> None:
     client = MemoryObjectClient(failures=3)
     store = ObjectStoreStateStore(client)

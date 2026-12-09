@@ -88,6 +88,51 @@ def test_get_status_uses_dlq_count_capability_without_reading_records(
     assert calls == ["customers"]
 
 
+def test_get_status_falls_back_to_read_for_legacy_dlq_backend(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class LegacyDlq:
+        def read(self, sync_name: str) -> list[Any]:
+            assert sync_name == "customers"
+            return [
+                SimpleNamespace(error_message="delivery unknown"),
+                SimpleNamespace(error_message="ordinary failure"),
+            ]
+
+    class States:
+        def get_all(self) -> dict[str, Any]:
+            return {
+                "customers": SimpleNamespace(
+                    last_run_at=None,
+                    records_synced=0,
+                    status="success",
+                    last_cursor_value=None,
+                    error=None,
+                )
+            }
+
+    bundle = SimpleNamespace(state=States(), dlq=LegacyDlq(), history=SimpleNamespace())
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", lambda project, path: bundle)
+    ctx = SimpleNamespace(
+        project_dir=None,
+        load_project_for_state=lambda: SimpleNamespace(),
+        load_syncs_safe=lambda: SimpleNamespace(
+            syncs=[
+                SimpleNamespace(
+                    name="customers",
+                    destination=SimpleNamespace(retry_creates=True),
+                    sync=SimpleNamespace(dlq=SimpleNamespace(enabled=True)),
+                )
+            ]
+        ),
+    )
+
+    result = get_status(ctx)
+
+    assert result["customers"]["delivery_unknown_count"] == 1
+    assert result["customers"]["retry_creates"] is True
+
+
 def test_get_status_skips_retry_details_for_malformed_sync(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

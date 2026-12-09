@@ -420,6 +420,41 @@ class TestPostgresWarehouseDlqBackend:
         with patch("drt.state.warehouse._connect", return_value=conn):
             assert PostgresWarehouseDlqBackend(_profile()).depth("s") == 0
 
+    def test_count_delivery_unknown_returns_count_and_generated_sql(self) -> None:
+        profile = _profile()
+        conn = _mock_conn(fetchone=(3,))
+        with patch("drt.state.warehouse._connect", return_value=conn):
+            assert PostgresWarehouseDlqBackend(profile).count_delivery_unknown("customers") == 3
+
+        sql, params = conn.cursor.return_value.execute.call_args.args
+        sql_text = str(sql)
+        assert "SELECT COUNT(*) FROM " in sql_text
+        assert "WHERE sync_name = %s AND (" in sql_text
+        assert "LOWER(error_message) LIKE '%delivery is unknown%'" in sql_text
+        assert "LOWER(error_message) LIKE '%delivery-unknown%'" in sql_text
+        assert "LOWER(error_message) LIKE '%delivery unknown%'" in sql_text
+        assert params == ("customers",)
+        conn.close.assert_called_once()
+
+    def test_count_delivery_unknown_returns_zero_for_empty_and_missing_table(self) -> None:
+        conn = _mock_conn(fetchone=None)
+        with patch("drt.state.warehouse._connect", return_value=conn):
+            assert PostgresWarehouseDlqBackend(_profile()).count_delivery_unknown("s") == 0
+
+        conn = _undefined_table_conn()
+        with patch("drt.state.warehouse._connect", return_value=conn):
+            assert PostgresWarehouseDlqBackend(_profile()).count_delivery_unknown("s") == 0
+
+    def test_count_delivery_unknown_reraises_query_errors(self) -> None:
+        conn = _mock_conn()
+        conn.cursor.return_value.execute.side_effect = RuntimeError("query failed")
+        with (
+            patch("drt.state.warehouse._connect", return_value=conn),
+            pytest.raises(RuntimeError, match="query failed"),
+        ):
+            PostgresWarehouseDlqBackend(_profile()).count_delivery_unknown("s")
+        conn.close.assert_called_once()
+
     def test_all_depths_returns_empty_before_any_table_exists(self) -> None:
         conn = _undefined_table_conn()
         with patch("drt.state.warehouse._connect", return_value=conn):
