@@ -98,6 +98,43 @@ def test_ai_config_rejects_reserved_namespace_and_unstable_skip_key() -> None:
         _sync(**_ai(skip_unchanged=True))
 
 
+@pytest.mark.parametrize(
+    "sync_overrides",
+    [
+        {"columns": [{"name": "ai", "type": "json"}]},
+        {"columns": [{"name": "ai.label", "type": "string"}]},
+        {"sync": {"computed_fields": {"ai.label": "{{ row.name }}"}}},
+        {"sync": {"field_mappings": {"name": "ai.label"}}},
+    ],
+)
+def test_ai_config_rejects_reserved_namespace_fields(sync_overrides: dict[str, Any]) -> None:
+    with pytest.raises(ValueError, match="reserved 'ai' key"):
+        sync_options = {"ai": _ai(), **sync_overrides.get("sync", {})}
+        config_overrides = {key: value for key, value in sync_overrides.items() if key != "sync"}
+        SyncConfig.model_validate(
+            {
+                "name": "enrich",
+                "model": "SELECT 1",
+                "destination": {"type": "rest_api", "url": "https://example.invalid"},
+                "sync": sync_options,
+                **config_overrides,
+            }
+        )
+
+
+def test_ai_runtime_rejects_source_reserved_namespace_field(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="reserved 'ai' key"):
+        run_sync(
+            _sync(**_ai()),
+            _Source([{"name": "Ada", "ai.label": "spoofed"}]),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            dry_run=True,
+            ai_client=FakeAiClient(estimated_tokens=1),
+        )
+
+
 @pytest.mark.parametrize("metadata_field", ["synced_at", "run_id", "sync_name"])
 def test_ai_config_rejects_metadata_column_named_ai(metadata_field: str) -> None:
     with pytest.raises(ValueError, match="reserved 'ai' key"):

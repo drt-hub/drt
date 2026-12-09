@@ -1370,9 +1370,11 @@ class SyncConfig(BaseModel):
                 )
                 if value is not None
             )
-        if "ai" in declared_names or ai.key == "ai":
+        reserved_names = {name for name in declared_names if name == "ai" or name.startswith("ai.")}
+        if reserved_names or ai.key == "ai":
             raise ValueError(
-                "sync.ai cannot be used when the row already declares the reserved 'ai' key."
+                "sync.ai cannot be used when the row already declares the reserved 'ai' key "
+                "or namespace."
             )
         if ai.skip_unchanged and not (ai.key or getattr(self.destination, "upsert_key", None)):
             raise ValueError(

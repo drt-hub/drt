@@ -391,6 +391,7 @@ def _preflight_ai(
     for raw_batch in batch(records_iter, sync.sync.batch_size):
         extracted_rows += len(raw_batch)
         record_batch = [dict(record) for record in raw_batch]
+        _reject_reserved_ai_fields(record_batch)
         if contract is not None and contract.enforced and not contract_checked:
             contract_checked = True
             assert sync.columns is not None
@@ -417,6 +418,7 @@ def _preflight_ai(
             record_batch, sync.sync.computed_fields, sync.sync.on_error
         )
         record_batch = apply_field_mappings(record_batch, sync.sync.field_mappings)
+        _reject_reserved_ai_fields(record_batch)
         record_batch = apply_mask(record_batch, sync.sync.mask)
         eligible_rows += len(record_batch)
         if eligible_rows > ai_config.max_rows:
@@ -447,6 +449,18 @@ def _preflight_ai(
     # Phase 1 only preflights. PR 2 will re-extract after the guards pass for
     # the execution/generation pass; never retain the first source stream here.
     return iter(()), eligible_rows, input_tokens, previews, contract_error, extracted_rows
+
+
+def _reject_reserved_ai_fields(records: list[dict[str, Any]]) -> None:
+    """Fail closed if an AI input row would populate the reserved ``row.ai`` namespace."""
+    reserved = sorted(
+        {name for record in records for name in record if name == "ai" or name.startswith("ai.")}
+    )
+    if reserved:
+        names = ", ".join(repr(name) for name in reserved)
+        raise ValueError(
+            f"sync.ai cannot run when a row declares the reserved 'ai' key or namespace: {names}."
+        )
 
 
 class _stage_ctx:
@@ -2024,6 +2038,8 @@ def _run_sync_body(
                 break
 
             total_result.rows_extracted += len(record_batch)
+            if ai_config is not None:
+                _reject_reserved_ai_fields(record_batch)
 
             if window_bounds is not None:
                 assert cursor_field is not None
@@ -2204,6 +2220,8 @@ def _run_sync_body(
             # are what the destination, upsert_key, and the diff engine see.
             # Pure transform; no observer side effects.
             record_batch = apply_field_mappings(record_batch, sync.sync.field_mappings)
+            if ai_config is not None:
+                _reject_reserved_ai_fields(record_batch)
 
             # PII masking (#427). Applied after field_mappings, so mask keys
             # reference the destination-facing (post-rename) field names.
@@ -2654,7 +2672,7 @@ def _run_sync_body(
     # Compute the record-level diff after extraction completes (#413).
     # Only meaningful when dry_run is set; the engine collected all
     # post-lookup source records into dry_run_records during the loop.
-    if dry_run and compute_diff:
+    if dry_run and compute_diff and not contract_failed:
         from drt.engine.diff import compute_diff as _compute_diff
 
         total_result.diff = _compute_diff(

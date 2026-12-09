@@ -1015,7 +1015,7 @@ def run(
 
     from drt.config.credentials import load_profile
     from drt.config.parser import format_validation_error, load_project, load_syncs
-    from drt.state.factory import build_state_bundle
+    from drt.state.factory import StateBundle, build_state_bundle
 
     if log_format is LogFormat.JSON:
         _configure_json_logging()
@@ -1127,6 +1127,31 @@ def run(
         selection_was_empty = not syncs
         state_only_selection_was_empty = selection_was_empty and is_state_only_select(select)
 
+        # --failed needs state before the AI gate because it supplies the
+        # previous run status used to narrow that selection. Ordinary runs
+        # initialize state only after the fail-closed gate below.
+        state_bundle: StateBundle | None = None
+        if failed_only:
+            failed_state_bundle = build_state_bundle(project, Path("."))
+            state_bundle = failed_state_bundle
+
+        # --failed (#773): sync-level re-run of the previous invocation's
+        # failures. Applied after --select/--exclude (intersection semantics).
+        # A clean previous state exits 0 — recovery loops shouldn't page when
+        # there is nothing to recover. (Record-level replay is `drt retry`.)
+        if failed_only:
+
+            def _last_run_failed(sync_cfg: SyncConfig) -> bool:
+                prev = failed_state_bundle.state.get_last_sync(sync_cfg.name)
+                return prev is not None and prev.status != "success"
+
+            syncs = [s for s in syncs if _last_run_failed(s)]
+            if syncs and not json_mode and not quiet:
+                console.print(
+                    f"[dim]--failed: re-running {len(syncs)} sync(s): "
+                    f"{', '.join(s.name for s in syncs)}[/dim]"
+                )
+
         from drt.ai import ensure_ai_execution_allowed
 
         try:
@@ -1136,27 +1161,9 @@ def run(
             print_error(str(e))
             raise typer.Exit(1) from e
 
-        # Construct state only after the selected syncs have passed the
-        # phase-one AI fail-closed gate. This keeps a rejected real AI run
-        # from resetting watermarks or initializing a state backend.
-        state_bundle = build_state_bundle(project, Path("."))
-
-        # --failed (#773): sync-level re-run of the previous invocation's
-        # failures. Applied after --select/--exclude (intersection semantics).
-        # A clean previous state exits 0 — recovery loops shouldn't page when
-        # there is nothing to recover. (Record-level replay is `drt retry`.)
-        if failed_only:
-
-            def _last_run_failed(sync_cfg: SyncConfig) -> bool:
-                prev = state_bundle.state.get_last_sync(sync_cfg.name)
-                return prev is not None and prev.status != "success"
-
-            syncs = [s for s in syncs if _last_run_failed(s)]
-            if syncs and not json_mode and not quiet:
-                console.print(
-                    f"[dim]--failed: re-running {len(syncs)} sync(s): "
-                    f"{', '.join(s.name for s in syncs)}[/dim]"
-                )
+        if state_bundle is None:
+            state_bundle = build_state_bundle(project, Path("."))
+        assert state_bundle is not None
 
         # Range safety is evaluated against the final selection, after every
         # selector, exclusion and --failed intersection, but before any healthy
