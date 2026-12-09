@@ -225,14 +225,19 @@ def run_sync(
         )
     except Exception as exc:
         from drt.engine.guards import GuardTripped, guards_outcome_of
-        from drt.engine.sync import backfill_failure_metadata
+        from drt.engine.sync import backfill_failure_metadata, sync_failure_metadata
 
-        failure_metadata = backfill_failure_metadata(exc)
+        progress_metadata = sync_failure_metadata(exc)
+        backfill_metadata = backfill_failure_metadata(exc)
         failure_response: dict[str, Any] = {
             "sync_name": sync_name,
             "dry_run": dry_run,
             "success": 0,
             "failed": 1,
+            "rows_extracted": 0,
+            "rows_synced": 0,
+            "rows_failed": 0,
+            "rows_skipped": 0,
             "retry_creates": bool(getattr(sync.destination, "retry_creates", False)),
             "delivery_unknown_count": 0,
         }
@@ -243,15 +248,17 @@ def run_sync(
                     "guard_error"
                     if isinstance(exc, GuardTripped)
                     else "backfill_error"
-                    if failure_metadata is not None
+                    if backfill_metadata is not None
                     else "execution_error"
                 ),
             )
         )
         if isinstance(exc, GuardTripped):
             failure_response["guards"] = guards_outcome_of(exc)
-        if failure_metadata is not None:
-            failure_response.update(failure_metadata)
+        if progress_metadata is not None:
+            failure_response.update(progress_metadata)
+        if backfill_metadata is not None:
+            failure_response.update(backfill_metadata)
         return failure_response
 
     row_error_details = [row_error_to_dict(error) for error in result.row_errors]

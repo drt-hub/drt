@@ -1149,6 +1149,93 @@ async def test_run_sync_error_response_redacts_exception_and_row_text(
 
 
 @pytest.mark.asyncio
+async def test_run_sync_failure_preserves_partial_progress_without_row_content(
+    project_dir: Path, monkeypatch: Any
+) -> None:
+    from drt.config.profiles import BigQueryProfile
+    from drt.destinations.base import SyncResult
+    from drt.destinations.row_errors import RowError
+    from drt.engine.sync import run_sync as real_run_sync
+
+    secret = "record_value_must_not_escape"
+
+    class PartialSource:
+        def extract(
+            self, _query: str, _profile: Any, *, query_tags: dict[str, str] | None = None
+        ) -> Any:
+            del query_tags
+            yield from ({"id": index} for index in range(4))
+
+    class PartialDestination:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def load(self, _records: list[dict[str, Any]], _config: Any, _options: Any) -> SyncResult:
+            self.calls += 1
+            if self.calls == 1:
+                return SyncResult(
+                    success=1,
+                    failed=1,
+                    row_errors=[
+                        RowError(
+                            batch_index=1,
+                            record_preview=f"{{'id': 1, 'secret': '{secret}'}}",
+                            error_message="delivery is unknown after timeout",
+                            http_status=504,
+                        )
+                    ],
+                )
+            raise RuntimeError(f"destination failed for {secret}")
+
+    def partial_run_sync(
+        sync: Any,
+        _source: Any,
+        _destination: Any,
+        _profile: Any,
+        project: Path,
+        *args: Any,
+        **kwargs: Any,
+    ) -> SyncResult:
+        return real_run_sync(
+            sync,
+            PartialSource(),
+            PartialDestination(),
+            BigQueryProfile(type="bigquery", project="project", dataset="dataset"),
+            project,
+            *args,
+            **kwargs,
+        )
+
+    (project_dir / "syncs" / "notify.yml").write_text(
+        "name: notify\n"
+        "model: ref('users')\n"
+        "sync:\n"
+        "  batch_size: 2\n"
+        "  on_error: skip\n"
+        "destination:\n"
+        "  type: rest_api\n"
+        "  url: https://example.com/hook\n"
+    )
+    monkeypatch.setattr("drt.engine.sync.run_sync", partial_run_sync)
+    monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: object())
+    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: object())
+    monkeypatch.setattr("drt.config.credentials.load_profile", lambda _name: object())
+
+    result = await call(create_server(project_dir), "drt_run_sync", sync_name="notify")
+
+    assert result["rows_extracted"] == 4
+    assert result["rows_synced"] == 1
+    assert result["rows_failed"] == 1
+    assert result["rows_skipped"] == 0
+    assert result["delivery_unknown_count"] == 1
+    assert result["error_categories"] == {"execution_error": 1}
+    assert result["error_count"] == 1
+    assert secret not in str(result)
+    assert "errors" not in result
+    assert "row_errors" not in result
+
+
+@pytest.mark.asyncio
 async def test_run_sync_failed_result_omits_raw_errors_and_diff(
     project_dir: Path, monkeypatch: Any
 ) -> None:

@@ -91,6 +91,7 @@ from drt.state.audit_trail import AuditEntry, ComplianceAuditTrail, json_safe_au
 from drt.state.dlq import (
     DeadLetter,
     backfill_dead_letter_id,
+    is_delivery_unknown_message,
     validate_keyless_backfill_identities,
 )
 from drt.state.history import HistoryEntry, HistoryStore
@@ -156,6 +157,29 @@ def _attach_backfill_failure_metadata(exc: BaseException, result: SyncResult) ->
         setattr(exc, "_drt_backfill_failure", metadata)
     except Exception:  # noqa: BLE001 — metadata must never replace the original failure
         pass
+
+
+def _attach_sync_failure_metadata(exc: BaseException, result: SyncResult) -> None:
+    """Carry only aggregate progress through a raised sync failure."""
+    metadata: dict[str, Any] = {
+        "rows_extracted": result.rows_extracted,
+        "rows_synced": result.success,
+        "rows_failed": result.failed,
+        "rows_skipped": result.skipped,
+        "delivery_unknown_count": sum(
+            is_delivery_unknown_message(error.error_message) for error in result.row_errors
+        ),
+    }
+    try:
+        setattr(exc, "_drt_sync_failure", metadata)
+    except Exception:  # noqa: BLE001 — metadata must never replace the original failure
+        pass
+
+
+def sync_failure_metadata(exc: BaseException) -> dict[str, Any] | None:
+    """Return sanitized aggregate progress attached to a raised sync."""
+    metadata = getattr(exc, "_drt_sync_failure", None)
+    return metadata if isinstance(metadata, dict) else None
 
 
 def backfill_failure_metadata(exc: BaseException) -> dict[str, Any] | None:
@@ -749,6 +773,7 @@ def run_sync(
                 )
             except BaseException as exc:
                 raised = exc
+                _attach_sync_failure_metadata(exc, total_result)
                 if backfill is not None:
                     _attach_backfill_failure_metadata(exc, total_result)
                 run_span.record_exception(exc)
