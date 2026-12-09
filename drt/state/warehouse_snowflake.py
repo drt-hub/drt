@@ -822,6 +822,25 @@ class SnowflakeWarehouseDlqBackend:
         finally:
             conn.close()
 
+    def count_delivery_unknown(self, sync_name: str) -> int:
+        if not _table_exists(self._profile, _DLQ_TABLE):
+            return 0
+        conn = _connect(self._profile)
+        try:
+            cur = conn.cursor()
+            cur.execute(
+                f"SELECT COUNT(*) FROM {_qualified(self._profile, _DLQ_TABLE)} "
+                "WHERE sync_name = %s AND ("
+                "LOWER(error_message) LIKE '%delivery is unknown%' OR "
+                "LOWER(error_message) LIKE '%delivery-unknown%' OR "
+                "LOWER(error_message) LIKE '%delivery unknown%')",
+                (sync_name,),
+            )
+            row = cur.fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            conn.close()
+
     def all_depths(self) -> dict[str, int]:
         if not _table_exists(self._profile, _DLQ_TABLE):
             return {}

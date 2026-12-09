@@ -40,9 +40,15 @@ def get_status(
         if sync is not None:
             payload["retry_creates"] = bool(getattr(sync.destination, "retry_creates", False))
             if sync.sync.dlq is not None and sync.sync.dlq.enabled:
-                payload["delivery_unknown_count"] = sum(
-                    is_delivery_unknown(entry.error_message) for entry in bundle.dlq.read(name)
-                )
+                count_delivery_unknown = getattr(bundle.dlq, "count_delivery_unknown", None)
+                if callable(count_delivery_unknown):
+                    payload["delivery_unknown_count"] = count_delivery_unknown(name)
+                else:
+                    # Preserve compatibility with third-party frozen DlqBackend
+                    # implementations until they add the optional capability.
+                    payload["delivery_unknown_count"] = sum(
+                        is_delivery_unknown(entry.error_message) for entry in bundle.dlq.read(name)
+                    )
         return payload
 
     if check:

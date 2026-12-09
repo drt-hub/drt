@@ -225,6 +225,7 @@ def run_sync(
             failure_response.update(failure_metadata)
         return failure_response
 
+    row_error_details = [row_error_to_dict(error) for error in result.row_errors]
     response: dict[str, Any] = {
         "sync_name": sync_name,
         "dry_run": dry_run,
@@ -235,11 +236,9 @@ def run_sync(
         "rows_skipped": result.skipped,
         "rows_skipped_no_match": result.skipped_no_match,
         "errors": result.errors[:10],  # cap at 10 to avoid huge payloads
-        "row_errors": [row_error_to_dict(error) for error in result.row_errors[:100]],
+        "row_errors": row_error_details[:100],
         "row_errors_truncated": len(result.row_errors) > 100,
-        "delivery_unknown_count": sum(
-            row_error_to_dict(error)["delivery_unknown"] for error in result.row_errors
-        ),
+        "delivery_unknown_count": sum(detail["delivery_unknown"] for detail in row_error_details),
         "retry_creates": bool(getattr(sync.destination, "retry_creates", False)),
     }
     if result.ddl:
