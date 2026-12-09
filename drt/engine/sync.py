@@ -623,12 +623,13 @@ def run_sync(
         Aggregated SyncResult across all batches, with ``run_id`` and
         ``sync_run_id`` stamped on it.
     """
+    source_type = getattr(profile, "type", None)
     ensure_sync_hooks_allowed(
         sync,
         allow_hooks=allow_hooks,
         entry_point=hook_entry_point,
         project=project,
-        source_type=profile.type,
+        source_type=source_type,
         full_refresh=full_refresh,
     )
     backfill = sync.sync.backfill
@@ -638,7 +639,8 @@ def run_sync(
             "both features require incompatible checkpoint ordering."
         )
     if sync.sync.hooks is not None:
-        ensure_sync_hook_capabilities(sync, source_type=profile.type)
+        assert source_type is not None
+        ensure_sync_hook_capabilities(sync, source_type=source_type)
     if observer is None:
         observer = NullObserver()
     if backfill is None and (backfill_start is not None or backfill_end is not None):
