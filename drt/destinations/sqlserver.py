@@ -88,7 +88,6 @@ class SQLServerDestination(BaseSqlDestination):
     def __init__(self) -> None:
         super().__init__()
         self._managed_generated_columns: set[str] = set()
-        self._validated_merge_constraints: set[tuple[str, str, tuple[str, ...]]] = set()
 
     def reset_write_state(
         self,
@@ -97,7 +96,6 @@ class SQLServerDestination(BaseSqlDestination):
     ) -> None:
         super().reset_write_state(config, sync_options)
         self._managed_generated_columns.clear()
-        self._validated_merge_constraints.clear()
 
     def supported_modes(self) -> frozenset[str]:
         """SQL Server declares no advanced mode until atomic paths are available."""
@@ -242,9 +240,6 @@ class SQLServerDestination(BaseSqlDestination):
         """Require an exact, unfiltered primary/unique key for UPDATE-then-INSERT."""
         assert config.upsert_key
         schema, table = _split_table(config.table, config.schema_)
-        signature = (schema.casefold(), table.casefold(), tuple(config.upsert_key))
-        if signature in self._validated_merge_constraints:
-            return
         try:
             cur.execute(self._merge_constraint_query(), [schema, table])
             rows = cur.fetchall()
@@ -275,7 +270,68 @@ class SQLServerDestination(BaseSqlDestination):
                 f"covering destination.upsert_key {config.upsert_key} on "
                 f"{self._table_name(config)!r}; refusing to write."
             )
-        self._validated_merge_constraints.add(signature)
+
+    @staticmethod
+    def _writable_columns_query() -> str:
+        return (
+            "SELECT c.name, ty.name, c.is_identity, c.is_computed "
+            "FROM sys.columns AS c "
+            "JOIN sys.tables AS t ON t.object_id = c.object_id "
+            "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+            "JOIN sys.types AS ty ON ty.user_type_id = c.user_type_id "
+            "WHERE s.name = %s AND t.name = %s "
+            "ORDER BY c.column_id"
+        )
+
+    def _validate_writable_columns(
+        self,
+        cur: Any,
+        records: list[dict[str, Any]],
+        config: SQLServerDestinationConfig,
+    ) -> None:
+        """Reject source fields SQL Server generates instead of accepting writes."""
+        schema, table = _split_table(config.table, config.schema_)
+        try:
+            cur.execute(self._writable_columns_query(), [schema, table])
+            rows = cur.fetchall()
+        except Exception as exc:
+            raise ValueError(
+                f"SQL Server cannot verify writable columns for {self._table_name(config)!r}; "
+                "refusing to write."
+            ) from exc
+
+        generated: dict[str, str] = {}
+        try:
+            for row in rows:
+                column = str(row[0])
+                data_type = str(row[1]).casefold()
+                if bool(row[2]):
+                    reason = "identity"
+                elif bool(row[3]):
+                    reason = "computed"
+                elif data_type in {"timestamp", "rowversion"}:
+                    reason = "rowversion/timestamp"
+                else:
+                    continue
+                generated[column.casefold()] = reason
+        except Exception as exc:
+            raise ValueError(
+                f"SQL Server could not read writable-column metadata for "
+                f"{self._table_name(config)!r}; refusing to write."
+            ) from exc
+
+        supplied = {key.casefold(): key for record in records for key in record}
+        blocked = [
+            (supplied[column], reason) for column, reason in generated.items() if column in supplied
+        ]
+        if blocked:
+            details = ", ".join(f"{column!r} ({reason})" for column, reason in blocked)
+            raise ValueError(
+                f"SQL Server destination table {self._table_name(config)!r} has non-writable "
+                f"column(s) in the model output: {details}. Omit computed and "
+                "rowversion/timestamp columns; identity writes require IDENTITY_INSERT, "
+                "which drt does not enable."
+            )
 
     @staticmethod
     def _commit_or_raise_delivery_unknown(conn: Any) -> None:
@@ -389,6 +445,7 @@ class SQLServerDestination(BaseSqlDestination):
         sync_options: SyncOptions,
     ) -> SyncResult:
         del columns
+        self._validate_writable_columns(cur, records, config)
         if config.mode == "merge" or sync_options.mode == "mirror":
             assert config.upsert_key
             missing = [
@@ -752,9 +809,6 @@ class SQLServerDestination(BaseSqlDestination):
                 f"Destination table {self._table_name(config)!r} must have a full PRIMARY KEY "
                 f"or UNIQUE constraint exactly covering destination.upsert_key {upsert_keys}."
             )
-        self._validated_merge_constraints.add(
-            (schema.casefold(), table.casefold(), tuple(upsert_keys))
-        )
 
     @staticmethod
     def _managed_normalize_identifier(identifier: str) -> str:
