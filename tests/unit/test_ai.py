@@ -212,7 +212,7 @@ def test_ai_preflight_does_not_retain_generator_rows() -> None:
     client = FakeAiClient(estimated_tokens=1)
     source_rows = ({"name": name, "email": f"{name}@example.com"} for name in ("a", "b"))
 
-    replay, ai_rows, ai_tokens, previews = _preflight_ai(
+    replay, ai_rows, ai_tokens, previews, contract_error, extracted_rows = _preflight_ai(
         source_rows,
         sync,
         client,
@@ -224,9 +224,14 @@ def test_ai_preflight_does_not_retain_generator_rows() -> None:
     assert ai_rows == 2
     assert ai_tokens == 2
     assert previews == []
+    assert contract_error is None
+    assert extracted_rows == 2
 
 
-def test_ai_preflight_enforces_column_contract_before_counting_rows(tmp_path: Path) -> None:
+@pytest.mark.parametrize("on_error", ["fail", "skip"])
+def test_ai_preflight_reports_column_contract_failure_in_result(
+    tmp_path: Path, on_error: str
+) -> None:
     sync = SyncConfig.model_validate(
         {
             "name": "enrich",
@@ -234,22 +239,26 @@ def test_ai_preflight_enforces_column_contract_before_counting_rows(tmp_path: Pa
             "destination": {"type": "rest_api", "url": "https://example.invalid"},
             "columns": [{"name": "name", "type": "string"}],
             "contract": {"enforced": True, "on_extra_columns": "fail"},
-            "sync": {"ai": _ai()},
+            "sync": {"ai": _ai(), "on_error": on_error},
         }
     )
     client = FakeAiClient(estimated_tokens=1)
+    destination = _Destination()
 
-    with pytest.raises(ValueError, match="Column contract violation"):
-        run_sync(
-            sync,
-            _Source([{"name": 123}]),
-            _Destination(),
-            BigQueryProfile(type="bigquery", project="p", dataset="d"),
-            tmp_path,
-            dry_run=True,
-            ai_client=client,
-        )
+    result = run_sync(
+        sync,
+        _Source([{"name": 123}]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        dry_run=True,
+        ai_client=client,
+    )
 
+    assert result.failed == 1
+    assert result.rows_extracted == 1
+    assert result.errors == ["Column contract violation: 'name' expected string, actual integer."]
+    assert destination.calls == []
     assert client.requests == []
 
 
@@ -268,7 +277,7 @@ def test_ai_preflight_applies_drop_extra_columns_before_prompt_rendering() -> No
     )
     client = FakeAiClient(estimated_tokens=1)
 
-    _, ai_rows, _, previews = _preflight_ai(
+    _, ai_rows, _, previews, contract_error, extracted_rows = _preflight_ai(
         iter([{"name": "Ada", "extra": "secret"}]),
         sync,
         client,
@@ -279,6 +288,8 @@ def test_ai_preflight_applies_drop_extra_columns_before_prompt_rendering() -> No
     assert ai_rows == 1
     assert previews == ["Ada"]
     assert client.requests[0].prompt == "Ada"
+    assert contract_error is None
+    assert extracted_rows == 1
 
 
 def test_ai_rejects_windowed_backfill() -> None:

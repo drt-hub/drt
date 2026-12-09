@@ -367,7 +367,7 @@ def _preflight_ai(
     lookup_maps: dict[str, tuple[LookupConfig, dict[tuple[Any, ...], Any]]],
     *,
     ai_preview: bool,
-) -> tuple[Iterator[dict[str, Any]], int, int, list[str]]:
+) -> tuple[Iterator[dict[str, Any]], int, int, list[str], str | None, int]:
     """Render and estimate the complete AI input before any generation.
 
     AI execution is fail-closed in this phase, but keeping this as a real
@@ -382,18 +382,22 @@ def _preflight_ai(
     assert ai_config is not None
 
     eligible_rows = 0
+    extracted_rows = 0
     input_tokens = 0
     previews: list[str] = []
+    contract_error: str | None = None
     contract = sync.contract if sync.columns is not None else None
     contract_checked = False
     for raw_batch in batch(records_iter, sync.sync.batch_size):
+        extracted_rows += len(raw_batch)
         record_batch = [dict(record) for record in raw_batch]
         if contract is not None and contract.enforced and not contract_checked:
             contract_checked = True
             assert sync.columns is not None
             contract_check = check_contract(record_batch, sync.columns, contract.on_extra_columns)
             if not contract_check.passed:
-                raise ValueError(contract_check.message())
+                contract_error = contract_check.message()
+                break
         if contract is not None and contract.enforced:
             if contract.on_extra_columns == "drop":
                 assert sync.columns is not None
@@ -442,7 +446,7 @@ def _preflight_ai(
 
     # Phase 1 only preflights. PR 2 will re-extract after the guards pass for
     # the execution/generation pass; never retain the first source stream here.
-    return iter(()), eligible_rows, input_tokens, previews
+    return iter(()), eligible_rows, input_tokens, previews, contract_error, extracted_rows
 
 
 class _stage_ctx:
@@ -1978,7 +1982,14 @@ def _run_sync_body(
     try:
         if ai_config is not None:
             assert ai_adapter is not None
-            records_iter, ai_rows, ai_tokens, ai_previews = _preflight_ai(
+            (
+                records_iter,
+                ai_rows,
+                ai_tokens,
+                ai_previews,
+                preflight_contract_error,
+                preflight_extracted_rows,
+            ) = _preflight_ai(
                 records_iter,
                 sync,
                 ai_adapter,
@@ -1988,7 +1999,13 @@ def _run_sync_body(
             total_result.ai_rows = ai_rows
             total_result.ai_input_tokens_estimate = ai_tokens
             total_result.ai_prompt_previews = ai_previews
-            if not contract_failed:
+            if preflight_contract_error is not None:
+                stream_consumed = False
+                contract_failed = True
+                total_result.rows_extracted += preflight_extracted_rows
+                total_result.failed += 1
+                total_result.errors.append(preflight_contract_error)
+            elif not contract_failed:
                 records_iter = _reextract_for_ai()
                 if extract_limit is not None:
                     records_iter = islice(records_iter, extract_limit)
