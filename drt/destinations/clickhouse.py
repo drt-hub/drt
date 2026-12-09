@@ -116,6 +116,8 @@ class ClickHouseDestination:
         self._managed_allowed_columns: set[str] | None = None
         self._managed_dry_run_created = False
         self._managed_is_replacing_merge_tree: bool | None = None
+        self._managed_engine_name: str | None = None
+        self._managed_engine_version_column: str | None = None
         self._managed_json_columns: set[str] = set()
         self._managed_decimal_string_columns: set[str] = set()
 
@@ -219,14 +221,19 @@ class ClickHouseDestination:
                         )
                 self._managed_known_columns.update(normalized_batch)
                 if config.on_schema_change != "ignore":
-                    self._managed_known_destination_types.update(
-                        {
-                            column: self._managed_clickhouse_type(
-                                column, sync_options._source_column_types.get(column), records
-                            )
-                            for column in unseen
-                        }
-                    )
+                    new_types = {
+                        column: self._managed_clickhouse_type(
+                            column, sync_options._source_column_types.get(column), records
+                        )
+                        for column in unseen
+                    }
+                    if self._managed_is_replacing_merge_tree:
+                        self._managed_validate_replacing_merge_records(
+                            records,
+                            {**self._managed_known_destination_types, **new_types},
+                            config.table,
+                        )
+                    self._managed_known_destination_types.update(new_types)
                 self._managed_validate_values_against_destination_types(
                     records, self._managed_known_destination_types, config.table
                 )
@@ -319,6 +326,43 @@ class ClickHouseDestination:
                     f"Destination table {config.table!r} is missing upsert_key column(s) "
                     f"{missing_upsert_columns}; drt never adds or changes key constraints."
                 )
+            new_columns = [column for column in source_columns if column not in by_name]
+            sparse_columns = dict(self._managed_known_destination_types)
+            if config.on_schema_change == "append_new_columns":
+                sparse_columns.update(
+                    {
+                        column: self._managed_clickhouse_type(
+                            column, sync_options._source_column_types.get(column), records
+                        )
+                        for column in new_columns
+                    }
+                )
+            needs_engine = config.version_column is not None or (
+                bool(config.upsert_key) and self._managed_batch_is_sparse(records, sparse_columns)
+            )
+            if needs_engine:
+                engine_name, engine_version_column = self._managed_describe_engine(
+                    client, table_q, config.table
+                )
+                if config.version_column and (
+                    not self._managed_is_replacing_merge_tree
+                    or engine_version_column != config.version_column
+                ):
+                    configured = config.version_column
+                    actual = engine_version_column or "no version column"
+                    raise ValueError(
+                        f"Managed ClickHouse table {config.table!r} uses engine "
+                        f"{engine_name} with {actual}, not the configured version_column "
+                        f"{configured!r}; it must use ReplacingMergeTree({configured})."
+                    )
+                if config.upsert_key and not self._managed_is_replacing_merge_tree:
+                    raise ValueError(
+                        f"Managed ClickHouse table {config.table!r} has engine {engine_name}, but "
+                        "destination.upsert_key requires ReplacingMergeTree."
+                    )
+            else:
+                engine_name = ""
+                engine_version_column = None
             if config.version_column:
                 destination_version = by_name.get(config.version_column)
                 if destination_version is None:
@@ -337,13 +381,10 @@ class ClickHouseDestination:
                         "but it must be a UInt/Int or DateTime family column. Migrate the "
                         "table before loading."
                     )
-            if config.upsert_key and self._managed_batch_is_sparse(
-                records, self._managed_known_destination_types
-            ):
-                if self._managed_table_uses_replacing_merge_tree(client, table_q, config.table):
-                    self._managed_validate_replacing_merge_records(
-                        records, self._managed_known_destination_types, config.table
-                    )
+            if self._managed_is_replacing_merge_tree:
+                self._managed_validate_replacing_merge_records(
+                    records, sparse_columns, config.table
+                )
 
             self._managed_reconstruct_encoded_columns(
                 records,
@@ -367,7 +408,6 @@ class ClickHouseDestination:
                 records, self._managed_known_destination_types, config.table
             )
 
-            new_columns = [column for column in source_columns if column not in by_name]
             sync_options._managed_new_columns.update(new_columns)
             if new_columns and config.on_schema_change == "fail":
                 raise self._managed_new_columns_error(config.table, new_columns)
@@ -388,16 +428,6 @@ class ClickHouseDestination:
                         self._execute_managed_ddl(client, statement, "ALTER", config.table)
                         ddl.append(statement)
                         sync_options._executed_ddl.append(statement)
-                        if self._swap_shadow_created and self._swap_table == config.table:
-                            shadow = f"{config.table}__drt_swap"
-                            shadow_statement = statement.replace(
-                                f"ALTER TABLE {table_q} ",
-                                f"ALTER TABLE {self._quote_ident(shadow)} ",
-                                1,
-                            )
-                            self._execute_managed_ddl(client, shadow_statement, "ALTER", shadow)
-                            ddl.append(shadow_statement)
-                            sync_options._executed_ddl.append(shadow_statement)
 
             self._managed_known_columns.update(normalized_batch)
             if config.on_schema_change != "ignore":
@@ -439,6 +469,12 @@ class ClickHouseDestination:
             )
 
     @staticmethod
+    def _managed_batch_is_sparse(
+        records: list[dict[str, Any]], destination_columns: dict[str, str]
+    ) -> bool:
+        return any(column not in record for record in records for column in destination_columns)
+
+    @staticmethod
     def _managed_new_columns_error(table: str, columns: list[str]) -> ValueError:
         return ValueError(
             f"Source has new column(s) {sorted(columns)} not present in destination table "
@@ -476,32 +512,37 @@ class ClickHouseDestination:
         """Return the exact values that the managed insert path will send."""
         return self._managed_encode_json_columns(self._managed_filter_columns(records, table))
 
-    @staticmethod
-    def _managed_batch_is_sparse(
-        records: list[dict[str, Any]], destination_columns: dict[str, str]
-    ) -> bool:
-        return any(column not in record for record in records for column in destination_columns)
-
-    def _managed_table_uses_replacing_merge_tree(
+    def _managed_describe_engine(
         self, client: Any, table_q: str, table: str
-    ) -> bool:
-        """Inspect the existing table before applying replacement semantics."""
-        if self._managed_is_replacing_merge_tree is None:
+    ) -> tuple[str, str | None]:
+        """Inspect the existing table engine and ReplacingMergeTree version."""
+        if self._managed_engine_name is None:
             result = client.query(f"SHOW CREATE TABLE {table_q}")
             if not result.result_rows:
                 raise RuntimeError(
                     f"Could not inspect the engine for managed ClickHouse table {table!r}."
                 )
             statement = str(result.result_rows[0][0])
-            match = re.search(r"\bENGINE\s*=\s*([A-Za-z][A-Za-z0-9_]*)", statement, re.IGNORECASE)
+            match = re.search(
+                r"\bENGINE\s*=\s*([A-Za-z][A-Za-z0-9_]*)(?:\s*\(([^)]*)\))?",
+                statement,
+                re.IGNORECASE,
+            )
             if match is None:
                 raise RuntimeError(
                     f"Could not determine the engine for managed ClickHouse table {table!r}."
                 )
-            self._managed_is_replacing_merge_tree = (
-                match.group(1).casefold().endswith("replacingmergetree")
+            self._managed_engine_name = match.group(1)
+            self._managed_is_replacing_merge_tree = self._managed_engine_name.casefold().endswith(
+                "replacingmergetree"
             )
-        return self._managed_is_replacing_merge_tree
+            if self._managed_is_replacing_merge_tree and match.group(2):
+                version = match.group(2).strip().split(",", 1)[-1].strip()
+                if version.startswith("`") and version.endswith("`"):
+                    version = version[1:-1].replace("``", "`")
+                self._managed_engine_version_column = version
+        assert self._managed_is_replacing_merge_tree is not None
+        return self._managed_engine_name, self._managed_engine_version_column
 
     def _managed_destination_columns(self) -> dict[str, _ClickHouseTableColumn]:
         return {
@@ -1180,6 +1221,8 @@ class ClickHouseDestination:
         self._managed_allowed_columns = None
         self._managed_dry_run_created = False
         self._managed_is_replacing_merge_tree = None
+        self._managed_engine_name = None
+        self._managed_engine_version_column = None
         self._managed_json_columns = set()
         self._managed_decimal_string_columns = set()
 

@@ -8,7 +8,7 @@
 
 | Destination | Coverage note |
 |---|---|
-| `clickhouse` | Managed-table CREATE/ALTER statements are previewed without execution. |
+| `clickhouse` | Managed-table CREATE/ALTER statements are previewed for append/upsert-family syncs; managed mirror and replace configurations are rejected. |
 | `databricks` | True keyed target diff. |
 | `mysql` | Managed-table CREATE/ALTER statements are previewed without execution. |
 | `postgres` | Managed-table CREATE/ALTER statements are previewed without execution. |

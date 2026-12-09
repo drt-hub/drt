@@ -1395,6 +1395,24 @@ class SyncConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _check_clickhouse_managed_table_mode(self) -> SyncConfig:
+        """Keep ClickHouse managed-table DDL on the append/upsert path."""
+        if destination_type_of(self.destination) != "clickhouse":
+            return self
+        managed_requested = bool(
+            getattr(self.destination, "manage_table", False)
+            or getattr(self.destination, "version_column", None)
+            or getattr(self.destination, "on_schema_change", "fail") != "fail"
+        )
+        if managed_requested and self.sync.mode in {"mirror", "replace"}:
+            raise ValueError(
+                "ClickHouse managed destination tables (manage_table, on_schema_change, or "
+                "version_column) are not supported with sync.mode: "
+                f"{self.sync.mode}; use an append/upsert mode or manage the table separately."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _check_salesforce_bulk_match_policy(self) -> SyncConfig:
         """Validate Salesforce's match-policy/write-operation pairing eagerly."""
         if not isinstance(self.destination, SalesforceBulkDestinationConfig):

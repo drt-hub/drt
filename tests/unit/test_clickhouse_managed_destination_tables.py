@@ -262,12 +262,41 @@ def test_existing_version_column_must_have_a_supported_family() -> None:
                 ("updated_at", "Float64", "", "", "", ""),
             ]
         ),
+        _result([("CREATE TABLE scores ENGINE = ReplacingMergeTree(updated_at) ORDER BY id",)]),
     ]
     options = SyncOptions()
     options._source_column_types = {"id": "integer", "updated_at": "timestamp"}
 
     with patch.object(destination, "_connect", return_value=client):
         with pytest.raises(ValueError, match="version column.*Float64"):
+            destination.prepare_table(
+                [{"id": 1, "updated_at": "2026-01-01T00:00:00"}],
+                _config(manage_table=True, version_column="updated_at"),
+                options,
+                dry_run=False,
+            )
+
+    client.command.assert_not_called()
+
+
+def test_existing_version_column_requires_matching_replacing_merge_engine() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result(
+            [
+                ("id", "Int64", "", "", "", ""),
+                ("updated_at", "DateTime64(6)", "", "", "", ""),
+            ]
+        ),
+        _result([("CREATE TABLE scores ENGINE = MergeTree ORDER BY id",)]),
+    ]
+    options = SyncOptions()
+    options._source_column_types = {"id": "integer", "updated_at": "timestamp"}
+
+    with patch.object(destination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="not the configured version_column.*updated_at"):
             destination.prepare_table(
                 [{"id": 1, "updated_at": "2026-01-01T00:00:00"}],
                 _config(manage_table=True, version_column="updated_at"),
@@ -341,6 +370,7 @@ def test_real_managed_load_validates_known_version_type_on_every_batch() -> None
                 ("version", "UInt8", "", "", "", ""),
             ]
         ),
+        _result([("CREATE TABLE scores ENGINE = ReplacingMergeTree(version) ORDER BY id",)]),
     ]
     config = _config(manage_table=True, version_column="version")
     options = SyncOptions()
@@ -425,7 +455,7 @@ def test_dry_run_ignore_does_not_reintroduce_an_earlier_ignored_column() -> None
     assert third.records == [{"id": 3}]
 
 
-def test_existing_merge_tree_allows_sparse_keyed_batches() -> None:
+def test_existing_merge_tree_rejects_sparse_keyed_batches() -> None:
     destination = ClickHouseDestination()
     client = MagicMock()
     client.query.side_effect = [
@@ -441,10 +471,31 @@ def test_existing_merge_tree_allows_sparse_keyed_batches() -> None:
     config = _config(manage_table=True)
 
     with patch.object(destination, "_connect", return_value=client):
-        result = destination.load([{"id": 1}], config, SyncOptions())
+        with pytest.raises(ValueError, match="engine MergeTree.*requires ReplacingMergeTree"):
+            destination.load([{"id": 1}], config, SyncOptions())
 
-    assert result.success == 1
-    assert client.insert.call_args.kwargs["column_names"] == ["id"]
+    client.insert.assert_not_called()
+
+
+def test_appending_new_column_does_not_bypass_sparse_replacing_merge_guard() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result([("id", "Int64", "", "", "", ""), ("note", "Nullable(String)", "", "", "", "")]),
+        _result([(1,)]),
+        _result([("id", "Int64", "", "", "", ""), ("note", "Nullable(String)", "", "", "", "")]),
+        _result([("CREATE TABLE scores ENGINE = ReplacingMergeTree ORDER BY id",)]),
+    ]
+    config = _config(manage_table=True, on_schema_change="append_new_columns")
+
+    with patch.object(destination, "_connect", return_value=client):
+        destination.load([{"id": 1, "note": "kept"}], config, SyncOptions())
+        with pytest.raises(ValueError, match="ReplacingMergeTree.*sparse records.*note"):
+            destination.load([{"id": 2, "added": "new"}], config, SyncOptions())
+
+    client.insert.assert_called_once()
+    assert not any("ADD COLUMN" in call.args[0] for call in client.command.call_args_list)
 
 
 def test_reset_write_state_starts_a_second_sync_clean_on_one_destination() -> None:
@@ -863,27 +914,6 @@ def test_unmappable_python_value_is_refused_clearly() -> None:
         ClickHouseDestination._managed_clickhouse_type("value", None, [{"value": object()}])
 
 
-def test_managed_load_preserves_swap_engine_ddl_shape() -> None:
-    destination = ClickHouseDestination()
-    client = MagicMock()
-    client.query.side_effect = [
-        _result([(0,)]),
-        _result([("id", "Int64", "", "", "", ""), ("score", "Nullable(Float64)", "", "", "", "")]),
-    ]
-    config = _config(manage_table=True)
-    options = SyncOptions(mode="replace", replace_strategy="swap")
-    options._source_column_types = {"id": "integer", "score": "number"}
-
-    with patch.object(destination, "_connect", return_value=client):
-        result = destination.load([{"id": 1, "score": 0.5}], config, options)
-
-    assert result.ddl[0].startswith("CREATE TABLE IF NOT EXISTS `analytics`.`scores`")
-    assert any(
-        "CREATE TABLE `analytics`.`scores__drt_swap` AS" in call.args[0]
-        for call in client.command.call_args_list
-    )
-
-
 def test_swap_guard_quotes_embedded_backticks_in_key() -> None:
     destination = ClickHouseDestination()
     client = MagicMock()
@@ -901,31 +931,6 @@ def test_swap_guard_quotes_embedded_backticks_in_key() -> None:
 
     assert "isNull(`back``tick`)" in client.query.call_args_list[1].args[0]
     assert "ifNull(toString(`back``tick`), '')" in client.query.call_args_list[1].args[0]
-
-
-def test_append_alters_an_existing_replace_shadow_too() -> None:
-    destination = ClickHouseDestination()
-    destination._swap_shadow_created = True
-    destination._swap_table = "analytics.scores"
-    client = MagicMock()
-    client.query.side_effect = [
-        _result([(1,)]),
-        _result([("id", "Int64", "", "", "", "")]),
-    ]
-    options = SyncOptions()
-    options._source_column_types = {"note": "string"}
-
-    with patch.object(destination, "_connect", return_value=client):
-        preparation = destination.prepare_table(
-            [{"id": 1, "note": "new"}],
-            _config(manage_table=False, on_schema_change="append_new_columns"),
-            options,
-            dry_run=False,
-        )
-
-    assert len(preparation.ddl) == 2
-    assert [call.args[0] for call in client.command.call_args_list] == preparation.ddl
-    assert preparation.ddl[1].startswith("ALTER TABLE `analytics`.`scores__drt_swap` ADD COLUMN")
 
 
 @pytest.mark.parametrize(
@@ -1062,7 +1067,14 @@ def test_existing_table_missing_key_or_version_is_refused() -> None:
     ]:
         destination = ClickHouseDestination()
         client = MagicMock()
-        client.query.side_effect = [_result([(1,)]), _result(rows)]
+        query_results = [_result([(1,)]), _result(rows)]
+        if overrides:
+            query_results.append(
+                _result(
+                    [("CREATE TABLE scores ENGINE = ReplacingMergeTree(updated_at) ORDER BY id",)]
+                )
+            )
+        client.query.side_effect = query_results
         with patch.object(destination, "_connect", return_value=client):
             with pytest.raises(ValueError, match=message):
                 destination.prepare_table(
@@ -1510,3 +1522,21 @@ def test_sync_config_reserves_clickhouse_version_column_and_accepts_non_sql_poli
         sync={"write_policy": "fill_empty"},
     )
     assert config.sync.write_policy == "fill_empty"
+
+
+@pytest.mark.parametrize("mode", ["mirror", "replace"])
+def test_clickhouse_managed_tables_reject_destructive_sync_modes(mode: str) -> None:
+    with pytest.raises(ValueError, match=f"not supported with sync.mode: {mode}"):
+        SyncConfig(
+            name="scores",
+            model="scores",
+            destination={
+                "type": "clickhouse",
+                "host": "localhost",
+                "database": "analytics",
+                "table": "scores",
+                "upsert_key": ["id"],
+                "manage_table": True,
+            },
+            sync={"mode": mode},
+        )

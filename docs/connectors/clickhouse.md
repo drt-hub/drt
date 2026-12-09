@@ -32,7 +32,7 @@ destination:
 | `upsert_key` | list[str] \| null | null | With `manage_table: true`, creates a `ReplacingMergeTree` ordered by these columns. Existing tables are never retyped. **Required** for `sync.mode: mirror`. |
 | `version_column` | string \| null | null | Optional monotonic UInt/Int/DateTime column passed to `ReplacingMergeTree(version_column)` for deterministic winner selection. The column must be present and non-null in every managed batch. |
 | `secure` | bool | `false` | Use HTTPS/TLS for the connection. Set the port explicitly for your deployment (typically `8443`). |
-| `manage_table` | bool | `false` | Opt in to CREATE/ALTER schema management before the first write. |
+| `manage_table` | bool | `false` | Opt in to CREATE/ALTER schema management before the first append/upsert write. |
 | `on_schema_change` | `fail` \| `ignore` \| `append_new_columns` | `fail` | Policy for source columns absent from the target. Additions are nullable; drt never drops or retypes columns. |
 
 ## Authentication
@@ -79,6 +79,13 @@ backward-compatible unversioned engine. Without a key it is `MergeTree ORDER BY 
 Key and version columns are non-null so the generated engine expressions are valid on stock
 ClickHouse, while other created columns are `Nullable(...)`.
 
+Managed tables are intentionally limited to append/upsert-family syncs: plain `MergeTree`
+without `upsert_key`, or `ReplacingMergeTree` with `upsert_key` and an optional
+`version_column`. `manage_table`, `on_schema_change`, and `version_column` are rejected with
+`sync.mode: mirror` or `sync.mode: replace`; use an unmanaged, pre-provisioned table for those
+destructive modes. An existing versioned table must use `ReplacingMergeTree` with the configured
+version column, or drt refuses the load.
+
 The inferred types are deliberately small: `String`, `Int64`, `Float64`, `Bool`, `Date`,
 `DateTime64(6)`, bounded `Decimal(P,S)`, and JSON objects/lists represented as `String`. Decimal
 precision and scale are derived from the batch and capped at Decimal128 precision 38; a Decimal
@@ -91,8 +98,6 @@ have a declared `sync.columns[].type: json`; otherwise drt refuses the batch rat
 at the encoding.
 
 `drt run --dry-run` and `drt plan` show the same CREATE/ALTER statements without executing them.
-For a `replace_strategy: swap` run, the shadow is still created with `CREATE TABLE shadow AS
-live`, so its `ReplacingMergeTree`/`MergeTree` engine and ordering survive the exchange.
 
 `ReplacingMergeTree` deduplication is merge-time behavior, not an update-in-place operation. Without
 `version_column`, the winner among duplicate keys is nondeterministic at merge time; drt records
@@ -125,6 +130,8 @@ sync:
   mode: replace
 ```
 
+Managed-table options are not valid with replace; the target must be provisioned separately.
+
 **Zero-downtime replace via staging swap:**
 ```yaml
 sync:
@@ -150,6 +157,9 @@ destination:
   table: analytics.scores
   upsert_key: [user_id]   # required for mirror (was informational only)
 ```
+
+Mirror mode likewise does not accept ClickHouse managed-table options. The target must be
+provisioned separately with the desired engine and ordering.
 
 Mirror INSERTs every source row (same as `full`), then issues a single `ALTER TABLE ... DELETE WHERE <upsert_key> NOT IN (<observed>)` **mutation** from `finalize_sync` that removes destination rows whose key was not observed. The mutation runs with `mutations_sync=1` so the call blocks until the mutation finishes.
 

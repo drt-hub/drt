@@ -83,7 +83,9 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
         "(later ADR 0026 slices).",
     ),
     "clickhouse": PlanCoverage(
-        "available", "Managed-table CREATE/ALTER statements are previewed without execution."
+        "available",
+        "Managed-table CREATE/ALTER statements are previewed for append/upsert-family syncs; "
+        "managed mirror and replace configurations are rejected.",
     ),
     "bigquery": PlanCoverage(
         "partial",

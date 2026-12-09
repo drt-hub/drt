@@ -73,7 +73,7 @@ def _config(table: str, host: str, port: int, **extra: Any) -> ClickHouseDestina
     return ClickHouseDestinationConfig(**values)
 
 
-def test_managed_clickhouse_create_append_drift_dedup_and_swap() -> None:
+def test_managed_clickhouse_create_append_drift_and_dedup() -> None:
     container, client, host, port = _start_client()
     try:
         table = "drt_managed_clickhouse"
@@ -170,40 +170,19 @@ def test_managed_clickhouse_create_append_drift_dedup_and_swap() -> None:
             client.query(f"SELECT count() FROM `{table}` FINAL WHERE id = 1").result_rows[0][0] == 1
         )
 
-        # CREATE TABLE AS copies the managed engine to the swap shadow before
-        # EXCHANGE TABLES promotes it.
-        swap_destination = ClickHouseDestination()
-        swap_options = SyncOptions(mode="replace", replace_strategy="swap")
-        swap = swap_destination.load(
-            [
-                {
-                    "id": 10,
-                    "score": 10.0,
-                    "active": True,
-                    "seen_at": datetime(2026, 1, 4),
-                    "note": "swap",
-                }
-            ],
-            _config(table, host, port, manage_table=True),
-            swap_options,
-        )
-        assert swap.success == 1
-        swap_destination.finalize_sync(_config(table, host, port, manage_table=True), swap_options)
-        assert client.query(f"SELECT id FROM `{table}` FINAL").result_rows == [(10,)]
-        assert (
-            "ReplacingMergeTree" in client.query(f"SHOW CREATE TABLE `{table}`").result_rows[0][0]
-        )
     finally:
         client.close()
         container.stop()
 
 
-def test_managed_clickhouse_rejects_sparse_replacing_merge_batch() -> None:
+def test_managed_clickhouse_rejects_sparse_replacing_merge_batch_including_new_columns() -> None:
     container, client, host, port = _start_client()
     try:
         table = "drt_managed_clickhouse_sparse_batch"
         client.command(f"DROP TABLE IF EXISTS `{table}`")
-        config = _config(table, host, port, manage_table=True)
+        config = _config(
+            table, host, port, manage_table=True, on_schema_change="append_new_columns"
+        )
         destination = ClickHouseDestination()
         first = destination.load(
             [{"id": 1, "value": "kept"}],
@@ -213,15 +192,18 @@ def test_managed_clickhouse_rejects_sparse_replacing_merge_batch() -> None:
         assert first.success == 1
 
         with pytest.raises(ValueError, match="ReplacingMergeTree.*sparse records.*value"):
-            destination.load([{"id": 2}], config, SyncOptions())
+            destination.load([{"id": 2, "added": "new"}], config, SyncOptions())
 
         assert client.query(f"SELECT count() FROM `{table}`").result_rows[0][0] == 1
+        assert "added" not in {
+            row[0] for row in client.query(f"DESCRIBE TABLE `{table}`").result_rows
+        }
     finally:
         client.close()
         container.stop()
 
 
-def test_managed_clickhouse_allows_sparse_batch_on_existing_merge_tree() -> None:
+def test_managed_clickhouse_allows_sparse_batch_on_existing_plain_merge_tree() -> None:
     container, client, host, port = _start_client()
     try:
         table = "drt_managed_clickhouse_sparse_merge_tree"
@@ -230,7 +212,7 @@ def test_managed_clickhouse_allows_sparse_batch_on_existing_merge_tree() -> None
             f"CREATE TABLE `{table}` (`id` Int64, `value` Nullable(String)) "
             "ENGINE = MergeTree ORDER BY `id`"
         )
-        config = _config(table, host, port, manage_table=True)
+        config = _config(table, host, port, manage_table=True, upsert_key=None)
         destination = ClickHouseDestination()
 
         assert destination.load([{"id": 1, "value": "kept"}], config, SyncOptions()).success == 1
