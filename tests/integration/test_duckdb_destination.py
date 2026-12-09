@@ -762,6 +762,42 @@ def test_compute_diff_compares_duckdb_json_scalars_as_values(tmp_path: Path) -> 
     ]
 
 
+def test_compute_diff_distinguishes_duckdb_json_null_from_sql_null(tmp_path: Path) -> None:
+    path = tmp_path / "json-null-diff.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, payload JSON); "
+        "INSERT INTO users VALUES (1, NULL), (2, 'null')",
+    )
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    json_null_against_sql_null = compute_diff([{"id": 1, "payload": "null"}], config, _options())
+    sql_null_against_json_null = compute_diff([{"id": 2, "payload": None}], config, _options())
+
+    assert len(json_null_against_sql_null.updated) == 1
+    assert len(sql_null_against_json_null.updated) == 1
+
+
+def test_compute_diff_resolves_duckdb_upsert_key_case_insensitively(tmp_path: Path) -> None:
+    path = tmp_path / "case-insensitive-key-diff.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR); "
+        "INSERT INTO users VALUES (1, 'Ada')",
+    )
+    config = _config(path, table="users", mode="merge", key=["ID"])
+
+    diff = compute_diff(
+        [{"ID": 1, "name": "Ada"}],
+        config,
+        SyncOptions(mode="replace", on_error="fail", batch_size=100),
+    )
+
+    assert diff.added == []
+    assert diff.deleted == []
+    assert diff.replaced == []
+
+
 def test_compute_diff_rejects_json_object_upsert_key(tmp_path: Path) -> None:
     config = _config(tmp_path / "json-key.duckdb", table="users", mode="merge", key=["id"])
 

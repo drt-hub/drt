@@ -338,6 +338,22 @@ class _DuckDBRows(list[dict[str, Any]]):
         self.json_columns = json_columns
 
 
+class _DuckDBJsonNull:
+    """Marker for JSON null, which is distinct from SQL NULL."""
+
+    def __repr__(self) -> str:
+        return "<JSON null>"
+
+    def __eq__(self, other: object) -> bool:
+        return isinstance(other, _DuckDBJsonNull)
+
+    def __hash__(self) -> int:
+        return hash(_DuckDBJsonNull)
+
+
+_DUCKDB_JSON_NULL = _DuckDBJsonNull()
+
+
 def _fetch_rows_duckdb(
     config: DuckDBDestinationConfig,
     query: str,
@@ -388,9 +404,10 @@ def _canonicalize_duckdb_json(value: Any) -> Any:
     if not isinstance(value, str):
         return value
     try:
-        return json.loads(value)
+        parsed = json.loads(value)
     except json.JSONDecodeError:
         return value
+    return _DUCKDB_JSON_NULL if parsed is None else parsed
 
 
 # ---------------------------------------------------------------------------

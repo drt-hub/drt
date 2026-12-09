@@ -187,6 +187,36 @@ def _writes_full_row(config: DestinationConfig, sync_options: SyncOptions) -> bo
     return sync_options.mode == "replace"
 
 
+def _row_value(row: dict[str, Any], column: str, *, case_insensitive: bool) -> Any:
+    """Read a row field using the destination's identifier matching rules."""
+    if column in row or not case_insensitive:
+        return row.get(column)
+    matches = [name for name in row if name.lower() == column.lower()]
+    return row[matches[0]] if len(matches) == 1 else row.get(column)
+
+
+def _reconcile_row_case(
+    old: dict[str, Any], new: dict[str, Any], *, case_insensitive: bool
+) -> dict[str, Any]:
+    """Align destination fields with source casing for value comparison."""
+    if not case_insensitive:
+        return old
+
+    reconciled: dict[str, Any] = {}
+    used: set[str] = set()
+    for column in new:
+        if column in old:
+            reconciled[column] = old[column]
+            used.add(column)
+            continue
+        matches = [name for name in old if name not in used and name.lower() == column.lower()]
+        if len(matches) == 1:
+            reconciled[column] = old[matches[0]]
+            used.add(matches[0])
+    reconciled.update({column: value for column, value in old.items() if column not in used})
+    return reconciled
+
+
 def _changed_fields_for_config(
     config: DestinationConfig,
     old: dict[str, Any],
@@ -197,6 +227,7 @@ def _changed_fields_for_config(
 ) -> dict[str, tuple[Any, Any]]:
     """Compare rows using the destination's value representation."""
     if isinstance(config, DuckDBDestinationConfig):
+        old = _reconcile_row_case(old, new, case_insensitive=True)
         # The query helper has already canonicalized native JSON columns using
         # the type from DuckDB's result description. VARCHAR values that happen
         # to contain JSON remain ordinary strings.
@@ -611,7 +642,9 @@ def compute_diff(
     # keyed fetch can never see — so that path keeps the full ``SELECT *`` scan.
     source_keys: set[tuple[Any, ...]] = set()
     for record in records:
-        source_keys.add(tuple(record.get(c) for c in upsert_key))
+        source_keys.add(
+            tuple(_row_value(record, c, case_insensitive=case_insensitive) for c in upsert_key)
+        )
 
     # keyed fetch is sound only when ``deleted`` is not the source-key
     # complement (mode != "replace") and there are records to key on (we read
@@ -673,7 +706,7 @@ def compute_diff(
     _reject_json_upsert_keys(dest_rows, upsert_key)
     dest_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
     for row in dest_rows:
-        key = tuple(row.get(c) for c in upsert_key)
+        key = tuple(_row_value(row, c, case_insensitive=case_insensitive) for c in upsert_key)
         dest_by_key[key] = row
 
     added: list[dict[str, Any]] = []
@@ -688,7 +721,7 @@ def compute_diff(
     # as the writes would leave it so the diff (and the plan hashes) match the real run.
     track_writes = sync_options.uses_fill_empty and not writes_full_row
     for record in records:
-        key = tuple(record.get(c) for c in upsert_key)
+        key = tuple(_row_value(record, c, case_insensitive=case_insensitive) for c in upsert_key)
         existing = dest_by_key.get(key)
         if existing is None:
             added.append(record)
@@ -746,7 +779,10 @@ def compute_diff(
         # whose key the source lacks, including duplicates of one key, and a
         # delete guard must not undercount a table without a unique key.
         deleted = [
-            row for row in dest_rows if tuple(row.get(c) for c in upsert_key) not in source_keys
+            row
+            for row in dest_rows
+            if tuple(_row_value(row, c, case_insensitive=case_insensitive) for c in upsert_key)
+            not in source_keys
         ]
         delete_reason = "replace"
         delete_baseline = len(dest_rows)

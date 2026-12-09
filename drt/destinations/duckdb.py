@@ -77,6 +77,8 @@ def _table_parts(table: str) -> tuple[str, str]:
 class DuckDBDestination:
     """Write rows to, and read back rows from, a pre-created local DuckDB table."""
 
+    identifiers_case_insensitive = True
+
     def __init__(self) -> None:
         self._connection: Any | None = None
         self._database: str | None = None
