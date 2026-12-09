@@ -196,8 +196,24 @@ def _changed_fields_for_config(
 ) -> dict[str, tuple[Any, Any]]:
     """Compare rows using the destination's value representation."""
     if isinstance(config, DuckDBDestinationConfig):
-        old = {column: _canonicalize_duckdb_json(value) for column, value in old.items()}
-        new = {column: _canonicalize_duckdb_json(value) for column, value in new.items()}
+        # The query helper has already canonicalized native JSON columns using
+        # the type from DuckDB's result description. Only those structured
+        # values, plus source dict/list values, should make a string eligible
+        # for JSON parsing; VARCHAR values that happen to contain JSON remain
+        # ordinary strings.
+        json_columns = {
+            column
+            for column in new
+            if isinstance(new[column], (dict, list)) or isinstance(old.get(column), (dict, list))
+        }
+        old = {
+            column: _canonicalize_duckdb_json(value) if column in json_columns else value
+            for column, value in old.items()
+        }
+        new = {
+            column: _canonicalize_duckdb_json(value) if column in json_columns else value
+            for column, value in new.items()
+        }
     return DiffResult.changed_fields(old, new, include_removed=include_removed)
 
 

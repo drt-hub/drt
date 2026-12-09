@@ -671,7 +671,19 @@ def test_compute_diff_compares_duckdb_json_structurally(tmp_path: Path) -> None:
         config,
         _options(),
     )
-    different = compute_diff(
+    string_format_changed = compute_diff(
+        [
+            {
+                "id": 1,
+                "profile": '{"a": 1, "b": 2}',
+                "tags": ["one", "two"],
+                "raw": '{"a": 1, "b": 2}',
+            }
+        ],
+        config,
+        _options(),
+    )
+    json_value_changed = compute_diff(
         [
             {
                 "id": 1,
@@ -685,11 +697,28 @@ def test_compute_diff_compares_duckdb_json_structurally(tmp_path: Path) -> None:
     )
 
     assert equal.updated == []
-    assert different.updated == [
+    assert string_format_changed.updated == [
         (
             {
                 "id": 1,
                 "profile": {"a": 1, "b": 2},
+                "tags": ["one", "two"],
+                "raw": '{"b": 2, "a": 1}',
+            },
+            {
+                "id": 1,
+                "profile": '{"a": 1, "b": 2}',
+                "tags": ["one", "two"],
+                "raw": '{"a": 1, "b": 2}',
+            },
+        )
+    ]
+    assert string_format_changed.updated[0][1]["raw"] == '{"a": 1, "b": 2}'
+    assert json_value_changed.updated == [
+        (
+            {
+                "id": 1,
+                "profile": {"b": 2, "a": 1},
                 "tags": ["one", "two"],
                 "raw": '{"b": 2, "a": 1}',
             },
