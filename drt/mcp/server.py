@@ -675,8 +675,9 @@ def create_server(project_dir: Path | None = None) -> Any:
             real run, ``succeeded`` / ``still_failing`` / ``remaining_depth``
             counts, ``skipped_delivery_unknown`` / ``delivery_unknown`` counts,
             and the configured ``retry_creates`` policy. A failed staged finalize
-            also includes ``error``. Delivery-unknown rows stay queued until
-            checked in the destination; this tool does not search or replay them.
+            includes only content-free error categories and counts. Delivery-unknown
+            rows stay queued until checked in the destination; this tool does not
+            search or replay them.
         """
         return _retry(ctx, sync_name, limit=limit, dry_run=dry_run, clear=clear)
 

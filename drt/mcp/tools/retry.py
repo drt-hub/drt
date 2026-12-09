@@ -36,5 +36,13 @@ def retry(
         clear=clear,
         project_dir=ctx.project_dir,
     )
+    if result.get("status") == "failed":
+        # The staged retry path includes the destination's exception text in
+        # its CLI-facing summary. MCP responses expose only stable categories
+        # and counts; destination details must not cross this boundary.
+        result = dict(result)
+        result.pop("error", None)
+        result["error_count"] = 1
+        result["error_categories"] = {"execution_error": 1}
     result["retry_creates"] = bool(getattr(sync.destination, "retry_creates", False))
     return result

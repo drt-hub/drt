@@ -10,6 +10,7 @@ import pytest
 
 from drt.mcp.tools._retry_safety import is_delivery_unknown, row_error_to_dict
 from drt.mcp.tools.get_status import get_status
+from drt.mcp.tools.retry import retry
 
 
 @pytest.mark.parametrize(
@@ -131,6 +132,111 @@ def test_get_status_falls_back_to_read_for_legacy_dlq_backend(
 
     assert result["customers"]["delivery_unknown_count"] == 1
     assert result["customers"]["retry_creates"] is True
+
+
+def test_retry_staged_failure_redacts_destination_exception(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from drt.destinations.staged_upload import StagedUploadDestination
+    from drt.mcp._context import McpContext
+    from drt.state.dlq import DeadLetter
+
+    secret = "sk_live_staged_finalize_secret"
+    (tmp_path / "drt_project.yml").write_text("name: test\nprofile: default\n")
+    syncs_dir = tmp_path / "syncs"
+    syncs_dir.mkdir()
+    (syncs_dir / "notify.yml").write_text(
+        "name: notify\n"
+        "model: SELECT 1\n"
+        "destination:\n"
+        "  type: staged_upload\n"
+        "  stage:\n"
+        "    url: https://example.com/upload\n"
+        "  trigger:\n"
+        "    url: https://example.com/trigger\n"
+        "sync:\n"
+        "  dlq:\n"
+        "    enabled: true\n"
+    )
+
+    class Store:
+        def read(self, sync_name: str) -> list[DeadLetter]:
+            assert sync_name == "notify"
+            return [DeadLetter(record={"id": 1}, error_message="failed")]
+
+        def reconcile(self, sync_name: str, **_: Any) -> list[DeadLetter]:
+            assert sync_name == "notify"
+            return []
+
+    bundle = SimpleNamespace(
+        dlq=Store(),
+        history=SimpleNamespace(),
+        ledger=None,
+        audit_trail=None,
+    )
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", lambda project, path: bundle)
+
+    destination = StagedUploadDestination()
+
+    def fail_finalize(*_: Any) -> Any:
+        raise RuntimeError(f"upload rejected token={secret}")
+
+    monkeypatch.setattr(destination, "finalize", fail_finalize)
+    monkeypatch.setattr("drt.cli._helpers.get_destination", lambda sync: destination)
+
+    result = retry(McpContext(tmp_path), "notify")
+
+    assert secret not in str(result)
+    assert "error" not in result
+    assert result["error_count"] == 1
+    assert result["error_categories"] == {"execution_error": 1}
+    assert result["still_failing"] == 1
+
+
+def test_get_status_reports_one_unavailable_dlq_count_and_continues(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class CountOnlyDlq:
+        def count_delivery_unknown(self, sync_name: str) -> int:
+            if sync_name == "customers":
+                raise RuntimeError("backend unavailable")
+            return 3
+
+    class States:
+        def get_all(self) -> dict[str, Any]:
+            return {
+                name: SimpleNamespace(
+                    last_run_at=None,
+                    records_synced=0,
+                    status="success",
+                    last_cursor_value=None,
+                    error=None,
+                )
+                for name in ("customers", "orders")
+            }
+
+    bundle = SimpleNamespace(state=States(), dlq=CountOnlyDlq(), history=SimpleNamespace())
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", lambda project, path: bundle)
+    ctx = SimpleNamespace(
+        project_dir=None,
+        load_project_for_state=lambda: SimpleNamespace(),
+        load_syncs_safe=lambda: SimpleNamespace(
+            syncs=[
+                SimpleNamespace(
+                    name=name,
+                    destination=SimpleNamespace(retry_creates=False),
+                    sync=SimpleNamespace(dlq=SimpleNamespace(enabled=True)),
+                )
+                for name in ("customers", "orders")
+            ]
+        ),
+    )
+
+    result = get_status(ctx)
+
+    assert result["customers"]["delivery_unknown_count"] is None
+    assert result["orders"]["delivery_unknown_count"] == 3
 
 
 def test_get_status_skips_retry_details_for_malformed_sync(
