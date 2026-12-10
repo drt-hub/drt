@@ -68,6 +68,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **SQL Server destination** ([ADR 0027](docs/adr/0027-sql-server-destination.md)): adds a
+  `pymssql` destination with SQL-auth fields, bracket-quoted schema-qualified targets,
+  append-only inserts, and transaction-scoped `UPDATE`-then-`INSERT` keyed writes. The
+  implementation uses a conservative 2000-parameter budget, savepoint row recovery,
+  read-only query support, and no guessed TLS/ODBC/Azure-auth surface. `sync.mode: replace`
+  (a multi-batch replace cannot be made atomic yet), managed DDL (`manage_table` /
+  `on_schema_change`), mirror, replace swap/staging strategies, destination hooks, and
+  windowed backfill are not supported yet and fail closed. No cloud smoke test is included.
 ### Added
 
 - **Destination-side `post_load` SQL hooks** ([#764](https://github.com/drt-hub/drt/issues/764), ADR 0022 PR 3a): PostgreSQL and MySQL execute ordered hooks once, after destination finalizers/guards and before diff/state or watermark promotion. Hooks use fresh transactional connections, per-statement best-effort timeout/cancellation, no internal retry, and content-free outcomes. A failed post-load is a partial failure that preserves destination counts but leaves source state unadvanced; unsupported destinations are rejected during validation and at runtime.

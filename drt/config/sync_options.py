@@ -73,6 +73,7 @@ from drt.config.destinations_sql import (
     MySQLDestinationConfig,
     PostgresDestinationConfig,
     SnowflakeDestinationConfig,
+    SQLServerDestinationConfig,
 )
 from drt.config.destinations_storage import (
     AzureBlobDestinationConfig,
@@ -1190,6 +1191,7 @@ DestinationConfig = Annotated[
     | Annotated[GoogleSheetsDestinationConfig, Tag("google_sheets")]
     | Annotated[PostgresDestinationConfig, Tag("postgres")]
     | Annotated[MySQLDestinationConfig, Tag("mysql")]
+    | Annotated[SQLServerDestinationConfig, Tag("sqlserver")]
     | Annotated[TeamsDestinationConfig, Tag("teams")]
     | Annotated[JiraDestinationConfig, Tag("jira")]
     | Annotated[ClickHouseDestinationConfig, Tag("clickhouse")]
@@ -1353,10 +1355,11 @@ class SyncConfig(BaseModel):
             return value
         reserved = sorted({"manage_table", "on_schema_change"} & destination.keys())
         destination_type = destination.get("type")
-        if reserved and destination_type not in {"postgres", "mysql"}:
+        if reserved and destination_type not in {"postgres", "mysql", "sqlserver"}:
             keys = ", ".join(reserved)
             raise ValueError(
                 f"destination key(s) {keys} are supported only for postgres and mysql "
+                "(and sqlserver) "
                 "in the first managed-tables release; remove them for destination "
                 f"type {destination_type!r}."
             )
@@ -1384,6 +1387,22 @@ class SyncConfig(BaseModel):
                 "sync.write_policy: fill_empty needs destination.mode: merge "
                 "(or sync.mode: mirror); destination.mode: insert appends rows "
                 "and would ignore the policy."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_sqlserver_supported_shape(self) -> SyncConfig:
+        if not isinstance(self.destination, SQLServerDestinationConfig):
+            return self
+        if self.sync.mode == "mirror":
+            raise ValueError(
+                "SQL Server sync.mode: mirror is not supported yet; use append-only "
+                "insert or merge."
+            )
+        if self.sync.mode == "replace":
+            raise ValueError(
+                "SQL Server sync.mode: replace is not supported yet; use destination.mode: "
+                "merge or insert."
             )
         return self
 
