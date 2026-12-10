@@ -72,8 +72,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `pymssql` destination with SQL-auth fields, bracket-quoted schema-qualified targets,
   append-only inserts, and transaction-scoped `UPDATE`-then-`INSERT` keyed writes. The
   implementation uses a conservative 2000-parameter budget, savepoint row recovery,
-  read-only query support, and no guessed TLS/ODBC/Azure-auth surface. Replace uses a
-  first-batch `DELETE` followed by inserts. Managed DDL (`manage_table` /
+  read-only query support, and no guessed TLS/ODBC/Azure-auth surface. `sync.mode: replace`
+  (a multi-batch replace cannot be made atomic yet), managed DDL (`manage_table` /
   `on_schema_change`), mirror, replace swap/staging strategies, destination hooks, and
   windowed backfill are not supported yet and fail closed. No cloud smoke test is included.
 ### Added
