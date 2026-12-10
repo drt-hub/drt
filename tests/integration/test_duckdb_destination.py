@@ -17,6 +17,7 @@ import pytest
 duckdb = pytest.importorskip("duckdb")
 
 from drt.config.models import DuckDBDestinationConfig, SyncOptions  # noqa: E402
+from drt.config.sync_options import GuardsConfig  # noqa: E402
 from drt.destinations.duckdb import (  # noqa: E402
     DuckDBDestination,
     DuckDBDestinationError,
@@ -44,8 +45,8 @@ def _config(path: Path, *, table: str = "users", mode: str = "insert", key=None)
     )
 
 
-def _options(on_error: str = "fail", *, batch_size: int = 100) -> SyncOptions:
-    return SyncOptions(mode="full", on_error=on_error, batch_size=batch_size)
+def _options(on_error: str = "fail", *, batch_size: int = 100, mode: str = "full") -> SyncOptions:
+    return SyncOptions(mode=mode, on_error=on_error, batch_size=batch_size)
 
 
 def _seed(path: Path, ddl: str) -> None:
@@ -503,6 +504,98 @@ def test_failed_batch_rolls_back_without_removing_earlier_batches(tmp_path: Path
     assert second.failed == 2  # the first row was undone with the failed batch
     assert second.unattempted == []
     assert _rows(path, "SELECT * FROM users") == [(1, "committed")]
+
+
+def test_replace_commits_all_batches_together(tmp_path: Path) -> None:
+    path = tmp_path / "replace.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR); "
+        "INSERT INTO users VALUES (99, 'old')",
+    )
+    config = _config(path)
+    options = _options(mode="replace", batch_size=1)
+    destination = DuckDBDestination()
+    try:
+        first = destination.load([{"id": 1, "name": "a"}], config, options)
+        second = destination.load([{"id": 2, "name": "b"}], config, options)
+        third = destination.load([{"id": 3, "name": "c"}], config, options)
+        finalized = destination.finalize_sync(config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert (first.success, second.success, third.success) == (1, 1, 1)
+    assert finalized is not None
+    assert _rows(path, "SELECT * FROM users ORDER BY id") == [(1, "a"), (2, "b"), (3, "c")]
+
+
+def test_replace_failure_in_later_batch_preserves_original_table(tmp_path: Path) -> None:
+    path = tmp_path / "replace-failure.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR); "
+        "INSERT INTO users VALUES (98, 'keep'), (99, 'also keep')",
+    )
+    config = _config(path)
+    options = _options(mode="replace")
+    destination = DuckDBDestination()
+    try:
+        assert destination.load([{"id": 1, "name": "a"}], config, options).success == 1
+        assert destination.load([{"id": 2, "name": "b"}], config, options).success == 1
+        failed = destination.load(
+            [{"id": 3, "name": "c"}, {"id": 3, "name": "duplicate"}], config, options
+        )
+        assert destination.finalize_sync(config, options) is None
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert failed.failed == 2
+    assert _rows(path, "SELECT * FROM users ORDER BY id") == [(98, "keep"), (99, "also keep")]
+
+
+def test_replace_exception_path_rolls_back_when_reset_runs(tmp_path: Path) -> None:
+    path = tmp_path / "replace-exception.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR); "
+        "INSERT INTO users VALUES (7, 'original')",
+    )
+    config = _config(path)
+    options = _options(mode="replace")
+    destination = DuckDBDestination()
+    try:
+        assert destination.load([{"id": 8, "name": "uncommitted"}], config, options).success == 1
+        raise RuntimeError("source crashed between batches")
+    except RuntimeError as exc:
+        assert str(exc) == "source crashed between batches"
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert _rows(path, "SELECT * FROM users") == [(7, "original")]
+
+
+def test_replace_delete_guard_refuses_before_deleting(tmp_path: Path) -> None:
+    from drt.engine.guards import GuardTripped
+
+    path = tmp_path / "replace-guard.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR); "
+        "INSERT INTO users VALUES (1, 'original'), (2, 'original')",
+    )
+    config = _config(path)
+    options = SyncOptions(mode="replace", guards=GuardsConfig(max_deletes=1))
+    destination = DuckDBDestination()
+    try:
+        with pytest.raises(GuardTripped, match="Change guards tripped"):
+            destination.load([{"id": 3, "name": "new"}], config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert _rows(path, "SELECT * FROM users ORDER BY id") == [
+        (1, "original"),
+        (2, "original"),
+    ]
 
 
 def test_fail_fast_marks_later_rows_unattempted(tmp_path: Path) -> None:

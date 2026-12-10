@@ -125,16 +125,19 @@ def test_sqlserver_plan_coverage_documents_exact_string_key_diff() -> None:
     assert "collation-equivalent keys" in coverage.reason
 
 
-@pytest.mark.parametrize("mode", ["replace", "mirror"])
-def test_duckdb_coverage_matches_unsupported_advanced_mode(mode: str) -> None:
+def test_duckdb_coverage_matches_supported_replace_mode() -> None:
     coverage = PLAN_COVERAGE["duckdb"]
-    assert coverage.status == "available"
-    assert "`insert` and `merge`" in coverage.reason
-    assert "`full`, `incremental`, and `upsert`" in coverage.reason
-    assert "`replace` and `mirror` are not implemented yet" in coverage.reason
+    assert coverage.status == "partial"
+    assert "`insert`, `merge`, and `replace`" in coverage.reason
+    assert "`full`, `incremental`, `upsert`, and `replace`" in coverage.reason
+    assert "mirror" in coverage.reason
 
-    with pytest.raises(ValueError, match=rf"sync\.mode: {mode} is not supported"):
-        _check_mode_supported(mode, DuckDBDestination())
+    _check_mode_supported("replace", DuckDBDestination())
+
+
+def test_duckdb_mirror_remains_unsupported() -> None:
+    with pytest.raises(ValueError, match=r"sync\.mode: mirror is not supported"):
+        _check_mode_supported("mirror", DuckDBDestination())
 
 
 def test_the_generated_coverage_page_is_current() -> None:

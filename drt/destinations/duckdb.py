@@ -1,9 +1,10 @@
-"""Local-file DuckDB destination (ADR 0026, PRs 1-4).
+"""Local-file DuckDB destination (ADR 0026, PRs 1-5).
 
 This first slice deliberately keeps the contract small: pre-created local DuckDB
 tables, append-only INSERT, keyed INSERT ... ON CONFLICT DO UPDATE, and
-read-only target queries for validation and planning. Managed tables, advanced
-sync modes and remote URIs are later ADR 0026 slices.
+read-only target queries for validation and planning, and atomic local-file
+``sync.mode: replace``. Managed tables, mirror/swap strategies and remote URIs
+are later ADR 0026 slices.
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from drt.config.models import DestinationConfig, DuckDBDestinationConfig, SyncOp
 from drt.destinations.base import SyncResult
 from drt.destinations.row_errors import RowError, record_preview
 from drt.destinations.sql_utils import double_quote_ident, double_quote_ident_part, tag_query
+from drt.engine.guards import delete_guards_enabled, judge_delete_guards
 
 _LOCKS: dict[str, threading.Lock] = {}
 _LOCKS_GUARD = threading.Lock()
@@ -90,6 +92,8 @@ class DuckDBDestination:
         self._path_lock: threading.Lock | None = None
         self._table_columns: list[str] | None = None
         self._upsert_key: list[str] | None = None
+        self._replace_transaction_active = False
+        self._replace_failed = False
 
     @staticmethod
     def _driver() -> Any:
@@ -493,6 +497,137 @@ class DuckDBDestination:
             self._raise_delivery_unknown(config, sync_options, commit_exc)
         result.success += sum(len(values) for _query, values, _offset in runs)
 
+    def _diagnose_replace_failure(
+        self,
+        cur: Any,
+        runs: list[tuple[str, list[list[Any]], int]],
+        sync_options: SyncOptions,
+        config: DuckDBDestinationConfig,
+    ) -> tuple[int, Exception]:
+        """Find a bad replacement row in a transaction that is always rolled back."""
+        self._execute(cur, "BEGIN", sync_options)
+        try:
+            self._execute(cur, f"DELETE FROM {double_quote_ident(config.table)}", sync_options)
+            for query, values, offset in runs:
+                for index, row_values in enumerate(values):
+                    try:
+                        self._executemany(cur, query, [row_values], sync_options)
+                    except Exception as exc:
+                        self._execute(cur, "ROLLBACK", sync_options)
+                        return offset + index, exc
+        except Exception:
+            try:
+                self._execute(cur, "ROLLBACK", sync_options)
+            except Exception:
+                pass
+            raise
+        self._execute(cur, "ROLLBACK", sync_options)
+        raise DuckDBDestinationError(
+            "DuckDB rejected a replacement but no failing row was identified."
+        )
+
+    def _begin_replace(
+        self, cur: Any, config: DuckDBDestinationConfig, sync_options: SyncOptions
+    ) -> None:
+        """Start the one transaction that owns an entire replacement sync."""
+        self._execute(cur, "BEGIN", sync_options)
+        try:
+            if delete_guards_enabled(sync_options):
+                self._execute(
+                    cur,
+                    f"SELECT COUNT(*) FROM {double_quote_ident(config.table)}",
+                    sync_options,
+                )
+                live_rows = int(cur.fetchone()[0])
+                judge_delete_guards(
+                    sync_options,
+                    deletes=live_rows,
+                    baseline=live_rows,
+                )
+            self._execute(cur, f"DELETE FROM {double_quote_ident(config.table)}", sync_options)
+        except BaseException:
+            try:
+                self._execute(cur, "ROLLBACK", sync_options)
+            except Exception:
+                pass
+            raise
+        self._replace_transaction_active = True
+
+    def _write_replace_batch(
+        self,
+        cur: Any,
+        runs: list[tuple[str, list[list[Any]], int]],
+        records: list[dict[str, Any]],
+        record_indexes: list[int],
+        sync_options: SyncOptions,
+        result: SyncResult,
+        config: DuckDBDestinationConfig,
+    ) -> None:
+        """Write one batch while the replacement transaction remains open.
+
+        ``on_error: fail`` rolls back the whole replacement, including earlier
+        batches. ``on_error: skip`` uses row savepoints and can commit the
+        successfully inserted rows at finalize time; in both cases the table
+        is never committed in an intermediate state.
+        """
+        if self._replace_failed:
+            raise DuckDBDestinationError(
+                "DuckDB replacement was already rolled back after a batch failure; "
+                "the sync must be restarted."
+            )
+        if not self._replace_transaction_active:
+            self._begin_replace(cur, config, sync_options)
+
+        if sync_options.on_error == "skip":
+            for query, values, offset in runs:
+                for index, row_values in enumerate(values):
+                    try:
+                        self._execute(cur, "SAVEPOINT drt_replace_row", sync_options)
+                        self._executemany(cur, query, [row_values], sync_options)
+                        self._execute(cur, "RELEASE SAVEPOINT drt_replace_row", sync_options)
+                    except Exception as exc:
+                        try:
+                            self._execute(
+                                cur, "ROLLBACK TO SAVEPOINT drt_replace_row", sync_options
+                            )
+                            self._execute(cur, "RELEASE SAVEPOINT drt_replace_row", sync_options)
+                        except Exception as rollback_exc:
+                            self._raise_delivery_unknown(config, sync_options, rollback_exc)
+                        self._record_error(
+                            result, record_indexes[offset + index], records[offset + index], exc
+                        )
+                    else:
+                        result.success += 1
+            return
+
+        try:
+            for query, values, _offset in runs:
+                self._executemany(cur, query, values, sync_options)
+        except Exception:
+            try:
+                self._execute(cur, "ROLLBACK", sync_options)
+            except Exception as rollback_exc:
+                self._raise_delivery_unknown(config, sync_options, rollback_exc)
+            self._replace_transaction_active = False
+            self._replace_failed = True
+            failure_index, failure = self._diagnose_replace_failure(cur, runs, sync_options, config)
+            for index in range(failure_index):
+                self._record_error(
+                    result,
+                    record_indexes[index],
+                    records[index],
+                    RuntimeError(
+                        "replacement aborted: transaction rolled back after an earlier failure"
+                    ),
+                )
+            self._record_error(
+                result, record_indexes[failure_index], records[failure_index], failure
+            )
+            result.unattempted.extend(record_indexes[failure_index + 1 :])
+            result.skipped += len(records) - failure_index - 1
+            return
+        result.success += sum(len(values) for _query, values, _offset in runs)
+
     def load(
         self,
         records: list[dict[str, Any]],
@@ -506,10 +641,14 @@ class DuckDBDestination:
             return result
 
         conn = self._connect_for_write(config)
-        cur = conn.cursor()
+        # DuckDB commits the transaction owned by a cursor when that cursor is
+        # closed. Replace therefore executes on the persistent connection
+        # itself; the connection remains open from the first load through
+        # finalize_sync(). Insert/merge retain their short-lived cursor path.
+        cur = conn if sync_options.mode == "replace" else conn.cursor()
         try:
             record_indexes = list(range(len(records)))
-            if config.mode == "merge":
+            if config.mode == "merge" and sync_options.mode != "replace":
                 self._validate_merge_target(cur, config, sync_options)
                 canonical_records: list[dict[str, Any]] = []
                 invalid_rows: dict[int, ValueError] = {}
@@ -590,7 +729,9 @@ class DuckDBDestination:
             if not records:
                 return result
 
-            if config.mode == "insert" and sync_options.on_error == "skip":
+            if (
+                config.mode == "insert" or sync_options.mode == "replace"
+            ) and sync_options.on_error == "skip":
                 non_empty_records: list[dict[str, Any]] = []
                 non_empty_indexes: list[int] = []
                 for index, record in zip(record_indexes, records):
@@ -620,16 +761,23 @@ class DuckDBDestination:
                 columns = list(run_records[0])
                 if not columns:
                     raise ValueError(f"records at index {run_start} have no fields to write")
-                query = self._write_sql(config.table, columns, config.mode)
+                write_mode = "insert" if sync_options.mode == "replace" else config.mode
+                query = self._write_sql(config.table, columns, write_mode)
                 values = [
                     [_json_bind(record[column]) for column in columns] for record in run_records
                 ]
                 runs.append((query, values, run_start))
                 run_start = run_end
-            self._write_batch(cur, runs, records, record_indexes, sync_options, result, config)
+            if sync_options.mode == "replace":
+                self._write_replace_batch(
+                    cur, runs, records, record_indexes, sync_options, result, config
+                )
+            else:
+                self._write_batch(cur, runs, records, record_indexes, sync_options, result, config)
             return result
         finally:
-            cur.close()
+            if cur is not conn:
+                cur.close()
 
     def reset_write_state(
         self,
@@ -642,6 +790,8 @@ class DuckDBDestination:
         self._database = None
         self._table_columns = None
         self._upsert_key = None
+        self._replace_transaction_active = False
+        self._replace_failed = False
         path_lock = self._path_lock
         self._path_lock = None
         if connection is not None:
@@ -655,6 +805,34 @@ class DuckDBDestination:
                 pass
         if path_lock is not None:
             path_lock.release()
+
+    def finalize_sync(
+        self,
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult | None:
+        """Commit a local-file replacement only after every batch succeeds."""
+        assert isinstance(config, DuckDBDestinationConfig)
+        if sync_options.mode != "replace" or not self._replace_transaction_active:
+            return None
+        connection = self._connection
+        if connection is None:  # pragma: no cover - defensive lifecycle guard
+            raise DuckDBDestinationError("DuckDB replacement has no active connection to finalize.")
+        try:
+            self._execute(connection, "COMMIT", sync_options)
+        except Exception as exc:
+            try:
+                connection.rollback()
+            except Exception:
+                pass
+            self._replace_transaction_active = False
+            self._raise_delivery_unknown(config, sync_options, exc)
+        self._replace_transaction_active = False
+        return SyncResult()
+
+    def supported_modes(self) -> frozenset[str]:
+        """Declare only the atomically verified local replace mode."""
+        return frozenset({"replace"})
 
     def test_connection(self, config: DestinationConfig) -> None:
         assert isinstance(config, DuckDBDestinationConfig)

@@ -30,9 +30,9 @@ warehouse:
 
 ## Destination (local file only)
 
-The `duckdb` destination writes to a pre-created local DuckDB table. This first
-slice supports append-only `insert` and keyed `merge` using parameterized,
-transactional batches:
+The `duckdb` destination writes to a pre-created local DuckDB table. It supports
+append-only `insert`, keyed `merge`, and local-file `sync.mode: replace` using
+parameterized writes:
 
 ```yaml
 destination:
@@ -47,22 +47,31 @@ Relative destination paths resolve against the project directory. Empty and
 `:memory:` databases are rejected because each load opens a fresh connection.
 `md:`, `motherduck:` and `scheme://` database URIs are rejected; MotherDuck
 support lands only after the live verification planned in ADR 0026 PR 7. The
-destination does not yet implement managed tables, replace/mirror, backfill or
-hooks, and it does not create the target table. `drt test`,
+destination does not yet implement managed tables, mirror, replace swap/staging,
+backfill or hooks, and it does not create the target table. Replace truncates the
+target on the first non-empty batch and keeps one transaction open across every
+batch, committing only in `finalize_sync()`. A failed batch, source exception, or
+reset rolls the replacement back and leaves the original table unchanged. The
+first step is a transactional `DELETE`, rather than DuckDB's non-transactional
+`TRUNCATE` behavior.
+`sync.guards.max_deletes` and `max_delete_pct` are enforced before truncation;
+other advanced guard finalization is not supported. `drt test`,
 `drt run --dry-run --diff`, and `drt plan` read existing target rows through a
 read-only DuckDB connection; these commands never create the database file or
 write to it. DuckDB destination planning is available for the supported
-insert/merge write shapes when the sync has an `upsert_key`.
+insert/merge/replace write shapes when the sync has an `upsert_key`.
 
 JSON-typed columns are compared as serialized text during diff and plan reads.
 The comparison uses the same serialization as the writer; formatting-only
 differences are therefore reported as changes. JSON-typed columns cannot be
 used in `upsert_key`.
 
-Writes use explicit transactions per engine batch. A failed batch is rolled
-back; `on_error: skip` isolates and skips failing rows, while `on_error: fail`
-reports the failing row and marks later rows unattempted. Local file lock
-contention fails fast with an actionable error and no automatic retry.
+Insert and merge writes use explicit transactions per engine batch. Replace
+writes use one transaction for the whole sync rather than committing after each
+batch. Under `on_error: skip`, row savepoints isolate failing rows; under
+`on_error: fail`, any failed batch rolls back the entire replacement and marks
+later rows unattempted. Local file lock contention fails fast with an actionable
+error and no automatic retry.
 
 ## References
 

@@ -78,6 +78,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   (a multi-batch replace cannot be made atomic yet), managed DDL (`manage_table` /
   `on_schema_change`), mirror, replace swap/staging strategies, destination hooks, and
   windowed backfill are not supported yet and fail closed. No cloud smoke test is included.
+- **DuckDB atomic replace** ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md)): local-file DuckDB now supports `sync.mode: replace` with one transaction spanning all engine batches and a commit only at `finalize_sync()`. Batch, source, and reset failures roll back the original table; `sync.guards.max_deletes` and `max_delete_pct` are checked before truncation. Mirror, replace swap/staging, and MotherDuck URIs remain rejected.
 ### Added
 
 - **Local DuckDB destination** ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md)): `type: duckdb` writes to pre-created local DuckDB tables with parameterized transactional `insert` or keyed `merge` batches. `drt test`, `drt run --dry-run --diff`, and `drt plan` now use read-only keyed target reads for local files; MotherDuck URIs, managed tables, advanced modes, and backfill remain later slices.

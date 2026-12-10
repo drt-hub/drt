@@ -381,7 +381,7 @@ class GuardsConfig(BaseModel):
     Evaluated against the change set a plan computes: ``drt plan`` reports a
     trip and ``drt apply`` refuses to write (``--force-guards`` overrides,
     loudly). Run-time finalization (PostgreSQL, MySQL, Snowflake, Databricks,
-    BigQuery, ClickHouse) also enforces the two delete-side guards immediately
+    BigQuery, ClickHouse, DuckDB) also enforces the two delete-side guards immediately
     before a mirror DELETE or replace swap.
 
     - ``max_creates`` — rows to be created (including append-only inserts).
@@ -1403,6 +1403,22 @@ class SyncConfig(BaseModel):
             raise ValueError(
                 "SQL Server sync.mode: replace is not supported yet; use destination.mode: "
                 "merge or insert."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_duckdb_supported_shape(self) -> SyncConfig:
+        if not isinstance(self.destination, DuckDBDestinationConfig):
+            return self
+        if self.sync.mode == "mirror":
+            raise ValueError(
+                "DuckDB sync.mode: mirror is not supported yet; use sync.mode: replace, "
+                "full, incremental, or upsert."
+            )
+        if self.sync.mode == "replace" and self.sync.replace_strategy != "truncate":
+            raise ValueError(
+                "DuckDB sync.mode: replace supports replace_strategy: truncate only; "
+                "swap/staging is not supported."
             )
         return self
 

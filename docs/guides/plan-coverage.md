@@ -10,7 +10,6 @@
 |---|---|
 | `clickhouse` | True keyed target diff. |
 | `databricks` | True keyed target diff. |
-| `duckdb` | Read-only keyed target rows make plans available for DuckDB's supported destination modes (`insert` and `merge`) and sync modes (`full`, `incremental`, and `upsert`); `replace` and `mirror` are not implemented yet. |
 | `mysql` | Managed-table CREATE/ALTER statements are previewed without execution. |
 | `postgres` | Managed-table CREATE/ALTER statements are previewed without execution. |
 | `snowflake` | True keyed target diff. |
@@ -20,6 +19,7 @@
 | Destination | Why |
 |---|---|
 | `bigquery` | Only `mode: insert` (append-only) can be planned. `merge`, mirror and replace need a target read that BigQuery does not implement yet. |
+| `duckdb` | Read-only keyed target rows make plans available for DuckDB's supported destination modes (`insert`, `merge`, and `replace`) and sync modes (`full`, `incremental`, `upsert`, and `replace`); `mirror` is not implemented yet. |
 | `sqlserver` | Append-only insert and merge can be planned; replace, mirror, managed DDL, and replace staging are not supported yet. Merge diffs use exact-match-only key comparisons for string keys; SQL Server collation-equivalent keys are not identified in the dry-run diff. |
 
 ## Planned through bounded API reads

@@ -84,10 +84,10 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
         "identified in the dry-run diff.",
     ),
     "duckdb": PlanCoverage(
-        "available",
+        "partial",
         "Read-only keyed target rows make plans available for DuckDB's supported "
-        "destination modes (`insert` and `merge`) and sync modes (`full`, "
-        "`incremental`, and `upsert`); `replace` and `mirror` are not implemented yet.",
+        "destination modes (`insert`, `merge`, and `replace`) and sync modes (`full`, "
+        "`incremental`, `upsert`, and `replace`); `mirror` is not implemented yet.",
     ),
     "clickhouse": _SQL_READ,
     "bigquery": PlanCoverage(

@@ -77,3 +77,35 @@ def test_fill_empty_is_rejected_for_duckdb() -> None:
                 "sync": {"write_policy": "fill_empty"},
             }
         )
+
+
+def test_duckdb_mirror_is_rejected_during_config_validation() -> None:
+    with pytest.raises(ValueError, match="DuckDB sync.mode: mirror is not supported"):
+        SyncConfig.model_validate(
+            {
+                "name": "mirror_users",
+                "model": "SELECT 1",
+                "destination": {
+                    "type": "duckdb",
+                    "database": "warehouse.duckdb",
+                    "table": "users",
+                },
+                "sync": {"mode": "mirror"},
+            }
+        )
+
+
+def test_duckdb_replace_swap_is_rejected_during_config_validation() -> None:
+    with pytest.raises(ValueError, match="swap/staging is not supported"):
+        SyncConfig.model_validate(
+            {
+                "name": "replace_users",
+                "model": "SELECT 1",
+                "destination": {
+                    "type": "duckdb",
+                    "database": "warehouse.duckdb",
+                    "table": "users",
+                },
+                "sync": {"mode": "replace", "replace_strategy": "swap"},
+            }
+        )

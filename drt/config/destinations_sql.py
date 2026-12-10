@@ -27,7 +27,7 @@ _DUCKDB_MEMORY_DATABASES = {"", ":memory:"}
 
 
 class DuckDBDestinationConfig(DescribableConfig):
-    """Local-file DuckDB destination configuration (ADR 0026, PRs 1-3)."""
+    """Local-file DuckDB destination configuration (ADR 0026, PRs 1-5)."""
 
     _detail_is_public = True
 
