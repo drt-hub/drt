@@ -602,15 +602,19 @@ sync:
         CliRunner().invoke(app, ["test"]).output,
         json.dumps(mcp_validate(McpContext(tmp_path))),
     ]
-    with pytest.raises(ValueError) as exc_info:
-        mcp_list_syncs(McpContext(tmp_path))
-    outputs.append(str(exc_info.value))
-
     for output in outputs:
         assert "TemplateSyntaxError" in output
         assert secret not in output
         assert "SELECT" not in output
         assert "input_value" not in output
+
+    # MCP tools expose only a stable category (never exception text), so this
+    # boundary reports a category instead of the exception type name.
+    listed = json.dumps(mcp_list_syncs(McpContext(tmp_path)))
+    assert "error_category" in listed
+    assert secret not in listed
+    assert "SELECT" not in listed
+    assert "input_value" not in listed
 
 
 def test_jinja_render_errors_are_reported_by_type_only(
