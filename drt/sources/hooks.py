@@ -1,8 +1,8 @@
-"""Shared implementation details for additive SQL source hooks.
+"""Shared implementation details for additive SQL hooks.
 
-The engine supplies rendered SQL; this module keeps all driver-facing work in
-the source layer.  In particular, exceptions are reduced before they cross
-the connector boundary so SQL text cannot reach history, alerts, or logs.
+The engine supplies rendered SQL; this module keeps DB-API driver-facing work
+inside the connector layer. In particular, exceptions are reduced before they
+cross the connector boundary so SQL text cannot reach history, alerts, or logs.
 """
 
 from __future__ import annotations

@@ -1,13 +1,17 @@
 # SQL hooks configuration
 
 `pre_extract` is executed once, on a fresh connection to the configured source,
-after the sync watermark/model/query tags are resolved and before extraction,
-but only for the normal write path of `drt run` in this release. `drt run
---dry-run` records the hook as skipped and does not execute SQL.
+after the sync watermark/model/query tags are resolved and before extraction.
+`post_load` is executed once, on a fresh connection to the configured
+destination, after destination finalizers and guards but before diff/state and
+watermark promotion. Both phases execute only on the normal write path of
+`drt run`; `drt run --dry-run` records them as skipped and does not execute SQL.
 Statements run in order, do not retry internally, and use the configured
 per-statement timeout (default `5m`, maximum `1h`). A failure or timeout fails
-the sync before extraction and does not advance state or the watermark. The
-Timeout enforcement is best effort: when the driver exposes cancellation, drt
+`pre_extract` before extraction and does not advance state or the watermark. A
+`post_load` failure is a partial failure: destination work may already be
+committed, but state, diff baseline, and watermark are not advanced. Timeout
+enforcement is best effort: when the driver exposes cancellation, drt
 requests that the statement be cancelled; otherwise the error is reported as
 `timeout not enforceable; the statement may still be running`. A timeout never
 claims that the statement was stopped. BigQuery source hooks are not supported
@@ -32,9 +36,10 @@ entry points report `sync.hooks are not supported through <entry point> yet
 (ADR 0022 PR 4)`; they do not silently skip hooks. The shared invocation runner
 in PR 4 will widen execution beyond `drt run`.
 
-`post_load`, `on_run_start`, and `on_run_end` are accepted and validated for
-forward compatibility, but are still not executed in this release; they
-belong to later ADR 0022 slices.
+`on_run_start` and `on_run_end` remain rejected as not executed yet. `post_load`
+is supported only for PostgreSQL and MySQL in this slice; every other
+destination is rejected during validation and again before a direct engine run
+with `post_load is not supported for <type> yet.`
 
 Sync hooks use ordered object lists under `sync.hooks`:
 
@@ -76,11 +81,18 @@ The accepted connector matrix is deliberately narrow:
 
 - `pre_extract`, `on_run_start`, and `on_run_end`: Databricks, DuckDB, MySQL,
   PostgreSQL, Redshift, SQLite, SQL Server.
-- `post_load`: PostgreSQL, MySQL, ClickHouse, Snowflake, Databricks.
+- `post_load`: PostgreSQL, MySQL.
 
 BigQuery, REST API, Delta Lake, and Iceberg sources are rejected for source/run
-hooks. BigQuery and non-queryable destinations are rejected for `post_load`. Hook
+hooks. BigQuery and every destination other than PostgreSQL/MySQL are rejected
+for `post_load` in this slice; warehouse destinations are follow-ups. Hook
 configuration cannot be combined with `sync.backfill` in v1.
+
+When `post_load` runs, its template receives `status: success` for a clean load
+or `status: partial` when `on_error: skip` allowed row failures to continue.
+It runs after a successful zero-row load and after a partial `on_error: skip`
+load. It is skipped after interruption, contract failure, a fatal lookup or
+`on_error: fail`, a finalizer exception, or an unforced guard trip.
 
 Raw hook SQL is omitted from generated docs artifacts. Plans and fingerprints
 carry digests and phase names only. `drt validate` scans hook SQL for known

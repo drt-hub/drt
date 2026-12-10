@@ -23,6 +23,7 @@ from drt.config.duration import parse_duration
 from drt.config.hooks import (
     BIGQUERY_SOURCE_HOOKS_UNSUPPORTED,
     HookPhase,
+    destination_hook_type_supported,
     ensure_sync_hook_capabilities,
     render_hook_sql,
 )
@@ -35,9 +36,11 @@ from drt.destinations.base import (
     MatchPolicyCapable,
     ModeCapable,
     PendingFlushCapable,
+    QueryableDestination,
     StagedDestination,
     SyncResult,
     ensure_windowed_backfill_destination,
+    is_sql_hook_destination,
 )
 from drt.destinations.lookup import (
     apply_lookups,
@@ -136,12 +139,14 @@ def ensure_sync_hooks_allowed(
     entry_point: str,
     project: ProjectConfig | None = None,
     source_type: str | None = None,
+    destination_type: str | None = None,
     full_refresh: bool = False,
 ) -> None:
     """Fail closed for hook phases this release does not execute."""
     has_project_hooks = project is not None and bool(project.on_run_start or project.on_run_end)
     has_pre_extract_hook = bool(sync.sync.hooks is not None and sync.sync.hooks.pre_extract)
-    if source_type == "bigquery" and (has_project_hooks or sync.sync.hooks is not None):
+    has_post_load_hook = bool(sync.sync.hooks is not None and sync.sync.hooks.post_load)
+    if source_type == "bigquery" and (has_project_hooks or has_pre_extract_hook):
         raise ValueError(BIGQUERY_SOURCE_HOOKS_UNSUPPORTED)
     if full_refresh and (has_project_hooks or has_pre_extract_hook):
         raise ValueError(
@@ -156,8 +161,9 @@ def ensure_sync_hooks_allowed(
         ):
             if statements:
                 raise ValueError(f"{phase} hooks are not executed yet.")
-    if sync.sync.hooks is not None and sync.sync.hooks.post_load:
-        raise ValueError("sync.hooks.post_load is not executed yet.")
+    actual_destination_type = destination_type or sync.destination.type
+    if has_post_load_hook and not destination_hook_type_supported(actual_destination_type):
+        raise ValueError(f"post_load is not supported for {actual_destination_type} yet.")
     if sync.sync.hooks is not None and not allow_hooks:
         raise ValueError(f"sync.hooks are not supported through {entry_point} yet (ADR 0022 PR 4)")
 
@@ -604,9 +610,9 @@ def run_sync(
             ``force_guards`` so a larger late change still refuses.
         exact: ``True`` only for an exact-replay apply; copied to history as
             additive lineage metadata. Ordinary runs leave it unset.
-        allow_hooks: Explicit caller opt-in for source hook execution. Only the
-            normal ``drt run`` write path sets this in ADR 0022 PR 2; library
-            and every other entry point fail closed when hooks are configured.
+            allow_hooks: Explicit caller opt-in for SQL hook execution. Only the
+                normal ``drt run`` write path sets this in ADR 0022 PR 3a; library
+                and every other entry point fail closed when hooks are configured.
         hook_entry_point: Content-free name used in the fail-closed diagnostic
             for callers that do not yet support hooks.
         allow_backfill_execution: Explicit caller opt-in for slice-3 windowed
@@ -630,6 +636,7 @@ def run_sync(
         entry_point=hook_entry_point,
         project=project,
         source_type=source_type,
+        destination_type=getattr(sync.destination, "type", None),
         full_refresh=full_refresh,
     )
     backfill = sync.sync.backfill
@@ -640,7 +647,19 @@ def run_sync(
         )
     if sync.sync.hooks is not None:
         assert source_type is not None
-        ensure_sync_hook_capabilities(sync, source_type=source_type)
+        ensure_sync_hook_capabilities(
+            sync,
+            source_type=source_type,
+            destination_type=getattr(sync.destination, "type", None),
+        )
+        if sync.sync.hooks.post_load and (
+            not isinstance(destination, QueryableDestination)
+            or not is_sql_hook_destination(destination)
+        ):
+            raise ValueError(
+                f"post_load is not supported for {sync.destination.type} yet: "
+                "the destination does not implement the required SQL hook capability."
+            )
     if observer is None:
         observer = NullObserver()
     if backfill is None and (backfill_start is not None or backfill_end is not None):
@@ -710,7 +729,11 @@ def run_sync(
                 "sync.backfill block, or run `drt state reset <sync>` and deliberately restart."
             )
     sync_run_id = new_correlation_id()
-    if run_id is None and sync.sync.hooks is not None and sync.sync.hooks.pre_extract:
+    if (
+        run_id is None
+        and sync.sync.hooks is not None
+        and (sync.sync.hooks.pre_extract or sync.sync.hooks.post_load)
+    ):
         # Hook-bearing direct library calls still need one stable invocation id
         # for every rendered statement and its warehouse query tags.
         run_id = new_correlation_id()
@@ -870,8 +893,9 @@ def run_sync(
         # Skip dry-run so test/preview invocations don't pollute history.
         if not dry_run and history_manager is not None:
             try:
+                hook_partial_failure = hook_failure_metadata(raised) if raised else None
                 if raised is not None:
-                    status = "failed"
+                    status = "partial" if hook_partial_failure is not None else "failed"
                 elif total_result.interrupted:
                     status = "partial"
                 elif total_result.failed == 0:
@@ -1537,6 +1561,29 @@ def _record_hook_outcome(
             observer.on_warning(sync_name, f"Hook observer failure: {type(exc).__name__}.")
 
 
+def _attach_hook_failure_metadata(exc: BaseException, result: SyncResult) -> None:
+    """Carry bounded partial counts/outcomes across a raised post-load error."""
+    metadata = {
+        "status": "partial",
+        "rows_extracted": result.rows_extracted,
+        "rows_synced": result.success,
+        "rows_failed": result.failed,
+        "rows_skipped": result.skipped,
+        "sync_run_id": result.sync_run_id,
+        "hook_outcomes": [dict(outcome) for outcome in result.hook_outcomes],
+    }
+    try:
+        setattr(exc, "_drt_hook_failure", metadata)
+    except Exception:  # noqa: BLE001 — metadata must never replace the hook error
+        pass
+
+
+def hook_failure_metadata(exc: BaseException) -> dict[str, Any] | None:
+    """Return sanitized structured metadata attached to a post-load failure."""
+    metadata = getattr(exc, "_drt_hook_failure", None)
+    return metadata if isinstance(metadata, dict) else None
+
+
 def _run_pre_extract_hook(
     *,
     sync: SyncConfig,
@@ -1593,6 +1640,86 @@ def _run_pre_extract_hook(
 
     try:
         outcomes = source.execute_hook(rendered, profile, {"phase": phase}, query_tags)
+    except SqlHookExecutionError as exc:
+        safe_outcome = _sanitize_hook_exception_outcome(exc, phase=phase, index=1)
+        _record_hook_outcome(result, observer, sync.name, safe_outcome)
+        raise SqlHookExecutionError(safe_outcome) from None
+    except Exception as exc:
+        outcome = HookStatementOutcome(phase, 1, "failed", 0.0, type(exc).__name__)
+        _record_hook_outcome(result, observer, sync.name, outcome)
+        raise SqlHookExecutionError(outcome) from None
+    except BaseException:
+        raise
+
+    if not _valid_pre_extract_outcomes(outcomes, len(rendered), phase):
+        outcome = HookStatementOutcome(phase, 1, "failed", 0.0, "hook_outcome_invalid")
+        _record_hook_outcome(result, observer, sync.name, outcome)
+        raise SqlHookExecutionError(outcome) from None
+    for outcome in outcomes:
+        _record_hook_outcome(result, observer, sync.name, outcome)
+
+
+def _run_post_load_hook(
+    *,
+    sync: SyncConfig,
+    destination: Destination | StagedDestination,
+    query_tags: dict[str, str] | None,
+    project_vars: dict[str, Any] | None,
+    dry_run: bool,
+    skipped: bool,
+    result: SyncResult,
+    observer: SyncObserver,
+) -> None:
+    statements = sync.sync.hooks.post_load if sync.sync.hooks is not None else None
+    if not statements:
+        return
+
+    phase: HookPhase = "post_load"
+    if dry_run or skipped:
+        for index in range(1, len(statements) + 1):
+            _record_hook_outcome(
+                result,
+                observer,
+                sync.name,
+                HookStatementOutcome(phase, index, "skipped", 0.0),
+            )
+        return
+
+    if not isinstance(destination, QueryableDestination) or not is_sql_hook_destination(
+        destination
+    ):
+        outcome = HookStatementOutcome(
+            phase, 1, "failed", 0.0, "unsupported_destination_capability"
+        )
+        _record_hook_outcome(result, observer, sync.name, outcome)
+        raise SqlHookExecutionError(outcome) from None
+
+    status: Literal["success", "partial"] = "partial" if result.failed else "success"
+    rendered: list[HookExecutionStatement] = []
+    for index, statement in enumerate(statements, start=1):
+        try:
+            sql = render_hook_sql(
+                statement,
+                phase,
+                run_id=result.run_id or new_correlation_id(),
+                rows_synced=result.success,
+                status=status,
+                project_variables=project_vars,
+                sync_name=sync.name,
+                sync_run_id=result.sync_run_id or new_correlation_id(),
+            )
+        except BaseException as exc:
+            outcome = HookStatementOutcome(
+                phase, index, "failed", 0.0, f"render:{type(exc).__name__}"
+            )
+            _record_hook_outcome(result, observer, sync.name, outcome)
+            raise SqlHookExecutionError(outcome) from None
+        rendered.append(HookExecutionStatement(sql, statement.timeout_seconds))
+
+    try:
+        outcomes = destination.execute_hook(
+            rendered, sync.destination, {"phase": phase}, query_tags
+        )
     except SqlHookExecutionError as exc:
         safe_outcome = _sanitize_hook_exception_outcome(exc, phase=phase, index=1)
         _record_hook_outcome(result, observer, sync.name, safe_outcome)
@@ -2669,6 +2796,32 @@ def _run_sync_body(
             "tripped": [trip.to_dict() for trip in sync.sync._forced_guard_trips],
             "forced": True,
         }
+
+    # Destination post-load hooks run exactly once after every finalizer and
+    # guard, but before diff-baseline promotion or observer state/watermark
+    # persistence.  A skipped hook is recorded for previews and incomplete
+    # loads; a real hook failure is attached to the raised exception below so
+    # callers retain the destination counts without advancing state.
+    post_load_skipped = (
+        total_result.interrupted
+        or contract_failed
+        or not total_result._stream_consumed
+        or (sync.sync.on_error == "fail" and total_result.failed > 0)
+    )
+    try:
+        _run_post_load_hook(
+            sync=sync,
+            destination=destination,
+            query_tags=getattr(sync.sync, "_query_tags", None),
+            project_vars=project_vars,
+            dry_run=dry_run,
+            skipped=post_load_skipped,
+            result=total_result,
+            observer=observer,
+        )
+    except SqlHookExecutionError as exc:
+        _attach_hook_failure_metadata(exc, total_result)
+        raise
 
     total_result.diff_removed_keys = diff_removed_keys
 

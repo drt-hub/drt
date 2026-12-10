@@ -322,9 +322,6 @@ def test_source_and_destination_capability_matrices_are_exact() -> None:
     assert DESTINATION_HOOK_TYPES == {
         "postgres",
         "mysql",
-        "clickhouse",
-        "snowflake",
-        "databricks",
     }
 
 
@@ -405,12 +402,12 @@ def test_run_end_hook_validation_names_phase_and_source_connector() -> None:
 def test_destination_validation_names_phase_and_connector() -> None:
     sync = _sync(hooks={"post_load": [{"sql": "SELECT 1"}]})
     errors = hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="postgres")
-    assert errors["users"] == ["sync.hooks.post_load is not executed yet."]
+    assert errors["users"] == ["post_load is not supported for rest_api yet."]
 
     supported = _sync(hooks={"post_load": [{"sql": "SELECT 1"}]}, destination_type="postgres")
-    assert hook_validation_errors(ProjectConfig(name="demo"), [supported], source_type="postgres")[
-        "users"
-    ] == ["sync.hooks.post_load is not executed yet."]
+    assert not hook_validation_errors(
+        ProjectConfig(name="demo"), [supported], source_type="postgres"
+    )
 
 
 def test_direct_engine_call_repeats_capability_validation_before_connectors(
@@ -652,7 +649,7 @@ def test_ensure_hook_configuration_raises_named_phase_and_connector_errors() -> 
 
     assert str(exc_info.value) == (
         "Invalid hook configuration: drt_project: on_run_start hooks are not executed yet.; "
-        "users: sync.hooks.post_load is not executed yet."
+        "users: post_load is not supported for rest_api yet."
     )
 
 
@@ -1278,8 +1275,8 @@ sync:
     assert cli.exit_code == 1
     assert "post_load" in cli.output
     assert "post_load" in " ".join(mcp["errors"]["users"])
-    assert "not executed yet" in cli.output
-    assert "not executed yet" in " ".join(mcp["errors"]["users"])
+    assert "not supported for rest_api yet" in cli.output
+    assert "not supported for rest_api yet" in " ".join(mcp["errors"]["users"])
 
 
 def test_mcp_validate_strict_promotes_project_hook_secret(

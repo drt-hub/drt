@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from typing import Any
 
@@ -40,6 +41,8 @@ from drt.destinations.sql_base import (
     _sql_type_family,
 )
 from drt.destinations.sql_utils import double_quote_ident_part
+from drt.sources.base import HookExecutionStatement, HookStatementOutcome
+from drt.sources.hooks import dbapi_hook_executor
 
 try:
     from psycopg2.extras import Json as _Psycopg2Json
@@ -284,6 +287,28 @@ class PostgresDestination(BaseSqlDestination):
             return int(result)
         finally:
             conn.close()
+
+    def execute_hook(
+        self,
+        statements: Sequence[HookExecutionStatement],
+        config: DestinationConfig,
+        context: Mapping[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        """Execute one transactional destination hook phase."""
+        assert isinstance(config, PostgresDestinationConfig)
+
+        def configure_timeout(_conn: Any, cur: Any, timeout: float) -> None:
+            cur.execute("SET LOCAL statement_timeout = %s", (int(timeout * 1000),))
+
+        return dbapi_hook_executor(
+            statements,
+            context,
+            query_tags,
+            connect=lambda: self._connect(config),
+            cursor=lambda conn: conn.cursor(),
+            configure_timeout=configure_timeout,
+        )
 
     def _load_replace(
         self,

@@ -22,6 +22,7 @@ Example sync YAML:
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from drt.config.credentials import resolve_env
@@ -35,6 +36,8 @@ from drt.destinations.sql_base import (
     _sql_type_family,
 )
 from drt.destinations.sql_utils import backtick_quote_ident_part
+from drt.sources.base import HookExecutionStatement, HookStatementOutcome
+from drt.sources.hooks import dbapi_hook_executor
 
 _MYSQL_DUPLICATE_ENTRY = 1062
 _MYSQL_DUPLICATE_COLUMN = 1060
@@ -46,6 +49,7 @@ _BACKFILL_KEY_TYPES = {
     "smallint",
     "tinyint",
 }
+_KILL_CONNECTION_TIMEOUT_SECONDS = 5.0
 
 
 def _is_duplicate_entry(exc: Exception) -> bool:
@@ -353,6 +357,67 @@ class MySQLDestination(BaseSqlDestination):
             return int(val)
         finally:
             conn.close()
+
+    def execute_hook(
+        self,
+        statements: Sequence[HookExecutionStatement],
+        config: DestinationConfig,
+        context: Mapping[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        """Execute one transactional destination hook phase."""
+        assert isinstance(config, MySQLDestinationConfig)
+
+        def configure_timeout(_conn: Any, cur: Any, timeout: float) -> None:
+            # MAX_EXECUTION_TIME covers query statements.  The watchdog's
+            # KILL QUERY path also bounds DDL/CALL and other statements it
+            # does not cover.
+            cur.execute("SET SESSION MAX_EXECUTION_TIME = %s", (int(timeout * 1000),))
+
+        def cancel(conn: Any) -> None:
+            # PyMySQL has no safe cross-thread cancel on the active connection.
+            # Kill only this session from a short-lived dedicated connection;
+            # if that cannot be completed, close the active socket so the
+            # worker does not wait without a bound.
+            killer = None
+            killer_cursor = None
+            try:
+                connection_id = int(conn.thread_id())
+                killer = self._connect(
+                    config,
+                    connect_timeout=_KILL_CONNECTION_TIMEOUT_SECONDS,
+                    read_timeout=_KILL_CONNECTION_TIMEOUT_SECONDS,
+                    write_timeout=_KILL_CONNECTION_TIMEOUT_SECONDS,
+                )
+                killer_cursor = killer.cursor()
+                killer_cursor.execute(f"KILL QUERY {connection_id}")
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+            finally:
+                if killer_cursor is not None:
+                    try:
+                        killer_cursor.close()
+                    except Exception:
+                        pass
+                if killer is not None:
+                    try:
+                        killer.close()
+                    except Exception:
+                        pass
+
+        return dbapi_hook_executor(
+            statements,
+            context,
+            query_tags,
+            connect=lambda: self._connect(config),
+            cursor=lambda conn: conn.cursor(),
+            configure_timeout=configure_timeout,
+            cancel=cancel,
+        )
 
     @staticmethod
     def _quote_ident(table: str) -> str:
@@ -1122,7 +1187,14 @@ class MySQLDestination(BaseSqlDestination):
         return f"SELECT 1 FROM {table_q} WHERE {where_clause} LIMIT 1"
 
     @classmethod
-    def _connect(cls, config: MySQLDestinationConfig) -> Any:
+    def _connect(
+        cls,
+        config: MySQLDestinationConfig,
+        *,
+        connect_timeout: float | None = None,
+        read_timeout: float | None = None,
+        write_timeout: float | None = None,
+    ) -> Any:
         try:
             import pymysql
         except ImportError as e:
@@ -1149,6 +1221,12 @@ class MySQLDestination(BaseSqlDestination):
                 kwargs["user"] = parsed.username
             if parsed.password:
                 kwargs["password"] = parsed.password
+            if connect_timeout is not None:
+                kwargs["connect_timeout"] = connect_timeout
+            if read_timeout is not None:
+                kwargs["read_timeout"] = read_timeout
+            if write_timeout is not None:
+                kwargs["write_timeout"] = write_timeout
             return pymysql.connect(**kwargs)
 
         # Fall back to individual parameters
@@ -1173,6 +1251,12 @@ class MySQLDestination(BaseSqlDestination):
             kwargs_individual["user"] = user
         if password:
             kwargs_individual["password"] = password
+        if connect_timeout is not None:
+            kwargs_individual["connect_timeout"] = connect_timeout
+        if read_timeout is not None:
+            kwargs_individual["read_timeout"] = read_timeout
+        if write_timeout is not None:
+            kwargs_individual["write_timeout"] = write_timeout
 
         if config.ssl and config.ssl.enabled:
             ssl_dict: dict[str, Any] = {}

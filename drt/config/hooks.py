@@ -51,7 +51,7 @@ SOURCE_HOOK_TYPES = frozenset(
         "sqlserver",
     }
 )
-DESTINATION_HOOK_TYPES = frozenset({"postgres", "mysql", "clickhouse", "snowflake", "databricks"})
+DESTINATION_HOOK_TYPES = frozenset({"postgres", "mysql"})
 BIGQUERY_SOURCE_HOOKS_UNSUPPORTED = "BigQuery source hooks are not supported yet"
 
 
@@ -75,6 +75,11 @@ def source_hook_type_supported(source_type: str | None) -> bool:
     from drt.connectors.registry import registered_source_supports_sql_hooks
 
     return registered_source_supports_sql_hooks(source_type)
+
+
+def destination_hook_type_supported(destination_type: str | None) -> bool:
+    """Return whether this slice supports destination ``post_load`` hooks."""
+    return destination_type in DESTINATION_HOOK_TYPES
 
 
 class HookStatement(BaseModel):
@@ -451,17 +456,24 @@ def hook_validation_errors(
     return errors
 
 
-def sync_hook_capability_errors(sync: SyncConfig, *, source_type: str | None) -> list[str]:
+def sync_hook_capability_errors(
+    sync: SyncConfig,
+    *,
+    source_type: str | None,
+    destination_type: str | None = None,
+) -> list[str]:
     """Connector errors available to direct single-sync library callers."""
     hooks = sync.sync.hooks
     if hooks is None:
         return []
     errors: list[str] = []
-    if source_type == "bigquery":
+    if source_type == "bigquery" and hooks.pre_extract:
         errors.append(BIGQUERY_SOURCE_HOOKS_UNSUPPORTED)
         return errors
     if hooks.post_load:
-        errors.append(_not_executed_yet("post_load"))
+        actual_destination_type = destination_type or sync.destination.type
+        if not destination_hook_type_supported(actual_destination_type):
+            errors.append(f"post_load is not supported for {actual_destination_type} yet.")
     if (
         hooks.pre_extract
         and source_type is not None
@@ -473,9 +485,13 @@ def sync_hook_capability_errors(sync: SyncConfig, *, source_type: str | None) ->
     return errors
 
 
-def ensure_sync_hook_capabilities(sync: SyncConfig, *, source_type: str) -> None:
+def ensure_sync_hook_capabilities(
+    sync: SyncConfig, *, source_type: str, destination_type: str | None = None
+) -> None:
     """Fail before connector calls when a direct library call is unsupported."""
-    errors = sync_hook_capability_errors(sync, source_type=source_type)
+    errors = sync_hook_capability_errors(
+        sync, source_type=source_type, destination_type=destination_type
+    )
     if errors:
         raise ValueError("Invalid hook configuration: " + "; ".join(errors))
 
