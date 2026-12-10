@@ -298,6 +298,12 @@ class ClickHouseDestination:
 
                 self._execute_managed_ddl(client, statement, "CREATE", config.table)
                 sync_options._executed_ddl.append(statement)
+                # IF NOT EXISTS may have raced with another creator, or the
+                # table may already have used a different engine.  Force the
+                # subsequent validation to inspect the real table metadata.
+                self._managed_engine_name = None
+                self._managed_is_replacing_merge_tree = None
+                self._managed_engine_version_column = None
                 exists = True
 
             destination_columns = self._managed_describe_table(client, table_q)
@@ -564,10 +570,19 @@ class ClickHouseDestination:
         """Inspect the existing table engine and ReplacingMergeTree version."""
         if self._managed_engine_name is None:
             table_name = table.rsplit(".", 1)[-1]
+            if "." in table:
+                database_clause = "database = {database_name:String}"
+                parameters = {
+                    "database_name": table.rsplit(".", 1)[0],
+                    "table_name": table_name,
+                }
+            else:
+                database_clause = "database = currentDatabase()"
+                parameters = {"table_name": table_name}
             result = client.query(
                 "SELECT engine, engine_full FROM system.tables "
-                "WHERE database = currentDatabase() AND name = {table_name:String}",
-                parameters={"table_name": table_name},
+                f"WHERE {database_clause} AND name = {{table_name:String}}",
+                parameters=parameters,
             )
             if not result.result_rows:
                 raise RuntimeError(

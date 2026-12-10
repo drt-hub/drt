@@ -69,6 +69,33 @@ def test_managed_engine_accepts_supported_system_tables_engines(
 
 
 @pytest.mark.parametrize(
+    ("table", "database_clause", "parameters"),
+    [
+        (
+            "analytics.scores",
+            "database = {database_name:String}",
+            {"database_name": "analytics", "table_name": "scores"},
+        ),
+        ("scores", "database = currentDatabase()", {"table_name": "scores"}),
+    ],
+)
+def test_managed_engine_lookup_scopes_system_tables_to_database(
+    table: str, database_clause: str, parameters: dict[str, str]
+) -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.return_value = _engine_result()
+
+    destination._managed_describe_engine(client, table)
+
+    client.query.assert_called_once_with(
+        "SELECT engine, engine_full FROM system.tables "
+        f"WHERE {database_clause} AND name = {{table_name:String}}",
+        parameters=parameters,
+    )
+
+
+@pytest.mark.parametrize(
     "engine",
     [
         "Distributed",
@@ -146,6 +173,32 @@ def test_create_is_previewed_without_executing_ddl() -> None:
     ]
     assert "merge time and is nondeterministic" in preparation.warnings[0]
     client.command.assert_not_called()
+
+
+def test_create_revalidates_the_real_engine_before_insert() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(0,)]),
+        _result([("id", "Int64", "", "", "", "")]),
+        _engine_result("MergeTree"),
+    ]
+
+    with patch.object(destination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="engine MergeTree.*requires ReplacingMergeTree"):
+            destination.prepare_table(
+                [{"id": 1}],
+                _config(manage_table=True),
+                SyncOptions(),
+                dry_run=False,
+            )
+
+    assert client.command.call_count == 1
+    client.insert.assert_not_called()
+    assert client.query.call_args_list[-1].kwargs["parameters"] == {
+        "database_name": "analytics",
+        "table_name": "scores",
+    }
 
 
 def test_version_column_is_quoted_and_makes_replacing_merge_deterministic() -> None:
@@ -1033,7 +1086,7 @@ def test_ignore_drops_empty_records_and_fails_an_all_new_later_batch() -> None:
     assert [call.args[0] for call in client.query.call_args_list] == [
         "EXISTS TABLE `analytics`.`scores`",
         "DESCRIBE TABLE `analytics`.`scores`",
-        "SELECT engine, engine_full FROM system.tables WHERE database = currentDatabase() "
+        "SELECT engine, engine_full FROM system.tables WHERE database = {database_name:String} "
         "AND name = {table_name:String}",
     ]
 
@@ -1059,7 +1112,7 @@ def test_ignore_fails_dry_run_when_existing_table_shares_no_source_columns() -> 
     assert [call.args[0] for call in client.query.call_args_list] == [
         "EXISTS TABLE `analytics`.`scores`",
         "DESCRIBE TABLE `analytics`.`scores`",
-        "SELECT engine, engine_full FROM system.tables WHERE database = currentDatabase() "
+        "SELECT engine, engine_full FROM system.tables WHERE database = {database_name:String} "
         "AND name = {table_name:String}",
     ]
     client.command.assert_not_called()
