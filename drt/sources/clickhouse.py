@@ -19,8 +19,14 @@ from typing import Any
 
 from drt.config.credentials import ClickHouseProfile, ProfileConfigLike
 from drt.config.models import RetryConfig
+from drt.config.query_tags import render_comment_header
 from drt.destinations.retry import with_retry
-from drt.sources.base import is_windowed_backfill_query
+from drt.sources.base import (
+    HookExecutionStatement,
+    HookStatementOutcome,
+    is_windowed_backfill_query,
+)
+from drt.sources.hooks import execute_hook_statements
 
 
 class ClickHouseSource:
@@ -145,6 +151,44 @@ class ClickHouseSource:
             return True
         except Exception:
             return False
+
+    def execute_hook(
+        self,
+        statements: list[HookExecutionStatement],
+        profile: ProfileConfigLike,
+        context: dict[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        assert isinstance(profile, ClickHouseProfile)
+        holder: dict[str, Any] = {}
+        phase = str(context["phase"])
+        log_comment = (
+            render_comment_header({**query_tags, "hook_phase": phase})
+            if query_tags is not None
+            else None
+        )
+
+        def connect() -> Any:
+            holder["client"] = self._connect(profile)
+            return holder["client"]
+
+        def execute(client: Any, sql: str, timeout: float) -> None:
+            settings: dict[str, Any] = {"max_execution_time": max(1, int(timeout))}
+            if log_comment is not None:
+                settings["log_comment"] = log_comment
+            client.command(
+                sql,
+                settings=settings,
+            )
+
+        return execute_hook_statements(
+            statements,
+            context,
+            query_tags,
+            connect=connect,
+            execute=execute,
+            close=lambda client: client.close(),
+        )
 
     def _connect(self, config: ClickHouseProfile) -> Any:
         try:

@@ -193,6 +193,13 @@ class WindowBoundaryFlusher(Protocol):
         ...
 
 
+@runtime_checkable
+class HookObserver(Protocol):
+    """Optional safe hook outcome events."""
+
+    def on_hook_outcome(self, sync_name: str, phase: str, index: int, status: str) -> None: ...
+
+
 # ---------------------------------------------------------------------------
 # Concrete observers — these reproduce the engine's prior direct behaviour
 # ---------------------------------------------------------------------------
@@ -217,6 +224,7 @@ class NullObserver:
         cursor_field: str | None,
     ) -> None: ...
     def on_sync_ended(self, sync_name: str) -> None: ...
+    def on_hook_outcome(self, sync_name: str, phase: str, index: int, status: str) -> None: ...
 
 
 class LoggingObserver:
@@ -280,6 +288,15 @@ class LoggingObserver:
     def on_sync_ended(self, sync_name: str) -> None:
         pass
 
+    def on_hook_outcome(self, sync_name: str, phase: str, index: int, status: str) -> None:
+        self._logger.info(
+            "sync='%s' hook_phase=%s hook_statement=%d hook_status=%s",
+            sync_name,
+            phase,
+            index,
+            status,
+        )
+
 
 class StatePersistingObserver:
     """Persists state on ``on_sync_completed``.
@@ -307,6 +324,7 @@ class StatePersistingObserver:
     def on_records_failed(self, sync_name: str, dead_letters: list[DeadLetter]) -> None: ...
     def on_interrupted(self, sync_name: str, batches_processed: int) -> None: ...
     def on_sync_ended(self, sync_name: str) -> None: ...
+    def on_hook_outcome(self, sync_name: str, phase: str, index: int, status: str) -> None: ...
     def window_started(
         self, sync_name: str, index: int, low: BackfillBound, high: BackfillBound
     ) -> None: ...
@@ -634,6 +652,17 @@ class CompositeObserver:
 
     def on_sync_ended(self, sync_name: str) -> None:
         self._broadcast("on_sync_ended", sync_name)
+
+    def on_hook_outcome(self, sync_name: str, phase: str, index: int, status: str) -> None:
+        for obs in self._observers:
+            method = getattr(obs, "on_hook_outcome", None)
+            if callable(method):
+                try:
+                    method(sync_name, phase, index, status)
+                except Exception as exc:  # noqa: BLE001 — optional event is fire-and-forget
+                    self._logger.warning(
+                        "Observer %s.on_hook_outcome raised: %s", type(obs).__name__, exc
+                    )
 
     def _broadcast_window(self, method_name: str, *args: object) -> None:
         for obs in self._observers:

@@ -6,6 +6,8 @@ import tempfile
 import unittest
 from unittest.mock import patch
 
+import pytest
+
 from drt.config.credentials import SQLiteProfile
 from drt.sources.sqlite import SQLiteSource
 
@@ -85,6 +87,17 @@ class TestSQLiteSource(unittest.TestCase):
 
         with self.assertRaises(TypeError):
             list(self.source.extract("SELECT 1", FakeConfig()))
+
+    def test_source_hooks_reject_in_memory_profile(self):
+        from drt.sources.base import HookExecutionStatement
+
+        with pytest.raises(ValueError, match=r"file-backed.*:memory:"):
+            self.source.execute_hook(
+                [HookExecutionStatement("SELECT 1", 1.0)],
+                SQLiteProfile(type="sqlite", database=":memory:"),
+                {"phase": "pre_extract"},
+                None,
+            )
 
 
 if __name__ == "__main__":

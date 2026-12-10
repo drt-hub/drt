@@ -623,8 +623,7 @@ def test_plan_entry_points_wrap_hook_capability_errors_with_phase_and_connector(
         planner(*args, project_dir=project)
 
     assert str(exc_info.value) == (
-        "Invalid hook configuration: orders_to_pg: sync.hooks.post_load is not supported for "
-        "destination connector 'rest_api'."
+        "Invalid hook configuration: orders_to_pg: sync.hooks.post_load is not executed yet."
     )
 
 

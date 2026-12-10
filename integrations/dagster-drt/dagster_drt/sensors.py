@@ -429,6 +429,14 @@ def build_drt_change_sensor(
     """
     project_path = Path(project_dir)
 
+    def reject_configured_hooks() -> None:
+        """Sensors trigger Dagster work; PR 2 cannot execute its hooks."""
+        from drt.config.parser import load_syncs
+        from drt.engine.sync import ensure_sync_hooks_allowed
+
+        for sync_config in load_syncs(project_path):
+            ensure_sync_hooks_allowed(sync_config, allow_hooks=False, entry_point="Dagster sensors")
+
     @sensor(
         name=name,
         minimum_interval_seconds=minimum_interval_seconds,
@@ -440,6 +448,7 @@ def build_drt_change_sensor(
         previous_signal = context.cursor
 
         try:
+            reject_configured_hooks()
             current_signal = _current_signal(
                 project_path,
                 watch_table=watch_table,

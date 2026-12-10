@@ -20,7 +20,12 @@ from typing import Any
 from drt.config.credentials import MySQLProfile, ProfileConfigLike, resolve_env
 from drt.config.models import RetryConfig
 from drt.destinations.retry import with_retry
-from drt.sources.base import is_windowed_backfill_query
+from drt.sources.base import (
+    HookExecutionStatement,
+    HookStatementOutcome,
+    is_windowed_backfill_query,
+)
+from drt.sources.hooks import dbapi_hook_executor
 
 # pymysql client-side error numbers that mean "the link to the server broke",
 # from pymysql.constants.CR (MySQL's client library errno space, 2000+).
@@ -34,6 +39,7 @@ _MYSQL_TRANSIENT_ERRNOS = frozenset(
         2055,  # CR_SERVER_LOST_EXTENDED
     }
 )
+_KILL_CONNECTION_TIMEOUT_SECONDS = 5.0
 
 
 class MySQLSource:
@@ -169,18 +175,95 @@ class MySQLSource:
             if conn is not None:
                 conn.close()
 
-    def _connect(self, config: MySQLProfile) -> Any:
+    def execute_hook(
+        self,
+        statements: list[HookExecutionStatement],
+        profile: ProfileConfigLike,
+        context: dict[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        assert isinstance(profile, MySQLProfile)
+
+        def configure_timeout(_conn: Any, cur: Any, timeout: float) -> None:
+            # MySQL exposes this server-side limit for query statements.  It
+            # is intentionally set per statement and is a no-op for DDL on
+            # server versions where the variable does not apply.
+            cur.execute("SET SESSION MAX_EXECUTION_TIME = %s", (int(timeout * 1000),))
+
+        def cancel(conn: Any) -> None:
+            # MAX_EXECUTION_TIME does not cover DDL, CALL, or every DML shape.
+            # MySQL has no safe cross-thread cancel on the active PyMySQL
+            # connection, so use a dedicated second connection to kill only
+            # this connection's current query.  If either side of that
+            # cancellation fails (for example, missing KILL privilege), close
+            # the active socket before surfacing the failure so the blocked
+            # execute cannot leave the worker unbounded.
+            killer = None
+            killer_cursor = None
+            try:
+                connection_id = int(conn.thread_id())
+                killer = self._connect(
+                    profile,
+                    connect_timeout=_KILL_CONNECTION_TIMEOUT_SECONDS,
+                    read_timeout=_KILL_CONNECTION_TIMEOUT_SECONDS,
+                    write_timeout=_KILL_CONNECTION_TIMEOUT_SECONDS,
+                )
+                killer_cursor = killer.cursor()
+                killer_cursor.execute(f"KILL QUERY {connection_id}")
+            except Exception:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+            finally:
+                if killer_cursor is not None:
+                    try:
+                        killer_cursor.close()
+                    except Exception:
+                        pass
+                if killer is not None:
+                    try:
+                        killer.close()
+                    except Exception:
+                        pass
+
+        return dbapi_hook_executor(
+            statements,
+            context,
+            query_tags,
+            connect=lambda: self._connect(profile),
+            cursor=lambda conn: conn.cursor(),
+            configure_timeout=configure_timeout,
+            cancel=cancel,
+        )
+
+    def _connect(
+        self,
+        config: MySQLProfile,
+        *,
+        connect_timeout: float | None = None,
+        read_timeout: float | None = None,
+        write_timeout: float | None = None,
+    ) -> Any:
         try:
             import pymysql
         except ImportError as e:
             raise ImportError("MySQL support requires: pip install drt-core[mysql]") from e
 
         password = resolve_env(config.password, config.password_env) or ""
-        return pymysql.connect(
-            host=config.host,
-            port=config.port,
-            database=config.dbname,
-            user=config.user,
-            password=password,
-            charset="utf8mb4",
-        )
+        connect_kwargs: dict[str, Any] = {
+            "host": config.host,
+            "port": config.port,
+            "database": config.dbname,
+            "user": config.user,
+            "password": password,
+            "charset": "utf8mb4",
+        }
+        if connect_timeout is not None:
+            connect_kwargs["connect_timeout"] = connect_timeout
+        if read_timeout is not None:
+            connect_kwargs["read_timeout"] = read_timeout
+        if write_timeout is not None:
+            connect_kwargs["write_timeout"] = write_timeout
+        return pymysql.connect(**connect_kwargs)

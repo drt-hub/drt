@@ -25,6 +25,7 @@ from drt.engine.observer import (
     NullObserver,
     StatePersistingObserver,
     SyncObserver,
+    _has_sync_method,
     _reset_extra_observers,
     register_extra_observer,
     registered_extra_observers,
@@ -371,6 +372,51 @@ def test_composite_observer_forwards_every_event_method() -> None:
     child.on_interrupted.assert_called_once_with("s", 4)
     child.on_sync_completed.assert_called_once_with("s", SyncResult(), "ts", None, None)
     child.on_sync_ended.assert_called_once_with("s")
+
+
+def test_logging_observer_logs_hook_outcome(caplog: pytest.LogCaptureFixture) -> None:
+    obs = LoggingObserver()
+
+    with caplog.at_level(logging.INFO, logger="drt"):
+        obs.on_hook_outcome("sync", "pre_extract", 2, "timeout")
+
+    assert any(
+        "sync='sync'" in record.message
+        and "hook_phase=pre_extract" in record.message
+        and "hook_statement=2" in record.message
+        and "hook_status=timeout" in record.message
+        for record in caplog.records
+    )
+
+
+def test_composite_observer_forwards_optional_hook_events_and_swallows_failures(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class MissingHook:
+        pass
+
+    class BadHook:
+        def on_hook_outcome(self, *args: object) -> None:
+            raise RuntimeError("hook observer failed")
+
+    good = MagicMock()
+    obs = CompositeObserver([MissingHook(), BadHook(), good])
+
+    with caplog.at_level(logging.WARNING, logger="drt"):
+        obs.on_hook_outcome("sync", "pre_extract", 1, "failed")
+
+    good.on_hook_outcome.assert_called_once_with("sync", "pre_extract", 1, "failed")
+    assert any("BadHook.on_hook_outcome raised" in record.message for record in caplog.records)
+
+
+def test_sync_method_capability_returns_false_when_signature_cannot_be_inspected() -> None:
+    class Uninspectable:
+        def on_event(self, value: object) -> None:
+            pass
+
+    Uninspectable.on_event.__signature__ = object()  # type: ignore[attr-defined]
+
+    assert not _has_sync_method(Uninspectable(), "on_event", 1)
 
 
 def test_logging_observer_on_sync_started_is_silent(
