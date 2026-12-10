@@ -31,6 +31,7 @@ from drt.destinations.query import (  # noqa: E402
     is_queryable,
 )
 from drt.engine.diff import compute_diff  # noqa: E402
+from drt.engine.plan import build_plan  # noqa: E402
 
 
 def _config(path: Path, *, table: str = "users", mode: str = "insert", key=None):
@@ -641,141 +642,24 @@ def test_read_back_helpers_are_real_and_read_only(tmp_path: Path) -> None:
     assert diff.updated == [({"id": 1, "name": "Ada"}, {"id": 1, "name": "Ada Lovelace"})]
 
 
-def test_compute_diff_compares_duckdb_json_structurally(tmp_path: Path) -> None:
-    path = tmp_path / "json-diff.duckdb"
-    _seed(
-        path,
-        "CREATE TABLE users (id INTEGER PRIMARY KEY, profile JSON, tags JSON, raw VARCHAR); "
-        "INSERT INTO users VALUES "
-        '(1, \'{"b": 2, "a": 1}\', \'["one", "two"]\', \'{"b": 2, "a": 1}\')',
-    )
-    config = _config(path, table="users", mode="merge", key=["id"])
-    assert fetch_rows(config, 'SELECT * FROM "users"', columns=[]) == [
-        {
-            "id": 1,
-            "profile": {"b": 2, "a": 1},
-            "tags": ["one", "two"],
-            "raw": '{"b": 2, "a": 1}',
-        }
-    ]
-
-    equal = compute_diff(
-        [
-            {
-                "id": 1,
-                "profile": '{"a": 1, "b": 2}',
-                "tags": ["one", "two"],
-                "raw": '{"b": 2, "a": 1}',
-            }
-        ],
-        config,
-        _options(),
-    )
-    string_format_changed = compute_diff(
-        [
-            {
-                "id": 1,
-                "profile": '{"a": 1, "b": 2}',
-                "tags": ["one", "two"],
-                "raw": '{"a": 1, "b": 2}',
-            }
-        ],
-        config,
-        _options(),
-    )
-    json_value_changed = compute_diff(
-        [
-            {
-                "id": 1,
-                "profile": '{"a": 1, "b": 3}',
-                "tags": ["one", "two"],
-                "raw": '{"b": 2, "a": 1}',
-            }
-        ],
-        config,
-        _options(),
-    )
-
-    assert equal.updated == []
-    assert string_format_changed.updated == [
-        (
-            {
-                "id": 1,
-                "profile": {"a": 1, "b": 2},
-                "tags": ["one", "two"],
-                "raw": '{"b": 2, "a": 1}',
-            },
-            {
-                "id": 1,
-                "profile": '{"a": 1, "b": 2}',
-                "tags": ["one", "two"],
-                "raw": '{"a": 1, "b": 2}',
-            },
-        )
-    ]
-    assert string_format_changed.updated[0][1]["raw"] == '{"a": 1, "b": 2}'
-    assert json_value_changed.updated == [
-        (
-            {
-                "id": 1,
-                "profile": {"b": 2, "a": 1},
-                "tags": ["one", "two"],
-                "raw": '{"b": 2, "a": 1}',
-            },
-            {
-                "id": 1,
-                "profile": '{"a": 1, "b": 3}',
-                "tags": ["one", "two"],
-                "raw": '{"b": 2, "a": 1}',
-            },
-        )
-    ]
-
-
-def test_compute_diff_compares_duckdb_json_scalars_as_values(tmp_path: Path) -> None:
-    path = tmp_path / "json-scalar-diff.duckdb"
-    _seed(
-        path,
-        "CREATE TABLE users ("
-        "id INTEGER PRIMARY KEY, number_value JSON, bool_value JSON, string_value JSON"
-        "); INSERT INTO users VALUES (1, '1', 'true', '\"x\"')",
-    )
-    config = _config(path, table="users", mode="merge", key=["id"])
-
-    equal = compute_diff(
-        [{"id": 1, "number_value": 1, "bool_value": True, "string_value": "x"}],
-        config,
-        _options(),
-    )
-    changed = compute_diff(
-        [{"id": 1, "number_value": 2, "bool_value": False, "string_value": "y"}],
-        config,
-        _options(),
-    )
-
-    assert equal.updated == []
-    assert changed.updated == [
-        (
-            {"id": 1, "number_value": "1", "bool_value": "true", "string_value": '"x"'},
-            {"id": 1, "number_value": 2, "bool_value": False, "string_value": "y"},
-        )
-    ]
-
-
-def test_compute_diff_distinguishes_duckdb_json_null_from_sql_null(tmp_path: Path) -> None:
-    path = tmp_path / "json-null-diff.duckdb"
+def test_compute_diff_compares_duckdb_json_as_writer_serialized_text(tmp_path: Path) -> None:
+    path = tmp_path / "json-text-diff.duckdb"
     _seed(
         path,
         "CREATE TABLE users (id INTEGER PRIMARY KEY, payload JSON); "
-        "INSERT INTO users VALUES (1, NULL), (2, 'null')",
+        "INSERT INTO users VALUES (1, '{\"a\":1}'), (2, '\"x\"')",
     )
     config = _config(path, table="users", mode="merge", key=["id"])
 
-    json_null_against_sql_null = compute_diff([{"id": 1, "payload": "null"}], config, _options())
-    sql_null_against_json_null = compute_diff([{"id": 2, "payload": None}], config, _options())
+    exact_text = compute_diff([{"id": 1, "payload": '{"a":1}'}], config, _options())
+    formatting_changed = compute_diff([{"id": 1, "payload": {"a": 1}}], config, _options())
+    bare_json_string = compute_diff([{"id": 2, "payload": "x"}], config, _options())
 
-    assert len(json_null_against_sql_null.updated) == 1
-    assert len(sql_null_against_json_null.updated) == 1
+    assert exact_text.updated == []
+    assert formatting_changed.updated == [
+        ({"id": 1, "payload": '{"a":1}'}, {"id": 1, "payload": {"a": 1}})
+    ]
+    assert bare_json_string.updated == [({"id": 2, "payload": '"x"'}, {"id": 2, "payload": "x"})]
 
 
 def test_compute_diff_resolves_duckdb_upsert_key_case_insensitively(tmp_path: Path) -> None:
@@ -785,17 +669,28 @@ def test_compute_diff_resolves_duckdb_upsert_key_case_insensitively(tmp_path: Pa
         "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR); "
         "INSERT INTO users VALUES (1, 'Ada')",
     )
-    config = _config(path, table="users", mode="merge", key=["ID"])
+    config = _config(path, table="users", mode="merge", key=["id"])
 
     diff = compute_diff(
-        [{"ID": 1, "name": "Ada"}],
+        [{"ID": 2, "name": "Bea"}],
         config,
         _options(),
     )
 
-    assert diff.added == []
-    assert diff.deleted == []
-    assert diff.replaced == []
+    assert diff.added == [{"id": 2, "name": "Bea"}]
+    plan = build_plan(
+        diff,
+        sync_name="users",
+        sync_mode="full",
+        match_policy="upsert",
+        destination="duckdb",
+        config_fingerprint="sha256:config",
+        environment_fingerprint="sha256:environment",
+        plan_key=b"test-key",
+        drt_version="test",
+        key_columns=["id"],
+    )
+    assert plan.entries[0].key == {"id": 2}
 
 
 def test_compute_diff_rejects_ambiguous_case_insensitive_key(tmp_path: Path) -> None:
@@ -807,20 +702,13 @@ def test_compute_diff_rejects_ambiguous_case_insensitive_key(tmp_path: Path) -> 
         compute_diff([{"id": 1, "ID": 1, "name": "Ada"}], config, _options())
 
 
-def test_compute_diff_json_comparison_falls_back_for_unserializable_values(
-    tmp_path: Path,
-) -> None:
-    path = tmp_path / "json-fallback-diff.duckdb"
-    _seed(
-        path,
-        "CREATE TABLE users (id INTEGER PRIMARY KEY, payload JSON); "
-        "INSERT INTO users VALUES (1, '{\"a\": 1}')",
-    )
-    config = _config(path, table="users", mode="merge", key=["id"])
+def test_compute_diff_rejects_duplicate_logical_read_back_keys(tmp_path: Path) -> None:
+    path = tmp_path / "duplicate-logical-key-diff.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    config = _config(path, table="users", mode="merge", key=["id", "ID"])
 
-    diff = compute_diff([{"id": 1, "payload": object()}], config, _options())
-
-    assert len(diff.updated) == 1
+    with pytest.raises(ValueError, match="duplicate logical column 'id'"):
+        compute_diff([{"id": 1, "name": "Ada"}], config, _options())
 
 
 def test_compute_diff_rejects_json_object_upsert_key(tmp_path: Path) -> None:

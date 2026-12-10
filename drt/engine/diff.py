@@ -16,7 +16,6 @@ Out of scope (tracked separately):
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -28,6 +27,7 @@ from drt.config.models import (
     SyncOptions,
 )
 from drt.destinations._mirror_state import decode_key, diff_keys
+from drt.destinations.duckdb import _json_bind
 from drt.destinations.query import (
     fetch_all_keys,
     fetch_rows,
@@ -59,16 +59,6 @@ class _ResetToDestinationDefault:
 
 
 RESET_TO_DESTINATION_DEFAULT = _ResetToDestinationDefault()
-
-
-class _SqlNull:
-    def __repr__(self) -> str:
-        return "SQL NULL"
-
-    __str__ = __repr__
-
-
-SQL_NULL = _SqlNull()
 
 
 @dataclass
@@ -152,6 +142,9 @@ class DiffResult:
     # Values a ``write_policy: fill_empty`` run keeps because the destination already holds
     # one (#1238): counted, never written, and left out of ``updated``.
     kept_values: int = 0
+    # Resolved catalog spelling for case-insensitive DuckDB keys. Plan entry
+    # keys must use the same spelling as the destination read-back.
+    resolved_key_columns: list[str] | None = None
 
     @staticmethod
     def changed_fields(
@@ -217,6 +210,25 @@ def _resolve_key_columns(
     return resolved
 
 
+def _normalize_key_names(
+    records: list[dict[str, Any]],
+    source_key_columns: list[list[str]],
+    destination_key_columns: list[str],
+) -> list[dict[str, Any]]:
+    """Use destination key spelling in records emitted by the diff."""
+    normalized: list[dict[str, Any]] = []
+    for record, source_columns in zip(records, source_key_columns):
+        if source_columns == destination_key_columns:
+            normalized.append(record)
+            continue
+        row = dict(record)
+        for source_column, destination_column in zip(source_columns, destination_key_columns):
+            if source_column != destination_column and source_column in row:
+                row[destination_column] = row.pop(source_column)
+        normalized.append(row)
+    return normalized
+
+
 def _dedupe_case_insensitive(columns: list[str]) -> list[str]:
     """Keep one projection column for each case-insensitive identifier."""
     seen: set[str] = set()
@@ -227,29 +239,6 @@ def _dedupe_case_insensitive(columns: list[str]) -> list[str]:
             seen.add(normalized)
             deduped.append(column)
     return deduped
-
-
-def _canonical_json_value(value: Any) -> str | _SqlNull:
-    """Return one comparison form for a non-key JSON column."""
-    if value is None:
-        return SQL_NULL
-    try:
-        parsed: Any
-        if isinstance(value, (dict, list)):
-            parsed = value
-        elif isinstance(value, str):
-            try:
-                parsed = json.loads(value)
-            except json.JSONDecodeError:
-                parsed = value
-        else:
-            parsed = value
-        return json.dumps(parsed, sort_keys=True, separators=(",", ":"))
-    except Exception:  # noqa: BLE001 - malformed JSON must not break a diff
-        try:
-            return str(value)
-        except Exception:  # noqa: BLE001 - comparison remains best-effort
-            return "<unprintable>"
 
 
 def _align_case_insensitive(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
@@ -281,12 +270,8 @@ def _changed_fields_for_config(
     if isinstance(config, DuckDBDestinationConfig):
         old = _align_case_insensitive(old, new)
         json_columns = set(json_columns or ())
-        old = {
-            column: _canonical_json_value(value) if column in json_columns else value
-            for column, value in old.items()
-        }
         new = {
-            column: _canonical_json_value(value) if column in json_columns else value
+            column: _json_bind(value) if column in json_columns else value
             for column, value in new.items()
         }
     return DiffResult.changed_fields(old, new, include_removed=include_removed)
@@ -516,6 +501,10 @@ def _append_only_diff(
         if upsert_key
         else []
     )
+    resolved_key_columns = list(upsert_key) if upsert_key else None
+    if upsert_key:
+        records = _normalize_key_names(records, source_key_columns, upsert_key)
+        source_key_columns = [list(upsert_key) for _ in records]
     source_keys = (
         {
             tuple(record.get(column) for column in key_columns)
@@ -567,6 +556,7 @@ def _append_only_diff(
         delete_reason=delete_reason if deleted else None,
         delete_preview_unavailable_reason=delete_preview_unavailable_reason,
         delete_baseline=delete_baseline,
+        resolved_key_columns=resolved_key_columns,
     )
 
 
@@ -660,8 +650,10 @@ def compute_diff(
     from drt.connectors import get_destination
 
     case_insensitive = bool(getattr(get_destination(config), "identifiers_case_insensitive", False))
+    resolved_key_columns: list[str] | None = None
     try:
         upsert_key = validate_read_back_keys(config, upsert_key)
+        resolved_key_columns = list(upsert_key)
     except ValueError:
         raise
     except Exception:
@@ -688,6 +680,9 @@ def compute_diff(
                 "not produce; check the spelling"
             ),
         )
+
+    records = _normalize_key_names(records, source_key_columns, upsert_key)
+    source_key_columns = [list(upsert_key) for _ in records]
 
     table = get_table_name(config)
 
@@ -894,4 +889,5 @@ def compute_diff(
         writes_full_row=writes_full_row,
         delete_baseline=delete_baseline,
         kept_values=kept_values,
+        resolved_key_columns=resolved_key_columns,
     )

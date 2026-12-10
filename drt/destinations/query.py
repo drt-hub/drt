@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 from drt.config.models import (
@@ -104,6 +103,11 @@ def validate_read_back_keys(config: DestinationConfig, key_cols: list[str]) -> l
                 raise ValueError(
                     f"DuckDB destination read-back key column {actual!r} has JSON type; "
                     "JSON-typed columns cannot be used as upsert_key or read-back keys."
+                )
+            if actual in resolved:
+                raise ValueError(
+                    f"DuckDB destination read-back upsert_key {key_cols!r} contains duplicate "
+                    f"logical column {actual!r}."
                 )
             resolved.append(actual)
         return resolved
@@ -413,38 +417,16 @@ def _fetch_rows_duckdb(
 def _normalize_duckdb_rows(
     rows: list[tuple[Any, ...]], columns: list[str], description: Any
 ) -> _DuckDBRows:
-    """Decode values returned as text for DuckDB's native JSON columns."""
+    """Keep DuckDB JSON values as the text returned by the driver."""
     json_positions = {
         position
         for position, column in enumerate(description)
         if len(column) > 1 and str(column[1]).upper() == "JSON"
     }
     return _DuckDBRows(
-        [
-            dict(
-                zip(
-                    columns,
-                    [
-                        _decode_duckdb_json(value) if position in json_positions else value
-                        for position, value in enumerate(row)
-                    ],
-                )
-            )
-            for row in rows
-        ],
+        [dict(zip(columns, row)) for row in rows],
         {columns[position] for position in json_positions},
     )
-
-
-def _decode_duckdb_json(value: Any) -> Any:
-    """Decode native DuckDB JSON for the existing read-back row contract."""
-    if not isinstance(value, str):
-        return value
-    try:
-        parsed = json.loads(value)
-        return parsed if isinstance(parsed, (dict, list)) else value
-    except json.JSONDecodeError:
-        return value
 
 
 # ---------------------------------------------------------------------------

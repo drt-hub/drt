@@ -54,6 +54,11 @@ read-only DuckDB connection; these commands never create the database file or
 write to it. DuckDB destination planning is available for the supported
 insert/merge write shapes when the sync has an `upsert_key`.
 
+JSON-typed columns are compared as serialized text during diff and plan reads.
+The comparison uses the same serialization as the writer; formatting-only
+differences are therefore reported as changes. JSON-typed columns cannot be
+used in `upsert_key`.
+
 Writes use explicit transactions per engine batch. A failed batch is rolled
 back; `on_error: skip` isolates and skips failing rows, while `on_error: fail`
 reports the failing row and marks later rows unattempted. Local file lock
