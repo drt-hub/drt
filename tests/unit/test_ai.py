@@ -20,7 +20,7 @@ from drt.ai import (
 )
 from drt.cli.output import print_dry_run_summary
 from drt.config.credentials import BigQueryProfile
-from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
+from drt.config.models import DestinationConfig, LookupConfig, SyncConfig, SyncOptions
 from drt.destinations.base import SyncResult
 from drt.engine.sync import run_sync
 
@@ -249,7 +249,44 @@ def test_ai_dry_run_output_documents_snapshot_limit_and_execution_guards(
 
     output = " ".join(capsys.readouterr().out.split())
     assert "guard pass and dry-run output may see different source snapshots" in output
-    assert "guards are enforced again at execution" in output
+    assert (
+        "execution is not available in this release; guards will be enforced again when "
+        "execution is enabled"
+    ) in output
+
+
+def test_ai_preflight_uses_lookup_values_before_the_remaining_transform_chain() -> None:
+    from drt.engine.sync import _preflight_ai
+
+    sync = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "sync": {
+                "computed_fields": {"account_label": "{{ row.account_id }}"},
+                "field_mappings": {"account_label": "label"},
+                "mask": {"label": "redact"},
+                "ai": _ai(prompt="{{ row.label }}|{{ row.account_id }}"),
+            },
+        }
+    )
+    lookup = LookupConfig(table="accounts", match={"user_id": "user_id"}, select="id")
+    client = FakeAiClient(estimated_tokens=1)
+
+    _, ai_rows, _, previews, contract_error, extracted_rows = _preflight_ai(
+        iter([{"user_id": "u1"}]),
+        sync,
+        client,
+        {"account_id": (lookup, {("u1",): 42})},
+        ai_preview=True,
+    )
+
+    assert ai_rows == 1
+    assert previews == ["[REDACTED]|42"]
+    assert client.requests[0].prompt == "[REDACTED]|42"
+    assert contract_error is None
+    assert extracted_rows == 1
 
 
 def test_ai_preflight_does_not_retain_generator_rows() -> None:

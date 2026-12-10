@@ -36,7 +36,7 @@ keys. `skip_unchanged: true` requires `sync.ai.key` or a destination
 
 Prompt preparation follows the normal sync pipeline:
 
-`computed_fields` → destination lookups → `field_mappings` → `sync.mask` →
+`destination lookups` → `computed_fields` → `field_mappings` → `sync.mask` →
 prompt rendering.
 
 Masking therefore happens before a prompt can see a value, including values
@@ -57,7 +57,8 @@ guards pass, the ordinary dry-run pipeline re-extracts the source for its load
 pass. The guard pass and the dry-run output can therefore see different source
 snapshots if the source changes between extractions: the AI prompt count and
 token estimate come from the preflight extraction, while the dry-run rows and
-diff come from the second extraction. Guards are enforced again at execution.
+diff come from the second extraction. Execution is not available in this
+release; guards will be enforced again when execution is enabled.
 For a stable view, use a source snapshot or a materialized model.
 
 The provider contract is internal and provider-neutral. It covers request

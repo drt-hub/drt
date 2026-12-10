@@ -92,7 +92,8 @@ def print_dry_run_summary(
         console.print(
             "  AI dry-run note: the guard pass and dry-run output may see different "
             "source snapshots; "
-            "guards are enforced again at execution."
+            "execution is not available in this release; guards will be enforced "
+            "again when execution is enabled."
         )
         for preview in ai_prompt_previews or []:
             console.print(f"  AI prompt preview: {preview}", markup=False)
