@@ -8,9 +8,20 @@ from typing import Any
 
 import pytest
 
-from drt.mcp.tools._retry_safety import error_summary, is_delivery_unknown, row_error_to_dict
+from drt.mcp.tools._retry_safety import (
+    error_summary,
+    is_delivery_unknown,
+    row_error_to_dict,
+    safe_dead_letter,
+    safe_error_text,
+    safe_history_entry,
+    safe_mcp_output,
+    safe_record,
+)
+from drt.mcp.tools.get_history import get_history
 from drt.mcp.tools.get_status import get_status
 from drt.mcp.tools.retry import retry
+from drt.mcp.tools.run_sync import _progress_summary
 
 
 @pytest.mark.parametrize(
@@ -64,6 +75,58 @@ def test_exception_summary_is_fixed_category_and_count_only(
     assert secret not in str(output)
 
 
+@pytest.mark.parametrize(
+    ("tool_field", "project"),
+    [
+        (
+            "drt_get_history",
+            lambda secret: safe_history_entry(
+                SimpleNamespace(
+                    to_json_dict=lambda: {
+                        "sync_name": "customers",
+                        "errors": [f"connector token={secret}"],
+                    }
+                )
+            ),
+        ),
+        (
+            "drt_dlq",
+            lambda secret: safe_dead_letter(
+                SimpleNamespace(
+                    record={"email": secret},
+                    error_message=f"destination token={secret}",
+                    http_status=502,
+                    timestamp="2026-12-10T00:00:00+00:00",
+                    attempts=1,
+                    sync_run_id=None,
+                )
+            ),
+        ),
+        ("drt_run_sync", lambda secret: safe_record({"preview": f"record token={secret}"})),
+        (
+            "all_mcp_tools",
+            lambda secret: safe_mcp_output(
+                {
+                    "error": f"destination token={secret}",
+                    "detail": f"connector token={secret}",
+                    "preview": {"email": secret},
+                }
+            ),
+        ),
+        (
+            "drt_test_profile",
+            lambda secret: safe_error_text(RuntimeError(f"connector token={secret}")),
+        ),
+    ],
+)
+def test_shared_mcp_safety_projection_drops_secret_like_text(tool_field: str, project: Any) -> None:
+    secret = "sk_live_mcp_boundary_secret"
+
+    output = project(secret)
+
+    assert secret not in str(output), tool_field
+
+
 def test_get_status_uses_dlq_count_capability_without_reading_records(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -111,6 +174,58 @@ def test_get_status_uses_dlq_count_capability_without_reading_records(
 
     assert result["customers"]["delivery_unknown_count"] == 7
     assert calls == ["customers"]
+
+
+@pytest.mark.parametrize(
+    ("rows_synced", "rows_failed", "run_failed", "expected"),
+    [
+        (0, 2, False, "failed"),
+        (2, 2, False, "partial"),
+        (2, 0, True, "failed"),
+        (2, 0, False, "success"),
+    ],
+)
+def test_run_sync_status_distinguishes_all_failed_from_partial(
+    rows_synced: int, rows_failed: int, run_failed: bool, expected: str
+) -> None:
+    assert (
+        _progress_summary(
+            rows_extracted=rows_synced + rows_failed,
+            rows_synced=rows_synced,
+            rows_failed=rows_failed,
+            rows_skipped=0,
+            run_failed=run_failed,
+        )["status"]
+        == expected
+    )
+
+
+def test_history_replaces_raw_errors_with_stable_counts(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "ghp_history_connector_secret"
+    entry = SimpleNamespace(
+        to_json_dict=lambda: {
+            "sync_name": "customers",
+            "status": "failed",
+            "errors": [f"destination rejected token={secret}", "timeout"],
+        }
+    )
+
+    bundle = SimpleNamespace(history=SimpleNamespace(read=lambda **_: [entry]))
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", lambda *_: bundle)
+    ctx = SimpleNamespace(
+        load_project_for_state=lambda: SimpleNamespace(),
+        project_dir=None,
+    )
+
+    result = get_history(ctx)
+    entry_result = result["entries"][0]
+
+    assert secret not in str(result)
+    assert "errors" not in entry_result
+    assert entry_result["error_count"] == 2
+    assert entry_result["error_categories"] == {"unknown": 2}
 
 
 def test_get_status_falls_back_to_read_for_legacy_dlq_backend(
@@ -180,6 +295,19 @@ def test_retry_exception_does_not_escape_destination_message(
     assert secret not in str(result)
     assert result["error_category"] == "unknown"
     assert result["error_count"] == 1
+
+
+def test_retry_sync_lookup_is_inside_the_safe_error_boundary() -> None:
+    secret = "sk_live_retry_lookup_secret"
+    ctx = SimpleNamespace(
+        find_sync=lambda _name: (_ for _ in ()).throw(RuntimeError(f"connector token={secret}")),
+        project_dir=None,
+    )
+
+    result = retry(ctx, "customers")
+
+    assert secret not in str(result)
+    assert result["error_category"] == "unknown"
 
 
 def test_status_state_error_does_not_escape_exception_message(

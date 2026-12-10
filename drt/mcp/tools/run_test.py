@@ -6,7 +6,10 @@ Public docstring lives on the ``@mcp.tool()`` wrapper in
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
+
+from drt.mcp.tools._retry_safety import error_summary, safe_error_text, safe_record
 
 if TYPE_CHECKING:
     from drt.config.models import SyncConfig
@@ -36,7 +39,35 @@ def _run_unit_tests(
         quiet=True,
         project=project,
     )
-    return {"status": "failed" if had_failures else "passed", "results": results}
+    return {
+        "status": "failed" if had_failures else "passed",
+        "results": _safe_results(results),
+    }
+
+
+def _safe_results(results: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Remove connector/record text from delegated test results."""
+    safe: list[dict[str, Any]] = []
+    for result in results:
+        safe_result = dict(result)
+        safe_tests: list[dict[str, Any]] = []
+        for test in result.get("tests", []):
+            safe_test = dict(test)
+            if "mismatches" in safe_test:
+                safe_test["mismatches"] = safe_record(safe_test["mismatches"])
+            if "error" in safe_test:
+                safe_test["error"] = safe_error_text(safe_test["error"])
+                safe_test.update(error_summary(None))
+            stored = safe_test.get("failures_stored")
+            if isinstance(stored, dict) and "error" in stored:
+                safe_stored = dict(stored)
+                safe_stored.pop("error")
+                safe_stored.update(error_summary(None))
+                safe_test["failures_stored"] = safe_stored
+            safe_tests.append(safe_test)
+        safe_result["tests"] = safe_tests
+        safe.append(safe_result)
+    return safe
 
 
 def run_test(
@@ -110,7 +141,7 @@ def run_test(
 
     response: dict[str, Any] = {
         "status": "failed" if had_failures else "passed",
-        "results": results,
+        "results": _safe_results(results),
     }
     if dry_run:
         response["dry_run"] = True

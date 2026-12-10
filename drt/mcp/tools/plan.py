@@ -14,7 +14,8 @@ import tempfile
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from drt.mcp._untrusted import DATA_NOTICE, NAME_CHARS, message, sanitize, shorten
+from drt.mcp._untrusted import DATA_NOTICE, NAME_CHARS, sanitize, shorten
+from drt.mcp.tools._retry_safety import error_summary, safe_error_text
 
 if TYPE_CHECKING:
     from drt.engine.plan import Plan
@@ -92,7 +93,8 @@ def plan(
         ).plan
     except PlanCliError as e:
         return {
-            "error": message(str(e), load_plan_key(ctx.project_dir)),
+            "error": safe_error_text(e),
+            **error_summary(e),
             "data_notice": DATA_NOTICE,
         }
 
@@ -101,7 +103,7 @@ def plan(
         return {
             "sync": sync_name,
             "available": False,
-            "reason": message(planned.unavailable_reason or "", plan_key),
+            "reason": safe_error_text(planned.unavailable_reason or "", limit=None),
             "data_notice": DATA_NOTICE,
             "next_step": "This sync cannot be planned; it cannot be applied through drt_apply.",
         }

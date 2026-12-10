@@ -17,7 +17,12 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from drt.mcp._context import McpContext
 
-from drt.mcp.tools._retry_safety import error_summary, row_error_to_dict
+from drt.mcp.tools._retry_safety import (
+    error_summary,
+    row_error_to_dict,
+    safe_error_text,
+    safe_record,
+)
 
 
 def _error_summary(
@@ -48,9 +53,11 @@ def _progress_summary(
     """Build status and all progress counts from one set of counters."""
     status = (
         "failed"
-        if run_failed and rows_synced == 0
+        if rows_failed > 0 and rows_synced == 0
         else "partial"
-        if run_failed or rows_failed > 0
+        if rows_failed > 0 and rows_synced > 0
+        else "failed"
+        if run_failed
         else "success"
     )
     return {
@@ -199,8 +206,7 @@ def run_sync(
             )
             ensure_hook_configuration(project, [sync], source_type=getattr(profile, "type", ""))
         except ValueError as exc:
-            # Hook gate messages are authored by drt and content-free.
-            return {"error": str(exc)}
+            return {"error": safe_error_text(exc), **error_summary(exc)}
         source = _get_source(profile)
         dest = _get_destination(sync)
         bundle = build_state_bundle(project, ctx.project_dir)
@@ -354,5 +360,5 @@ def run_sync(
     ):
         from drt.cli.output import diff_to_dict
 
-        response["diff"] = diff_to_dict(diff_value)
+        response["diff"] = safe_record(diff_to_dict(diff_value))
     return response

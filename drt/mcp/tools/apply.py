@@ -11,7 +11,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
-from drt.mcp._untrusted import DATA_NOTICE, message
+from drt.mcp._untrusted import DATA_NOTICE
+from drt.mcp.tools._retry_safety import error_summary, safe_error_text
 
 if TYPE_CHECKING:
     from drt.mcp._context import McpContext
@@ -56,7 +57,11 @@ def apply(
     try:
         max_age_delta = parse_duration(max_age)
     except ValueError as e:
-        return {"applied": False, "error": f"max_age: {e}"}
+        return {
+            "applied": False,
+            "error": f"max_age: {safe_error_text(e)}",
+            **error_summary(e),
+        }
 
     text = load_stored_plan(ctx.project_dir, plan_id)
     if text is None:
@@ -88,17 +93,22 @@ def apply(
             expect_plan_id=plan_id,
         )
     except ApplyRefused as e:
-        plan_key = load_plan_key(ctx.project_dir)
         return {
             "applied": False,
             "plan_id": plan_id,
-            "error": message(str(e), plan_key),
-            "notes": [message(n, plan_key, 400) for n in notes],
+            "error": safe_error_text(e),
+            **error_summary(e),
             "data_notice": DATA_NOTICE,
         }
 
     if not outcome.applied:
-        return {"applied": False, "plan_id": plan_id, "message": outcome.message}
+        return {
+            "applied": False,
+            "plan_id": plan_id,
+            "message": safe_error_text(outcome.message),
+            "error": safe_error_text(outcome.message),
+            **error_summary(outcome.message),
+        }
     return {
         "applied": True,
         "plan_id": plan_id,
@@ -108,7 +118,7 @@ def apply(
         "failed": outcome.had_error,
         "result": _result(outcome.entry, load_plan_key(ctx.project_dir)),
         "guards_forced": [t["guard"] for t in outcome.guards_forced],
-        "notes": [message(n, load_plan_key(ctx.project_dir), 400) for n in notes],
+        "notes": [],
         "data_notice": DATA_NOTICE,
     }
 
@@ -117,5 +127,6 @@ def _result(entry: dict[str, Any], plan_key: bytes) -> dict[str, Any]:
     """The run's outcome, with connector error text treated as untrusted data."""
     shown = {k: entry[k] for k in _RESULT_KEYS if k in entry}
     if isinstance(shown.get("error"), str):
-        shown["error"] = message(shown["error"], plan_key, 500)
+        shown["error"] = safe_error_text(shown["error"])
+        shown.update(error_summary(None))
     return shown

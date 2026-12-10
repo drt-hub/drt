@@ -44,6 +44,7 @@ from pydantic import ValidationError
 
 from drt.config.credentials import secrets_project_dir
 from drt.mcp._context import _load_ctx
+from drt.mcp.tools._retry_safety import safe_mcp_output
 from drt.mcp.tools.apply import apply as _apply
 from drt.mcp.tools.dlq import dlq as _dlq
 from drt.mcp.tools.doctor import doctor as _doctor
@@ -99,7 +100,7 @@ def create_server(project_dir: Path | None = None) -> Any:
                 async def async_scoped(*fn_args: Any, **fn_kwargs: Any) -> Any:
                     try:
                         with secrets_project_dir(_project_dir):
-                            return await fn(*fn_args, **fn_kwargs)
+                            return safe_mcp_output(await fn(*fn_args, **fn_kwargs))
                     except ValidationError as exc:
                         from drt.config.parser import format_validation_error
 
@@ -112,7 +113,7 @@ def create_server(project_dir: Path | None = None) -> Any:
                 def sync_scoped(*fn_args: Any, **fn_kwargs: Any) -> Any:
                     try:
                         with secrets_project_dir(_project_dir):
-                            return fn(*fn_args, **fn_kwargs)
+                            return safe_mcp_output(fn(*fn_args, **fn_kwargs))
                     except ValidationError as exc:
                         from drt.config.parser import format_validation_error
 

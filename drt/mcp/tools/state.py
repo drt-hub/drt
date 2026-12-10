@@ -13,6 +13,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from drt.mcp.tools._retry_safety import safe_error_text
+
 if TYPE_CHECKING:
     from drt.mcp._context import McpContext
 
@@ -130,13 +132,17 @@ def state_reset(
             else:
                 inherited_without_state_hooks = False
             if reset is None or inherited_without_state_hooks:
-                result["warning"] = f"{syncs[0].destination.type} does not support tracked mirror."
+                result["warning"] = safe_error_text(
+                    f"{syncs[0].destination.type} does not support tracked mirror.",
+                    limit=None,
+                )
             else:
                 result["keys_removed"] = int(reset(syncs[0].destination, sync_name))
-                result["warning"] = (
+                result["warning"] = safe_error_text(
                     "Tracked-mirror state was re-baselined: the next mirror pass "
                     "treats what is currently in the target as drt's own, so rows "
-                    "written by other systems become deletion candidates."
+                    "written by other systems become deletion candidates.",
+                    limit=None,
                 )
 
     return result

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from drt.state.dlq import is_delivery_unknown_message
@@ -35,6 +36,11 @@ _ERROR_CATEGORIES = {
         {"configerror", "configurationerror", "typeerror", "validationerror", "valueerror"}
     ),
 }
+_SENSITIVE_TEXT = re.compile(
+    r"(?i)(?:\b(?:sk_live|ghp_|xox[baprs]-|akia)[a-z0-9_-]+\b|"
+    r"\b(?:[a-z0-9]+_)+(?:secret|token|key)[a-z0-9_-]*\b|"
+    r"\b(?:secret|token|password|passwd|api[_-]?key)\s*[=:]\s*\S+)"
+)
 
 
 def exception_category(error: BaseException | str | None) -> str:
@@ -60,6 +66,98 @@ def error_summary(error: BaseException | str | None, count: int = 1) -> dict[str
         "error_category": category,
         "error_count": count,
         "error_categories": {category: count},
+    }
+
+
+def safe_error_text(error: BaseException | str | None, *, limit: int | None = 500) -> str:
+    """Keep stable authored diagnostics while removing credential-like text."""
+    text = str(error) if error is not None else ""
+    text = _SENSITIVE_TEXT.sub("credential omitted", text)
+    return text if limit is None else text[:limit]
+
+
+def safe_record(value: Any) -> Any:
+    """Project a record without exposing any of its string values."""
+    if isinstance(value, str):
+        return "record value omitted"
+    if isinstance(value, dict):
+        return {str(key): safe_record(item) for key, item in value.items()}
+    if isinstance(value, list):
+        return [safe_record(item) for item in value]
+    return value
+
+
+_UNTRUSTED_FIELDS = frozenset(
+    {
+        "description",
+        "detail",
+        "destination",
+        "error",
+        "error_message",
+        "errors",
+        "last_error",
+        "message",
+        "preview",
+        "reason",
+        "record_preview",
+        "value",
+        "warning",
+        "warnings",
+    }
+)
+
+
+def safe_mcp_output(value: Any, *, _untrusted: bool = False) -> Any:
+    """Apply the shared MCP output boundary to every tool response.
+
+    Normal identifiers and statuses remain useful. Free-form fields that may
+    contain connector, exception, destination, or record text are passed
+    through the bounded safe helper; complete record projections are reduced to
+    non-string values.
+    """
+    if isinstance(value, str):
+        return safe_error_text(value) if _untrusted else value
+    if isinstance(value, dict):
+        result: dict[Any, Any] = {}
+        for key, item in value.items():
+            field = str(key).casefold()
+            if field in {"record", "records"}:
+                result[key] = safe_record(item)
+            else:
+                result[key] = safe_mcp_output(
+                    item,
+                    _untrusted=_untrusted or field in _UNTRUSTED_FIELDS,
+                )
+        return result
+    if isinstance(value, list):
+        return [safe_mcp_output(item, _untrusted=_untrusted) for item in value]
+    if isinstance(value, tuple):
+        return [safe_mcp_output(item, _untrusted=_untrusted) for item in value]
+    return value
+
+
+def safe_history_entry(entry: Any) -> dict[str, Any]:
+    """Project history to MCP-safe fields and stable error counts.
+
+    History persists connector/record exception text for local operator use.
+    That text is not part of the MCP contract, even when it is already stored
+    on a typed ``HistoryEntry``.
+    """
+    data = dict(entry.to_json_dict())
+    errors = data.pop("errors", [])
+    data.update(error_summary(None, len(errors)))
+    return data
+
+
+def safe_dead_letter(entry: Any) -> dict[str, Any]:
+    """Expose DLQ metadata without records or destination error text."""
+    return {
+        "record": safe_record(entry.record),
+        "http_status": entry.http_status,
+        "timestamp": entry.timestamp,
+        "attempts": entry.attempts,
+        "sync_run_id": entry.sync_run_id,
+        "category": "delivery_unknown" if is_delivery_unknown(entry.error_message) else "row_error",
     }
 
 

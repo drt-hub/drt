@@ -7,14 +7,19 @@ logic, independently testable without constructing a server.
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, cast
+
+from drt.mcp.tools._retry_safety import error_summary
 
 if TYPE_CHECKING:
     from drt.mcp._context import McpContext
 
 
 def list_syncs(ctx: McpContext) -> list[dict[str, str]]:
-    syncs = ctx.load_syncs()
+    try:
+        syncs = ctx.load_syncs()
+    except Exception as exc:
+        return cast(list[dict[str, str]], error_summary(exc))
     return [
         {
             "name": s.name,

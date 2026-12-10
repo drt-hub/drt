@@ -9,6 +9,8 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from drt.mcp.tools._retry_safety import error_summary
+
 if TYPE_CHECKING:
     from drt.mcp._context import McpContext
 
@@ -22,10 +24,13 @@ def get_manifest(
 ) -> dict[str, Any]:
     from drt.docs.builder import build_manifest
 
-    return build_manifest(
-        ctx.project_dir,
-        include_state=include_state,
-        full_labels=full_labels,
-        history_depth=history_depth,
-        manifest_path=Path(manifest_path) if manifest_path is not None else None,
-    ).to_dict()
+    try:
+        return build_manifest(
+            ctx.project_dir,
+            include_state=include_state,
+            full_labels=full_labels,
+            history_depth=history_depth,
+            manifest_path=Path(manifest_path) if manifest_path is not None else None,
+        ).to_dict()
+    except Exception as exc:
+        return error_summary(exc)

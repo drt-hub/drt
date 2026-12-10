@@ -26,7 +26,10 @@ def retry(
     if limit is not None and limit < 0:
         return {"error": "limit must be >= 0."}
 
-    sync = ctx.find_sync(sync_name)
+    try:
+        sync = ctx.find_sync(sync_name)
+    except Exception as exc:
+        return error_summary(exc)
     if sync is None:
         return {"error": f"No sync named '{sync_name}' found."}
 
