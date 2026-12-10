@@ -61,8 +61,13 @@ def _looks_locked(exc: Exception) -> bool:
 
 
 def _json_bind(value: Any) -> Any:
-    """Bind Python JSON-shaped values as JSON text, preserving JSON types."""
-    if isinstance(value, (dict, list)):
+    """Bind Python JSON-shaped values as the text DuckDB stores.
+
+    Strings are already serialized JSON text in the writer contract; ``None``
+    remains SQL NULL.  Numeric and boolean scalars need explicit serialization
+    so diff comparisons use the same representation as the writer.
+    """
+    if isinstance(value, (dict, list, bool, int, float)):
         return json.dumps(value, ensure_ascii=False, default=str)
     return value
 

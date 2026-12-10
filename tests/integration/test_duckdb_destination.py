@@ -662,6 +662,67 @@ def test_compute_diff_compares_duckdb_json_as_writer_serialized_text(tmp_path: P
     assert bare_json_string.updated == [({"id": 2, "payload": '"x"'}, {"id": 2, "payload": "x"})]
 
 
+def test_compute_diff_compares_duckdb_json_scalars_as_writer_serialized_text(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "json-scalar-diff.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users ("
+        "id INTEGER PRIMARY KEY, bool_value JSON, int_value JSON, "
+        "float_value JSON, string_value JSON"
+        "); INSERT INTO users VALUES (1, 'true', '1', '1.5', '\"x\"')",
+    )
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    equal = compute_diff(
+        [
+            {
+                "id": 1,
+                "bool_value": True,
+                "int_value": 1,
+                "float_value": 1.5,
+                "string_value": '"x"',
+            }
+        ],
+        config,
+        _options(),
+    )
+    changed = compute_diff(
+        [
+            {
+                "id": 1,
+                "bool_value": False,
+                "int_value": 2,
+                "float_value": 2.5,
+                "string_value": '"y"',
+            }
+        ],
+        config,
+        _options(),
+    )
+
+    assert equal.updated == []
+    assert changed.updated == [
+        (
+            {
+                "id": 1,
+                "bool_value": "true",
+                "int_value": "1",
+                "float_value": "1.5",
+                "string_value": '"x"',
+            },
+            {
+                "id": 1,
+                "bool_value": False,
+                "int_value": 2,
+                "float_value": 2.5,
+                "string_value": '"y"',
+            },
+        )
+    ]
+
+
 def test_compute_diff_resolves_duckdb_upsert_key_case_insensitively(tmp_path: Path) -> None:
     path = tmp_path / "case-insensitive-key-diff.duckdb"
     _seed(
