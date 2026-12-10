@@ -41,6 +41,7 @@ _SENSITIVE_TEXT = re.compile(
     r"\b(?:[a-z0-9]+_)+(?:secret|token|key)[a-z0-9_-]*\b|"
     r"\b(?:secret|token|password|passwd|api[_-]?key)\s*[=:]\s*\S+)"
 )
+_VALUE_PLACEHOLDER = "value omitted"
 
 
 def exception_category(error: BaseException | str | None) -> str:
@@ -79,7 +80,7 @@ def safe_error_text(error: BaseException | str | None, *, limit: int | None = 50
 def safe_record(value: Any) -> Any:
     """Project a record without exposing any of its string values."""
     if isinstance(value, str):
-        return "record value omitted"
+        return _VALUE_PLACEHOLDER
     if isinstance(value, dict):
         return {str(key): safe_record(item) for key, item in value.items()}
     if isinstance(value, list):
@@ -87,53 +88,66 @@ def safe_record(value: Any) -> Any:
     return value
 
 
-_UNTRUSTED_FIELDS = frozenset(
+_SAFE_STATUS_VALUES = frozenset(
     {
-        "description",
-        "detail",
-        "destination",
+        "auth",
+        "available",
+        "created",
+        "delivery_unknown",
+        "deleted",
+        "dry_run",
+        "env",
         "error",
-        "error_message",
-        "errors",
-        "last_error",
-        "message",
-        "preview",
-        "reason",
-        "record_preview",
-        "value",
+        "failed",
+        "incremental",
+        "invalid",
+        "mirror",
+        "network",
+        "no_syncs",
+        "no_tests",
+        "not set",
+        "passed",
+        "partial",
+        "pending",
+        "project",
+        "rate_limit",
+        "replace",
+        "row_error",
+        "runtime",
+        "set",
+        "skipped",
+        "success",
+        "unchanged",
+        "unknown",
+        "unparseable",
+        "unavailable",
+        "updated",
+        "validation",
+        "warn",
         "warning",
-        "warnings",
     }
 )
 
 
-def safe_mcp_output(value: Any, *, _untrusted: bool = False) -> Any:
+def safe_mcp_output(value: Any) -> Any:
     """Apply the shared MCP output boundary to every tool response.
 
-    Normal identifiers and statuses remain useful. Free-form fields that may
-    contain connector, exception, destination, or record text are passed
-    through the bounded safe helper; complete record projections are reduced to
-    non-string values.
+    The boundary is deliberately based on value shape rather than field names:
+    only primitive numbers, booleans, nulls, and a fixed set of status/category
+    words can leave it unchanged. Every other string is replaced, including
+    strings nested in records and lists.
     """
     if isinstance(value, str):
-        return safe_error_text(value) if _untrusted else value
+        return value if value in _SAFE_STATUS_VALUES else _VALUE_PLACEHOLDER
     if isinstance(value, dict):
-        result: dict[Any, Any] = {}
-        for key, item in value.items():
-            field = str(key).casefold()
-            if field in {"record", "records"}:
-                result[key] = safe_record(item)
-            else:
-                result[key] = safe_mcp_output(
-                    item,
-                    _untrusted=_untrusted or field in _UNTRUSTED_FIELDS,
-                )
-        return result
+        return {key: safe_mcp_output(item) for key, item in value.items()}
     if isinstance(value, list):
-        return [safe_mcp_output(item, _untrusted=_untrusted) for item in value]
+        return [safe_mcp_output(item) for item in value]
     if isinstance(value, tuple):
-        return [safe_mcp_output(item, _untrusted=_untrusted) for item in value]
-    return value
+        return [safe_mcp_output(item) for item in value]
+    if value is None or isinstance(value, (bool, int)):
+        return value
+    return _VALUE_PLACEHOLDER
 
 
 def safe_history_entry(entry: Any) -> dict[str, Any]:

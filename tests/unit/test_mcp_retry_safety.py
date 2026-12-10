@@ -127,6 +127,29 @@ def test_shared_mcp_safety_projection_drops_secret_like_text(tool_field: str, pr
     assert secret not in str(output), tool_field
 
 
+def test_mcp_output_allows_only_safe_value_shapes_recursively() -> None:
+    secret = "sk_live_nested_model_secret"
+
+    output = safe_mcp_output(
+        {
+            "status": "success",
+            "nested": {
+                "model_text": secret,
+                "message": ["arbitrary model text", 7, True, None, "failed"],
+            },
+        }
+    )
+
+    assert output == {
+        "status": "success",
+        "nested": {
+            "model_text": "value omitted",
+            "message": ["value omitted", 7, True, None, "failed"],
+        },
+    }
+    assert secret not in str(output)
+
+
 def test_get_status_uses_dlq_count_capability_without_reading_records(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

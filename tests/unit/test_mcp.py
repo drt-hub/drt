@@ -133,8 +133,30 @@ async def test_every_registered_tool_enters_project_secrets_scope(
     tools = await create_server(tmp_path)._local_provider._list_tools()
 
     for tool in tools:
-        with pytest.raises(ScopeEntered):
-            tool.fn()
+        result = tool.fn()
+        assert result["error_category"] == "unknown"
+        assert result["error_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_registered_tool_exception_returns_content_free_summary(
+    project_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "sk_live_registered_tool_secret"
+
+    def boom(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError(f"connector token={secret}")
+
+    monkeypatch.setattr("drt.mcp.server._list_syncs", boom)
+
+    result = await call(create_server(project_dir), "drt_list_syncs")
+
+    assert result == {
+        "error_category": "unknown",
+        "error_count": 1,
+        "error_categories": {"unknown": 1},
+    }
+    assert secret not in str(result)
 
 
 # ---------------------------------------------------------------------------
