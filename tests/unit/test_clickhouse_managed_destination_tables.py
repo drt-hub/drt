@@ -47,6 +47,72 @@ def _engine_result(name: str = "MergeTree", engine_full: str | None = None) -> S
     return _result([(name, engine_full or name)])
 
 
+@pytest.mark.parametrize(
+    ("engine", "engine_full", "is_replacing"),
+    [
+        ("MergeTree", "MergeTree ORDER BY `id`", False),
+        ("ReplacingMergeTree", "ReplacingMergeTree ORDER BY `id`", True),
+    ],
+)
+def test_managed_engine_accepts_supported_system_tables_engines(
+    engine: str, engine_full: str, is_replacing: bool
+) -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.return_value = _engine_result(engine, engine_full)
+
+    assert destination._managed_describe_engine(client, "analytics.scores") == (
+        engine,
+        None,
+    )
+    assert destination._managed_is_replacing_merge_tree is is_replacing
+
+
+@pytest.mark.parametrize(
+    "engine",
+    [
+        "Distributed",
+        "Memory",
+        "Log",
+        "ReplicatedMergeTree",
+        "ReplicatedReplacingMergeTree",
+        "SummingMergeTree",
+        "AggregatingMergeTree",
+        "CollapsingMergeTree",
+    ],
+)
+def test_managed_engine_rejects_unsupported_system_tables_engines(engine: str) -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.return_value = _engine_result(engine, f"{engine} ORDER BY `id`")
+
+    with pytest.raises(ValueError, match=r"unsupported engine.*MergeTree"):
+        destination._managed_describe_engine(client, "analytics.scores")
+
+
+@pytest.mark.parametrize(
+    ("engine_full", "expected_version"),
+    [
+        ("ReplacingMergeTree(updated_at) ORDER BY `id`", "updated_at"),
+        (
+            "ReplacingMergeTree(`updated_at`, is_deleted) ORDER BY `id`",
+            "updated_at",
+        ),
+    ],
+)
+def test_managed_engine_parses_version_from_top_level_replacing_arguments(
+    engine_full: str, expected_version: str
+) -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.return_value = _engine_result("ReplacingMergeTree", engine_full)
+
+    assert destination._managed_describe_engine(client, "analytics.scores") == (
+        "ReplacingMergeTree",
+        expected_version,
+    )
+
+
 def test_clickhouse_managed_config_is_opt_in_and_strict() -> None:
     assert _config().manage_table is False
     assert _config().on_schema_change == "fail"

@@ -52,7 +52,6 @@ from __future__ import annotations
 
 import json
 import logging
-import re
 import uuid
 from dataclasses import dataclass
 from datetime import date, datetime
@@ -514,6 +513,53 @@ class ClickHouseDestination:
         """Return the exact values that the managed insert path will send."""
         return self._managed_encode_json_columns(self._managed_filter_columns(records, table))
 
+    @staticmethod
+    def _managed_engine_arguments(engine_full: str) -> list[str]:
+        """Return top-level arguments from a ClickHouse engine expression."""
+        open_index = engine_full.find("(")
+        if open_index < 0:
+            return []
+
+        arguments: list[str] = []
+        argument_start = open_index + 1
+        depth = 0
+        quote: str | None = None
+        index = argument_start
+        while index < len(engine_full):
+            character = engine_full[index]
+            if quote is not None:
+                if character == quote:
+                    if index + 1 < len(engine_full) and engine_full[index + 1] == quote:
+                        index += 2
+                        continue
+                    quote = None
+                elif character == "\\" and quote in {"'", '"'}:
+                    index += 2
+                    continue
+            elif character in {"`", "'", '"'}:
+                quote = character
+            elif character == "(":
+                depth += 1
+            elif character == ")":
+                if depth == 0:
+                    arguments.append(engine_full[argument_start:index].strip())
+                    return arguments
+                depth -= 1
+            elif character == "," and depth == 0:
+                arguments.append(engine_full[argument_start:index].strip())
+                argument_start = index + 1
+            index += 1
+        return []
+
+    @classmethod
+    def _managed_replacing_version_column(cls, engine_full: str) -> str | None:
+        """Extract ReplacingMergeTree's first argument, if it has one."""
+        arguments = cls._managed_engine_arguments(engine_full)
+        version = arguments[0] if arguments else ""
+        if version.startswith("`") and version.endswith("`"):
+            version = version[1:-1].replace("``", "`")
+        return version or None
+
     def _managed_describe_engine(self, client: Any, table: str) -> tuple[str, str | None]:
         """Inspect the existing table engine and ReplacingMergeTree version."""
         if self._managed_engine_name is None:
@@ -534,16 +580,19 @@ class ClickHouseDestination:
                     f"Could not determine the engine for managed ClickHouse table {table!r}."
                 )
             engine_full = str(row[1]).strip() if len(row) > 1 else engine_name
+            engine_key = engine_name.casefold()
+            if engine_key not in {"mergetree", "replacingmergetree"}:
+                raise ValueError(
+                    f"Managed ClickHouse table {table!r} uses unsupported engine "
+                    f"{engine_name!r}; managed tables must use MergeTree or "
+                    "ReplacingMergeTree."
+                )
             self._managed_engine_name = engine_name
-            self._managed_is_replacing_merge_tree = self._managed_engine_name.casefold().endswith(
-                "replacingmergetree"
-            )
+            self._managed_is_replacing_merge_tree = engine_key == "replacingmergetree"
             if self._managed_is_replacing_merge_tree:
-                match = re.search(r"\(([^()]*)\)\s*$", engine_full)
-                version = match.group(1).strip().split(",")[-1].strip() if match else ""
-                if version.startswith("`") and version.endswith("`"):
-                    version = version[1:-1].replace("``", "`")
-                self._managed_engine_version_column = version or None
+                self._managed_engine_version_column = self._managed_replacing_version_column(
+                    engine_full
+                )
         assert self._managed_is_replacing_merge_tree is not None
         return self._managed_engine_name, self._managed_engine_version_column
 

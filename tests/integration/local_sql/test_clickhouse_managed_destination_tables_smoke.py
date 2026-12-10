@@ -233,7 +233,8 @@ def test_managed_clickhouse_rejects_existing_type_drift_before_insert() -> None:
         table = "drt_managed_clickhouse_type_drift"
         client.command(f"DROP TABLE IF EXISTS `{table}`")
         client.command(
-            f"CREATE TABLE `{table}` (`id` Int64, `name` Int64) ENGINE = MergeTree ORDER BY id"
+            f"CREATE TABLE `{table}` (`id` Int64, `name` Int64) "
+            "ENGINE = ReplacingMergeTree ORDER BY id"
         )
         with pytest.raises(ValueError, match="incompatible.*name"):
             ClickHouseDestination().load(
