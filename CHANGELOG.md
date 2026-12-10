@@ -68,6 +68,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **SQL Server destination** ([ADR 0027](docs/adr/0027-sql-server-destination.md)): adds a
+  `pymssql` destination with SQL-auth fields, bracket-quoted schema-qualified targets,
+  append-only inserts, and transaction-scoped `UPDATE`-then-`INSERT` keyed writes. The
+  implementation uses a conservative 2000-parameter budget, savepoint row recovery,
+  read-only query support, and no guessed TLS/ODBC/Azure-auth surface. `sync.mode: replace`
+  (a multi-batch replace cannot be made atomic yet), managed DDL (`manage_table` /
+  `on_schema_change`), mirror, replace swap/staging strategies, destination hooks, and
+  windowed backfill are not supported yet and fail closed. No cloud smoke test is included.
 ### Added
 
 - **Local DuckDB destination** ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md)): `type: duckdb` writes to pre-created local DuckDB tables with parameterized transactional `insert` or keyed `merge` batches. `drt test`, `drt run --dry-run --diff`, and `drt plan` now use read-only keyed target reads for local files; MotherDuck URIs, managed tables, advanced modes, and backfill remain later slices.

@@ -12,6 +12,7 @@ from drt.config.models import (
     MySQLDestinationConfig,
     PostgresDestinationConfig,
     SnowflakeDestinationConfig,
+    SQLServerDestinationConfig,
 )
 from drt.connectors.registry import get_destination
 from drt.destinations.base import QueryableDestination
@@ -136,7 +137,11 @@ def fetch_failing_rows(config: DestinationConfig, query: str, limit: int) -> lis
     a broad failing-rows query never pulls more than *limit* rows over the
     wire.
     """
-    capped = f"SELECT * FROM ({query}) AS _drt_sample LIMIT {int(limit)}"
+    capped = (
+        f"SELECT TOP {int(limit)} * FROM ({query}) AS _drt_sample"
+        if isinstance(config, SQLServerDestinationConfig)
+        else f"SELECT * FROM ({query}) AS _drt_sample LIMIT {int(limit)}"
+    )
     if isinstance(config, PostgresDestinationConfig):
         return _fetch_failing_rows_postgres(config, capped)
     if isinstance(config, MySQLDestinationConfig):
@@ -145,6 +150,8 @@ def fetch_failing_rows(config: DestinationConfig, query: str, limit: int) -> lis
         return _fetch_failing_rows_clickhouse(config, capped)
     if isinstance(config, SnowflakeDestinationConfig):
         return _fetch_failing_rows_snowflake(config, capped)
+    if isinstance(config, SQLServerDestinationConfig):
+        return _fetch_failing_rows_sqlserver(config, capped)
     raise TypeError(f"Cannot fetch rows from {type(config).__name__}")
 
 
@@ -212,6 +219,21 @@ def _fetch_failing_rows_snowflake(
         conn.close()
 
 
+def _fetch_failing_rows_sqlserver(
+    config: SQLServerDestinationConfig, query: str
+) -> list[dict[str, Any]]:
+    from drt.destinations.sqlserver import SQLServerDestination
+
+    conn = SQLServerDestination._connect(config)
+    try:
+        cur = conn.cursor()
+        cur.execute(query)
+        columns = [desc[0] for desc in cur.description]
+        return [dict(zip(columns, row)) for row in cur.fetchall()]
+    finally:
+        conn.close()
+
+
 # ---------------------------------------------------------------------------
 # fetch_rows — multi-row SELECT for destination_lookup
 # ---------------------------------------------------------------------------
@@ -251,6 +273,8 @@ def fetch_rows(
         return _fetch_rows_databricks(config, query, columns)
     if isinstance(config, DuckDBDestinationConfig):
         return _fetch_rows_duckdb(config, query, columns, field_hint)
+    if isinstance(config, SQLServerDestinationConfig):
+        return _fetch_rows_sqlserver(config, query, columns)
     raise TypeError(f"Cannot fetch rows from {type(config).__name__}")
 
 
@@ -414,6 +438,23 @@ def _fetch_rows_duckdb(
         conn.close()
 
 
+def _fetch_rows_sqlserver(
+    config: SQLServerDestinationConfig,
+    query: str,
+    columns: list[str],
+) -> list[dict[str, Any]]:
+    from drt.destinations.sqlserver import SQLServerDestination
+
+    conn = SQLServerDestination._connect(config)
+    try:
+        cur = conn.cursor()
+        cur.execute(query)
+        cols = columns or [d[0] for d in cur.description]
+        return [dict(zip(cols, row)) for row in cur.fetchall()]
+    finally:
+        conn.close()
+
+
 def _normalize_duckdb_rows(
     rows: list[tuple[Any, ...]], columns: list[str], description: Any
 ) -> _DuckDBRows:
@@ -470,7 +511,8 @@ def fetch_rows_by_keys(
     the same ``list[dict]`` shape as :func:`fetch_rows`, keyed by the explicit
     ``columns``.
 
-    Supported for Postgres / MySQL / Snowflake / Databricks / DuckDB. ClickHouse uses a
+    Supported for Postgres / MySQL / Snowflake / Databricks / DuckDB / SQL Server.
+    ClickHouse uses a
     different paramstyle (``client.query`` in ``_fetch_rows_clickhouse``) and is
     unsupported here — a :class:`NotImplementedError` is raised so the caller
     can fall back to a full scan rather than a silently-wrong query.
@@ -487,6 +529,8 @@ def fetch_rows_by_keys(
         return _fetch_rows_by_keys_databricks(config, key_cols, key_tuples, columns, batch_size)
     if isinstance(config, DuckDBDestinationConfig):
         return _fetch_rows_by_keys_duckdb(config, key_cols, key_tuples, columns, batch_size)
+    if isinstance(config, SQLServerDestinationConfig):
+        return _fetch_rows_by_keys_sqlserver(config, key_cols, key_tuples, columns, batch_size)
     if isinstance(config, ClickHouseDestinationConfig):
         raise NotImplementedError(
             "fetch_rows_by_keys does not support ClickHouse "
@@ -676,6 +720,43 @@ def _fetch_rows_by_keys_duckdb(
         return _DuckDBRows(result, json_columns)
     finally:
         conn.close()
+
+
+def _fetch_rows_by_keys_sqlserver(
+    config: SQLServerDestinationConfig,
+    key_cols: list[str],
+    key_tuples: list[tuple[Any, ...]],
+    columns: list[str],
+    batch_size: int,
+) -> list[dict[str, Any]]:
+    from drt.destinations.sql_utils import bracket_quote_ident_part
+    from drt.destinations.sqlserver import SQLServerDestination
+
+    quote = bracket_quote_ident_part
+    col_list = ", ".join(quote(column) for column in columns)
+    table_q = SQLServerDestination._table_ident(config)
+    conn = SQLServerDestination._connect(config)
+    try:
+        cur = conn.cursor()
+        result: list[dict[str, Any]] = []
+        for batch in _chunks(key_tuples, min(batch_size, _rows_per_sqlserver(len(key_cols)))):
+            if len(key_cols) == 1:
+                predicate = f"{quote(key_cols[0])} IN ({', '.join(['%s'] * len(batch))})"
+            else:
+                one = " AND ".join(f"{quote(column)} = %s" for column in key_cols)
+                predicate = " OR ".join(f"({one})" for _ in batch)
+            cur.execute(
+                f"SELECT {col_list} FROM {table_q} WHERE {predicate}",
+                _flatten_key_params(batch),
+            )
+            result.extend(dict(zip(columns, row)) for row in cur.fetchall())
+        return result
+    finally:
+        conn.close()
+
+
+def _rows_per_sqlserver(key_width: int) -> int:
+    return max(1, 2000 // max(1, key_width))
 
 
 # ---------------------------------------------------------------------------
@@ -933,6 +1014,8 @@ def fetch_all_keys(
         return _fetch_all_keys_databricks(config, key_cols, scope_cols, scopes)
     if isinstance(config, DuckDBDestinationConfig):
         return _fetch_all_keys_duckdb(config, key_cols, scope_cols, scopes)
+    if isinstance(config, SQLServerDestinationConfig):
+        return _fetch_all_keys_sqlserver(config, key_cols, scope_cols, scopes)
     raise TypeError(f"Cannot fetch keys from {type(config).__name__}")
 
 
@@ -1026,6 +1109,7 @@ def _explicit_scope_clause(
     scope_cols: list[str] | None,
     scopes: list[tuple[Any, ...]] | None,
     marker: str,
+    quote: Any = lambda value: value,
 ) -> tuple[str, list[Any]]:
     """Build Snowflake-style row-IN scope SQL and flattened parameters."""
     if not scope_cols or not scopes:
@@ -1033,10 +1117,10 @@ def _explicit_scope_clause(
     if len(scope_cols) == 1:
         placeholders = ", ".join([marker] * len(scopes))
         return (
-            f" WHERE {scope_cols[0]} IN ({placeholders})",
+            f" WHERE {quote(scope_cols[0])} IN ({placeholders})",
             [scope[0] for scope in scopes],
         )
-    col_tuple = "(" + ", ".join(scope_cols) + ")"
+    col_tuple = "(" + ", ".join(quote(column) for column in scope_cols) + ")"
     row = "(" + ", ".join([marker] * len(scope_cols)) + ")"
     placeholders = ", ".join([row] * len(scopes))
     return (
@@ -1181,5 +1265,27 @@ def _fetch_all_keys_duckdb(
     try:
         rows = conn.execute(stmt, params).fetchall() if params else conn.execute(stmt).fetchall()
         return _key_tuples_from_rows(rows, key_cols)
+    finally:
+        conn.close()
+
+
+def _fetch_all_keys_sqlserver(
+    config: SQLServerDestinationConfig,
+    key_cols: list[str],
+    scope_cols: list[str] | None,
+    scopes: list[tuple[Any, ...]] | None,
+) -> list[tuple[Any, ...]]:
+    from drt.destinations.sql_utils import bracket_quote_ident_part
+    from drt.destinations.sqlserver import SQLServerDestination
+
+    quote = bracket_quote_ident_part
+    table_q = SQLServerDestination._table_ident(config)
+    select_cols = ", ".join(quote(column) for column in key_cols)
+    where, params = _explicit_scope_clause(scope_cols, scopes, "%s", quote=quote)
+    conn = SQLServerDestination._connect(config)
+    try:
+        cur = conn.cursor()
+        cur.execute(f"SELECT {select_cols} FROM {table_q}{where}", params)
+        return [tuple(row) for row in cur.fetchall()]
     finally:
         conn.close()

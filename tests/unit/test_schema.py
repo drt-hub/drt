@@ -16,6 +16,7 @@ from drt.config.models import (
     MySQLDestinationConfig,
     PostgresDestinationConfig,
     SnowflakeDestinationConfig,
+    SQLServerDestinationConfig,
 )
 from drt.destinations.schema import describe_columns, describe_databricks_ddls
 
@@ -29,6 +30,16 @@ def _pg_config(table: str = "public.events") -> PostgresDestinationConfig:
 def _mysql_config(table: str = "events") -> MySQLDestinationConfig:
     return MySQLDestinationConfig(
         type="mysql", host="h", dbname="d", table=table, upsert_key=["id"]
+    )
+
+
+def _sqlserver_config(table: str = "dbo.events") -> SQLServerDestinationConfig:
+    return SQLServerDestinationConfig(
+        type="sqlserver",
+        host="h",
+        database="d",
+        table=table,
+        introspect_schema=True,
     )
 
 
@@ -344,3 +355,41 @@ def test_unsupported_config_returns_none() -> None:
 
     cfg = ClickHouseDestinationConfig(type="clickhouse", host="h", database="d", table="t")
     assert describe_columns(cfg) is None
+
+
+# ---------------------------------------------------------------------------
+# SQL Server — INFORMATION_SCHEMA metadata is scalar-only
+# ---------------------------------------------------------------------------
+
+
+@patch("drt.destinations.sqlserver.SQLServerDestination._connect")
+def test_sqlserver_query_and_categories(mock_connect: MagicMock) -> None:
+    conn = _conn_returning([("id", "int"), ("payload", "nvarchar"), ("stamp", "timestamp")])
+    mock_connect.return_value = conn
+    assert describe_columns(_sqlserver_config()) == {
+        "id": "scalar",
+        "payload": "scalar",
+        "stamp": "scalar",
+    }
+    sql, params = conn.cursor.return_value.execute.call_args.args
+    assert sql == (
+        "SELECT column_name, data_type FROM INFORMATION_SCHEMA.COLUMNS "
+        "WHERE table_schema = %s AND table_name = %s"
+    )
+    assert params == ["dbo", "events"]
+    conn.close.assert_called_once()
+
+
+@patch("drt.destinations.sqlserver.SQLServerDestination._connect")
+def test_sqlserver_unqualified_table_uses_default_schema(mock_connect: MagicMock) -> None:
+    conn = _conn_returning([])
+    mock_connect.return_value = conn
+    assert describe_columns(_sqlserver_config("events")) is None
+    _, params = conn.cursor.return_value.execute.call_args.args
+    assert params == ["dbo", "events"]
+
+
+@patch("drt.destinations.sqlserver.SQLServerDestination._connect")
+def test_sqlserver_failure_is_best_effort(mock_connect: MagicMock) -> None:
+    mock_connect.side_effect = RuntimeError("password=secret permission denied")
+    assert describe_columns(_sqlserver_config()) is None

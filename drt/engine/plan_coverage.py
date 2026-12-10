@@ -76,6 +76,13 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     ),
     "snowflake": _SQL_READ,
     "databricks": _SQL_READ,
+    "sqlserver": PlanCoverage(
+        "partial",
+        "Append-only insert and merge can be planned; replace, mirror, managed DDL, "
+        "and replace staging are not supported yet. Merge diffs use exact-match-only "
+        "key comparisons for string keys; SQL Server collation-equivalent keys are not "
+        "identified in the dry-run diff.",
+    ),
     "duckdb": PlanCoverage(
         "available",
         "Read-only keyed target rows make plans available for DuckDB's supported "

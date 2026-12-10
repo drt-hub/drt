@@ -1,4 +1,53 @@
-# SQL Server Source
+# SQL Server
+
+SQL Server is available as both a source and a destination. The destination uses
+the existing `pymssql` extra and SQL authentication only; Azure AD, managed
+identity, ODBC/DSN, and drt-level TLS flags are not claimed.
+
+## Destination
+
+```yaml
+destination:
+  type: sqlserver
+  host_env: SQLSERVER_HOST
+  port: 1433
+  database_env: SQLSERVER_DATABASE
+  user_env: SQLSERVER_USER
+  password_env: SQLSERVER_PASSWORD
+  schema: dbo
+  table: activation.users
+  mode: merge                 # insert | merge
+  upsert_key: [user_id]       # required for merge
+```
+
+`table` is a one- or two-part database-local name. Unqualified names use
+`schema` (default `dbo`); three- and four-part names are rejected. Identifiers
+are bracket-quoted and values are parameterized.
+
+`mode: merge` performs a transaction-scoped `UPDATE` with `UPDLOCK, HOLDLOCK`
+followed by `INSERT` only when no row was updated. `MERGE` is intentionally not
+used. Duplicate or NULL keyed records are rejected before the first write.
+The target must already have an unfiltered PRIMARY KEY or UNIQUE constraint
+whose key columns are exactly `upsert_key`; drt checks this through SQL Server
+metadata before every merge. This constraint check is mandatory even when
+`introspect_schema: false` (that setting only disables type/schema inspection),
+so merge performs this one key-metadata read before writing.
+`mode: insert` is append-only and does not imply idempotency.
+
+`sync.mode: replace` is not supported yet: the destination opens a separate
+transaction for each batch, so a destructive `DELETE` cannot be committed
+atomically with all later inserts. Use destination `mode: merge` or `insert`.
+Mirror mode, `replace_strategy: swap` and other staging strategies, managed DDL
+(`manage_table` / `on_schema_change`), custom destination hooks, and windowed
+backfill are also not supported yet; configuration is rejected before any write.
+
+The connector reserves a conservative 2,000 bound-value budget. Complex Python
+dict/list values are encoded as canonical JSON text; SQL Server has no native
+JSON type claim here.
+
+Requires: `pip install drt-core[sqlserver]`.
+
+## Source
 
 > Read from a Microsoft SQL Server database as a drt sync **source** (via
 > `pymssql`).
