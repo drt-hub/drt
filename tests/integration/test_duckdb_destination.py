@@ -743,12 +743,12 @@ def test_compute_diff_compares_duckdb_json_scalars_as_values(tmp_path: Path) -> 
     config = _config(path, table="users", mode="merge", key=["id"])
 
     equal = compute_diff(
-        [{"id": 1, "number_value": "1", "bool_value": "true", "string_value": '"x"'}],
+        [{"id": 1, "number_value": 1, "bool_value": True, "string_value": "x"}],
         config,
         _options(),
     )
     changed = compute_diff(
-        [{"id": 1, "number_value": "2", "bool_value": "true", "string_value": '"x"'}],
+        [{"id": 1, "number_value": 2, "bool_value": False, "string_value": "y"}],
         config,
         _options(),
     )
@@ -757,7 +757,7 @@ def test_compute_diff_compares_duckdb_json_scalars_as_values(tmp_path: Path) -> 
     assert changed.updated == [
         (
             {"id": 1, "number_value": "1", "bool_value": "true", "string_value": '"x"'},
-            {"id": 1, "number_value": "2", "bool_value": "true", "string_value": '"x"'},
+            {"id": 1, "number_value": 2, "bool_value": False, "string_value": "y"},
         )
     ]
 
@@ -790,7 +790,7 @@ def test_compute_diff_resolves_duckdb_upsert_key_case_insensitively(tmp_path: Pa
     diff = compute_diff(
         [{"ID": 1, "name": "Ada"}],
         config,
-        SyncOptions(mode="replace", on_error="fail", batch_size=100),
+        _options(),
     )
 
     assert diff.added == []

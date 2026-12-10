@@ -217,17 +217,33 @@ def _resolve_key_columns(
     return resolved
 
 
+def _dedupe_case_insensitive(columns: list[str]) -> list[str]:
+    """Keep one projection column for each case-insensitive identifier."""
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for column in columns:
+        normalized = column.lower()
+        if normalized not in seen:
+            seen.add(normalized)
+            deduped.append(column)
+    return deduped
+
+
 def _canonical_json_value(value: Any) -> str | _SqlNull:
     """Return one comparison form for a non-key JSON column."""
     if value is None:
         return SQL_NULL
     try:
+        parsed: Any
         if isinstance(value, (dict, list)):
             parsed = value
         elif isinstance(value, str):
-            parsed = json.loads(value)
+            try:
+                parsed = json.loads(value)
+            except json.JSONDecodeError:
+                parsed = value
         else:
-            return str(value)
+            parsed = value
         return json.dumps(parsed, sort_keys=True, separators=(",", ":"))
     except Exception:  # noqa: BLE001 - malformed JSON must not break a diff
         try:
@@ -709,7 +725,11 @@ def compute_diff(
             # record's keys for partial updates, avoiding the rejected
             # union-based *comparison* that would report omitted fields as
             # ``value → None``.
-            columns = readable_field_hint
+            columns = (
+                _dedupe_case_insensitive(readable_field_hint)
+                if case_insensitive
+                else readable_field_hint
+            )
             try:
                 dest_rows = fetch_rows_by_keys(
                     config,
