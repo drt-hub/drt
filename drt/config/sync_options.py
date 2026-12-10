@@ -1402,6 +1402,7 @@ class SyncConfig(BaseModel):
         managed_requested = bool(
             getattr(self.destination, "manage_table", False)
             or getattr(self.destination, "version_column", None)
+            or "on_schema_change" in getattr(self.destination, "model_fields_set", set())
             or getattr(self.destination, "on_schema_change", "fail") != "fail"
         )
         if managed_requested and self.sync.mode in {"mirror", "replace"}:

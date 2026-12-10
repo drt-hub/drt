@@ -135,6 +135,33 @@ def test_managed_clickhouse_create_append_drift_and_dedup() -> None:
             for row in client.query(f"DESCRIBE TABLE `{table}`").result_rows
         )
 
+        before_rejected_schema = client.query(f"DESCRIBE TABLE `{table}`").result_rows
+        rejecting_options = SyncOptions()
+        rejecting_options._source_column_types = {"accepted": "string"}
+        with pytest.raises(ValueError, match=r"Cannot map Python value type\(s\).*object"):
+            ClickHouseDestination().load(
+                [
+                    {
+                        "id": 5,
+                        "score": 5.0,
+                        "active": True,
+                        "seen_at": datetime(2026, 1, 5),
+                        "note": "complete",
+                        "accepted": "yes",
+                        "rejected": object(),
+                    }
+                ],
+                _config(
+                    table,
+                    host,
+                    port,
+                    manage_table=False,
+                    on_schema_change="append_new_columns",
+                ),
+                rejecting_options,
+            )
+        assert client.query(f"DESCRIBE TABLE `{table}`").result_rows == before_rejected_schema
+
         with pytest.raises(ValueError, match="new column.*rejected"):
             ClickHouseDestination().load(
                 [

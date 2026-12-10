@@ -264,6 +264,28 @@ def test_append_new_columns_is_nullable_and_uses_existing_qualification() -> Non
     client.command.assert_not_called()
 
 
+def test_new_column_validation_rejects_before_any_alter() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result([("id", "Int64", "", "", "", "")]),
+        _engine_result("ReplacingMergeTree"),
+    ]
+    options = SyncOptions()
+
+    with patch.object(destination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match=r"Cannot map Python value type\(s\).*object"):
+            destination.prepare_table(
+                [{"id": 1, "accepted": "yes", "rejected": object()}],
+                _config(manage_table=False, on_schema_change="append_new_columns"),
+                options,
+                dry_run=False,
+            )
+
+    client.command.assert_not_called()
+
+
 def test_existing_type_drift_is_rejected_before_any_ddl() -> None:
     destination = ClickHouseDestination()
     client = MagicMock()
@@ -1770,19 +1792,30 @@ def test_sync_config_reserves_clickhouse_version_column_and_accepts_non_sql_poli
     assert config.sync.write_policy == "fill_empty"
 
 
-@pytest.mark.parametrize("mode", ["mirror", "replace"])
-def test_clickhouse_managed_tables_reject_destructive_sync_modes(mode: str) -> None:
+@pytest.mark.parametrize(
+    ("mode", "managed_field"),
+    [
+        ("mirror", "manage_table"),
+        ("replace", "manage_table"),
+        ("mirror", "on_schema_change"),
+        ("replace", "on_schema_change"),
+    ],
+)
+def test_clickhouse_managed_tables_reject_destructive_sync_modes(
+    mode: str, managed_field: str
+) -> None:
     with pytest.raises(ValueError, match=f"not supported with sync.mode: {mode}"):
+        destination = {
+            "type": "clickhouse",
+            "host": "localhost",
+            "database": "analytics",
+            "table": "scores",
+            "upsert_key": ["id"],
+            managed_field: True if managed_field == "manage_table" else "fail",
+        }
         SyncConfig(
             name="scores",
             model="scores",
-            destination={
-                "type": "clickhouse",
-                "host": "localhost",
-                "database": "analytics",
-                "table": "scores",
-                "upsert_key": ["id"],
-                "manage_table": True,
-            },
+            destination=destination,
             sync={"mode": mode},
         )

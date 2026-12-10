@@ -338,15 +338,15 @@ class ClickHouseDestination:
                 )
             new_columns = [column for column in source_columns if column not in by_name]
             sparse_columns = dict(self._managed_known_destination_types)
+            new_column_types: dict[str, str] = {}
             if config.on_schema_change == "append_new_columns":
-                sparse_columns.update(
-                    {
-                        column: self._managed_clickhouse_type(
-                            column, sync_options._source_column_types.get(column), records
-                        )
-                        for column in new_columns
-                    }
-                )
+                new_column_types = {
+                    column: self._managed_clickhouse_type(
+                        column, sync_options._source_column_types.get(column), records
+                    )
+                    for column in new_columns
+                }
+                sparse_columns.update(new_column_types)
             engine_name, engine_version_column = self._managed_describe_engine(client, config.table)
             if config.version_column and (
                 not self._managed_is_replacing_merge_tree
@@ -422,30 +422,27 @@ class ClickHouseDestination:
                 self._managed_allowed_columns = set(by_name)
                 warnings.append(self._managed_ignore_warning(config.table, new_columns))
             elif new_columns:
-                for column in new_columns:
-                    statement = self._managed_build_add_column(
+                statements = [
+                    self._managed_build_add_column(
                         config,
                         column,
                         sync_options._source_column_types.get(column),
                         records,
+                        data_type=new_column_types[column],
                     )
-                    if dry_run:
-                        ddl.append(statement)
-                    else:
+                    for column in new_columns
+                ]
+                if dry_run:
+                    ddl.extend(statements)
+                else:
+                    for statement in statements:
                         self._execute_managed_ddl(client, statement, "ALTER", config.table)
                         ddl.append(statement)
                         sync_options._executed_ddl.append(statement)
 
             self._managed_known_columns.update(normalized_batch)
             if config.on_schema_change != "ignore":
-                self._managed_known_destination_types.update(
-                    {
-                        column: self._managed_clickhouse_type(
-                            column, sync_options._source_column_types.get(column), records
-                        )
-                        for column in new_columns
-                    }
-                )
+                self._managed_known_destination_types.update(new_column_types)
             self._managed_table_checked = True
             return TablePreparation(
                 self._managed_records_for_write(records, config.table),
@@ -1247,8 +1244,11 @@ class ClickHouseDestination:
         column: str,
         source_type: str | None,
         records: list[dict[str, Any]],
+        *,
+        data_type: str | None = None,
     ) -> str:
-        data_type = self._managed_clickhouse_type(column, source_type, records)
+        if data_type is None:
+            data_type = self._managed_clickhouse_type(column, source_type, records)
         if source_type and any(
             token in source_type.strip().lower()
             for token in ("json", "variant", "object", "array", "map")
