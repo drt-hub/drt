@@ -4662,6 +4662,191 @@
       "title": "S3DestinationConfig",
       "type": "object"
     },
+    "SQLServerDestinationConfig": {
+      "description": "SQL Server destination using the repository's ``pymssql`` stack.",
+      "properties": {
+        "type": {
+          "const": "sqlserver",
+          "title": "Type",
+          "type": "string"
+        },
+        "host": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Host"
+        },
+        "host_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Host Env"
+        },
+        "port": {
+          "default": 1433,
+          "title": "Port",
+          "type": "integer"
+        },
+        "database": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Database"
+        },
+        "database_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Database Env"
+        },
+        "user": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "User"
+        },
+        "user_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "User Env"
+        },
+        "password": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password"
+        },
+        "password_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password Env"
+        },
+        "schema": {
+          "default": "dbo",
+          "title": "Schema",
+          "type": "string"
+        },
+        "table": {
+          "title": "Table",
+          "type": "string"
+        },
+        "mode": {
+          "default": "insert",
+          "enum": [
+            "insert",
+            "merge"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "upsert_key": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Upsert Key"
+        },
+        "manage_table": {
+          "default": false,
+          "title": "Manage Table",
+          "type": "boolean"
+        },
+        "on_schema_change": {
+          "default": "fail",
+          "enum": [
+            "fail",
+            "ignore",
+            "append_new_columns"
+          ],
+          "title": "On Schema Change",
+          "type": "string"
+        },
+        "introspect_schema": {
+          "default": true,
+          "title": "Introspect Schema",
+          "type": "boolean"
+        },
+        "json_columns": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Json Columns"
+        }
+      },
+      "required": [
+        "type",
+        "table"
+      ],
+      "title": "SQLServerDestinationConfig",
+      "type": "object"
+    },
     "SQSDestinationConfig": {
       "description": "Amazon SQS destination using the standard boto3 credential chain.",
       "properties": {
@@ -6618,6 +6803,9 @@
         },
         {
           "$ref": "#/$defs/MySQLDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/SQLServerDestinationConfig"
         },
         {
           "$ref": "#/$defs/TeamsDestinationConfig"

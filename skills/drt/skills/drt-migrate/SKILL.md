@@ -54,7 +54,7 @@ Help the user migrate from an existing Reverse ETL tool (Census, Hightouch, Poly
 | Destination connection | `destination.type` + auth config |
 | Sync behavior: Full | `sync.mode: full` (every run, no dedup) |
 | Sync behavior: Append (incremental) | Cursor: `sync.mode: incremental` + `cursor_field`. No reliable cursor on a Postgres/Snowflake/Databricks/BigQuery source: `mode: upsert` + `incremental_strategy: diff` + destination `upsert_key` (source snapshots in `managed_schema`). |
-| Sync behavior: Mirror (upsert + delete-removed) | `sync.mode: mirror` + `upsert_key` — Postgres / MySQL / ClickHouse / Snowflake / Databricks / BigQuery. `strategy: destination` compares with the target; `tracked` protects co-written rows and combines with `scope` on all except BigQuery; `diff` deletes exact removals produced by `incremental_strategy: diff` on all six and rejects `scope`. |
+| Sync behavior: Mirror (upsert + delete-removed) | `sync.mode: mirror` + `upsert_key` — Postgres / MySQL / SQL Server / ClickHouse / Snowflake / Databricks / BigQuery. `strategy: destination` compares with the target; SQL Server supports only this default strategy; `tracked` protects co-written rows and combines with `scope` on all except BigQuery and SQL Server; `diff` deletes exact removals produced by `incremental_strategy: diff` on the other six and rejects `scope`. |
 | Sync behavior: Replace (overwrite table) | `sync.mode: replace` (TRUNCATE + INSERT, zero-downtime via `replace_strategy: swap` on supported DWHs) |
 | Field mappings (rename columns) | `sync.field_mappings: {source_column: destination_field}` (v0.7.9, #415) — first-class column rename applied just before the destination; use instead of aliasing in SQL |
 | Field mappings (compute / reshape a value) | `sync.computed_fields: {name: "<jinja>"}` (#763) — derived columns for **every** destination, applied before `field_mappings` / `mask`; a single-expression template keeps the value's Python type. `body_template` / `properties_template` remain for shaping the whole payload of the destinations that have them |
@@ -71,8 +71,8 @@ Help the user migrate from an existing Reverse ETL tool (Census, Hightouch, Poly
 | "Append new rows since last run" | `incremental` + `cursor_field` | Watermark-based. `--cursor-value` is for legacy/ad-hoc one-bound recovery and is refused when `sync.backfill` is configured. |
 | "Send added/changed rows without a cursor" | `upsert` + `incremental_strategy: diff` + `upsert_key` | Postgres/Snowflake/Databricks/BigQuery sources. Needs writable `managed_schema`; same-sync runs must not overlap; `--limit` never advances the baseline. |
 | "Upsert by key" | `upsert` + `upsert_key` | Census's most common "Update" shape. |
-| "Upsert by key AND delete rows removed from source" | `mirror` + `upsert_key` | Census's "Full Sync with Deletion" / Hightouch's "Mirror" semantic. All six SQL warehouse destinations. Use `tracked` for co-written tables (not BigQuery), or pair source diff with `mirror.strategy: diff` for exact removal keys. |
-| "Overwrite the destination table each run" | `replace` | Full rebuild on all six SQL warehouse destinations. `replace_strategy: swap` uses an atomic shadow-table cutover, including BigQuery copy jobs. |
+| "Upsert by key AND delete rows removed from source" | `mirror` + `upsert_key` | Census's "Full Sync with Deletion" / Hightouch's "Mirror" semantic. All seven SQL destinations. Use the default destination comparison on SQL Server; use `tracked` for co-written tables on the other destinations, or pair source diff with `mirror.strategy: diff` where supported. |
+| "Overwrite the destination table each run" | `replace` | Full rebuild on all seven SQL destinations. `replace_strategy: swap` uses an atomic shadow-table cutover on destinations that support it; SQL Server uses a transactional `DELETE` and rejects swap. |
 
 ### Auth migration
 

@@ -75,7 +75,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   creates, supported windowed backfill limits, Kafka, Zendesk bulk polling, and
   Salesforce Bulk match policies. MCP run/retry/status responses now expose
   structured retry-safety outcomes without row previews.
-
+- **SQL Server destination** ([ADR 0027](docs/adr/0027-sql-server-destination.md)): adds a
+  `pymssql` destination with SQL-auth fields, bracket-quoted schema-qualified targets,
+  append-only inserts, and transaction-scoped `UPDATE`-then-`INSERT` keyed writes. The
+  implementation uses a conservative 2000-parameter budget, savepoint row recovery,
+  read-only query support, and no guessed TLS/ODBC/Azure-auth surface. `sync.mode: replace`
+  (a multi-batch replace cannot be made atomic yet), managed DDL (`manage_table` /
+  `on_schema_change`), mirror, replace swap/staging strategies, destination hooks, and
+  windowed backfill are not supported yet and fail closed. No cloud smoke test is included.
 ### Added
 
 - **Source-side `pre_extract` SQL hooks** ([#764](https://github.com/drt-hub/drt/issues/764), ADR 0022 PR 2): seven cancellable SQL sources execute ordered hooks on a fresh source connection before extraction, with query attribution, per-statement timeouts, dialect transaction/cancellation behavior, no internal retry, and content-free failure diagnostics. ClickHouse, Snowflake, and BigQuery source hooks are rejected because their adapters do not yet provide the required bounded cancellation semantics; BigQuery job timeout and cancellation need a separate design. Hooks are skipped for dry-run, plan, exact replay, and backfill; `post_load` and project run hooks remain deferred to later slices.
