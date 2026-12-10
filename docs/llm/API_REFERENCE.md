@@ -39,7 +39,7 @@ query_tagging:            # optional: cost-attribution query tagging (#768)
   enabled: true           # default: true — every query gets an SQL comment/label; false disables
   extra:                  # optional: merged into every tag payload
     team: growth
-on_run_start:             # CONFIG ACCEPTED/VALIDATED, BUT NOT EXECUTED YET (ADR 0022 PR 1)
+on_run_start:             # accepted/validated; execution is deferred (ADR 0022 PR 3+)
   - sql: "CALL begin_run('{{ run_id }}')"
     timeout: 5m           # optional; positive per-statement duration, max 1h
 on_run_end:               # same strict, ordered, non-empty object-list shape
@@ -299,7 +299,7 @@ sync:                       # optional: all fields have defaults
     window: 1d              # positive duration for timestamp cursors, positive int for numeric
     start: "2025-01-01T00:00:00Z" # required first-run lower bound
     end: "2025-04-01T00:00:00Z"   # optional fixed exclusive ceiling
-  hooks:                    # CONFIG ACCEPTED/VALIDATED, BUT NOT EXECUTED YET (ADR 0022 PR 1)
+  hooks:                    # pre_extract executes; post_load remains deferred (ADR 0022 PR 2)
     pre_extract:            # source hook; ordered, non-empty object list
       - sql: "CALL refresh_stage('{{ sync_name }}', '{{ run_id }}')"
         timeout: 5m         # optional; default 5m, positive, maximum 1h
@@ -432,8 +432,10 @@ and `--watermark` clears both. See `docs/guides/windowed-backfill.md`.
 
 `sync.hooks` cannot be combined with `sync.backfill`. Hook SQL is preserved for
 strict phase-aware rendering and is not affected by CLI/MCP invocation vars.
-The configuration and validation surface is present, but hooks are **not yet
-executed** in this release. See `docs/guides/sync-hooks.md`.
+`pre_extract` executes once on a fresh source connection before extraction for
+the ten SQL source connectors listed in `docs/guides/sync-hooks.md`; dry-run,
+plan, exact replay, and backfill skip it. `post_load`, `on_run_start`, and
+`on_run_end` remain validated but unexecuted until later ADR 0022 slices.
 
 ### Write policy (`sync.write_policy`, #1238)
 
@@ -775,26 +777,27 @@ A server-side cursor is only valid while its connection is open, which breaks th
 closing the connection inside the retried unit. The shape every streaming source follows:
 
 ```python
-def _connect_and_execute():        # retried: connect + execute only
+def _connect_and_execute():  # retried: connect + execute only
     conn = self._connect(config)
     try:
-        cur = conn.cursor(name="drt_extract")   # named => server-side
+        cur = conn.cursor(name="drt_extract")  # named => server-side
         cur.itersize = config.fetch_size
         cur.execute(query)
         return conn, cur
     except BaseException:
-        conn.close()               # a failed attempt cleans up after itself
+        conn.close()  # a failed attempt cleans up after itself
         raise
+
 
 conn, cur = with_retry(_connect_and_execute, RetryConfig(), retry_on=self._is_transient)
 try:
     columns = []
     for row in cur:
-        if not columns:            # description is None until the first batch
+        if not columns:  # description is None until the first batch
             columns = [d[0] for d in cur.description]
         yield dict(zip(columns, row))
 finally:
-    conn.close()                   # also runs on GeneratorExit
+    conn.close()  # also runs on GeneratorExit
 ```
 
 Three traps, each of which is invisible to a mocked test and only shows up against a real server:

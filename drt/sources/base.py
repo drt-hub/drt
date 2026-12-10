@@ -4,7 +4,8 @@ Designed with Rust-compatibility in mind: clear boundaries, no magic.
 Future PyO3 bindings will implement this same protocol.
 """
 
-from collections.abc import Iterator
+import re
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from inspect import Parameter, isasyncgenfunction, iscoroutinefunction, signature
 from typing import Any, Literal, Protocol, TypeGuard, runtime_checkable
@@ -12,6 +13,139 @@ from typing import Any, Literal, Protocol, TypeGuard, runtime_checkable
 from drt.config.profiles import ProfileConfigLike
 
 WINDOWED_BACKFILL_QUERY_MARKER = "/* drt:windowed-backfill */"
+
+
+@dataclass(frozen=True)
+class HookExecutionStatement:
+    """A rendered hook statement passed across the source capability boundary."""
+
+    sql: str
+    timeout_seconds: float
+
+
+@dataclass(frozen=True)
+class HookStatementOutcome:
+    """Content-free outcome for one hook statement."""
+
+    phase: str
+    index: int
+    status: Literal["success", "failed", "timeout", "skipped"]
+    duration_seconds: float
+    error_code: str | None = None
+
+
+class SqlHookExecutionError(RuntimeError):
+    """A hook failure whose text cannot contain SQL or driver diagnostics."""
+
+    _SAFE_ERROR_CODE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+    _INVALID_ERROR_CODE = "invalid_hook_error_code"
+
+    def __init__(self, outcome: HookStatementOutcome) -> None:
+        error_code = outcome.error_code
+        if error_code is not None and (
+            not isinstance(error_code, str) or not self._SAFE_ERROR_CODE.fullmatch(error_code)
+        ):
+            error_code = self._INVALID_ERROR_CODE
+        self.outcome = HookStatementOutcome(
+            phase=outcome.phase,
+            index=outcome.index,
+            status=outcome.status,
+            duration_seconds=outcome.duration_seconds,
+            error_code=error_code,
+        )
+        if self.outcome.error_code == "timeout_cancellation_failed":
+            detail = "timeout not enforceable; the statement may still be running"
+        elif self.outcome.error_code == "timeout_unenforceable":
+            detail = "timeout not enforceable; the statement may still be running"
+        elif self.outcome.error_code == "timeout_cancellation_unconfirmed":
+            detail = (
+                "timeout; cancellation was requested but not confirmed; "
+                "the statement may still be running"
+            )
+        elif self.outcome.error_code == "hook_timed_out":
+            detail = (
+                "hook_timed_out; statement termination was not confirmed; it may still be running"
+            )
+        else:
+            detail = self.outcome.error_code or self.outcome.status
+        super().__init__(
+            f"{self.outcome.phase} hook statement {self.outcome.index} "
+            f"{self.outcome.status} ({detail})."
+        )
+
+
+@runtime_checkable
+class SqlHookSource(Protocol):
+    """Optional arbitrary-SQL hook capability for SQL-shaped sources.
+
+    This is deliberately separate from the frozen :class:`Source` Protocol.
+    Implementations open and close a fresh connection for one phase and never
+    retry a hook statement.
+    """
+
+    def execute_hook(
+        self,
+        statements: Sequence[HookExecutionStatement],
+        profile: ProfileConfigLike,
+        context: Mapping[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        """Execute one ordered hook phase and return safe statement outcomes."""
+
+
+def is_sql_hook_capable(source: object) -> TypeGuard[SqlHookSource]:
+    """Reject lookalike async or incompatible hook methods defensively."""
+    method = getattr(source, "execute_hook", None)
+    if not callable(method):
+        return False
+    if iscoroutinefunction(method) or isasyncgenfunction(method):
+        return False
+    try:
+        parameters = list(signature(method).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    required = ("statements", "profile", "context", "query_tags")
+    if len(parameters) < len(required):
+        return False
+    for parameter, name in zip(parameters[: len(required)], required):
+        if parameter.name != name or parameter.default is not Parameter.empty:
+            return False
+        if parameter.kind not in {Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD}:
+            return False
+    return all(
+        parameter.default is not Parameter.empty
+        and parameter.kind not in {Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD}
+        for parameter in parameters[len(required) :]
+    )
+
+
+def is_sql_hook_source_class(source_class: type[Any]) -> bool:
+    """Return whether a source class declares the SQL-hook capability.
+
+    Registry validation has the class, not an instantiated connector.  Keep
+    this check aligned with :func:`is_sql_hook_capable` without constructing a
+    plugin source (constructors may need credentials or other runtime state).
+    """
+    method = getattr(source_class, "execute_hook", None)
+    if not callable(method):
+        return False
+    try:
+        parameters = list(signature(method).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    required = ("self", "statements", "profile", "context", "query_tags")
+    if len(parameters) < len(required):
+        return False
+    for parameter, name in zip(parameters[: len(required)], required):
+        if parameter.name != name or parameter.default is not Parameter.empty:
+            return False
+        if parameter.kind not in {Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD}:
+            return False
+    return all(
+        parameter.default is not Parameter.empty
+        and parameter.kind not in {Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD}
+        for parameter in parameters[len(required) :]
+    )
 
 
 def is_windowed_backfill_query(query: str) -> bool:

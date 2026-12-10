@@ -35,4 +35,5 @@ def retry(
         dry_run=dry_run,
         clear=clear,
         project_dir=ctx.project_dir,
+        hook_entry_point="MCP retry",
     )

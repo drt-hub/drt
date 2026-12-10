@@ -476,3 +476,27 @@ def test_the_fake_exception_hierarchy_matches_the_real_driver(
             f"{real_bases} — every classification test here is running against "
             f"a hierarchy the driver does not have"
         )
+
+
+def test_hook_with_real_pymssql_module_reaches_execution_without_timeout_attribute(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """The real 2.3.13 connection type has no mutable timeout attribute."""
+    pymssql = pytest.importorskip("pymssql")
+    from drt.sources.base import HookExecutionStatement
+
+    cursor = MagicMock(spec=pymssql.Cursor)
+    connection = MagicMock(spec=pymssql.Connection)
+    connection.cursor.return_value = cursor
+    monkeypatch.setattr(pymssql, "connect", lambda **_kwargs: connection)
+
+    outcomes = SQLServerSource().execute_hook(
+        [HookExecutionStatement("SELECT 1", 1.0)],
+        _profile(),
+        {"phase": "pre_extract"},
+        None,
+    )
+
+    assert outcomes[0].status == "success"
+    assert cursor.execute.call_args_list[0].args == ("SET LOCK_TIMEOUT 1000",)
+    assert cursor.execute.call_args_list[1].args == ("SELECT 1",)
