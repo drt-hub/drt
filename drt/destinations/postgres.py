@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import threading
 from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from typing import Any
@@ -54,6 +55,31 @@ try:
     from psycopg2 import sql  # type: ignore
 except Exception:  # pragma: no cover — fires only when drt-core[postgres] is not installed
     sql = None  # type: ignore
+
+_POSTGRES_CANCEL_TIMEOUT_SECONDS = 5.0
+_POSTGRES_CLOSE_TIMEOUT_SECONDS = 1.0
+
+
+def _run_bounded(action: Any, timeout: float) -> bool:
+    """Run a possibly-blocking driver operation without waiting forever."""
+    finished = threading.Event()
+    error: list[BaseException] = []
+
+    def invoke() -> None:
+        try:
+            action()
+        except BaseException as exc:
+            error.append(exc)
+        finally:
+            finished.set()
+
+    worker = threading.Thread(target=invoke, daemon=True)
+    worker.start()
+    if not finished.wait(timeout):
+        return False
+    if error:
+        raise error[0]
+    return True
 
 
 def _pg_dict_encoder(value: dict[str, Any]) -> Any:
@@ -301,8 +327,22 @@ class PostgresDestination(BaseSqlDestination):
         def configure_timeout(_conn: Any, cur: Any, timeout: float) -> None:
             cur.execute("SET LOCAL statement_timeout = %s", (int(timeout * 1000),))
 
-        def cancel(conn: Any) -> None:
-            conn.cancel()
+        def cancel(conn: Any) -> bool:
+            try:
+                confirmed = _run_bounded(conn.cancel, _POSTGRES_CANCEL_TIMEOUT_SECONDS)
+            except BaseException:
+                confirmed = False
+            if confirmed:
+                return True
+
+            # psycopg2's cancel request uses a separate connection and may
+            # block independently of the worker's query. Closing the active
+            # socket is the last resort; it gets its own bound as well.
+            try:
+                _run_bounded(conn.close, _POSTGRES_CLOSE_TIMEOUT_SECONDS)
+            except BaseException:
+                pass
+            return False
 
         return dbapi_hook_executor(
             statements,

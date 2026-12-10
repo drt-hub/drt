@@ -2809,16 +2809,17 @@ def _run_sync_body(
         or (sync.sync.on_error == "fail" and total_result.failed > 0)
     )
     try:
-        _run_post_load_hook(
-            sync=sync,
-            destination=destination,
-            query_tags=getattr(sync.sync, "_query_tags", None),
-            project_vars=project_vars,
-            dry_run=dry_run,
-            skipped=post_load_skipped,
-            result=total_result,
-            observer=observer,
-        )
+        with _stage_ctx("destination"):
+            _run_post_load_hook(
+                sync=sync,
+                destination=destination,
+                query_tags=getattr(sync.sync, "_query_tags", None),
+                project_vars=project_vars,
+                dry_run=dry_run,
+                skipped=post_load_skipped,
+                result=total_result,
+                observer=observer,
+            )
     except SqlHookExecutionError as exc:
         _attach_hook_failure_metadata(exc, total_result)
         raise
