@@ -39,6 +39,7 @@ _MYSQL_TRANSIENT_ERRNOS = frozenset(
         2055,  # CR_SERVER_LOST_EXTENDED
     }
 )
+_SERVER_TIMEOUT_GRACE_SECONDS = 2.0
 _KILL_CONNECTION_TIMEOUT_SECONDS = 5.0
 
 
@@ -188,7 +189,14 @@ class MySQLSource:
             # MySQL exposes this server-side limit for query statements.  It
             # is intentionally set per statement and is a no-op for DDL on
             # server versions where the variable does not apply.
-            cur.execute("SET SESSION MAX_EXECUTION_TIME = %s", (int(timeout * 1000),))
+            # The server-side cap is a backstop only: it must fire AFTER the
+            # watchdog's KILL QUERY. If both fire at the same instant the
+            # server can end a SELECT (e.g. SLEEP) quietly with no error, and
+            # the statement would be reported as succeeded.
+            cur.execute(
+                "SET SESSION MAX_EXECUTION_TIME = %s",
+                (int((timeout + _SERVER_TIMEOUT_GRACE_SECONDS) * 1000),),
+            )
 
         def cancel(conn: Any) -> None:
             # MAX_EXECUTION_TIME does not cover DDL, CALL, or every DML shape.
