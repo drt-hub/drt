@@ -153,9 +153,16 @@ def _freshness_condition(fresh: FreshnessTest) -> str:
 
 
 def _unique_duplicate_condition(uniq: UniqueTest, safe_table: str) -> str:
-    cols = ", ".join(_safe_column(col) for col in uniq.columns)
-    # Use portable GROUP BY + HAVING pattern (works on PostgreSQL, MySQL, BigQuery, ClickHouse)
-    return f"({cols}) IN (  SELECT {cols} FROM {safe_table}   GROUP BY {cols} HAVING COUNT(*) > 1)"
+    columns = [_safe_column(col) for col in uniq.columns]
+    duplicate_columns = ", ".join(columns)
+    matches = " AND ".join(f"_drt_duplicate.{column} = {safe_table}.{column}" for column in columns)
+    # T-SQL does not support row-value IN predicates. The correlated EXISTS
+    # form has the same semantics and remains valid across the supported SQL
+    # dialects.
+    return (
+        f"EXISTS (SELECT 1 FROM {safe_table} AS _drt_duplicate "
+        f"WHERE {matches} GROUP BY {duplicate_columns} HAVING COUNT(*) > 1)"
+    )
 
 
 def _accepted_values_condition(av: AcceptedValuesTest) -> str:

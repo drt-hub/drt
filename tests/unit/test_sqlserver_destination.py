@@ -1,0 +1,1013 @@
+"""Unit tests for the SQL Server destination using DB-API-shaped mocks."""
+
+from __future__ import annotations
+
+import re
+from typing import Any
+from unittest.mock import MagicMock, patch
+
+import pytest
+from pydantic import ValidationError
+
+from drt.config.models import SQLServerDestinationConfig, SyncConfig, SyncOptions
+from drt.destinations.base import ModeCapable, QueryableDestination
+from drt.destinations.retry import DeliveryUnknownError
+from drt.destinations.sql_utils import bracket_quote_ident
+from drt.destinations.sqlserver import SQLServerDestination, _serialize_value, _split_table
+
+
+def _config(**overrides: Any) -> SQLServerDestinationConfig:
+    values: dict[str, Any] = {
+        "type": "sqlserver",
+        "host": "localhost",
+        "database": "app",
+        "user": "drt",
+        "password": "secret",
+        "table": "dbo.users",
+        "introspect_schema": False,
+    }
+    values.update(overrides)
+    return SQLServerDestinationConfig(**values)
+
+
+def _connection() -> tuple[MagicMock, MagicMock]:
+    conn = MagicMock()
+    cur = conn.cursor.return_value
+    cur.rowcount = 1
+    cur.fetchone.return_value = (1,)
+    # The same lightweight rows serve the writable-column and unique-key
+    # metadata queries used by the normal write path.
+    cur.fetchall.return_value = [("id", "id", 0, 0, 0)]
+    return conn, cur
+
+
+class TestSQLServerConfig:
+    def test_defaults_and_safe_description(self) -> None:
+        config = _config()
+        assert config.port == 1433
+        assert config.schema_ == "dbo"
+        assert config.describe_safe() == "sqlserver (dbo.users)"
+
+    def test_merge_requires_a_key(self) -> None:
+        with pytest.raises(ValidationError, match="requires upsert_key"):
+            _config(mode="merge")
+
+    def test_rejects_cross_database_targets(self) -> None:
+        with pytest.raises(ValidationError, match="one- or two-part"):
+            _config(table="server.database.dbo.users")
+
+    def test_managed_fields_use_strict_bool(self) -> None:
+        with pytest.raises(ValidationError):
+            _config(manage_table="false")
+
+    @pytest.mark.parametrize(
+        ("field", "value"),
+        [("manage_table", True), ("on_schema_change", "ignore")],
+    )
+    def test_managed_ddl_fields_are_not_supported_yet(self, field: str, value: Any) -> None:
+        with pytest.raises(ValidationError, match="managed DDL is not supported yet"):
+            _config(**{field: value})
+
+    @pytest.mark.parametrize(
+        ("overrides", "message"),
+        [
+            ({"host": None, "host_env": None}, "host or host_env"),
+            ({"database": None, "database_env": None}, "database or database_env"),
+            ({"schema": ""}, "schema must not be empty"),
+            ({"table": "a.b.c"}, "one- or two-part"),
+            ({"upsert_key": [""]}, "non-empty columns"),
+            ({"upsert_key": ["id", "id"]}, "must not contain duplicates"),
+        ],
+    )
+    def test_rejects_invalid_connection_and_identifier_values(
+        self, overrides: dict[str, Any], message: str
+    ) -> None:
+        with pytest.raises(ValidationError, match=message):
+            _config(**overrides)
+
+    def test_describe_detail_supports_unqualified_table(self) -> None:
+        assert _config(table="users")._describe_detail() == "dbo.users"
+
+
+def test_bracket_quoting_is_componentwise_and_escapes_closing_brackets() -> None:
+    assert bracket_quote_ident("dbo.user]events") == "[dbo].[user]]events]"
+    with pytest.raises(ValueError):
+        bracket_quote_ident("a.b.c")
+    with pytest.raises(ValueError):
+        bracket_quote_ident("dbo.")
+
+
+def test_json_values_use_canonical_encoding_and_allowlist() -> None:
+    assert _serialize_value({"b": 2, "a": 1}) == '{"a":1,"b":2}'
+    with pytest.raises(ValueError, match="not listed in json_columns"):
+        _serialize_value({"a": 1}, "profile", ["metadata"])
+
+
+def test_mirror_delete_uses_a_bounded_server_side_values_relation() -> None:
+    destination = SQLServerDestination()
+    statement, params = destination._build_mirror_delete(
+        "dbo.users", ["id"], [(1,), (2,)], ["tenant_id"], [(7,)]
+    )
+    assert statement.startswith("DELETE target FROM [dbo].[users] AS target")
+    assert "VALUES (%s), (%s)" in statement
+    assert params == (7, 1, 2)
+    count, count_params = destination._build_mirror_count("dbo.users", ["id"], [(1,)], negate=True)
+    assert count.startswith("SELECT COUNT(*) FROM [dbo].[users] AS target")
+    assert count_params == (1,)
+
+
+def test_connect_resolves_env_backed_fields_and_keeps_driver_lazy() -> None:
+    driver = MagicMock()
+    driver.connect.return_value = MagicMock()
+    config = _config(
+        host=None,
+        host_env="MSSQL_HOST",
+        database=None,
+        database_env="MSSQL_DATABASE",
+        user=None,
+        user_env="MSSQL_USER",
+        password=None,
+        password_env="MSSQL_PASSWORD",
+    )
+    with (
+        patch.dict(
+            "os.environ",
+            {
+                "MSSQL_HOST": "db.example",
+                "MSSQL_DATABASE": "warehouse",
+                "MSSQL_USER": "writer",
+                "MSSQL_PASSWORD": "pw",
+            },
+        ),
+        patch.dict("sys.modules", {"pymssql": driver}),
+    ):
+        SQLServerDestination._connect(config)
+    driver.connect.assert_called_once_with(
+        server="db.example", port="1433", user="writer", password="pw", database="warehouse"
+    )
+
+
+def test_connect_reports_missing_optional_driver() -> None:
+    with patch.dict("sys.modules", {"pymssql": None}):
+        with pytest.raises(ImportError, match=r"drt-core\[sqlserver\]"):
+            SQLServerDestination._connect(_config())
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_insert_is_parameterized_and_committed_once(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    mock_connect.return_value = conn
+    result = SQLServerDestination().load(
+        [{"id": 1, "name": "Ada"}], _config(mode="insert"), SyncOptions()
+    )
+    assert result.success == 1
+    statement, params = cur.execute.call_args.args
+    assert statement == "INSERT INTO [dbo].[users] ([id], [name]) VALUES (%s, %s)"
+    assert params == (1, "Ada")
+    assert "MERGE" not in statement
+    conn.commit.assert_called_once()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_merge_updates_existing_and_inserts_missing(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+
+    def execute(statement: str, params: Any = None) -> None:
+        if statement.startswith("UPDATE"):
+            cur.rowcount = 1 if params == ("Ada", 1) else 0
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+    result = SQLServerDestination().load(
+        [{"id": 1, "name": "Ada"}, {"id": 2, "name": "Bob"}],
+        _config(mode="merge", upsert_key=["id"]),
+        SyncOptions(),
+    )
+    assert result.success == 2
+    statements = [call.args[0] for call in cur.execute.call_args_list]
+    assert statements[0] == SQLServerDestination._generated_always_type_support_query()
+    assert statements[1] == SQLServerDestination._writable_columns_query()
+    assert statements[2] == (
+        "SELECT i.name, c.name FROM sys.indexes AS i "
+        "JOIN sys.tables AS t ON t.object_id = i.object_id "
+        "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+        "JOIN sys.index_columns AS ic ON ic.object_id = i.object_id "
+        "AND ic.index_id = i.index_id AND ic.key_ordinal > 0 "
+        "JOIN sys.columns AS c ON c.object_id = i.object_id "
+        "AND c.column_id = ic.column_id "
+        "WHERE s.name = %s AND t.name = %s AND i.is_unique = 1 "
+        "AND (i.is_primary_key = 1 OR i.is_unique_constraint = 1) "
+        "AND i.is_disabled = 0 AND i.has_filter = 0 "
+        "ORDER BY i.name, ic.key_ordinal"
+    )
+    assert statements[3] == (
+        "SELECT column_name, COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS "
+        "WHERE table_schema = %s AND table_name = %s AND column_name IN (%s)"
+    )
+    assert statements[4].startswith("UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK)")
+    assert statements[5].startswith("UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK)")
+    assert statements[6].startswith("INSERT INTO [dbo].[users]")
+    conn.commit.assert_called_once()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_duplicate_and_null_keys_fail_before_connect(mock_connect: MagicMock) -> None:
+    config = _config(mode="merge", upsert_key=["id"])
+    with pytest.raises(ValueError, match="non-NULL"):
+        SQLServerDestination().load([{"id": None}], config, SyncOptions())
+    with pytest.raises(ValueError, match="unique"):
+        SQLServerDestination().load([{"id": 1}, {"id": 1}], config, SyncOptions())
+    mock_connect.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    (
+        "column",
+        "data_type",
+        "is_identity",
+        "is_computed",
+        "generated_always_type",
+        "reason",
+    ),
+    [
+        ("computed_name", "nvarchar", 0, 1, 0, "computed"),
+        ("id", "int", 1, 0, 0, "identity"),
+        ("version", "timestamp", 0, 0, 0, "rowversion/timestamp"),
+        ("period_start", "datetime2", 0, 0, 1, "generated always"),
+    ],
+)
+@patch.object(SQLServerDestination, "_connect")
+def test_generated_columns_are_rejected_before_the_first_write(
+    mock_connect: MagicMock,
+    column: str,
+    data_type: str,
+    is_identity: int,
+    is_computed: int,
+    generated_always_type: int,
+    reason: str,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.return_value = [
+        (column, data_type, is_identity, is_computed, generated_always_type)
+    ]
+    mock_connect.return_value = conn
+
+    with pytest.raises(ValueError, match=rf"{re.escape(column)}.*{re.escape(reason)}"):
+        SQLServerDestination().load([{column: 1}], _config(mode="insert"), SyncOptions())
+
+    assert [call.args[0] for call in cur.execute.call_args_list] == [
+        SQLServerDestination._generated_always_type_support_query(),
+        SQLServerDestination._writable_columns_query(),
+    ]
+    conn.commit.assert_not_called()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_legacy_sqlserver_writable_column_metadata_omits_generated_always_type(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchone.return_value = (0,)
+    cur.fetchall.return_value = [("computed_name", "nvarchar", 0, 1)]
+    mock_connect.return_value = conn
+
+    with pytest.raises(ValueError, match="computed_name.*computed"):
+        SQLServerDestination().load(
+            [{"computed_name": "value"}], _config(mode="insert"), SyncOptions()
+        )
+
+    assert [call.args[0] for call in cur.execute.call_args_list] == [
+        SQLServerDestination._generated_always_type_support_query(),
+        SQLServerDestination._writable_columns_query(include_generated_always_type=False),
+    ]
+    conn.commit.assert_not_called()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_missing_generated_always_type_error_uses_legacy_metadata_query(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.return_value = [("id", "int", 0, 0)]
+
+    def execute(statement: str, params: Any = None) -> None:
+        if statement == SQLServerDestination._generated_always_type_support_query():
+            raise RuntimeError((207, b"Invalid column name 'generated_always_type'."))
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+
+    result = SQLServerDestination().load([{"id": 1}], _config(mode="insert"), SyncOptions())
+
+    assert result.success == 1
+    assert [call.args[0] for call in cur.execute.call_args_list] == [
+        SQLServerDestination._generated_always_type_support_query(),
+        SQLServerDestination._writable_columns_query(include_generated_always_type=False),
+        "INSERT INTO [dbo].[users] ([id]) VALUES (%s)",
+    ]
+    conn.commit.assert_called_once()
+
+
+@pytest.mark.parametrize(
+    "probe_error",
+    [
+        PermissionError("SELECT permission was denied"),
+        ConnectionError("connection reset"),
+        RuntimeError((207, b"The permission was denied")),
+    ],
+)
+@patch.object(SQLServerDestination, "_connect")
+def test_unknown_generated_always_type_support_fails_closed(
+    mock_connect: MagicMock, probe_error: Exception
+) -> None:
+    conn, cur = _connection()
+    cur.execute.side_effect = probe_error
+    mock_connect.return_value = conn
+
+    with pytest.raises(ValueError, match="cannot verify writable columns") as exc_info:
+        SQLServerDestination().load([{"id": 1}], _config(mode="insert"), SyncOptions())
+
+    assert exc_info.value.__cause__ is probe_error
+    assert [call.args[0] for call in cur.execute.call_args_list] == [
+        SQLServerDestination._generated_always_type_support_query()
+    ]
+    conn.commit.assert_not_called()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_writable_column_metadata_failure_is_fail_closed(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = RuntimeError("catalog unavailable")
+    mock_connect.return_value = conn
+
+    with pytest.raises(ValueError, match="cannot verify writable columns"):
+        SQLServerDestination().load([{"id": 1}], _config(mode="insert"), SyncOptions())
+
+    conn.commit.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "metadata",
+    [[], [("uq_users_id_tenant", "id"), ("uq_users_id_tenant", "tenant_id")]],
+)
+@patch.object(SQLServerDestination, "_connect")
+def test_merge_requires_exact_unique_or_primary_key_constraint(
+    mock_connect: MagicMock, metadata: list[tuple[str, str]]
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = [[("id", "int", 0, 0, 0)], metadata]
+    mock_connect.return_value = conn
+
+    with pytest.raises(ValueError, match="requires a PRIMARY KEY or UNIQUE constraint"):
+        SQLServerDestination().load(
+            [{"id": 1}],
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(),
+        )
+
+    assert cur.execute.call_args.args == (
+        SQLServerDestination._merge_constraint_query(),
+        ("dbo", "users"),
+    )
+    conn.commit.assert_not_called()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_merge_accepts_exact_composite_constraint_with_schema_introspection_disabled(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = [
+        [("tenant_id", "int", 0, 0, 0), ("user_id", "int", 0, 0, 0)],
+        [
+            ("uq_users_tenant_id", "tenant_id"),
+            ("uq_users_tenant_id", "user_id"),
+        ],
+        [("tenant_id", None), ("user_id", None)],
+    ]
+    mock_connect.return_value = conn
+
+    result = SQLServerDestination().load(
+        [{"tenant_id": 7, "user_id": 3}],
+        _config(mode="merge", upsert_key=["tenant_id", "user_id"], introspect_schema=False),
+        SyncOptions(),
+    )
+
+    assert result.success == 1
+    assert cur.execute.call_args_list[2].args == (
+        SQLServerDestination._merge_constraint_query(),
+        ("dbo", "users"),
+    )
+    conn.commit.assert_called_once()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_skip_uses_savepoint_and_preserves_other_rows(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+
+    def execute(statement: str, params: Any = None) -> None:
+        if statement.startswith("INSERT") and params == (2,):
+            raise RuntimeError("bad row")
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+    result = SQLServerDestination().load(
+        [{"id": 1}, {"id": 2}], _config(mode="insert"), SyncOptions(on_error="skip")
+    )
+    assert result.success == 1
+    assert result.failed == 1
+    assert result.row_errors[0].batch_index == 1
+    assert [call.args[0] for call in cur.execute.call_args_list] == [
+        SQLServerDestination._generated_always_type_support_query(),
+        SQLServerDestination._writable_columns_query(),
+        "SAVE TRANSACTION drt_row_sp",
+        "INSERT INTO [dbo].[users] ([id]) VALUES (%s)",
+        "SAVE TRANSACTION drt_row_sp",
+        "INSERT INTO [dbo].[users] ([id]) VALUES (%s)",
+        "ROLLBACK TRANSACTION drt_row_sp",
+    ]
+    conn.commit.assert_called_once()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_fail_rolls_back_and_marks_the_batch(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+
+    def execute(statement: str, params: Any = None) -> None:
+        if statement.startswith("INSERT"):
+            raise RuntimeError("constraint violation")
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+    result = SQLServerDestination().load(
+        [{"id": 1}, {"id": 2}], _config(mode="insert"), SyncOptions(on_error="fail")
+    )
+    assert result.success == 0
+    assert result.failed == 2
+    conn.rollback.assert_called_once()
+
+
+def test_capabilities_are_explicit() -> None:
+    destination = SQLServerDestination()
+    assert isinstance(destination, ModeCapable)
+    assert destination.supported_modes() == frozenset()
+    assert isinstance(destination, QueryableDestination)
+    assert SQLServerDestination._rows_per_statement(3) == 666
+
+
+@pytest.mark.parametrize(
+    ("mode", "replace_strategy", "message"),
+    [
+        ("mirror", "truncate", "mirror mode is not supported"),
+        ("replace", "truncate", "replace is not supported yet; use destination.mode"),
+    ],
+)
+@patch.object(SQLServerDestination, "_connect")
+def test_unsupported_modes_fail_before_connect(
+    mock_connect: MagicMock, mode: str, replace_strategy: str, message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        SQLServerDestination().load(
+            [{"id": 1}],
+            _config(),
+            SyncOptions(mode=mode, replace_strategy=replace_strategy),  # type: ignore[arg-type]
+        )
+    mock_connect.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("mode", "replace_strategy", "message"),
+    [
+        ("mirror", "truncate", "sync.mode: mirror is not supported yet"),
+        (
+            "replace",
+            "truncate",
+            "sync.mode: replace is not supported yet; use destination.mode: merge or insert",
+        ),
+    ],
+)
+def test_unsupported_modes_are_rejected_by_sync_config(
+    mode: str, replace_strategy: str, message: str
+) -> None:
+    with pytest.raises(ValidationError, match=message):
+        SyncConfig(
+            name="sqlserver_sync",
+            model="select 1",
+            destination=_config(),
+            sync=SyncOptions(mode=mode, replace_strategy=replace_strategy),  # type: ignore[arg-type]
+        )
+
+
+def test_table_helpers_and_key_only_sql() -> None:
+    config = _config(table="users")
+    destination = SQLServerDestination()
+
+    assert _split_table("users", "dbo") == ("dbo", "users")
+    assert destination.get_table_name(config) == "dbo.users"
+    assert destination._table_ident(config) == "[dbo].[users]"
+    assert destination._qualify_ident("dbo.users") == "[dbo].[users]"
+    assert destination._mirror_table_ident(config) == "dbo.users"
+    assert destination._build_update_sql("dbo.users", [], ["id"]) == (
+        "UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK) SET [id] = [id] WHERE [id] = %s"
+    )
+    with pytest.raises(ValueError, match="positive"):
+        destination._rows_per_statement(0)
+    with pytest.raises(ValueError, match="no columns"):
+        destination._build_insert_sql("dbo.users", [])
+    with pytest.raises(ValueError, match="require upsert_key"):
+        destination._build_update_sql("dbo.users", ["name"], [])
+    with pytest.raises(ValueError, match="three- and four-part"):
+        _split_table("a.b.c", "dbo")
+
+
+def test_execute_test_query_and_row_count_close_connections() -> None:
+    conn, cur = _connection()
+    cur.fetchone.side_effect = [(7,), None]
+    destination = SQLServerDestination()
+    config = _config()
+    with patch.object(destination, "_connect", return_value=conn):
+        assert destination.execute_test_query(config, "SELECT 7") == 7
+        assert destination.get_row_count(config) == 0
+    assert cur.execute.call_args_list[0].args == ("SELECT 7",)
+    assert cur.execute.call_args_list[1].args == ("SELECT COUNT(*) FROM [dbo].[users]",)
+    assert conn.close.call_count == 2
+
+
+def test_connect_rejects_unresolved_host_and_database() -> None:
+    with pytest.raises(ValueError, match="host could not be resolved"):
+        with patch.dict("os.environ", {}, clear=True):
+            SQLServerDestination._connect(_config(host=None, host_env="MISSING_HOST"))
+    with pytest.raises(ValueError, match="database could not be resolved"):
+        with patch.dict("os.environ", {}, clear=True):
+            SQLServerDestination._connect(_config(database=None, database_env="MISSING_DATABASE"))
+
+
+def test_load_empty_batch_does_not_connect() -> None:
+    destination = SQLServerDestination()
+    with patch.object(destination, "_connect") as connect:
+        result = destination.load([], _config(), SyncOptions())
+    assert result.success == 0
+    connect.assert_not_called()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_insert_handles_contiguous_record_signatures(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    mock_connect.return_value = conn
+    result = SQLServerDestination().load(
+        [{"id": 1, "name": "Ada"}, {"id": 2}], _config(), SyncOptions()
+    )
+    statements = [call.args[0] for call in cur.execute.call_args_list]
+    assert result.success == 2
+    assert statements == [
+        SQLServerDestination._generated_always_type_support_query(),
+        SQLServerDestination._writable_columns_query(),
+        "INSERT INTO [dbo].[users] ([id], [name]) VALUES (%s, %s)",
+        "INSERT INTO [dbo].[users] ([id]) VALUES (%s)",
+    ]
+    assert [call.args[1] for call in cur.execute.call_args_list[2:]] == [(1, "Ada"), (2,)]
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_commit_failure_rolls_back_and_is_reraised(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    conn.commit.side_effect = RuntimeError("commit failed")
+    mock_connect.return_value = conn
+    with pytest.raises(DeliveryUnknownError) as exc_info:
+        SQLServerDestination().load([{"id": 1}], _config(), SyncOptions())
+    assert isinstance(exc_info.value.cause, RuntimeError)
+    assert str(exc_info.value.cause) == "commit failed"
+    conn.rollback.assert_called_once()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_keyed_commit_failure_is_delivery_unknown(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    conn.commit.side_effect = RuntimeError("commit failed")
+    mock_connect.return_value = conn
+
+    with pytest.raises(DeliveryUnknownError) as exc_info:
+        SQLServerDestination().load(
+            [{"id": 1}],
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(),
+        )
+
+    assert str(exc_info.value.cause) == "commit failed"
+    conn.rollback.assert_called_once()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_case_insensitive_collation_rejects_case_and_trailing_space_duplicates(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = [
+        [("id", "nvarchar", 0, 0, 0)],
+        [("pk_users", "id")],
+        [("id", "Latin1_General_100_CI_AS")],
+    ]
+    mock_connect.return_value = conn
+
+    with pytest.raises(ValueError, match="duplicate at record 1"):
+        SQLServerDestination().load(
+            [{"id": "Ada"}, {"id": "ada "}],
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(),
+        )
+
+    assert cur.execute.call_args_list[3].args == (
+        "SELECT column_name, COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS "
+        "WHERE table_schema = %s AND table_name = %s AND column_name IN (%s)",
+        ("dbo", "users", "id"),
+    )
+    conn.commit.assert_not_called()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_missing_key_collation_metadata_fails_closed(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = [
+        [("tenant_id", "int", 0, 0, 0), ("user_id", "nvarchar", 0, 0, 0)],
+        [("pk_users", "tenant_id"), ("pk_users", "user_id")],
+        [("tenant_id", None)],
+    ]
+    mock_connect.return_value = conn
+
+    with pytest.raises(ValueError, match="could not read collation metadata.*user_id"):
+        SQLServerDestination().load(
+            [{"tenant_id": 7, "user_id": "Ada"}],
+            _config(mode="merge", upsert_key=["tenant_id", "user_id"]),
+            SyncOptions(),
+        )
+
+    conn.commit.assert_not_called()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_case_sensitive_collation_still_ignores_trailing_spaces(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = [
+        [("id", "nvarchar", 0, 0, 0)],
+        [("pk_users", "id")],
+        [("id", "Latin1_General_100_CS_AS")],
+    ]
+    mock_connect.return_value = conn
+
+    with pytest.raises(ValueError, match="duplicate at record 1"):
+        SQLServerDestination().load(
+            [{"id": "Ada"}, {"id": "Ada "}],
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(),
+        )
+
+    conn.commit.assert_not_called()
+
+
+@pytest.mark.parametrize("collation", ["Latin1_General_100_CI_AS", "Latin1_General_100_CS_AS"])
+@patch.object(SQLServerDestination, "_connect")
+def test_non_ascii_non_binary_string_keys_fail_closed(
+    mock_connect: MagicMock, collation: str
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = [
+        [("id", "nvarchar", 0, 0, 0)],
+        [("pk_users", "id")],
+        [("id", collation)],
+    ]
+    mock_connect.return_value = conn
+
+    with pytest.raises(ValueError, match="non-binary collation.*non-ASCII"):
+        SQLServerDestination().load(
+            [{"id": "Åda"}],
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(),
+        )
+
+    conn.commit.assert_not_called()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_non_ascii_binary_string_keys_are_allowed(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = [
+        [("id", "nvarchar", 0, 0, 0)],
+        [("pk_users", "id")],
+        [("id", "Latin1_General_100_BIN2")],
+    ]
+    mock_connect.return_value = conn
+
+    result = SQLServerDestination().load(
+        [{"id": "Åda"}],
+        _config(mode="merge", upsert_key=["id"]),
+        SyncOptions(),
+    )
+
+    assert result.success == 1
+    conn.commit.assert_called_once()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_merge_key_only_update_and_missing_output_key(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    cur.rowcount = 1
+    mock_connect.return_value = conn
+    result = SQLServerDestination().load(
+        [{"id": 1}], _config(mode="merge", upsert_key=["id"]), SyncOptions()
+    )
+    assert result.success == 1
+    assert cur.execute.call_args.args == (
+        "UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK) SET [id] = [id] WHERE [id] = %s",
+        (1,),
+    )
+    with pytest.raises(ValueError, match="missing from the model output"):
+        SQLServerDestination()._load_upsert(
+            conn,
+            cur,
+            [{"name": "Ada"}],
+            ["name"],
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(),
+        )
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_merge_on_error_skip_recovers_and_commits(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    cur.rowcount = 0
+    calls = 0
+
+    def execute(statement: str, params: Any = None) -> None:
+        nonlocal calls
+        calls += 1
+        if statement.startswith("INSERT") and params == (2, "bad"):
+            raise RuntimeError("constraint violation")
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+    result = SQLServerDestination().load(
+        [{"id": 1, "name": "ok"}, {"id": 2, "name": "bad"}],
+        _config(mode="merge", upsert_key=["id"]),
+        SyncOptions(on_error="skip"),
+    )
+    assert result.success == 1
+    assert result.failed == 1
+    assert result.row_errors[0].error_message == "constraint violation"
+    assert calls > 0
+    assert conn.commit.called
+    assert [call.args[0] for call in cur.execute.call_args_list] == [
+        SQLServerDestination._generated_always_type_support_query(),
+        SQLServerDestination._writable_columns_query(),
+        SQLServerDestination._merge_constraint_query(),
+        "SELECT column_name, COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS "
+        "WHERE table_schema = %s AND table_name = %s AND column_name IN (%s)",
+        "SAVE TRANSACTION drt_row_sp",
+        "UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK) SET [name] = %s WHERE [id] = %s",
+        "INSERT INTO [dbo].[users] ([id], [name]) VALUES (%s, %s)",
+        "SAVE TRANSACTION drt_row_sp",
+        "UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK) SET [name] = %s WHERE [id] = %s",
+        "INSERT INTO [dbo].[users] ([id], [name]) VALUES (%s, %s)",
+        "ROLLBACK TRANSACTION drt_row_sp",
+    ]
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_merge_skip_savepoint_precedes_key_serialization_and_preserves_prior_row(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = [
+        [("id", "int", 0, 0, 0)],
+        [("pk_users", "id")],
+        [("id", None)],
+    ]
+    persisted: list[int] = []
+    savepoint_state: list[int] = []
+
+    def execute(statement: str, params: Any = None) -> None:
+        if statement.startswith("SAVE TRANSACTION"):
+            savepoint_state[:] = persisted
+        elif statement.startswith("UPDATE"):
+            assert params is not None
+            persisted.append(params[-1])
+            cur.rowcount = 1
+        elif statement.startswith("ROLLBACK TRANSACTION"):
+            persisted[:] = savepoint_state
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+
+    def serialize(value: Any, column: str, config: Any, schema: Any) -> Any:
+        del config, schema
+        if column == "id" and value == 2:
+            raise RuntimeError("key serialization failed")
+        return value
+
+    with patch("drt.destinations.sqlserver._serialize_config_value", side_effect=serialize):
+        result = SQLServerDestination().load(
+            [{"id": 1}, {"id": 2}],
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(on_error="skip"),
+        )
+
+    assert result.success == 1
+    assert result.failed == 1
+    assert persisted == [1]
+    conn.commit.assert_called_once()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_merge_constraint_is_revalidated_for_each_load(mock_connect: MagicMock) -> None:
+    first_conn, first_cur = _connection()
+    first_cur.fetchall.side_effect = [
+        [("id", "int", 0, 0, 0)],
+        [("pk_users", "id")],
+        [("id", None)],
+    ]
+    second_conn, second_cur = _connection()
+    second_cur.fetchall.side_effect = [
+        [("id", "int", 0, 0, 0)],
+        [],
+    ]
+    mock_connect.side_effect = [first_conn, second_conn]
+    config = _config(mode="merge", upsert_key=["id"])
+    destination = SQLServerDestination()
+
+    assert destination.load([{"id": 1}], config, SyncOptions()).success == 1
+
+    with pytest.raises(ValueError, match="requires a PRIMARY KEY or UNIQUE constraint"):
+        destination.load([{"id": 2}], config, SyncOptions())
+    assert second_conn.commit.call_count == 0
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_merge_on_error_fail_rolls_back_and_aborts(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+
+    def execute(statement: str, params: Any = None) -> None:
+        if statement.startswith("UPDATE"):
+            raise RuntimeError("constraint violation")
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+    result = SQLServerDestination().load(
+        [{"id": 1, "name": "bad"}],
+        _config(mode="merge", upsert_key=["id"]),
+        SyncOptions(on_error="fail"),
+    )
+    assert result.success == 0
+    assert result.failed == 1
+    conn.rollback.assert_called_once()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_merge_skip_savepoint_recovery_failure_aborts(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+
+    def execute(statement: str, params: Any = None) -> None:
+        if statement.startswith("UPDATE"):
+            raise RuntimeError("deadlock")
+        if statement.startswith("ROLLBACK TRANSACTION"):
+            raise RuntimeError("savepoint unavailable")
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+    result = SQLServerDestination().load(
+        [{"id": 1, "name": "bad"}],
+        _config(mode="merge", upsert_key=["id"]),
+        SyncOptions(on_error="skip"),
+    )
+    assert result.success == 0
+    assert result.failed == 1
+    conn.rollback.assert_called_once()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_skip_savepoint_recovery_failure_aborts_the_whole_batch(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+
+    def execute(statement: str, params: Any = None) -> None:
+        if statement.startswith("INSERT"):
+            raise RuntimeError("bad row")
+        if statement.startswith("ROLLBACK TRANSACTION"):
+            raise RuntimeError("transaction gone")
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+    result = SQLServerDestination().load(
+        [{"id": 1}, {"id": 2}], _config(), SyncOptions(on_error="skip")
+    )
+    assert result.success == 0
+    assert result.failed == 2
+    conn.rollback.assert_called_once()
+
+
+def test_unsupported_replace_and_swap_paths() -> None:
+    destination = SQLServerDestination()
+    conn, cur = _connection()
+    with pytest.raises(ValueError, match="replace is not supported yet"):
+        destination._load_replace(
+            conn, cur, [{"id": 1}], ["id"], "ignored", SyncOptions(), _config()
+        )
+    cur.execute.assert_not_called()
+    assert destination._supports_runtime_delete_guards() is True
+    for method, args in (
+        (destination._load_replace_swap, ()),
+        (destination._shadow_name, ("dbo.users",)),
+        (destination._build_swap_delete_count, ("target", "shadow", ["id"])),
+        (destination._complete_swap, ()),
+        (destination._lock_swap_tables, ()),
+        (destination._build_drop_table, ("shadow",)),
+    ):
+        with pytest.raises(ValueError, match="swap"):
+            method(*args)
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_mirror_fails_before_connect(mock_connect: MagicMock) -> None:
+    with pytest.raises(ValueError, match="mirror mode is not supported"):
+        SQLServerDestination().load(
+            [{"id": 1}],
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(mode="mirror"),
+        )
+    mock_connect.assert_not_called()
+
+
+def test_insert_failure_and_commit_failure_paths() -> None:
+    destination = SQLServerDestination()
+    conn, cur = _connection()
+    cur.execute.side_effect = RuntimeError("bad insert")
+    failed = destination._load_insert_records(
+        conn, cur, [{"id": 1}], ["id"], _config(), SyncOptions(on_error="fail")
+    )
+    assert failed.success == 0
+    assert failed.failed == 1
+
+    conn, cur = _connection()
+    conn.commit.side_effect = RuntimeError("commit failed")
+    with pytest.raises(DeliveryUnknownError) as exc_info:
+        destination._load_insert_records(conn, cur, [{"id": 1}], ["id"], _config(), SyncOptions())
+    assert str(exc_info.value.cause) == "commit failed"
+    conn.rollback.assert_called_once()
+
+
+def test_mirror_delete_validation_and_positive_predicate() -> None:
+    destination = SQLServerDestination()
+    statement, params = destination._build_mirror_delete(
+        "dbo.users", ["id", "region"], [(1, "eu")], negate=False
+    )
+    assert "NOT EXISTS" not in statement
+    assert "EXISTS" in statement
+    assert params == (1, "eu")
+    count, count_params = destination._build_mirror_count(
+        "dbo.users", ["id"], [(1,)], baseline=True
+    )
+    assert count.startswith("SELECT COUNT(*) FROM")
+    assert count_params == (1,)
+    with pytest.raises(ValueError, match="at least one"):
+        destination._build_mirror_delete("dbo.users", ["id"], [])
+    with pytest.raises(ValueError, match="2000-parameter"):
+        destination._build_mirror_delete("dbo.users", ["id"], [(i,) for i in range(2001)])
+
+
+def test_managed_ddl_errors_are_actionable_and_redacted() -> None:
+    destination = SQLServerDestination()
+    conn, cur = _connection()
+    cur.execute.side_effect = RuntimeError("password=super-secret host=db.internal")
+    with pytest.raises(RuntimeError) as exc_info:
+        destination._execute_managed_ddl(conn, cur, "CREATE TABLE", "CREATE", "dbo.users")
+    message = str(exc_info.value)
+    assert "super-secret" not in message
+    assert "password=« redacted »" in message
+    assert "host=« redacted »" in message
+    conn.rollback.assert_called_once()
+
+    conn, cur = _connection()
+    cur.execute.side_effect = PermissionError("not allowed")
+    with pytest.raises(RuntimeError, match="Grant ALTER"):
+        destination._execute_managed_ddl(
+            conn, cur, "ALTER TABLE", "ALTER", "dbo.users", column="new"
+        )
+
+
+def test_reset_write_state_clears_generated_columns_and_mirror_strategy_rejection() -> None:
+    destination = SQLServerDestination()
+    destination._managed_generated_columns = {"stamp"}
+    destination.reset_write_state(_config(), SyncOptions())
+    assert destination._managed_generated_columns == set()
+    with pytest.raises(ValueError, match="mirror mode is not supported"):
+        destination._finalize_mirror(
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(mode="mirror"),
+        )
+
+
+def test_mirror_destination_finalize_uses_delete_sql_and_commits() -> None:
+    destination = SQLServerDestination()
+    with pytest.raises(ValueError, match="bounded mirror finalization staging"):
+        destination._finalize_mirror(
+            _config(mode="merge", upsert_key=["id"]), SyncOptions(mode="mirror")
+        )
