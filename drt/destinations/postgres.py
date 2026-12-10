@@ -301,6 +301,9 @@ class PostgresDestination(BaseSqlDestination):
         def configure_timeout(_conn: Any, cur: Any, timeout: float) -> None:
             cur.execute("SET LOCAL statement_timeout = %s", (int(timeout * 1000),))
 
+        def cancel(conn: Any) -> None:
+            conn.cancel()
+
         return dbapi_hook_executor(
             statements,
             context,
@@ -308,6 +311,7 @@ class PostgresDestination(BaseSqlDestination):
             connect=lambda: self._connect(config),
             cursor=lambda conn: conn.cursor(),
             configure_timeout=configure_timeout,
+            cancel=cancel,
         )
 
     def _load_replace(
