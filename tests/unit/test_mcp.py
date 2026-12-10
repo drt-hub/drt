@@ -606,7 +606,9 @@ async def test_run_test_severity_warn_exception_does_not_flip_status(
     test_entry = result["results"][0]["tests"][0]
     assert test_entry["passed"] is False
     assert test_entry["severity"] == "warn"
-    assert "connection refused" in test_entry["error"]
+    assert "error" not in test_entry
+    assert test_entry["error_category"] == "unknown"
+    assert "connection refused" not in str(test_entry)
     assert result["status"] == "passed"
 
 
@@ -947,7 +949,9 @@ async def test_run_test_unit_lookups_reported_as_failure(tmp_path: Path) -> None
     assert result["status"] == "failed"
     test_entry = result["results"][0]["tests"][0]
     assert test_entry["passed"] is False
-    assert "lookups" in test_entry["error"]
+    assert "error" not in test_entry
+    assert test_entry["error_category"] == "unknown"
+    assert "lookups" not in str(test_entry)
 
 
 @pytest.mark.asyncio
@@ -2255,7 +2259,9 @@ async def test_test_profile_connection_error(server: FastMCP, monkeypatch: Any) 
     result = await call(server, "drt_test_profile", name="prod")
     assert result["ok"] is False
     assert result["type"] == "postgres"
-    assert "connection refused" in result["error"]
+    assert result["error"] == "connection test failed"
+    assert result["error_category"] == "network"
+    assert "connection refused" not in str(result)
 
 
 @pytest.mark.asyncio

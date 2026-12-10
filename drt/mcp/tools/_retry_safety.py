@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import re
-from typing import Any
+from typing import Any, cast
 
 from drt.state.dlq import is_delivery_unknown_message
 
@@ -83,71 +83,62 @@ def safe_record(value: Any) -> Any:
         return _VALUE_PLACEHOLDER
     if isinstance(value, dict):
         return {str(key): safe_record(item) for key, item in value.items()}
-    if isinstance(value, list):
+    if isinstance(value, (list, tuple)):
         return [safe_record(item) for item in value]
     return value
 
 
-_SAFE_STATUS_VALUES = frozenset(
-    {
-        "auth",
-        "available",
-        "created",
-        "delivery_unknown",
-        "deleted",
-        "dry_run",
-        "env",
-        "error",
-        "failed",
-        "incremental",
-        "invalid",
-        "mirror",
-        "network",
-        "no_syncs",
-        "no_tests",
-        "not set",
-        "passed",
-        "partial",
-        "pending",
-        "project",
-        "rate_limit",
-        "replace",
-        "row_error",
-        "runtime",
-        "set",
-        "skipped",
-        "success",
-        "unchanged",
-        "unknown",
-        "unparseable",
-        "unavailable",
-        "updated",
-        "validation",
-        "warn",
-        "warning",
-    }
-)
+_RUNTIME_FIELDS = frozenset({"detail", "message", "record_preview", "traceback"})
+_RUNTIME_RECORD_FIELDS = frozenset({"preview", "record", "records"})
+_RUNTIME_ERROR_FIELDS = frozenset({"errors"})
 
 
 def safe_mcp_output(value: Any) -> Any:
-    """Apply the shared MCP output boundary to every tool response.
+    """Remove free-text runtime fields without rewriting ordinary strings.
 
-    The boundary is deliberately based on value shape rather than field names:
-    only primitive numbers, booleans, nulls, and a fixed set of status/category
-    words can leave it unchanged. Every other string is replaced, including
-    strings nested in records and lists.
+    This is intentionally a narrow projection for callers handling an
+    untrusted runtime payload. It is not a blanket string sanitizer: names,
+    descriptions, models, paths, schema text, and config-authored validation
+    messages must remain readable to MCP clients. ``error`` is likewise left
+    alone because several tools use it for authored validation diagnostics;
+    tool-specific exception paths use :func:`error_summary` instead.
     """
-    if isinstance(value, str):
-        return value if value in _SAFE_STATUS_VALUES else _VALUE_PLACEHOLDER
     if isinstance(value, dict):
-        return {key: safe_mcp_output(item) for key, item in value.items()}
+        result: dict[Any, Any] = {}
+        for key, item in value.items():
+            field = str(key).casefold()
+            if field in _RUNTIME_FIELDS:
+                continue
+            if field in _RUNTIME_RECORD_FIELDS:
+                result[key] = safe_record(item)
+                continue
+            if field in _RUNTIME_ERROR_FIELDS and _contains_text(item):
+                continue
+            if field == "error" and isinstance(item, str):
+                # Validation errors authored by drt remain readable; only
+                # credential-like substrings are removed here. Exception
+                # paths in the tools themselves use ``error_summary`` and do
+                # not pass their exception text to this projection.
+                result[key] = safe_error_text(item)
+                continue
+            result[key] = safe_mcp_output(item)
+        return result
     if isinstance(value, list):
         return [safe_mcp_output(item) for item in value]
     if isinstance(value, tuple):
         return [safe_mcp_output(item) for item in value]
-    if value is None or isinstance(value, (bool, int)):
-        return value
-    return _VALUE_PLACEHOLDER
+    return value
+
+
+def _contains_text(value: Any) -> bool:
+    """Whether a runtime field contains text at any nesting level."""
+    if isinstance(value, str):
+        return True
+    if isinstance(value, dict):
+        return any(_contains_text(item) for item in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_contains_text(item) for item in value)
+    return False
 
 
 def safe_history_entry(entry: Any) -> dict[str, Any]:
@@ -157,8 +148,9 @@ def safe_history_entry(entry: Any) -> dict[str, Any]:
     That text is not part of the MCP contract, even when it is already stored
     on a typed ``HistoryEntry``.
     """
-    data = dict(entry.to_json_dict())
-    errors = data.pop("errors", [])
+    raw = dict(entry.to_json_dict())
+    errors = raw.pop("errors", [])
+    data = cast(dict[str, Any], safe_mcp_output(raw))
     data.update(error_summary(None, len(errors)))
     return data
 

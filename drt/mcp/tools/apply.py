@@ -30,6 +30,26 @@ _RESULT_KEYS = (
 )
 
 
+def _safe_refusal_message(error: BaseException) -> str:
+    """Return a fixed refusal label without reflecting exception text.
+
+    ``ApplyRefused`` messages are useful to a CLI operator, but some refusal
+    paths include plan or connector data. Preserve the small set of stable
+    control-flow labels that MCP callers rely on and omit everything else.
+    """
+    message = str(error).casefold()
+    for needle, label in (
+        ("change guards tripped", "Change guards tripped."),
+        ("no longer matches", "Plan no longer matches the current data."),
+        ("already applied", "Plan already applied."),
+        ("modified", "Plan was modified after it was fetched."),
+        ("not the requested", "The stored plan is not the requested plan."),
+    ):
+        if needle in message:
+            return label
+    return "Apply was refused."
+
+
 def apply(
     ctx: McpContext,
     plan_id: str,
@@ -59,7 +79,7 @@ def apply(
     except ValueError as e:
         return {
             "applied": False,
-            "error": f"max_age: {safe_error_text(e)}",
+            "error": "max_age is invalid.",
             **error_summary(e),
         }
 
@@ -96,7 +116,7 @@ def apply(
         return {
             "applied": False,
             "plan_id": plan_id,
-            "error": safe_error_text(e),
+            "error": _safe_refusal_message(e),
             **error_summary(e),
             "data_notice": DATA_NOTICE,
         }
@@ -127,6 +147,9 @@ def _result(entry: dict[str, Any], plan_key: bytes) -> dict[str, Any]:
     """The run's outcome, with connector error text treated as untrusted data."""
     shown = {k: entry[k] for k in _RESULT_KEYS if k in entry}
     if isinstance(shown.get("error"), str):
-        shown["error"] = safe_error_text(shown["error"])
+        # ``entry`` is the CLI-facing run artifact and its error is commonly
+        # a destination response. Keep the result metadata, but never copy
+        # that runtime text into an MCP response.
+        shown.pop("error")
         shown.update(error_summary(None))
     return shown

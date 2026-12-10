@@ -127,27 +127,36 @@ def test_shared_mcp_safety_projection_drops_secret_like_text(tool_field: str, pr
     assert secret not in str(output), tool_field
 
 
-def test_mcp_output_allows_only_safe_value_shapes_recursively() -> None:
-    secret = "sk_live_nested_model_secret"
+def test_mcp_output_preserves_authored_text_and_projects_runtime_fields() -> None:
+    record_value = "record-value"
 
     output = safe_mcp_output(
         {
             "status": "success",
+            "name": "customers",
+            "error": "validation failed for customers",
             "nested": {
-                "model_text": secret,
-                "message": ["arbitrary model text", 7, True, None, "failed"],
+                "model_text": "SELECT * FROM customers",
+                "message": "destination response",
+                "detail": "connector detail",
+                "record": {"email": record_value},
+                "records": [{"email": record_value}],
+                "errors": ["row failed"],
             },
         }
     )
 
     assert output == {
         "status": "success",
+        "name": "customers",
+        "error": "validation failed for customers",
         "nested": {
-            "model_text": "value omitted",
-            "message": ["value omitted", 7, True, None, "failed"],
+            "model_text": "SELECT * FROM customers",
+            "record": {"email": "value omitted"},
+            "records": [{"email": "value omitted"}],
         },
     }
-    assert secret not in str(output)
+    assert record_value not in str(output)
 
 
 def test_get_status_uses_dlq_count_capability_without_reading_records(

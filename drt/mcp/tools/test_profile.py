@@ -10,7 +10,7 @@ from __future__ import annotations
 from pathlib import Path
 from typing import Any
 
-from drt.mcp.tools._retry_safety import error_summary, safe_error_text
+from drt.mcp.tools._retry_safety import error_summary
 
 
 def test_profile(name: str, project_dir: Path | None = None) -> dict[str, Any]:
@@ -20,7 +20,7 @@ def test_profile(name: str, project_dir: Path | None = None) -> dict[str, Any]:
     try:
         profile = resolve_profile_paths(load_profile(name), project_dir)
     except (FileNotFoundError, KeyError, ValueError) as e:
-        return {"name": name, "ok": False, "error": safe_error_text(e), **error_summary(e)}
+        return {"name": name, "ok": False, "error": "profile is unavailable", **error_summary(e)}
 
     try:
         source = get_source(profile)
@@ -30,7 +30,7 @@ def test_profile(name: str, project_dir: Path | None = None) -> dict[str, Any]:
             "name": name,
             "type": profile.type,
             "ok": False,
-            "error": safe_error_text(e),
+            "error": "connection test failed",
             **error_summary(e),
         }
 

@@ -45,7 +45,7 @@ def retry(
         )
     except Exception as exc:
         result = error_summary(exc)
-    if result.get("status") == "failed":
+    if isinstance(result.get("error"), str):
         # The staged retry path includes the destination's exception text in
         # its CLI-facing summary. MCP responses expose only stable categories
         # and counts; destination details must not cross this boundary.
