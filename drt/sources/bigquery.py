@@ -20,7 +20,9 @@ from drt.config.credentials import BigQueryProfile, ProfileConfigLike
 from drt.config.models import RetryConfig
 from drt.config.query_tags import normalize_bigquery_label
 from drt.destinations.retry import with_retry
-from drt.sources.base import SnapshotDiffResult
+from drt.sources.base import (
+    SnapshotDiffResult,
+)
 
 _SNAPSHOT_TOKEN_LABEL = "drt_snapshot_run"
 _PROJECT_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
@@ -130,22 +132,27 @@ class BigQuerySource:
             yield dict(row)
 
     def _job_config(self, query_tags: dict[str, str] | None) -> Any:
-        """``QueryJobConfig(labels=...)``, or ``None`` when tagging is off.
+        """Build ``QueryJobConfig`` for query labels.
 
         BigQuery labels are queryable key-value pairs, not free text — both
         key and value are lowercase ``[a-z0-9_-]``, <=63 chars
-        (:func:`normalize_bigquery_label`). ``client.query(query,
-        job_config=None)`` behaves identically to omitting ``job_config``,
-        so ``None`` here is not a special case downstream.
+        (:func:`normalize_bigquery_label`). With no labels,
+        ``None`` behaves identically to omitting ``job_config`` downstream.
         """
         if not query_tags:
             return None
         from google.cloud import bigquery
 
-        labels = {
-            normalize_bigquery_label(k): normalize_bigquery_label(v) for k, v in query_tags.items()
-        }
-        return bigquery.QueryJobConfig(labels=labels)
+        labels = (
+            {
+                normalize_bigquery_label(k): normalize_bigquery_label(v)
+                for k, v in query_tags.items()
+            }
+            if query_tags
+            else {}
+        )
+        job_config = bigquery.QueryJobConfig(labels=labels)
+        return job_config
 
     def test_connection(self, config: ProfileConfigLike) -> bool:
         """Return True if BigQuery is reachable with the given profile."""

@@ -43,6 +43,7 @@ def run_sync(
     from drt.config.parser import format_validation_error
     from drt.config.parser import project_vars as resolve_project_vars
     from drt.engine.observer import CompositeObserver, DlqObserver, StatePersistingObserver
+    from drt.engine.sync import ensure_sync_hooks_allowed
     from drt.engine.sync import run_sync as engine_run_sync
     from drt.state.factory import build_state_bundle
 
@@ -140,6 +141,17 @@ def run_sync(
     from drt.config.hooks import ensure_hook_configuration
 
     try:
+        ensure_sync_hooks_allowed(
+            sync,
+            allow_hooks=False,
+            entry_point="MCP run_sync",
+            project=project,
+            source_type=getattr(profile, "type", ""),
+            full_refresh=full_refresh,
+        )
+    except ValueError as exc:
+        return {"error": str(exc)}
+    try:
         ensure_hook_configuration(project, [sync], source_type=getattr(profile, "type", ""))
     except ValueError as exc:
         return {"error": str(exc)}
@@ -148,7 +160,6 @@ def run_sync(
     bundle = build_state_bundle(project, ctx.project_dir)
     state_mgr = bundle.state
     watermark_storage = get_watermark_storage(sync, ctx.project_dir)
-
     if full_refresh and not dry_run:
         # Clear both watermark sources, mirroring `drt run --full-refresh`.
         # engine/sync.py reads watermark_storage first and the state manager's
@@ -191,12 +202,15 @@ def run_sync(
             diff_limit=diff_limit,
             extract_limit=limit,
             vars=resolved_vars,
+            project_vars=project.vars,
+            project=project,
             idempotency_ledger=bundle.ledger,
             audit_trail=bundle.audit_trail,
             audit_fields=project.state.audit_trail.fields,
             audit_retain_days=project.state.audit_trail.retain_days or 30,
             force_guards=force_guards,
             full_refresh=full_refresh,
+            hook_entry_point="MCP run_sync",
             allow_backfill_execution=True,
             backfill_start=backfill_start,
             backfill_end=backfill_end,

@@ -657,6 +657,7 @@ def apply_plan(
         vars=ctx_plan.project_vars,
         query_tagging=project.query_tagging,
         run_id=run_id,
+        hook_entry_point="drt apply",
         # Verification already re-diffed these exact rows against the live
         # destination. Ledger filtering would make delivery disagree with the
         # verified plan and could turn a required write into a silent skip.
@@ -672,6 +673,7 @@ def apply_plan(
         approved_by=approved_by or None,
         exact=True if exact else None,
         project_dir=project_dir,
+        project=project,
     )
     try:
         _name, entry, had_error = _run_one(replay_sync, ctx, ctx_plan.profile)

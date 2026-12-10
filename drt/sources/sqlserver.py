@@ -21,6 +21,8 @@ from typing import Any
 from drt.config.credentials import ProfileConfigLike, SQLServerProfile, resolve_env
 from drt.config.models import RetryConfig
 from drt.destinations.retry import with_retry
+from drt.sources.base import HookExecutionStatement, HookStatementOutcome
+from drt.sources.hooks import dbapi_hook_executor
 
 
 class SQLServerSource:
@@ -142,6 +144,37 @@ class SQLServerSource:
         finally:
             if conn:
                 conn.close()
+
+    def execute_hook(
+        self,
+        statements: list[HookExecutionStatement],
+        profile: ProfileConfigLike,
+        context: dict[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        assert isinstance(profile, SQLServerProfile)
+
+        def configure_timeout(_conn: Any, cur: Any, timeout: float) -> None:
+            # pymssql has no supported per-connection timeout attribute.  Use
+            # SQL Server's integer-millisecond lock timeout and let the shared
+            # watchdog close the connection for non-lock waits as well.
+            cur.execute(f"SET LOCK_TIMEOUT {int(timeout * 1000)}")
+
+        def cancel(conn: Any) -> None:
+            # pymssql exposes neither cursor.cancel() nor a mutable connection
+            # timeout.  Closing the active connection is the supported escape
+            # hatch when the watchdog fires.
+            conn.close()
+
+        return dbapi_hook_executor(
+            statements,
+            context,
+            query_tags,
+            connect=lambda: self._connect(profile),
+            cursor=lambda conn: conn.cursor(),
+            configure_timeout=configure_timeout,
+            cancel=cancel,
+        )
 
     def _connect(self, config: SQLServerProfile) -> Any:
         password = resolve_env(config.password, config.password_env) or ""
