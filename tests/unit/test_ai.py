@@ -236,7 +236,7 @@ def test_ai_preflight_reextracts_generator_for_dry_run_results(tmp_path: Path) -
     assert client.generated == 0
 
 
-def test_ai_dry_run_output_documents_second_extraction_and_execution_guards(
+def test_ai_dry_run_output_documents_snapshot_limit_and_execution_guards(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     print_dry_run_summary(
@@ -247,8 +247,8 @@ def test_ai_dry_run_output_documents_second_extraction_and_execution_guards(
         ai_input_tokens_estimate=1,
     )
 
-    output = capsys.readouterr().out
-    assert "second source extraction" in output
+    output = " ".join(capsys.readouterr().out.split())
+    assert "guard pass and dry-run output may see different source snapshots" in output
     assert "guards are enforced again at execution" in output
 
 
