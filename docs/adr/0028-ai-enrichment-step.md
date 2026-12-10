@@ -1,6 +1,6 @@
 # ADR 0028 — AI enrichment step (`ai:` block)
 
-- **Status:** Proposed
+- **Status:** Proposed (amendment of 2026-12-10 below: experimental `claude_code` provider, also proposed)
 - **Issue:** [#1406](https://github.com/drt-hub/drt/issues/1406)
 - **Relates to:** [ADR 0007](0007-protocol-stability-policy.md) (frozen
   Protocols), [ADR 0023](0023-non-idempotent-create-retries.md) (retry safety),
@@ -229,3 +229,84 @@ model ID and schema behavior it actually verifies.
 3. Which state backends can provide atomic sidecar compare-and-swap semantics?
    Recommendation: start with local, GCS/S3 and already-supported warehouse
    state implementations that can prove it; reject `skip_unchanged` elsewhere.
+
+## Amendment (2026-12-10) — experimental `claude_code` provider
+
+- **Status:** Proposed amendment
+- **Decision owner/date:** The repository owner decided on 2026-12-10 that
+  company use requires this opt-in provider. This amendment supersedes the
+  Phase 1 non-goal that `claude_code` was not planned until an owner decision;
+  it does not rewrite or expand the `anthropic` provider.
+- **Provider/config:** Add `provider: claude_code` under `sync.ai`. It requires
+  `enabled: true`, `acknowledge_experimental: true`, and `binary` (the
+  installed `claude` executable or an explicit path). `model`, `effort`,
+  `max_budget_usd`, and `timeout` are optional. Selection is explicit; emit one
+  startup warning per run, never one per row. `enabled: false` and
+  `DRT_DISABLE_CLAUDE_CODE_PROVIDER` are kill switches, with either one
+  disabling the provider.
+
+  ```yaml
+  sync:
+    ai:
+      provider: claude_code
+      enabled: true
+      acknowledge_experimental: true
+      binary: /usr/local/bin/claude
+      model: claude-sonnet
+      effort: low
+      max_budget_usd: 0.05
+      timeout: 120s
+  ```
+
+- **Compliance boundary:** drt executes only the unmodified `claude` binary the
+  user installed and signed in to. drt never reads, stores, forwards, or asks
+  for Claude credentials or session tokens, never offers a login flow, and
+  passes no credential value in its config, arguments, logs, or outputs. The
+  child may use whatever authentication it is configured for: API key,
+  Bedrock/Vertex/Foundry environment, or the user's own Claude sign-in. The
+  [Anthropic legal/compliance page](https://code.claude.com/docs/en/legal-and-compliance)
+  says “OAuth authentication is intended exclusively for purchasers of Claude
+  Free, Pro, Max, Ultra, Team, and Enterprise subscription plans” and that
+  developers building products with the Agent SDK should use API-key
+  authentication. It also says developers may not “collect, store, or
+  intermediate Claude.ai credentials or session tokens.”
+
+  Shared or unattended automation must use `provider: anthropic` or an API-key
+  / cloud-provider setup. Advertised subscription limits assume ordinary,
+  individual use; drt makes no claim about what any plan permits and points
+  operators to Anthropic's applicable [Terms](https://www.anthropic.com/legal/consumer-terms)
+  and Usage Policy. A user's own sign-in to the unmodified binary remains the
+  user's responsibility and agreement with Anthropic.
+
+- **Isolation and invocation:** Create an empty temporary working directory;
+  never run in the project or source checkout. Start one process per row, with
+  an implementation-wide concurrency bound of one, no batch mode, and no
+  prompt-caching control. drt enables no tools by default; do not pass
+  `--allowedTools`; use
+  `--permission-mode dontAsk` and `--permission-prompts none`. `--bare` cannot
+  be used with a subscription login, so the subscription path has a residual
+  risk from non-bare user-level hooks/MCP discovery. Mitigate with the empty
+  cwd and documented empty `--settings '{}'` and `--mcp-config '{}'` flags;
+  document that this does not make non-bare execution a security boundary.
+  The [headless docs](https://code.claude.com/docs/en/headless) say
+  “--bare will become the default for -p in a future release”; this future
+  change must be reviewed before relying on it.
+
+- **Input/output and cost:** Invoke `claude -p` with
+  `--output-format json --json-schema <schema>`, and accept only
+  `structured_output` matching the configured schema. `model`, `effort`, and
+  `max_budget_usd` are passed only when set. Record `total_cost_usd` as a
+  client-side estimate, never as a billing fact: the docs say these figures
+  “are client-side estimates” and can differ from the bill. Respect the
+  documented 10MB stdin cap (“Piped stdin is capped at 10MB”) and timeout /
+  background-work ceiling. Never put prompts, model output, or credential
+  material in logs, DLQ entries, or `run_results.json`.
+
+- **Retries and tests:** A launch failure before input is sent may be
+  classified as pre-send retryable; any process that exits after input begins
+  is delivery-unknown and is never auto-replayed, exactly as ADR 0023 requires.
+  CI uses a fake `claude` binary script to assert argv, empty cwd, stdin,
+  structured-output parsing, warning/kill-switch behavior, and redaction. CI
+  uses no real Claude binary, credentials, subscription login, or live calls.
+  Non-bare behavior, including future changes to discovery or defaults, is a
+  standing compatibility risk and requires re-verification before release.
