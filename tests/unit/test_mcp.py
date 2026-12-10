@@ -1192,7 +1192,7 @@ async def test_run_sync_failure_preserves_partial_progress_without_row_content(
         _source: Any,
         _destination: Any,
         _profile: Any,
-        project: Path,
+        project_dir: Path,
         *args: Any,
         **kwargs: Any,
     ) -> SyncResult:
@@ -1201,7 +1201,7 @@ async def test_run_sync_failure_preserves_partial_progress_without_row_content(
             PartialSource(),
             PartialDestination(),
             BigQueryProfile(type="bigquery", project="project", dataset="dataset"),
-            project,
+            project_dir,
             *args,
             **kwargs,
         )
@@ -2624,6 +2624,48 @@ async def test_run_sync_full_refresh_real_run_clears_watermark(
     await call(srv, "drt_run_sync", sync_name="notify", dry_run=False, full_refresh=True)
 
     storage.delete.assert_called_once_with("notify")
+
+
+@pytest.mark.asyncio
+async def test_run_sync_source_hook_rejects_full_refresh_before_state_change(
+    project_dir: Path, monkeypatch: Any
+) -> None:
+    from unittest.mock import MagicMock
+
+    from drt.config.credentials import DuckDBProfile
+    from drt.state.manager import StateManager, SyncState
+
+    (project_dir / "syncs" / "notify.yml").write_text(
+        "name: notify\n"
+        "model: SELECT 1 AS id\n"
+        "destination: {type: rest_api, url: https://example.com/hook}\n"
+        "sync:\n"
+        "  mode: incremental\n"
+        "  cursor_field: id\n"
+        "  hooks:\n"
+        "    pre_extract:\n"
+        "      - sql: SELECT 1\n"
+    )
+    state = StateManager(project_dir)
+    state.save_sync(
+        SyncState("notify", "2026-01-01T00:00:00Z", 1, "success", last_cursor_value="30")
+    )
+    storage = MagicMock()
+    monkeypatch.setattr(
+        "drt.config.credentials.load_profile",
+        lambda _name: DuckDBProfile(type="duckdb", database=":memory:"),
+    )
+    monkeypatch.setattr("drt.cli._helpers.get_watermark_storage", lambda *_a, **_k: storage)
+
+    result = await call(
+        create_server(project_dir), "drt_run_sync", sync_name="notify", full_refresh=True
+    )
+
+    assert "--full-refresh is not allowed" in result["error"]
+    assert "source hooks are configured" in result["error"]
+    storage.delete.assert_not_called()
+    restored = state.get_last_sync("notify")
+    assert restored is not None and restored.last_cursor_value == "30"
 
 
 @pytest.mark.asyncio

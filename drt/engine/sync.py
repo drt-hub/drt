@@ -20,8 +20,13 @@ from typing import Any, Literal
 from drt._identifiers import new_run_id as new_correlation_id
 from drt.config.base import QueryTaggingConfig
 from drt.config.duration import parse_duration
-from drt.config.hooks import ensure_sync_hook_capabilities
-from drt.config.models import LookupConfig, SyncConfig
+from drt.config.hooks import (
+    BIGQUERY_SOURCE_HOOKS_UNSUPPORTED,
+    HookPhase,
+    ensure_sync_hook_capabilities,
+    render_hook_sql,
+)
+from drt.config.models import LookupConfig, ProjectConfig, SyncConfig
 from drt.config.profiles import ProfileConfigLike
 from drt.config.query_tags import build_query_tags, new_run_id, render_comment_header
 from drt.destinations.base import (
@@ -81,10 +86,14 @@ from drt.engine.resolver import (
 )
 from drt.observability import build_status, get_tracer
 from drt.sources.base import (
+    HookExecutionStatement,
+    HookStatementOutcome,
     IncrementalSource,
     SnapshotDiffSource,
     Source,
     SourceColumnMetadata,
+    SqlHookExecutionError,
+    is_sql_hook_capable,
     is_window_capable,
 )
 from drt.state.audit_trail import AuditEntry, ComplianceAuditTrail, json_safe_audit_value
@@ -119,6 +128,41 @@ _BACKFILL_FAILURE_SUMMARY_FIELDS = (
     "final_checkpoint",
     "ledger_bypassed",
 )
+
+
+def ensure_sync_hooks_allowed(
+    sync: SyncConfig,
+    *,
+    allow_hooks: bool,
+    entry_point: str,
+    project: ProjectConfig | None = None,
+    source_type: str | None = None,
+    full_refresh: bool = False,
+) -> None:
+    """Fail closed for hook phases this release does not execute."""
+    has_project_hooks = project is not None and bool(project.on_run_start or project.on_run_end)
+    has_pre_extract_hook = bool(sync.sync.hooks is not None and sync.sync.hooks.pre_extract)
+    if source_type == "bigquery" and (has_project_hooks or sync.sync.hooks is not None):
+        raise ValueError(BIGQUERY_SOURCE_HOOKS_UNSUPPORTED)
+    if full_refresh and (has_project_hooks or has_pre_extract_hook):
+        raise ValueError(
+            f"--full-refresh is not allowed for sync {sync.name!r} when source hooks "
+            "are configured; use `drt run` without `--full-refresh`; reset the "
+            "watermark explicitly first if you need to."
+        )
+    if project is not None:
+        for phase, statements in (
+            ("on_run_start", project.on_run_start),
+            ("on_run_end", project.on_run_end),
+        ):
+            if statements:
+                raise ValueError(f"{phase} hooks are not executed yet.")
+    if sync.sync.hooks is not None and sync.sync.hooks.post_load:
+        raise ValueError("sync.hooks.post_load is not executed yet.")
+    if sync.sync.hooks is not None and not allow_hooks:
+        raise ValueError(f"sync.hooks are not supported through {entry_point} yet (ADR 0022 PR 4)")
+
+
 _BACKFILL_FAILURE_WINDOW_FIELDS = (
     "index",
     "low",
@@ -490,6 +534,7 @@ def run_sync(
     observer: SyncObserver | None = None,
     extract_limit: int | None = None,
     vars: dict[str, Any] | None = None,
+    project_vars: dict[str, Any] | None = None,
     query_tagging: QueryTaggingConfig | None = None,
     run_id: str | None = None,
     idempotency_ledger: IdempotencyLedger | None = None,
@@ -505,6 +550,9 @@ def run_sync(
     exact: bool | None = None,
     full_refresh: bool = False,
     *,
+    allow_hooks: bool = False,
+    hook_entry_point: str = "library",
+    project: ProjectConfig | None = None,
     allow_backfill_execution: bool = False,
     backfill_start: str | int | None = None,
     backfill_end: str | int | None = None,
@@ -580,6 +628,11 @@ def run_sync(
             ``force_guards`` so a larger late change still refuses.
         exact: ``True`` only for an exact-replay apply; copied to history as
             additive lineage metadata. Ordinary runs leave it unset.
+        allow_hooks: Explicit caller opt-in for source hook execution. Only the
+            normal ``drt run`` write path sets this in ADR 0022 PR 2; library
+            and every other entry point fail closed when hooks are configured.
+        hook_entry_point: Content-free name used in the fail-closed diagnostic
+            for callers that do not yet support hooks.
         allow_backfill_execution: Explicit caller opt-in for slice-3 windowed
             execution. Only ``drt run`` and MCP ``drt_run_sync`` set this;
             every library/orchestrator/preview caller fails closed by default.
@@ -594,11 +647,26 @@ def run_sync(
         Aggregated SyncResult across all batches, with ``run_id`` and
         ``sync_run_id`` stamped on it.
     """
+    source_type = getattr(profile, "type", None)
+    ensure_sync_hooks_allowed(
+        sync,
+        allow_hooks=allow_hooks,
+        entry_point=hook_entry_point,
+        project=project,
+        source_type=source_type,
+        full_refresh=full_refresh,
+    )
+    backfill = sync.sync.backfill
+    if backfill is not None and sync.sync.hooks is not None:
+        raise ValueError(
+            "sync.backfill cannot be combined with sync.hooks in hook v1; "
+            "both features require incompatible checkpoint ordering."
+        )
     if sync.sync.hooks is not None:
-        ensure_sync_hook_capabilities(sync, source_type=profile.type)
+        assert source_type is not None
+        ensure_sync_hook_capabilities(sync, source_type=source_type)
     if observer is None:
         observer = NullObserver()
-    backfill = sync.sync.backfill
     if backfill is None and (backfill_start is not None or backfill_end is not None):
         raise ValueError(
             "--backfill-start/--backfill-end are only valid for a sync with sync.backfill."
@@ -666,6 +734,10 @@ def run_sync(
                 "sync.backfill block, or run `drt state reset <sync>` and deliberately restart."
             )
     sync_run_id = new_correlation_id()
+    if run_id is None and sync.sync.hooks is not None and sync.sync.hooks.pre_extract:
+        # Hook-bearing direct library calls still need one stable invocation id
+        # for every rendered statement and its warehouse query tags.
+        run_id = new_correlation_id()
     started_at = datetime.now(timezone.utc).isoformat()
     t0 = time.perf_counter()
     total_result = SyncResult()
@@ -765,6 +837,7 @@ def run_sync(
                     tracer=tracer,
                     extract_limit=extract_limit,
                     vars=vars,
+                    project_vars=project_vars,
                     query_tagging=query_tagging,
                     idempotency_ledger=None if exact else idempotency_ledger,
                     audit_trail=audit_trail,
@@ -977,6 +1050,7 @@ def _accumulate_result(total: SyncResult, window: SyncResult) -> None:
     total.skipped_duplicate += window.skipped_duplicate
     total.kept_values += window.kept_values
     total.errors.extend(window.errors)
+    total.hook_outcomes.extend(window.hook_outcomes)
     total.row_errors.extend(window.row_errors)
     total.ddl.extend(window.ddl)
     total.interrupted = total.interrupted or window.interrupted
@@ -1149,6 +1223,7 @@ def _run_backfill_body(
     tracer: Any,
     extract_limit: int | None = None,
     vars: dict[str, Any] | None = None,
+    project_vars: dict[str, Any] | None = None,
     query_tagging: QueryTaggingConfig | None = None,
     idempotency_ledger: IdempotencyLedger | None = None,
     audit_trail: ComplianceAuditTrail | None = None,
@@ -1265,6 +1340,18 @@ def _run_backfill_body(
     total_result.watermark_lag = watermark_lag
 
     if dry_run:
+        _run_pre_extract_hook(
+            sync=sync,
+            source=source,
+            profile=profile,
+            query_tags=None,
+            project_vars=project_vars,
+            dry_run=True,
+            exact=False,
+            skipped=True,
+            result=total_result,
+            observer=observer,
+        )
         for index, bounds in enumerate(windows):
             low, high = bounds
             window_result = SyncResult(
@@ -1352,6 +1439,7 @@ def _run_backfill_body(
                     observer=observer,
                     tracer=tracer,
                     vars=vars,
+                    project_vars=project_vars,
                     query_tagging=query_tagging,
                     idempotency_ledger=idempotency_ledger,
                     audit_trail=audit_trail,
@@ -1457,6 +1545,129 @@ def _run_backfill_body(
     return total_result
 
 
+def _record_hook_outcome(
+    result: SyncResult,
+    observer: SyncObserver,
+    sync_name: str,
+    outcome: HookStatementOutcome,
+) -> None:
+    result.hook_outcomes.append(
+        {"phase": outcome.phase, "index": outcome.index, "status": outcome.status}
+    )
+    hook_event = getattr(observer, "on_hook_outcome", None)
+    if callable(hook_event):
+        try:
+            hook_event(sync_name, outcome.phase, outcome.index, outcome.status)
+        except Exception as exc:  # noqa: BLE001 — additive event is fire-and-forget
+            observer.on_warning(sync_name, f"Hook observer failure: {type(exc).__name__}.")
+
+
+def _run_pre_extract_hook(
+    *,
+    sync: SyncConfig,
+    source: Source,
+    profile: ProfileConfigLike,
+    query_tags: dict[str, str] | None,
+    project_vars: dict[str, Any] | None,
+    dry_run: bool,
+    exact: bool,
+    skipped: bool,
+    result: SyncResult,
+    observer: SyncObserver,
+) -> None:
+    statements = sync.sync.hooks.pre_extract if sync.sync.hooks is not None else None
+    if not statements:
+        return
+
+    phase: HookPhase = "pre_extract"
+    if dry_run or exact or skipped:
+        for index in range(1, len(statements) + 1):
+            _record_hook_outcome(
+                result,
+                observer,
+                sync.name,
+                HookStatementOutcome(phase, index, "skipped", 0.0),
+            )
+        return
+
+    if not is_sql_hook_capable(source):
+        outcome = HookStatementOutcome(phase, 1, "failed", 0.0, "unsupported_source_capability")
+        _record_hook_outcome(result, observer, sync.name, outcome)
+        raise SqlHookExecutionError(outcome) from None
+
+    rendered: list[HookExecutionStatement] = []
+    for index, statement in enumerate(statements, start=1):
+        try:
+            sql = render_hook_sql(
+                statement,
+                phase,
+                run_id=result.run_id or new_correlation_id(),
+                rows_synced=0,
+                status="running",
+                project_variables=project_vars,
+                sync_name=sync.name,
+                sync_run_id=result.sync_run_id or new_correlation_id(),
+            )
+        except BaseException as exc:
+            outcome = HookStatementOutcome(
+                phase, index, "failed", 0.0, f"render:{type(exc).__name__}"
+            )
+            _record_hook_outcome(result, observer, sync.name, outcome)
+            raise SqlHookExecutionError(outcome) from None
+        rendered.append(HookExecutionStatement(sql, statement.timeout_seconds))
+
+    try:
+        outcomes = source.execute_hook(rendered, profile, {"phase": phase}, query_tags)
+    except SqlHookExecutionError as exc:
+        safe_outcome = _sanitize_hook_exception_outcome(exc, phase=phase, index=1)
+        _record_hook_outcome(result, observer, sync.name, safe_outcome)
+        raise SqlHookExecutionError(safe_outcome) from None
+    except Exception as exc:
+        outcome = HookStatementOutcome(phase, 1, "failed", 0.0, type(exc).__name__)
+        _record_hook_outcome(result, observer, sync.name, outcome)
+        raise SqlHookExecutionError(outcome) from None
+    except BaseException:
+        raise
+
+    if not _valid_pre_extract_outcomes(outcomes, len(rendered), phase):
+        outcome = HookStatementOutcome(phase, 1, "failed", 0.0, "hook_outcome_invalid")
+        _record_hook_outcome(result, observer, sync.name, outcome)
+        raise SqlHookExecutionError(outcome) from None
+    for outcome in outcomes:
+        _record_hook_outcome(result, observer, sync.name, outcome)
+
+
+def _valid_pre_extract_outcomes(outcomes: object, statement_count: int, phase: HookPhase) -> bool:
+    """Require a complete, ordered, all-success capability result."""
+    if not isinstance(outcomes, list) or len(outcomes) != statement_count:
+        return False
+    for expected_index, outcome in enumerate(outcomes, start=1):
+        if not isinstance(outcome, HookStatementOutcome):
+            return False
+        if (
+            outcome.phase != phase
+            or outcome.index != expected_index
+            or outcome.status != "success"
+            or outcome.error_code is not None
+        ):
+            return False
+    return True
+
+
+def _sanitize_hook_exception_outcome(
+    exc: SqlHookExecutionError, *, phase: HookPhase, index: int
+) -> HookStatementOutcome:
+    """Copy a capability error into the engine-owned, content-free shape."""
+    raw = getattr(exc, "outcome", None)
+    if not isinstance(raw, HookStatementOutcome):
+        return HookStatementOutcome(phase, index, "failed", 0.0, "hook_execution_failed")
+    status = raw.status if raw.status in {"failed", "timeout"} else "failed"
+    safe_index = raw.index if isinstance(raw.index, int) and raw.index > 0 else index
+    return SqlHookExecutionError(
+        HookStatementOutcome(phase, safe_index, status, raw.duration_seconds, raw.error_code)
+    ).outcome
+
+
 def _run_sync_body(
     *,
     sync: SyncConfig,
@@ -1478,6 +1689,7 @@ def _run_sync_body(
     tracer: Any,
     extract_limit: int | None = None,
     vars: dict[str, Any] | None = None,
+    project_vars: dict[str, Any] | None = None,
     query_tagging: QueryTaggingConfig | None = None,
     idempotency_ledger: IdempotencyLedger | None = None,
     audit_trail: ComplianceAuditTrail | None = None,
@@ -1645,6 +1857,19 @@ def _run_sync_body(
         query_tags = build_query_tags(sync.name, new_run_id(), extra)
         query = f"{render_comment_header(query_tags)}\n{query}"
     sync.sync._query_tags = query_tags
+
+    _run_pre_extract_hook(
+        sync=sync,
+        source=source,
+        profile=profile,
+        query_tags=query_tags,
+        project_vars=project_vars,
+        dry_run=dry_run,
+        exact=exact,
+        skipped=window_bounds is not None,
+        result=total_result,
+        observer=observer,
+    )
 
     # Source extraction wrapped via generator helper so exceptions raised
     # during iteration (not just the initial call) carry stage="source" (#544).

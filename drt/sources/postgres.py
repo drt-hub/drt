@@ -20,7 +20,13 @@ from typing import Any, Literal
 from drt.config.credentials import PostgresProfile, ProfileConfigLike, resolve_env
 from drt.config.models import RetryConfig
 from drt.destinations.retry import with_retry
-from drt.sources.base import SnapshotDiffResult, is_windowed_backfill_query
+from drt.sources.base import (
+    HookExecutionStatement,
+    HookStatementOutcome,
+    SnapshotDiffResult,
+    is_windowed_backfill_query,
+)
+from drt.sources.hooks import dbapi_hook_executor
 
 # Sentinels for the #755 diff-hash concatenation (see extract_snapshot_diff).
 # Control characters, not printable text, so no real column value collides
@@ -254,6 +260,27 @@ class PostgresSource:
             return True
         except Exception:
             return False
+
+    def execute_hook(
+        self,
+        statements: list[HookExecutionStatement],
+        profile: ProfileConfigLike,
+        context: dict[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        assert isinstance(profile, PostgresProfile)
+
+        def configure_timeout(_conn: Any, cur: Any, timeout: float) -> None:
+            cur.execute("SET LOCAL statement_timeout = %s", (int(timeout * 1000),))
+
+        return dbapi_hook_executor(
+            statements,
+            context,
+            query_tags,
+            connect=lambda: self._connect(profile),
+            cursor=lambda conn: conn.cursor(),
+            configure_timeout=configure_timeout,
+        )
 
     def _connect(self, config: PostgresProfile) -> Any:
         try:

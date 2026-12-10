@@ -88,6 +88,7 @@ def run_sync(
     from drt.config.credentials import load_profile, resolve_profile_paths
     from drt.config.parser import project_vars as resolve_project_vars
     from drt.engine.observer import CompositeObserver, DlqObserver, StatePersistingObserver
+    from drt.engine.sync import ensure_sync_hooks_allowed
     from drt.engine.sync import run_sync as engine_run_sync
     from drt.state.factory import build_state_bundle
 
@@ -187,7 +188,19 @@ def run_sync(
         )
         from drt.config.hooks import ensure_hook_configuration
 
-        ensure_hook_configuration(project, [sync], source_type=getattr(profile, "type", ""))
+        try:
+            ensure_sync_hooks_allowed(
+                sync,
+                allow_hooks=False,
+                entry_point="MCP run_sync",
+                project=project,
+                source_type=getattr(profile, "type", ""),
+                full_refresh=full_refresh,
+            )
+            ensure_hook_configuration(project, [sync], source_type=getattr(profile, "type", ""))
+        except ValueError as exc:
+            # Hook gate messages are authored by drt and content-free.
+            return {"error": str(exc)}
         source = _get_source(profile)
         dest = _get_destination(sync)
         bundle = build_state_bundle(project, ctx.project_dir)
@@ -241,12 +254,15 @@ def run_sync(
             diff_limit=diff_limit,
             extract_limit=limit,
             vars=resolved_vars,
+            project_vars=project.vars,
+            project=project,
             idempotency_ledger=bundle.ledger,
             audit_trail=bundle.audit_trail,
             audit_fields=project.state.audit_trail.fields,
             audit_retain_days=project.state.audit_trail.retain_days or 30,
             force_guards=force_guards,
             full_refresh=full_refresh,
+            hook_entry_point="MCP run_sync",
             allow_backfill_execution=True,
             backfill_start=backfill_start,
             backfill_end=backfill_end,

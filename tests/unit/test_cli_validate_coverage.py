@@ -697,10 +697,13 @@ def test_validate_reports_project_hook_secret_not_owned_by_a_sync(
     json_result = runner.invoke(app, ["validate", "--output", "json"])
     text_result = runner.invoke(app, ["validate"])
 
-    assert json_result.exit_code == 0
+    # Project-level on_run_start is not executed yet, so validate rejects it
+    # (fail closed); the hardcoded-secret warning is still reported alongside.
+    assert json_result.exit_code == 1
     by_name = {entry["name"]: entry for entry in json.loads(json_result.output)["results"]}
-    assert by_name["drt_project"]["valid"] is True
+    assert by_name["drt_project"]["valid"] is False
+    assert by_name["drt_project"]["errors"] == ["on_run_start hooks are not executed yet."]
     assert by_name["drt_project"]["warnings"][0]["path"] == "on_run_start.[0].sql"
-    assert text_result.exit_code == 0
+    assert text_result.exit_code == 1
     assert "WARNING drt_project:" in text_result.output
     assert "on_run_start.[0].sql" in text_result.output
