@@ -49,7 +49,8 @@ type from Python values and refuses an unmappable or all-null column.
 | `json` | `JSONB` | `JSON` | `Nullable(String)` |
 
 A MySQL string or fallback `upsert_key` uses `VARCHAR(255)` because MySQL cannot make an
-unrestricted `TEXT` column a primary key. A newly created table gets a primary key from
+unrestricted `TEXT` column a primary key. (SQL Server destinations reject `manage_table` and
+`on_schema_change` for now.) A newly created table gets a primary key from
 `upsert_key`, so PostgreSQL `ON CONFLICT` and MySQL `ON DUPLICATE KEY` remain usable. For an
 existing MySQL table, drt verifies before writing that one PRIMARY or UNIQUE index covers exactly
 the configured `upsert_key` columns. PostgreSQL continues to rely on `ON CONFLICT` to report a

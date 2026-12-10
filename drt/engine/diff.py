@@ -23,6 +23,7 @@ from drt.config.models import (
     ClickHouseDestinationConfig,
     DestinationConfig,
     PostgresDestinationConfig,
+    SQLServerDestinationConfig,
     SyncOptions,
 )
 from drt.destinations._mirror_state import decode_key, diff_keys
@@ -191,6 +192,10 @@ def _full_scan_relation(config: DestinationConfig, table: str) -> str:
         from drt.destinations.postgres import _quote_qualified
 
         return _quote_qualified(table)
+    if isinstance(config, SQLServerDestinationConfig):
+        from drt.destinations.sql_utils import bracket_quote_ident
+
+        return bracket_quote_ident(table if "." in table else f"{config.schema_}.{table}")
     return table
 
 

@@ -331,27 +331,28 @@ same-sync runs must not overlap.
 - Set `sync.mode: replace`
 - `upsert_key` is not required (no conflict resolution needed)
 - Useful for junction/mapping tables where deleted source rows must be removed from destination
-- Supported by Postgres, MySQL, ClickHouse, Snowflake, Databricks, and
-  BigQuery. BigQuery uses load/copy jobs rather than `TRUNCATE TABLE`.
+- Supported by Postgres, MySQL, ClickHouse, Snowflake, Databricks, and BigQuery.
+  SQL Server rejects replace until it can atomically combine the destructive
+  delete with all batches.
 - `replace_strategy: swap` uses a staging/shadow table for an atomic cutover
   on supported warehouse destinations.
 
 **Mirror mode** (#340 — v0.7.7): Upsert every source row, then DELETE destination rows whose `upsert_key` tuple was not observed in the source — application-side differential delete. Lighter than `replace` (no TRUNCATE / re-insert), heavier than `upsert` (extra DELETE pass).
 - Set `sync.mode: mirror`
 - `destination.upsert_key` is **required** (used to identify which rows to DELETE)
-- Supported destinations: Postgres, MySQL, ClickHouse, Snowflake,
-  Databricks, and BigQuery.
+- Supported destinations: Postgres, MySQL, ClickHouse, Snowflake, Databricks,
+  and BigQuery.
 - **`strategy: destination` (default):** compares with the destination and is
   correct when drt owns the whole target. `scope: [parent_id]` can narrow
   deletes to parents observed in this run.
 - **`strategy: tracked`:** deletes only rows drt previously synced, using
   `_drt_synced_keys`; safe for co-written tables. It can be combined with
   `scope` on Postgres, MySQL, Snowflake, ClickHouse, and Databricks, but is
-  unsupported on BigQuery.
+  unsupported on BigQuery and SQL Server.
 - **`strategy: diff`:** deletes exactly the removal keys produced by
   `incremental_strategy: diff`; supported on every mirror-capable SQL
-  destination. It requires that incremental strategy and rejects `scope`
-  because the source removal set is already exact.
+  destination except SQL Server. It requires that incremental strategy and
+  rejects `scope` because the source removal set is already exact.
 - Safety: if the source produces no batches with records, the DELETE is skipped — a transient empty source can't wipe the destination
 
 ### Managed bookkeeping and shared state

@@ -73,6 +73,7 @@ from drt.config.destinations_sql import (
     MySQLDestinationConfig,
     PostgresDestinationConfig,
     SnowflakeDestinationConfig,
+    SQLServerDestinationConfig,
 )
 from drt.config.destinations_storage import (
     AzureBlobDestinationConfig,
@@ -1190,6 +1191,7 @@ DestinationConfig = Annotated[
     | Annotated[GoogleSheetsDestinationConfig, Tag("google_sheets")]
     | Annotated[PostgresDestinationConfig, Tag("postgres")]
     | Annotated[MySQLDestinationConfig, Tag("mysql")]
+    | Annotated[SQLServerDestinationConfig, Tag("sqlserver")]
     | Annotated[TeamsDestinationConfig, Tag("teams")]
     | Annotated[JiraDestinationConfig, Tag("jira")]
     | Annotated[ClickHouseDestinationConfig, Tag("clickhouse")]
@@ -1355,11 +1357,20 @@ class SyncConfig(BaseModel):
             {"manage_table", "on_schema_change", "version_column"} & destination.keys()
         )
         destination_type = destination.get("type")
+<<<<<<< HEAD
         if reserved and destination_type not in {"postgres", "mysql", "clickhouse"}:
             keys = ", ".join(reserved)
             raise ValueError(
                 f"destination key(s) {keys} are supported only for postgres, mysql, and clickhouse "
                 "for built-in managed-table destinations; remove them for destination "
+=======
+        if reserved and destination_type not in {"postgres", "mysql", "sqlserver"}:
+            keys = ", ".join(reserved)
+            raise ValueError(
+                f"destination key(s) {keys} are supported only for postgres and mysql "
+                "(and sqlserver) "
+                "in the first managed-tables release; remove them for destination "
+>>>>>>> origin/main
                 f"type {destination_type!r}."
             )
         if "version_column" in destination and destination_type != "clickhouse":
@@ -1395,6 +1406,7 @@ class SyncConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+<<<<<<< HEAD
     def _check_clickhouse_managed_table_mode(self) -> SyncConfig:
         """Keep ClickHouse managed-table DDL on the append/upsert path."""
         if destination_type_of(self.destination) != "clickhouse":
@@ -1410,6 +1422,20 @@ class SyncConfig(BaseModel):
                 "ClickHouse managed destination tables (manage_table, on_schema_change, or "
                 "version_column) are not supported with sync.mode: "
                 f"{self.sync.mode}; use an append/upsert mode or manage the table separately."
+=======
+    def _check_sqlserver_supported_shape(self) -> SyncConfig:
+        if not isinstance(self.destination, SQLServerDestinationConfig):
+            return self
+        if self.sync.mode == "mirror":
+            raise ValueError(
+                "SQL Server sync.mode: mirror is not supported yet; use append-only "
+                "insert or merge."
+            )
+        if self.sync.mode == "replace":
+            raise ValueError(
+                "SQL Server sync.mode: replace is not supported yet; use destination.mode: "
+                "merge or insert."
+>>>>>>> origin/main
             )
         return self
 

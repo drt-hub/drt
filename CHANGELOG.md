@@ -69,10 +69,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 - **ClickHouse managed destination tables** ([#760](https://github.com/drt-hub/drt/issues/760), [ADR 0016](docs/adr/0016-managed-destination-tables.md)): `manage_table: true` can create a missing target as `ReplacingMergeTree` ordered by `upsert_key`, or as `MergeTree ORDER BY tuple()` without one. `on_schema_change` supports fail/ignore/nullable `ADD COLUMN IF NOT EXISTS`; columns are never dropped or retyped. CREATE/ALTER DDL is previewed by `drt plan` and `--dry-run` for append/upsert-family syncs. Managed `mirror` and `replace` configurations are rejected at validation; existing versioned tables must use `ReplacingMergeTree` with the configured version column, and sparse-row protection also covers batches that add columns. ClickHouse's merge-time deduplication, retry tokens, and backfill exclusion are unchanged.
+- **MySQL source hooks: the server-side `MAX_EXECUTION_TIME` backstop now fires after the hook watchdog** (follow-up to ADR 0022 PR 2): both used the statement timeout, so when the server ended a `SELECT` (for example `SLEEP`) first it returned quietly and the hook was reported as succeeded. The server-side cap is now the timeout plus a 2 second grace.
+
+- **SQL Server destination** ([ADR 0027](docs/adr/0027-sql-server-destination.md)): adds a
+  `pymssql` destination with SQL-auth fields, bracket-quoted schema-qualified targets,
+  append-only inserts, and transaction-scoped `UPDATE`-then-`INSERT` keyed writes. The
+  implementation uses a conservative 2000-parameter budget, savepoint row recovery,
+  read-only query support, and no guessed TLS/ODBC/Azure-auth surface. `sync.mode: replace`
+  (a multi-batch replace cannot be made atomic yet), managed DDL (`manage_table` /
+  `on_schema_change`), mirror, replace swap/staging strategies, destination hooks, and
+  windowed backfill are not supported yet and fail closed. No cloud smoke test is included.
 ### Added
 
 - **Source-side `pre_extract` SQL hooks** ([#764](https://github.com/drt-hub/drt/issues/764), ADR 0022 PR 2): seven cancellable SQL sources execute ordered hooks on a fresh source connection before extraction, with query attribution, per-statement timeouts, dialect transaction/cancellation behavior, no internal retry, and content-free failure diagnostics. ClickHouse, Snowflake, and BigQuery source hooks are rejected because their adapters do not yet provide the required bounded cancellation semantics; BigQuery job timeout and cancellation need a separate design. Hooks are skipped for dry-run, plan, exact replay, and backfill; `post_load` and project run hooks remain deferred to later slices.
 - **Local DuckDB destination** ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md)): `type: duckdb` writes to pre-created local DuckDB tables with parameterized transactional `insert` or keyed `merge` batches. MotherDuck URIs, managed tables, advanced modes and destination planning remain later slices.
+
+### Fixed
 
 ## [1.4.1] - 2026-12-07
 
