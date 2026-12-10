@@ -146,6 +146,7 @@ drt validate                      # validate all sync YAMLs
 drt run                           # run all syncs
 drt run --select <sync-name>      # run one sync
 drt run --dry-run                 # preview without writing data
+                                   # pre_extract SQL hooks are skipped in dry-run/plan/exact/backfill
 drt plan <sync> --out plan.json   # save the full, reviewable change set (read-only; v1.2, #1216)
 drt apply plan.json               # apply a plan only if recomputing it gives the same change set (#1217)
 drt plan --all --out-dir plans    # plan every sync (CI); `drt apply plans/` applies the directory (#1219)
@@ -241,10 +242,12 @@ Community-maintained Dagster integration. Install: `pip install dagster-drt`
 from dagster import AssetExecutionContext, Definitions
 from dagster_drt import drt_assets, DagsterDrtResource, DagsterDrtTranslator
 
+
 # Basic usage — @drt_assets decorator + DagsterDrtResource
 @drt_assets(project_dir="path/to/drt-project")
 def my_syncs(context: AssetExecutionContext, drt: DagsterDrtResource):
     yield from drt.run(context=context)
+
 
 defs = Definitions(
     assets=[my_syncs],
@@ -253,6 +256,7 @@ defs = Definitions(
 
 # Pipes-based remote execution (Cloud Run, K8s, etc.)
 from dagster_drt import build_drt_asset_specs
+
 specs = build_drt_asset_specs(project_dir=".")
 # Use specs with @multi_asset + PipesClient
 ```
@@ -327,27 +331,28 @@ same-sync runs must not overlap.
 - Set `sync.mode: replace`
 - `upsert_key` is not required (no conflict resolution needed)
 - Useful for junction/mapping tables where deleted source rows must be removed from destination
-- Supported by Postgres, MySQL, ClickHouse, Snowflake, Databricks, and
-  BigQuery. BigQuery uses load/copy jobs rather than `TRUNCATE TABLE`.
+- Supported by Postgres, MySQL, ClickHouse, Snowflake, Databricks, and BigQuery.
+  SQL Server rejects replace until it can atomically combine the destructive
+  delete with all batches.
 - `replace_strategy: swap` uses a staging/shadow table for an atomic cutover
   on supported warehouse destinations.
 
 **Mirror mode** (#340 — v0.7.7): Upsert every source row, then DELETE destination rows whose `upsert_key` tuple was not observed in the source — application-side differential delete. Lighter than `replace` (no TRUNCATE / re-insert), heavier than `upsert` (extra DELETE pass).
 - Set `sync.mode: mirror`
 - `destination.upsert_key` is **required** (used to identify which rows to DELETE)
-- Supported destinations: Postgres, MySQL, ClickHouse, Snowflake,
-  Databricks, and BigQuery.
+- Supported destinations: Postgres, MySQL, ClickHouse, Snowflake, Databricks,
+  and BigQuery.
 - **`strategy: destination` (default):** compares with the destination and is
   correct when drt owns the whole target. `scope: [parent_id]` can narrow
   deletes to parents observed in this run.
 - **`strategy: tracked`:** deletes only rows drt previously synced, using
   `_drt_synced_keys`; safe for co-written tables. It can be combined with
   `scope` on Postgres, MySQL, Snowflake, ClickHouse, and Databricks, but is
-  unsupported on BigQuery.
+  unsupported on BigQuery and SQL Server.
 - **`strategy: diff`:** deletes exactly the removal keys produced by
   `incremental_strategy: diff`; supported on every mirror-capable SQL
-  destination. It requires that incremental strategy and rejects `scope`
-  because the source removal set is already exact.
+  destination except SQL Server. It requires that incremental strategy and
+  rejects `scope` because the source removal set is already exact.
 - Safety: if the source produces no batches with records, the DELETE is skipped — a transient empty source can't wipe the destination
 
 ### Managed bookkeeping and shared state

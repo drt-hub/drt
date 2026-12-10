@@ -263,7 +263,9 @@ def compute_plan(
                     # Not a sample: a plan needs every changed key.
                     diff_limit=sys.maxsize,
                     vars=project_vars,
+                    project=project,
                     query_tagging=project.query_tagging,
+                    hook_entry_point="drt plan",
                 )
             finally:
                 sync.sync._planning = False

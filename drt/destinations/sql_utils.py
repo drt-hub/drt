@@ -42,6 +42,23 @@ def double_quote_ident_part(name: str) -> str:
     return f'"{name.replace(chr(34), chr(34) * 2)}"'
 
 
+def bracket_quote_ident_part(name: str) -> str:
+    """Quote one SQL Server identifier component with square brackets."""
+    if not name:
+        raise ValueError("SQL Server identifier components must not be empty.")
+    return f"[{name.replace(']', ']]')}]"
+
+
+def bracket_quote_ident(name: str) -> str:
+    """Quote a one- or two-part SQL Server identifier component-wise."""
+    parts = name.split(".")
+    if not parts or any(not part for part in parts):
+        raise ValueError("SQL Server identifiers must not contain empty components.")
+    if len(parts) > 2:
+        raise ValueError("SQL Server identifiers may contain at most schema and table.")
+    return ".".join(bracket_quote_ident_part(part) for part in parts)
+
+
 @runtime_checkable
 class RowCountable(Protocol):
     """A destination that can report its current table row count.

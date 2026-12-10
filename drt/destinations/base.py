@@ -108,6 +108,10 @@ class SyncResult:
     # attribute these skips let DLQ replay distinguish them from confirmed
     # successes without changing the frozen Destination Protocol (ADR 0007).
     unattempted: list[int] = field(default_factory=list)
+    # Safe source-hook outcomes for PR 2. SQL, rendered values and driver
+    # messages never cross into the result object. Appended for positional
+    # constructor compatibility.
+    hook_outcomes: list[dict[str, Any]] = field(default_factory=list)
     # A staged destination may use row_errors.batch_index to identify failures
     # in one accumulated record set.  Most staged destinations do not promise
     # whether those indices are local to a stage() call or global, so retry

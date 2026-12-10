@@ -129,7 +129,7 @@ def _store_or_clear_failure_sample(
 
 
 def execute_unit_tests_for_sync(
-    sync: SyncConfig, *, json_mode: bool, quiet: bool = False
+    sync: SyncConfig, *, json_mode: bool, quiet: bool = False, project: Any | None = None
 ) -> tuple[_SyncTestResult, bool]:
     """Run one sync's ``unit_tests:`` and return ``(result_dict, had_failures)``.
 
@@ -151,7 +151,7 @@ def execute_unit_tests_for_sync(
 
     try:
         for test_def in sync.unit_tests:
-            result = run_unit_test(sync, test_def)
+            result = run_unit_test(sync, test_def, project=project)
             message = "ok" if result.passed else "; ".join(result.mismatches)
             if show:
                 print_test_result(test_def.name, result.passed, message)
@@ -181,6 +181,7 @@ def run_unit_test_suite(
     fail_fast: bool = False,
     json_mode: bool = False,
     quiet: bool = False,
+    project: Any | None = None,
 ) -> tuple[list[_SyncTestResult], bool]:
     """Run ``sync.unit_tests`` for every sync in *syncs_with_unit_tests*,
     honouring ``--fail-fast``.
@@ -196,7 +197,7 @@ def run_unit_test_suite(
 
     for i, sync in enumerate(syncs_with_unit_tests):
         sync_results, sync_failed = execute_unit_tests_for_sync(
-            sync, json_mode=json_mode, quiet=quiet
+            sync, json_mode=json_mode, quiet=quiet, project=project
         )
         results.append(sync_results)
         if sync_failed:
@@ -218,7 +219,9 @@ def run_unit_test_suite(
     return results, had_failures
 
 
-def _run_unit_tests(syncs: Sequence[SyncConfig], *, json_mode: bool, fail_fast: bool) -> None:
+def _run_unit_tests(
+    syncs: Sequence[SyncConfig], *, json_mode: bool, fail_fast: bool, project: Any | None = None
+) -> None:
     """``drt test --unit``'s body — separate from the main ``sync.tests:`` loop
     in :func:`test_syncs` for the same reason :func:`execute_unit_tests_for_sync`
     is separate from :func:`execute_tests_for_sync`: no destination, no
@@ -233,7 +236,10 @@ def _run_unit_tests(syncs: Sequence[SyncConfig], *, json_mode: bool, fail_fast: 
         return
 
     results, had_failures = run_unit_test_suite(
-        syncs_with_unit_tests, fail_fast=fail_fast, json_mode=json_mode
+        syncs_with_unit_tests,
+        fail_fast=fail_fast,
+        json_mode=json_mode,
+        project=project,
     )
 
     if json_mode:
@@ -613,7 +619,21 @@ def test_syncs(
         raise typer.Exit(1)
 
     if unit:
-        _run_unit_tests(syncs, json_mode=json_mode, fail_fast=fail_fast)
+        from drt.config.base import ProjectConfig
+        from drt.config.parser import load_project
+
+        try:
+            project = (
+                load_project(Path("."))
+                if (Path(".") / "drt_project.yml").exists()
+                else ProjectConfig(name="drt")
+            )
+        except (ValidationError, ValueError) as exc:
+            print_error(
+                format_validation_error(exc) if isinstance(exc, ValidationError) else str(exc)
+            )
+            raise typer.Exit(1)
+        _run_unit_tests(syncs, json_mode=json_mode, fail_fast=fail_fast, project=project)
         return
 
     syncs_with_tests = [s for s in syncs if s.tests]

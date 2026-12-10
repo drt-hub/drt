@@ -36,6 +36,20 @@ def _chunks(items: list[DeadLetter], size: int) -> list[list[DeadLetter]]:
     return [items[i : i + size] for i in range(0, len(items), size)]
 
 
+def _hook_source_type(project: ProjectConfig | None, sync: SyncConfig) -> str | None:
+    """Resolve only the source type needed for a BigQuery hook rejection."""
+    if project is None or not (
+        sync.sync.hooks is not None or project.on_run_start or project.on_run_end
+    ):
+        return None
+    try:
+        from drt.config.credentials import load_profile
+
+        return load_profile(project.profile).type
+    except Exception:  # noqa: BLE001 - retry must retain its existing fallback
+        return None
+
+
 def replay_dead_letters(
     sync: SyncConfig,
     *,
@@ -44,6 +58,7 @@ def replay_dead_letters(
     dry_run: bool = False,
     clear: bool = False,
     project_dir: Path = Path("."),
+    hook_entry_point: str = "drt retry",
 ) -> dict[str, Any]:
     """Inspect / replay / clear a sync's Dead Letter Queue (see ``_replay_dead_letters``).
 
@@ -55,6 +70,15 @@ def replay_dead_letters(
     sync's end-of-run work (mirror deletes, swap cutover, managed-table DDL),
     which must not be driven by a replay of a handful of dead letters.
     """
+    from drt.engine.sync import ensure_sync_hooks_allowed
+
+    ensure_sync_hooks_allowed(
+        sync,
+        allow_hooks=False,
+        entry_point=hook_entry_point,
+        project=project,
+        source_type=_hook_source_type(project, sync),
+    )
     from drt.cli._helpers import get_destination
 
     acquired: list[Any] = []
@@ -73,6 +97,7 @@ def replay_dead_letters(
             dry_run=dry_run,
             clear=clear,
             project_dir=project_dir,
+            hook_entry_point=hook_entry_point,
         )
     finally:
         for destination in acquired:
@@ -95,6 +120,7 @@ def _replay_dead_letters(
     dry_run: bool = False,
     clear: bool = False,
     project_dir: Path = Path("."),
+    hook_entry_point: str = "drt retry",
 ) -> dict[str, Any]:
     """Inspect / replay / clear a sync's Dead Letter Queue.
 
@@ -135,6 +161,15 @@ def _replay_dead_letters(
             if (project_dir / "drt_project.yml").exists()
             else ProjectConfig(name="drt")
         )
+    from drt.engine.sync import ensure_sync_hooks_allowed
+
+    ensure_sync_hooks_allowed(
+        sync,
+        allow_hooks=False,
+        entry_point=hook_entry_point,
+        project=project,
+        source_type=_hook_source_type(project, sync),
+    )
     bundle = build_state_bundle(project, project_dir)
     store = bundle.dlq
     entries = store.read(sync.name)

@@ -36,21 +36,45 @@ DEFAULT_HOOK_TIMEOUT = "5m"
 MAX_HOOK_TIMEOUT = timedelta(hours=1)
 _DURATION_JSON_PATTERN = DURATION_JSON_PATTERN
 
+# Source hooks require a cancellation path in addition to a native statement
+# timeout.  ClickHouse and Snowflake currently have native timeout settings but
+# no safe callback that can interrupt a blocked client execute, so validation
+# rejects them until their adapters provide one.
 SOURCE_HOOK_TYPES = frozenset(
     {
-        "bigquery",
-        "clickhouse",
         "databricks",
         "duckdb",
         "mysql",
         "postgres",
         "redshift",
-        "snowflake",
         "sqlite",
         "sqlserver",
     }
 )
 DESTINATION_HOOK_TYPES = frozenset({"postgres", "mysql", "clickhouse", "snowflake", "databricks"})
+BIGQUERY_SOURCE_HOOKS_UNSUPPORTED = "BigQuery source hooks are not supported yet"
+
+
+def _not_executed_yet(phase: str) -> str:
+    if phase == "post_load":
+        return "sync.hooks.post_load is not executed yet."
+    return f"{phase} hooks are not executed yet."
+
+
+def source_hook_type_supported(source_type: str | None) -> bool:
+    """Return the shared source-hook eligibility decision.
+
+    Built-ins use the ADR's static matrix.  Registered plugin sources may opt
+    in by declaring the optional ``SqlHookSource`` capability; the registry
+    inspects their class lazily and does not resolve lazy built-in connectors.
+    """
+    if source_type is None:
+        return False
+    if source_type in SOURCE_HOOK_TYPES:
+        return True
+    from drt.connectors.registry import registered_source_supports_sql_hooks
+
+    return registered_source_supports_sql_hooks(source_type)
 
 
 class HookStatement(BaseModel):
@@ -359,11 +383,11 @@ def hook_validation_errors(
         run_phases.append("on_run_start")
     if project.on_run_end:
         run_phases.append("on_run_end")
-    if run_phases and source_type is not None and source_type not in SOURCE_HOOK_TYPES:
+    if source_type == "bigquery" and run_phases:
+        errors["drt_project"] = [BIGQUERY_SOURCE_HOOKS_UNSUPPORTED]
+    else:
         for phase in run_phases:
-            errors.setdefault("drt_project", []).append(
-                f"{phase} hook is not supported for source connector {source_type!r}."
-            )
+            errors.setdefault("drt_project", []).append(_not_executed_yet(phase))
 
     for sync in syncs:
         hooks = sync.sync.hooks
@@ -433,14 +457,18 @@ def sync_hook_capability_errors(sync: SyncConfig, *, source_type: str | None) ->
     if hooks is None:
         return []
     errors: list[str] = []
-    if hooks.pre_extract and source_type is not None and source_type not in SOURCE_HOOK_TYPES:
+    if source_type == "bigquery":
+        errors.append(BIGQUERY_SOURCE_HOOKS_UNSUPPORTED)
+        return errors
+    if hooks.post_load:
+        errors.append(_not_executed_yet("post_load"))
+    if (
+        hooks.pre_extract
+        and source_type is not None
+        and not source_hook_type_supported(source_type)
+    ):
         errors.append(
             f"sync.hooks.pre_extract is not supported for source connector {source_type!r}."
-        )
-    destination_type = str(sync.destination.type)
-    if hooks.post_load and destination_type not in DESTINATION_HOOK_TYPES:
-        errors.append(
-            f"sync.hooks.post_load is not supported for destination connector {destination_type!r}."
         )
     return errors
 

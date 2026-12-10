@@ -140,6 +140,9 @@ class _RunContext:
     # Project vars (#783) — resolved `vars:` + DRT_VAR_* + --vars, for var()
     # in model SQL. The YAML side is applied at load_syncs time.
     vars: dict[str, Any] | None = None
+    # Checked-in project vars only, kept separate from invocation overrides for
+    # hook rendering (ADR 0022).
+    project_vars: dict[str, Any] | None = None
     # Query tagging (#768) — drt_project.yml's query_tagging: block, passed
     # straight through to run_sync().
     query_tagging: QueryTaggingConfig | None = None
@@ -178,6 +181,11 @@ class _RunContext:
     # Fail-closed engine opt-in. Only the `drt run` command sets this true;
     # build/apply and other `_run_one` reusers retain the false default.
     allow_backfill_execution: bool = False
+    # ADR 0022 PR 2: only the normal `drt run` write path may execute hooks.
+    allow_hooks: bool = False
+    hook_entry_point: str = "library"
+    # Loaded project, used by the engine's pre-extraction fail-closed hook gate.
+    project: Any | None = None
 
 
 def _build_observer(sync: SyncConfig, ctx: _RunContext, wm_storage: Any) -> Any:
@@ -273,6 +281,8 @@ def _run_one(
                 observer=observer,
                 extract_limit=ctx.extract_limit,
                 vars=ctx.vars,
+                project_vars=ctx.project_vars,
+                project=ctx.project,
                 query_tagging=ctx.query_tagging,
                 run_id=ctx.run_id,
                 idempotency_ledger=ctx.idempotency_ledger,
@@ -287,6 +297,8 @@ def _run_one(
                 approved_by=ctx.approved_by,
                 exact=ctx.exact,
                 full_refresh=ctx.full_refresh,
+                allow_hooks=ctx.allow_hooks,
+                hook_entry_point=ctx.hook_entry_point,
                 allow_backfill_execution=ctx.allow_backfill_execution,
                 backfill_start=ctx.backfill_start if sync.sync.backfill is not None else None,
                 backfill_end=ctx.backfill_end if sync.sync.backfill is not None else None,
@@ -1218,8 +1230,22 @@ def run(
         # validate project source hooks once, and sync/backfill/destination
         # rules only for the final selection after every selector and --failed.
         from drt.config.hooks import ensure_hook_configuration
+        from drt.engine.sync import ensure_sync_hooks_allowed
 
         try:
+            # The entry-point gate must run before --full-refresh can clear a
+            # watermark, and before source/destination setup or worker
+            # submission. Keep this at invocation scope so a rejected run is
+            # side-effect free even when --full-refresh was requested.
+            for sync in syncs:
+                ensure_sync_hooks_allowed(
+                    sync,
+                    allow_hooks=True,
+                    entry_point="drt run",
+                    project=project,
+                    source_type=getattr(profile, "type", ""),
+                    full_refresh=full_refresh,
+                )
             ensure_hook_configuration(project, syncs, source_type=getattr(profile, "type", ""))
         except ValueError as e:
             print_error(str(e))
@@ -1366,6 +1392,7 @@ def run(
             diff_limit=diff_limit,
             extract_limit=limit,
             vars=project_vars,
+            project_vars=project.vars,
             query_tagging=project.query_tagging,
             run_id=run_id,
             idempotency_ledger=state_bundle.ledger,
@@ -1373,7 +1400,10 @@ def run(
             audit_fields=project.state.audit_trail.fields,
             audit_retain_days=project.state.audit_trail.retain_days or 30,
             force_guards=force_guards,
+            allow_hooks=True,
+            hook_entry_point="drt run",
             allow_backfill_execution=True,
+            project=project,
         )
 
         # Execute syncs — parallel if threads > 1, sequential otherwise

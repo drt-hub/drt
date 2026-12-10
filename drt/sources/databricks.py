@@ -23,7 +23,13 @@ from typing import Any, Literal
 from drt.config.credentials import DatabricksProfile, ProfileConfigLike, resolve_env
 from drt.config.models import RetryConfig
 from drt.destinations.retry import with_retry
-from drt.sources.base import SnapshotDiffResult, is_windowed_backfill_query
+from drt.sources.base import (
+    HookExecutionStatement,
+    HookStatementOutcome,
+    SnapshotDiffResult,
+    is_windowed_backfill_query,
+)
+from drt.sources.hooks import execute_hook_statements
 
 _SNAPSHOT_TOKEN_PROPERTY = "drt.snapshot_run_token"
 
@@ -232,6 +238,48 @@ class DatabricksSource:
         finally:
             if conn:
                 conn.close()
+
+    def execute_hook(
+        self,
+        statements: list[HookExecutionStatement],
+        profile: ProfileConfigLike,
+        context: dict[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        assert isinstance(profile, DatabricksProfile)
+        phase = str(context["phase"])
+        native_tags = dict(query_tags or {})
+        if query_tags is not None:
+            native_tags["hook_phase"] = phase
+        holder: dict[str, Any] = {}
+
+        def connect() -> Any:
+            conn = self._connect(profile, query_tags=native_tags)
+            try:
+                holder["cursor"] = conn.cursor()
+            except BaseException:
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+            return conn
+
+        def close(conn: Any) -> None:
+            try:
+                holder["cursor"].close()
+            finally:
+                conn.close()
+
+        return execute_hook_statements(
+            statements,
+            context,
+            query_tags,
+            connect=connect,
+            execute=lambda _conn, sql, _timeout: holder["cursor"].execute(sql),
+            close=close,
+            cancel=lambda _conn: holder["cursor"].cancel(),
+        )
 
     def _connect(
         self, config: DatabricksProfile, *, query_tags: dict[str, str] | None = None
