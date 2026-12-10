@@ -8,7 +8,7 @@ from typing import Any
 
 import pytest
 
-from drt.mcp.tools._retry_safety import is_delivery_unknown, row_error_to_dict
+from drt.mcp.tools._retry_safety import error_summary, is_delivery_unknown, row_error_to_dict
 from drt.mcp.tools.get_status import get_status
 from drt.mcp.tools.retry import retry
 
@@ -38,6 +38,30 @@ def test_row_error_mcp_output_does_not_expose_secret_text() -> None:
     assert "record_preview" not in output
     assert output["category"] == "row_error"
     assert output["delivery_unknown"] is False
+
+
+@pytest.mark.parametrize(
+    ("error", "category"),
+    [
+        (PermissionError("secret"), "auth"),
+        (TimeoutError("secret"), "network"),
+        (ValueError("secret"), "validation"),
+        (RuntimeError("secret"), "unknown"),
+    ],
+)
+def test_exception_summary_is_fixed_category_and_count_only(
+    error: Exception, category: str
+) -> None:
+    secret = "sk_live_exception_secret"
+
+    output = error_summary(type(error)(secret))
+
+    assert output == {
+        "error_category": category,
+        "error_count": 1,
+        "error_categories": {category: 1},
+    }
+    assert secret not in str(output)
 
 
 def test_get_status_uses_dlq_count_capability_without_reading_records(
@@ -134,6 +158,62 @@ def test_get_status_falls_back_to_read_for_legacy_dlq_backend(
     assert result["customers"]["retry_creates"] is True
 
 
+def test_retry_exception_does_not_escape_destination_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "sk_live_retry_secret"
+    sync = SimpleNamespace(destination=SimpleNamespace(retry_creates=False))
+    ctx = SimpleNamespace(
+        find_sync=lambda _name: sync,
+        load_project_for_state=lambda: SimpleNamespace(),
+        project_dir=None,
+    )
+    monkeypatch.setattr(
+        "drt.cli.commands.retry.replay_dead_letters",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(
+            RuntimeError(f"destination token={secret}")
+        ),
+    )
+
+    result = retry(ctx, "customers")
+
+    assert secret not in str(result)
+    assert result["error_category"] == "unknown"
+    assert result["error_count"] == 1
+
+
+def test_status_state_error_does_not_escape_exception_message(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "sk_live_status_secret"
+
+    class States:
+        def get_all(self) -> dict[str, Any]:
+            return {
+                "customers": SimpleNamespace(
+                    last_run_at=None,
+                    records_synced=0,
+                    status="failed",
+                    last_cursor_value=None,
+                    error=f"destination token={secret}",
+                )
+            }
+
+    bundle = SimpleNamespace(state=States(), dlq=SimpleNamespace(), history=SimpleNamespace())
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", lambda project, path: bundle)
+    ctx = SimpleNamespace(
+        project_dir=None,
+        load_project_for_state=lambda: SimpleNamespace(),
+        load_syncs_safe=lambda: SimpleNamespace(syncs=[], errors={}),
+    )
+
+    result = get_status(ctx)
+
+    assert secret not in str(result)
+    assert "error" not in result["customers"]
+    assert result["customers"]["error_category"] == "unknown"
+
+
 def test_retry_staged_failure_redacts_destination_exception(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -190,7 +270,7 @@ def test_retry_staged_failure_redacts_destination_exception(
     assert secret not in str(result)
     assert "error" not in result
     assert result["error_count"] == 1
-    assert result["error_categories"] == {"execution_error": 1}
+    assert result["error_categories"] == {"unknown": 1}
     assert result["still_failing"] == 1
 
 

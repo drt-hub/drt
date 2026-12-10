@@ -1143,7 +1143,7 @@ async def test_run_sync_error_response_redacts_exception_and_row_text(
     result = await call(create_server(project_dir), "drt_run_sync", sync_name="notify")
 
     assert secret not in str(result)
-    assert result["error_categories"] == {"execution_error": 1}
+    assert result["error_categories"] == {"unknown": 1}
     assert result["error_count"] == 1
     assert "errors" not in result
 
@@ -1227,8 +1227,11 @@ async def test_run_sync_failure_preserves_partial_progress_without_row_content(
     assert result["rows_synced"] == 1
     assert result["rows_failed"] == 1
     assert result["rows_skipped"] == 0
+    assert result["success"] == result["rows_synced"] == 1
+    assert result["failed"] == result["rows_failed"] == 1
+    assert result["status"] == "partial"
     assert result["delivery_unknown_count"] == 1
-    assert result["error_categories"] == {"execution_error": 1}
+    assert result["error_categories"] == {"unknown": 1}
     assert result["error_count"] == 1
     assert secret not in str(result)
     assert "errors" not in result
@@ -1384,7 +1387,7 @@ async def test_run_sync_non_guard_exception_is_sanitized(
 
     result = await call(create_server(project_dir), "drt_run_sync", sync_name="notify")
 
-    assert result["error_categories"] == {"execution_error": 1}
+    assert result["error_categories"] == {"unknown": 1}
     assert result["error_count"] == 1
     assert "errors" not in result
 

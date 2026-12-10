@@ -17,13 +17,12 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from drt.mcp._context import McpContext
 
-from drt.mcp.tools._retry_safety import row_error_to_dict
+from drt.mcp.tools._retry_safety import error_summary, row_error_to_dict
 
 
 def _error_summary(
     row_errors: list[Any],
     sync_error_count: int = 0,
-    execution_category: str | None = None,
 ) -> dict[str, Any]:
     """Return MCP-safe error counts without carrying exception/row text."""
     categories: dict[str, int] = {}
@@ -32,11 +31,36 @@ def _error_summary(
         categories[category] = categories.get(category, 0) + 1
     if sync_error_count:
         categories["sync_error"] = sync_error_count
-    if execution_category is not None:
-        categories[execution_category] = categories.get(execution_category, 0) + 1
     return {
         "error_count": sum(categories.values()),
         "error_categories": categories,
+    }
+
+
+def _progress_summary(
+    *,
+    rows_extracted: int,
+    rows_synced: int,
+    rows_failed: int,
+    rows_skipped: int,
+    run_failed: bool,
+) -> dict[str, Any]:
+    """Build status and all progress counts from one set of counters."""
+    status = (
+        "failed"
+        if run_failed and rows_synced == 0
+        else "partial"
+        if run_failed or rows_failed > 0
+        else "success"
+    )
+    return {
+        "status": status,
+        "success": rows_synced,
+        "failed": rows_failed,
+        "rows_extracted": rows_extracted,
+        "rows_synced": rows_synced,
+        "rows_failed": rows_failed,
+        "rows_skipped": rows_skipped,
     }
 
 
@@ -62,7 +86,6 @@ def run_sync(
     from drt.cli._helpers import get_watermark_storage, resolve_profile_name
     from drt.cli.main import _get_destination, _get_source
     from drt.config.credentials import load_profile, resolve_profile_paths
-    from drt.config.parser import format_validation_error
     from drt.config.parser import project_vars as resolve_project_vars
     from drt.engine.observer import CompositeObserver, DlqObserver, StatePersistingObserver
     from drt.engine.sync import run_sync as engine_run_sync
@@ -109,7 +132,9 @@ def run_sync(
         resolved_vars = resolve_project_vars(ctx.project_dir, cli_vars=vars)
         sync = ctx.find_sync(sync_name, vars=resolved_vars, manifest_path=manifest_path)
     except ValidationError as exc:
-        return {"error": format_validation_error(exc)}
+        return error_summary(exc)
+    except Exception as exc:
+        return error_summary(exc)
     if sync is None:
         return {"error": f"No sync named '{sync_name}' found."}
     if range_override and sync.sync.backfill is None:
@@ -155,21 +180,21 @@ def run_sync(
             )
         }
 
-    profile = resolve_profile_paths(
-        load_profile(resolve_profile_name(profile_name, project.profile)),
-        ctx.project_dir,
-    )
-    from drt.config.hooks import ensure_hook_configuration
-
     try:
+        profile = resolve_profile_paths(
+            load_profile(resolve_profile_name(profile_name, project.profile)),
+            ctx.project_dir,
+        )
+        from drt.config.hooks import ensure_hook_configuration
+
         ensure_hook_configuration(project, [sync], source_type=getattr(profile, "type", ""))
-    except ValueError as exc:
-        return {"error": str(exc)}
-    source = _get_source(profile)
-    dest = _get_destination(sync)
-    bundle = build_state_bundle(project, ctx.project_dir)
-    state_mgr = bundle.state
-    watermark_storage = get_watermark_storage(sync, ctx.project_dir)
+        source = _get_source(profile)
+        dest = _get_destination(sync)
+        bundle = build_state_bundle(project, ctx.project_dir)
+        state_mgr = bundle.state
+        watermark_storage = get_watermark_storage(sync, ctx.project_dir)
+    except Exception as exc:
+        return error_summary(exc)
 
     if full_refresh and not dry_run:
         # Clear both watermark sources, mirroring `drt run --full-refresh`.
@@ -181,9 +206,12 @@ def run_sync(
         # preview, and a stored watermark is data — clearing it for real
         # under dry_run=True contradicted that contract (same bug as the
         # CLI's `drt run --full-refresh --dry-run`, fixed alongside this).
-        if watermark_storage is not None:
-            watermark_storage.delete(sync_name)
-        state_mgr.reset(sync_name)
+        try:
+            if watermark_storage is not None:
+                watermark_storage.delete(sync_name)
+            state_mgr.reset(sync_name)
+        except Exception as exc:
+            return error_summary(exc)
 
     checkpoint_observer = StatePersistingObserver(state_mgr, watermark_storage)
     observers: list[Any] = [checkpoint_observer]
@@ -229,53 +257,51 @@ def run_sync(
 
         progress_metadata = sync_failure_metadata(exc)
         backfill_metadata = backfill_failure_metadata(exc)
+        progress = progress_metadata or backfill_metadata or {}
         failure_response: dict[str, Any] = {
             "sync_name": sync_name,
             "dry_run": dry_run,
-            "success": 0,
-            "failed": 1,
-            "rows_extracted": 0,
-            "rows_synced": 0,
-            "rows_failed": 0,
-            "rows_skipped": 0,
             "retry_creates": bool(getattr(sync.destination, "retry_creates", False)),
-            "delivery_unknown_count": 0,
+            "delivery_unknown_count": int(progress.get("delivery_unknown_count", 0)),
         }
         failure_response.update(
-            _error_summary(
-                [],
-                execution_category=(
-                    "guard_error"
-                    if isinstance(exc, GuardTripped)
-                    else "backfill_error"
-                    if backfill_metadata is not None
-                    else "execution_error"
-                ),
+            _progress_summary(
+                rows_extracted=int(progress.get("rows_extracted", 0)),
+                rows_synced=int(progress.get("rows_synced", 0)),
+                rows_failed=max(int(progress.get("rows_failed", 0)), 1),
+                rows_skipped=int(progress.get("rows_skipped", 0)),
+                run_failed=True,
             )
         )
+        failure_response.update(error_summary(exc))
         if isinstance(exc, GuardTripped):
             failure_response["guards"] = guards_outcome_of(exc)
-        if progress_metadata is not None:
-            failure_response.update(progress_metadata)
         if backfill_metadata is not None:
-            failure_response.update(backfill_metadata)
+            failure_response["backfill"] = backfill_metadata["backfill"]
+            failure_response["windows"] = backfill_metadata["windows"]
+            if backfill_metadata.get("sync_run_id") is not None:
+                failure_response["sync_run_id"] = backfill_metadata["sync_run_id"]
         return failure_response
 
     row_error_details = [row_error_to_dict(error) for error in result.row_errors]
     response: dict[str, Any] = {
         "sync_name": sync_name,
         "dry_run": dry_run,
-        "success": result.success,
-        "failed": result.failed,
-        "rows_extracted": result.rows_extracted,
-        "rows_synced": result.success,
-        "rows_skipped": result.skipped,
         "rows_skipped_no_match": result.skipped_no_match,
         "row_errors": row_error_details[:100],
         "row_errors_truncated": len(result.row_errors) > 100,
         "delivery_unknown_count": sum(detail["delivery_unknown"] for detail in row_error_details),
         "retry_creates": bool(getattr(sync.destination, "retry_creates", False)),
     }
+    response.update(
+        _progress_summary(
+            rows_extracted=result.rows_extracted,
+            rows_synced=result.success,
+            rows_failed=result.failed,
+            rows_skipped=result.skipped,
+            run_failed=False,
+        )
+    )
     response.update(_error_summary(result.row_errors, sync_error_count=len(result.errors)))
     if result.ddl:
         response["ddl"] = result.ddl

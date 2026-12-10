@@ -8,6 +8,8 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
+from drt.mcp.tools._retry_safety import error_summary
+
 if TYPE_CHECKING:
     from drt.mcp._context import McpContext
 
@@ -28,21 +30,24 @@ def retry(
     if sync is None:
         return {"error": f"No sync named '{sync_name}' found."}
 
-    result = replay_dead_letters(
-        sync,
-        project=ctx.load_project_for_state(),
-        limit=limit,
-        dry_run=dry_run,
-        clear=clear,
-        project_dir=ctx.project_dir,
-    )
+    try:
+        result = replay_dead_letters(
+            sync,
+            project=ctx.load_project_for_state(),
+            limit=limit,
+            dry_run=dry_run,
+            clear=clear,
+            project_dir=ctx.project_dir,
+        )
+    except Exception as exc:
+        result = error_summary(exc)
     if result.get("status") == "failed":
         # The staged retry path includes the destination's exception text in
         # its CLI-facing summary. MCP responses expose only stable categories
         # and counts; destination details must not cross this boundary.
         result = dict(result)
+        error = result.get("error")
         result.pop("error", None)
-        result["error_count"] = 1
-        result["error_categories"] = {"execution_error": 1}
+        result.update(error_summary(error))
     result["retry_creates"] = bool(getattr(sync.destination, "retry_creates", False))
     return result
