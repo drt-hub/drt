@@ -286,6 +286,29 @@ def test_new_column_validation_rejects_before_any_alter() -> None:
     client.command.assert_not_called()
 
 
+def test_declared_new_column_values_are_validated_before_any_alter() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result([("id", "Int64", "", "", "", "")]),
+        _engine_result("ReplacingMergeTree"),
+    ]
+    options = SyncOptions()
+    options._source_column_types = {"rejected": "integer"}
+
+    with patch.object(destination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="must be integers"):
+            destination.prepare_table(
+                [{"id": 1, "rejected": "not an integer"}],
+                _config(manage_table=False, on_schema_change="append_new_columns"),
+                options,
+                dry_run=False,
+            )
+
+    client.command.assert_not_called()
+
+
 def test_existing_type_drift_is_rejected_before_any_ddl() -> None:
     destination = ClickHouseDestination()
     client = MagicMock()

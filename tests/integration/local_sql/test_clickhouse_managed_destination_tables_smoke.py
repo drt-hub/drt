@@ -135,6 +135,32 @@ def test_managed_clickhouse_create_append_drift_and_dedup() -> None:
             for row in client.query(f"DESCRIBE TABLE `{table}`").result_rows
         )
 
+        before_declared_rejection = client.query(f"DESCRIBE TABLE `{table}`").result_rows
+        declared_rejection_options = SyncOptions()
+        declared_rejection_options._source_column_types = {"rejected": "integer"}
+        with pytest.raises(ValueError, match="must be integers"):
+            ClickHouseDestination().load(
+                [
+                    {
+                        "id": 6,
+                        "score": 6.0,
+                        "active": True,
+                        "seen_at": datetime(2026, 1, 6),
+                        "note": "complete",
+                        "rejected": "not an integer",
+                    }
+                ],
+                _config(
+                    table,
+                    host,
+                    port,
+                    manage_table=False,
+                    on_schema_change="append_new_columns",
+                ),
+                declared_rejection_options,
+            )
+        assert client.query(f"DESCRIBE TABLE `{table}`").result_rows == before_declared_rejection
+
         before_rejected_schema = client.query(f"DESCRIBE TABLE `{table}`").result_rows
         rejecting_options = SyncOptions()
         rejecting_options._source_column_types = {"accepted": "string"}

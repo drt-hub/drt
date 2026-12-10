@@ -411,8 +411,9 @@ class ClickHouseDestination:
                     f"{incompatible} in {config.table!r}. Migrate the table or cast/rename the "
                     "model output; drt never retypes destination columns."
                 )
+            destination_types = {**self._managed_known_destination_types, **new_column_types}
             self._managed_validate_values_against_destination_types(
-                records, self._managed_known_destination_types, config.table
+                records, destination_types, config.table
             )
 
             sync_options._managed_new_columns.update(new_columns)
