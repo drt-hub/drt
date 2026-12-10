@@ -68,6 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **MySQL source hooks: the server-side `MAX_EXECUTION_TIME` backstop now fires after the hook watchdog** (follow-up to ADR 0022 PR 2): both used the statement timeout, so when the server ended a `SELECT` (for example `SLEEP`) first it returned quietly and the hook was reported as succeeded. The server-side cap is now the timeout plus a 2 second grace.
+
 - **SQL Server destination** ([ADR 0027](docs/adr/0027-sql-server-destination.md)): adds a
   `pymssql` destination with SQL-auth fields, bracket-quoted schema-qualified targets,
   append-only inserts, and transaction-scoped `UPDATE`-then-`INSERT` keyed writes. The
@@ -80,6 +82,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **Source-side `pre_extract` SQL hooks** ([#764](https://github.com/drt-hub/drt/issues/764), ADR 0022 PR 2): seven cancellable SQL sources execute ordered hooks on a fresh source connection before extraction, with query attribution, per-statement timeouts, dialect transaction/cancellation behavior, no internal retry, and content-free failure diagnostics. ClickHouse, Snowflake, and BigQuery source hooks are rejected because their adapters do not yet provide the required bounded cancellation semantics; BigQuery job timeout and cancellation need a separate design. Hooks are skipped for dry-run, plan, exact replay, and backfill; `post_load` and project run hooks remain deferred to later slices.
 - **Local DuckDB destination** ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md)): `type: duckdb` writes to pre-created local DuckDB tables with parameterized transactional `insert` or keyed `merge` batches. MotherDuck URIs, managed tables, advanced modes and destination planning remain later slices.
+
+### Fixed
 
 ## [1.4.1] - 2026-12-07
 
