@@ -110,10 +110,10 @@ def test_mirror_delete_uses_a_bounded_server_side_values_relation() -> None:
     )
     assert statement.startswith("DELETE target FROM [dbo].[users] AS target")
     assert "VALUES (%s), (%s)" in statement
-    assert params == [7, 1, 2]
+    assert params == (7, 1, 2)
     count, count_params = destination._build_mirror_count("dbo.users", ["id"], [(1,)], negate=True)
     assert count.startswith("SELECT COUNT(*) FROM [dbo].[users] AS target")
-    assert count_params == [1]
+    assert count_params == (1,)
 
 
 def test_connect_resolves_env_backed_fields_and_keeps_driver_lazy() -> None:
@@ -163,7 +163,7 @@ def test_insert_is_parameterized_and_committed_once(mock_connect: MagicMock) -> 
     assert result.success == 1
     statement, params = cur.execute.call_args.args
     assert statement == "INSERT INTO [dbo].[users] ([id], [name]) VALUES (%s, %s)"
-    assert params == [1, "Ada"]
+    assert params == (1, "Ada")
     assert "MERGE" not in statement
     conn.commit.assert_called_once()
 
@@ -174,7 +174,7 @@ def test_merge_updates_existing_and_inserts_missing(mock_connect: MagicMock) -> 
 
     def execute(statement: str, params: Any = None) -> None:
         if statement.startswith("UPDATE"):
-            cur.rowcount = 1 if params == ["Ada", 1] else 0
+            cur.rowcount = 1 if params == ("Ada", 1) else 0
 
     cur.execute.side_effect = execute
     mock_connect.return_value = conn
@@ -367,7 +367,7 @@ def test_merge_requires_exact_unique_or_primary_key_constraint(
 
     assert cur.execute.call_args.args == (
         SQLServerDestination._merge_constraint_query(),
-        ["dbo", "users"],
+        ("dbo", "users"),
     )
     conn.commit.assert_not_called()
 
@@ -396,7 +396,7 @@ def test_merge_accepts_exact_composite_constraint_with_schema_introspection_disa
     assert result.success == 1
     assert cur.execute.call_args_list[2].args == (
         SQLServerDestination._merge_constraint_query(),
-        ["dbo", "users"],
+        ("dbo", "users"),
     )
     conn.commit.assert_called_once()
 
@@ -406,7 +406,7 @@ def test_skip_uses_savepoint_and_preserves_other_rows(mock_connect: MagicMock) -
     conn, cur = _connection()
 
     def execute(statement: str, params: Any = None) -> None:
-        if statement.startswith("INSERT") and params == [2]:
+        if statement.startswith("INSERT") and params == (2,):
             raise RuntimeError("bad row")
 
     cur.execute.side_effect = execute
@@ -565,7 +565,7 @@ def test_insert_handles_contiguous_record_signatures(mock_connect: MagicMock) ->
         "INSERT INTO [dbo].[users] ([id], [name]) VALUES (%s, %s)",
         "INSERT INTO [dbo].[users] ([id]) VALUES (%s)",
     ]
-    assert [call.args[1] for call in cur.execute.call_args_list[2:]] == [[1, "Ada"], [2]]
+    assert [call.args[1] for call in cur.execute.call_args_list[2:]] == [(1, "Ada"), (2,)]
 
 
 @patch.object(SQLServerDestination, "_connect")
@@ -619,7 +619,7 @@ def test_case_insensitive_collation_rejects_case_and_trailing_space_duplicates(
     assert cur.execute.call_args_list[3].args == (
         "SELECT column_name, COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS "
         "WHERE table_schema = %s AND table_name = %s AND column_name IN (%s)",
-        ["dbo", "users", "id"],
+        ("dbo", "users", "id"),
     )
     conn.commit.assert_not_called()
 
@@ -720,7 +720,7 @@ def test_merge_key_only_update_and_missing_output_key(mock_connect: MagicMock) -
     assert result.success == 1
     assert cur.execute.call_args.args == (
         "UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK) SET [id] = [id] WHERE [id] = %s",
-        [1],
+        (1,),
     )
     with pytest.raises(ValueError, match="missing from the model output"):
         SQLServerDestination()._load_upsert(
@@ -742,7 +742,7 @@ def test_merge_on_error_skip_recovers_and_commits(mock_connect: MagicMock) -> No
     def execute(statement: str, params: Any = None) -> None:
         nonlocal calls
         calls += 1
-        if statement.startswith("INSERT") and params == [2, "bad"]:
+        if statement.startswith("INSERT") and params == (2, "bad"):
             raise RuntimeError("constraint violation")
 
     cur.execute.side_effect = execute
@@ -961,12 +961,12 @@ def test_mirror_delete_validation_and_positive_predicate() -> None:
     )
     assert "NOT EXISTS" not in statement
     assert "EXISTS" in statement
-    assert params == [1, "eu"]
+    assert params == (1, "eu")
     count, count_params = destination._build_mirror_count(
         "dbo.users", ["id"], [(1,)], baseline=True
     )
     assert count.startswith("SELECT COUNT(*) FROM")
-    assert count_params == [1]
+    assert count_params == (1,)
     with pytest.raises(ValueError, match="at least one"):
         destination._build_mirror_delete("dbo.users", ["id"], [])
     with pytest.raises(ValueError, match="2000-parameter"):

@@ -182,7 +182,7 @@ class SQLServerDestination(BaseSqlDestination):
         try:
             cur.execute(
                 self._key_collation_query(config.upsert_key),
-                [schema, table, *config.upsert_key],
+                (schema, table, *config.upsert_key),
             )
             rows = cur.fetchall()
             collations = {
@@ -255,7 +255,7 @@ class SQLServerDestination(BaseSqlDestination):
         assert config.upsert_key
         schema, table = _split_table(config.table, config.schema_)
         try:
-            cur.execute(self._merge_constraint_query(), [schema, table])
+            cur.execute(self._merge_constraint_query(), (schema, table))
             rows = cur.fetchall()
         except Exception as exc:
             raise ValueError(
@@ -350,7 +350,7 @@ class SQLServerDestination(BaseSqlDestination):
                 self._writable_columns_query(
                     include_generated_always_type=include_generated_always_type
                 ),
-                [schema, table],
+                (schema, table),
             )
             rows = cur.fetchall()
         except Exception as exc:
@@ -592,10 +592,10 @@ class SQLServerDestination(BaseSqlDestination):
             try:
                 if use_savepoint:
                     cur.execute(f"SAVE TRANSACTION {_ROW_SAVEPOINT}")
-                values = [
+                values = tuple(
                     _serialize_config_value(record[column], column, config, schema)
                     for column in value_columns
-                ]
+                )
                 cur.execute(statement, values)
                 result.success += 1
             except Exception as exc:
@@ -638,14 +638,14 @@ class SQLServerDestination(BaseSqlDestination):
             try:
                 if use_savepoint:
                     cur.execute(f"SAVE TRANSACTION {_ROW_SAVEPOINT}")
-                key_values = [
+                key_values = tuple(
                     _serialize_config_value(record[column], column, config, schema)
                     for column in config.upsert_key
-                ]
-                update_values = [
+                )
+                update_values = tuple(
                     _serialize_config_value(record[column], column, config, schema)
                     for column in update_columns
-                ]
+                )
                 cur.execute(update_sql, update_values + key_values)
                 rowcount = getattr(cur, "rowcount", 0)
                 updated = (
@@ -654,10 +654,10 @@ class SQLServerDestination(BaseSqlDestination):
                 if not updated:
                     cur.execute(
                         insert_sql,
-                        [
+                        tuple(
                             _serialize_config_value(record[column], column, config, schema)
                             for column in columns
-                        ],
+                        ),
                     )
                 result.success += 1
             except Exception as exc:
@@ -735,7 +735,7 @@ class SQLServerDestination(BaseSqlDestination):
         scope_cols: list[str] | None = None,
         scopes: list[tuple[Any, ...]] | None = None,
         negate: bool = True,
-    ) -> tuple[str, list[Any]]:
+    ) -> tuple[str, tuple[Any, ...]]:
         if not keys:
             raise ValueError("SQL Server mirror delete requires at least one source key.")
         scope_parameter_count = len(scopes or []) * len(scope_cols or [])
@@ -771,7 +771,10 @@ class SQLServerDestination(BaseSqlDestination):
         )
         clauses.append(key_exists if not negate else f"NOT {key_exists}")
         params.extend(value for key in keys for value in key)
-        return f"DELETE target FROM {table_q} AS target WHERE " + " AND ".join(clauses), params
+        return (
+            f"DELETE target FROM {table_q} AS target WHERE " + " AND ".join(clauses),
+            tuple(params),
+        )
 
     def _build_mirror_count(
         self,
@@ -783,7 +786,7 @@ class SQLServerDestination(BaseSqlDestination):
         negate: bool = True,
         *,
         baseline: bool = False,
-    ) -> tuple[str, list[Any]]:
+    ) -> tuple[str, tuple[Any, ...]]:
         del baseline
         statement, params = self._build_mirror_delete(
             table, upsert_cols, keys, scope_cols, scopes, negate
@@ -808,7 +811,7 @@ class SQLServerDestination(BaseSqlDestination):
             "c.column_name, 'IsComputed') "
             "FROM INFORMATION_SCHEMA.COLUMNS AS c WHERE c.table_schema = %s "
             "AND c.table_name = %s ORDER BY c.ordinal_position",
-            [schema, table],
+            (schema, table),
         )
         result: list[DestinationTableColumn] = []
         generated_columns: set[str] = set()
@@ -858,7 +861,7 @@ class SQLServerDestination(BaseSqlDestination):
             "AND col.column_id = ic.column_id "
             "JOIN sys.types AS ty ON ty.user_type_id = col.user_type_id "
             "WHERE s.name = %s AND t.name = %s ORDER BY kc.name, ic.key_ordinal",
-            [schema, table],
+            (schema, table),
         )
         indexes: dict[str, list[str]] = {}
         for row in cur.fetchall():
