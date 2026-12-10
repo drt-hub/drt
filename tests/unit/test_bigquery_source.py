@@ -139,6 +139,34 @@ class TestJobConfig:
         _, kwargs = client.query.call_args
         assert kwargs["job_config"] == {"labels": {"app": "drt", "run_id": "abc123"}}
 
+    def test_build_client_uses_keyfile_credentials(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        client = MagicMock()
+        modules = _mocked_bq_modules(client)
+        service_account = MagicMock()
+        service_account.Credentials.from_service_account_file.return_value = "credentials"
+        modules["google.oauth2"] = MagicMock(service_account=service_account)
+        modules["google.oauth2.service_account"] = service_account
+
+        with patch.dict("sys.modules", modules):
+            result = BigQuerySource()._build_client(
+                _config(method="keyfile", keyfile="/keys/service-account.json", location="EU")
+            )
+
+        assert result is client
+        service_account.Credentials.from_service_account_file.assert_called_once_with(
+            "/keys/service-account.json"
+        )
+        modules["google.cloud.bigquery"].Client.assert_called_once_with(
+            project="my-proj", credentials="credentials", location="EU"
+        )
+
+    def test_build_client_explains_missing_optional_dependency(self) -> None:
+        config = _config()
+
+        with patch("builtins.__import__", side_effect=ImportError):
+            with pytest.raises(ImportError, match=r"drt-core\[bigquery\]"):
+                BigQuerySource()._build_client(config)
+
 
 class TestConnection:
     def test_connection_ok(self, mocked_bigquery: Any) -> None:

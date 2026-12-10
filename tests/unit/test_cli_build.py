@@ -345,8 +345,10 @@ def test_build_validates_project_hooks_for_the_resolved_source_before_source_cre
     result = runner.invoke(app, ["build", "--select", "b_plain"])
 
     assert result.exit_code == 1
+    # Project-level phases are not executed yet, so they are rejected before
+    # any source is constructed or any sync runs.
     assert "on_run_start" in result.output
-    assert "rest_api" in result.output
+    assert "not executed yet" in " ".join(result.output.split())
     assert patched_runtime["run_calls"] == []
 
 
@@ -361,6 +363,27 @@ def test_build_rejects_invalid_hook_templates_before_running_any_selected_sync(
 
     assert result.exit_code == 1
     assert "hook template error" in result.output
+    assert patched_runtime["run_calls"] == []
+
+
+def test_build_preflights_hook_support_for_all_selected_syncs(
+    project: Path, patched_runtime: dict[str, Any]
+) -> None:
+    (project / "syncs" / "b_plain.yml").write_text(
+        yaml.dump(
+            {
+                "name": "b_plain",
+                "model": "SELECT 2",
+                "destination": {"type": "rest_api", "url": "https://example.com"},
+                "sync": {"hooks": {"pre_extract": [{"sql": "SELECT 1"}]}},
+            }
+        )
+    )
+
+    result = runner.invoke(app, ["build", "--output", "json"])
+
+    assert result.exit_code == 1, result.output
+    assert "sync.hooks are not supported through drt build yet" in result.output
     assert patched_runtime["run_calls"] == []
 
 

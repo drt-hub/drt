@@ -14,10 +14,13 @@ Example ~/.drt/profiles.yml:
 from __future__ import annotations
 
 import sqlite3
+import time
 from collections.abc import Iterator
 from typing import Any
 
 from drt.config.credentials import ProfileConfigLike, SQLiteProfile
+from drt.sources.base import HookExecutionStatement, HookStatementOutcome
+from drt.sources.hooks import execute_hook_statements
 
 
 class SQLiteSource:
@@ -62,3 +65,42 @@ class SQLiteSource:
             return True
         except Exception:
             return False
+
+    def execute_hook(
+        self,
+        statements: list[HookExecutionStatement],
+        profile: ProfileConfigLike,
+        context: dict[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        if not isinstance(profile, SQLiteProfile):
+            raise TypeError("Expected SQLiteProfile")
+        if profile.database == ":memory:":
+            raise ValueError(
+                "SQLite source hooks require a file-backed database; ':memory:' uses "
+                "separate databases for the hook and extraction connections"
+            )
+
+        def execute(connection: sqlite3.Connection, sql: str, timeout: float) -> None:
+            deadline = time.monotonic() + timeout
+
+            def progress() -> int:
+                return int(time.monotonic() >= deadline)
+
+            connection.set_progress_handler(progress, 1000)
+            try:
+                connection.execute(sql)
+            finally:
+                connection.set_progress_handler(None, 0)
+
+        return execute_hook_statements(
+            statements,
+            context,
+            query_tags,
+            connect=lambda: sqlite3.connect(profile.database),
+            execute=execute,
+            close=lambda connection: connection.close(),
+            commit=lambda connection: connection.commit(),
+            rollback=lambda connection: connection.rollback(),
+            cancel=lambda connection: connection.interrupt(),
+        )

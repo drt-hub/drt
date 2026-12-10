@@ -238,6 +238,27 @@ def source_profile_class(type_name: str) -> type[Any] | None:
     return entry[0] if entry else None
 
 
+def registered_source_supports_sql_hooks(type_name: str) -> bool:
+    """Return whether a registered plugin source declares ``SqlHookSource``.
+
+    Built-in source types are deliberately handled by the hook configuration
+    module's static matrix, so this function never resolves a built-in's lazy
+    implementation (and therefore never imports an optional driver merely to
+    validate configuration).  Plugin registrations already carry their class;
+    inspect that class without constructing it.
+    """
+    _ensure_plugins_loaded()
+    entry = _source_registry.get(type_name)
+    if entry is None:
+        return False
+    _, source_class = entry
+    if isinstance(source_class, _LazyConnector):
+        return False
+    from drt.sources.base import is_sql_hook_source_class
+
+    return is_sql_hook_source_class(source_class)
+
+
 def get_destination(config: DestinationConfig) -> Destination | StagedDestination:
     """Get a destination instance for the given config.
 
