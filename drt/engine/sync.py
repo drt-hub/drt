@@ -777,7 +777,11 @@ def _execute_ai_batch(
             raise
         if stop_event.is_set():
             return index, record, AiOutcome("delivery_unknown", error_category="cancelled")
-        if sync_options.on_error == "fail" and outcome.kind != "success":
+        if (
+            sync_options.on_error == "fail"
+            and outcome.kind != "success"
+            and outcome.error_category != "cancelled"
+        ):
             stop_event.set()
         return index, record, outcome
 
@@ -819,8 +823,14 @@ def _execute_ai_batch(
             for worker_thread in workers:
                 worker_thread.join(max(0.0, deadline - time.monotonic()))
             raise payload
+        if payload[2].error_category == "cancelled":
+            continue
         completed.append(payload)
-        if sync_options.on_error == "fail" and payload[2].kind != "success":
+        if (
+            sync_options.on_error == "fail"
+            and payload[2].kind != "success"
+            and payload[2].error_category != "cancelled"
+        ):
             stop_event.set()
             # A provider call already in progress cannot be force-cancelled.
             # Give it a short opportunity to exit, but never let a row failure

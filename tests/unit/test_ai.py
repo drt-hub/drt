@@ -875,6 +875,81 @@ def test_ai_fatal_error_stops_concurrent_calls_and_later_batches(
     observer.on_sync_completed.assert_not_called()
 
 
+@pytest.mark.parametrize("failure_kind", ["refusal", "provider"])
+def test_ai_initiating_failure_survives_sibling_cancellation(
+    tmp_path: Path, failure_kind: str
+) -> None:
+    from drt.config.base import RateLimitConfig
+
+    class _FirstFailureClient(FakeAiClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.started = [threading.Event() for _ in range(3)]
+            self.failure_started = threading.Event()
+            self.calls: list[int] = []
+            self._lock = threading.Lock()
+
+        def generate(self, request: AiRequest) -> AiOutcome:
+            row_id = int(request.prompt)
+            with self._lock:
+                self.calls.append(row_id)
+            self.started[row_id].set()
+            if row_id == 0:
+                assert all(event.wait(timeout=1) for event in self.started)
+                self.failure_started.set()
+                # Let sibling cancellations reach the result queue first.
+                time.sleep(0.02)
+                if failure_kind == "provider":
+                    raise AiProviderError("call 1 fatal", request_sent=True)
+                return AiOutcome("refusal", stop_reason="refusal")
+            assert self.failure_started.wait(timeout=1)
+            return AiOutcome("delivery_unknown", error_category="cancelled")
+
+        def classify_error(self, error: BaseException, *, request_sent: bool) -> str:
+            del error, request_sent
+            return "fatal"
+
+    sync = _sync(**_ai(batch_size=3, concurrency=3, prompt="{{ row.id }}"))
+    sync = sync.model_copy(
+        update={
+            "sync": sync.sync.model_copy(
+                update={"rate_limit": RateLimitConfig(requests_per_second=0)}
+            )
+        }
+    )
+    client = _FirstFailureClient()
+    source = _Source([{"id": 0}, {"id": 1}, {"id": 2}])
+    destination = _Destination()
+
+    if failure_kind == "provider":
+        with pytest.raises(AiProviderError, match="call 1 fatal"):
+            run_sync(
+                sync,
+                source,
+                destination,
+                BigQueryProfile(type="bigquery", project="p", dataset="d"),
+                tmp_path,
+                ai_client=client,
+                allow_ai_execution=True,
+            )
+    else:
+        result = run_sync(
+            sync,
+            source,
+            destination,
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            ai_client=client,
+            allow_ai_execution=True,
+        )
+        assert result.failed == 1
+        assert len(result.row_errors) == 1
+        assert result.success == 0
+
+    assert set(client.calls) == {0, 1, 2}
+    assert destination.calls == []
+
+
 def test_ai_row_failure_stops_waiting_for_blocked_provider(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
