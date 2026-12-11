@@ -101,6 +101,48 @@ def test_diff_with_dry_run_runs(project: Path, monkeypatch: pytest.MonkeyPatch) 
     assert "no comparison available" in result.output
 
 
+def test_dry_run_contract_failure_is_rendered_with_category_and_column(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.cli import main as cli_main
+    from drt.config import credentials as creds
+    from drt.engine import sync as sync_module
+
+    class _FakeResult:
+        success = 0
+        failed = 1
+        skipped = 0
+        skipped_no_match = 0
+        rows_extracted = 1
+        row_errors: list[Any] = []
+        errors = ["Column contract violation: 'email' expected string, actual integer."]
+        watermark_source: str | None = None
+        cursor_value_used: str | None = None
+        watermark_lag: str | None = None
+        limit_applied: int | None = None
+        duration_seconds = 0.01
+        interrupted = False
+        run_id: str | None = None
+        sync_run_id: str | None = "fake-sync-run-id"
+
+    monkeypatch.setattr(sync_module, "run_sync", lambda *_a, **_k: _FakeResult())
+    monkeypatch.setattr(
+        creds,
+        "load_profile",
+        lambda *_a, **_k: creds.DuckDBProfile(type="duckdb"),
+        raising=False,
+    )
+    monkeypatch.setattr(cli_main, "_get_source", lambda *_a, **_k: object(), raising=False)
+    monkeypatch.setattr(cli_main, "_get_destination", lambda *_a, **_k: object(), raising=False)
+
+    result = runner.invoke(app, ["run", "--dry-run"])
+
+    assert result.exit_code == 1
+    assert "Column contract violation" in result.output
+    assert "email" in result.output
+    assert "integer" in result.output
+
+
 def test_diff_json_mode_embeds_diff(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """--output json --dry-run --diff embeds diff dict in the per-sync entry."""
     import json as _json

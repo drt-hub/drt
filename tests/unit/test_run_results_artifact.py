@@ -92,6 +92,38 @@ def test_matches_output_json_syncs_entries(project: Path) -> None:
     assert artifact_data["invocation"]["duration_seconds"] == stdout_data["total_duration_seconds"]
 
 
+def test_verbose_ai_prompt_preview_is_console_only(project: Path) -> None:
+    (project / "syncs" / "users.yml").write_text(
+        yaml.safe_dump(
+            {
+                "name": "users",
+                "model": "SELECT 1 AS id",
+                "destination": {
+                    "type": "file",
+                    "format": "csv",
+                    "path": str(project / "out.csv"),
+                },
+                "sync": {
+                    "ai": {
+                        "model": "claude-sonnet-test",
+                        "prompt": "sk-test-token-1234567890123456 {{ row.id }}",
+                        "output_schema": {"type": "object"},
+                    }
+                },
+            }
+        )
+    )
+
+    result = runner.invoke(app, ["run", "--select", "users", "--dry-run", "--verbose"])
+    assert result.exit_code == 0, result.output
+    assert "sk-test-token-1234567890123456" not in result.output
+    assert "« redacted » 1" in result.output
+
+    artifact = (project / "target" / "drt" / "run_results.json").read_text()
+    assert "sk-test-token-1234567890123456" not in artifact
+    assert "ai_prompt_previews" not in artifact
+
+
 def test_target_path_option_redirects_the_write(project: Path) -> None:
     result = runner.invoke(app, ["run", "--select", "users", "--target-path", "custom_target"])
     assert result.exit_code == 0
