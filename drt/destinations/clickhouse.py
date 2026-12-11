@@ -148,8 +148,6 @@ class ClickHouseDestination:
             or not ({"manage_table", "on_schema_change", "version_column"} & configured_fields)
         ):
             return TablePreparation(records)
-        self._managed_validate_declared_string_values(records, sync_options._source_column_types)
-
         batch_columns = self._managed_union_columns(records)
         normalized_batch = {column: column for column in batch_columns}
         # Preserve the first-seen order from the batch. This is part of the
@@ -172,6 +170,10 @@ class ClickHouseDestination:
         )
 
         if self._managed_table_checked:
+            records = self._managed_filter_columns(records, config.table)
+            self._managed_validate_declared_string_values(
+                records, sync_options._source_column_types
+            )
             self._managed_validate_required_columns(records, config.table)
             sparse = bool(config.upsert_key) and self._managed_batch_is_sparse(
                 records, self._managed_known_destination_types
@@ -209,7 +211,11 @@ class ClickHouseDestination:
                     if self._managed_allowed_columns is None:
                         self._managed_allowed_columns = set(self._managed_known_columns)
                     warnings.append(self._managed_ignore_warning(config.table, new_columns))
-                elif new_columns:
+                    records = self._managed_filter_columns(records, config.table)
+                self._managed_validate_declared_string_values(
+                    records, sync_options._source_column_types
+                )
+                if new_columns and config.on_schema_change != "ignore":
                     for column in new_columns:
                         ddl.append(
                             self._managed_build_add_column(
@@ -258,6 +264,9 @@ class ClickHouseDestination:
                         return TablePreparation(records)
                     raise ValueError(message)
 
+                self._managed_validate_declared_string_values(
+                    records, sync_options._source_column_types
+                )
                 statement = self._managed_build_create_table(
                     config, source_columns, sync_options._source_column_types, records
                 )
@@ -330,6 +339,7 @@ class ClickHouseDestination:
                         f"column(s) {sorted(missing_scope)}; on_schema_change='ignore' "
                         "cannot load a scoped mirror without those destination columns."
                     )
+            new_columns = [column for column in source_columns if column not in by_name]
             self._managed_validate_required_columns(records, config.table)
             missing_upsert_columns = [key for key in active_upsert_keys if key not in by_name]
             if missing_upsert_columns:
@@ -337,7 +347,6 @@ class ClickHouseDestination:
                     f"Destination table {config.table!r} is missing upsert_key column(s) "
                     f"{missing_upsert_columns}; drt never adds or changes key constraints."
                 )
-            new_columns = [column for column in source_columns if column not in by_name]
             sparse_columns = dict(self._managed_known_destination_types)
             new_column_types: dict[str, str] = {}
             if config.on_schema_change == "append_new_columns":
@@ -389,6 +398,12 @@ class ClickHouseDestination:
                         "but it must be a UInt/Int or DateTime family column. Migrate the "
                         "table before loading."
                     )
+            if new_columns and config.on_schema_change == "ignore":
+                self._managed_allowed_columns = set(by_name)
+            records = self._managed_filter_columns(records, config.table)
+            self._managed_validate_declared_string_values(
+                records, sync_options._source_column_types
+            )
             if self._managed_is_replacing_merge_tree:
                 self._managed_validate_replacing_merge_records(
                     records, sparse_columns, config.table
@@ -421,7 +436,6 @@ class ClickHouseDestination:
             if new_columns and config.on_schema_change == "fail":
                 raise self._managed_new_columns_error(config.table, new_columns)
             if new_columns and config.on_schema_change == "ignore":
-                self._managed_allowed_columns = set(by_name)
                 warnings.append(self._managed_ignore_warning(config.table, new_columns))
             elif new_columns:
                 statements = [

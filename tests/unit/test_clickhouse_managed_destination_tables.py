@@ -662,13 +662,15 @@ def test_ignore_skips_type_inference_for_unwritable_columns(dry_run: bool) -> No
     ]
     config = _config(manage_table=True, on_schema_change="ignore")
     records = [{"id": 1, "ignored": object()}]
+    options = SyncOptions()
+    options._source_column_types = {"ignored": "string"}
 
     with patch.object(destination, "_connect", return_value=client):
         if dry_run:
-            preparation = destination.prepare_table(records, config, SyncOptions(), dry_run=True)
+            preparation = destination.prepare_table(records, config, options, dry_run=True)
             assert preparation.records == [{"id": 1}]
         else:
-            result = destination.load(records, config, SyncOptions())
+            result = destination.load(records, config, options)
             assert result.success == 1
             assert client.insert.call_args.args[1] == [[1]]
 
