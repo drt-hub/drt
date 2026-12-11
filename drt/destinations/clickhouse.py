@@ -148,6 +148,7 @@ class ClickHouseDestination:
             or not ({"manage_table", "on_schema_change", "version_column"} & configured_fields)
         ):
             return TablePreparation(records)
+        self._managed_validate_declared_string_values(records, sync_options._source_column_types)
 
         batch_columns = self._managed_union_columns(records)
         normalized_batch = {column: column for column in batch_columns}
@@ -850,6 +851,23 @@ class ClickHouseDestination:
                 )
 
     @staticmethod
+    def _managed_validate_declared_string_values(
+        records: list[dict[str, Any]], source_types: dict[str, str]
+    ) -> None:
+        for column, source_type in source_types.items():
+            normalized_source_type = source_type.strip().lower()
+            if not any(
+                token in normalized_source_type for token in ("char", "text", "string", "uuid")
+            ):
+                continue
+            values = [
+                record[column]
+                for record in records
+                if column in record and record[column] is not None
+            ]
+            ClickHouseDestination._managed_validate_string_values(column, source_type, values)
+
+    @staticmethod
     def _managed_numeric_text(value: Any) -> Any:
         if isinstance(value, Decimal):
             return format(value, "f")
@@ -1041,6 +1059,14 @@ class ClickHouseDestination:
             raise ValueError(
                 f"Values for ClickHouse column {column!r} exceed {data_type} range "
                 f"[{lower}, {upper}]; refusing the batch before CREATE or INSERT."
+            )
+
+    @staticmethod
+    def _managed_validate_string_values(column: str, source_type: str, values: list[Any]) -> None:
+        if any(not isinstance(value, (bytes, str)) for value in values):
+            raise ValueError(
+                f"Values for ClickHouse column {column!r} declared as {source_type!r} "
+                "must be strings (bytes or str); refusing the batch before CREATE or ALTER."
             )
 
     @staticmethod
