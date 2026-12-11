@@ -1,10 +1,11 @@
 # AI enrichment step (`sync.ai`)
 
-Status: **dry-run only until PR 2**. Phase 1 accepts and validates an AI
-enrichment block, renders masked prompts, and estimates input tokens. It never
-calls a model. A non-dry-run sync, `drt plan`/`drt apply`, MCP execution,
-`drt serve`, and library/orchestrator execution fail closed with a clear
-“not executed yet” error.
+Status: **executes for `drt run`**. A realtime run renders the post-mask
+prompt, calls the configured Anthropic model per row, and merges the structured
+result under `row.ai`. `drt plan`/`drt apply`, MCP execution, `drt serve`,
+`drt retry`, `drt test`/`drt build`, and library/orchestrator execution remain
+fail-closed; they never call the model. `skip_unchanged` is reserved for PR 2b
+and is rejected at execution time with a clear “not available yet” error.
 
 ```yaml
 sync:
@@ -26,6 +27,9 @@ sync:
     key: customer_id
     auth:
       api_key_env: ANTHROPIC_API_KEY
+    prompt_cache: false       # cache only drt's stable system prefix
+    concurrency: 4            # bounded per-sync worker count (1–32)
+    max_output_tokens: 1024
 ```
 
 The block is strict: unknown fields, unsupported providers/modes, malformed
@@ -33,10 +37,15 @@ Jinja, and invalid JSON Schema are rejected by `drt validate`. The reserved
 top-level `ai` row namespace cannot be used by declared columns, mappings, or
 keys. `skip_unchanged: true` requires `sync.ai.key` or a destination
 `upsert_key`; its durable sidecar behavior is part of the later execution PR.
+`sync.ai` cannot be combined with `sync.mode: replace` or `sync.mode: mirror`:
+those modes can change or delete destination rows before a failed AI row is
+known. An incremental sync also cannot use an append-only
+`destination.mode: insert`, because replay after an AI failure would duplicate
+rows; use `destination.mode: merge` with an `upsert_key` instead.
 
 Prompt preparation follows the normal sync pipeline:
 
-`destination lookups` → `computed_fields` → `field_mappings` → `sync.mask` →
+`computed_fields` → destination lookups → `field_mappings` → `sync.mask` →
 prompt rendering.
 
 Masking therefore happens before a prompt can see a value, including values
@@ -44,25 +53,41 @@ added by a lookup. The prompt uses the project's strict sandboxed Jinja
 renderer and only receives `row`.
 
 `drt run --dry-run` renders one prompt for each eligible row and reports the
-prompt count and adapter token estimate. `max_rows` and `max_input_tokens` are
-checked before any model spend; phase 1 performs no generation at all. Prompt
+prompt count and Anthropic `count_tokens` estimate without a generation call.
+`max_rows` and `max_input_tokens` are checked before any model spend. Prompt
 previews are omitted unless `--verbose` is requested, and are bounded and
 redacted. `--dry-run --diff` may still show deterministic source changes, but
 does not invent an AI result.
 
-### Known limits
-
 The preflight consumes the source stream without retaining its rows. Once the
 guards pass, the ordinary dry-run pipeline re-extracts the source for its load
-pass. The guard pass and the dry-run output can therefore see different source
-snapshots if the source changes between extractions: the AI prompt count and
-token estimate come from the preflight extraction, while the dry-run rows and
-diff come from the second extraction. Execution is not available in this
-release; guards will be enforced again when execution is enabled.
-For a stable view, use a source snapshot or a materialized model.
+pass. This means preflight and dry-run can observe different source snapshots
+if the source changes between extractions: the AI prompt count and token
+estimate come from the preflight extraction, while the dry-run rows and diff
+come from the second extraction. This is a known phase-one limitation. The
+execution/generation phase in PR 2 will also re-extract the source, and will
+enforce the AI guards again during execution.
 
 The provider contract is internal and provider-neutral. It covers request
 rendering, output schema, token estimation, error classification, usage
 reporting, and the outcomes `success`, `refusal`, `invalid_output`,
-`retryable`, and `delivery_unknown`. The Anthropic SDK is not a phase-one
-dependency or import.
+`retryable`, and `delivery_unknown`. Install the optional SDK with
+`pip install 'drt-core[ai]'`; it is imported lazily. The SDK's built-in retries
+are disabled so drt's rate limiter and commit-aware retry policy remain the
+only retry layer. A proven pre-send transport failure may retry; ambiguous
+post-send failures become row-level DLQ entries and are not replayed.
+
+Provider HTTP configuration/authentication failures (400, 401, 403 and 404)
+are run-level fatal errors, not row-level DLQs. Under `on_error: fail`, the
+first refusal, invalid output, or delivery-unknown result stops the run before
+the next batch, finalization, or sync-state/watermark persistence. Under
+`on_error: skip`, the failed row goes to the DLQ and the watermark is capped at
+that row's position for the rest of the run.
+
+A fatal provider error also sets a shared stop flag: workers do not start new
+provider calls after the flag is set. HTTP calls already in flight cannot be
+force-cancelled, so drt ignores their results and waits for at most one second
+for them to exit before returning the fatal error. Calls already sent may still
+be billed by the provider.
+
+The adapter follows Anthropic's [structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs), [token counting](https://platform.claude.com/docs/en/api/beta/messages/count_tokens), [prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching), and [stop-reason](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons) documentation. The SDK's [retry configuration](https://platform.claude.com/docs/en/cli-sdks-libraries/sdks/python) is set to `max_retries=0`.

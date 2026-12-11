@@ -5,20 +5,22 @@ from drt.ai.contract import (
     AiErrorKind,
     AiOutcome,
     AiOutcomeKind,
+    AiProviderError,
     AiRequest,
     AiUsage,
-    AnthropicAdapter,
     FakeAiClient,
     ensure_ai_execution_allowed,
     get_ai_client,
     redact_prompt_preview,
 )
+from drt.ai.providers.anthropic import AnthropicAdapter
 
 __all__ = [
     "AiClient",
     "AiErrorKind",
     "AiOutcome",
     "AiOutcomeKind",
+    "AiProviderError",
     "AiRequest",
     "AiUsage",
     "AnthropicAdapter",

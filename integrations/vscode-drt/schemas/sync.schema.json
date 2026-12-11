@@ -97,6 +97,24 @@
           "default": null,
           "title": "Key"
         },
+        "prompt_cache": {
+          "default": false,
+          "title": "Prompt Cache",
+          "type": "boolean"
+        },
+        "concurrency": {
+          "default": 4,
+          "exclusiveMinimum": 0,
+          "maximum": 32,
+          "title": "Concurrency",
+          "type": "integer"
+        },
+        "max_output_tokens": {
+          "default": 1024,
+          "exclusiveMinimum": 0,
+          "title": "Max Output Tokens",
+          "type": "integer"
+        },
         "auth": {
           "$ref": "#/$defs/AiAuthConfig"
         }
