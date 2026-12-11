@@ -6,6 +6,7 @@ import builtins
 import sys
 import threading
 import time
+import tracemalloc
 from collections.abc import Iterator
 from pathlib import Path
 from types import SimpleNamespace
@@ -872,6 +873,159 @@ def test_ai_fatal_error_stops_concurrent_calls_and_later_batches(
 
     assert set(client.calls) <= {0, 1}
     observer.on_sync_completed.assert_not_called()
+
+
+def test_ai_row_failure_stops_waiting_for_blocked_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.config.base import RateLimitConfig
+
+    class _BlockedFailureClient(FakeAiClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.failure_started = threading.Event()
+            self.blocked_started = threading.Event()
+            self.release = threading.Event()
+            self.blocked_finished = threading.Event()
+
+        def generate(self, request: AiRequest) -> AiOutcome:
+            row_id = int(request.prompt)
+            if row_id == 0:
+                self.failure_started.set()
+                assert self.blocked_started.wait(timeout=1)
+                return AiOutcome("refusal")
+            assert self.failure_started.wait(timeout=1)
+            self.blocked_started.set()
+            self.release.wait(timeout=2)
+            self.blocked_finished.set()
+            return AiOutcome("success", output={})
+
+    sync = _sync(**_ai(batch_size=2, concurrency=2, prompt="{{ row.id }}"))
+    sync = sync.model_copy(
+        update={
+            "sync": sync.sync.model_copy(
+                update={"rate_limit": RateLimitConfig(requests_per_second=0)}
+            )
+        }
+    )
+    client = _BlockedFailureClient()
+    monkeypatch.setattr("drt.engine.sync._AI_CANCELLATION_GRACE_SECONDS", 0.05)
+
+    started = time.monotonic()
+    try:
+        result = run_sync(
+            sync,
+            _Source([{"id": 0}, {"id": 1}]),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            ai_client=client,
+            allow_ai_execution=True,
+        )
+        assert time.monotonic() - started < 0.5
+        assert result.failed == 1
+        assert client.blocked_started.is_set()
+        assert not client.blocked_finished.is_set()
+    finally:
+        client.release.set()
+        assert client.blocked_finished.wait(timeout=1)
+
+
+def test_ai_watermark_clamp_does_not_retain_full_cursor_history(tmp_path: Path) -> None:
+    from drt.config.base import RateLimitConfig
+    from drt.engine.observer import StatePersistingObserver
+    from drt.state.manager import StateManager, SyncState
+
+    row_count = 200_000
+
+    class _LargeSource:
+        def extract(
+            self,
+            query: str,
+            config: BigQueryProfile,
+            *,
+            query_tags: dict[str, str] | None = None,
+        ) -> Iterator[dict[str, Any]]:
+            del query, config, query_tags
+            yield from ({"id": index, "updated_at": f"{index:06d}"} for index in range(row_count))
+
+    class _DiscardingDestination(_Destination):
+        def load(
+            self,
+            records: list[dict[str, Any]],
+            config: DestinationConfig,
+            sync_options: SyncOptions,
+        ) -> SyncResult:
+            del config, sync_options
+            self.loaded = getattr(self, "loaded", 0) + len(records)
+            return SyncResult(success=len(records))
+
+    class _OneFailureClient(FakeAiClient):
+        def render_request(self, config: Any, prompt: str) -> AiRequest:
+            return AiRequest(config.model, prompt, config.output_schema)
+
+        def generate(self, request: AiRequest) -> AiOutcome:
+            self.generated += 1
+            return (
+                AiOutcome("refusal")
+                if request.prompt == "100000"
+                else AiOutcome("success", output={})
+            )
+
+    sync = _sync(
+        **_ai(
+            batch_size=1000,
+            concurrency=1,
+            max_rows=row_count,
+            max_input_tokens=row_count,
+            prompt="{{ row.id }}",
+        )
+    )
+    sync = sync.model_copy(
+        update={
+            "sync": sync.sync.model_copy(
+                update={
+                    "mode": "incremental",
+                    "cursor_field": "updated_at",
+                    "on_error": "skip",
+                    "rate_limit": RateLimitConfig(requests_per_second=0),
+                }
+            )
+        }
+    )
+    state_manager = StateManager(tmp_path)
+    state_manager.save_sync(
+        SyncState(
+            sync_name=sync.name,
+            last_run_at="2026-01-01T00:00:00Z",
+            records_synced=0,
+            status="success",
+            last_cursor_value="000000",
+        )
+    )
+    destination = _DiscardingDestination()
+    client = _OneFailureClient(estimated_tokens=1)
+
+    tracemalloc.start()
+    try:
+        result = run_sync(
+            sync,
+            _LargeSource(),
+            destination,
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            state_manager=state_manager,
+            observer=StatePersistingObserver(state_manager, None),
+            ai_client=client,
+            allow_ai_execution=True,
+        )
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+
+    assert result.failed == 1
+    assert destination.loaded == row_count - 1
+    assert peak < 50 * 1024 * 1024
 
 
 def test_ai_rejects_replace_mode_before_execution() -> None:

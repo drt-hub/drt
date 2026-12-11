@@ -807,6 +807,7 @@ def _execute_ai_batch(
     for worker_thread in workers:
         worker_thread.start()
 
+    stopped_after_failure = False
     for _ in requests:
         kind, payload = result_queue.get()
         if kind == "error":
@@ -819,9 +820,21 @@ def _execute_ai_batch(
                 worker_thread.join(max(0.0, deadline - time.monotonic()))
             raise payload
         completed.append(payload)
+        if sync_options.on_error == "fail" and payload[2].kind != "success":
+            stop_event.set()
+            # A provider call already in progress cannot be force-cancelled.
+            # Give it a short opportunity to exit, but never let a row failure
+            # make the sync wait for the provider's full HTTP timeout. Results
+            # arriving after this point are deliberately ignored.
+            deadline = time.monotonic() + _AI_CANCELLATION_GRACE_SECONDS
+            for worker_thread in workers:
+                worker_thread.join(max(0.0, deadline - time.monotonic()))
+            stopped_after_failure = True
+            break
 
-    for worker_thread in workers:
-        worker_thread.join()
+    if not stopped_after_failure:
+        for worker_thread in workers:
+            worker_thread.join()
 
     successes: list[dict[str, Any]] = []
     failures: list[tuple[int, dict[str, Any], AiOutcome]] = []
@@ -2562,7 +2575,7 @@ def _run_sync_body(
     window_keyless_dlq_ids: set[str] = set()
     window_keyless_row_ordinal = 0
     ai_watermark_ceiling: str | None = None
-    ai_cursor_values_seen: list[str] = []
+    ai_safe_cursor_value: str | None = last_cursor_value
     window_upsert_key = (
         getattr(sync.destination, "upsert_key", None) if window_bounds is not None else None
     )
@@ -2607,6 +2620,7 @@ def _run_sync_body(
             batch_cursor_values: list[Any | None] = [
                 row.get(cursor_field) if cursor_field is not None else None for row in record_batch
             ]
+            cursor_value_before_batch = new_cursor_value
             batch_pre_metadata_records: list[dict[str, Any] | None] = [None] * len(record_batch)
             # Cooperative shutdown — break before processing this batch.
             # Existing batches are already finalized; partial state save below
@@ -2702,7 +2716,6 @@ def _run_sync_body(
                     val = row.get(cursor_field)
                     if val is not None:
                         str_val = _stringify_cursor_value(val)
-                        ai_cursor_values_seen.append(str_val)
                         if ai_watermark_ceiling is not None and not _cursor_gt(
                             ai_watermark_ceiling, str_val
                         ):
@@ -2892,35 +2905,54 @@ def _run_sync_body(
                     # never let them move the watermark past the lowest
                     # failed AI cursor. This is the same cursor ceiling a
                     # failed row establishes for the ordinary load path.
-                    failed_cursor_values = [
-                        _stringify_cursor_value(batch_cursor_values[index])
-                        for index, _, _ in ai_failures
-                        if batch_cursor_values[index] is not None
-                    ]
-                    if failed_cursor_values:
-                        failed_cursor_value = failed_cursor_values[0]
-                        for candidate in failed_cursor_values[1:]:
-                            if _cursor_gt(failed_cursor_value, candidate):
-                                failed_cursor_value = candidate
-                        if ai_watermark_ceiling is None or _cursor_gt(
-                            ai_watermark_ceiling, failed_cursor_value
+                    failed_cursor_value: str | None = None
+                    for failed_index, _, _ in ai_failures:
+                        cursor = batch_cursor_values[failed_index]
+                        if cursor is None:
+                            continue
+                        candidate = _stringify_cursor_value(cursor)
+                        if failed_cursor_value is None or _cursor_gt(
+                            failed_cursor_value, candidate
+                        ):
+                            failed_cursor_value = candidate
+                    if failed_cursor_value is not None:
+                        previous_ceiling = ai_watermark_ceiling
+                        if previous_ceiling is None or _cursor_gt(
+                            previous_ceiling, failed_cursor_value
                         ):
                             ai_watermark_ceiling = failed_cursor_value
+                            # A prior batch's maximum is enough when it is
+                            # below the new ceiling. If the ceiling moves
+                            # below that maximum, retain no history: the
+                            # pre-run watermark is the safe O(1) fallback.
+                            if cursor_value_before_batch is None or _cursor_gt(
+                                ai_watermark_ceiling, cursor_value_before_batch
+                            ):
+                                ai_safe_cursor_value = cursor_value_before_batch
+                            else:
+                                ai_safe_cursor_value = last_cursor_value
+                        elif ai_safe_cursor_value is None:
+                            ai_safe_cursor_value = last_cursor_value
+
                         # The failed cursor is an exclusive ceiling: persisting
                         # it would skip the failed row for sources whose next
-                        # extraction uses ``cursor > watermark``.  Keep only
-                        # the greatest cursor strictly below the lowest failed
-                        # cursor, or the watermark from before this run when
-                        # there is no such row (including equal cursors).
-                        safe_cursor_value = last_cursor_value
-                        for candidate in ai_cursor_values_seen:
-                            if not _cursor_gt(failed_cursor_value, candidate):
+                        # extraction uses ``cursor > watermark``. Track only
+                        # this batch's greatest successful cursor below the
+                        # lowest failed cursor, then merge that scalar into the
+                        # run-level safe candidate.
+                        assert ai_watermark_ceiling is not None
+                        failed_indices = {failed_index for failed_index, _, _ in ai_failures}
+                        for index, cursor in enumerate(batch_cursor_values):
+                            if index in failed_indices or cursor is None:
                                 continue
-                            if safe_cursor_value is None or _cursor_gt(
-                                candidate, safe_cursor_value
+                            candidate = _stringify_cursor_value(cursor)
+                            if not _cursor_gt(ai_watermark_ceiling, candidate):
+                                continue
+                            if ai_safe_cursor_value is None or _cursor_gt(
+                                candidate, ai_safe_cursor_value
                             ):
-                                safe_cursor_value = candidate
-                        new_cursor_value = safe_cursor_value
+                                ai_safe_cursor_value = candidate
+                        new_cursor_value = ai_safe_cursor_value
 
                 failed_indices = {failed_index for failed_index, _, _ in ai_failures}
                 successful_original_indices = [
@@ -2930,6 +2962,25 @@ def _run_sync_body(
                 batch_window_cursors = [
                     batch_window_cursors[index] for index in successful_original_indices
                 ]
+                if cursor_field and extract_limit is None:
+                    for index in successful_original_indices:
+                        cursor = batch_cursor_values[index]
+                        if cursor is None:
+                            continue
+                        candidate = _stringify_cursor_value(cursor)
+                        if ai_watermark_ceiling is not None and not _cursor_gt(
+                            ai_watermark_ceiling, candidate
+                        ):
+                            continue
+                        if new_cursor_value is None or _cursor_gt(candidate, new_cursor_value):
+                            new_cursor_value = candidate
+                        if ai_watermark_ceiling is not None and (
+                            ai_safe_cursor_value is None
+                            or _cursor_gt(candidate, ai_safe_cursor_value)
+                        ):
+                            ai_safe_cursor_value = candidate
+                    if ai_watermark_ceiling is not None:
+                        new_cursor_value = ai_safe_cursor_value
                 if not record_batch:
                     continue
 
