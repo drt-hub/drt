@@ -7,9 +7,7 @@ Public docstring lives on the ``@mcp.tool()`` wrapper in
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
-
-from drt.mcp.tools._retry_safety import error_summary, safe_mcp_output
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from drt.mcp._context import McpContext
@@ -24,18 +22,10 @@ def get_manifest(
 ) -> dict[str, Any]:
     from drt.docs.builder import build_manifest
 
-    try:
-        return cast(
-            dict[str, Any],
-            safe_mcp_output(
-                build_manifest(
-                    ctx.project_dir,
-                    include_state=include_state,
-                    full_labels=full_labels,
-                    history_depth=history_depth,
-                    manifest_path=Path(manifest_path) if manifest_path is not None else None,
-                ).to_dict()
-            ),
-        )
-    except Exception as exc:
-        return error_summary(exc)
+    return build_manifest(
+        ctx.project_dir,
+        include_state=include_state,
+        full_labels=full_labels,
+        history_depth=history_depth,
+        manifest_path=Path(manifest_path) if manifest_path is not None else None,
+    ).to_dict()

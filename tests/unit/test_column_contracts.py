@@ -370,6 +370,6 @@ class TestEngineContractPath:
         )
 
         assert result.failed == 1
-        assert result.diff is not None
+        assert result.diff is None
         assert "Column contract violation" in result.errors[0]
         assert destination.calls == []

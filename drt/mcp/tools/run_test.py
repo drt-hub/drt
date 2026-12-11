@@ -6,10 +6,7 @@ Public docstring lives on the ``@mcp.tool()`` wrapper in
 
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
-
-from drt.mcp.tools._retry_safety import error_summary, safe_mcp_output, safe_record
 
 if TYPE_CHECKING:
     from drt.config.models import SyncConfig
@@ -39,38 +36,7 @@ def _run_unit_tests(
         quiet=True,
         project=project,
     )
-    return {
-        "status": "failed" if had_failures else "passed",
-        "results": _safe_results(results),
-    }
-
-
-def _safe_results(results: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
-    """Remove connector/record text from delegated test results."""
-    safe: list[dict[str, Any]] = []
-    for result in results:
-        safe_result = safe_mcp_output(dict(result))
-        safe_tests: list[dict[str, Any]] = []
-        for test in result.get("tests", []):
-            safe_test = safe_mcp_output(dict(test))
-            if "mismatches" in safe_test:
-                safe_test["mismatches"] = safe_record(safe_test["mismatches"])
-            if "error" in safe_test:
-                # The delegated test runner stores exception text as a
-                # string. It is runtime data, so expose only its category and
-                # count rather than the connector/model response.
-                safe_test.pop("error")
-                safe_test.update(error_summary(None))
-            stored = safe_test.get("failures_stored")
-            if isinstance(stored, dict) and "error" in stored:
-                safe_stored = dict(stored)
-                safe_stored.pop("error")
-                safe_stored.update(error_summary(None))
-                safe_test["failures_stored"] = safe_stored
-            safe_tests.append(safe_test)
-        safe_result["tests"] = safe_tests
-        safe.append(safe_result)
-    return safe
+    return {"status": "failed" if had_failures else "passed", "results": results}
 
 
 def run_test(
@@ -144,7 +110,7 @@ def run_test(
 
     response: dict[str, Any] = {
         "status": "failed" if had_failures else "passed",
-        "results": _safe_results(results),
+        "results": results,
     }
     if dry_run:
         response["dry_run"] = True

@@ -8,8 +8,6 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING, Any
 
-from drt.mcp.tools._retry_safety import error_summary, safe_error_text
-
 if TYPE_CHECKING:
     from drt.mcp._context import McpContext
 
@@ -70,10 +68,7 @@ def validate(
         except SelectionError as exc:
             error_keys = _match_error_keys(result.errors, select or [])
             if not error_keys:
-                return {
-                    "valid": [],
-                    "errors": {"selection": [safe_error_text(exc, limit=None)]},
-                }
+                return {"valid": [], "errors": {"selection": [str(exc)]}}
             selected = []
         selected_names = {sync.name for sync in selected}
         result.errors = _filter_validation_errors(
@@ -112,12 +107,10 @@ def validate(
     idempotency_findings = _find_ineffective_native_idempotency_keys(result.syncs)
     idempotency_warnings_by_sync: dict[str, list[str]] = {}
     for f in idempotency_findings:
-        idempotency_warnings_by_sync.setdefault(f.sync_name, []).append(
-            safe_error_text(f.message, limit=None)
-        )
+        idempotency_warnings_by_sync.setdefault(f.sync_name, []).append(f.message)
 
     errors = {
-        name: [safe_error_text(_strip_control_characters(error), limit=None) for error in messages]
+        name: [_strip_control_characters(error) for error in messages]
         for name, messages in result.errors.items()
     }
     warnings: dict[str, list[str]] = {}
@@ -125,12 +118,9 @@ def validate(
     valid: list[str] = []
 
     for s in result.syncs:
-        sync_warnings = [
-            safe_error_text(f.message, limit=None) for f in secret_warnings_by_sync.get(s.name, [])
-        ]
+        sync_warnings = [f.message for f in secret_warnings_by_sync.get(s.name, [])]
         sync_warnings.extend(
-            safe_error_text(_strip_control_characters(warning), limit=None)
-            for warning in result.warnings.get(s.name, [])
+            _strip_control_characters(warning) for warning in result.warnings.get(s.name, [])
         )
         if sync_warnings:
             warnings[s.name] = sync_warnings
@@ -151,9 +141,7 @@ def validate(
     # review). `strict` never touches this branch — the sync is already
     # invalid, there is nothing left to promote.
     for name in result.errors:
-        error_warnings = [
-            safe_error_text(f.message, limit=None) for f in secret_warnings_by_sync.get(name, [])
-        ]
+        error_warnings = [f.message for f in secret_warnings_by_sync.get(name, [])]
         if error_warnings:
             warnings[name] = error_warnings
 
@@ -161,7 +149,7 @@ def validate(
     for name, findings in secret_warnings_by_sync.items():
         if name in represented:
             continue
-        messages = [safe_error_text(finding.message, limit=None) for finding in findings]
+        messages = [finding.message for finding in findings]
         warnings[name] = messages
         if strict:
             errors[name] = messages
@@ -172,12 +160,5 @@ def validate(
     if idempotency_warnings:
         response["idempotency_warnings"] = idempotency_warnings
     if check_connection:
-        connection_tests = {}
-        for sync in result.syncs:
-            test_result = _run_connection_test(sync)
-            if isinstance(test_result.get("error"), str):
-                test_result = {key: value for key, value in test_result.items() if key != "error"}
-                test_result.update(error_summary(None))
-            connection_tests[sync.name] = test_result
-        response["connection_tests"] = connection_tests
+        response["connection_tests"] = {s.name: _run_connection_test(s) for s in result.syncs}
     return response

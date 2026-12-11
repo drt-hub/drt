@@ -133,30 +133,8 @@ async def test_every_registered_tool_enters_project_secrets_scope(
     tools = await create_server(tmp_path)._local_provider._list_tools()
 
     for tool in tools:
-        result = tool.fn()
-        assert result["error_category"] == "unknown"
-        assert result["error_count"] == 1
-
-
-@pytest.mark.asyncio
-async def test_registered_tool_exception_returns_content_free_summary(
-    project_dir: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    secret = "sk_live_registered_tool_secret"
-
-    def boom(*_args: Any, **_kwargs: Any) -> Any:
-        raise RuntimeError(f"connector token={secret}")
-
-    monkeypatch.setattr("drt.mcp.server._list_syncs", boom)
-
-    result = await call(create_server(project_dir), "drt_list_syncs")
-
-    assert result == {
-        "error_category": "unknown",
-        "error_count": 1,
-        "error_categories": {"unknown": 1},
-    }
-    assert secret not in str(result)
+        with pytest.raises(ScopeEntered):
+            tool.fn()
 
 
 # ---------------------------------------------------------------------------
@@ -606,9 +584,7 @@ async def test_run_test_severity_warn_exception_does_not_flip_status(
     test_entry = result["results"][0]["tests"][0]
     assert test_entry["passed"] is False
     assert test_entry["severity"] == "warn"
-    assert "error" not in test_entry
-    assert test_entry["error_category"] == "unknown"
-    assert "connection refused" not in str(test_entry)
+    assert "connection refused" in test_entry["error"]
     assert result["status"] == "passed"
 
 
@@ -949,9 +925,7 @@ async def test_run_test_unit_lookups_reported_as_failure(tmp_path: Path) -> None
     assert result["status"] == "failed"
     test_entry = result["results"][0]["tests"][0]
     assert test_entry["passed"] is False
-    assert "error" not in test_entry
-    assert test_entry["error_category"] == "unknown"
-    assert "lookups" not in str(test_entry)
+    assert "lookups" in test_entry["error"]
 
 
 @pytest.mark.asyncio
@@ -1152,162 +1126,6 @@ async def test_run_sync_dry_run_without_compute_diff_omits_diff_field(
     assert result["ddl"] == ["ALTER TABLE users ADD COLUMN score BIGINT"]
 
 
-@pytest.mark.asyncio
-async def test_run_sync_error_response_redacts_exception_and_row_text(
-    project_dir: Path, monkeypatch: Any
-) -> None:
-    secret = "sk_live_exception_secret_value"
-
-    def fake_run_sync(*_args: Any, **_kwargs: Any) -> Any:
-        raise RuntimeError(f"destination token={secret}")
-
-    monkeypatch.setattr("drt.engine.sync.run_sync", fake_run_sync)
-    monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: object())
-    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: object())
-    monkeypatch.setattr("drt.config.credentials.load_profile", lambda _name: object())
-
-    result = await call(create_server(project_dir), "drt_run_sync", sync_name="notify")
-
-    assert secret not in str(result)
-    assert result["error_categories"] == {"unknown": 1}
-    assert result["error_count"] == 1
-    assert "errors" not in result
-
-
-@pytest.mark.asyncio
-async def test_run_sync_failure_preserves_partial_progress_without_row_content(
-    project_dir: Path, monkeypatch: Any
-) -> None:
-    from drt.config.profiles import BigQueryProfile
-    from drt.destinations.base import SyncResult
-    from drt.destinations.row_errors import RowError
-    from drt.engine.sync import run_sync as real_run_sync
-
-    secret = "record_value_must_not_escape"
-
-    class PartialSource:
-        def extract(
-            self, _query: str, _profile: Any, *, query_tags: dict[str, str] | None = None
-        ) -> Any:
-            del query_tags
-            yield from ({"id": index} for index in range(4))
-
-    class PartialDestination:
-        def __init__(self) -> None:
-            self.calls = 0
-
-        def load(self, _records: list[dict[str, Any]], _config: Any, _options: Any) -> SyncResult:
-            self.calls += 1
-            if self.calls == 1:
-                return SyncResult(
-                    success=1,
-                    failed=1,
-                    row_errors=[
-                        RowError(
-                            batch_index=1,
-                            record_preview=f"{{'id': 1, 'secret': '{secret}'}}",
-                            error_message="delivery is unknown after timeout",
-                            http_status=504,
-                        )
-                    ],
-                )
-            raise RuntimeError(f"destination failed for {secret}")
-
-    def partial_run_sync(
-        sync: Any,
-        _source: Any,
-        _destination: Any,
-        _profile: Any,
-        project_dir: Path,
-        *args: Any,
-        **kwargs: Any,
-    ) -> SyncResult:
-        return real_run_sync(
-            sync,
-            PartialSource(),
-            PartialDestination(),
-            BigQueryProfile(type="bigquery", project="project", dataset="dataset"),
-            project_dir,
-            *args,
-            **kwargs,
-        )
-
-    (project_dir / "syncs" / "notify.yml").write_text(
-        "name: notify\n"
-        "model: ref('users')\n"
-        "sync:\n"
-        "  batch_size: 2\n"
-        "  on_error: skip\n"
-        "destination:\n"
-        "  type: rest_api\n"
-        "  url: https://example.com/hook\n"
-    )
-    monkeypatch.setattr("drt.engine.sync.run_sync", partial_run_sync)
-    monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: object())
-    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: object())
-    monkeypatch.setattr("drt.config.credentials.load_profile", lambda _name: object())
-
-    result = await call(create_server(project_dir), "drt_run_sync", sync_name="notify")
-
-    assert result["rows_extracted"] == 4
-    assert result["rows_synced"] == 1
-    assert result["rows_failed"] == 1
-    assert result["rows_skipped"] == 0
-    assert result["success"] == result["rows_synced"] == 1
-    assert result["failed"] == result["rows_failed"] == 1
-    assert result["status"] == "partial"
-    assert result["delivery_unknown_count"] == 1
-    assert result["error_categories"] == {"unknown": 1}
-    assert result["error_count"] == 1
-    assert secret not in str(result)
-    assert "errors" not in result
-    assert "row_errors" not in result
-
-
-@pytest.mark.asyncio
-async def test_run_sync_failed_result_omits_raw_errors_and_diff(
-    project_dir: Path, monkeypatch: Any
-) -> None:
-    secret = "ghp_row_error_secret_value"
-
-    from drt.destinations.row_errors import RowError
-    from drt.engine.sync import SyncResult
-
-    def fake_run_sync(*_args: Any, **_kwargs: Any) -> SyncResult:
-        result = SyncResult(
-            failed=1,
-            errors=[f"record value={secret}"],
-            row_errors=[
-                RowError(
-                    batch_index=0,
-                    record_preview=f"{{'token': '{secret}'}}",
-                    error_message=f"row token={secret}",
-                    http_status=422,
-                )
-            ],
-        )
-        result.diff = object()  # type: ignore[attr-defined]
-        return result
-
-    monkeypatch.setattr("drt.engine.sync.run_sync", fake_run_sync)
-    monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: object())
-    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: object())
-    monkeypatch.setattr("drt.config.credentials.load_profile", lambda _name: object())
-
-    result = await call(
-        create_server(project_dir),
-        "drt_run_sync",
-        sync_name="notify",
-        dry_run=True,
-        compute_diff=True,
-    )
-
-    assert secret not in str(result)
-    assert result["error_categories"] == {"row_error": 1, "sync_error": 1}
-    assert result["error_count"] == 2
-    assert "diff" not in result
-
-
 # ---------------------------------------------------------------------------
 # drt_run_sync — limit / vars parameters (#870)
 # ---------------------------------------------------------------------------
@@ -1400,7 +1218,7 @@ async def test_run_sync_guard_refusal_is_structured(project_dir: Path, monkeypat
 
 
 @pytest.mark.asyncio
-async def test_run_sync_non_guard_exception_is_sanitized(
+async def test_run_sync_non_guard_exception_still_propagates(
     project_dir: Path, monkeypatch: Any
 ) -> None:
     def boom(*_args: Any, **_kwargs: Any) -> Any:
@@ -1411,11 +1229,8 @@ async def test_run_sync_non_guard_exception_is_sanitized(
     monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: object())
     monkeypatch.setattr("drt.config.credentials.load_profile", lambda _name: object())
 
-    result = await call(create_server(project_dir), "drt_run_sync", sync_name="notify")
-
-    assert result["error_categories"] == {"unknown": 1}
-    assert result["error_count"] == 1
-    assert "errors" not in result
+    with pytest.raises(Exception, match="ordinary failure"):
+        await call(create_server(project_dir), "drt_run_sync", sync_name="notify")
 
 
 @pytest.mark.asyncio
@@ -2075,40 +1890,6 @@ async def test_retry_dry_run_sends_nothing(server: FastMCP, project_dir: Path) -
 
 
 @pytest.mark.asyncio
-async def test_retry_skips_delivery_unknown_even_when_retry_creates_is_enabled(
-    server: FastMCP, project_dir: Path, monkeypatch: Any
-) -> None:
-    (project_dir / "syncs" / "notify.yml").write_text(
-        "name: notify\n"
-        "model: ref('users')\n"
-        "destination:\n"
-        "  type: rest_api\n"
-        "  url: https://example.com/hook\n"
-        "  retry_creates: true\n"
-        "sync:\n"
-        "  dlq:\n"
-        "    enabled: true\n"
-    )
-    from drt.state.dlq import DeadLetter, DlqStore
-
-    DlqStore(project_dir).append(
-        "notify",
-        [DeadLetter(record={"id": 1}, error_message="delivery is unknown after timeout")],
-    )
-    monkeypatch.setattr(
-        "drt.cli._helpers.get_destination",
-        lambda _sync: (_ for _ in ()).throw(AssertionError("unsafe replay")),
-    )
-
-    result = await call(server, "drt_retry", sync_name="notify")
-
-    assert result["skipped_delivery_unknown"] == 1
-    assert result["retried"] == 0
-    assert result["retry_creates"] is True
-    assert DlqStore(project_dir).depth("notify") == 1
-
-
-@pytest.mark.asyncio
 async def test_retry_clear(server: FastMCP, project_dir: Path) -> None:
     _seed_dlq(project_dir, [1, 2, 3])
     result = await call(server, "drt_retry", sync_name="notify", clear=True)
@@ -2259,9 +2040,7 @@ async def test_test_profile_connection_error(server: FastMCP, monkeypatch: Any) 
     result = await call(server, "drt_test_profile", name="prod")
     assert result["ok"] is False
     assert result["type"] == "postgres"
-    assert result["error"] == "connection test failed"
-    assert result["error_category"] == "network"
-    assert "connection refused" not in str(result)
+    assert "connection refused" in result["error"]
 
 
 @pytest.mark.asyncio

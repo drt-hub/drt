@@ -75,6 +75,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   creates, supported windowed backfill limits, Kafka, Zendesk bulk polling, and
   Salesforce Bulk match policies. MCP run/retry/status responses now expose
   structured retry-safety outcomes without row previews.
+- **Known follow-up:** broader MCP output hardening for `drt_test` results and
+  manifest state errors remains intentionally out of this PR; the existing
+  `drt_get_manifest(full_labels=...)` contract is unchanged.
 - **MySQL source hooks: the server-side `MAX_EXECUTION_TIME` backstop now fires after the hook watchdog** (follow-up to ADR 0022 PR 2): both used the statement timeout, so when the server ended a `SELECT` (for example `SLEEP`) first it returned quietly and the hook was reported as succeeded. The server-side cap is now the timeout plus a 2 second grace.
 
 - **SQL Server destination** ([ADR 0027](docs/adr/0027-sql-server-destination.md)): adds a
@@ -87,6 +90,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   windowed backfill are not supported yet and fail closed. No cloud smoke test is included.
 ### Added
 
+- **AI enrichment step, PR 1** ([#1406](https://github.com/drt-hub/drt/issues/1406), [ADR 0028](docs/adr/0028-ai-enrichment-step.md)): strict `sync.ai` configuration for the Anthropic/realtime shape, JSON Schema and prompt validation, a provider-neutral internal adapter contract with a fake client, and masked prompt rendering with adapter token estimates in `drt run --dry-run`. `max_rows` and `max_input_tokens` are checked before spend; all non-dry-run, plan/apply, MCP, serve, and library/orchestrator paths fail closed. **Status: dry-run only until PR 2; no provider SDK is imported.** See [the AI step guide](docs/guides/ai-step.md).
 - **Source-side `pre_extract` SQL hooks** ([#764](https://github.com/drt-hub/drt/issues/764), ADR 0022 PR 2): seven cancellable SQL sources execute ordered hooks on a fresh source connection before extraction, with query attribution, per-statement timeouts, dialect transaction/cancellation behavior, no internal retry, and content-free failure diagnostics. ClickHouse, Snowflake, and BigQuery source hooks are rejected because their adapters do not yet provide the required bounded cancellation semantics; BigQuery job timeout and cancellation need a separate design. Hooks are skipped for dry-run, plan, exact replay, and backfill; `post_load` and project run hooks remain deferred to later slices.
 - **Local DuckDB destination** ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md)): `type: duckdb` writes to pre-created local DuckDB tables with parameterized transactional `insert` or keyed `merge` batches. MotherDuck URIs, managed tables, advanced modes and destination planning remain later slices.
 

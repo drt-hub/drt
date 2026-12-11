@@ -40,6 +40,8 @@ from functools import wraps
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
 from drt.config.credentials import secrets_project_dir
 from drt.mcp._context import _load_ctx
 from drt.mcp.tools._retry_safety import error_summary
@@ -99,8 +101,10 @@ def create_server(project_dir: Path | None = None) -> Any:
                     try:
                         with secrets_project_dir(_project_dir):
                             return await fn(*fn_args, **fn_kwargs)
-                    except Exception as exc:
-                        return error_summary(exc)
+                    except ValidationError as exc:
+                        from drt.config.parser import format_validation_error
+
+                        raise ValueError(format_validation_error(exc)) from None
 
                 scoped = async_scoped
             else:
@@ -110,8 +114,10 @@ def create_server(project_dir: Path | None = None) -> Any:
                     try:
                         with secrets_project_dir(_project_dir):
                             return fn(*fn_args, **fn_kwargs)
-                    except Exception as exc:
-                        return error_summary(exc)
+                    except ValidationError as exc:
+                        from drt.config.parser import format_validation_error
+
+                        raise ValueError(format_validation_error(exc)) from None
 
                 scoped = sync_scoped
             return mcp.tool(*args, **kwargs)(scoped)
@@ -212,12 +218,10 @@ def create_server(project_dir: Path | None = None) -> Any:
                 exclusions as ``backfill_start``.
 
         Returns:
-            Result summary with row counts, structured ``row_errors`` (without
-            record previews), error categories/counts,
-            ``delivery_unknown_count``, the configured ``retry_creates`` policy,
-            and (when ``compute_diff=True``) a ``diff`` field with the structured
-            preview. A delivery-unknown row may already have been accepted by
-            the destination; search the destination before replaying its DLQ row.
+            Result summary with row counts, retry policy, delivery-unknown
+            count, and content-free error categories. Partial failures retain
+            aggregate progress; when ``compute_diff=True`` a structured diff
+            is included only for an error-free result.
         """
         return _run_sync(
             ctx,
@@ -441,12 +445,14 @@ def create_server(project_dir: Path | None = None) -> Any:
 
         Returns:
             Dict of sync_name → last run status (last_run_at, records_synced,
-            status, last_cursor_value, retry_creates). When the sync has an
-            enabled DLQ, ``delivery_unknown_count`` counts delivery-unknown
-            queued rows; it is omitted when no DLQ is configured. With
-            ``check``, returns the freshness verdict instead.
+            status, last_cursor_value, retry_creates). For enabled DLQs,
+            delivery_unknown_count counts queued delivery-unknown rows. With
+            ``check``, returns the freshness verdict.
         """
-        return _get_status(ctx, sync_name, check, allow_empty)
+        try:
+            return _get_status(ctx, sync_name, check, allow_empty)
+        except Exception as exc:
+            return error_summary(exc)
 
     # -----------------------------------------------------------------------
     # drt_state_show / drt_state_reset (#776)
@@ -654,9 +660,9 @@ def create_server(project_dir: Path | None = None) -> Any:
         """Replay retryable records from a sync's Dead Letter Queue (mirrors ``drt retry``).
 
         Re-sends queued records (stored post-mapping, so they replay verbatim),
-        except delivery-unknown rows, which stay queued for destination
-        inspection. Drops records that now succeed and writes other failures
-        back with a bumped attempt count.
+        leaves delivery-unknown rows queued for destination inspection, drops
+        records that now succeed, and writes other failures back with a bumped
+        attempt count.
 
         Args:
             sync_name: Sync whose DLQ to replay.
@@ -668,13 +674,14 @@ def create_server(project_dir: Path | None = None) -> Any:
             A summary with ``status``
             ("empty" | "cleared" | "dry_run" | "ok" | "failed") and, for a
             real run, ``succeeded`` / ``still_failing`` / ``remaining_depth``
-            counts, ``skipped_delivery_unknown`` / ``delivery_unknown`` counts,
-            and the configured ``retry_creates`` policy. A failed staged finalize
-            includes only content-free error categories and counts. Delivery-unknown
-            rows stay queued until checked in the destination; this tool does not
-            search or replay them.
+            counts including skipped delivery-unknown rows and the configured
+            retry policy. A failed staged finalize includes only error
+            categories and counts.
         """
-        return _retry(ctx, sync_name, limit=limit, dry_run=dry_run, clear=clear)
+        try:
+            return _retry(ctx, sync_name, limit=limit, dry_run=dry_run, clear=clear)
+        except Exception as exc:
+            return error_summary(exc)
 
     # -----------------------------------------------------------------------
     # drt_get_manifest
@@ -712,9 +719,6 @@ def create_server(project_dir: Path | None = None) -> Any:
 
         Returns:
             The manifest as a JSON-serializable dict (schema-versioned).
-            The versioned manifest does not add destination retry policy or
-            row-level delivery-unknown fields; use ``drt_get_status`` and
-            ``drt_dlq`` for those operational details.
         """
         return _get_manifest(
             ctx,

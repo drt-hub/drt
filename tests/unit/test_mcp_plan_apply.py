@@ -353,9 +353,8 @@ async def test_a_failed_plan_write_leaves_no_temp_file(
     monkeypatch.setattr(os, "replace", broken)
     server = create_server(project_dir)
 
-    result = await call(server, "drt_plan", sync_name="orders_to_pg")
-    assert result["error_category"] == "unknown"
-    assert result["error_count"] == 1
+    with pytest.raises(Exception, match="read-only"):
+        await call(server, "drt_plan", sync_name="orders_to_pg")
 
     assert not list(plan_tool.plans_dir(project_dir).glob("*.tmp"))
 
@@ -373,9 +372,8 @@ async def test_an_unremovable_temp_file_does_not_hide_the_original_error(
     monkeypatch.setattr(os, "unlink", deny)
     server = create_server(project_dir)
 
-    result = await call(server, "drt_plan", sync_name="orders_to_pg")
-    assert result["error_category"] == "unknown"
-    assert result["error_count"] == 1
+    with pytest.raises(Exception, match="denied"):
+        await call(server, "drt_plan", sync_name="orders_to_pg")
 
 
 def _stored(project_dir: Path, plan_id: str) -> Path:

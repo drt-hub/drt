@@ -137,6 +137,9 @@ def _replay_dead_letters(
         - ``"ok"``       — records replayed; see ``succeeded`` / ``still_failing``
         - ``"failed"``   — a staged destination failed during ``finalize()``
     """
+    from drt.ai import ensure_ai_execution_allowed
+
+    ensure_ai_execution_allowed(sync, dry_run=dry_run, entrypoint="retry")
     if sync.sync.backfill is not None and not dry_run and not clear:
         raise ValueError(
             "drt retry does not support sync.backfill yet; rerun the sync so it resumes "

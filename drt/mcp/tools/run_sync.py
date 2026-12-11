@@ -20,7 +20,6 @@ if TYPE_CHECKING:
 from drt.mcp.tools._retry_safety import (
     error_summary,
     row_error_to_dict,
-    safe_error_text,
     safe_record,
 )
 
@@ -93,6 +92,7 @@ def run_sync(
     from drt.cli._helpers import get_watermark_storage, resolve_profile_name
     from drt.cli.main import _get_destination, _get_source
     from drt.config.credentials import load_profile, resolve_profile_paths
+    from drt.config.parser import format_validation_error
     from drt.config.parser import project_vars as resolve_project_vars
     from drt.engine.observer import CompositeObserver, DlqObserver, StatePersistingObserver
     from drt.engine.sync import ensure_sync_hooks_allowed
@@ -140,11 +140,15 @@ def run_sync(
         resolved_vars = resolve_project_vars(ctx.project_dir, cli_vars=vars)
         sync = ctx.find_sync(sync_name, vars=resolved_vars, manifest_path=manifest_path)
     except ValidationError as exc:
-        return error_summary(exc)
-    except Exception as exc:
-        return error_summary(exc)
+        return {"error": format_validation_error(exc)}
     if sync is None:
         return {"error": f"No sync named '{sync_name}' found."}
+    from drt.ai import ensure_ai_execution_allowed
+
+    try:
+        ensure_ai_execution_allowed(sync, dry_run=dry_run, entrypoint="mcp")
+    except ValueError as exc:
+        return {"error": str(exc)}
     if range_override and sync.sync.backfill is None:
         return {
             "error": (
@@ -188,33 +192,32 @@ def run_sync(
             )
         }
 
+    profile = resolve_profile_paths(
+        load_profile(resolve_profile_name(profile_name, project.profile)),
+        ctx.project_dir,
+    )
+    from drt.config.hooks import ensure_hook_configuration
+
     try:
-        profile = resolve_profile_paths(
-            load_profile(resolve_profile_name(profile_name, project.profile)),
-            ctx.project_dir,
+        ensure_sync_hooks_allowed(
+            sync,
+            allow_hooks=False,
+            entry_point="MCP run_sync",
+            project=project,
+            source_type=getattr(profile, "type", ""),
+            full_refresh=full_refresh,
         )
-        from drt.config.hooks import ensure_hook_configuration
-
-        try:
-            ensure_sync_hooks_allowed(
-                sync,
-                allow_hooks=False,
-                entry_point="MCP run_sync",
-                project=project,
-                source_type=getattr(profile, "type", ""),
-                full_refresh=full_refresh,
-            )
-            ensure_hook_configuration(project, [sync], source_type=getattr(profile, "type", ""))
-        except ValueError as exc:
-            return {"error": safe_error_text(exc), **error_summary(exc)}
-        source = _get_source(profile)
-        dest = _get_destination(sync)
-        bundle = build_state_bundle(project, ctx.project_dir)
-        state_mgr = bundle.state
-        watermark_storage = get_watermark_storage(sync, ctx.project_dir)
-    except Exception as exc:
-        return error_summary(exc)
-
+    except ValueError as exc:
+        return {"error": str(exc)}
+    try:
+        ensure_hook_configuration(project, [sync], source_type=getattr(profile, "type", ""))
+    except ValueError as exc:
+        return {"error": str(exc)}
+    source = _get_source(profile)
+    dest = _get_destination(sync)
+    bundle = build_state_bundle(project, ctx.project_dir)
+    state_mgr = bundle.state
+    watermark_storage = get_watermark_storage(sync, ctx.project_dir)
     if full_refresh and not dry_run:
         # Clear both watermark sources, mirroring `drt run --full-refresh`.
         # engine/sync.py reads watermark_storage first and the state manager's
@@ -225,12 +228,9 @@ def run_sync(
         # preview, and a stored watermark is data — clearing it for real
         # under dry_run=True contradicted that contract (same bug as the
         # CLI's `drt run --full-refresh --dry-run`, fixed alongside this).
-        try:
-            if watermark_storage is not None:
-                watermark_storage.delete(sync_name)
-            state_mgr.reset(sync_name)
-        except Exception as exc:
-            return error_summary(exc)
+        if watermark_storage is not None:
+            watermark_storage.delete(sync_name)
+        state_mgr.reset(sync_name)
 
     checkpoint_observer = StatePersistingObserver(state_mgr, watermark_storage)
     observers: list[Any] = [checkpoint_observer]
@@ -279,6 +279,12 @@ def run_sync(
 
         progress_metadata = sync_failure_metadata(exc)
         backfill_metadata = backfill_failure_metadata(exc)
+        if (
+            not isinstance(exc, GuardTripped)
+            and progress_metadata is None
+            and backfill_metadata is None
+        ):
+            raise
         progress = progress_metadata or backfill_metadata or {}
         failure_response: dict[str, Any] = {
             "sync_name": sync_name,
@@ -327,6 +333,9 @@ def run_sync(
     response.update(_error_summary(result.row_errors, sync_error_count=len(result.errors)))
     if result.ddl:
         response["ddl"] = result.ddl
+    if sync.sync.ai is not None:
+        response["ai_rows"] = result.ai_rows
+        response["ai_input_tokens_estimate"] = result.ai_input_tokens_estimate
     if getattr(result, "limit_applied", None) is not None:
         response["limit_applied"] = result.limit_applied
     guards_outcome = getattr(result, "guards", None)
