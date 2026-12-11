@@ -1128,7 +1128,7 @@ def test_ignore_filters_new_columns_from_the_insert_batch() -> None:
     assert preparation.warnings and "note" in preparation.warnings[0]
 
 
-def test_ignore_drops_empty_records_and_fails_an_all_new_later_batch() -> None:
+def test_ignore_preserves_empty_record_positions_and_fails_an_all_new_later_batch() -> None:
     destination = ClickHouseDestination()
     client = MagicMock()
     client.query.side_effect = [
@@ -1140,6 +1140,12 @@ def test_ignore_drops_empty_records_and_fails_an_all_new_later_batch() -> None:
     options = SyncOptions()
     options._source_column_types = {"id": "integer"}
 
+    def reject_empty_record(_table: str, rows: list[list[Any]], **_kwargs: Any) -> None:
+        if not rows[0]:
+            raise Exception("no columns to insert")
+
+    client.insert.side_effect = reject_empty_record
+
     with patch.object(destination, "_connect", return_value=client):
         result = destination.load(
             [{"id": 1}, {"note": "ignored"}],
@@ -1150,15 +1156,48 @@ def test_ignore_drops_empty_records_and_fails_an_all_new_later_batch() -> None:
             destination.load([{"note": "ignored again"}], config, options)
 
     assert result.success == 1
-    assert client.insert.call_count == 1
-    assert client.insert.call_args.args[1] == [[1]]
-    assert client.insert.call_args.kwargs["column_names"] == ["id"]
+    assert result.failed == 1
+    assert result.row_errors[0].batch_index == 1
+    assert [call.args[1] for call in client.insert.call_args_list] == [[[1]], [[]]]
+    assert client.insert.call_args_list[0].kwargs["column_names"] == ["id"]
+    assert client.insert.call_args_list[1].kwargs["column_names"] == []
     assert [call.args[0] for call in client.query.call_args_list] == [
         "EXISTS TABLE `analytics`.`scores`",
         "DESCRIBE TABLE `analytics`.`scores`",
         "SELECT engine, engine_full FROM system.tables WHERE database = {database_name:String} "
         "AND name = {table_name:String}",
     ]
+
+
+def test_ignore_keeps_later_row_error_aligned_after_an_empty_filtered_row() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result([("id", "Nullable(Int64)", "", "", "", "")]),
+        _engine_result("MergeTree"),
+    ]
+    config = _config(manage_table=True, on_schema_change="ignore", upsert_key=None)
+    options = SyncOptions(on_error="skip")
+    options._source_column_types = {"id": "integer", "ignored": "string"}
+
+    def reject_empty_and_bad_rows(_table: str, rows: list[list[Any]], **_kwargs: Any) -> None:
+        if not rows[0] or rows[0][0] == 3:
+            raise Exception("row rejected")
+
+    client.insert.side_effect = reject_empty_and_bad_rows
+
+    with patch.object(destination, "_connect", return_value=client):
+        result = destination.load(
+            [{"id": 1}, {"ignored": "dropped"}, {"id": 3}],
+            config,
+            options,
+        )
+
+    assert result.success == 1
+    assert result.failed == 2
+    assert [error.batch_index for error in result.row_errors] == [1, 2]
+    assert result.row_errors[1].record_preview == '{"id": 3}'
 
 
 def test_ignore_fails_dry_run_when_existing_table_shares_no_source_columns() -> None:

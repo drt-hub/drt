@@ -518,8 +518,9 @@ class ClickHouseDestination:
         filtered = [
             {key: value for key, value in record.items() if key in allowed} for record in records
         ]
-        filtered = [record for record in filtered if record]
-        if records and not filtered:
+        # Keep empty rows in place: the engine pairs batch_index with backfill
+        # cursors and DLQ records after this preparation step.
+        if records and not any(filtered):
             raise ValueError(
                 f"Destination table {table!r} has no columns shared with the source batch; "
                 "on_schema_change='ignore' would discard every source row."
