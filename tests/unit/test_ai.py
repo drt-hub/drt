@@ -2,14 +2,21 @@
 
 from __future__ import annotations
 
+import builtins
+import sys
+import threading
+import time
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
+import httpx
 import pytest
 
 from drt.ai import (
     AiOutcome,
+    AiProviderError,
     AiRequest,
     AiUsage,
     AnthropicAdapter,
@@ -20,7 +27,7 @@ from drt.ai import (
 )
 from drt.cli.output import print_dry_run_summary
 from drt.config.credentials import BigQueryProfile
-from drt.config.models import DestinationConfig, LookupConfig, SyncConfig, SyncOptions
+from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
 from drt.destinations.base import SyncResult
 from drt.engine.sync import run_sync
 
@@ -55,6 +62,40 @@ class _Destination:
         del config, sync_options
         self.calls.append(records)
         return SyncResult(success=len(records))
+
+
+class _MirrorDestination(_Destination):
+    def __init__(self) -> None:
+        super().__init__()
+        self.finalize_calls = 0
+        self.destination_rows = [{"id": 1}, {"id": 2}, {"id": 99}]
+        self.deleted_rows: list[dict[str, Any]] = []
+
+    def supported_modes(self) -> frozenset[str]:
+        return frozenset({"mirror"})
+
+    def finalize_sync(
+        self,
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult:
+        del config, sync_options
+        self.finalize_calls += 1
+        observed_ids = {row["id"] for call in self.calls for row in call}
+        self.deleted_rows = [row for row in self.destination_rows if row["id"] not in observed_ids]
+        self.destination_rows = [row for row in self.destination_rows if row["id"] in observed_ids]
+        return SyncResult()
+
+
+class _SequenceAiClient(FakeAiClient):
+    def __init__(self, outcomes: list[AiOutcome]) -> None:
+        super().__init__()
+        self._outcomes = iter(outcomes)
+
+    def generate(self, request: AiRequest) -> AiOutcome:
+        del request
+        self.generated += 1
+        return next(self._outcomes)
 
 
 def _sync(**ai: Any) -> SyncConfig:
@@ -92,11 +133,21 @@ def test_ai_config_is_strict_and_validates_schema() -> None:
         _sync(**_ai(output_schema={"type": "string"}))
 
 
-def test_ai_config_rejects_reserved_namespace_and_unstable_skip_key() -> None:
+def test_ai_config_reserves_namespace_and_defers_skip_unchanged_to_runtime(
+    tmp_path: Path,
+) -> None:
     with pytest.raises(ValueError, match="reserved 'ai' key"):
         _sync(**_ai(key="ai"))
-    with pytest.raises(ValueError, match="requires a stable key"):
-        _sync(**_ai(skip_unchanged=True))
+    sync = _sync(**_ai(skip_unchanged=True))
+    with pytest.raises(ValueError, match="skip_unchanged.*not available yet"):
+        run_sync(
+            sync,
+            _Source([{"name": "a"}]),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            dry_run=True,
+        )
 
 
 @pytest.mark.parametrize(
@@ -236,7 +287,7 @@ def test_ai_preflight_reextracts_generator_for_dry_run_results(tmp_path: Path) -
     assert client.generated == 0
 
 
-def test_ai_dry_run_output_documents_snapshot_limit_and_execution_guards(
+def test_ai_dry_run_output_documents_second_extraction_and_execution_guards(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     print_dry_run_summary(
@@ -247,46 +298,9 @@ def test_ai_dry_run_output_documents_snapshot_limit_and_execution_guards(
         ai_input_tokens_estimate=1,
     )
 
-    output = " ".join(capsys.readouterr().out.split())
-    assert "guard pass and dry-run output may see different source snapshots" in output
-    assert (
-        "execution is not available in this release; guards will be enforced again when "
-        "execution is enabled"
-    ) in output
-
-
-def test_ai_preflight_uses_lookup_values_before_the_remaining_transform_chain() -> None:
-    from drt.engine.sync import _preflight_ai
-
-    sync = SyncConfig.model_validate(
-        {
-            "name": "enrich",
-            "model": "SELECT 1",
-            "destination": {"type": "rest_api", "url": "https://example.invalid"},
-            "sync": {
-                "computed_fields": {"account_label": "{{ row.account_id }}"},
-                "field_mappings": {"account_label": "label"},
-                "mask": {"label": "redact"},
-                "ai": _ai(prompt="{{ row.label }}|{{ row.account_id }}"),
-            },
-        }
-    )
-    lookup = LookupConfig(table="accounts", match={"user_id": "user_id"}, select="id")
-    client = FakeAiClient(estimated_tokens=1)
-
-    _, ai_rows, _, previews, contract_error, extracted_rows = _preflight_ai(
-        iter([{"user_id": "u1"}]),
-        sync,
-        client,
-        {"account_id": (lookup, {("u1",): 42})},
-        ai_preview=True,
-    )
-
-    assert ai_rows == 1
-    assert previews == ["[REDACTED]|42"]
-    assert client.requests[0].prompt == "[REDACTED]|42"
-    assert contract_error is None
-    assert extracted_rows == 1
+    output = capsys.readouterr().out
+    assert "second source extraction" in output
+    assert "guards are enforced again at execution" in output
 
 
 def test_ai_preflight_does_not_retain_generator_rows() -> None:
@@ -396,10 +410,11 @@ def test_ai_rejects_windowed_backfill() -> None:
 def test_ai_dry_run_guards_are_checked_before_model_spend(tmp_path: Path) -> None:
     client = FakeAiClient(estimated_tokens=10)
     sync = _sync(**_ai(batch_size=1, max_rows=1))
+    source = _Source([{"name": "a", "email": "a"}, {"name": "b", "email": "b"}])
     with pytest.raises(ValueError, match="max_rows guard"):
         run_sync(
             sync,
-            _Source([{"name": "a", "email": "a"}, {"name": "b", "email": "b"}]),
+            source,
             _Destination(),
             BigQueryProfile(type="bigquery", project="p", dataset="d"),
             tmp_path,
@@ -410,6 +425,7 @@ def test_ai_dry_run_guards_are_checked_before_model_spend(tmp_path: Path) -> Non
     # The first row is rendered before the streaming preflight can observe
     # that the next batch would exceed max_rows.
     assert len(client.requests) == 1
+    assert source.extract_calls == 1
 
     client = FakeAiClient(estimated_tokens=6)
     sync = _sync(**_ai(batch_size=1, max_input_tokens=10))
@@ -454,11 +470,476 @@ def test_real_ai_run_fails_closed_before_extraction(tmp_path: Path) -> None:
     assert source.extract_calls == 0
 
 
+def test_realtime_run_masks_then_merges_ai_output_before_destination_write(
+    tmp_path: Path,
+) -> None:
+    sync = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "sync": {
+                "batch_size": 2,
+                "mask": {"email": "redact"},
+                "ai": _ai(prompt="{{ row.email }}", concurrency=2),
+            },
+        }
+    )
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"}))
+    source = _Source([{"name": "Ada", "email": "ada@example.com"}])
+    destination = _Destination()
+    result = run_sync(
+        sync,
+        source,
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=client,
+        allow_ai_execution=True,
+    )
+
+    assert result.success == 1
+    assert source.extract_calls == 2
+    assert destination.calls == [[{"name": "Ada", "email": "[REDACTED]", "ai": {"label": "safe"}}]]
+    assert client.generated == 1
+
+
+def test_ai_refusal_is_row_dlq_without_prompt_or_output(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    sync = _sync(**_ai(prompt="secret {{ row.name }}"))
+    client = FakeAiClient(outcome=AiOutcome("refusal", stop_reason="refusal"))
+    observer = MagicMock()
+    destination = _Destination()
+    result = run_sync(
+        sync,
+        _Source([{"name": "Ada"}]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        observer=observer,
+        ai_client=client,
+        allow_ai_execution=True,
+    )
+
+    assert result.success == 0
+    assert result.failed == 1
+    assert destination.calls == []
+    assert result.ai_prompt_previews == []
+    assert all("secret" not in error for error in result.errors)
+    dead_letters = observer.on_records_failed.call_args.args[1]
+    assert len(dead_letters) == 1
+    assert dead_letters[0].record == {"name": "Ada"}
+    assert "secret" not in dead_letters[0].error_message
+    assert "output" not in dead_letters[0].error_message
+
+
+def test_ai_failure_skips_mirror_finalize(tmp_path: Path) -> None:
+    sync = _sync(**_ai(batch_size=2, concurrency=1, prompt="classify {{ row.id }}"))
+    client = _SequenceAiClient(
+        [AiOutcome("success", output={"label": "safe"}), AiOutcome("refusal")]
+    )
+    destination = _MirrorDestination()
+
+    result = run_sync(
+        sync.model_copy(update={"sync": sync.sync.model_copy(update={"mode": "mirror"})}),
+        _Source([{"id": 1}, {"id": 2}]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=client,
+        allow_ai_execution=True,
+    )
+
+    assert result.success == 0
+    assert result.failed == 1
+    assert destination.calls == []
+    assert destination.finalize_calls == 0
+    assert destination.deleted_rows == []
+    assert destination.destination_rows == [{"id": 1}, {"id": 2}, {"id": 99}]
+
+
+def test_ai_failure_does_not_advance_incremental_watermark(tmp_path: Path) -> None:
+    from drt.engine.observer import StatePersistingObserver
+    from drt.state.manager import StateManager, SyncState
+
+    sync = _sync(**_ai(batch_size=1, concurrency=1, prompt="classify {{ row.id }}"))
+    sync = sync.model_copy(
+        update={
+            "sync": sync.sync.model_copy(
+                update={"mode": "incremental", "cursor_field": "updated_at"}
+            )
+        }
+    )
+    client = _SequenceAiClient([AiOutcome("success", output={}), AiOutcome("invalid_output")])
+    state_manager = StateManager(tmp_path)
+    state_manager.save_sync(
+        SyncState(
+            sync_name=sync.name,
+            last_run_at="2026-01-01T00:00:00Z",
+            records_synced=1,
+            status="success",
+            last_cursor_value="2025-12-31",
+        )
+    )
+
+    result = run_sync(
+        sync,
+        _Source(
+            [
+                {"id": 1, "updated_at": "2026-01-01"},
+                {"id": 2, "updated_at": "2026-01-02"},
+            ]
+        ),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        state_manager=state_manager,
+        observer=StatePersistingObserver(state_manager, None),
+        ai_client=client,
+        allow_ai_execution=True,
+    )
+
+    assert result.failed == 1
+    state = state_manager.get_last_sync(sync.name)
+    assert state is not None
+    assert state.last_cursor_value == "2025-12-31"
+
+
+def test_ai_fail_stops_before_later_batches_and_completion(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    from drt.engine.observer import StatePersistingObserver
+    from drt.state.manager import StateManager, SyncState
+
+    sync = _sync(**_ai(batch_size=1, concurrency=1, prompt="classify {{ row.id }}"))
+    sync = sync.model_copy(
+        update={
+            "sync": sync.sync.model_copy(
+                update={"mode": "incremental", "cursor_field": "updated_at"}
+            )
+        }
+    )
+    client = _SequenceAiClient(
+        [AiOutcome("success", output={}), AiOutcome("refusal"), AiOutcome("success", output={})]
+    )
+    state_manager = StateManager(tmp_path)
+    state_manager.save_sync(
+        SyncState(
+            sync_name=sync.name,
+            last_run_at="2026-01-01T00:00:00Z",
+            records_synced=1,
+            status="success",
+            last_cursor_value="2025-12-31",
+        )
+    )
+    observer = MagicMock(wraps=StatePersistingObserver(state_manager, None))
+    destination = _Destination()
+
+    result = run_sync(
+        sync,
+        _Source(
+            [
+                {"id": 1, "updated_at": "2026-01-01"},
+                {"id": 2, "updated_at": "2026-01-02"},
+                {"id": 3, "updated_at": "2026-01-03"},
+            ]
+        ),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        state_manager=state_manager,
+        observer=observer,
+        ai_client=client,
+        allow_ai_execution=True,
+    )
+
+    assert result.failed == 1
+    assert client.generated == 2
+    assert [row["id"] for call in destination.calls for row in call] == [1]
+    observer.on_sync_completed.assert_not_called()
+    state = state_manager.get_last_sync(sync.name)
+    assert state is not None
+    assert state.last_cursor_value == "2025-12-31"
+
+
+def test_ai_skip_clamps_watermark_across_later_batches(tmp_path: Path) -> None:
+    from drt.engine.observer import StatePersistingObserver
+    from drt.state.manager import StateManager, SyncState
+
+    sync = _sync(
+        **_ai(
+            batch_size=1,
+            concurrency=1,
+            prompt="classify {{ row.id }}",
+        )
+    )
+    sync = sync.model_copy(
+        update={
+            "sync": sync.sync.model_copy(
+                update={
+                    "mode": "incremental",
+                    "cursor_field": "updated_at",
+                    "on_error": "skip",
+                }
+            )
+        }
+    )
+    client = _SequenceAiClient(
+        [
+            AiOutcome("success", output={}),
+            AiOutcome("refusal"),
+            AiOutcome("success", output={}),
+            AiOutcome("success", output={}),
+        ]
+    )
+    state_manager = StateManager(tmp_path)
+    state_manager.save_sync(
+        SyncState(
+            sync_name=sync.name,
+            last_run_at="2026-01-01T00:00:00Z",
+            records_synced=1,
+            status="success",
+            last_cursor_value="2025-12-31",
+        )
+    )
+    destination = _Destination()
+
+    result = run_sync(
+        sync,
+        _Source(
+            [
+                {"id": 1, "updated_at": "2026-01-01"},
+                {"id": 2, "updated_at": "2026-01-02"},
+                {"id": 3, "updated_at": "2026-01-03"},
+                # An equal cursor after the failure must not become the
+                # persisted watermark either.
+                {"id": 4, "updated_at": "2026-01-02"},
+            ]
+        ),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        state_manager=state_manager,
+        observer=StatePersistingObserver(state_manager, None),
+        ai_client=client,
+        allow_ai_execution=True,
+    )
+
+    assert result.failed == 1
+    assert [row["id"] for call in destination.calls for row in call] == [1, 3, 4]
+    state = state_manager.get_last_sync(sync.name)
+    assert state is not None
+    assert state.last_cursor_value == "2026-01-01"
+
+
+def test_ai_skip_clamps_to_lowest_failed_cursor_across_batches(tmp_path: Path) -> None:
+    from drt.engine.observer import StatePersistingObserver
+    from drt.state.manager import StateManager, SyncState
+
+    sync = _sync(**_ai(batch_size=3, concurrency=1, prompt="classify {{ row.id }}"))
+    sync = sync.model_copy(
+        update={
+            "sync": sync.sync.model_copy(
+                update={
+                    "mode": "incremental",
+                    "cursor_field": "updated_at",
+                    "on_error": "skip",
+                }
+            )
+        }
+    )
+    client = _SequenceAiClient(
+        [
+            AiOutcome("refusal"),
+            AiOutcome("invalid_output"),
+            AiOutcome("success", output={}),
+            AiOutcome("success", output={}),
+        ]
+    )
+    state_manager = StateManager(tmp_path)
+    state_manager.save_sync(
+        SyncState(
+            sync_name=sync.name,
+            last_run_at="2026-01-01T00:00:00Z",
+            records_synced=1,
+            status="success",
+            last_cursor_value="2025-12-31",
+        )
+    )
+    destination = _Destination()
+
+    result = run_sync(
+        sync,
+        _Source(
+            [
+                {"id": 1, "updated_at": "2026-01-05"},
+                {"id": 2, "updated_at": "2026-01-02"},
+                {"id": 3, "updated_at": "2026-01-03"},
+                {"id": 4, "updated_at": "2026-01-06"},
+            ]
+        ),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        state_manager=state_manager,
+        observer=StatePersistingObserver(state_manager, None),
+        ai_client=client,
+        allow_ai_execution=True,
+    )
+
+    assert result.failed == 2
+    assert [row["id"] for call in destination.calls for row in call] == [3, 4]
+    state = state_manager.get_last_sync(sync.name)
+    assert state is not None
+    # The failed rows are out of cursor order. The lower cursor is the
+    # durable ceiling, and the later batch must not re-advance it.
+    assert state.last_cursor_value == "2025-12-31"
+
+
+def test_ai_fatal_error_stops_concurrent_calls_and_later_batches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from unittest.mock import MagicMock
+
+    from drt.ai import AiProviderError
+    from drt.config.base import RateLimitConfig
+
+    class _FatalConcurrentClient(FakeAiClient):
+        def __init__(self) -> None:
+            super().__init__()
+            self.fatal_started = threading.Event()
+            self.blocked_started = threading.Event()
+            self.release = threading.Event()
+            self.blocked_finished = threading.Event()
+            self.calls: list[int] = []
+            self._lock = threading.Lock()
+
+        def generate(self, request: AiRequest) -> AiOutcome:
+            row_id = int(request.prompt)
+            with self._lock:
+                self.calls.append(row_id)
+            if row_id == 0:
+                self.fatal_started.set()
+                self.blocked_started.wait(timeout=1)
+                raise AiProviderError("fatal provider error", request_sent=True)
+            self.fatal_started.wait(timeout=1)
+            self.blocked_started.set()
+            self.release.wait(timeout=2)
+            self.blocked_finished.set()
+            return AiOutcome("success", output={})
+
+        def classify_error(self, error: BaseException, *, request_sent: bool) -> str:
+            del error, request_sent
+            return "fatal"
+
+    sync = _sync(**_ai(batch_size=3, concurrency=2, prompt="{{ row.id }}"))
+    sync = sync.model_copy(
+        update={
+            "sync": sync.sync.model_copy(
+                update={"rate_limit": RateLimitConfig(requests_per_second=0)}
+            )
+        }
+    )
+    client = _FatalConcurrentClient()
+    observer = MagicMock()
+    destination = _Destination()
+    monkeypatch.setattr("drt.engine.sync._AI_CANCELLATION_GRACE_SECONDS", 0.01)
+
+    started = time.monotonic()
+    try:
+        with pytest.raises(AiProviderError, match="fatal provider error"):
+            run_sync(
+                sync,
+                _Source([{"id": 0}, {"id": 1}, {"id": 2}, {"id": 3}]),
+                destination,
+                BigQueryProfile(type="bigquery", project="p", dataset="d"),
+                tmp_path,
+                observer=observer,
+                ai_client=client,
+                allow_ai_execution=True,
+            )
+        assert time.monotonic() - started < 0.5
+        assert client.blocked_started.is_set()
+        assert not client.blocked_finished.is_set()
+        assert any(
+            thread.name.startswith("drt-ai-") and thread.daemon for thread in threading.enumerate()
+        )
+        assert destination.calls == []
+    finally:
+        client.release.set()
+        assert client.blocked_finished.wait(timeout=1)
+
+    assert set(client.calls) <= {0, 1}
+    observer.on_sync_completed.assert_not_called()
+
+
+def test_ai_rejects_replace_mode_before_execution() -> None:
+    with pytest.raises(ValueError, match=r"sync\.ai.*sync\.mode: replace"):
+        SyncConfig.model_validate(
+            {
+                "name": "enrich",
+                "model": "SELECT 1",
+                "destination": {"type": "rest_api", "url": "https://example.invalid"},
+                "sync": {"mode": "replace", "ai": _ai()},
+            }
+        )
+
+
+@pytest.mark.parametrize("mode", ["replace", "mirror"])
+def test_ai_rejects_destructive_modes_before_execution(mode: str) -> None:
+    with pytest.raises(ValueError, match=rf"sync\.ai.*sync\.mode: {mode}"):
+        SyncConfig.model_validate(
+            {
+                "name": "enrich",
+                "model": "SELECT 1",
+                "destination": {"type": "rest_api", "url": "https://example.invalid"},
+                "sync": {"mode": mode, "ai": _ai()},
+            }
+        )
+
+
+def test_ai_rejects_incremental_append_only_destination() -> None:
+    with pytest.raises(ValueError, match=r"destination\.mode: insert.*upsert_key"):
+        SyncConfig.model_validate(
+            {
+                "name": "enrich",
+                "model": "SELECT 1",
+                "destination": {
+                    "type": "bigquery",
+                    "project": "p",
+                    "dataset": "d",
+                    "table": "target",
+                    "mode": "insert",
+                },
+                "sync": {
+                    "mode": "incremental",
+                    "cursor_field": "updated_at",
+                    "ai": _ai(),
+                },
+            }
+        )
+
+
 def test_anthropic_adapter_contract_and_client_factory() -> None:
     sync = _sync(**_ai())
     config = sync.sync.ai
     assert config is not None
-    adapter = AnthropicAdapter()
+
+    class _Messages:
+        def count_tokens(self, **kwargs: Any) -> Any:
+            payload = repr(sorted(kwargs.items()))
+            return SimpleNamespace(input_tokens=max(1, len(payload)))
+
+        def create(self, **kwargs: Any) -> Any:
+            del kwargs
+            return SimpleNamespace(
+                stop_reason="end_turn",
+                content=[SimpleNamespace(type="text", text='{"label":"ok"}')],
+                usage=SimpleNamespace(input_tokens=1, output_tokens=1),
+            )
+
+    adapter = AnthropicAdapter(client=SimpleNamespace(messages=_Messages()))
     request = adapter.render_request(config, "hello")
     assert request == AiRequest(config.model, "hello", config.output_schema)
     assert adapter.output_schema(config) == config.output_schema
@@ -484,9 +965,612 @@ def test_anthropic_adapter_contract_and_client_factory() -> None:
     assert adapter.classify_error(RuntimeError(), request_sent=False) == "retryable"
     assert adapter.classify_error(RuntimeError(), request_sent=True) == "delivery_unknown"
     adapter.report_usage(AiUsage(input_tokens=1))
-    with pytest.raises(RuntimeError, match="not executed yet"):
-        adapter.generate(request)
+    assert adapter.generate(request).kind == "success"
     assert isinstance(get_ai_client(config), AnthropicAdapter)
+
+
+def test_anthropic_adapter_uses_structured_output_and_stable_prefix_cache() -> None:
+    sync = _sync(**_ai(prompt_cache=True, max_output_tokens=23))
+    config = sync.sync.ai
+    assert config is not None
+    calls: dict[str, Any] = {}
+
+    class _Messages:
+        def count_tokens(self, **kwargs: Any) -> Any:
+            calls["count_tokens"] = kwargs
+            return SimpleNamespace(input_tokens=4)
+
+        def create(self, **kwargs: Any) -> Any:
+            calls["create"] = kwargs
+            return SimpleNamespace(
+                stop_reason="end_turn",
+                content=[SimpleNamespace(type="text", text='{"label":"ok"}')],
+                usage=SimpleNamespace(input_tokens=4, output_tokens=2),
+            )
+
+    adapter = AnthropicAdapter(client=SimpleNamespace(messages=_Messages()))
+    request = adapter.render_request(config, "masked row")
+    assert request.system_prompt
+    assert adapter.estimate_tokens(request) == 4
+    assert adapter.generate(request).kind == "success"
+
+    count_kwargs = calls["count_tokens"]
+    create_kwargs = calls["create"]
+    assert count_kwargs["output_config"] == {
+        "format": {"type": "json_schema", "schema": config.output_schema}
+    }
+    assert create_kwargs["max_tokens"] == 23
+    assert create_kwargs["output_config"] == count_kwargs["output_config"]
+    assert create_kwargs["system"][0]["cache_control"] == {"type": "ephemeral"}
+    assert create_kwargs["messages"] == [{"role": "user", "content": "masked row"}]
+
+
+@pytest.mark.parametrize("stop_reason", ["max_tokens", "model_context_window_exceeded"])
+def test_anthropic_adapter_maps_truncated_stop_reasons_to_invalid_output(
+    stop_reason: str,
+) -> None:
+    adapter = AnthropicAdapter(
+        client=SimpleNamespace(
+            messages=SimpleNamespace(
+                create=lambda **kwargs: SimpleNamespace(
+                    stop_reason=stop_reason,
+                    content=[],
+                    usage=SimpleNamespace(input_tokens=1, output_tokens=2),
+                )
+            )
+        )
+    )
+    outcome = adapter.generate(AiRequest("model", "prompt", {"type": "object"}))
+    assert outcome.kind == "invalid_output"
+    assert outcome.error_category == "invalid_output"
+    assert outcome.stop_reason == stop_reason
+
+
+def test_anthropic_adapter_maps_invalid_json_and_refusal_without_exposing_text() -> None:
+    for stop_reason, text in [("end_turn", "not-json"), ("refusal", "secret refusal")]:
+
+        def create_response(
+            **kwargs: Any,
+        ) -> Any:
+            del kwargs
+            return SimpleNamespace(
+                stop_reason=stop_reason,
+                content=[SimpleNamespace(type="text", text=text)],
+            )
+
+        adapter = AnthropicAdapter(
+            client=SimpleNamespace(messages=SimpleNamespace(create=create_response))
+        )
+        outcome = adapter.generate(AiRequest("model", "secret prompt", {"type": "object"}))
+        assert outcome.kind == ("refusal" if stop_reason == "refusal" else "invalid_output")
+        assert "secret" not in repr(outcome)
+
+
+def test_anthropic_adapter_honours_retry_after_and_delivery_unknown_boundary() -> None:
+    class _RateLimitError(Exception):
+        status_code = 429
+        response = SimpleNamespace(headers={"Retry-After": "3"})
+
+    class _Messages:
+        def create(self, **kwargs: Any) -> Any:
+            raise _RateLimitError()
+
+    adapter = AnthropicAdapter(client=SimpleNamespace(messages=_Messages()))
+    outcome = adapter.generate(AiRequest("model", "prompt", {"type": "object"}))
+    assert outcome.kind == "retryable"
+    assert outcome.error_category == "rate_limit"
+    assert outcome.retry_after_seconds == 3
+    assert adapter.classify_error(_RateLimitError(), request_sent=False) == "retryable"
+    assert adapter.classify_error(_RateLimitError(), request_sent=True) == "retryable"
+    assert adapter.classify_error(RuntimeError(), request_sent=True) == "delivery_unknown"
+
+
+def test_anthropic_adapter_treats_only_proven_connect_failures_as_pre_send() -> None:
+    class _ApiConnectionError(Exception):
+        pass
+
+    def client_for(cause: BaseException) -> AnthropicAdapter:
+        error = _ApiConnectionError("connection failed")
+        error.__cause__ = cause
+        return AnthropicAdapter(
+            client=SimpleNamespace(
+                messages=SimpleNamespace(create=lambda **kwargs: (_ for _ in ()).throw(error))
+            )
+        )
+
+    request = AiRequest("model", "prompt", {})
+    for cause in (httpx.ConnectError("dns/refused"), httpx.ConnectTimeout("connect timeout")):
+        assert client_for(cause).generate(request).kind == "retryable"
+    assert client_for(httpx.ReadError("after connect")).generate(request).kind == (
+        "delivery_unknown"
+    )
+    assert (
+        AnthropicAdapter(
+            client=SimpleNamespace(
+                messages=SimpleNamespace(
+                    create=lambda **kwargs: (_ for _ in ()).throw(_ApiConnectionError("unknown"))
+                )
+            )
+        )
+        .generate(request)
+        .kind
+        == "delivery_unknown"
+    )
+
+
+def test_anthropic_error_scrubber_removes_literal_and_common_key_forms() -> None:
+    from drt.ai.providers.anthropic import _scrub_error_text
+
+    text = _scrub_error_text(
+        "api_key=literal-key Authorization: Bearer bearer-value sk-ant-api-value",
+        "literal-key",
+    )
+    assert "literal-key" not in text
+    assert "bearer-value" not in text
+    assert "sk-ant-api-value" not in text
+
+
+def test_anthropic_adapter_classifies_client_errors_by_status() -> None:
+    class _BadRequestError(Exception):
+        status_code = 422
+
+    adapter = AnthropicAdapter(client=object())
+    assert adapter.classify_error(_BadRequestError("secret"), request_sent=True) == "fatal"
+    assert adapter.classify_error(_BadRequestError("secret"), request_sent=False) == "retryable"
+
+
+@pytest.mark.parametrize("status_code", [400, 401, 403, 404])
+def test_anthropic_http_configuration_errors_abort_run_without_row_dlq(
+    status_code: int, tmp_path: Path
+) -> None:
+    from unittest.mock import MagicMock
+
+    class _HttpError(Exception):
+        def __init__(self) -> None:
+            super().__init__("provider secret must not escape")
+            self.status_code = status_code
+
+    class _Messages:
+        create_calls = 0
+
+        def count_tokens(self, **kwargs: Any) -> Any:
+            del kwargs
+            return SimpleNamespace(input_tokens=1)
+
+        def create(self, **kwargs: Any) -> Any:
+            del kwargs
+            self.create_calls += 1
+            raise _HttpError()
+
+    messages = _Messages()
+    observer = MagicMock()
+    with pytest.raises(AiProviderError, match="request rejected"):
+        run_sync(
+            _sync(**_ai(batch_size=1, concurrency=1, prompt="classify {{ row.id }}")),
+            _Source([{"id": 1}, {"id": 2}]),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            observer=observer,
+            ai_client=AnthropicAdapter(client=SimpleNamespace(messages=messages)),
+            allow_ai_execution=True,
+        )
+
+    assert messages.create_calls == 1
+    observer.on_records_failed.assert_not_called()
+
+
+def test_ai_limiter_shares_quota_across_credential_env_names() -> None:
+    from drt.config.base import RateLimitConfig
+    from drt.destinations.rate_limiter import _reset_limiter_registry
+    from drt.engine.sync import _ai_limiter
+
+    first = _sync(**_ai(auth={"api_key_env": "FIRST_KEY"})).sync.ai
+    second = _sync(**_ai(auth={"api_key_env": "SECOND_KEY"})).sync.ai
+    assert first is not None
+    assert second is not None
+    options = SyncOptions(rate_limit=RateLimitConfig(requests_per_second=1))
+    _reset_limiter_registry()
+    try:
+        assert _ai_limiter(first, options) is _ai_limiter(second, options)
+    finally:
+        _reset_limiter_registry()
+
+
+def test_anthropic_adapter_maps_unknown_and_missing_response_content() -> None:
+    for stop_reason in ("tool_use", None):
+        adapter = AnthropicAdapter(
+            client=SimpleNamespace(
+                messages=SimpleNamespace(
+                    create=lambda **kwargs: SimpleNamespace(
+                        stop_reason=stop_reason,
+                        content=[SimpleNamespace(type="tool_use")],
+                        usage=SimpleNamespace(input_tokens=2, output_tokens=3),
+                    )
+                )
+            )
+        )
+        outcome = adapter.generate(AiRequest("model", "prompt", {"type": "object"}))
+        assert outcome.kind == "invalid_output"
+        assert outcome.error_category == "invalid_output"
+        assert outcome.stop_reason == stop_reason
+
+    adapter = AnthropicAdapter(
+        client=SimpleNamespace(
+            messages=SimpleNamespace(
+                create=lambda **kwargs: SimpleNamespace(
+                    stop_reason="end_turn",
+                    content=[SimpleNamespace(type="tool_use")],
+                    usage=SimpleNamespace(input_tokens=2, output_tokens=3),
+                )
+            )
+        )
+    )
+    outcome = adapter.generate(AiRequest("model", "prompt", {"type": "object"}))
+    assert outcome.kind == "invalid_output"
+    assert outcome.error_category == "invalid_output"
+
+
+@pytest.mark.parametrize("text", ["[]", '{"label": 7}'])
+def test_anthropic_adapter_rejects_non_object_and_schema_invalid_json(text: str) -> None:
+    adapter = AnthropicAdapter(
+        client=SimpleNamespace(
+            messages=SimpleNamespace(
+                create=lambda **kwargs: SimpleNamespace(
+                    stop_reason="end_turn",
+                    content=[SimpleNamespace(type="text", text=text)],
+                    usage=SimpleNamespace(input_tokens=1, output_tokens=1),
+                )
+            )
+        )
+    )
+    outcome = adapter.generate(
+        AiRequest(
+            "model",
+            "prompt",
+            {"type": "object", "properties": {"label": {"type": "string"}}},
+        )
+    )
+    assert outcome.kind == "invalid_output"
+    assert outcome.error_category == "invalid_output"
+
+
+def test_anthropic_sdk_loader_and_client_setup_are_safe(monkeypatch: pytest.MonkeyPatch) -> None:
+    import drt.ai.providers.anthropic as anthropic_provider
+
+    class _SdkClient:
+        def __init__(self, **kwargs: Any) -> None:
+            self.kwargs = kwargs
+
+    sdk = SimpleNamespace(Anthropic=_SdkClient)
+    monkeypatch.setitem(sys.modules, "anthropic", sdk)
+    assert anthropic_provider._load_sdk() is sdk
+    client = anthropic_provider._build_sdk_client(sdk, "test-key", "ANTHROPIC_API_KEY")
+    assert client.kwargs == {"api_key": "test-key", "max_retries": 0}
+
+    class _BrokenSdkClient:
+        def __init__(self, **kwargs: Any) -> None:
+            del kwargs
+            raise RuntimeError("credential leaked by SDK")
+
+    with pytest.raises(RuntimeError, match="client setup failed") as error:
+        anthropic_provider._build_sdk_client(
+            SimpleNamespace(Anthropic=_BrokenSdkClient), "test-key", "ANTHROPIC_API_KEY"
+        )
+    assert "credential leaked" not in str(error.value)
+
+
+def test_anthropic_sdk_loader_reraises_unrelated_missing_modules(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    real_import = builtins.__import__
+
+    def import_with_unrelated_missing_module(
+        name: str,
+        globals: dict[str, Any] | None = None,
+        locals: dict[str, Any] | None = None,
+        fromlist: tuple[str, ...] = (),
+        level: int = 0,
+    ) -> Any:
+        if name == "anthropic":
+            raise ModuleNotFoundError("dependency absent", name="some_sdk_dependency")
+        return real_import(name, globals, locals, fromlist, level)
+
+    monkeypatch.setattr(builtins, "__import__", import_with_unrelated_missing_module)
+    import drt.ai.providers.anthropic as anthropic_provider
+
+    with pytest.raises(ModuleNotFoundError, match="dependency absent"):
+        anthropic_provider._load_sdk()
+
+
+def test_anthropic_adapter_resolves_a_fake_sdk_for_all_operations(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    class _Messages:
+        def count_tokens(self, **kwargs: Any) -> Any:
+            calls.append(kwargs)
+            return SimpleNamespace(input_tokens=8)
+
+        def create(self, **kwargs: Any) -> Any:
+            calls.append(kwargs)
+            return SimpleNamespace(
+                stop_reason="end_turn",
+                content=[SimpleNamespace(type="text", text='{"label":"ok"}')],
+                usage=SimpleNamespace(input_tokens=1, output_tokens=1),
+            )
+
+    class _SdkClient:
+        def __init__(self, **kwargs: Any) -> None:
+            assert kwargs == {"api_key": "test-key", "max_retries": 0}
+            self.messages = _Messages()
+
+    sdk = SimpleNamespace(Anthropic=_SdkClient)
+    monkeypatch.setitem(sys.modules, "anthropic", sdk)
+    monkeypatch.setenv("DRT_TEST_ANTHROPIC_KEY", "test-key")
+
+    config = _sync(**_ai(auth={"api_key_env": "DRT_TEST_ANTHROPIC_KEY"})).sync.ai
+    assert config is not None
+    request = AnthropicAdapter().render_request(config, "prompt")
+    adapter = AnthropicAdapter()
+    adapter.ensure_available(config)
+    assert adapter._client_for(config).messages is not None
+    assert adapter._client_for_configless(request).messages is not None
+    assert adapter._client_for_request(request).messages is not None
+    assert adapter.estimate_tokens(request) == 8
+    assert adapter.generate(request).kind == "success"
+    assert len(calls) == 2
+
+    injected = AnthropicAdapter(client=object())
+    injected.ensure_available(config)
+    assert injected._client_for(config) is injected.client
+
+
+@pytest.mark.parametrize("exception", [ImportError("setup"), RuntimeError("setup")])
+def test_anthropic_token_counting_preserves_setup_errors(exception: BaseException) -> None:
+    class _Messages:
+        def count_tokens(self, **kwargs: Any) -> Any:
+            del kwargs
+            raise exception
+
+    adapter = AnthropicAdapter(client=SimpleNamespace(messages=_Messages()))
+    with pytest.raises(type(exception), match="setup"):
+        adapter.estimate_tokens(AiRequest("model", "prompt", {}))
+
+
+def test_anthropic_token_counting_redacts_sdk_errors_and_rejects_unsafe_counts() -> None:
+    class _BrokenMessages:
+        def count_tokens(self, **kwargs: Any) -> Any:
+            del kwargs
+            raise ValueError("secret token from provider")
+
+    adapter = AnthropicAdapter(client=SimpleNamespace(messages=_BrokenMessages()))
+    with pytest.raises(RuntimeError, match="refusing to spend model tokens") as error:
+        adapter.estimate_tokens(AiRequest("model", "prompt", {}))
+    assert "secret token" not in str(error.value)
+
+    for input_tokens in (None, -1):
+        invalid = AnthropicAdapter(
+            client=SimpleNamespace(
+                messages=SimpleNamespace(
+                    count_tokens=lambda **kwargs: SimpleNamespace(input_tokens=input_tokens)
+                )
+            )
+        )
+        with pytest.raises(RuntimeError, match="no safe token estimate"):
+            invalid.estimate_tokens(AiRequest("model", "prompt", {}))
+
+
+def test_anthropic_token_counting_requires_the_request_key() -> None:
+    adapter = AnthropicAdapter()
+    with pytest.raises(RuntimeError, match="TOKEN_COUNT_KEY"):
+        adapter.estimate_tokens(AiRequest("model", "prompt", {}, api_key_env="TOKEN_COUNT_KEY"))
+
+
+def test_anthropic_generation_requires_the_request_key() -> None:
+    adapter = AnthropicAdapter()
+    with pytest.raises(RuntimeError, match="GENERATION_KEY"):
+        adapter.generate(AiRequest("model", "prompt", {}, api_key_env="GENERATION_KEY"))
+
+
+def test_anthropic_adapter_missing_optional_sdk_is_actionable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setitem(sys.modules, "anthropic", None)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "test-only-key")
+    adapter = AnthropicAdapter()
+    with pytest.raises(ImportError, match=r"drt-core\[ai\]"):
+        adapter.generate(AiRequest("model", "prompt", {"type": "object"}))
+
+
+def test_ai_prompt_preview_redacts_secrets_and_stays_bounded() -> None:
+    preview = redact_prompt_preview(
+        "contact ada@example.com at https://example.invalid and token=secret-value"
+    )
+    assert "ada@example.com" not in preview
+    assert "https://example.invalid" not in preview
+    assert "secret-value" not in preview
+    assert len(redact_prompt_preview("x" * 20, max_chars=10)) == 10
+
+
+def test_ai_execution_gate_rejects_unenabled_realtime_run() -> None:
+    sync = _sync(**_ai())
+    with pytest.raises(ValueError, match="not executed yet"):
+        ensure_ai_execution_allowed(sync, dry_run=False, entrypoint="run")
+    ensure_ai_execution_allowed(sync, dry_run=False, entrypoint="run", execution_enabled=True)
+
+
+def test_anthropic_adapter_reads_only_the_configured_env_name(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("DRT_TEST_ANTHROPIC_KEY", raising=False)
+    config = _sync(**_ai(auth={"api_key_env": "DRT_TEST_ANTHROPIC_KEY"})).sync.ai
+    assert config is not None
+    with pytest.raises(RuntimeError, match="DRT_TEST_ANTHROPIC_KEY") as error:
+        AnthropicAdapter().ensure_available(config)
+    assert "secret" not in str(error.value).lower()
+
+
+def test_ai_retry_policy_retries_only_retryable_outcomes() -> None:
+    from drt.engine.sync import _generate_ai_with_policy
+
+    class _Limiter:
+        calls = 0
+
+        def acquire(self) -> None:
+            self.calls += 1
+
+    class _Adapter:
+        def __init__(self, outcomes: list[AiOutcome]) -> None:
+            self.outcomes = iter(outcomes)
+            self.calls = 0
+
+        def generate(self, request: AiRequest) -> AiOutcome:
+            del request
+            self.calls += 1
+            return next(self.outcomes)
+
+        def report_usage(self, usage: AiUsage) -> None:
+            del usage
+
+    retry = SimpleNamespace(
+        max_attempts=2,
+        initial_backoff=0,
+        backoff_multiplier=2,
+        max_backoff=0,
+    )
+    adapter = _Adapter(
+        [AiOutcome("retryable", error_category="rate_limit"), AiOutcome("success", output={})]
+    )
+    limiter = _Limiter()
+    outcome = _generate_ai_with_policy(adapter, AiRequest("m", "p", {}), retry, limiter)
+    assert outcome.kind == "success"
+    assert outcome.attempts == 2
+    assert adapter.calls == limiter.calls == 2
+
+    unknown_adapter = _Adapter([AiOutcome("delivery_unknown")])
+    unknown = _generate_ai_with_policy(unknown_adapter, AiRequest("m", "p", {}), retry, _Limiter())
+    assert unknown.kind == "delivery_unknown"
+    assert unknown_adapter.calls == 1
+
+
+def test_ai_token_counting_uses_the_limiter_and_retry_policy(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from drt.engine.sync import _estimate_ai_tokens_with_policy
+
+    class _Limiter:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def acquire(self) -> None:
+            self.calls += 1
+
+    class _Adapter:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def estimate_tokens(self, request: AiRequest) -> int:
+            del request
+            self.calls += 1
+            if self.calls == 1:
+                raise AiProviderError("temporary", request_sent=False)
+            return 3
+
+        def classify_error(self, error: BaseException, *, request_sent: bool) -> str:
+            assert isinstance(error, AiProviderError)
+            assert request_sent is False
+            return "retryable"
+
+    monkeypatch.setattr("drt.engine.sync.time.sleep", lambda _: None)
+    retry = SimpleNamespace(
+        max_attempts=2,
+        initial_backoff=1,
+        backoff_multiplier=2,
+        max_backoff=10,
+    )
+    limiter = _Limiter()
+    adapter = _Adapter()
+    assert _estimate_ai_tokens_with_policy(adapter, AiRequest("m", "p", {}), retry, limiter) == 3
+    assert adapter.calls == limiter.calls == 2
+
+
+def test_ai_execution_guards_are_enforced_against_the_generation_extraction(
+    tmp_path: Path,
+) -> None:
+    class _ChangingSource(_Source):
+        def extract(
+            self,
+            query: str,
+            config: BigQueryProfile,
+            *,
+            query_tags: dict[str, str] | None = None,
+        ) -> Iterator[dict[str, Any]]:
+            del query, config, query_tags
+            self.extract_calls += 1
+            yield from ([{"id": 1}] if self.extract_calls == 1 else [{"id": 1}, {"id": 2}])
+
+    for limits in ({"max_rows": 1}, {"max_input_tokens": 1}):
+        source = _ChangingSource([])
+        client = FakeAiClient(estimated_tokens=1)
+        with pytest.raises(ValueError, match="during model execution"):
+            run_sync(
+                _sync(**_ai(batch_size=1, prompt="{{ row.id }}", **limits)),
+                source,
+                _Destination(),
+                BigQueryProfile(type="bigquery", project="p", dataset="d"),
+                tmp_path,
+                ai_client=client,
+                allow_ai_execution=True,
+            )
+        assert client.generated == 1
+
+
+def test_ai_execution_is_bounded_and_preserves_row_order() -> None:
+    from drt.config.base import RateLimitConfig
+    from drt.engine.sync import _execute_ai_batch
+
+    sync = _sync(**_ai(prompt="{{ row.id }}", concurrency=2))
+    config = sync.sync.ai
+    assert config is not None
+    lock = threading.Lock()
+
+    class _ConcurrentAdapter:
+        def __init__(self) -> None:
+            self.active = 0
+            self.maximum = 0
+
+        def render_request(self, config: Any, prompt: str) -> AiRequest:
+            return AiRequest(config.model, prompt, config.output_schema)
+
+        def generate(self, request: AiRequest) -> AiOutcome:
+            del request
+            with lock:
+                self.active += 1
+                self.maximum = max(self.maximum, self.active)
+            time.sleep(0.02)
+            with lock:
+                self.active -= 1
+            return AiOutcome("success", output={"ok": True})
+
+        def report_usage(self, usage: AiUsage) -> None:
+            del usage
+
+        def classify_error(self, error: BaseException, *, request_sent: bool) -> str:
+            del error, request_sent
+            return "delivery_unknown"
+
+    adapter = _ConcurrentAdapter()
+    sync_options = sync.sync.model_copy(
+        update={"rate_limit": RateLimitConfig(requests_per_second=0)}
+    )
+    successes, failures = _execute_ai_batch(
+        [{"id": index} for index in range(4)], config, adapter, sync_options
+    )
+    assert failures == []
+    assert [row["id"] for row in successes] == [0, 1, 2, 3]
+    assert adapter.maximum == 2
 
 
 def test_ai_execution_gate_allows_non_ai_sync_and_rejects_unknown_provider() -> None:
@@ -511,6 +1595,12 @@ def test_ai_execution_gate_allows_non_ai_sync_and_rejects_unknown_provider() -> 
 def test_ai_execution_is_fail_closed_for_all_other_entrypoints(entrypoint: str) -> None:
     with pytest.raises(ValueError, match="not executed yet|not executable"):
         ensure_ai_execution_allowed(_sync(**_ai()), dry_run=False, entrypoint=entrypoint)
+
+
+@pytest.mark.parametrize("entrypoint", ["plan", "apply", "mcp", "serve", "retry"])
+def test_ai_non_run_entrypoints_stay_fail_closed_even_when_dry(entrypoint: str) -> None:
+    with pytest.raises(ValueError, match="not executed yet|not executable"):
+        ensure_ai_execution_allowed(_sync(**_ai()), dry_run=True, entrypoint=entrypoint)
 
 
 def test_fake_client_exposes_provider_neutral_outcomes() -> None:
