@@ -834,6 +834,17 @@ def test_compute_diff_rejects_json_object_upsert_key(tmp_path: Path) -> None:
         compute_diff([{"id": "1", "name": "Alice"}], config, _options())
 
 
+def test_compute_diff_allows_unused_json_upsert_key_for_append_only(tmp_path: Path) -> None:
+    path = tmp_path / "json-key-insert.duckdb"
+    _seed(path, "CREATE TABLE users (id JSON UNIQUE, name VARCHAR)")
+    config = _config(path, table="users", mode="insert", key=["id"])
+
+    diff = compute_diff([{"id": "1", "name": "Alice"}], config, _options())
+
+    assert diff.inserted == [{"id": "1", "name": "Alice"}]
+    assert diff.total_destination_rows is None
+
+
 def test_merge_rejects_json_typed_upsert_key_at_validation(tmp_path: Path) -> None:
     path = tmp_path / "json-key-load.duckdb"
     _seed(path, "CREATE TABLE users (id JSON UNIQUE, name VARCHAR)")

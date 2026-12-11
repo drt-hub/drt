@@ -496,8 +496,6 @@ def _append_only_diff(
     from drt.connectors import get_destination
 
     case_insensitive = bool(getattr(get_destination(config), "identifiers_case_insensitive", False))
-    if upsert_key and isinstance(config, DuckDBDestinationConfig):
-        upsert_key = validate_read_back_keys(config, upsert_key)
     source_key_columns = (
         [
             _resolve_key_columns(record, upsert_key, case_insensitive=case_insensitive)
