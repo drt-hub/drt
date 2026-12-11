@@ -109,7 +109,7 @@ fake-client test tier. No provider other than Anthropic is promised for v1.5.
 
 The AI step runs after the existing row preparation pipeline:
 
-`computed_fields` → destination lookups → `field_mappings` → `sync.mask` →
+`destination lookups` → `computed_fields` → `field_mappings` → `sync.mask` →
 prompt rendering → AI call → merge output.
 
 Lookups and mappings therefore operate on their existing source/destination

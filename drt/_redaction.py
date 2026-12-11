@@ -32,6 +32,11 @@ import re
 _URL_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://[^\s'\"<>]+")
 _EMAIL_RE = re.compile(r"\b[\w.+-]+@[\w-]+(?:\.[\w-]+)+\b")
 _PHONE_RE = re.compile(r"\+\d[\d\s().-]{7,}\d")
+_TOKEN_RE = re.compile(
+    r"\b(?:sk-(?:ant-)?[A-Za-z0-9_-]{16,}|xox[baprs]-[A-Za-z0-9-]{16,}|"
+    r"AIza[A-Za-z0-9_-]{20,}|gh[opsru]_[A-Za-z0-9_]{20,}|"
+    r"AKIA[0-9A-Z]{16}|sk_live_[A-Za-z0-9]{16,})\b"
+)
 _KV_RE = re.compile(
     r"(?i)\b(password|passwd|passphrase|secret|token|api[_-]?key|access[_-]?key|"
     r"authorization|host(?:name)?|dsn|user(?:name)?|account|endpoint)\b"
@@ -47,5 +52,6 @@ def redact_error_text(text: str) -> str:
     text = _URL_RE.sub(REDACTED, text)
     text = _EMAIL_RE.sub(REDACTED, text)
     text = _PHONE_RE.sub(REDACTED, text)
+    text = _TOKEN_RE.sub(REDACTED, text)
     text = _KV_RE.sub(lambda m: f"{m.group(1)}{m.group(2)}{REDACTED}", text)
     return text

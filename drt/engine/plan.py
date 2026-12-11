@@ -235,14 +235,16 @@ def canonical_sync_dump(sync_config: Any) -> dict[str, Any]:
 
     ``SyncOptions.hooks`` was added after plans were already persisted.  A
     default ``None`` must therefore not become a new serialized key: doing so
-    would reject every pre-hooks plan for an otherwise unchanged sync.  Keep
-    this compatibility exception narrow; configured hooks remain in the
-    environment input and the keyed hook digest path binds their contents.
+    would reject every pre-hooks plan for an otherwise unchanged sync. The same
+    compatibility rule applies to the additive phase-one ``ai`` block; a
+    configured AI block remains in the dump and therefore changes its hash.
     """
     dumped = cast(dict[str, Any], sync_config.model_dump(mode="json"))
     options = dumped.get("sync")
-    if isinstance(options, dict) and options.get("hooks") is None:
-        options.pop("hooks", None)
+    if isinstance(options, dict):
+        for optional_surface in ("hooks", "ai"):
+            if options.get(optional_surface) is None:
+                options.pop(optional_surface, None)
     return dumped
 
 

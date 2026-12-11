@@ -114,6 +114,9 @@ def _run_drt_sync_scoped(
         raise ValueError(f"No sync named '{sync_name}' found in {pdir}")
 
     sync = matched[0]
+    from drt.ai import ensure_ai_execution_allowed
+
+    ensure_ai_execution_allowed(sync, dry_run=dry_run, entrypoint="serve")
     from drt.config.hooks import ensure_hook_configuration
 
     ensure_hook_configuration(project, [sync], source_type=prof.type)
