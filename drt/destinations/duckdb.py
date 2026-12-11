@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import threading
+from decimal import Decimal
 from pathlib import Path
 from typing import Any, NoReturn
 
@@ -64,9 +65,13 @@ def _json_bind(value: Any) -> Any:
     """Bind Python JSON-shaped values as the text DuckDB stores.
 
     Strings are already serialized JSON text in the writer contract; ``None``
-    remains SQL NULL.  Numeric and boolean scalars need explicit serialization
-    so diff comparisons use the same representation as the writer.
+    remains SQL NULL.  Numeric, boolean, and Decimal scalars need explicit
+    serialization so diff comparisons use the same representation as the
+    writer. Decimal is rendered as a JSON number without going through float,
+    preserving its value and making the representation deterministic.
     """
+    if isinstance(value, Decimal):
+        return format(value, "f")
     if isinstance(value, (dict, list, bool, int, float)):
         return json.dumps(value, ensure_ascii=False, default=str)
     return value
@@ -89,6 +94,7 @@ class DuckDBDestination:
         self._database: str | None = None
         self._path_lock: threading.Lock | None = None
         self._table_columns: list[str] | None = None
+        self._table_types: dict[str, str] | None = None
         self._upsert_key: list[str] | None = None
 
     @staticmethod
@@ -186,6 +192,46 @@ class DuckDBDestination:
     ) -> Any:
         return cur.executemany(tag_query(query, sync_options), params)
 
+    def _introspect_column_types(
+        self,
+        cur: Any,
+        config: DuckDBDestinationConfig,
+        sync_options: SyncOptions,
+    ) -> None:
+        """Cache target column types when the table is available.
+
+        Insert mode historically let DuckDB validate the target only when the
+        write ran. It still keeps that behavior for a missing table, while
+        reading the catalog for existing tables so values can be bound using
+        their actual destination types.
+        """
+        if self._table_types is not None:
+            return
+        self._execute(
+            cur,
+            "SELECT name, type FROM pragma_table_info(?) ORDER BY cid",
+            sync_options,
+            [config.table],
+        )
+        info = cur.fetchall()
+        if info:
+            self._table_types = {str(name): str(column_type).upper() for name, column_type in info}
+
+    def _bind_value(self, column: str, value: Any) -> Any:
+        """Serialize a value only when its target column is DuckDB JSON."""
+        column_type = None
+        if self._table_types is not None:
+            column_type = self._table_types.get(column)
+            if column_type is None:
+                matches = [
+                    type_name
+                    for name, type_name in self._table_types.items()
+                    if name.lower() == column.lower()
+                ]
+                if len(matches) == 1:
+                    column_type = matches[0]
+        return _json_bind(value) if column_type == "JSON" else value
+
     def _validate_merge_target(
         self,
         cur: Any,
@@ -261,6 +307,7 @@ class DuckDBDestination:
                 f"or UNIQUE constraint on table {config.table!r}."
             )
         self._table_columns = columns
+        self._table_types = types
         self._upsert_key = key_columns
 
     @staticmethod
@@ -331,7 +378,7 @@ class DuckDBDestination:
 
     def _normalized_merge_key(self, record: dict[str, Any]) -> tuple[Any, ...]:
         assert self._upsert_key is not None
-        return tuple(_json_bind(record[column]) for column in self._upsert_key)
+        return tuple(self._bind_value(column, record[column]) for column in self._upsert_key)
 
     def _duplicate_merge_key_error(self) -> ValueError:
         assert self._upsert_key is not None
@@ -586,6 +633,8 @@ class DuckDBDestination:
                         for index, record in enumerate(records)
                         if index not in invalid_indexes
                     ]
+            else:
+                self._introspect_column_types(cur, config, sync_options)
 
             if not records:
                 return result
@@ -622,7 +671,8 @@ class DuckDBDestination:
                     raise ValueError(f"records at index {run_start} have no fields to write")
                 query = self._write_sql(config.table, columns, config.mode)
                 values = [
-                    [_json_bind(record[column]) for column in columns] for record in run_records
+                    [self._bind_value(column, record[column]) for column in columns]
+                    for record in run_records
                 ]
                 runs.append((query, values, run_start))
                 run_start = run_end
@@ -641,6 +691,7 @@ class DuckDBDestination:
         self._connection = None
         self._database = None
         self._table_columns = None
+        self._table_types = None
         self._upsert_key = None
         path_lock = self._path_lock
         self._path_lock = None

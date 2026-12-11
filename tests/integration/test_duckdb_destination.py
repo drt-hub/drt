@@ -207,6 +207,59 @@ def test_insert_binds_types_sparse_rows_and_quotes_identifiers(tmp_path: Path) -
     ]
 
 
+def test_scalar_binding_uses_destination_type_and_decimal_json_is_stable(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "scalar-binding.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users ("
+        "id INTEGER PRIMARY KEY, text_value VARCHAR, int_value INTEGER, bool_value BOOLEAN, "
+        "int_as_text VARCHAR, bool_as_text VARCHAR, bool_json JSON, int_json JSON, "
+        "decimal_json JSON"
+        ")",
+    )
+    config = _config(path, mode="merge", key=["id"])
+    record = {
+        "id": 1,
+        "text_value": "hello",
+        "int_value": 7,
+        "bool_value": True,
+        "int_as_text": 8,
+        "bool_as_text": False,
+        "bool_json": True,
+        "int_json": 3,
+        "decimal_json": Decimal("12.340"),
+    }
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([record], config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+
+    assert (result.success, result.failed) == (1, 0)
+    assert _rows(
+        path,
+        "SELECT text_value, int_value, bool_value, int_as_text, bool_as_text, "
+        "bool_json::VARCHAR, int_json::VARCHAR, decimal_json::VARCHAR FROM users",
+    ) == [("hello", 7, True, "8", "false", "true", "3", "12.340")]
+
+    diff_record = {
+        column: record[column]
+        for column in (
+            "id",
+            "text_value",
+            "int_value",
+            "bool_value",
+            "bool_json",
+            "int_json",
+            "decimal_json",
+        )
+    }
+    diff = compute_diff([diff_record], config, _options())
+    assert diff.updated == []
+
+
 def test_merge_updates_and_inserts_composite_keys_and_nulls(tmp_path: Path) -> None:
     path = tmp_path / "merge.duckdb"
     _seed(
@@ -1046,6 +1099,7 @@ def test_initial_rollback_failure_is_delivery_unknown_and_resets_connection(
     )
     assert destination._connection is None
     assert calls == [
+        ("execute", "SELECT name, type FROM pragma_table_info(?) ORDER BY cid"),
         ("execute", "BEGIN"),
         ("executemany", 'INSERT INTO "users" ("id") VALUES (?)'),
         ("execute", "COMMIT"),
@@ -1098,6 +1152,7 @@ def test_diagnostic_rollback_failure_is_delivery_unknown_and_resets_connection(
     )
     assert destination._connection is None
     assert calls == [
+        ("execute", "SELECT name, type FROM pragma_table_info(?) ORDER BY cid"),
         ("execute", "BEGIN"),
         ("executemany", 'INSERT INTO "users" ("id") VALUES (?)'),
         ("execute", "ROLLBACK"),
