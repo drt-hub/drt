@@ -1,13 +1,13 @@
 # Managed destination tables
 
-PostgreSQL, MySQL, and SQL Server destinations can opt into a pre-load schema check and narrowly managed DDL
+PostgreSQL and MySQL destinations can opt into a pre-load schema check and narrowly managed DDL
 ([#760](https://github.com/drt-hub/drt/issues/760),
 [ADR 0016](../adr/0016-managed-destination-tables.md)). This first release can create a missing
 table or append nullable columns. It never drops, renames, or changes the type of a column.
 
 ```yaml
 destination:
-  type: postgres                 # or mysql / sqlserver
+  type: postgres                 # or mysql
   table: public.users_enriched
   upsert_key: [id]
   manage_table: true             # strict boolean; default false
@@ -36,19 +36,18 @@ Creation and appended columns use declared `sync.columns` types when present, th
 metadata when a source exposes it, then the portable `TEXT` fallback. Declarations are mapped
 through `sync.field_mappings` before destination DDL is built.
 
-| `sync.columns[].type` | PostgreSQL | MySQL | SQL Server |
-|---|---|---|---|
-| `string` | `TEXT` | `TEXT` | `nvarchar(max)` |
-| `number` | `NUMERIC` | `DECIMAL(65, 30)` | `decimal(38, 18)` |
-| `integer` | `BIGINT` | `BIGINT` | `bigint` |
-| `boolean` | `BOOLEAN` | `BOOLEAN` | `bit` |
-| `timestamp` | `TIMESTAMPTZ` | `DATETIME(6)` | `datetime2(7)` |
-| `date` | `DATE` | `DATE` | `date` |
-| `json` | `JSONB` | `JSON` | `nvarchar(max)` |
+| `sync.columns[].type` | PostgreSQL | MySQL |
+|---|---|---|
+| `string` | `TEXT` | `TEXT` |
+| `number` | `NUMERIC` | `DECIMAL(65, 30)` |
+| `integer` | `BIGINT` | `BIGINT` |
+| `boolean` | `BOOLEAN` | `BOOLEAN` |
+| `timestamp` | `TIMESTAMPTZ` | `DATETIME(6)` |
+| `date` | `DATE` | `DATE` |
+| `json` | `JSONB` | `JSON` |
 
 A MySQL string or fallback `upsert_key` uses `VARCHAR(255)` because MySQL cannot make an
-unrestricted `TEXT` column a primary key. SQL Server uses `nvarchar(450)` for a string key
-fallback. A newly created table gets a primary key from
+unrestricted `TEXT` column a primary key. A newly created table gets a primary key from
 `upsert_key`, so PostgreSQL `ON CONFLICT` and MySQL `ON DUPLICATE KEY` remain usable. For an
 existing MySQL table, drt verifies before writing that one PRIMARY or UNIQUE index covers exactly
 the configured `upsert_key` columns. PostgreSQL continues to rely on `ON CONFLICT` to report a
