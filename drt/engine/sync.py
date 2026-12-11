@@ -22,6 +22,7 @@ from drt.config.base import QueryTaggingConfig
 from drt.config.duration import parse_duration
 from drt.config.hooks import (
     BIGQUERY_SOURCE_HOOKS_UNSUPPORTED,
+    MYSQL_DESTINATION_HOOKS_UNSUPPORTED,
     HookPhase,
     destination_hook_type_supported,
     ensure_sync_hook_capabilities,
@@ -163,7 +164,11 @@ def ensure_sync_hooks_allowed(
                 raise ValueError(f"{phase} hooks are not executed yet.")
     actual_destination_type = destination_type or sync.destination.type
     if has_post_load_hook and not destination_hook_type_supported(actual_destination_type):
-        raise ValueError(f"post_load is not supported for {actual_destination_type} yet.")
+        raise ValueError(
+            MYSQL_DESTINATION_HOOKS_UNSUPPORTED
+            if actual_destination_type == "mysql"
+            else f"post_load is not supported for {actual_destination_type} yet."
+        )
     if sync.sync.hooks is not None and not allow_hooks:
         raise ValueError(f"sync.hooks are not supported through {entry_point} yet (ADR 0022 PR 4)")
 

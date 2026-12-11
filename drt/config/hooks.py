@@ -51,7 +51,10 @@ SOURCE_HOOK_TYPES = frozenset(
         "sqlserver",
     }
 )
-DESTINATION_HOOK_TYPES = frozenset({"postgres", "mysql"})
+DESTINATION_HOOK_TYPES = frozenset({"postgres"})
+MYSQL_DESTINATION_HOOKS_UNSUPPORTED = (
+    "post_load is not supported for mysql yet; MySQL has no server-side statement timeout for DML"
+)
 BIGQUERY_SOURCE_HOOKS_UNSUPPORTED = "BigQuery source hooks are not supported yet"
 
 
@@ -473,7 +476,11 @@ def sync_hook_capability_errors(
     if hooks.post_load:
         actual_destination_type = destination_type or sync.destination.type
         if not destination_hook_type_supported(actual_destination_type):
-            errors.append(f"post_load is not supported for {actual_destination_type} yet.")
+            errors.append(
+                MYSQL_DESTINATION_HOOKS_UNSUPPORTED
+                if actual_destination_type == "mysql"
+                else f"post_load is not supported for {actual_destination_type} yet."
+            )
     if (
         hooks.pre_extract
         and source_type is not None

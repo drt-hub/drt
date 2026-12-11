@@ -1,7 +1,6 @@
 from __future__ import annotations
 
 import sys
-import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -13,7 +12,7 @@ from drt.config.credentials import SQLiteProfile
 from drt.config.models import MySQLDestinationConfig, PostgresDestinationConfig, SyncConfig
 from drt.destinations.base import SyncResult
 from drt.destinations.mysql import MySQLDestination
-from drt.destinations.postgres import PostgresDestination, _run_bounded
+from drt.destinations.postgres import PostgresDestination, _is_postgres_statement_timeout
 from drt.engine.observer import NullObserver, StatePersistingObserver
 from drt.engine.sync import hook_failure_metadata, run_sync
 from drt.sources.base import HookExecutionStatement, HookStatementOutcome, SqlHookExecutionError
@@ -78,15 +77,13 @@ def _mysql_config() -> MySQLDestinationConfig:
     )
 
 
-@pytest.mark.parametrize("destination", [PostgresDestination(), MySQLDestination()])
-def test_transactional_destinations_execute_ordered_hook_statements(
-    monkeypatch: pytest.MonkeyPatch, destination: Any
+def test_postgres_destination_hook_uses_server_side_timeout(
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cursor = _Cursor()
     connection = _Connection(cursor)
-    config: Any = _postgres_config()
-    if isinstance(destination, MySQLDestination):
-        config = _mysql_config()
+    destination = PostgresDestination()
+    config = _postgres_config()
     monkeypatch.setattr(destination, "_connect", lambda _config, **_kwargs: connection)
 
     outcomes = destination.execute_hook(
@@ -98,278 +95,51 @@ def test_transactional_destinations_execute_ordered_hook_statements(
 
     assert [outcome.status for outcome in outcomes] == ["success"]
     assert cursor.calls[0][1] == ((5000,),)
-    assert cursor.calls[0][0].startswith(
-        "SET LOCAL statement_timeout"
-        if isinstance(destination, PostgresDestination)
-        else "SET SESSION MAX_EXECUTION_TIME"
-    )
+    assert cursor.calls[0][0].startswith("SET LOCAL statement_timeout")
     assert "hook_phase=post_load" in cursor.calls[-1][0]
     assert connection.committed
 
 
-def test_postgres_hook_reports_unconfirmed_cancel_after_bounded_close(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    released = threading.Event()
-    cursor = _Cursor()
-    connection = _Connection(cursor)
-    destination = PostgresDestination()
-    monkeypatch.setattr(destination, "_connect", lambda _config, **_kwargs: connection)
-
-    def hanging_cancel() -> None:
-        released.wait()
-
-    connection.cancel = hanging_cancel  # type: ignore[method-assign]
-    monkeypatch.setattr("drt.destinations.postgres._POSTGRES_CANCEL_TIMEOUT_SECONDS", 0.01)
-    monkeypatch.setattr("drt.destinations.postgres._POSTGRES_CLOSE_TIMEOUT_SECONDS", 0.01)
-
-    class ImmediateTimer:
-        def __init__(self, _seconds: float, callback: Any) -> None:
-            self.callback = callback
-
-        def start(self) -> None:
-            self.callback()
-
-        def cancel(self) -> None:
-            pass
-
-    monkeypatch.setattr("drt.sources.hooks.threading.Timer", ImmediateTimer)
-    try:
-        with pytest.raises(SqlHookExecutionError) as raised:
-            destination.execute_hook(
-                [HookExecutionStatement("SELECT 1", 1.0)],
-                _postgres_config(),
-                {"phase": "post_load"},
-                None,
-            )
-    finally:
-        released.set()
-
-    assert raised.value.outcome.error_code == "timeout_cancellation_unconfirmed"
-    assert "cancellation was requested but not confirmed" in str(raised.value)
-    assert connection.closed is True
+@pytest.mark.parametrize(
+    "code, expected",
+    [("57014", True), ("42P01", False), (None, False)],
+)
+def test_postgres_hook_maps_server_timeout_sqlstate(code: str | None, expected: bool) -> None:
+    error = RuntimeError()
+    error.pgcode = code  # type: ignore[attr-defined]
+    assert _is_postgres_statement_timeout(error) is expected
 
 
-def test_postgres_hook_uses_cancel_on_timeout(
+def test_postgres_destination_maps_query_canceled_to_timeout(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     cursor = _Cursor()
     connection = _Connection(cursor)
+
+    class QueryCanceledError(Exception):
+        pgcode = "57014"
+
+    def execute(sql: str, *_args: Any) -> None:
+        cursor.calls.append((sql, _args))
+        if not sql.startswith("SET LOCAL statement_timeout"):
+            raise QueryCanceledError("driver text must not escape")
+
+    cursor.execute = execute  # type: ignore[method-assign]
     destination = PostgresDestination()
     monkeypatch.setattr(destination, "_connect", lambda _config, **_kwargs: connection)
+    monkeypatch.setattr("drt.sources.hooks.threading.Timer", lambda *_args: pytest.fail())
 
-    class ImmediateTimer:
-        def __init__(self, _seconds: float, callback: Any) -> None:
-            self.callback = callback
-
-        def start(self) -> None:
-            self.callback()
-
-        def cancel(self) -> None:
-            pass
-
-    monkeypatch.setattr("drt.sources.hooks.threading.Timer", ImmediateTimer)
     with pytest.raises(SqlHookExecutionError) as raised:
         destination.execute_hook(
-            [HookExecutionStatement("SELECT 1", 1.0)],
+            [HookExecutionStatement("SELECT pg_sleep(1)", 0.05)],
             _postgres_config(),
             {"phase": "post_load"},
             None,
         )
 
+    assert raised.value.outcome.status == "timeout"
     assert raised.value.outcome.error_code == "hook_timed_out"
-    assert connection.cancelled
-
-
-def test_postgres_bounded_driver_operation_redacts_worker_error() -> None:
-    def fail() -> None:
-        raise RuntimeError("driver echoed SELECT secret")
-
-    with pytest.raises(RuntimeError, match="driver echoed"):
-        _run_bounded(fail, 1.0)
-
-
-def test_postgres_hook_falls_back_to_close_when_cancel_raises(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cursor = _Cursor()
-    connection = _Connection(cursor)
-    destination = PostgresDestination()
-    monkeypatch.setattr(destination, "_connect", lambda _config, **_kwargs: connection)
-
-    def fail_cancel() -> None:
-        raise ConnectionError("cancel request failed")
-
-    connection.cancel = fail_cancel  # type: ignore[method-assign]
-
-    class ImmediateTimer:
-        def __init__(self, _seconds: float, callback: Any) -> None:
-            self.callback = callback
-
-        def start(self) -> None:
-            self.callback()
-
-        def cancel(self) -> None:
-            pass
-
-    monkeypatch.setattr("drt.sources.hooks.threading.Timer", ImmediateTimer)
-    with pytest.raises(SqlHookExecutionError) as raised:
-        destination.execute_hook(
-            [HookExecutionStatement("SELECT 1", 1.0)],
-            _postgres_config(),
-            {"phase": "post_load"},
-            None,
-        )
-
-    assert raised.value.outcome.error_code == "timeout_cancellation_unconfirmed"
-    assert connection.closed is True
-
-
-def test_postgres_hook_keeps_unconfirmed_outcome_when_close_fails(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    cursor = _Cursor()
-    connection = _Connection(cursor)
-    destination = PostgresDestination()
-    monkeypatch.setattr(destination, "_connect", lambda _config, **_kwargs: connection)
-
-    def fail_cancel() -> None:
-        raise ConnectionError("cancel request failed")
-
-    def fail_close() -> None:
-        raise ConnectionError("close request failed")
-
-    connection.cancel = fail_cancel  # type: ignore[method-assign]
-    connection.close = fail_close  # type: ignore[method-assign]
-
-    class ImmediateTimer:
-        def __init__(self, _seconds: float, callback: Any) -> None:
-            self.callback = callback
-
-        def start(self) -> None:
-            self.callback()
-
-        def cancel(self) -> None:
-            pass
-
-    monkeypatch.setattr("drt.sources.hooks.threading.Timer", ImmediateTimer)
-    with pytest.raises(SqlHookExecutionError) as raised:
-        destination.execute_hook(
-            [HookExecutionStatement("SELECT 1", 1.0)],
-            _postgres_config(),
-            {"phase": "post_load"},
-            None,
-        )
-
-    assert raised.value.outcome.error_code == "timeout_cancellation_unconfirmed"
-
-
-def test_mysql_destination_hook_kills_query_with_bounded_connection(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    primary_cursor = _Cursor()
-    killer_cursor = _Cursor()
-    primary = _Connection(primary_cursor)
-    killer = _Connection(killer_cursor)
-    primary.thread_id = lambda: 123  # type: ignore[method-assign]
-    killer.thread_id = lambda: 123  # type: ignore[method-assign]
-    destination = MySQLDestination()
-    connections = iter([primary, killer])
-    connect_calls: list[dict[str, Any]] = []
-
-    def connect(_config: Any, **kwargs: Any) -> _Connection:
-        connect_calls.append(kwargs)
-        return next(connections)
-
-    monkeypatch.setattr(destination, "_connect", connect)
-
-    class ImmediateTimer:
-        def __init__(self, _seconds: float, callback: Any) -> None:
-            self.callback = callback
-
-        def start(self) -> None:
-            self.callback()
-
-        def cancel(self) -> None:
-            pass
-
-    monkeypatch.setattr("drt.sources.hooks.threading.Timer", ImmediateTimer)
-    with pytest.raises(SqlHookExecutionError) as raised:
-        destination.execute_hook(
-            [HookExecutionStatement("CALL long_running_proc()", 1.0)],
-            _mysql_config(),
-            {"phase": "post_load"},
-            None,
-        )
-
-    assert raised.value.outcome.error_code == "hook_timed_out"
-    assert killer_cursor.calls[-1][0] == "KILL QUERY 123"
-    assert connect_calls == [
-        {},
-        {"connect_timeout": 5.0, "read_timeout": 5.0, "write_timeout": 5.0},
-    ]
-
-
-@pytest.mark.parametrize("failure", ["connect", "query"])
-def test_mysql_destination_hook_closes_primary_when_kill_fails(
-    monkeypatch: pytest.MonkeyPatch, failure: str
-) -> None:
-    primary = _Connection(_Cursor())
-    killer = _Connection(_Cursor())
-    primary.thread_id = lambda: 456  # type: ignore[method-assign]
-    killer.thread_id = lambda: 456  # type: ignore[method-assign]
-    if failure == "query":
-
-        def fail_execute(_sql: str, *_args: Any) -> None:
-            raise PermissionError("KILL denied")
-
-        killer.cursor_value.execute = fail_execute  # type: ignore[method-assign]
-
-        def fail_primary_close() -> None:
-            primary.closed = True
-            raise RuntimeError("close failed")
-
-        def fail_close() -> None:
-            raise RuntimeError("close failed")
-
-        primary.close = fail_primary_close  # type: ignore[method-assign]
-        killer.cursor_value.close = fail_close  # type: ignore[method-assign]
-        killer.close = fail_close  # type: ignore[method-assign]
-    destination = MySQLDestination()
-    connect_calls = 0
-
-    def connect(_config: Any, **_kwargs: Any) -> _Connection:
-        nonlocal connect_calls
-        connect_calls += 1
-        if connect_calls == 1:
-            return primary
-        if failure == "connect":
-            raise ConnectionError("killer unavailable")
-        return killer
-
-    monkeypatch.setattr(destination, "_connect", connect)
-
-    class ImmediateTimer:
-        def __init__(self, _seconds: float, callback: Any) -> None:
-            self.callback = callback
-
-        def start(self) -> None:
-            self.callback()
-
-        def cancel(self) -> None:
-            pass
-
-    monkeypatch.setattr("drt.sources.hooks.threading.Timer", ImmediateTimer)
-    with pytest.raises(SqlHookExecutionError) as raised:
-        destination.execute_hook(
-            [HookExecutionStatement("CALL long_running_proc()", 1.0)],
-            _mysql_config(),
-            {"phase": "post_load"},
-            None,
-        )
-
-    assert raised.value.outcome.error_code == "timeout_cancellation_failed"
-    assert primary.closed is True
+    assert connection.rolled_back
 
 
 def test_mysql_destination_connect_forwards_timeouts(monkeypatch: pytest.MonkeyPatch) -> None:

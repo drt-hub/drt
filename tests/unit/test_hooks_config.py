@@ -17,6 +17,7 @@ from drt.cli.main import app
 from drt.config.hooks import (
     BIGQUERY_SOURCE_HOOKS_UNSUPPORTED,
     DESTINATION_HOOK_TYPES,
+    MYSQL_DESTINATION_HOOKS_UNSUPPORTED,
     SOURCE_HOOK_TYPES,
     HookStatement,
     SyncHooksConfig,
@@ -54,6 +55,13 @@ def _sync(*, hooks: dict | None = None, destination_type: str = "rest_api") -> S
         "rest_api": {"type": "rest_api", "url": "https://example.test"},
         "postgres": {
             "type": "postgres",
+            "host": "localhost",
+            "dbname": "drt",
+            "table": "users",
+            "upsert_key": ["id"],
+        },
+        "mysql": {
+            "type": "mysql",
             "host": "localhost",
             "dbname": "drt",
             "table": "users",
@@ -321,7 +329,6 @@ def test_source_and_destination_capability_matrices_are_exact() -> None:
     }
     assert DESTINATION_HOOK_TYPES == {
         "postgres",
-        "mysql",
     }
 
 
@@ -409,6 +416,11 @@ def test_destination_validation_names_phase_and_connector() -> None:
         ProjectConfig(name="demo"), [supported], source_type="postgres"
     )
 
+    mysql = _sync(hooks={"post_load": [{"sql": "SELECT 1"}]}, destination_type="mysql")
+    assert hook_validation_errors(ProjectConfig(name="demo"), [mysql], source_type="postgres") == {
+        "users": [MYSQL_DESTINATION_HOOKS_UNSUPPORTED]
+    }
+
 
 def test_direct_engine_call_repeats_capability_validation_before_connectors(
     tmp_path: Path,
@@ -424,6 +436,22 @@ def test_direct_engine_call_repeats_capability_validation_before_connectors(
             tmp_path,
             allow_hooks=True,  # the entry-point gate runs first; this test is about capability
         )
+
+
+def test_direct_engine_call_rejects_mysql_post_load_before_connectors(tmp_path: Path) -> None:
+    sync = _sync(hooks={"post_load": [{"sql": "SELECT 1"}]}, destination_type="mysql")
+
+    with pytest.raises(ValueError, match=r"post_load is not supported for mysql yet") as raised:
+        run_sync(
+            sync,
+            object(),  # type: ignore[arg-type]
+            object(),  # type: ignore[arg-type]
+            RestApiProfile(type="rest_api", url="https://example.test"),
+            tmp_path,
+            allow_hooks=True,
+        )
+
+    assert "MySQL has no server-side statement timeout for DML" in str(raised.value)
 
 
 def test_backfill_rejects_sync_and_project_hooks_naming_both_features() -> None:

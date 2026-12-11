@@ -6,7 +6,7 @@ import pytest
 
 from drt.config.models import PostgresDestinationConfig
 from drt.destinations.postgres import PostgresDestination
-from drt.sources.base import HookExecutionStatement
+from drt.sources.base import HookExecutionStatement, SqlHookExecutionError
 
 from .conftest import require_docker
 
@@ -71,3 +71,45 @@ def test_postgres_destination_post_load_hook_commits_transaction() -> None:
                 assert cursor.fetchone()[0] == 7
         finally:
             verify.close()
+
+
+def test_postgres_destination_hook_uses_server_timeout_and_allows_fast_sql() -> None:
+    """Server-side statement_timeout covers a slow query without a watchdog."""
+    require_docker()
+    with testcontainers_postgres.PostgresContainer(
+        "postgres:16-alpine",
+        username="admin",
+        password="adminpass",
+        dbname="testdb",
+        driver=None,
+    ) as container:
+        config = PostgresDestinationConfig(
+            type="postgres",
+            host=container.get_container_host_ip(),
+            port=int(container.get_exposed_port(5432)),
+            dbname="testdb",
+            user="admin",
+            password="adminpass",
+            table="dest_users",
+            upsert_key=["id"],
+        )
+        destination = PostgresDestination()
+
+        fast = destination.execute_hook(
+            [HookExecutionStatement("SELECT 1", 1.0)],
+            config,
+            {"phase": "post_load"},
+            None,
+        )
+        assert fast[0].status == "success"
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            destination.execute_hook(
+                [HookExecutionStatement("SELECT pg_sleep(1)", 0.05)],
+                config,
+                {"phase": "post_load"},
+                None,
+            )
+
+        assert raised.value.outcome.status == "timeout"
+        assert raised.value.outcome.error_code == "hook_timed_out"

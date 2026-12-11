@@ -1,13 +1,16 @@
 # ADR 0022 — Pre/post-sync hooks and run-level hooks
 
-## Status amendment — 2026-12-10 (PR 3a scope)
+## Status amendment — 2026-12-11 (PR 3a scope narrowed)
 
 PR 3 slice 3a implements destination `post_load` hooks only for the
-transactional PostgreSQL and MySQL destinations. Other destination types are
-rejected during validation and at the engine boundary with a content-free
-unsupported message. ClickHouse, Snowflake, Databricks, BigQuery and all other
-destination adapters remain follow-up slices; this narrower first destination
-leg keeps timeout, cancellation and partial-failure behavior reviewable.
+transactional PostgreSQL destination. Each statement is bounded server-side by
+`SET LOCAL statement_timeout = <ms>` inside the hook transaction; PostgreSQL's
+SQLSTATE `57014` maps to the stable timeout outcome. The destination path has
+no client watchdog or cancellation worker, so a stuck network call may outlast
+the timeout under the driver's connection/keepalive settings. MySQL is rejected
+at validation and runtime because it has no server-side statement timeout for
+DML. Other destination types are rejected during validation and at the engine
+boundary with a content-free unsupported message.
 
 ## Status amendment — 2026-12-09 (BigQuery deferred)
 
@@ -259,7 +262,8 @@ does not give drt a bounded wait. BigQuery's job-based timeout and cancellation
 semantics need a separate design. It also rejects REST API, Delta Lake and
 Iceberg source/run hooks. Destination hooks require a
 `QueryableDestination` and a new hook executor capability; the built-in first
-release is therefore PostgreSQL and MySQL only. ClickHouse, Snowflake,
+release is therefore PostgreSQL only. MySQL is deliberately rejected because
+it has no server-side statement timeout for DML. ClickHouse, Snowflake,
 Databricks, BigQuery and every SaaS/file/queue destination are rejected in the
 first destination slice. Validation names the phase and unsupported connector
 before an invocation starts; direct library calls repeat the capability check
@@ -385,11 +389,12 @@ authors must make hooks idempotent, preferably by using database-native
 `run_id`/`sync_run_id`. An orchestrator retry is a new invocation and may execute
 the hook again.
 
-`timeout` applies per statement, not to the whole phase. A connector is
-hook-capable only if it can set a server/job/driver timeout and close or cancel
-the operation on expiry; a Python worker thread that merely stops waiting is not
-sufficient because the SQL would continue remotely. Timeout is reported as the
-same phase failure with a stable `timeout` error code.
+`timeout` applies per statement, not to the whole phase. PostgreSQL destination
+hooks set a transaction-local server timeout before each statement and map
+SQLSTATE `57014` (`query_canceled`) to the stable `timeout` outcome. There is no
+client watchdog in this destination path; a stuck network call may outlast the
+timeout. Other connectors must independently prove their server/job/driver
+timeout and cancellation semantics before joining the capability.
 
 A `pre_extract` failure marks the sync failed with zero rows and does not advance
 state. A `post_load` failure always marks it **partial**, even on a zero-row run:
@@ -615,11 +620,11 @@ when hooks are absent; no existing artifact ever gains SQL text.
 |---:|---|---|
 | 1 | Config, rendering and validation | **Complete (#1380).** Add strict hook models under `SyncOptions`/`ProjectConfig`, generated schemas, duration bounds, dedicated strict Jinja context, trusted hook vars, project-aware capability validation, fingerprint digests and secret-scanner coverage. No execution. |
 | 2 | Source capability and lifecycle | **Complete (this PR).** Add `SqlHookSource`, implement the seven cancellable SQL sources, query tags, transaction/timeout/cancellation behavior, and place `pre_extract` before either extraction path on the normal CLI `drt run` write path. BigQuery is deferred because its job-based timeout and cancellation semantics need a separate design. `run_sync()` defaults to hooks disabled; unsupported entry points fail closed before extraction. Tests prove no extraction/state/finalizer on failure, validated all-success outcomes, safe errors, and MySQL cancellation. |
-| 3 | Destination capability and partial failure | **Slice 3a:** Add `SqlHookDestination` for PostgreSQL and MySQL, execute after all finalizers/guards but before diff/state promotion, carry partial results through exceptions, and cover zero-row, mirror, replace, guard, `on_error` and timeout cases. Other destination implementations remain follow-ups. |
+| 3 | Destination capability and partial failure | **Slice 3a:** Add `SqlHookDestination` for PostgreSQL only, with transaction-local server-side `statement_timeout` and SQLSTATE `57014` timeout mapping; execute after all finalizers/guards but before diff/state promotion, carry partial results through exceptions, and cover zero-row, mirror, replace, guard, `on_error` and timeout cases. MySQL is rejected because it has no server-side statement timeout for DML; other destination implementations remain follow-ups. |
 | 4 | Shared invocation runner | Move once-per-invocation orchestration behind one service used by CLI, MCP, serve, Airflow and Prefect; add run hooks, `--threads` barriers, `--fail-fast`/signal behavior and one-sync invocation semantics. |
 | 5 | Apply and exact replay | Keep plan/replan hook-free; run source hooks only after claim, reverify after them, prevent double execution, skip source hooks for exact replay, run destination `post_load`, and bind hook digests without storing SQL. |
 | 6 | Safe observability and docs | Add safe hook outcomes to results/history/run-results/alerts/spans, optional `HookObserver`, invocation summaries, and structural omission of hook SQL from docs raw YAML, manifest and every full-label path. Add leak-focused tests using secrets in templates, driver errors and block scalars. |
-| 7 | Connector smoke coverage and documentation | Exercise one local transactional source/destination and representative cancellable source timeout/tag paths; document grants, idempotence, warehouse query-history exposure and unsupported connectors. |
+| 7 | Connector smoke coverage and documentation | Exercise one local transactional source/destination and representative source timeout/tag paths plus a real PostgreSQL destination timeout/fast-statement smoke; document grants, idempotence, warehouse query-history exposure and unsupported connectors. |
 
 ## Amendment 2026-11-20 (fact-check)
 

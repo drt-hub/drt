@@ -79,16 +79,19 @@ def execute_hook_statements(
     commit: Callable[[Any], None] | None = None,
     rollback: Callable[[Any], None] | None = None,
     cancel: Callable[[Any], bool | None] | None = None,
+    client_watchdog: bool = True,
+    is_timeout: Callable[[BaseException], bool] | None = None,
 ) -> list[HookStatementOutcome]:
     """Run a phase on one fresh connection, with no retry.
 
     ``execute`` is connector-specific and is responsible for applying the
-    backend's per-statement timeout.  ``cancel`` is required as the local
-    escape hatch: without it, a blocked driver call cannot be interrupted by
-    this function and the timeout would not be enforceable.
+    backend's per-statement timeout. When ``client_watchdog`` is enabled,
+    ``cancel`` is required as the local escape hatch: without it, a blocked
+    driver call cannot be interrupted by this function. Connectors with a
+    server-side timeout may disable the watchdog and provide ``is_timeout``.
     """
     phase = str(context["phase"])
-    if statements and cancel is None:
+    if statements and client_watchdog and cancel is None:
         failure = _outcome(
             phase,
             1,
@@ -124,7 +127,7 @@ def execute_hook_statements(
                     watchdog_active = False
                 timer.cancel()
 
-            if cancel is not None:
+            if client_watchdog and cancel is not None:
 
                 def interrupt(callback_token: object = statement_token) -> None:
                     with watchdog_lock:
@@ -162,7 +165,11 @@ def execute_hook_statements(
             except Exception as exc:
                 if isinstance(exc, SqlHookExecutionError):
                     raise
-                status = "timeout" if timed_out.is_set() else "failed"
+                status = (
+                    "timeout"
+                    if timed_out.is_set() or (is_timeout is not None and is_timeout(exc))
+                    else "failed"
+                )
                 code = (
                     "timeout_cancellation_unconfirmed"
                     if status == "timeout" and cancellation_unconfirmed.is_set()
@@ -228,6 +235,8 @@ def dbapi_hook_executor(
     configure_timeout: Callable[[Any, Any, float], None] | None = None,
     cancel: Callable[[Any], bool | None] | None = None,
     autocommit: bool = False,
+    client_watchdog: bool = True,
+    is_timeout: Callable[[BaseException], bool] | None = None,
 ) -> list[HookStatementOutcome]:
     """Adapt a DB-API cursor to :func:`execute_hook_statements`."""
     holder: dict[str, Any] = {}
@@ -290,6 +299,9 @@ def dbapi_hook_executor(
         commit=None if autocommit else lambda conn: conn.commit(),
         rollback=None if autocommit else lambda conn: conn.rollback(),
         cancel=do_cancel
-        if cancel is not None or callable(getattr(holder["cursor"], "cancel", None))
+        if client_watchdog
+        and (cancel is not None or callable(getattr(holder["cursor"], "cancel", None)))
         else None,
+        client_watchdog=client_watchdog,
+        is_timeout=is_timeout,
     )
