@@ -73,6 +73,70 @@ def test_postgres_destination_post_load_hook_commits_transaction() -> None:
             verify.close()
 
 
+def test_postgres_hook_cannot_end_transaction_before_the_executor_commits() -> None:
+    """Runtime preflight blocks transaction control before any hook SQL runs."""
+    require_docker()
+    with testcontainers_postgres.PostgresContainer(
+        "postgres:16-alpine",
+        username="admin",
+        password="adminpass",
+        dbname="testdb",
+        driver=None,
+    ) as container:
+        host = container.get_container_host_ip()
+        port = int(container.get_exposed_port(5432))
+        config = PostgresDestinationConfig(
+            type="postgres",
+            host=host,
+            port=port,
+            dbname="testdb",
+            user="admin",
+            password="adminpass",
+            table="dest_users",
+            upsert_key=["id"],
+        )
+        setup = psycopg2.connect(
+            host=host,
+            port=port,
+            dbname="testdb",
+            user="admin",
+            password="adminpass",
+        )
+        try:
+            with setup.cursor() as cursor:
+                cursor.execute("CREATE TABLE hook_transaction_guard (id INTEGER NOT NULL)")
+            setup.commit()
+        finally:
+            setup.close()
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            PostgresDestination().execute_hook(
+                [
+                    HookExecutionStatement("INSERT INTO hook_transaction_guard VALUES (9)", 5.0),
+                    HookExecutionStatement("COMMIT", 5.0),
+                ],
+                config,
+                {"phase": "post_load"},
+                None,
+            )
+
+        assert raised.value.outcome.error_code == "invalid_hook_sql"
+
+        verify = psycopg2.connect(
+            host=host,
+            port=port,
+            dbname="testdb",
+            user="admin",
+            password="adminpass",
+        )
+        try:
+            with verify.cursor() as cursor:
+                cursor.execute("SELECT count(*) FROM hook_transaction_guard")
+                assert cursor.fetchone()[0] == 0
+        finally:
+            verify.close()
+
+
 def test_postgres_destination_hook_uses_server_timeout_and_allows_fast_sql() -> None:
     """Server-side statement_timeout covers a slow query without a watchdog."""
     require_docker()

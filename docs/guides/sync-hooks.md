@@ -75,6 +75,17 @@ duration vocabulary (`30s`, `5m`, `1 hour`), defaults to `5m`, applies per
 statement, and may not exceed `1h`. Scalar SQL entries and empty phase lists
 are invalid.
 
+Each hook item must be exactly one SQL statement. One trailing semicolon is
+allowed; semicolons inside single- or double-quoted values, dollar-quoted
+values, and SQL comments do not count as statement separators. drt rejects
+transaction-control statements that begin with `BEGIN`, `START`, `COMMIT`,
+`END`, `ROLLBACK`, `ABORT`, `SAVEPOINT`, `RELEASE`, `SET`, `RESET`, `DISCARD`,
+or `DEALLOCATE`, as well as `PREPARE TRANSACTION`. `LOCK` is allowed. This is
+checked when configuration is loaded and again immediately before execution;
+unsafe SQL is reported without echoing the SQL text. `CALL` and `DO` bodies
+are not inspected, so procedures and anonymous blocks remain a residual risk;
+use a least-privilege database role and review hook code accordingly.
+
 Templates are strict. Every phase receives `run_id`, `rows_synced`, `status`,
 and `var('name', default)`. Sync phases also receive `sync_name` and
 `sync_run_id`; those names are undefined in run-level hooks. Hook `var()` reads

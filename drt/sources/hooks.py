@@ -13,6 +13,7 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
+from drt.config.hooks import HookSqlValidationError, validate_hook_sql_shape
 from drt.config.query_tags import render_comment_header
 from drt.sources.base import (
     HookExecutionStatement,
@@ -21,6 +22,18 @@ from drt.sources.base import (
 )
 
 _SAFE_CODE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
+
+
+def _validate_runtime_hook_statements(
+    statements: Sequence[HookExecutionStatement], phase: str
+) -> None:
+    """Preflight rendered SQL before opening a hook connection."""
+    for index, statement in enumerate(statements, start=1):
+        try:
+            validate_hook_sql_shape(statement.sql)
+        except HookSqlValidationError:
+            outcome = _outcome(phase, index, "failed", time.perf_counter(), "invalid_hook_sql")
+            raise SqlHookExecutionError(outcome) from None
 
 
 def hook_sql(sql: str, phase: str, query_tags: dict[str, str] | None) -> str:
@@ -91,6 +104,7 @@ def execute_hook_statements(
     server-side timeout may disable the watchdog and provide ``is_timeout``.
     """
     phase = str(context["phase"])
+    _validate_runtime_hook_statements(statements, phase)
     if statements and client_watchdog and cancel is None:
         failure = _outcome(
             phase,
@@ -239,6 +253,7 @@ def dbapi_hook_executor(
     is_timeout: Callable[[BaseException], bool] | None = None,
 ) -> list[HookStatementOutcome]:
     """Adapt a DB-API cursor to :func:`execute_hook_statements`."""
+    _validate_runtime_hook_statements(statements, str(context["phase"]))
     holder: dict[str, Any] = {}
     conn: Any | None = None
     try:

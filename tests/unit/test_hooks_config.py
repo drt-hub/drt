@@ -134,6 +134,78 @@ def test_hook_defaults_and_duration_vocabulary() -> None:
     assert long.timeout_seconds == 3600
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "BEGIN",
+        "START TRANSACTION",
+        "COMMIT",
+        "END",
+        "ROLLBACK",
+        "ABORT",
+        "SAVEPOINT hook_savepoint",
+        "RELEASE SAVEPOINT hook_savepoint",
+        "SET statement_timeout = 0",
+        "RESET statement_timeout",
+        "DISCARD ALL",
+        "DEALLOCATE hook_statement",
+        "PREPARE TRANSACTION 'hook-transaction'",
+        "COMMIT PREPARED 'hook-transaction'",
+        "ROLLBACK PREPARED 'hook-transaction'",
+        "SELECT 1; SELECT 2",
+        "SELECT 1;;",
+        "SELECT 'unterminated",
+        "SELECT $$unterminated",
+        "SELECT 1 /* unterminated",
+    ],
+)
+def test_hook_sql_rejects_transaction_control_and_unsafe_shapes(sql: str) -> None:
+    with pytest.raises(ValidationError) as raised:
+        HookStatement(sql=sql)
+
+    assert sql not in json.dumps(raised.value.errors(include_input=False, include_url=False))
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "INSERT INTO hook_audit VALUES (1)",
+        "UPDATE hook_audit SET id = 2",
+        "DELETE FROM hook_audit WHERE id = 2",
+        "REFRESH MATERIALIZED VIEW hook_view",
+        "SELECT fn()",
+        "SELECT 'a; b'",
+        "SELECT $$a; b$$",
+        "-- a semicolon in a comment ;\nSELECT 1",
+        "/* a semicolon in a comment ; */ SELECT 1;",
+        "LOCK TABLE hook_audit IN ACCESS SHARE MODE",
+    ],
+)
+def test_hook_sql_accepts_one_statement_and_safe_semicolons(sql: str) -> None:
+    assert HookStatement(sql=sql).sql == sql
+
+
+def test_hook_sql_validation_diagnostic_does_not_echo_authored_sql(tmp_path: Path) -> None:
+    (tmp_path / "syncs").mkdir()
+    (tmp_path / "syncs" / "users.yml").write_text(
+        """name: users
+model: SELECT 1
+destination: {type: rest_api, url: https://example.test}
+sync:
+  hooks:
+    pre_extract:
+      - sql: "COMMIT secret_hook_value"
+"""
+    )
+
+    with pytest.raises(HookValidationError) as raised:
+        load_syncs(tmp_path)
+
+    assert "COMMIT secret_hook_value" not in str(raised.value)
+    assert "secret_hook_value" not in str(raised.value)
+    assert "input_value" not in str(raised.value)
+
+
 @pytest.mark.parametrize("phase", ["pre_extract", "post_load"])
 def test_empty_sync_hook_phase_is_rejected(phase: str) -> None:
     with pytest.raises(ValidationError, match="at least 1 item"):

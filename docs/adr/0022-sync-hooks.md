@@ -511,12 +511,22 @@ Permission checks for running a sync still happen before connector setup on the
 CLI path (`drt/cli/commands/run.py:221-238`) and must wrap the shared invocation
 runner as well.
 
-There is no SQL verb allowlist or denylist. A read-only allowlist would defeat
-refresh/materialization hooks, while a keyword denylist is not a security
-boundary across stored procedures, comments and dialects. Each list item is
-submitted as one driver call, but drt does not claim that every driver rejects
-multi-statement text. Security comes from repository review, protected branches,
-MCP's inability to supply hook text, and least-privilege database identities.
+Hooks are not restricted to a read-only verb allowlist: refresh and
+materialization hooks require DDL/DML freedom. The narrower transaction-safety
+contract is enforced both at configuration validation and immediately before
+execution. Each item must tokenize as one statement, with at most one trailing
+semicolon; semicolons inside quoted values, dollar-quoted values, and comments
+are ignored. A leading transaction-control command (`BEGIN`, `START`,
+`COMMIT`, `END`, `ROLLBACK`, `ABORT`, `SAVEPOINT`, `RELEASE`, `SET`, `RESET`,
+`DISCARD`, or `DEALLOCATE`) is rejected, as is `PREPARE TRANSACTION`.
+`LOCK` remains allowed. The runtime check happens before opening the hook
+connection, so a rendered hook cannot use these forms to escape the
+transaction or reset its timeout. `CALL` and `DO` bodies are intentionally not
+inspected; a procedure or anonymous block may still perform transaction-like
+work, so this is not a complete SQL security boundary.
+
+Security otherwise comes from repository review, protected branches, MCP's
+inability to supply hook text, and least-privilege database identities.
 Operators should use a hook-specific role where possible; at minimum, source
 credentials should be limited to the schemas/procedures hooks require and
 destination credentials to the target database. A hook can exfiltrate data or

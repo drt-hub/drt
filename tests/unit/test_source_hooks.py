@@ -970,6 +970,24 @@ def test_dbapi_hook_executor_configures_timeout_and_uses_custom_executor() -> No
     ]
 
 
+@pytest.mark.parametrize("sql", ["COMMIT", "SET statement_timeout = 0", "SELECT 1; SELECT 2"])
+def test_dbapi_hook_executor_rejects_unsafe_sql_before_connecting(sql: str) -> None:
+    with pytest.raises(SqlHookExecutionError) as raised:
+        dbapi_hook_executor(
+            [HookExecutionStatement(sql, 3.5)],
+            {"phase": "pre_extract"},
+            None,
+            connect=lambda: pytest.fail("unsafe hook SQL must be rejected before connect"),
+            cursor=lambda _conn: pytest.fail("unsafe hook SQL must be rejected before cursor"),
+            autocommit=True,
+            client_watchdog=False,
+        )
+
+    assert raised.value.outcome.status == "failed"
+    assert raised.value.outcome.error_code == "invalid_hook_sql"
+    assert sql not in str(raised.value)
+
+
 @pytest.mark.parametrize("explicit_cancel", [False, True])
 def test_dbapi_hook_executor_cancellation_uses_explicit_or_cursor_cancel(
     monkeypatch: pytest.MonkeyPatch, explicit_cancel: bool
