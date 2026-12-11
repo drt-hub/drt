@@ -237,6 +237,9 @@ def _run_one(
     return_value: tuple[str, dict[str, object], bool]
     try:
         try:
+            from drt.ai import ensure_ai_execution_allowed
+
+            ensure_ai_execution_allowed(sync, dry_run=ctx.dry_run)
             # Enterprise extension point (#298, ADR 0008) — no-op under the OSS
             # default (AllowAllPermissionChecker); raises PermissionDeniedError if
             # an Enterprise checker is registered and denies this sync.
@@ -299,6 +302,7 @@ def _run_one(
                 allow_backfill_execution=ctx.allow_backfill_execution,
                 backfill_start=ctx.backfill_start if sync.sync.backfill is not None else None,
                 backfill_end=ctx.backfill_end if sync.sync.backfill is not None else None,
+                ai_preview=ctx.verbose,
             )
         except Exception as e:
             from drt.cli.errors import format_error, render_to_console
@@ -393,6 +397,9 @@ def _run_one(
             entry["rows_skipped_no_match"] = result.skipped_no_match
         if getattr(result, "kept_values", 0):
             entry["kept_values"] = result.kept_values
+        if sync.sync.ai is not None:
+            entry["ai_rows"] = result.ai_rows
+            entry["ai_input_tokens_estimate"] = result.ai_input_tokens_estimate
         if result.watermark_source:
             entry["watermark_source"] = result.watermark_source
         if result.cursor_value_used is not None:
@@ -431,7 +438,19 @@ def _run_one(
                 if getattr(result, "backfill", None) is not None:
                     print_backfill_window_preview(result)
                 else:
-                    print_dry_run_summary(sync, profile, result.success, dest)
+                    print_dry_run_summary(
+                        sync,
+                        profile,
+                        result.success,
+                        dest,
+                        ai_rows=getattr(result, "ai_rows", 0),
+                        ai_input_tokens_estimate=getattr(result, "ai_input_tokens_estimate", 0),
+                        ai_prompt_previews=(
+                            getattr(result, "ai_prompt_previews", []) if ctx.verbose else []
+                        ),
+                    )
+                for error in getattr(result, "errors", [])[:5]:
+                    print_error(error)
                 if result_ddl:
                     from drt.cli.output import print_ddl_preview
 
@@ -571,6 +590,8 @@ def _sanitize_entry_for_artifact(entry: dict[str, object]) -> dict[str, object]:
       existing consumers, unredacted, same as always -- this only stops
       duplicating it into a file this project documents uploading to CI
       artifact storage.
+    - ``ai_prompt_previews`` are local ``--verbose`` diagnostics and are
+      removed even if a caller supplies them in an entry.
     - ``diff.delete_preview_unavailable_reason`` (a failed mirror-delete
       preview read) is replaced with a fixed placeholder rather than
       dropped or set to null -- unlike ``error``, null already means
@@ -584,7 +605,7 @@ def _sanitize_entry_for_artifact(entry: dict[str, object]) -> dict[str, object]:
       always-safe diagnostic value for the common non-queryable-destination
       path.
     """
-    sanitized = {k: v for k, v in entry.items() if k != "error"}
+    sanitized = {k: v for k, v in entry.items() if k not in {"error", "ai_prompt_previews"}}
     diff_value = sanitized.get("diff")
     if isinstance(diff_value, dict) and diff_value.get("delete_preview_unavailable_reason"):
         sanitized["diff"] = {
@@ -1010,7 +1031,7 @@ def run(
 
     from drt.config.credentials import load_profile
     from drt.config.parser import format_validation_error, load_project, load_syncs
-    from drt.state.factory import build_state_bundle
+    from drt.state.factory import StateBundle, build_state_bundle
 
     if log_format is LogFormat.JSON:
         _configure_json_logging()
@@ -1028,8 +1049,6 @@ def run(
     except ValueError as e:
         print_error(str(e))
         raise typer.Exit(1)
-
-    state_bundle = build_state_bundle(project, Path("."))
 
     resolved = resolve_profile_name(profile_name, project.profile)
     try:
@@ -1124,6 +1143,14 @@ def run(
         selection_was_empty = not syncs
         state_only_selection_was_empty = selection_was_empty and is_state_only_select(select)
 
+        # --failed needs state before the AI gate because it supplies the
+        # previous run status used to narrow that selection. Ordinary runs
+        # initialize state only after the fail-closed gate below.
+        state_bundle: StateBundle | None = None
+        if failed_only:
+            failed_state_bundle = build_state_bundle(project, Path("."))
+            state_bundle = failed_state_bundle
+
         # --failed (#773): sync-level re-run of the previous invocation's
         # failures. Applied after --select/--exclude (intersection semantics).
         # A clean previous state exits 0 — recovery loops shouldn't page when
@@ -1131,7 +1158,7 @@ def run(
         if failed_only:
 
             def _last_run_failed(sync_cfg: SyncConfig) -> bool:
-                prev = state_bundle.state.get_last_sync(sync_cfg.name)
+                prev = failed_state_bundle.state.get_last_sync(sync_cfg.name)
                 return prev is not None and prev.status != "success"
 
             syncs = [s for s in syncs if _last_run_failed(s)]
@@ -1140,6 +1167,19 @@ def run(
                     f"[dim]--failed: re-running {len(syncs)} sync(s): "
                     f"{', '.join(s.name for s in syncs)}[/dim]"
                 )
+
+        from drt.ai import ensure_ai_execution_allowed
+
+        try:
+            for selected_sync in syncs:
+                ensure_ai_execution_allowed(selected_sync, dry_run=dry_run)
+        except ValueError as e:
+            print_error(str(e))
+            raise typer.Exit(1) from e
+
+        if state_bundle is None:
+            state_bundle = build_state_bundle(project, Path("."))
+        assert state_bundle is not None
 
         # Range safety is evaluated against the final selection, after every
         # selector, exclusion and --failed intersection, but before any healthy

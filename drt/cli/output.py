@@ -60,6 +60,10 @@ def print_dry_run_summary(
     profile: ProfileConfigLike,
     rows: int,
     destination: object | None = None,
+    *,
+    ai_rows: int = 0,
+    ai_input_tokens_estimate: int = 0,
+    ai_prompt_previews: list[str] | None = None,
 ) -> None:
     """Print a summary of what would be synced during a dry run.
 
@@ -82,6 +86,17 @@ def print_dry_run_summary(
     console.print(f"  Destination: {sync.destination.describe()}")
     console.print(f"  Rows to sync: {rows}")
     console.print(f"  Sync mode: {sync.sync.mode}")
+    if sync.sync.ai is not None:
+        console.print(f"  AI prompts rendered: {ai_rows}")
+        console.print(f"  AI input token estimate: {ai_input_tokens_estimate}")
+        console.print(
+            "  AI dry-run note: the guard pass and dry-run output may see different "
+            "source snapshots; "
+            "execution is not available in this release; guards will be enforced "
+            "again when execution is enabled."
+        )
+        for preview in ai_prompt_previews or []:
+            console.print(f"  AI prompt preview: {preview}", markup=False)
     if sync.sync.mode == "replace":
         console.print(
             "  [yellow]⚠ replace mode will TRUNCATE the destination table"

@@ -1270,6 +1270,7 @@ def test_apply_accepts_a_plan_with_the_legacy_no_hook_environment_hash(
     context = _plan_runner.compute_plan("orders_to_pg", project_dir=project)
     legacy_sync = context.sync.model_dump(mode="json")
     legacy_sync["sync"].pop("hooks", None)
+    legacy_sync["sync"].pop("ai", None)
     legacy_environment_hash = hash_value(
         {
             "sync": legacy_sync,
