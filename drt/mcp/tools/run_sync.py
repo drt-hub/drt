@@ -91,6 +91,12 @@ def run_sync(
         return {"error": format_validation_error(exc)}
     if sync is None:
         return {"error": f"No sync named '{sync_name}' found."}
+    from drt.ai import ensure_ai_execution_allowed
+
+    try:
+        ensure_ai_execution_allowed(sync, dry_run=dry_run, entrypoint="mcp")
+    except ValueError as exc:
+        return {"error": str(exc)}
     if range_override and sync.sync.backfill is None:
         return {
             "error": (
@@ -244,6 +250,9 @@ def run_sync(
     }
     if result.ddl:
         response["ddl"] = result.ddl
+    if sync.sync.ai is not None:
+        response["ai_rows"] = result.ai_rows
+        response["ai_input_tokens_estimate"] = result.ai_input_tokens_estimate
     if getattr(result, "limit_applied", None) is not None:
         response["limit_applied"] = result.limit_applied
     guards_outcome = getattr(result, "guards", None)

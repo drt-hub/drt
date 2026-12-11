@@ -34,6 +34,7 @@ SYNC_OPTIONS_FIELDS = (
     "computed_fields",
     "field_mappings",
     "mask",
+    "ai",
     "metadata_columns",
     "dlq",
     "mirror",

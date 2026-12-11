@@ -30,9 +30,10 @@ from itertools import chain, islice
 from typing import Any
 from uuid import UUID
 
-from jinja2 import BaseLoader, Environment, StrictUndefined, Template, Undefined
+from jinja2 import BaseLoader, Environment, StrictUndefined, Template, Undefined, select_autoescape
 from jinja2.exceptions import TemplateSyntaxError, UndefinedError
 from jinja2.nativetypes import NativeEnvironment, NativeTemplate
+from jinja2.sandbox import ImmutableSandboxedEnvironment
 
 # Compiled templates are cached by source text. Template sources come from
 # config, so the working set is bounded by project size; the cap only exists
@@ -128,6 +129,14 @@ def _build_env(env: Environment) -> Environment:
 
 _STRING_ENV = _build_env(Environment(loader=BaseLoader(), undefined=StrictUndefined))
 _VALUE_ENV = _build_env(_ValueEnvironment(loader=BaseLoader(), undefined=StrictUndefined))
+_SANDBOX_ENV = _build_env(
+    ImmutableSandboxedEnvironment(
+        loader=BaseLoader(),
+        undefined=StrictUndefined,
+        autoescape=select_autoescape(default_for_string=False, default=False),
+    )
+)
+_SANDBOX_ENV.globals.clear()
 
 
 @lru_cache(maxsize=_TEMPLATE_CACHE_SIZE)
@@ -140,6 +149,11 @@ def _compile_value(template_str: str) -> Template:
     return _VALUE_ENV.from_string(template_str)
 
 
+@lru_cache(maxsize=_TEMPLATE_CACHE_SIZE)
+def _compile_sandboxed(template_str: str) -> Template:
+    return _SANDBOX_ENV.from_string(template_str)
+
+
 def validate_template_syntax(template_str: str) -> None:
     """Raise ValueError if ``template_str`` is not parseable Jinja (#763).
 
@@ -150,6 +164,14 @@ def validate_template_syntax(template_str: str) -> None:
     """
     try:
         _VALUE_ENV.parse(template_str)
+    except TemplateSyntaxError as e:
+        raise ValueError(f"Template syntax error: {e.message} (line {e.lineno})") from e
+
+
+def validate_sandboxed_template_syntax(template_str: str) -> None:
+    """Validate syntax using the restricted environment used for AI prompts."""
+    try:
+        _SANDBOX_ENV.parse(template_str)
     except TemplateSyntaxError as e:
         raise ValueError(f"Template syntax error: {e.message} (line {e.lineno})") from e
 
@@ -173,6 +195,17 @@ def render_template(
         context["row"] = row
     try:
         return _compile_string(template_str).render(**context)
+    except UndefinedError as e:
+        raise ValueError(f"Template error: {e}") from e
+
+
+def render_sandboxed_template(
+    template_str: str,
+    row: dict[str, Any],
+) -> str:
+    """Render a row prompt with the project's strict, sandboxed Jinja surface."""
+    try:
+        return _compile_sandboxed(template_str).render(row=row)
     except UndefinedError as e:
         raise ValueError(f"Template error: {e}") from e
 

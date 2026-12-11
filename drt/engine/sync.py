@@ -18,6 +18,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from drt._identifiers import new_run_id as new_correlation_id
+from drt.ai import AiClient, ensure_ai_execution_allowed, get_ai_client, redact_prompt_preview
 from drt.config.base import QueryTaggingConfig
 from drt.config.duration import parse_duration
 from drt.config.hooks import (
@@ -116,6 +117,7 @@ from drt.state.idempotency import (
 )
 from drt.state.manager import StateStore
 from drt.state.watermark import WatermarkStorage
+from drt.templates.renderer import render_sandboxed_template
 
 _INT_CURSOR_PATTERN = re.compile(r"-?\d+")
 
@@ -413,6 +415,109 @@ def batch(iterable: Iterator[Any], size: int) -> Iterator[list[Any]]:
         yield chunk
 
 
+def _preflight_ai(
+    records_iter: Iterator[dict[str, Any]],
+    sync: SyncConfig,
+    ai_adapter: AiClient,
+    lookup_maps: dict[str, tuple[LookupConfig, dict[tuple[Any, ...], Any]]],
+    *,
+    ai_preview: bool,
+) -> tuple[Iterator[dict[str, Any]], int, int, list[str], str | None, int]:
+    """Render and estimate the complete AI input before any generation.
+
+    AI execution is fail-closed in this phase, but keeping this as a real
+    whole-stream preflight makes the guard contract correct when generation is
+    enabled: limits are checked once against all rows that survive the
+    preparation pipeline, rather than once per extraction batch. The source
+    stream is consumed without retaining its rows; once the guards pass, the
+    caller re-extracts the source for the ordinary dry-run pipeline instead of
+    replaying this iterator.
+    """
+    ai_config = sync.sync.ai
+    assert ai_config is not None
+
+    eligible_rows = 0
+    extracted_rows = 0
+    input_tokens = 0
+    previews: list[str] = []
+    contract_error: str | None = None
+    contract = sync.contract if sync.columns is not None else None
+    contract_checked = False
+    for raw_batch in batch(records_iter, sync.sync.batch_size):
+        extracted_rows += len(raw_batch)
+        record_batch = [dict(record) for record in raw_batch]
+        _reject_reserved_ai_fields(record_batch)
+        if contract is not None and contract.enforced and not contract_checked:
+            contract_checked = True
+            assert sync.columns is not None
+            contract_check = check_contract(record_batch, sync.columns, contract.on_extra_columns)
+            if not contract_check.passed:
+                contract_error = contract_check.message()
+                break
+        if contract is not None and contract.enforced:
+            if contract.on_extra_columns == "drop":
+                assert sync.columns is not None
+                record_batch = drop_extra_columns(record_batch, sync.columns)
+        if lookup_maps:
+            record_batch, _, lookup_fatal = apply_lookups(
+                record_batch, lookup_maps, sync.sync.on_error
+            )
+            if lookup_fatal:
+                raise ValueError(
+                    "sync.ai preflight could not establish eligible rows before model spend; "
+                    "a lookup failed closed."
+                )
+            if not record_batch:
+                continue
+        record_batch, _ = apply_computed_fields(
+            record_batch, sync.sync.computed_fields, sync.sync.on_error
+        )
+        record_batch = apply_field_mappings(record_batch, sync.sync.field_mappings)
+        _reject_reserved_ai_fields(record_batch)
+        record_batch = apply_mask(record_batch, sync.sync.mask)
+        eligible_rows += len(record_batch)
+        if eligible_rows > ai_config.max_rows:
+            raise ValueError(
+                "sync.ai.max_rows guard tripped before model spend: "
+                f"{eligible_rows} eligible rows exceeds max_rows={ai_config.max_rows}."
+            )
+
+        for record in record_batch:
+            prompt = render_sandboxed_template(ai_config.prompt, record)
+            request = ai_adapter.render_request(ai_config, prompt)
+            estimate = ai_adapter.estimate_tokens(request)
+            if estimate < 0:
+                raise ValueError(
+                    "sync.ai preflight could not establish a safe input-token estimate "
+                    "before model spend."
+                )
+            input_tokens += estimate
+            if input_tokens > ai_config.max_input_tokens:
+                raise ValueError(
+                    "sync.ai.max_input_tokens guard tripped before model spend: "
+                    f"{input_tokens} estimated tokens exceeds "
+                    f"max_input_tokens={ai_config.max_input_tokens}."
+                )
+            if ai_preview:
+                previews.append(redact_prompt_preview(prompt))
+
+    # Phase 1 only preflights. PR 2 will re-extract after the guards pass for
+    # the execution/generation pass; never retain the first source stream here.
+    return iter(()), eligible_rows, input_tokens, previews, contract_error, extracted_rows
+
+
+def _reject_reserved_ai_fields(records: list[dict[str, Any]]) -> None:
+    """Fail closed if an AI input row would populate the reserved ``row.ai`` namespace."""
+    reserved = sorted(
+        {name for record in records for name in record if name == "ai" or name.startswith("ai.")}
+    )
+    if reserved:
+        names = ", ".join(repr(name) for name in reserved)
+        raise ValueError(
+            f"sync.ai cannot run when a row declares the reserved 'ai' key or namespace: {names}."
+        )
+
+
 class _stage_ctx:
     """Tag any exception raised within the block with ``_drt_stage = <stage>``.
 
@@ -543,6 +648,8 @@ def run_sync(
     allow_backfill_execution: bool = False,
     backfill_start: str | int | None = None,
     backfill_end: str | int | None = None,
+    ai_client: AiClient | None = None,
+    ai_preview: bool = False,
 ) -> SyncResult:
     """Run a single sync: extract from source, load to destination.
 
@@ -634,6 +741,7 @@ def run_sync(
         Aggregated SyncResult across all batches, with ``run_id`` and
         ``sync_run_id`` stamped on it.
     """
+    ensure_ai_execution_allowed(sync, dry_run=dry_run)
     source_type = getattr(profile, "type", None)
     ensure_sync_hooks_allowed(
         sync,
@@ -817,6 +925,8 @@ def run_sync(
                         _run_backfill_body,
                         backfill_start=backfill_start,
                         backfill_end=backfill_end,
+                        ai_client=ai_client,
+                        ai_preview=ai_preview,
                     )
                     if backfill is not None
                     else _run_sync_body
@@ -847,6 +957,8 @@ def run_sync(
                     audit_trail=audit_trail,
                     audit_fields=audit_fields,
                     exact=bool(exact),
+                    ai_client=ai_client,
+                    ai_preview=ai_preview,
                 )
             except BaseException as exc:
                 raised = exc
@@ -1053,6 +1165,9 @@ def _accumulate_result(total: SyncResult, window: SyncResult) -> None:
     total.skipped_no_match += window.skipped_no_match
     total.skipped_duplicate += window.skipped_duplicate
     total.kept_values += window.kept_values
+    total.ai_rows += window.ai_rows
+    total.ai_input_tokens_estimate += window.ai_input_tokens_estimate
+    total.ai_prompt_previews.extend(window.ai_prompt_previews)
     total.errors.extend(window.errors)
     total.hook_outcomes.extend(window.hook_outcomes)
     total.row_errors.extend(window.row_errors)
@@ -1235,6 +1350,8 @@ def _run_backfill_body(
     exact: bool = False,
     backfill_start: str | int | None = None,
     backfill_end: str | int | None = None,
+    ai_client: AiClient | None = None,
+    ai_preview: bool = False,
 ) -> SyncResult:
     """Plan and execute ADR 0021 windows sequentially around the existing body."""
     del cursor_value_override, compute_diff, extract_limit, exact
@@ -1452,6 +1569,8 @@ def _run_backfill_body(
                     bypass_idempotency_filter=operator_replay,
                     renew_idempotency_marks=operator_replay,
                     notify_completion=False,
+                    ai_client=ai_client,
+                    ai_preview=ai_preview,
                 )
             except BaseException as exc:
                 _accumulate_result(total_result, window_result)
@@ -1806,6 +1925,8 @@ def _run_sync_body(
     bypass_idempotency_filter: bool = False,
     renew_idempotency_marks: bool = False,
     notify_completion: bool = True,
+    ai_client: AiClient | None = None,
+    ai_preview: bool = False,
 ) -> SyncResult:
     """Inner body of run_sync. Mutates `total_result` in place so the outer
     finally-block can read partial results when an exception propagates.
@@ -2102,6 +2223,45 @@ def _run_sync_body(
             incremental=cursor_field is not None,
             query_tags=query_tags,
         )
+
+    def _reextract_for_ai() -> Iterator[dict[str, Any]]:
+        """Create a fresh source stream after AI preflight consumes the first."""
+        nonlocal diff_removed_keys
+        if sync.sync.incremental_strategy == "diff":
+            assert isinstance(source, SnapshotDiffSource)
+            assert sync.sync.diff is not None
+            key_columns = getattr(sync.destination, "upsert_key", None)
+            assert key_columns
+            with _stage_ctx("source"):
+                diff_result = source.extract_snapshot_diff(
+                    query,
+                    profile,
+                    sync_name=sync.name,
+                    key_columns=key_columns,
+                    hash_columns=sync.sync.diff.hash_columns,
+                    query_tags=query_tags,
+                )
+            diff_removed_keys = apply_mask(list(diff_result.removed_keys), sync.sync.mask)
+            return _wrap_stage_ctx(
+                chain(diff_result.added, diff_result.changed),
+                "source",
+            )
+        if window_bounds is not None and not is_sql_source_profile(profile):
+            assert is_window_capable(source)
+            low, high = window_bounds
+            return _wrap_stage_ctx(
+                source.extract_window(query, profile, low, high, query_tags=query_tags),
+                "source",
+            )
+        return _staged_source_iter(
+            source,
+            query,
+            profile,
+            cursor_value=effective_cursor_value,
+            incremental=cursor_field is not None,
+            query_tags=query_tags,
+        )
+
     # Sampling (#774): cap extraction engine-side — dialect-agnostic (works
     # for REST/file sources and avoids per-dialect LIMIT/TOP SQL rendering).
     if extract_limit is not None:
@@ -2124,6 +2284,10 @@ def _run_sync_body(
     plan_payload_records: list[dict[str, Any]] | None = (
         [] if dry_run and compute_diff and sync.sync._capture_plan_payload else None
     )
+    ai_config = sync.sync.ai
+    ai_adapter: AiClient | None = None
+    if ai_config is not None:
+        ai_adapter = ai_client or get_ai_client(ai_config)
     # Idempotency ledger (#1099) — resolve the dedup key template once, not
     # per batch. Two destination shapes are out of scope for the first cut,
     # both because a batch's reported success there isn't the same thing as
@@ -2187,6 +2351,36 @@ def _run_sync_body(
         getattr(sync.destination, "upsert_key", None) if window_bounds is not None else None
     )
     try:
+        if ai_config is not None:
+            assert ai_adapter is not None
+            (
+                records_iter,
+                ai_rows,
+                ai_tokens,
+                ai_previews,
+                preflight_contract_error,
+                preflight_extracted_rows,
+            ) = _preflight_ai(
+                records_iter,
+                sync,
+                ai_adapter,
+                lookup_maps,
+                ai_preview=ai_preview,
+            )
+            total_result.ai_rows = ai_rows
+            total_result.ai_input_tokens_estimate = ai_tokens
+            total_result.ai_prompt_previews = ai_previews
+            if preflight_contract_error is not None:
+                stream_consumed = False
+                contract_failed = True
+                total_result.rows_extracted += preflight_extracted_rows
+                total_result.failed += 1
+                total_result.errors.append(preflight_contract_error)
+            elif not contract_failed:
+                records_iter = _reextract_for_ai()
+                if extract_limit is not None:
+                    records_iter = islice(records_iter, extract_limit)
+
         for record_batch in batch(records_iter, sync.sync.batch_size):
             batch_window_cursors: list[BackfillBound | None] = [None] * len(record_batch)
             batch_pre_metadata_records: list[dict[str, Any] | None] = [None] * len(record_batch)
@@ -2201,6 +2395,8 @@ def _run_sync_body(
                 break
 
             total_result.rows_extracted += len(record_batch)
+            if ai_config is not None:
+                _reject_reserved_ai_fields(record_batch)
 
             if window_bounds is not None:
                 assert cursor_field is not None
@@ -2381,11 +2577,16 @@ def _run_sync_body(
             # are what the destination, upsert_key, and the diff engine see.
             # Pure transform; no observer side effects.
             record_batch = apply_field_mappings(record_batch, sync.sync.field_mappings)
+            if ai_config is not None:
+                _reject_reserved_ai_fields(record_batch)
 
             # PII masking (#427). Applied after field_mappings, so mask keys
             # reference the destination-facing (post-rename) field names.
             # Pure transform; no observer side effects.
             record_batch = apply_mask(record_batch, sync.sync.mask)
+
+            # AI prompt rendering and guard evaluation happen in one complete
+            # preflight before this loop, so no batch can spend past a limit.
 
             # Opt-in engine metadata columns (#762). Applied last — after
             # field_mappings and mask — since column names are already
@@ -2855,7 +3056,7 @@ def _run_sync_body(
     # Compute the record-level diff after extraction completes (#413).
     # Only meaningful when dry_run is set; the engine collected all
     # post-lookup source records into dry_run_records during the loop.
-    if dry_run and compute_diff:
+    if dry_run and compute_diff and not contract_failed:
         from drt.engine.diff import compute_diff as _compute_diff
 
         total_result.diff = _compute_diff(
