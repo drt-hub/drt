@@ -41,8 +41,11 @@
       "description": "The provider-neutral, phase-one ``sync.ai`` configuration boundary.",
       "properties": {
         "provider": {
-          "const": "anthropic",
           "default": "anthropic",
+          "enum": [
+            "anthropic",
+            "claude_code"
+          ],
           "title": "Provider",
           "type": "string"
         },
@@ -53,9 +56,17 @@
           "type": "string"
         },
         "model": {
-          "minLength": 1,
-          "title": "Model",
-          "type": "string"
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
         },
         "prompt": {
           "minLength": 1,
@@ -117,10 +128,90 @@
         },
         "auth": {
           "$ref": "#/$defs/AiAuthConfig"
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Enabled"
+        },
+        "acknowledge_experimental": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Acknowledge Experimental"
+        },
+        "binary": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Binary"
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "enum": [
+                "low",
+                "medium",
+                "high",
+                "max"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Effort"
+        },
+        "max_budget_usd": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Budget Usd"
+        },
+        "timeout": {
+          "anyOf": [
+            {
+              "pattern": "^(?:\\s*0*[1-9]\\d*\\s*[smhdw]\\s*|\\s*0*[1-9]\\d*\\s+(?:[dD][aA][yY]|[hH][oO][uU][rR]|[mM][iI][nN][uU][tT][eE]|[sS][eE][cC][oO][nN][dD]|[wW][eE][eE][kK])(?:[sS])?\\s*)$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Timeout"
         }
       },
       "required": [
-        "model",
         "prompt",
         "output_schema"
       ],

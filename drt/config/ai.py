@@ -5,8 +5,9 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from jsonschema import Draft202012Validator
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
+from drt.config.duration import DURATION_JSON_PATTERN, parse_duration
 from drt.templates.renderer import validate_sandboxed_template_syntax
 
 
@@ -23,9 +24,9 @@ class AiConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal["anthropic"] = "anthropic"
+    provider: Literal["anthropic", "claude_code"] = "anthropic"
     mode: Literal["realtime"] = "realtime"
-    model: str = Field(min_length=1)
+    model: str | None = Field(default=None, min_length=1)
     prompt: str = Field(min_length=1)
     output_schema: dict[str, Any]
     max_rows: int = Field(default=1000, gt=0)
@@ -39,6 +40,12 @@ class AiConfig(BaseModel):
     concurrency: int = Field(default=4, gt=0, le=32)
     max_output_tokens: int = Field(default=1024, gt=0)
     auth: AiAuthConfig = Field(default_factory=AiAuthConfig)
+    enabled: bool | None = None
+    acknowledge_experimental: bool | None = None
+    binary: str | None = Field(default=None, min_length=1)
+    effort: Literal["low", "medium", "high", "max"] | None = None
+    max_budget_usd: float | None = Field(default=None, gt=0)
+    timeout: str | None = Field(default=None, pattern=DURATION_JSON_PATTERN)
 
     @field_validator("prompt")
     @classmethod
@@ -61,3 +68,47 @@ class AiConfig(BaseModel):
         if value.get("type") != "object":
             raise ValueError("sync.ai.output_schema must describe a JSON object.")
         return value
+
+    @field_validator("timeout")
+    @classmethod
+    def _validate_timeout(cls, value: str | None) -> str | None:
+        if value is not None:
+            parse_duration(value, field_name="sync.ai.timeout")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_provider_boundary(self) -> AiConfig:
+        claude_fields = {
+            "enabled",
+            "acknowledge_experimental",
+            "binary",
+            "effort",
+            "max_budget_usd",
+            "timeout",
+        }
+        if self.provider == "anthropic":
+            if self.model is None:
+                raise ValueError("sync.ai.model is required for provider 'anthropic'.")
+            used = claude_fields & self.model_fields_set
+            if used:
+                names = ", ".join(sorted(used))
+                raise ValueError(f"sync.ai.{names} is only valid when provider is 'claude_code'.")
+            return self
+
+        if self.enabled is not True:
+            raise ValueError("sync.ai.enabled must be true for provider 'claude_code'.")
+        if self.acknowledge_experimental is not True:
+            raise ValueError(
+                "sync.ai.acknowledge_experimental must be true for provider 'claude_code'."
+            )
+        if self.binary is None:
+            raise ValueError("sync.ai.binary is required for provider 'claude_code'.")
+        if "auth" in self.model_fields_set:
+            raise ValueError("sync.ai.auth is only valid when provider is 'anthropic'.")
+        if "prompt_cache" in self.model_fields_set:
+            raise ValueError("sync.ai.prompt_cache is only valid when provider is 'anthropic'.")
+        if "max_output_tokens" in self.model_fields_set:
+            raise ValueError(
+                "sync.ai.max_output_tokens is only valid when provider is 'anthropic'."
+            )
+        return self

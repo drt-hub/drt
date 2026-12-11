@@ -91,3 +91,51 @@ for them to exit before returning the fatal error. Calls already sent may still
 be billed by the provider.
 
 The adapter follows Anthropic's [structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs), [token counting](https://platform.claude.com/docs/en/api/beta/messages/count_tokens), [prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching), and [stop-reason](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons) documentation. The SDK's [retry configuration](https://platform.claude.com/docs/en/cli-sdks-libraries/sdks/python) is set to `max_retries=0`.
+
+## `claude_code` provider (experimental)
+
+The `claude_code` provider is an explicit, experimental opt-in. It runs the
+unmodified `claude` executable installed and signed in by the user, once per
+row, in an empty temporary working directory. It uses no tools, passes no
+`--allowedTools`, and invokes `-p` with structured JSON output. The provider is
+serialized to one child process at a time. The empty working directory and
+empty `--settings '{}'` / `--mcp-config '{}'` flags reduce discovery, but
+non-bare execution is not a security boundary.
+
+```yaml
+sync:
+  ai:
+    provider: claude_code
+    mode: realtime
+    enabled: true
+    acknowledge_experimental: true
+    binary: /usr/local/bin/claude
+    model: claude-sonnet       # optional
+    effort: low                # optional
+    max_budget_usd: 0.05       # optional client-side budget hint
+    timeout: 120s              # optional; drt's process timeout
+    prompt: 'Classify this customer: {{ row | tojson_safe }}'
+    output_schema:
+      type: object
+      properties: {segment: {type: string}}
+      required: [segment]
+```
+
+This is a compliance boundary: drt never reads, stores, forwards, or asks for
+Claude credentials or session tokens, never offers a login flow, and does not
+put credential values, prompts, output, or stderr in logs, the DLQ, or
+`run_results.json`. The child inherits the user's environment so the installed
+binary can use its own configured authentication; drt does not add credential
+values to that environment or to argv. A launch failure before input is sent
+may retry. Once a child has started and input has begun, an exit or timeout is
+delivery-unknown and is never automatically replayed. `total_cost_usd`, when
+reported by Claude Code, is retained only as a client-side estimate, not as a
+billing fact.
+
+`enabled: false` is rejected, and setting
+`DRT_DISABLE_CLAUDE_CODE_PROVIDER` disables the provider with a clear error.
+Each run emits one experimental-provider startup warning, not one warning per
+row. Shared or unattended automation should use the `anthropic` provider or an
+API-key/cloud-provider setup. Subscription plan limits assume ordinary
+individual use; drt makes no claim about what any plan permits. Operators are
+responsible for their own sign-in and applicable Anthropic terms and policies.
