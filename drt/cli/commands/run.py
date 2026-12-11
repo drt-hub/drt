@@ -239,7 +239,12 @@ def _run_one(
         try:
             from drt.ai import ensure_ai_execution_allowed
 
-            ensure_ai_execution_allowed(sync, dry_run=ctx.dry_run)
+            ensure_ai_execution_allowed(
+                sync,
+                dry_run=ctx.dry_run,
+                entrypoint="run",
+                execution_enabled=not ctx.dry_run,
+            )
             # Enterprise extension point (#298, ADR 0008) — no-op under the OSS
             # default (AllowAllPermissionChecker); raises PermissionDeniedError if
             # an Enterprise checker is registered and denies this sync.
@@ -303,6 +308,7 @@ def _run_one(
                 backfill_start=ctx.backfill_start if sync.sync.backfill is not None else None,
                 backfill_end=ctx.backfill_end if sync.sync.backfill is not None else None,
                 ai_preview=ctx.verbose,
+                allow_ai_execution=not ctx.dry_run,
             )
         except Exception as e:
             from drt.cli.errors import format_error, render_to_console
@@ -1172,7 +1178,12 @@ def run(
 
         try:
             for selected_sync in syncs:
-                ensure_ai_execution_allowed(selected_sync, dry_run=dry_run)
+                ensure_ai_execution_allowed(
+                    selected_sync,
+                    dry_run=dry_run,
+                    entrypoint="run",
+                    execution_enabled=not dry_run,
+                )
         except ValueError as e:
             print_error(str(e))
             raise typer.Exit(1) from e

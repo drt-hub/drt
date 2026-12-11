@@ -1,13 +1,12 @@
-"""The internal provider adapter contract for the AI enrichment step.
+"""The provider-neutral contract for the AI enrichment step.
 
-Only request construction and dry-run token estimation are implemented for
-PR 1. ``AnthropicAdapter`` is deliberately SDK-free; the later provider PR
-will add the generation implementation behind this same contract.
+Provider SDKs belong in ``drt.ai.providers`` and are imported lazily by the
+factory.  Keeping this module SDK-free is what lets normal drt imports work
+without installing the optional ``ai`` extra.
 """
 
 from __future__ import annotations
 
-import json
 from dataclasses import dataclass, field
 from typing import Any, Literal, Protocol
 
@@ -16,7 +15,7 @@ from drt.config.ai import AiConfig
 from drt.config.models import SyncConfig
 
 AiOutcomeKind = Literal["success", "refusal", "invalid_output", "retryable", "delivery_unknown"]
-AiErrorKind = Literal["retryable", "delivery_unknown", "invalid_output", "refusal"]
+AiErrorKind = Literal["retryable", "delivery_unknown", "invalid_output", "refusal", "fatal"]
 
 
 @dataclass(frozen=True)
@@ -25,6 +24,26 @@ class AiRequest:
     prompt: str
     output_schema: dict[str, Any]
     system_prompt: str = ""
+    max_output_tokens: int = 1024
+    prompt_cache: bool = False
+    api_key_env: str = "ANTHROPIC_API_KEY"
+
+
+class AiProviderError(RuntimeError):
+    """A provider operation failed with safe retry metadata."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        request_sent: bool,
+        status_code: int | None = None,
+        retry_after_seconds: float | None = None,
+    ) -> None:
+        super().__init__(message)
+        self.request_sent = request_sent
+        self.status_code = status_code
+        self.retry_after_seconds = retry_after_seconds
 
 
 @dataclass(frozen=True)
@@ -40,6 +59,8 @@ class AiOutcome:
     usage: AiUsage | None = None
     stop_reason: str | None = None
     error_category: str | None = None
+    retry_after_seconds: float | None = None
+    attempts: int = 1
 
 
 class AiClient(Protocol):
@@ -56,43 +77,6 @@ class AiClient(Protocol):
     def report_usage(self, usage: AiUsage) -> None: ...
 
     def generate(self, request: AiRequest) -> AiOutcome: ...
-
-
-class AnthropicAdapter:
-    """SDK-free phase-one adapter placeholder."""
-
-    def render_request(self, config: AiConfig, prompt: str) -> AiRequest:
-        return AiRequest(config.model, prompt, self.output_schema(config))
-
-    def output_schema(self, config: AiConfig) -> dict[str, Any]:
-        return config.output_schema
-
-    def estimate_tokens(self, request: AiRequest) -> int:
-        # PR 2 replaces this with Anthropic's count-tokens operation.
-        request_input = json.dumps(
-            {
-                "system_prompt": request.system_prompt,
-                "prompt": request.prompt,
-                "output_schema": request.output_schema,
-            },
-            ensure_ascii=False,
-            separators=(",", ":"),
-            sort_keys=True,
-        )
-        return max(1, (len(request_input.encode("utf-8")) + 3) // 4)
-
-    def classify_error(self, error: BaseException, *, request_sent: bool) -> AiErrorKind:
-        del error
-        return "delivery_unknown" if request_sent else "retryable"
-
-    def report_usage(self, usage: AiUsage) -> None:
-        del usage
-
-    def generate(self, request: AiRequest) -> AiOutcome:
-        del request
-        raise RuntimeError(
-            "AI enrichment is not executed yet; install the PR 2 provider implementation."
-        )
 
 
 @dataclass
@@ -134,24 +118,41 @@ def ensure_ai_execution_allowed(
     sync: SyncConfig,
     *,
     dry_run: bool,
-    entrypoint: str = "run",
+    entrypoint: str = "library",
+    execution_enabled: bool = False,
 ) -> None:
-    """Fail closed until generation is implemented in the next phase."""
+    """Allow only the implemented realtime ``drt run`` execution path.
+
+    ``run_sync()`` is a library API and therefore remains fail-closed by
+    default.  The CLI explicitly opts into this gate after selecting the
+    ordinary ``drt run`` entry point; MCP, serve, plan/apply, retry, test and
+    build do not.
+    """
     ai = getattr(getattr(sync, "sync", None), "ai", None)
     # A few extension-facing tests use lightweight MagicMock sync doubles;
     # only a parsed AiConfig can authorize this gate.
     if ai is None or not isinstance(ai, AiConfig):
         return
-    if dry_run and entrypoint not in {"plan", "apply"}:
-        return
+    if ai.skip_unchanged:
+        raise ValueError(
+            "sync.ai.skip_unchanged is not available yet; PR 2b must add durable AI state."
+        )
     if entrypoint in {"plan", "apply"}:
         raise ValueError(
-            "sync.ai is not executable by drt plan/apply yet; AI enrichment is dry-run only "
-            "until PR 2."
+            "sync.ai is not executable by drt plan/apply; plan/apply never calls the model."
         )
+    if entrypoint == "run":
+        if dry_run or execution_enabled:
+            return
+        raise ValueError(
+            "sync.ai is not executed yet by this entry point; realtime AI execution is only "
+            "available through the `drt run` command."
+        )
+    if dry_run and entrypoint == "library":
+        return
     raise ValueError(
-        "sync.ai is not executed yet; AI enrichment is dry-run only until PR 2. "
-        "Re-run with --dry-run to render prompts without calling a model."
+        "sync.ai is not executed yet by this entry point; realtime AI execution is only "
+        "available through the `drt run` command."
     )
 
 
@@ -162,7 +163,9 @@ def redact_prompt_preview(prompt: str, *, max_chars: int = 500) -> str:
 
 
 def get_ai_client(config: AiConfig) -> AiClient:
-    """Return the SDK-free phase-one adapter for a configured provider."""
+    """Return a provider adapter without importing an optional SDK eagerly."""
     if config.provider != "anthropic":  # defensive for callers bypassing Pydantic
         raise ValueError(f"Unsupported AI provider: {config.provider}")
+    from drt.ai.providers.anthropic import AnthropicAdapter
+
     return AnthropicAdapter()

@@ -1348,6 +1348,18 @@ class SyncConfig(BaseModel):
         ai = self.sync.ai
         if ai is None:
             return self
+        if self.sync.mode in ("replace", "mirror"):
+            raise ValueError(
+                f"sync.ai cannot be combined with sync.mode: {self.sync.mode}; "
+                "replace/mirror can change the destination before an AI row failure "
+                "can be detected."
+            )
+        if self.sync.mode == "incremental" and getattr(self.destination, "mode", None) == "insert":
+            raise ValueError(
+                "sync.ai cannot be combined with mode: incremental and destination.mode: "
+                "insert; append-only AI replay is not idempotent. Use destination.mode: "
+                "merge with destination.upsert_key."
+            )
         if self.sync.backfill is not None:
             raise ValueError(
                 "sync.ai cannot be combined with sync.backfill; windowed backfill "
@@ -1377,11 +1389,6 @@ class SyncConfig(BaseModel):
             raise ValueError(
                 "sync.ai cannot be used when the row already declares the reserved 'ai' key "
                 "or namespace."
-            )
-        if ai.skip_unchanged and not (ai.key or getattr(self.destination, "upsert_key", None)):
-            raise ValueError(
-                "sync.ai.skip_unchanged requires a stable key: set sync.ai.key or "
-                "destination.upsert_key."
             )
         return self
 
