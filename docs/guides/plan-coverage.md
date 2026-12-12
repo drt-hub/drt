@@ -8,7 +8,7 @@
 
 | Destination | Coverage note |
 |---|---|
-| `clickhouse` | True keyed target diff. |
+| `clickhouse` | Managed-table CREATE/ALTER statements are previewed for append/upsert-family syncs; ClickHouse supports on_schema_change: fail and append_new_columns only; managed mirror and replace configurations are rejected. |
 | `databricks` | True keyed target diff. |
 | `duckdb` | Read-only keyed target rows make plans available for DuckDB's supported destination modes (`insert` and `merge`) and sync modes (`full`, `incremental`, and `upsert`); `replace` and `mirror` are not implemented yet. |
 | `mysql` | Managed-table CREATE/ALTER statements are previewed without execution. |
