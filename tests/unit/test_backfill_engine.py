@@ -181,6 +181,27 @@ class FinalizingDestination(RecordingDestination):
         return SyncResult()
 
 
+class OutcomeAwareBackfillDestination(RecordingDestination):
+    def __init__(self, *, fail_call: int | None = None) -> None:
+        super().__init__(fail_call=fail_call)
+        self.events: list[str] = []
+
+    def commit_sync(
+        self, config: DestinationConfig, sync_options: SyncOptions
+    ) -> SyncResult | None:
+        del config, sync_options
+        self.events.append("commit_sync")
+        return None
+
+    def abort_sync(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
+        del config, sync_options
+        self.events.append("abort_sync")
+
+    def reset_write_state(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
+        del config, sync_options
+        self.events.append("reset_write_state")
+
+
 class RecordingHistory:
     def __init__(self) -> None:
         self.entries: list[HistoryEntry] = []
@@ -816,6 +837,31 @@ def test_failure_resumes_at_last_completed_window(tmp_path: Path) -> None:
     assert source.windows[-2:] == [(3, 6), (6, 9)]
     assert result.backfill is not None and result.backfill["windows_completed"] == 2
     assert len(history.entries) == 2
+
+
+def test_outcome_aware_backfill_commits_each_successful_window_and_aborts_failed_window(
+    tmp_path: Path,
+) -> None:
+    state = MemoryState()
+    source = WindowSource([{"cursor": value} for value in range(9)])
+    destination = OutcomeAwareBackfillDestination(fail_call=2)
+
+    with pytest.raises(RuntimeError, match="injected window failure"):
+        run_sync(
+            _sync(),
+            source,
+            destination,
+            _profile(),
+            tmp_path,
+            state_manager=state,
+            observer=_observer(state),
+        )
+
+    assert destination.events == ["commit_sync", "abort_sync", "reset_write_state"]
+    assert destination.calls == [
+        [{"cursor": 0}, {"cursor": 1}, {"cursor": 2}],
+        [{"cursor": 3}, {"cursor": 4}, {"cursor": 5}],
+    ]
 
 
 @patch("drt.alerts.dispatch_alerts")

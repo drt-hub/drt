@@ -197,6 +197,13 @@ def _replay_dead_letters(
             "status": "dry_run",
         }
 
+    if sync.sync.mode in {"replace", "mirror"}:
+        raise ValueError(
+            "drt retry cannot replay a non-dry-run replace or mirror sync: the DLQ is "
+            "only a subset of the source and cannot safely trigger truncate, swap, or "
+            "mirror deletion. Rerun the sync or use a future retry-safe replay operation."
+        )
+
     dest = acquire_destination()
     from drt.engine.contract import declared_destination_types
 

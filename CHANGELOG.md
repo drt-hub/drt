@@ -68,6 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Outcome-aware finalization foundation** ([ADR 0030](docs/adr/0030-finalize-only-after-success.md)): adds the additive `OutcomeAwareFinalizer` capability and an engine-owned completion gate. New-capability destinations commit only after normal, fully consumed, zero-failure runs; incomplete runs use non-destructive `abort_sync()` while `reset_write_state()` remains unconditional cleanup. Legacy `finalize_sync()` destinations keep the success-only fallback. Non-dry-run `drt retry` now rejects `replace` and `mirror` until a retry-safe replay design exists. Existing destructive destinations are not migrated in this first PR; SQL Server and DuckDB `replace` remain follow-ups.
+
 - **MySQL source hooks: the server-side `MAX_EXECUTION_TIME` backstop now fires after the hook watchdog** (follow-up to ADR 0022 PR 2): both used the statement timeout, so when the server ended a `SELECT` (for example `SLEEP`) first it returned quietly and the hook was reported as succeeded. The server-side cap is now the timeout plus a 2 second grace.
 
 - **SQL Server destination** ([ADR 0027](docs/adr/0027-sql-server-destination.md)): adds a

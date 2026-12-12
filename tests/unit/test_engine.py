@@ -9,12 +9,13 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from drt.ai import AiOutcome, FakeAiClient
 from drt.config.credentials import BigQueryProfile, ProfileConfig
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
-from drt.destinations.base import SyncResult
+from drt.destinations.base import OutcomeAwareFinalizer, SyncResult
 from drt.destinations.salesforce_bulk import SalesforceBulkDestination
 from drt.engine.observer import StatePersistingObserver
-from drt.engine.sync import batch, run_sync
+from drt.engine.sync import RunOutcome, batch, calculate_run_outcome, run_sync
 
 # ---------------------------------------------------------------------------
 # Fakes (prefer over MagicMock — they document the Protocol)
@@ -99,6 +100,297 @@ def test_batch_larger_than_size() -> None:
     result = list(batch(iter(range(10)), 3))
     assert len(result) == 4
     assert result[-1] == [9]
+
+
+@pytest.mark.parametrize(
+    ("returned_normally", "consumed", "failed", "interrupted", "guard_failed", "expected"),
+    [
+        (True, True, 0, False, False, RunOutcome.COMPLETE),
+        (False, True, 0, False, False, RunOutcome.ABORT),
+        (True, False, 0, False, False, RunOutcome.ABORT),
+        (True, True, 1, False, False, RunOutcome.ABORT),
+        (True, True, 0, True, False, RunOutcome.ABORT),
+        (True, True, 0, False, True, RunOutcome.ABORT),
+    ],
+)
+def test_calculate_run_outcome_is_fail_closed(
+    returned_normally: bool,
+    consumed: bool,
+    failed: int,
+    interrupted: bool,
+    guard_failed: bool,
+    expected: RunOutcome,
+) -> None:
+    result = SyncResult(failed=failed, interrupted=interrupted)
+    assert (
+        calculate_run_outcome(
+            result,
+            body_returned_normally=returned_normally,
+            source_consumed=consumed,
+            unforced_guard_failure=guard_failed,
+        )
+        is expected
+    )
+
+
+class OutcomeAwareFakeDestination(FakeDestination):
+    """Recording destination for the ADR 0030 call-path contract."""
+
+    def __init__(
+        self,
+        fail_indices: set[int] | None = None,
+        *,
+        commit_error: BaseException | None = None,
+        unforced_guard_failure: bool = False,
+    ) -> None:
+        super().__init__(fail_indices)
+        self.events: list[str] = []
+        self.destructive_work = 0
+        self.commit_error = commit_error
+        self.unforced_guard_failure = unforced_guard_failure
+
+    def load(
+        self,
+        records: list[dict],
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult:
+        if self.unforced_guard_failure:
+            sync_options._unforced_guard_failure = True
+        return super().load(records, config, sync_options)
+
+    def commit_sync(
+        self,
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult | None:
+        self.events.append("commit_sync")
+        if self.commit_error is not None:
+            raise self.commit_error
+        self.destructive_work += 1
+        return None
+
+    def abort_sync(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
+        self.events.append("abort_sync")
+
+    def finalize_sync(self, config: DestinationConfig, sync_options: SyncOptions) -> SyncResult:
+        self.events.append("finalize_sync")
+        return SyncResult()
+
+    def reset_write_state(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
+        self.events.append("reset_write_state")
+
+
+def test_outcome_aware_success_commits_once_and_never_legacy_finalizes(tmp_path: Path) -> None:
+    destination = OutcomeAwareFakeDestination()
+    assert isinstance(destination, OutcomeAwareFinalizer)
+
+    result = run_sync(
+        _make_sync(),
+        FakeSource([{"id": 1}]),
+        destination,
+        _make_profile(),
+        tmp_path,
+    )
+
+    assert result.failed == 0
+    assert destination.events == ["commit_sync", "reset_write_state"]
+    assert destination.destructive_work == 1
+
+
+def test_outcome_aware_source_exception_aborts_before_reset(tmp_path: Path) -> None:
+    class RaisingSource(FakeSource):
+        def extract(self, query: str, config: ProfileConfig, *, query_tags=None):  # type: ignore[no-untyped-def]
+            yield {"id": 1}
+            raise RuntimeError("source stopped")
+
+    destination = OutcomeAwareFakeDestination()
+    with pytest.raises(RuntimeError, match="source stopped"):
+        run_sync(
+            _make_sync(batch_size=1),
+            RaisingSource([]),
+            destination,
+            _make_profile(),
+            tmp_path,
+        )
+
+    assert destination.events == ["abort_sync", "reset_write_state"]
+    assert destination.destructive_work == 0
+
+
+def test_outcome_aware_keyboard_interrupt_aborts(tmp_path: Path) -> None:
+    class InterruptingSource(FakeSource):
+        def extract(self, query: str, config: ProfileConfig, *, query_tags=None):  # type: ignore[no-untyped-def]
+            yield {"id": 1}
+            raise KeyboardInterrupt
+
+    destination = OutcomeAwareFakeDestination()
+    with pytest.raises(KeyboardInterrupt):
+        run_sync(
+            _make_sync(batch_size=1),
+            InterruptingSource([]),
+            destination,
+            _make_profile(),
+            tmp_path,
+        )
+
+    assert destination.events == ["abort_sync", "reset_write_state"]
+
+
+@pytest.mark.parametrize("on_error", ["skip", "fail"])
+def test_outcome_aware_failed_rows_abort_without_commit(on_error: str, tmp_path: Path) -> None:
+    destination = OutcomeAwareFakeDestination(fail_indices={0})
+
+    result = run_sync(
+        _make_sync(batch_size=1, on_error=on_error),
+        FakeSource([{"id": 1}, {"id": 2}]),
+        destination,
+        _make_profile(),
+        tmp_path,
+    )
+
+    assert result.failed == 1
+    assert destination.events == ["abort_sync", "reset_write_state"]
+    assert destination.destructive_work == 0
+
+
+def test_outcome_aware_unforced_guard_failure_aborts(tmp_path: Path) -> None:
+    destination = OutcomeAwareFakeDestination(unforced_guard_failure=True)
+
+    result = run_sync(
+        _make_sync(),
+        FakeSource([{"id": 1}]),
+        destination,
+        _make_profile(),
+        tmp_path,
+    )
+
+    assert result.failed == 0
+    assert destination.events == ["abort_sync", "reset_write_state"]
+    assert destination.destructive_work == 0
+
+
+def test_outcome_aware_ai_stop_aborts_without_commit(tmp_path: Path) -> None:
+    sync = SyncConfig.model_validate(
+        {
+            "name": "ai_sync",
+            "model": "ref('table')",
+            "destination": {"type": "rest_api", "url": "https://example.com"},
+            "sync": {
+                "batch_size": 1,
+                "ai": {
+                    "provider": "anthropic",
+                    "mode": "realtime",
+                    "model": "test-model",
+                    "prompt": "classify {{ row.id }}",
+                    "output_schema": {
+                        "type": "object",
+                        "properties": {"label": {"type": "string"}},
+                    },
+                },
+            },
+        }
+    )
+    destination = OutcomeAwareFakeDestination()
+
+    result = run_sync(
+        sync,
+        FakeSource([{"id": 1}, {"id": 2}]),
+        destination,
+        _make_profile(),
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("refusal")),
+        allow_ai_execution=True,
+    )
+
+    assert result.failed == 1
+    assert destination.events == ["abort_sync", "reset_write_state"]
+    assert destination.destructive_work == 0
+
+
+def test_outcome_aware_ambiguous_commit_does_not_abort(tmp_path: Path) -> None:
+    destination = OutcomeAwareFakeDestination(
+        commit_error=RuntimeError("commit delivery-unknown after cutover")
+    )
+
+    with pytest.raises(RuntimeError, match="delivery-unknown"):
+        run_sync(
+            _make_sync(),
+            FakeSource([{"id": 1}]),
+            destination,
+            _make_profile(),
+            tmp_path,
+        )
+
+    assert destination.events == ["commit_sync", "reset_write_state"]
+
+
+class OutcomeAwareStagedFakeDestination:
+    def __init__(self, stop_event: threading.Event | None = None) -> None:
+        self.events: list[str] = []
+        self.records: list[dict] = []
+        self.stop_event = stop_event
+
+    def stage(
+        self,
+        records: list[dict],
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> None:
+        self.events.append("stage")
+        self.records.extend(records)
+        if self.stop_event is not None:
+            self.stop_event.set()
+
+    def finalize(self, config: DestinationConfig, sync_options: SyncOptions) -> SyncResult:
+        self.events.append("finalize")
+        return SyncResult(success=len(self.records))
+
+    def commit_sync(
+        self,
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult | None:
+        self.events.append("commit_sync")
+        return None
+
+    def abort_sync(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
+        self.events.append("abort_sync")
+
+    def reset_write_state(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
+        self.events.append("reset_write_state")
+
+
+def test_outcome_aware_staged_success_finalizes_not_commit(tmp_path: Path) -> None:
+    destination = OutcomeAwareStagedFakeDestination()
+
+    result = run_sync(
+        _make_sync(batch_size=1),
+        FakeSource([{"id": 1}, {"id": 2}]),
+        destination,
+        _make_profile(),
+        tmp_path,
+    )
+
+    assert result.success == 2
+    assert destination.events == ["stage", "stage", "finalize", "reset_write_state"]
+
+
+def test_outcome_aware_staged_stop_aborts_without_finalize(tmp_path: Path) -> None:
+    stop_event = threading.Event()
+    destination = OutcomeAwareStagedFakeDestination(stop_event)
+
+    result = run_sync(
+        _make_sync(batch_size=1),
+        FakeSource([{"id": 1}, {"id": 2}]),
+        destination,
+        _make_profile(),
+        tmp_path,
+        stop_event=stop_event,
+    )
+
+    assert result.interrupted is True
+    assert destination.events == ["stage", "abort_sync", "reset_write_state"]
 
 
 # ---------------------------------------------------------------------------
