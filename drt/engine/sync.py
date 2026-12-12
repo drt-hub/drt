@@ -1216,12 +1216,6 @@ def run_sync(
     run_ai_client = ai_client
     if sync.sync.ai is not None and allow_ai_execution and not dry_run:
         run_ai_client = ai_client or get_ai_client(sync.sync.ai)
-        ensure_available = getattr(run_ai_client, "ensure_available", None)
-        if callable(ensure_available):
-            ensure_available(sync.sync.ai)
-        startup_warning = getattr(run_ai_client, "startup_warning", None)
-        if isinstance(startup_warning, str):
-            observer.on_warning(sync.name, startup_warning)
     if backfill is not None:
         begin_backfill = getattr(observer, "begin_backfill", None)
         if callable(begin_backfill):
@@ -1263,6 +1257,14 @@ def run_sync(
             if run_id is not None:
                 run_span.set_attribute("run.id", run_id)
             try:
+                if sync.sync.ai is not None and allow_ai_execution and not dry_run:
+                    assert run_ai_client is not None
+                    ensure_available = getattr(run_ai_client, "ensure_available", None)
+                    if callable(ensure_available):
+                        ensure_available(sync.sync.ai)
+                    startup_warning = getattr(run_ai_client, "startup_warning", None)
+                    if isinstance(startup_warning, str):
+                        observer.on_warning(sync.name, startup_warning)
                 body: Callable[..., SyncResult] = (
                     partial(
                         _run_backfill_body,

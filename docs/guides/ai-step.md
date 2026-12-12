@@ -96,11 +96,51 @@ The adapter follows Anthropic's [structured outputs](https://platform.claude.com
 
 The `claude_code` provider is an explicit, experimental opt-in. It runs the
 unmodified `claude` executable installed and signed in by the user, once per
-row, in an empty temporary working directory. It uses no tools, passes no
-`--allowedTools`, and invokes `-p` with structured JSON output. The provider is
-serialized to one child process at a time. The empty working directory and
-empty `--settings '{}'` / `--mcp-config '{}'` flags reduce discovery, but
-non-bare execution is not a security boundary.
+row, in an empty temporary working directory. It invokes `-p` with structured
+JSON output and passes the strongest subscription-compatible isolation flags
+currently documented by Claude Code: `--restricted`, `--tools ""`,
+`--disallowedTools "mcp__*"`, `--disable-slash-commands`,
+`--strict-mcp-config`, `--settings '{}'`, and `--mcp-config '{}'`. It also
+passes `--setting-sources ""`; the CLI reference documents the accepted
+sources, but does not explicitly document the empty value, so that particular
+interpretation is unverified and is not the primary boundary. The provider is
+serialized to one child process at a time.
+
+`--bare` is intentionally not used: Claude Code's headless documentation says
+that bare mode does not use a claude.ai subscription login. The provider checks
+`claude --version` and refuses binaries older than v2.1.259, the minimum version
+explicitly documented for `--permission-prompts none`; the individual
+introduction versions of the other isolation flags are not published in the
+CLI reference. If a binary still reports an unknown option/usage error, drt
+fails with `Claude Code binary too old: upgrade` rather than weakening the
+flags or treating it as delivery-unknown.
+
+The documented guarantees are narrower than a sandbox: `--restricted` loads
+managed settings and command-line settings, and the CLI reference does not
+promise that managed policy can be suppressed. Organization-managed settings
+and environment-level behavior therefore remain residual risk. The empty
+working directory is useful containment, but it is not an OS-level security
+boundary.
+
+The official documentation relied on here is quoted and linked for auditability:
+
+> “loads only managed settings and `--settings`.”
+>
+> “Use `""` to disable all” and “The flag doesn’t affect MCP tools.”
+>
+> “Disable all skills and commands for this session.”
+>
+> “Skip the MCP servers configured in places such as `.mcp.json`,
+> `~/.claude.json`, or a plugin.”
+>
+> “In this mode, Claude Code doesn’t use your claude.ai login” (about
+> `--bare`).
+
+Sources: [headless mode](https://code.claude.com/docs/en/headless) and the
+[CLI reference](https://code.claude.com/docs/en/cli-reference). These links
+are authoritative for the quoted behavior. The empty `--setting-sources`
+behavior and the exact unknown-option exit code are unverified because those
+details are not stated in the referenced pages.
 
 ```yaml
 sync:
@@ -132,10 +172,15 @@ settings, `ANTHROPIC_*`, `CLAUDE_*`, `AWS_*`, `GOOGLE_APPLICATION_CREDENTIALS`,
 `CLOUDSDK_*`, `GCLOUD_*`, `ANTHROPIC_VERTEX_*`, `AZURE_*`, and `XDG_*`.
 `env_passthrough` may name additional variables explicitly; it passes names,
 not authored values. Unrelated parent secrets are not passed to the child.
-A launch failure before input is sent may retry. Once a child has started and
-input has begun, an exit or timeout is delivery-unknown and is never
-automatically replayed. `total_cost_usd`, when reported by Claude Code, is
-retained only as a client-side estimate, not as a billing fact.
+A launch failure before input is sent may retry. Invalid CLI flags are reported
+by Claude Code on stderr before the run starts; drt recognizes the usage/unknown
+option shape as a fatal pre-send configuration error and never retries it. Once
+a child has started and input has begun, another exit or timeout is
+delivery-unknown and is never automatically replayed. Child stdout is capped at
+8 MiB and stderr is retained only in a small bounded buffer for classification;
+exceeding the stdout cap kills the process group and reports `invalid_output`.
+`total_cost_usd`, when reported by Claude Code, is retained only as a
+client-side estimate, not as a billing fact.
 
 The inline `--json-schema` argument is limited to 64 KiB after UTF-8 encoding.
 Claude Code's headless documentation documents the inline JSON option but no

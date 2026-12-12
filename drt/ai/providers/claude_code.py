@@ -12,11 +12,13 @@ from __future__ import annotations
 import json
 import math
 import os
+import re
 import signal
 import subprocess
 import tempfile
 import threading
-from dataclasses import dataclass
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -34,8 +36,12 @@ from drt.config.ai import MAX_CLAUDE_CODE_SCHEMA_BYTES, AiConfig
 from drt.config.duration import parse_duration
 
 MAX_STDIN_BYTES = 10 * 1024 * 1024
+MAX_STDOUT_BYTES = 8 * 1024 * 1024
+MAX_STDERR_BYTES = 64 * 1024
 DEFAULT_TIMEOUT_SECONDS = 120.0
 CLAUDE_CODE_DISABLE_ENV = "DRT_DISABLE_CLAUDE_CODE_PROVIDER"
+MIN_CLAUDE_CODE_VERSION = (2, 1, 259)
+MIN_CLAUDE_CODE_VERSION_TEXT = ".".join(str(part) for part in MIN_CLAUDE_CODE_VERSION)
 CLAUDE_CODE_STARTUP_WARNING = (
     "AI provider 'claude_code' is experimental: drt runs the user's installed Claude Code "
     "binary with the user's own authentication and does not handle credentials."
@@ -115,7 +121,7 @@ def _kill_process_group(process: subprocess.Popen[bytes]) -> None:
     except (OSError, ProcessLookupError):
         pass
     try:
-        process.communicate(timeout=1)
+        process.wait(timeout=1)
     except (OSError, subprocess.TimeoutExpired):
         try:
             process.kill()
@@ -127,6 +133,118 @@ def _kill_process_group(process: subprocess.Popen[bytes]) -> None:
             pass
 
 
+@dataclass(frozen=True)
+class _BoundedChildOutput:
+    stdout: bytes
+    stderr: bytes
+    stdout_exceeded: bool
+    write_failed: bool
+
+
+def _read_bounded_pipe(
+    pipe: Any,
+    *,
+    limit: int,
+    exceeded: threading.Event | None = None,
+) -> bytes:
+    chunks: list[bytes] = []
+    size = 0
+    while True:
+        chunk = pipe.read(64 * 1024)
+        if not chunk:
+            return b"".join(chunks)
+        allowed = max(0, limit - size)
+        if size < limit:
+            kept = chunk[:allowed]
+            chunks.append(kept)
+            size += len(kept)
+        if exceeded is not None and len(chunk) > allowed:
+            exceeded.set()
+
+
+def _communicate_bounded(
+    process: subprocess.Popen[bytes], prompt: bytes, timeout: float
+) -> _BoundedChildOutput:
+    stdout_exceeded = threading.Event()
+    stdout_result: list[bytes] = []
+    stderr_result: list[bytes] = []
+    write_failed = [False]
+
+    def read_stdout() -> None:
+        stdout_result.append(
+            _read_bounded_pipe(
+                process.stdout,
+                limit=MAX_STDOUT_BYTES,
+                exceeded=stdout_exceeded,
+            )
+        )
+
+    def read_stderr() -> None:
+        stderr_result.append(_read_bounded_pipe(process.stderr, limit=MAX_STDERR_BYTES))
+
+    readers = [
+        threading.Thread(target=read_stdout, name="drt-claude-stdout", daemon=True),
+        threading.Thread(target=read_stderr, name="drt-claude-stderr", daemon=True),
+    ]
+    for reader in readers:
+        reader.start()
+
+    def write_stdin() -> None:
+        try:
+            assert process.stdin is not None
+            process.stdin.write(prompt)
+            process.stdin.close()
+        except (BrokenPipeError, OSError, ValueError):
+            write_failed[0] = True
+            try:
+                if process.stdin is not None:
+                    process.stdin.close()
+            except (OSError, ValueError):
+                pass
+
+    writer = threading.Thread(target=write_stdin, name="drt-claude-stdin", daemon=True)
+    writer.start()
+
+    deadline = time.monotonic() + timeout
+    while process.poll() is None:
+        if stdout_exceeded.is_set():
+            _kill_process_group(process)
+            break
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            _kill_process_group(process)
+            raise subprocess.TimeoutExpired(process.args, timeout)
+        time.sleep(min(0.05, remaining))
+
+    for reader in readers:
+        reader.join(timeout=1)
+    writer.join(timeout=1)
+    return _BoundedChildOutput(
+        stdout=stdout_result[0] if stdout_result else b"",
+        stderr=stderr_result[0] if stderr_result else b"",
+        stdout_exceeded=stdout_exceeded.is_set(),
+        write_failed=write_failed[0],
+    )
+
+
+def _version_tuple(text: str) -> tuple[int, int, int] | None:
+    match = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", text)
+    if match is None:
+        return None
+    return int(match.group(1)), int(match.group(2)), int(match.group(3))
+
+
+def _unknown_option(stderr: bytes) -> bool:
+    text = stderr.decode("utf-8", errors="replace")
+    return bool(
+        re.search(
+            r"(?:unknown|unrecognized|invalid)\s+(?:option|flag|argument)",
+            text,
+            re.IGNORECASE,
+        )
+    )
+
+
 @dataclass
 class ClaudeCodeAdapter(AiClient):
     """Run one isolated, structured-output Claude Code process per row."""
@@ -134,6 +252,8 @@ class ClaudeCodeAdapter(AiClient):
     # This is an adapter property, not a change to the provider-neutral config
     # concurrency setting.  The engine observes it only for this provider.
     max_concurrency: int = 1
+    _verified_binaries: set[str] = field(default_factory=set, init=False, repr=False)
+    _version_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def render_request(self, config: AiConfig, prompt: str) -> AiRequest:
         if len(prompt.encode("utf-8")) > MAX_STDIN_BYTES:
@@ -174,11 +294,44 @@ class ClaudeCodeAdapter(AiClient):
         del usage
 
     def ensure_available(self, config: AiConfig) -> None:
-        del config
         if CLAUDE_CODE_DISABLE_ENV in os.environ:
             raise RuntimeError(
                 "AI provider 'claude_code' is disabled by DRT_DISABLE_CLAUDE_CODE_PROVIDER."
             )
+        if config.binary is None:  # pragma: no cover - config validation owns this invariant
+            raise RuntimeError("sync.ai.binary is required for provider 'claude_code'.")
+        self._ensure_binary_version(config.binary)
+
+    def _ensure_binary_version(self, binary: str) -> None:
+        with self._version_lock:
+            if binary in self._verified_binaries:
+                return
+            try:
+                version_probe = subprocess.run(
+                    [binary, "--version"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    check=False,
+                    timeout=5,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise RuntimeError(
+                    "Unable to verify Claude Code version with `claude --version`; "
+                    "refusing to run the claude_code provider."
+                ) from exc
+            version_text = version_probe.stdout.decode("utf-8", errors="replace")
+            version = _version_tuple(version_text)
+            if version_probe.returncode != 0 or version is None:
+                raise RuntimeError(
+                    "Unable to verify Claude Code version with `claude --version`; "
+                    "refusing to run the claude_code provider."
+                )
+            if version < MIN_CLAUDE_CODE_VERSION:
+                raise RuntimeError(
+                    "Claude Code binary too old: upgrade to Claude Code "
+                    f"v{MIN_CLAUDE_CODE_VERSION_TEXT} or later for the required isolation flags."
+                )
+            self._verified_binaries.add(binary)
 
     @property
     def startup_warning(self) -> str:
@@ -206,6 +359,15 @@ class ClaudeCodeAdapter(AiClient):
                 argv.extend((flag, str(value)))
         argv.extend(
             (
+                "--restricted",
+                "--tools",
+                "",
+                "--disallowedTools",
+                "mcp__*",
+                "--disable-slash-commands",
+                "--setting-sources",
+                "",
+                "--strict-mcp-config",
                 "--permission-mode",
                 "dontAsk",
                 "--permission-prompts",
@@ -228,6 +390,11 @@ class ClaudeCodeAdapter(AiClient):
         except RuntimeError:
             raise
 
+        if CLAUDE_CODE_DISABLE_ENV in os.environ:
+            raise RuntimeError(
+                "AI provider 'claude_code' is disabled by DRT_DISABLE_CLAUDE_CODE_PROVIDER."
+            )
+
         process: subprocess.Popen[bytes] | None = None
         try:
             with _CLAUDE_CODE_PROCESS_LIMIT:
@@ -248,9 +415,10 @@ class ClaudeCodeAdapter(AiClient):
                         # No child exists, so no input could have been delivered.
                         return AiOutcome("retryable", error_category="launch_failure")
                     try:
-                        stdout, _stderr = process.communicate(
-                            input=prompt_bytes,
-                            timeout=_timeout_seconds(request.provider_options.get("timeout")),
+                        child_output = _communicate_bounded(
+                            process,
+                            prompt_bytes,
+                            _timeout_seconds(request.provider_options.get("timeout")),
                         )
                     except subprocess.TimeoutExpired:
                         _kill_process_group(process)
@@ -264,13 +432,26 @@ class ClaudeCodeAdapter(AiClient):
             # Temporary-directory setup/cleanup failed before a child existed.
             return AiOutcome("retryable", error_category="launch_failure")
 
+        if child_output.stdout_exceeded:
+            return AiOutcome("invalid_output", error_category="output_too_large")
+
         if process.returncode != 0:
+            if process.returncode == 2 or _unknown_option(child_output.stderr):
+                raise AiProviderError(
+                    "Claude Code binary too old: upgrade to a version supporting the "
+                    "required isolation flags.",
+                    request_sent=False,
+                    status_code=400,
+                )
             # Once Popen succeeded, communicate may have sent input even when
             # the child exits non-zero.  This is therefore never replayed.
             return AiOutcome("delivery_unknown", error_category="process_exit")
 
+        if child_output.write_failed:
+            return AiOutcome("delivery_unknown", error_category="io_failure")
+
         try:
-            payload = json.loads(stdout.decode("utf-8"))
+            payload = json.loads(child_output.stdout.decode("utf-8"))
         except (UnicodeDecodeError, json.JSONDecodeError):
             return AiOutcome("invalid_output", error_category="invalid_json")
         if not isinstance(payload, dict):

@@ -27,6 +27,9 @@ import time
 from pathlib import Path
 
 record_path = os.environ.get("DRT_FAKE_CLAUDE_RECORD")
+if "--version" in sys.argv[1:] or "-v" in sys.argv[1:]:
+    print(os.environ.get("DRT_FAKE_CLAUDE_VERSION", "2.1.300"))
+    sys.exit(0)
 record = {
     "argv": sys.argv[1:],
     "cwd": os.getcwd(),
@@ -65,6 +68,12 @@ elif mode == "overlap":
 elif mode == "nonzero":
     print("stderr-secret", file=sys.stderr)
     sys.exit(7)
+elif mode == "unknown_option":
+    print("error: unknown option '--restricted'", file=sys.stderr)
+    sys.exit(2)
+elif mode == "huge_output":
+    sys.stdout.buffer.write(b"x" * (8 * 1024 * 1024 + 1))
+    sys.stdout.flush()
 elif mode == "invalid_json":
     print("not-json")
 elif mode == "schema_invalid":
@@ -202,8 +211,25 @@ def test_claude_code_fake_executable_asserts_argv_cwd_and_stdin(
     assert ["--model", "claude-sonnet"] == argv[5:7]
     assert "--effort" in argv and "low" in argv
     assert "--max-budget-usd" in argv and "0.05" in argv
-    assert ["--permission-mode", "dontAsk"] == argv[-8:-6]
-    assert argv[-6:] == ["--permission-prompts", "none", "--settings", "{}", "--mcp-config", "{}"]
+    assert "--bare" not in argv
+    assert argv[argv.index("--restricted") :].index("--tools") == 1
+    assert argv[argv.index("--tools") + 1] == ""
+    assert argv[argv.index("--disallowedTools") + 1] == "mcp__*"
+    assert "--disable-slash-commands" in argv
+    assert argv[argv.index("--setting-sources") + 1] == ""
+    assert "--strict-mcp-config" in argv
+    assert argv[argv.index("--permission-mode") : argv.index("--permission-mode") + 2] == [
+        "--permission-mode",
+        "dontAsk",
+    ]
+    assert argv[argv.index("--permission-prompts") :] == [
+        "--permission-prompts",
+        "none",
+        "--settings",
+        "{}",
+        "--mcp-config",
+        "{}",
+    ]
     assert record["stdin"] == "masked input"
     assert record["cwd_files"] == []
     assert Path(record["cwd"]).name.startswith("drt-claude-code-")
@@ -232,6 +258,32 @@ def test_claude_code_fake_failures_are_content_free(
     assert outcome.error_category == category
     assert "private" not in repr(outcome)
     assert "stderr-secret" not in repr(outcome)
+
+
+def test_claude_code_unknown_option_is_fatal_pre_send_configuration_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, _ = _binary(tmp_path, monkeypatch, "unknown_option")
+    with pytest.raises(AiProviderError, match="binary too old: upgrade"):
+        ClaudeCodeAdapter().generate(_request(binary))
+
+
+def test_claude_code_old_binary_is_rejected_before_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, _ = _binary(tmp_path, monkeypatch)
+    monkeypatch.setenv("DRT_FAKE_CLAUDE_VERSION", "2.1.258")
+    with pytest.raises(RuntimeError, match="binary too old: upgrade"):
+        ClaudeCodeAdapter().ensure_available(_config(binary))
+
+
+def test_claude_code_stdout_cap_is_invalid_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, _ = _binary(tmp_path, monkeypatch, "huge_output")
+    outcome = ClaudeCodeAdapter().generate(_request(binary))
+    assert outcome.kind == "invalid_output"
+    assert outcome.error_category == "output_too_large"
 
 
 def test_claude_code_generic_error_is_not_a_refusal(
@@ -333,6 +385,50 @@ def test_claude_code_config_acknowledgement_and_kill_switches(
     monkeypatch.setenv("DRT_DISABLE_CLAUDE_CODE_PROVIDER", "1")
     with pytest.raises(RuntimeError, match="DRT_DISABLE_CLAUDE_CODE_PROVIDER"):
         adapter.ensure_available(_config(binary))
+
+
+def test_claude_code_kill_switch_uses_normal_sync_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, _ = _binary(tmp_path, monkeypatch)
+    sync = SyncConfig.model_validate(
+        {
+            "name": "claude-cleanup",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "sync": {
+                "batch_size": 1,
+                "ai": {
+                    "provider": "claude_code",
+                    "enabled": True,
+                    "acknowledge_experimental": True,
+                    "binary": binary,
+                    "prompt": "{{ row.name }}",
+                    "output_schema": {"type": "object"},
+                },
+            },
+        }
+    )
+    observer = MagicMock()
+    history = MagicMock()
+    monkeypatch.setenv("DRT_DISABLE_CLAUDE_CODE_PROVIDER", "1")
+
+    with pytest.raises(RuntimeError, match="DRT_DISABLE_CLAUDE_CODE_PROVIDER"):
+        run_sync(
+            sync,
+            _Source(),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            observer=observer,
+            history_manager=history,
+            ai_client=ClaudeCodeAdapter(),
+            allow_ai_execution=True,
+        )
+
+    observer.on_sync_started.assert_called_once()
+    observer.on_sync_ended.assert_called_once_with("claude-cleanup")
+    history.append.assert_called_once()
 
 
 def test_claude_code_warning_is_emitted_once_at_run_start(
