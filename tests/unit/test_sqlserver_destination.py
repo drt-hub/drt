@@ -525,7 +525,7 @@ def test_unknown_sql_error_during_replay_stops_without_row_attribution(
     cur.execute.side_effect = execute
     mock_connect.return_value = conn
 
-    with pytest.raises(SQLServerBatchError):
+    with pytest.raises(DeliveryUnknownError):  # a prefix is already durable
         SQLServerDestination().load(
             [{"id": 1}, {"id": 2}, {"id": 3}],
             _config(mode="insert"),
@@ -559,7 +559,7 @@ def test_merge_unknown_sql_error_during_replay_stops_without_row_attribution(
     cur.execute.side_effect = execute
     mock_connect.return_value = conn
 
-    with pytest.raises(SQLServerBatchError):
+    with pytest.raises(DeliveryUnknownError):  # a prefix is already durable
         SQLServerDestination().load(
             [{"id": 1, "name": "ok"}, {"id": 2, "name": "bad"}, {"id": 3, "name": "later"}],
             _config(mode="merge", upsert_key=["id"]),
