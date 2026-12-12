@@ -1414,3 +1414,41 @@ def test_non_row_error_after_a_committed_replay_row_is_delivery_unknown() -> Non
         SQLServerDestination._raise_replay_batch_error(conn, RuntimeError("boom"), 1)
     with pytest.raises(SQLServerBatchError):
         SQLServerDestination._raise_replay_batch_error(conn, RuntimeError("boom"), 0)
+
+
+@pytest.mark.parametrize("mode", ["insert", "merge"])
+@patch.object(SQLServerDestination, "_connect")
+def test_fail_mode_transport_error_is_delivery_unknown_not_a_row_error(
+    mock_connect: MagicMock, mode: str
+) -> None:
+    conn, cur = _connection()
+    cur.rowcount = 0
+    cur.execute.side_effect = lambda statement, params=None: (
+        (_ for _ in ()).throw(OperationalError(20006, b"write to the server failed"))
+        if statement.startswith(("INSERT", "UPDATE"))
+        else None
+    )
+    mock_connect.return_value = conn
+    kwargs = {"upsert_key": ["id"]} if mode == "merge" else {}
+
+    with pytest.raises(DeliveryUnknownError):
+        SQLServerDestination().load(
+            [{"id": 1}], _config(mode=mode, **kwargs), SyncOptions(on_error="fail")
+        )
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_fail_mode_rollback_failure_is_delivery_unknown(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    cur.execute.side_effect = lambda statement, params=None: (
+        (_ for _ in ()).throw(DataError(245, "conversion failed"))
+        if statement.startswith("INSERT")
+        else None
+    )
+    conn.rollback.side_effect = OperationalError(20006, b"dead")
+    mock_connect.return_value = conn
+
+    with pytest.raises(DeliveryUnknownError):
+        SQLServerDestination().load(
+            [{"id": 1}], _config(mode="insert"), SyncOptions(on_error="fail")
+        )

@@ -960,8 +960,10 @@ class SQLServerDestination(BaseSqlDestination):
                 cur.execute(statement, values)
                 result.success += 1
             except Exception as exc:
+                if self._is_delivery_unknown(exc):
+                    self._raise_delivery_unknown(conn, exc)
                 self._record_row_error(result, base_index + index, record, exc)
-                conn.rollback()
+                self._rollback_replay_row_or_raise(conn)
                 self._mark_batch_aborted(result, batch_records, base_index + index)
                 return False
         return True
@@ -998,8 +1000,10 @@ class SQLServerDestination(BaseSqlDestination):
                 )
                 result.success += 1
             except Exception as exc:
+                if self._is_delivery_unknown(exc):
+                    self._raise_delivery_unknown(conn, exc)
                 self._record_row_error(result, base_index + index, record, exc)
-                conn.rollback()
+                self._rollback_replay_row_or_raise(conn)
                 self._mark_batch_aborted(result, batch_records, base_index + index)
                 return False
         return True
