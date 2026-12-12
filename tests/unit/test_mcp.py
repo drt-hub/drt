@@ -1062,6 +1062,7 @@ async def test_run_sync_compute_diff_threads_diff_into_response(
     from drt.engine.sync import SyncResult
 
     fake_diff = object()  # diff_to_dict tolerates None / unknown shapes
+    secret = "destination token=sk_diff_secret"
 
     def fake_run_sync(*_args: Any, **_kwargs: Any) -> SyncResult:
         result = SyncResult()
@@ -1071,7 +1072,12 @@ async def test_run_sync_compute_diff_threads_diff_into_response(
         return result
 
     def fake_diff_to_dict(_diff: object) -> dict[str, Any]:
-        return {"added": [{"id": 1}], "updated": [], "deleted": [], "unchanged": []}
+        return {
+            "added": [{"id": 1, "secret": secret}],
+            "updated": [],
+            "deleted": [],
+            "unchanged": [],
+        }
 
     # Patch the engine + factory layers at their source modules so the
     # inside-function imports inside `drt_run_sync` pick up the doubles.
@@ -1086,11 +1092,12 @@ async def test_run_sync_compute_diff_threads_diff_into_response(
 
     assert "diff" in result
     assert result["diff"] == {
-        "added": [{"id": 1}],
+        "added": [{"id": 1, "secret": "value omitted"}],
         "updated": [],
         "deleted": [],
         "unchanged": [],
     }
+    assert secret not in str(result)
     assert result["dry_run"] is True
     assert result["success"] == 1
 

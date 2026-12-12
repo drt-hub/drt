@@ -444,3 +444,316 @@ def test_retry_runtime_error_is_content_free(monkeypatch: pytest.MonkeyPatch) ->
     assert secret not in str(result)
     assert result["error_category"] == "unknown"
     assert result["retry_creates"] is True
+
+
+def _status_context(
+    bundle: Any,
+    *,
+    syncs: list[Any] | None = None,
+    errors: dict[str, Any] | None = None,
+) -> Any:
+    return SimpleNamespace(
+        project_dir=None,
+        load_project_for_state=lambda: SimpleNamespace(),
+        load_syncs_safe=lambda: SimpleNamespace(syncs=syncs or [], errors=errors or {}),
+    )
+
+
+def _status_state(*, status: str = "success", error: str | None = None) -> Any:
+    return SimpleNamespace(
+        last_run_at=None,
+        records_synced=0,
+        status=status,
+        last_cursor_value=None,
+        error=error,
+    )
+
+
+def test_get_status_summarizes_project_load_failures_without_runtime_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "warehouse password=sk_status_project"
+    monkeypatch.setattr(
+        "drt.state.factory.build_state_bundle",
+        lambda *_: (_ for _ in ()).throw(RuntimeError(secret)),
+    )
+
+    result = get_status(_status_context(SimpleNamespace()))
+
+    assert result == {
+        "error_category": "unknown",
+        "error_count": 1,
+        "error_categories": {"unknown": 1},
+    }
+    assert secret not in str(result)
+
+
+def test_get_status_summarizes_safe_sync_load_failures_without_runtime_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "invalid token=sk_status_syncs"
+    bundle = SimpleNamespace(
+        state=SimpleNamespace(get_all=lambda: {}),
+        dlq=SimpleNamespace(all_depths=lambda: {}),
+        history=SimpleNamespace(),
+    )
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", lambda *_: bundle)
+    ctx = _status_context(bundle)
+    ctx.load_syncs_safe = lambda: (_ for _ in ()).throw(RuntimeError(secret))
+
+    result = get_status(ctx)
+
+    assert result["error_category"] == "unknown"
+    assert secret not in str(result)
+
+
+def test_get_status_falls_back_to_dlq_records_and_degrades_count_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class ReadOnlyDlq:
+        def read(self, sync_name: str) -> list[Any]:
+            assert sync_name == "fallback"
+            return [SimpleNamespace(error_message="delivery unknown")]
+
+    state = _status_state()
+    bundle = SimpleNamespace(
+        state=SimpleNamespace(get_all=lambda: {"fallback": state}),
+        dlq=ReadOnlyDlq(),
+        history=SimpleNamespace(),
+    )
+    syncs = [
+        SimpleNamespace(
+            name="fallback",
+            destination=SimpleNamespace(retry_creates=False),
+            sync=SimpleNamespace(dlq=SimpleNamespace(enabled=True)),
+        ),
+    ]
+
+    class BrokenCountDlq(ReadOnlyDlq):
+        def all_depths(self) -> dict[str, int]:
+            return {}
+
+        def count_delivery_unknown(self, sync_name: str) -> int:
+            raise RuntimeError(f"count failed for {sync_name}")
+
+    bundle.dlq = BrokenCountDlq()
+
+    # The fallback path is deliberately a backend without the optional count
+    # method; a separate test proves a failing optional count is per-sync.
+    class MixedDlq(BrokenCountDlq):
+        def __getattribute__(self, name: str) -> Any:
+            if name == "count_delivery_unknown":
+                raise AttributeError(name)
+            return super().__getattribute__(name)
+
+    bundle.dlq = MixedDlq()
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", lambda *_: bundle)
+    result = get_status(_status_context(bundle, syncs=syncs))
+
+    assert result["fallback"]["delivery_unknown_count"] == 1
+
+
+def test_get_status_reports_none_when_optional_dlq_count_fails(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class Dlq:
+        def all_depths(self) -> dict[str, int]:
+            return {"customers": 1, "healthy": 1}
+
+        def count_delivery_unknown(self, sync_name: str) -> int:
+            if sync_name == "customers":
+                raise RuntimeError("backend unavailable")
+            return 4
+
+    state = _status_state()
+    bundle = SimpleNamespace(
+        state=SimpleNamespace(get_all=lambda: {"customers": state, "healthy": state}),
+        dlq=Dlq(),
+        history=SimpleNamespace(),
+    )
+    syncs = [
+        SimpleNamespace(
+            name=name,
+            destination=SimpleNamespace(retry_creates=False),
+            sync=SimpleNamespace(dlq=SimpleNamespace(enabled=True)),
+        )
+        for name in ("customers", "healthy")
+    ]
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", lambda *_: bundle)
+
+    result = get_status(_status_context(bundle, syncs=syncs))
+
+    assert result["customers"]["delivery_unknown_count"] is None
+    assert result["customers"]["status"] == "success"
+    assert result["healthy"]["delivery_unknown_count"] == 4
+
+
+def test_get_status_keeps_state_when_dlq_listing_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+    state = _status_state()
+    bundle = SimpleNamespace(
+        state=SimpleNamespace(get_all=lambda: {"customers": state}),
+        dlq=SimpleNamespace(all_depths=lambda: (_ for _ in ()).throw(RuntimeError("dlq down"))),
+        history=SimpleNamespace(),
+    )
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", lambda *_: bundle)
+
+    result = get_status(_status_context(bundle))
+
+    assert result["customers"]["status"] == "success"
+    assert "delivery_unknown_count" not in result["customers"]
+
+
+def test_get_status_reports_unparseable_state_and_dlq_only_syncs(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    state = _status_state(status="failed", error="secret validation detail")
+
+    class Dlq:
+        def all_depths(self) -> dict[str, int]:
+            return {"orphan": 2}
+
+        def count_delivery_unknown(self, name: str) -> int:
+            assert name == "orphan"
+            return 2
+
+    bundle = SimpleNamespace(
+        state=SimpleNamespace(get_all=lambda: {"broken": state}),
+        dlq=Dlq(),
+        history=SimpleNamespace(),
+    )
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", lambda *_: bundle)
+    ctx = _status_context(bundle, errors={"broken": ["invalid yaml"]})
+
+    result = get_status(ctx)
+    assert result["broken"] == {
+        "last_run_at": None,
+        "records_synced": 0,
+        "status": "unparseable",
+        "last_cursor_value": None,
+        "error_category": "unknown",
+        "error_count": 1,
+        "error_categories": {"unknown": 1},
+        "unparseable": True,
+    }
+    assert result["orphan"] == {"status": "unknown", "delivery_unknown_count": 2}
+    assert "secret validation detail" not in str(result)
+
+
+def test_get_status_specific_unparseable_and_unknown_syncs(monkeypatch: pytest.MonkeyPatch) -> None:
+    bundle = SimpleNamespace(
+        state=SimpleNamespace(get_all=lambda: {}),
+        dlq=SimpleNamespace(all_depths=lambda: {"orphan": 1}, count_delivery_unknown=lambda _: 1),
+        history=SimpleNamespace(),
+    )
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", lambda *_: bundle)
+    ctx = _status_context(bundle, errors={"broken": ["bad"]})
+
+    all_status = get_status(ctx)
+    broken = get_status(ctx, sync_name="broken")
+    orphan = get_status(ctx, sync_name="orphan")
+
+    assert all_status["broken"]["unparseable"] is True
+    assert broken["broken"]["unparseable"] is True
+    assert broken["broken"]["error_category"] == "validation"
+    assert orphan == {"orphan": {"status": "unknown", "delivery_unknown_count": 1}}
+
+
+def test_get_status_check_handles_unparseable_and_state_backend_errors(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    bundle = SimpleNamespace(
+        state=SimpleNamespace(get_all=lambda: {}),
+        dlq=SimpleNamespace(all_depths=lambda: {}),
+        history=SimpleNamespace(),
+    )
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", lambda *_: bundle)
+    ctx = _status_context(bundle, errors={"broken": ["bad"]})
+
+    result = get_status(ctx, sync_name="broken", check=True)
+    assert result["ok"] is False
+    assert result["syncs"][0]["state"] == "unparseable"
+
+    bundle.state.get_all = lambda: (_ for _ in ()).throw(RuntimeError("state down"))
+    failed = get_status(ctx, check=True)
+    assert failed["error_category"] == "unknown"
+
+    regular_failed = get_status(ctx)
+    assert regular_failed["error_category"] == "unknown"
+
+
+def test_retry_summarizes_find_sync_errors_and_strips_result_error(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    secret = "destination response secret=sk_retry_result"
+    sync = SimpleNamespace(destination=SimpleNamespace(retry_creates=False))
+    ctx = SimpleNamespace(
+        find_sync=lambda _name: (_ for _ in ()).throw(RuntimeError("find failed")),
+        load_project_for_state=lambda: SimpleNamespace(),
+        project_dir=None,
+    )
+    assert retry(ctx, "customers")["error_category"] == "unknown"
+
+    ctx.find_sync = lambda _name: sync
+    monkeypatch.setattr(
+        "drt.cli.commands.retry.replay_dead_letters",
+        lambda *_args, **_kwargs: {"error": secret, "status": "failed"},
+    )
+    result = retry(ctx, "customers")
+    assert result["status"] == "failed"
+    assert result["error_category"] == "unknown"
+    assert result["error_count"] == 1
+    assert "error" not in result
+    assert secret not in str(result)
+
+
+def test_delivery_unknown_count_uses_unaccounted_raised_batch_rows() -> None:
+    from drt.engine.sync import delivery_unknown_count
+
+    result = SyncResult(rows_extracted=7, success=3, failed=1, skipped=1)
+    count = delivery_unknown_count(result, failure=RuntimeError("delivery-unknown"))
+
+    assert count == 2
+
+
+def test_sync_failure_metadata_survives_metadata_assignment_failure() -> None:
+    from drt.engine.sync import _attach_sync_failure_metadata, sync_failure_metadata
+
+    class UnsettableError(RuntimeError):
+        def __setattr__(self, name: str, value: Any) -> None:
+            if name == "_drt_sync_failure":
+                raise TypeError("metadata is read-only")
+            super().__setattr__(name, value)
+
+    error = UnsettableError("delivery unknown")
+    _attach_sync_failure_metadata(error, SyncResult(rows_extracted=1))
+
+    assert sync_failure_metadata(error) is None
+
+
+@pytest.mark.asyncio
+async def test_server_status_and_retry_wrappers_return_safe_categories(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("fastmcp", reason="requires drt-core[mcp]")
+    from drt.mcp.server import create_server
+
+    (tmp_path / "drt_project.yml").write_text("name: test\nprofile: default\n")
+    (tmp_path / "syncs").mkdir()
+    secret = "wrapper destination secret=sk_wrapper"
+    monkeypatch.setattr(
+        "drt.mcp.server._get_status",
+        lambda *_: (_ for _ in ()).throw(RuntimeError(secret)),
+    )
+    monkeypatch.setattr(
+        "drt.mcp.server._retry",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(RuntimeError(secret)),
+    )
+    server = create_server(tmp_path)
+
+    status = await server.call_tool("drt_get_status", {})
+    retry_result = await server.call_tool("drt_retry", {"sync_name": "missing"})
+
+    assert status.structured_content["error_category"] == "unknown"
+    assert retry_result.structured_content["error_category"] == "unknown"
+    assert secret not in str(status.structured_content)
+    assert secret not in str(retry_result.structured_content)

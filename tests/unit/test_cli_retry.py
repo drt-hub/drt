@@ -112,6 +112,28 @@ class _FakeDestination:
         return result
 
 
+class _FakeDeliveryUnknownDestination:
+    def load(
+        self,
+        records: list[dict[str, Any]],
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult:
+        del config, sync_options
+        return SyncResult(
+            failed=len(records),
+            row_errors=[
+                RowError(
+                    batch_index=index,
+                    record_preview="must not be returned",
+                    http_status=504,
+                    error_message="delivery is unknown after the request timed out",
+                )
+                for index in range(len(records))
+            ],
+        )
+
+
 class _FakeRaisingDestination:
     """Succeeds for the first ``succeed_calls`` chunks, then raises — the
     documented, uncaught ``Destination.load()`` contract (an unrecoverable
@@ -528,6 +550,68 @@ def test_retry_skips_delivery_unknown_even_when_retry_creates_is_enabled(
     assert [rec["id"] for call in dest.calls for rec in call] == [2]
     remaining = store.read("post_users")
     assert [entry.record["id"] for entry in remaining] == [1]
+
+
+def test_retry_all_delivery_unknown_rows_stays_queued_without_loading_destination(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = DlqStore(project)
+    store.append(
+        "post_users",
+        [DeadLetter(record={"id": 1}, error_message="delivery-unknown")],
+    )
+    monkeypatch.setattr(
+        helpers,
+        "get_destination",
+        lambda _sync: (_ for _ in ()).throw(AssertionError("no retryable rows")),
+    )
+
+    result = runner.invoke(app, ["retry", "post_users"])
+
+    assert result.exit_code == 0, result.output
+    assert "1 delivery-unknown record(s) skipped" in result.output
+    assert store.depth("post_users") == 1
+
+
+def test_retry_dry_run_reports_delivery_unknown_rows_left_queued(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = DlqStore(project)
+    store.append(
+        "post_users",
+        [DeadLetter(record={"id": 1}, error_message="delivery unknown")],
+    )
+    _patch_dest(monkeypatch, _FakeDestination(fail_ids=set()))
+
+    result = runner.invoke(app, ["retry", "post_users", "--dry-run"])
+
+    assert result.exit_code == 0, result.output
+    assert "Would retry 0 of 1 queued" in result.output
+    assert "1 delivery-unknown record(s) left queued" in result.output
+    assert store.depth("post_users") == 1
+
+
+def test_retry_reports_delivery_unknown_again_and_keeps_record_queued(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = DlqStore(project)
+    store.append(
+        "post_users",
+        [
+            DeadLetter(record={"id": 1}, error_message="delivery unknown"),
+            DeadLetter(record={"id": 2}, error_message="ordinary failure"),
+        ],
+    )
+    _patch_dest(monkeypatch, _FakeDeliveryUnknownDestination())
+
+    result = runner.invoke(app, ["retry", "post_users"])
+
+    assert result.exit_code == 0, result.output
+    assert "0 succeeded, 1 still failing" in result.output
+    assert "1 delivery-unknown record(s) skipped" in result.output
+    remaining = store.read("post_users")
+    assert [entry.record["id"] for entry in remaining] == [1, 2]
+    assert remaining[1].error_message == "delivery is unknown after the request timed out"
 
 
 def test_retry_staged_success_drains_queue(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
