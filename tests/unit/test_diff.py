@@ -30,7 +30,15 @@ from drt.config.models import (
 )
 from drt.destinations._mirror_state import key_hash, key_json
 from drt.destinations.duckdb import DuckDBDestination
-from drt.engine.diff import RESET_TO_DESTINATION_DEFAULT, DiffResult, compute_diff
+from drt.engine.diff import (
+    RESET_TO_DESTINATION_DEFAULT,
+    DiffResult,
+    _align_case_insensitive,
+    _coerce_duckdb_decimal,
+    _preview_tracked_mirror_deletes,
+    _resolve_key_columns,
+    compute_diff,
+)
 
 
 def _has_psycopg2() -> bool:
@@ -173,6 +181,41 @@ def test_duckdb_read_back_failure_is_unavailable_not_no_changes(
         "could not read the DuckDB destination for the diff: RuntimeError"
     )
     assert "secret connection details" not in result.fallback_reason
+
+
+def test_duckdb_diff_helper_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise defensive branches used by DuckDB's keyed diff path."""
+    assert _resolve_key_columns({"id": 1}, ["id"], case_insensitive=False) == ["id"]
+    with pytest.raises(ValueError, match="ambiguous"):
+        _align_case_insensitive({"ID": 1, "id": 2}, {"Id": 3})
+    with pytest.raises(ValueError, match="DECIMAL"):
+        _coerce_duckdb_decimal("1.2", "DECIMAL", None)
+
+    options = SyncOptions(mode="mirror", mirror={"strategy": "tracked"})  # type: ignore[arg-type]
+    config = _duckdb_config()
+    with patch("drt.engine.diff.fetch_tracked_state", return_value={"bad": "{"}):
+        deleted, reason, baseline = _preview_tracked_mirror_deletes(
+            config, options, ["id"], {(1,)}, [{"id": 1}]
+        )
+    assert deleted == []
+    assert reason is not None
+    assert baseline is None
+
+    monkeypatch.setattr("drt.engine.diff.fetch_tracked_state", lambda *_args: {})
+    assert _preview_tracked_mirror_deletes(config, options, ["id"], {(1,)}, [{"id": 1}]) == (
+        [],
+        None,
+        0,
+    )
+    monkeypatch.setattr(
+        "drt.engine.diff.fetch_tracked_state",
+        lambda *_args: {key_hash((2,)): key_json((2,))},
+    )
+    assert _preview_tracked_mirror_deletes(config, options, ["id"], {(1,)}, [{"id": 1}]) == (
+        [{"id": 2}],
+        None,
+        1,
+    )
 
 
 # ---------------------------------------------------------------------------

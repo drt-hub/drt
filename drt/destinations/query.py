@@ -452,10 +452,21 @@ class _DuckDBRows(list[dict[str, Any]]):
         rows: list[dict[str, Any]],
         json_columns: set[str],
         column_types: dict[str, str],
+        session_timezone: str | None = None,
     ) -> None:
         super().__init__(rows)
         self.json_columns = json_columns
         self.column_types = column_types
+        self.session_timezone = session_timezone
+
+
+def _duckdb_session_timezone(conn: Any) -> str | None:
+    """Read DuckDB's timezone from the connection used for the row query."""
+    try:
+        row = conn.execute("SELECT current_setting('TimeZone')").fetchone()
+    except Exception:
+        return None
+    return str(row[0]) if row and row[0] else None
 
 
 def _fetch_rows_duckdb(
@@ -469,10 +480,13 @@ def _fetch_rows_duckdb(
 
     conn = DuckDBDestination._connect_read_only(config)
     try:
+        session_timezone = _duckdb_session_timezone(conn)
         result = conn.execute(query)
         metadata_columns = [str(description[0]) for description in result.description]
         cols = columns or _reconcile_column_case(metadata_columns, field_hint)
-        return _normalize_duckdb_rows(result.fetchall(), cols, result.description)
+        rows = _normalize_duckdb_rows(result.fetchall(), cols, result.description)
+        rows.session_timezone = session_timezone
+        return rows
     finally:
         conn.close()
 
@@ -750,6 +764,7 @@ def _fetch_rows_by_keys_duckdb(
         result: list[dict[str, Any]] = []
         json_columns: set[str] = set()
         column_types: dict[str, str] = {}
+        session_timezone = _duckdb_session_timezone(conn)
         for batch in _chunks(key_tuples, batch_size):
             if len(key_cols) == 1:
                 placeholders = ", ".join("?" for _ in batch)
@@ -764,7 +779,7 @@ def _fetch_rows_by_keys_duckdb(
             result.extend(rows)
             json_columns.update(rows.json_columns)
             column_types.update(rows.column_types)
-        return _DuckDBRows(result, json_columns, column_types)
+        return _DuckDBRows(result, json_columns, column_types, session_timezone)
     finally:
         conn.close()
 

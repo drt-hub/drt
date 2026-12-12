@@ -11,6 +11,7 @@ from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -970,8 +971,21 @@ def test_compute_diff_duckdb_coercion_fallbacks_and_temporal_shapes(tmp_path: Pa
     )
     config = _config(path, mode="merge", key=["id"])
 
-    # These values coerce to the values DuckDB read back, including its local
-    # timezone conversion for an aware value bound to a naive TIMESTAMP.
+    stored_timestamp, stored_timestamptz, timezone_name = _rows(
+        path,
+        "SELECT event_ts, event_tstz, current_setting('TimeZone') FROM users WHERE id = 1",
+    )[0]
+    session_timezone = ZoneInfo(timezone_name)
+    timestamp_unchanged = stored_timestamp.replace(tzinfo=session_timezone)
+    timestamptz_unchanged_naive = stored_timestamptz.astimezone(session_timezone).replace(
+        tzinfo=None
+    )
+    timestamptz_unchanged_plus_nine = stored_timestamptz.astimezone(
+        dt.timezone(dt.timedelta(hours=9))
+    )
+
+    # These values coerce to the values DuckDB read back using DuckDB's session
+    # timezone, rather than the test process's current timezone.
     assert compute_diff([{"id": 1, "whole": Decimal("12.6")}], config, _options()).updated == []
     assert compute_diff([{"id": 1, "amount": "12.346"}], config, _options()).updated == []
     assert (
@@ -997,7 +1011,7 @@ def test_compute_diff_duckdb_coercion_fallbacks_and_temporal_shapes(tmp_path: Pa
     assert date_timestamp.updated[0][1]["event_ts"] == dt.date(2026, 1, 2)
     assert (
         compute_diff(
-            [{"id": 1, "event_ts": dt.datetime(2026, 1, 2, 3, 4, 5, tzinfo=dt.timezone.utc)}],
+            [{"id": 1, "event_ts": timestamp_unchanged}],
             config,
             _options(),
         ).updated
@@ -1005,12 +1019,30 @@ def test_compute_diff_duckdb_coercion_fallbacks_and_temporal_shapes(tmp_path: Pa
     )
     assert (
         compute_diff(
-            [{"id": 1, "event_tstz": dt.datetime(2026, 1, 2, 12, 4, 5)}],
+            [{"id": 1, "event_tstz": timestamptz_unchanged_naive}],
             config,
             _options(),
         ).updated
         == []
     )
+    assert (
+        compute_diff(
+            [{"id": 1, "event_tstz": timestamptz_unchanged_plus_nine}],
+            config,
+            _options(),
+        ).updated
+        == []
+    )
+    assert compute_diff(
+        [{"id": 1, "event_ts": timestamp_unchanged + dt.timedelta(hours=1)}],
+        config,
+        _options(),
+    ).updated
+    assert compute_diff(
+        [{"id": 1, "event_tstz": timestamptz_unchanged_naive + dt.timedelta(hours=1)}],
+        config,
+        _options(),
+    ).updated
     assert (
         compute_diff([{"id": 1, "payload": bytearray(b"round-trip")}], config, _options()).updated
         == []

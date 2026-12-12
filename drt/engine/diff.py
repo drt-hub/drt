@@ -24,6 +24,7 @@ from dataclasses import dataclass, field
 from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from drt.config.models import (
     ClickHouseDestinationConfig,
@@ -272,6 +273,7 @@ def _changed_fields_for_config(
     *,
     json_columns: set[str] | None = None,
     column_types: dict[str, str] | None = None,
+    session_timezone: ZoneInfo | None = None,
     include_removed: bool = False,
 ) -> dict[str, tuple[Any, Any]]:
     """Compare rows using the destination's value representation."""
@@ -283,7 +285,12 @@ def _changed_fields_for_config(
             column: (
                 _json_bind(value)
                 if column in json_columns
-                else _coerce_duckdb_value(value, column_types.get(column.lower()), old.get(column))
+                else _coerce_duckdb_value(
+                    value,
+                    column_types.get(column.lower()),
+                    old.get(column),
+                    session_timezone=session_timezone,
+                )
             )
             for column, value in new.items()
         }
@@ -353,7 +360,12 @@ def _coerce_duckdb_time(value: Any, _column_type: str, _old: Any) -> Any:
     return value
 
 
-def _coerce_duckdb_timestamp(value: Any, column_type: str, old: Any) -> Any:
+def _coerce_duckdb_timestamp(
+    value: Any,
+    column_type: str,
+    old: Any,
+    session_timezone: ZoneInfo | None = None,
+) -> Any:
     parsed = value
     if isinstance(parsed, str):
         parsed = dt.datetime.fromisoformat(parsed.replace("Z", "+00:00"))
@@ -367,13 +379,16 @@ def _coerce_duckdb_timestamp(value: Any, column_type: str, old: Any) -> Any:
         if parsed.tzinfo is None:
             timezone = old.tzinfo if isinstance(old, dt.datetime) else None
             timezone = timezone or dt.datetime.now().astimezone().tzinfo
+            if session_timezone is not None:
+                timezone = session_timezone
             return parsed.replace(tzinfo=timezone)
         return parsed
     if parsed.tzinfo is not None:
         # This is also what DuckDB does when an aware datetime is bound to a
         # naive TIMESTAMP: convert it in the local session timezone, then drop
         # the timezone information.
-        return parsed.astimezone().replace(tzinfo=None)
+        timezone = session_timezone or dt.datetime.now().astimezone().tzinfo
+        return parsed.astimezone(timezone).replace(tzinfo=None)
     return parsed
 
 
@@ -389,7 +404,7 @@ def _coerce_duckdb_blob(value: Any, _column_type: str, _old: Any) -> Any:
     return value
 
 
-_DUCKDB_DIFF_COERCERS = {
+_DUCKDB_DIFF_COERCERS: dict[str, Callable[..., Any]] = {
     "VARCHAR": _coerce_duckdb_text,
     "CHAR": _coerce_duckdb_text,
     "BPCHAR": _coerce_duckdb_text,
@@ -420,7 +435,7 @@ _DUCKDB_DIFF_COERCERS = {
 }
 
 
-def _duckdb_diff_coercer(column_type: str) -> Callable[[Any, str, Any], Any]:
+def _duckdb_diff_coercer(column_type: str) -> Callable[..., Any]:
     normalized = " ".join(column_type.upper().split())
     base = normalized.split("(", 1)[0].strip()
     if base in {"LIST", "STRUCT", "MAP"} or normalized.endswith("[]"):
@@ -439,7 +454,13 @@ def _validate_duckdb_diff_types(column_types: dict[str, str]) -> None:
         _duckdb_diff_coercer(column_type)
 
 
-def _coerce_duckdb_value(value: Any, column_type: str | None, old: Any = None) -> Any:
+def _coerce_duckdb_value(
+    value: Any,
+    column_type: str | None,
+    old: Any = None,
+    *,
+    session_timezone: ZoneInfo | None = None,
+) -> Any:
     """Coerce a source value to the Python value DuckDB returns for a column."""
     if not column_type:
         raise _duckdb_diff_error("unknown")
@@ -447,7 +468,10 @@ def _coerce_duckdb_value(value: Any, column_type: str | None, old: Any = None) -
         _duckdb_diff_coercer(column_type)
         return None
     try:
-        return _duckdb_diff_coercer(column_type)(value, column_type.upper(), old)
+        coercer = _duckdb_diff_coercer(column_type)
+        if coercer is _coerce_duckdb_timestamp:
+            return coercer(value, column_type.upper(), old, session_timezone)
+        return coercer(value, column_type.upper(), old)
     except (TypeError, ValueError, InvalidOperation, OverflowError):
         return value
 
@@ -959,8 +983,15 @@ def compute_diff(
     writes_full_row = _writes_full_row(config, sync_options)
     json_columns = set(getattr(dest_rows, "json_columns", set()))
     column_types = dict(getattr(dest_rows, "column_types", {}))
+    session_timezone: ZoneInfo | None = None
     if isinstance(config, DuckDBDestinationConfig):
         _validate_duckdb_diff_types(column_types)
+        timezone_name = getattr(dest_rows, "session_timezone", None)
+        if timezone_name:
+            try:
+                session_timezone = ZoneInfo(timezone_name)
+            except (ValueError, ZoneInfoNotFoundError):
+                pass
 
     kept_values = 0
     # With fill_empty the writes are order-dependent when a key repeats in the source: the
@@ -981,6 +1012,7 @@ def compute_diff(
             record,
             json_columns=json_columns,
             column_types=column_types,
+            session_timezone=session_timezone,
             include_removed=writes_full_row,
         )
         if not changed:
@@ -1001,7 +1033,12 @@ def compute_diff(
             kept_values += len(kept)
             record = {**record, **{column: existing.get(column) for column in kept}}
             if not _changed_fields_for_config(
-                config, existing, record, json_columns=json_columns, column_types=column_types
+                config,
+                existing,
+                record,
+                json_columns=json_columns,
+                column_types=column_types,
+                session_timezone=session_timezone,
             ):
                 continue  # every difference was a kept value: nothing is written
         updated.append((existing, record))
