@@ -111,6 +111,7 @@ from drt.sources.base import (
     is_sql_hook_capable,
     is_window_capable,
 )
+from drt.state.ai import AiCacheEntry, AiCacheStore, LocalAiCacheStore
 from drt.state.audit_trail import AuditEntry, ComplianceAuditTrail, json_safe_audit_value
 from drt.state.dlq import (
     DeadLetter,
@@ -125,7 +126,7 @@ from drt.state.idempotency import (
     resolve_idempotency_key_template,
     successful_indices,
 )
-from drt.state.manager import StateStore
+from drt.state.manager import LocalStateManager, StateStore
 from drt.state.watermark import WatermarkStorage
 from drt.templates.renderer import render_sandboxed_template
 
@@ -425,6 +426,8 @@ def _preflight_ai(
     lookup_maps: dict[str, tuple[LookupConfig, dict[tuple[Any, ...], Any]]],
     *,
     ai_preview: bool,
+    ai_cache: AiCacheStore | None = None,
+    identity_fields: list[str] | None = None,
 ) -> tuple[Iterator[dict[str, Any]], int, int, list[str], str | None, int]:
     """Render and estimate the complete AI input before any generation.
 
@@ -479,16 +482,32 @@ def _preflight_ai(
         record_batch = apply_field_mappings(record_batch, sync.sync.field_mappings)
         _reject_reserved_ai_fields(record_batch)
         record_batch = apply_mask(record_batch, sync.sync.mask)
-        eligible_rows += len(record_batch)
-        if eligible_rows > ai_config.max_rows:
-            raise ValueError(
-                "sync.ai.max_rows guard tripped before model spend: "
-                f"{eligible_rows} eligible rows exceeds max_rows={ai_config.max_rows}."
-            )
-
         for record in record_batch:
+            if not ai_config.skip_unchanged:
+                eligible_rows += 1
+                if eligible_rows > ai_config.max_rows:
+                    raise ValueError(
+                        "sync.ai.max_rows guard tripped before model spend: "
+                        f"{eligible_rows} eligible rows exceeds max_rows={ai_config.max_rows}."
+                    )
             prompt = render_sandboxed_template(ai_config.prompt, record)
             request = ai_adapter.render_request(ai_config, prompt)
+            identity = _ai_identity_digest(record, identity_fields)
+            fingerprint = _ai_request_fingerprint(ai_config, request)
+            if (
+                ai_config.skip_unchanged
+                and ai_cache is not None
+                and identity is not None
+                and _ai_cache_get(ai_cache, sync.name, identity, ai_config, fingerprint) is not None
+            ):
+                continue
+            if ai_config.skip_unchanged:
+                eligible_rows += 1
+            if ai_config.skip_unchanged and eligible_rows > ai_config.max_rows:
+                raise ValueError(
+                    "sync.ai.max_rows guard tripped before model spend: "
+                    f"{eligible_rows} eligible rows exceeds max_rows={ai_config.max_rows}."
+                )
             estimate = _estimate_ai_tokens_with_policy(
                 ai_adapter, request, sync.sync.retry, limiter
             )
@@ -631,6 +650,62 @@ def _ai_row_ref(row: dict[str, Any], key: str | None) -> str:
     return hashlib.sha256(value).hexdigest()[:16]
 
 
+def _ai_identity_digest(row: dict[str, Any], identity_fields: list[str] | None) -> str | None:
+    """Hash only the configured identity, never the complete row."""
+    if not identity_fields or any(
+        field not in row or row[field] is None for field in identity_fields
+    ):
+        return None
+    payload = {
+        "fields": identity_fields,
+        "values": [row[field] for field in identity_fields],
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _ai_identity_fields(config: Any, destination: Any) -> list[str] | None:
+    if config.key:
+        return [config.key]
+    key = getattr(destination, "upsert_key", None)
+    return list(key) if key else None
+
+
+def _ai_request_fingerprint(config: Any, request: AiRequest) -> str:
+    """Return a canonical fingerprint for all model-output-relevant inputs."""
+    payload = {
+        "provider": config.provider,
+        "mode": config.mode,
+        "model": request.model,
+        "prompt": request.prompt,
+        "output_schema": request.output_schema,
+        "system_prompt": request.system_prompt,
+        "max_output_tokens": request.max_output_tokens,
+        "prompt_cache": request.prompt_cache,
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode()
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _ai_cache_get(
+    cache: AiCacheStore,
+    sync_name: str,
+    identity: str,
+    config: Any,
+    fingerprint: str,
+) -> AiCacheEntry | None:
+    try:
+        ttl = (
+            parse_duration(config.cache_ttl, field_name="sync.ai.cache_ttl").total_seconds()
+            if config.cache_ttl
+            else None
+        )
+        entry = cache.get(sync_name, identity, ttl_seconds=ttl)
+    except Exception:  # noqa: BLE001 - cache reads are always misses on error
+        return None
+    return entry if entry is not None and entry.fingerprint == fingerprint else None
+
+
 def _ai_safe_record(record: dict[str, Any], ai_enabled: bool) -> dict[str, Any]:
     """Keep model output out of the generic destination DLQ payload."""
     if not ai_enabled:
@@ -727,9 +802,18 @@ def _execute_ai_batch(
     adapter: AiClient,
     sync_options: Any,
     spend_budget: _AiSpendBudget | None = None,
+    *,
+    sync_name: str = "",
+    ai_cache: AiCacheStore | None = None,
+    identity_fields: list[str] | None = None,
+    cache_candidates: list[tuple[dict[str, Any], str, AiCacheEntry]] | None = None,
+    cache_skipped: list[int] | None = None,
+    cache_seen: set[str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[tuple[int, dict[str, Any], AiOutcome]]]:
     """Enrich a bounded batch concurrently, preserving input order."""
     requests: list[tuple[int, dict[str, Any], AiRequest]] = []
+    request_by_index: dict[int, AiRequest] = {}
+    cached_successes: list[tuple[int, dict[str, Any]]] = []
     prompt_failures: list[tuple[int, dict[str, Any], AiOutcome]] = []
     limiter = _ai_limiter(config, sync_options)
     estimates: list[int] = []
@@ -751,7 +835,25 @@ def _execute_ai_batch(
             if sync_options.on_error == "fail":
                 stop_event.set()
             continue
+        identity = _ai_identity_digest(record, identity_fields)
+        if identity is not None:
+            if cache_seen is not None:
+                cache_seen.add(identity)
+            fingerprint = _ai_request_fingerprint(config, request)
+            cached = (
+                _ai_cache_get(ai_cache, sync_name, identity, config, fingerprint)
+                if config.skip_unchanged and ai_cache is not None
+                else None
+            )
+            if cached is not None:
+                enriched = dict(record)
+                enriched["ai"] = dict(cached.output)
+                cached_successes.append((index, enriched))
+                if cache_skipped is not None:
+                    cache_skipped.append(1)
+                continue
         requests.append((index, record, request))
+        request_by_index[index] = request
         estimate_tokens = getattr(adapter, "estimate_tokens", None)
         estimates.append(
             _estimate_ai_tokens_with_policy(adapter, request, sync_options.retry, limiter)
@@ -760,7 +862,7 @@ def _execute_ai_batch(
         )
 
     if spend_budget is not None:
-        spend_budget.reserve(len(record_batch), sum(estimates))
+        spend_budget.reserve(len(requests), sum(estimates))
 
     def execute(
         item: tuple[int, dict[str, Any], AiRequest],
@@ -846,7 +948,9 @@ def _execute_ai_batch(
         for worker_thread in workers:
             worker_thread.join()
 
-    successes: list[dict[str, Any]] = []
+    successes_by_index: dict[int, dict[str, Any]] = {
+        index: record for index, record in cached_successes
+    }
     failures: list[tuple[int, dict[str, Any], AiOutcome]] = []
     for index, record, outcome in sorted([*completed, *prompt_failures], key=lambda item: item[0]):
         if outcome.error_category == "cancelled":
@@ -854,9 +958,26 @@ def _execute_ai_batch(
         if outcome.kind == "success" and outcome.output is not None:
             enriched = dict(record)
             enriched["ai"] = dict(outcome.output)
-            successes.append(enriched)
+            successes_by_index[index] = enriched
+            if cache_candidates is not None:
+                identity = _ai_identity_digest(record, identity_fields)
+                if identity is not None:
+                    cache_candidates.append(
+                        (
+                            enriched,
+                            identity,
+                            AiCacheEntry(
+                                fingerprint=_ai_request_fingerprint(
+                                    config, request_by_index[index]
+                                ),
+                                output=dict(outcome.output),
+                                cached_at=datetime.now(timezone.utc).isoformat(),
+                            ),
+                        )
+                    )
         else:
             failures.append((index, record, outcome))
+    successes = [successes_by_index[index] for index in sorted(successes_by_index)]
     return successes, failures
 
 
@@ -991,6 +1112,7 @@ def run_sync(
     backfill_start: str | int | None = None,
     backfill_end: str | int | None = None,
     ai_client: AiClient | None = None,
+    ai_cache: AiCacheStore | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
 ) -> SyncResult:
@@ -1090,6 +1212,21 @@ def run_sync(
         entrypoint="run" if allow_ai_execution else "library",
         execution_enabled=allow_ai_execution,
     )
+    ai_config = sync.sync.ai
+    if ai_config is not None and ai_config.skip_unchanged:
+        if ai_cache is None and (
+            state_manager is None or isinstance(state_manager, LocalStateManager)
+        ):
+            ai_cache = LocalAiCacheStore(project_dir)
+        if ai_cache is None:
+            raise ValueError(
+                "sync.ai.skip_unchanged requires a state backend with atomic AI sidecar writes; "
+                "the configured backend does not provide one. Use local, gcs, or s3 state."
+            )
+        if not isinstance(ai_cache, AiCacheStore):
+            raise ValueError(
+                "sync.ai.skip_unchanged requires a state backend with atomic AI sidecar writes."
+            )
     source_type = getattr(profile, "type", None)
     ensure_sync_hooks_allowed(
         sync,
@@ -1257,6 +1394,7 @@ def run_sync(
                         backfill_start=backfill_start,
                         backfill_end=backfill_end,
                         ai_client=ai_client,
+                        ai_cache=ai_cache,
                         ai_preview=ai_preview,
                         allow_ai_execution=allow_ai_execution,
                     )
@@ -1290,6 +1428,7 @@ def run_sync(
                     audit_fields=audit_fields,
                     exact=bool(exact),
                     ai_client=ai_client,
+                    ai_cache=ai_cache,
                     ai_preview=ai_preview,
                     allow_ai_execution=allow_ai_execution,
                 )
@@ -1499,6 +1638,7 @@ def _accumulate_result(total: SyncResult, window: SyncResult) -> None:
     total.kept_values += window.kept_values
     total.ai_rows += window.ai_rows
     total.ai_input_tokens_estimate += window.ai_input_tokens_estimate
+    total.ai_rows_skipped_unchanged += window.ai_rows_skipped_unchanged
     total.ai_prompt_previews.extend(window.ai_prompt_previews)
     total.errors.extend(window.errors)
     total.hook_outcomes.extend(window.hook_outcomes)
@@ -1683,6 +1823,7 @@ def _run_backfill_body(
     backfill_start: str | int | None = None,
     backfill_end: str | int | None = None,
     ai_client: AiClient | None = None,
+    ai_cache: AiCacheStore | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
 ) -> SyncResult:
@@ -1903,6 +2044,7 @@ def _run_backfill_body(
                     renew_idempotency_marks=operator_replay,
                     notify_completion=False,
                     ai_client=ai_client,
+                    ai_cache=ai_cache,
                     ai_preview=ai_preview,
                     allow_ai_execution=allow_ai_execution,
                 )
@@ -2157,6 +2299,7 @@ def _run_sync_body(
     renew_idempotency_marks: bool = False,
     notify_completion: bool = True,
     ai_client: AiClient | None = None,
+    ai_cache: AiCacheStore | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
 ) -> SyncResult:
@@ -2504,6 +2647,8 @@ def _run_sync_body(
     staged_records: list[dict[str, Any]] = []
     staged_pre_metadata_records: list[dict[str, Any] | None] = []
     staged_window_cursors: list[BackfillBound | None] = []
+    staged_ai_cache_entries: list[AiCacheEntry | None] = []
+    staged_ai_cache_identities: list[str | None] = []
     batches_processed = 0
     # 0-based index of each batch handed to ``destination.load()`` — used as
     # the ``batch_index`` attribute on the per-batch ``drt.sync.load`` span.
@@ -2517,6 +2662,7 @@ def _run_sync_body(
         [] if dry_run and compute_diff and sync.sync._capture_plan_payload else None
     )
     ai_config = sync.sync.ai
+    ai_identity_fields = _ai_identity_fields(ai_config, destination) if ai_config else None
     ai_adapter: AiClient | None = None
     ai_spend_budget: _AiSpendBudget | None = None
     if ai_config is not None:
@@ -2586,6 +2732,7 @@ def _run_sync_body(
     window_keyless_row_ordinal = 0
     ai_watermark_ceiling: str | None = None
     ai_safe_cursor_value: str | None = last_cursor_value
+    ai_cache_seen: set[str] = set()
     window_upsert_key = (
         getattr(sync.destination, "upsert_key", None) if window_bounds is not None else None
     )
@@ -2605,6 +2752,8 @@ def _run_sync_body(
                 ai_adapter,
                 lookup_maps,
                 ai_preview=ai_preview and dry_run,
+                ai_cache=ai_cache,
+                identity_fields=ai_identity_fields,
             )
             total_result.ai_rows = ai_rows
             total_result.ai_input_tokens_estimate = ai_tokens
@@ -2851,6 +3000,8 @@ def _run_sync_body(
             # reference the destination-facing (post-rename) field names.
             # Pure transform; no observer side effects.
             record_batch = apply_mask(record_batch, sync.sync.mask)
+            batch_ai_cache_entries: list[AiCacheEntry | None] = [None] * len(record_batch)
+            batch_ai_cache_identities: list[str | None] = [None] * len(record_batch)
 
             # AI prompt rendering and guard evaluation happen in one complete
             # preflight before this loop, so no batch can spend past a limit.
@@ -2861,13 +3012,25 @@ def _run_sync_body(
             if ai_config is not None and not dry_run:
                 assert ai_adapter is not None
                 ai_input_records = [dict(record) for record in record_batch]
+                ai_cache_candidates: list[tuple[dict[str, Any], str, AiCacheEntry]] = []
+                ai_cache_skipped: list[int] = []
                 ai_successes, ai_failures = _execute_ai_batch(
                     ai_input_records,
                     ai_config,
                     ai_adapter,
                     sync.sync,
                     ai_spend_budget,
+                    sync_name=sync.name,
+                    ai_cache=ai_cache,
+                    identity_fields=ai_identity_fields,
+                    cache_candidates=ai_cache_candidates,
+                    cache_skipped=ai_cache_skipped,
+                    cache_seen=ai_cache_seen,
                 )
+                total_result.ai_rows_skipped_unchanged += len(ai_cache_skipped)
+                cache_entries_by_record = {
+                    id(record): (identity, entry) for record, identity, entry in ai_cache_candidates
+                }
                 if ai_spend_budget is not None:
                     total_result.ai_rows = ai_spend_budget.rows
                     total_result.ai_input_tokens_estimate = ai_spend_budget.input_tokens
@@ -2969,6 +3132,14 @@ def _run_sync_body(
                     index for index in range(len(record_batch)) if index not in failed_indices
                 ]
                 record_batch = ai_successes
+                batch_ai_cache_entries = [
+                    cache_entries_by_record.get(id(record), (None, None))[1]
+                    for record in record_batch
+                ]
+                batch_ai_cache_identities = [
+                    cache_entries_by_record.get(id(record), (None, None))[0]
+                    for record in record_batch
+                ]
                 batch_window_cursors = [
                     batch_window_cursors[index] for index in successful_original_indices
                 ]
@@ -3110,19 +3281,23 @@ def _run_sync_body(
                         compute_idempotency_key(idempotency_key_template, row),
                         batch_window_cursors[index],
                         batch_pre_metadata_records[index],
+                        batch_ai_cache_entries[index],
+                        batch_ai_cache_identities[index],
                     )
                     for index, row in enumerate(record_batch)
                 ]
-                candidate_keys = {key for _, key, _, _ in keyed_batch if key is not None}
+                candidate_keys = {item[1] for item in keyed_batch if item[1] is not None}
                 already: set[str] = set()
                 if candidate_keys and not bypass_idempotency_filter:
                     with _stage_ctx("state"):
                         already = idempotency_ledger.already_delivered(sync.name, candidate_keys)
                 kept = [item for item in keyed_batch if item[1] is None or item[1] not in already]
-                record_batch = [row for row, _, _, _ in kept]
-                batch_idempotency_keys = [key for _, key, _, _ in kept]
-                batch_window_cursors = [cursor for _, _, cursor, _ in kept]
-                batch_pre_metadata_records = [record for _, _, _, record in kept]
+                record_batch = [row for row, _, _, _, _, _ in kept]
+                batch_idempotency_keys = [key for _, key, _, _, _, _ in kept]
+                batch_window_cursors = [cursor for _, _, cursor, _, _, _ in kept]
+                batch_pre_metadata_records = [record for _, _, _, record, _, _ in kept]
+                batch_ai_cache_entries = [entry for _, _, _, _, entry, _ in kept]
+                batch_ai_cache_identities = [identity for _, _, _, _, _, identity in kept]
                 total_result.skipped += batch_len_before - len(record_batch)
                 total_result.skipped_duplicate += batch_len_before - len(record_batch)
                 if not record_batch:
@@ -3136,6 +3311,8 @@ def _run_sync_body(
                 staged_records.extend(record_batch)
                 staged_pre_metadata_records.extend(batch_pre_metadata_records)
                 staged_window_cursors.extend(batch_window_cursors)
+                staged_ai_cache_entries.extend(batch_ai_cache_entries)
+                staged_ai_cache_identities.extend(batch_ai_cache_identities)
             else:
                 assert isinstance(destination, Destination)
                 # Per-batch load span (child of drt.sync.run). Only the
@@ -3180,6 +3357,17 @@ def _run_sync_body(
                                 f"destination_error for AI-enriched row; row_ref={row_ref}"
                             )
                 total_result.row_errors.extend(destination_row_errors)
+
+                if ai_config is not None and ai_cache is not None:
+                    for index in successful_indices(record_batch, result):
+                        entry = batch_ai_cache_entries[index]
+                        if entry is not None:
+                            try:
+                                identity = batch_ai_cache_identities[index]
+                                if identity is not None:
+                                    ai_cache.put(sync.name, identity, entry)
+                            except Exception:
+                                pass
 
                 # Idempotency ledger mark (#1099) + compliance audit log
                 # (#1100) — both only for records this load() call actually
@@ -3356,6 +3544,16 @@ def _run_sync_body(
                     )
         total_result.row_errors.extend(finalize_row_errors)
 
+        if ai_config is not None and ai_cache is not None:
+            for index in successful_indices(staged_records, finalize_result):
+                entry = staged_ai_cache_entries[index]
+                identity = staged_ai_cache_identities[index]
+                if entry is not None and identity is not None:
+                    try:
+                        ai_cache.put(sync.name, identity, entry)
+                    except Exception:
+                        pass
+
         if finalize_result.row_errors:
             if (
                 sync.destination.type == "salesforce_bulk"
@@ -3484,6 +3682,23 @@ def _run_sync_body(
     ):
         with _stage_ctx("source"):
             source.commit_snapshot_diff(profile, sync.name)
+
+    # A complete, failure-free source run is the only safe point to remove
+    # identities that disappeared from the source.  A partial/failed run must
+    # leave them available for a later retry (ADR 0028 / ADR 0030).
+    if (
+        ai_config is not None
+        and ai_config.skip_unchanged
+        and ai_cache is not None
+        and not dry_run
+        and stream_consumed
+        and not total_result.interrupted
+        and total_result.failed == 0
+    ):
+        try:
+            ai_cache.prune(sync.name, ai_cache_seen)
+        except Exception:
+            pass
 
     # Compute the record-level diff after extraction completes (#413).
     # Only meaningful when dry_run is set; the engine collected all

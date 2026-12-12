@@ -604,8 +604,8 @@ class SyncOptions(BaseModel):
     # "truncate" = the first `length` characters. Null passes through; non-strings
     # are stringified first.
     mask: dict[str, MaskSpec] | None = None
-    # Declarative AI enrichment. PR 1 renders and estimates prompts only;
-    # non-dry-run execution fails closed until the provider implementation lands.
+    # Declarative AI enrichment. Realtime execution is opt-in through the
+    # normal ``drt run`` path; skip_unchanged uses the additive state sidecar.
     ai: AiConfig | None = None
     # Opt-in engine metadata columns (#762): see MetadataColumnsConfig.
     # Applied in the engine *last* of the payload transforms — after
@@ -1364,6 +1364,11 @@ class SyncConfig(BaseModel):
             raise ValueError(
                 "sync.ai cannot be combined with sync.backfill; windowed backfill "
                 "does not support AI prompt preflight."
+            )
+        if ai.skip_unchanged and not ai.key and not getattr(self.destination, "upsert_key", None):
+            raise ValueError(
+                "sync.ai.skip_unchanged requires a stable row identity: set "
+                "sync.ai.key or destination.upsert_key; drt will not hash the whole row."
             )
 
         declared_names = {

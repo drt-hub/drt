@@ -7,6 +7,7 @@ from typing import Any, Literal
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ConfigDict, Field, field_validator
 
+from drt.config.duration import parse_duration
 from drt.templates.renderer import validate_sandboxed_template_syntax
 
 
@@ -30,11 +31,9 @@ class AiConfig(BaseModel):
     output_schema: dict[str, Any]
     max_rows: int = Field(default=1000, gt=0)
     max_input_tokens: int = Field(default=200_000, gt=0)
-    # PR 2b will add the durable sidecar.  Keep the shape parseable so
-    # validation/documentation can describe it, but the execution paths reject
-    # it until that state implementation exists.
     skip_unchanged: bool = False
     key: str | None = Field(default=None, min_length=1)
+    cache_ttl: str | None = None
     prompt_cache: bool = False
     concurrency: int = Field(default=4, gt=0, le=32)
     max_output_tokens: int = Field(default=1024, gt=0)
@@ -60,4 +59,11 @@ class AiConfig(BaseModel):
             raise ValueError("sync.ai.output_schema must be a valid JSON Schema.") from None
         if value.get("type") != "object":
             raise ValueError("sync.ai.output_schema must describe a JSON object.")
+        return value
+
+    @field_validator("cache_ttl")
+    @classmethod
+    def _validate_cache_ttl(cls, value: str | None) -> str | None:
+        if value is not None:
+            parse_duration(value, field_name="sync.ai.cache_ttl")
         return value

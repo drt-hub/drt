@@ -129,6 +129,8 @@ class SyncResult:
     ai_rows: int = 0
     ai_input_tokens_estimate: int = 0
     ai_prompt_previews: list[str] = field(default_factory=list)
+    # AI model calls avoided by a matching durable sidecar entry (#1406).
+    ai_rows_skipped_unchanged: int = 0
     # Internal signal used by the sequential window driver.  It distinguishes
     # a fully consumed stream from an on_error=fail/contract/interruption break.
     _stream_consumed: bool = field(default=True, init=False, repr=False, compare=False)

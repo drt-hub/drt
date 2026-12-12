@@ -20,6 +20,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol, runtime_checkable
 
 from drt.state._integrity import report_unreadable
+from drt.state.ai import AiCacheEntry, _decode_entries, _entry_expired
 from drt.state.dlq import DeadLetter, decode_dead_letter_lines, prepare_strict_dlq_append
 from drt.state.errors import StateContentionError
 from drt.state.history import HistoryEntry, _history_order_key
@@ -173,6 +174,83 @@ class ObjectStoreStateStore(_ObjectStoreBase):
 
     def now(self) -> str:
         return datetime.now(timezone.utc).isoformat()
+
+
+class ObjectStoreAiCacheStore(_ObjectStoreBase):
+    """AI cache sidecars using the same conditional object primitive as state."""
+
+    def _ai_key(self, sync_name: str) -> str:
+        return self._key(f"state/ai/{sync_name}.json")
+
+    @staticmethod
+    def _decode(body: bytes | None) -> dict[str, AiCacheEntry]:
+        if body is None:
+            return {}
+        try:
+            return _decode_entries(json.loads(body.decode()))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return {}
+
+    @staticmethod
+    def _encode(entries: dict[str, AiCacheEntry]) -> bytes:
+        return json.dumps({key: vars(value) for key, value in entries.items()}).encode()
+
+    def get(
+        self, sync_name: str, identity: str, *, ttl_seconds: float | None
+    ) -> AiCacheEntry | None:
+        try:
+            with self._lock:
+                body, _ = self._client.read_for_update(self._ai_key(sync_name))
+                entry = self._decode(body).get(identity)
+            if entry is None or _entry_expired(entry, ttl_seconds):
+                return None
+            return entry
+        except Exception:  # noqa: BLE001 - a cache read error is a miss
+            return None
+
+    def _rewrite(self, sync_name: str, update: Any) -> bool:
+        key = self._ai_key(sync_name)
+        with self._lock:
+            for attempt in range(1, self.MAX_WRITE_ATTEMPTS + 1):
+                try:
+                    body, token = self._client.read_for_update(key)
+                    entries = self._decode(body)
+                    changed = bool(update(entries))
+                    if changed:
+                        self._client.write_if(key, self._encode(entries), token)
+                    return changed
+                except ObjectPreconditionError:
+                    if attempt == self.MAX_WRITE_ATTEMPTS:
+                        raise StateContentionError(
+                            f"AI cache update for '{sync_name}' exhausted "
+                            f"{self.MAX_WRITE_ATTEMPTS} conditional-write attempts"
+                        )
+                    self._backoff(attempt)
+        return False  # pragma: no cover
+
+    def put(self, sync_name: str, identity: str, entry: AiCacheEntry) -> None:
+        def update(entries: dict[str, AiCacheEntry]) -> bool:
+            entries[identity] = entry
+            return True
+
+        self._rewrite(sync_name, update)
+
+    def prune(self, sync_name: str, identities: set[str]) -> None:
+        def update(entries: dict[str, AiCacheEntry]) -> bool:
+            stale = set(entries) - identities
+            for identity in stale:
+                del entries[identity]
+            return bool(stale)
+
+        self._rewrite(sync_name, update)
+
+    def reset(self, sync_name: str) -> bool:
+        def update(entries: dict[str, AiCacheEntry]) -> bool:
+            existed = bool(entries)
+            entries.clear()
+            return existed
+
+        return self._rewrite(sync_name, update)
 
 
 @dataclass

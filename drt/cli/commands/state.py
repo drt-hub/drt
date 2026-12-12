@@ -1,12 +1,13 @@
 """``drt state`` — inspect and reset drt's durable state (#776).
 
-drt keeps three kinds of state that outlive a run, and until now offered no
+drt keeps four kinds of state that outlive a run, and until now offered no
 sanctioned way to clear any of them:
 
 * the **watermark** (``.drt/watermarks.json``, or a GCS / BigQuery backend)
 * the **run state** (``.drt/state.json`` — last status, row count, and the
   fallback cursor)
 * the **tracked-mirror key table** (``_drt_synced_keys``, in the destination)
+* the **AI cache sidecar** (``.drt/state/ai/<sync>.json``, or its remote equivalent)
 
 Users hand-edited JSON, which does nothing for remote watermark backends and
 nothing at all for the key table. ``--cursor-value`` overrides one run's
@@ -33,7 +34,7 @@ from drt.cli.output import console
 
 state_app = typer.Typer(
     name="state",
-    help="Inspect and reset drt's durable state (watermarks, run state, mirror keys).",
+    help="Inspect and reset drt's durable state (watermarks, run state, AI cache, mirror keys).",
     no_args_is_help=True,
 )
 app.add_typer(state_app)
@@ -184,7 +185,7 @@ def state_reset(
 
     project = Path(".")
     state_bundle = None
-    if runs or watermark:
+    if runs or watermark or tracked_mirror:
         from drt.config.base import ProjectConfig
         from drt.config.parser import load_project
         from drt.state.factory import build_state_bundle
@@ -215,6 +216,9 @@ def state_reset(
             watermark=watermark,
             runs=runs,
         )
+        if not dry_run and state_bundle.ai_cache is not None:
+            if state_bundle.ai_cache.reset(sync_name):
+                console.print("[green]✓[/green] AI cache sidecar cleared")
 
     if watermark:
         assert reset_result is not None

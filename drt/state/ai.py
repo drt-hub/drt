@@ -1,0 +1,134 @@
+"""Durable, sync-scoped state for the AI enrichment cache (#1406).
+
+This is deliberately an additive capability.  The frozen ``StateStore``
+Protocol remains the run-state surface; ``AiCacheStore`` is supplied by the
+state factory only for backends that can make its read-modify-write atomic.
+"""
+
+from __future__ import annotations
+
+import json
+import threading
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Protocol, runtime_checkable
+
+from drt.state._atomic import atomic_write_json
+from drt.state._filelock import advisory_lock
+
+
+@dataclass(frozen=True)
+class AiCacheEntry:
+    """One validated model result and the fingerprint that produced it."""
+
+    fingerprint: str
+    output: dict[str, Any]
+    cached_at: str
+
+
+@runtime_checkable
+class AiCacheStore(Protocol):
+    """Atomic per-sync cache capability for ``sync.ai.skip_unchanged``."""
+
+    def get(
+        self, sync_name: str, identity: str, *, ttl_seconds: float | None
+    ) -> AiCacheEntry | None: ...
+
+    def put(self, sync_name: str, identity: str, entry: AiCacheEntry) -> None: ...
+
+    def prune(self, sync_name: str, identities: set[str]) -> None: ...
+
+    def reset(self, sync_name: str) -> bool: ...
+
+
+def _decode_entries(value: Any) -> dict[str, AiCacheEntry]:
+    if not isinstance(value, dict):
+        return {}
+    entries: dict[str, AiCacheEntry] = {}
+    for identity, raw in value.items():
+        if not isinstance(identity, str) or not isinstance(raw, dict):
+            continue
+        fingerprint = raw.get("fingerprint")
+        output = raw.get("output")
+        cached_at = raw.get("cached_at")
+        if isinstance(fingerprint, str) and isinstance(output, dict) and isinstance(cached_at, str):
+            entries[identity] = AiCacheEntry(fingerprint, output, cached_at)
+    return entries
+
+
+def _entry_expired(entry: AiCacheEntry, ttl_seconds: float | None) -> bool:
+    if ttl_seconds is None:
+        return False
+    try:
+        cached_at = datetime.fromisoformat(entry.cached_at)
+    except ValueError:
+        return True
+    if cached_at.tzinfo is None:
+        cached_at = cached_at.replace(tzinfo=timezone.utc)
+    return (datetime.now(timezone.utc) - cached_at).total_seconds() >= ttl_seconds
+
+
+class LocalAiCacheStore:
+    """Atomic JSON sidecars under ``.drt/state/ai/<sync>.json``."""
+
+    def __init__(self, project_dir: Path = Path(".")) -> None:
+        self._directory = project_dir / ".drt" / "state" / "ai"
+        self._lock = threading.Lock()
+
+    def _path(self, sync_name: str) -> Path:
+        # Sync names are validated as identifiers by config loading.  Keep a
+        # defensive filename fallback for library callers that bypass parsing.
+        safe_name = sync_name.replace("/", "_").replace("\\", "_")
+        return self._directory / f"{safe_name}.json"
+
+    def _load(self, path: Path) -> dict[str, AiCacheEntry]:
+        if not path.exists():
+            return {}
+        try:
+            with path.open() as handle:
+                return _decode_entries(json.load(handle))
+        except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+            # Corrupt sidecar state is a cache miss, never a sync failure.
+            return {}
+
+    def get(
+        self, sync_name: str, identity: str, *, ttl_seconds: float | None
+    ) -> AiCacheEntry | None:
+        path = self._path(sync_name)
+        with self._lock:
+            entry = self._load(path).get(identity)
+        if entry is None or _entry_expired(entry, ttl_seconds):
+            return None
+        return entry
+
+    def put(self, sync_name: str, identity: str, entry: AiCacheEntry) -> None:
+        path = self._path(sync_name)
+        with advisory_lock(path):
+            with self._lock:
+                entries = self._load(path)
+                entries[identity] = entry
+                atomic_write_json(path, {key: vars(value) for key, value in entries.items()})
+
+    def prune(self, sync_name: str, identities: set[str]) -> None:
+        path = self._path(sync_name)
+        if not path.exists():
+            return
+        with advisory_lock(path):
+            with self._lock:
+                entries = self._load(path)
+                kept = {key: value for key, value in entries.items() if key in identities}
+                if kept != entries:
+                    atomic_write_json(path, {key: vars(value) for key, value in kept.items()})
+
+    def reset(self, sync_name: str) -> bool:
+        path = self._path(sync_name)
+        if not path.exists():
+            return False
+        with advisory_lock(path):
+            with self._lock:
+                try:
+                    path.unlink()
+                except FileNotFoundError:
+                    return False
+                return True

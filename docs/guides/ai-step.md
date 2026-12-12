@@ -4,8 +4,8 @@ Status: **executes for `drt run`**. A realtime run renders the post-mask
 prompt, calls the configured Anthropic model per row, and merges the structured
 result under `row.ai`. `drt plan`/`drt apply`, MCP execution, `drt serve`,
 `drt retry`, `drt test`/`drt build`, and library/orchestrator execution remain
-fail-closed; they never call the model. `skip_unchanged` is reserved for PR 2b
-and is rejected at execution time with a clear “not available yet” error.
+fail-closed; they never call the model. `skip_unchanged` requires `sync.ai.key`
+or the destination's `upsert_key`; drt never hashes the whole row.
 
 ```yaml
 sync:
@@ -25,6 +25,7 @@ sync:
     max_input_tokens: 200000
     skip_unchanged: false
     key: customer_id
+    cache_ttl: 7d             # optional; default is no expiry
     auth:
       api_key_env: ANTHROPIC_API_KEY
     prompt_cache: false       # cache only drt's stable system prefix
@@ -36,7 +37,7 @@ The block is strict: unknown fields, unsupported providers/modes, malformed
 Jinja, and invalid JSON Schema are rejected by `drt validate`. The reserved
 top-level `ai` row namespace cannot be used by declared columns, mappings, or
 keys. `skip_unchanged: true` requires `sync.ai.key` or a destination
-`upsert_key`; its durable sidecar behavior is part of the later execution PR.
+`upsert_key`; its durable sidecar is described below.
 `sync.ai` cannot be combined with `sync.mode: replace` or `sync.mode: mirror`:
 those modes can change or delete destination rows before a failed AI row is
 known. An incremental sync also cannot use an append-only
@@ -65,8 +66,37 @@ pass. This means preflight and dry-run can observe different source snapshots
 if the source changes between extractions: the AI prompt count and token
 estimate come from the preflight extraction, while the dry-run rows and diff
 come from the second extraction. This is a known phase-one limitation. The
-execution/generation phase in PR 2 will also re-extract the source, and will
-enforce the AI guards again during execution.
+execution/generation phase also re-extracts the source and enforces the AI
+guards again during execution.
+
+### `skip_unchanged`
+
+When enabled, drt hashes the post-mask rendered prompt together with the
+provider, model, output schema, and model-relevant AI configuration. The hash
+and the validated `row.ai` result are stored in a sync-scoped `ai` sidecar of
+the configured state backend. Local state uses `.drt/state/ai/<sync>.json`;
+GCS and S3 use an equivalent conditional object. Sidecar writes are atomic.
+Warehouse state backends and any backend without this atomic capability refuse
+the option.
+
+A matching entry reuses its cached `row.ai` values and still sends the row
+through the normal destination pipeline; it only avoids the model call. Cache
+hits are excluded from `max_rows` and `max_input_tokens`, and the aggregate
+count is reported as `ai_rows_skipped_unchanged` in `SyncResult` and
+`run_results.json`. Missing, corrupt, expired, or fingerprint-mismatched state
+is a cache miss and never fails the sync.
+
+Entries are written only after the model output validates and the destination
+confirms the row. Refused, failed, or destination-rejected rows are not cached.
+After a complete failure-free run, entries for identities no longer present in
+the source are pruned. `cache_ttl` defaults to no expiry and accepts values
+such as `7d` or `1 hour`.
+
+The sidecar contains model output, which may be sensitive. Protect and retain
+it according to the configured state backend's security and retention policy;
+it is never written to the destination, plan payload, logs, run results, or
+DLQ. `drt state reset <sync>` clears the AI sidecar along with the selected
+state reset.
 
 The provider contract is internal and provider-neutral. It covers request
 rendering, output schema, token estimation, error classification, usage

@@ -65,6 +65,18 @@ class _Destination:
         return SyncResult(success=len(records))
 
 
+class _FailingDestination(_Destination):
+    def load(
+        self,
+        records: list[dict[str, Any]],
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult:
+        del config, sync_options
+        self.calls.append(records)
+        return SyncResult(failed=len(records))
+
+
 class _MirrorDestination(_Destination):
     def __init__(self) -> None:
         super().__init__()
@@ -134,21 +146,11 @@ def test_ai_config_is_strict_and_validates_schema() -> None:
         _sync(**_ai(output_schema={"type": "string"}))
 
 
-def test_ai_config_reserves_namespace_and_defers_skip_unchanged_to_runtime(
-    tmp_path: Path,
-) -> None:
+def test_ai_config_requires_identity_for_skip_unchanged() -> None:
     with pytest.raises(ValueError, match="reserved 'ai' key"):
         _sync(**_ai(key="ai"))
-    sync = _sync(**_ai(skip_unchanged=True))
-    with pytest.raises(ValueError, match="skip_unchanged.*not available yet"):
-        run_sync(
-            sync,
-            _Source([{"name": "a"}]),
-            _Destination(),
-            BigQueryProfile(type="bigquery", project="p", dataset="d"),
-            tmp_path,
-            dry_run=True,
-        )
+    with pytest.raises(ValueError, match="skip_unchanged requires a stable row identity"):
+        _sync(**_ai(skip_unchanged=True))
 
 
 @pytest.mark.parametrize(
@@ -503,6 +505,159 @@ def test_realtime_run_masks_then_merges_ai_output_before_destination_write(
     assert source.extract_calls == 2
     assert destination.calls == [[{"name": "Ada", "email": "[REDACTED]", "ai": {"label": "safe"}}]]
     assert client.generated == 1
+
+
+def test_ai_skip_unchanged_reuses_cached_row_output_without_model_spend(tmp_path: Path) -> None:
+    sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="classify {{ row.name }}"))
+    first_client = FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"}))
+    first_destination = _Destination()
+    first = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        first_destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=first_client,
+        allow_ai_execution=True,
+    )
+
+    second_client = FakeAiClient(outcome=AiOutcome("refusal"))
+    second_destination = _Destination()
+    second = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        second_destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=second_client,
+        allow_ai_execution=True,
+    )
+
+    assert first.success == second.success == 1
+    assert first_client.generated == 1
+    assert second_client.generated == 0
+    assert second.ai_rows_skipped_unchanged == 1
+    assert second_destination.calls == [[{"id": 1, "name": "Ada", "ai": {"label": "safe"}}]]
+
+
+@pytest.mark.parametrize("change", ["prompt", "model", "output_schema"])
+def test_ai_skip_unchanged_misses_when_model_input_changes(tmp_path: Path, change: str) -> None:
+    sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="classify {{ row.name }}"))
+    first_client = FakeAiClient(outcome=AiOutcome("success", output={"label": "old"}))
+    profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
+    run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=first_client,
+        allow_ai_execution=True,
+    )
+    updates: dict[str, Any] = {
+        "prompt": "classify changed {{ row.name }}",
+        "model": "claude-haiku-test",
+        "output_schema": {
+            "type": "object",
+            "properties": {"class": {"type": "string"}},
+        },
+    }
+    assert sync.sync.ai is not None
+    changed_ai = sync.sync.ai.model_copy(update={change: updates[change]})
+    changed = sync.model_copy(update={"sync": sync.sync.model_copy(update={"ai": changed_ai})})
+    second_client = FakeAiClient(outcome=AiOutcome("success", output={"label": "new"}))
+    run_sync(
+        changed,
+        _Source([{"id": 1, "name": "Ada"}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=second_client,
+        allow_ai_execution=True,
+    )
+    assert second_client.generated == 1
+
+
+def test_ai_skip_unchanged_corrupt_state_is_a_cache_miss(tmp_path: Path) -> None:
+    sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="classify {{ row.name }}"))
+    profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
+    run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"})),
+        allow_ai_execution=True,
+    )
+    (tmp_path / ".drt/state/ai/enrich.json").write_text("not-json")
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "fresh"}))
+    result = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=client,
+        allow_ai_execution=True,
+    )
+    assert result.success == 1
+    assert client.generated == 1
+
+
+def test_ai_skip_unchanged_does_not_cache_refused_output(tmp_path: Path) -> None:
+    sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="classify {{ row.name }}"))
+    profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
+    failed = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("refusal")),
+        allow_ai_execution=True,
+    )
+    retry = FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"}))
+    recovered = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=retry,
+        allow_ai_execution=True,
+    )
+    assert failed.failed == 1
+    assert recovered.success == 1
+    assert retry.generated == 1
+
+
+def test_ai_skip_unchanged_does_not_cache_destination_failure(tmp_path: Path) -> None:
+    sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="classify {{ row.name }}"))
+    profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
+    failed_destination = _FailingDestination()
+    failed = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        failed_destination,
+        profile,
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "unsafe"})),
+        allow_ai_execution=True,
+    )
+    retry = FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"}))
+    recovered = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=retry,
+        allow_ai_execution=True,
+    )
+    assert failed.failed == 1
+    assert recovered.success == 1
+    assert retry.generated == 1
 
 
 def test_ai_refusal_is_row_dlq_without_prompt_or_output(tmp_path: Path) -> None:
