@@ -1128,6 +1128,32 @@ def test_ignore_filters_new_columns_from_the_insert_batch() -> None:
     assert preparation.warnings and "note" in preparation.warnings[0]
 
 
+def test_engine_prepared_batch_is_not_prepared_again_before_load() -> None:
+    """The engine's preparation may preserve empty rows for alignment."""
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result([("id", "Nullable(Int64)", "", "", "", "")]),
+        _engine_result("MergeTree"),
+    ]
+    config = _config(manage_table=True, on_schema_change="ignore", upsert_key=None)
+    options = SyncOptions()
+
+    with patch.object(destination, "_connect", return_value=client):
+        preparation = destination.prepare_table(
+            [{"id": 1}, {"note": "ignored"}], config, options, dry_run=False
+        )
+        assert preparation.records == [{"id": 1}, {}]
+
+        result = destination.load(preparation.records, config, options)
+
+    assert (result.success, result.failed, result.skipped, result.total) == (1, 0, 1, 2)
+    client.insert.assert_called_once()
+    assert client.insert.call_args.args[1] == [[1]]
+    assert len(client.query.call_args_list) == 3
+
+
 def test_ignore_preserves_empty_record_positions_and_fails_an_all_new_later_batch() -> None:
     destination = ClickHouseDestination()
     client = MagicMock()
@@ -1152,15 +1178,13 @@ def test_ignore_preserves_empty_record_positions_and_fails_an_all_new_later_batc
             config,
             options,
         )
-        with pytest.raises(ValueError, match="no columns shared.*discard every source row"):
+        with pytest.raises(ValueError, match="no writable columns.*discard every source row"):
             destination.load([{"note": "ignored again"}], config, options)
 
-    assert result.success == 1
-    assert result.failed == 1
-    assert result.row_errors[0].batch_index == 1
-    assert [call.args[1] for call in client.insert.call_args_list] == [[[1]], [[]]]
+    assert (result.success, result.failed, result.skipped) == (1, 0, 1)
+    assert len(client.insert.call_args_list) == 1
+    assert [call.args[1] for call in client.insert.call_args_list] == [[[1]]]
     assert client.insert.call_args_list[0].kwargs["column_names"] == ["id"]
-    assert client.insert.call_args_list[1].kwargs["column_names"] == []
     assert [call.args[0] for call in client.query.call_args_list] == [
         "EXISTS TABLE `analytics`.`scores`",
         "DESCRIBE TABLE `analytics`.`scores`",
@@ -1181,11 +1205,11 @@ def test_ignore_keeps_later_row_error_aligned_after_an_empty_filtered_row() -> N
     options = SyncOptions(on_error="skip")
     options._source_column_types = {"id": "integer", "ignored": "string"}
 
-    def reject_empty_and_bad_rows(_table: str, rows: list[list[Any]], **_kwargs: Any) -> None:
-        if not rows[0] or rows[0][0] == 3:
+    def reject_bad_batch_or_row(_table: str, rows: list[list[Any]], **_kwargs: Any) -> None:
+        if any(row[0] == 3 for row in rows):
             raise Exception("row rejected")
 
-    client.insert.side_effect = reject_empty_and_bad_rows
+    client.insert.side_effect = reject_bad_batch_or_row
 
     with patch.object(destination, "_connect", return_value=client):
         result = destination.load(
@@ -1194,10 +1218,9 @@ def test_ignore_keeps_later_row_error_aligned_after_an_empty_filtered_row() -> N
             options,
         )
 
-    assert result.success == 1
-    assert result.failed == 2
-    assert [error.batch_index for error in result.row_errors] == [1, 2]
-    assert result.row_errors[1].record_preview == '{"id": 3}'
+    assert (result.success, result.failed, result.skipped) == (1, 1, 1)
+    assert [error.batch_index for error in result.row_errors] == [2]
+    assert result.row_errors[0].record_preview == '{"id": 3}'
 
 
 def test_ignore_fails_dry_run_when_existing_table_shares_no_source_columns() -> None:
@@ -1224,6 +1247,26 @@ def test_ignore_fails_dry_run_when_existing_table_shares_no_source_columns() -> 
         "SELECT engine, engine_full FROM system.tables WHERE database = {database_name:String} "
         "AND name = {table_name:String}",
     ]
+    client.command.assert_not_called()
+
+
+def test_dry_run_ignore_preserves_empty_record_positions() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.return_value = _result([(0,)])
+    config = _config(manage_table=True, on_schema_change="ignore", upsert_key=None)
+    options = SyncOptions()
+
+    with patch.object(destination, "_connect", return_value=client):
+        destination.prepare_table([{"id": 1}], config, options, dry_run=True)
+        preparation = destination.prepare_table(
+            [{"id": 2, "ignored": "x"}, {"ignored": "y"}],
+            config,
+            options,
+            dry_run=True,
+        )
+
+    assert preparation.records == [{"id": 2}, {}]
     client.command.assert_not_called()
 
 

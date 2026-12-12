@@ -119,6 +119,11 @@ class ClickHouseDestination:
         self._managed_engine_version_column: str | None = None
         self._managed_json_columns: set[str] = set()
         self._managed_decimal_string_columns: set[str] = set()
+        # The engine prepares a batch before calling load(). Keep the exact
+        # prepared list so load() can consume it without running schema and
+        # mirror validation again against rows that may intentionally be {}.
+        self._prepared_records: list[dict[str, Any]] | None = None
+        self._prepared_table_preparation: TablePreparation | None = None
 
     def supported_modes(self) -> frozenset[str]:
         """Declare the advanced sync modes implemented by ClickHouse."""
@@ -147,7 +152,7 @@ class ClickHouseDestination:
             or not isinstance(config, ClickHouseDestinationConfig)
             or not ({"manage_table", "on_schema_change", "version_column"} & configured_fields)
         ):
-            return TablePreparation(records)
+            return self._remember_preparation(TablePreparation(records))
         batch_columns = self._managed_union_columns(records)
         normalized_batch = {column: column for column in batch_columns}
         # Preserve the first-seen order from the batch. This is part of the
@@ -192,7 +197,9 @@ class ClickHouseDestination:
                 records, self._managed_known_destination_types, config.table
             )
             if not unseen and not (sparse and self._managed_is_replacing_merge_tree is None):
-                return TablePreparation(self._managed_records_for_write(records, config.table))
+                return self._remember_preparation(
+                    TablePreparation(self._managed_records_for_write(records, config.table))
+                )
 
         table_q = self._quote_ident(config.table)
         client = self._connect(config)
@@ -244,10 +251,12 @@ class ClickHouseDestination:
                     records, self._managed_known_destination_types, config.table
                 )
                 self._managed_table_checked = True
-                return TablePreparation(
-                    self._managed_records_for_write(records, config.table),
-                    ddl=ddl,
-                    warnings=warnings,
+                return self._remember_preparation(
+                    TablePreparation(
+                        self._managed_records_for_write(records, config.table),
+                        ddl=ddl,
+                        warnings=warnings,
+                    )
                 )
 
             if not exists:
@@ -261,7 +270,7 @@ class ClickHouseDestination:
                         sync_options._managed_table_unavailable_reason = message
                         self._managed_known_columns.update(normalized_batch)
                         self._managed_table_checked = True
-                        return TablePreparation(records)
+                        return self._remember_preparation(TablePreparation(records))
                     raise ValueError(message)
 
                 self._managed_validate_declared_string_values(
@@ -300,10 +309,12 @@ class ClickHouseDestination:
                         records, self._managed_known_destination_types, config.table
                     )
                     self._managed_table_checked = True
-                    return TablePreparation(
-                        self._managed_records_for_write(records, config.table),
-                        ddl=ddl,
-                        warnings=warnings,
+                    return self._remember_preparation(
+                        TablePreparation(
+                            self._managed_records_for_write(records, config.table),
+                            ddl=ddl,
+                            warnings=warnings,
+                        )
                     )
 
                 self._execute_managed_ddl(client, statement, "CREATE", config.table)
@@ -460,13 +471,30 @@ class ClickHouseDestination:
             if config.on_schema_change != "ignore":
                 self._managed_known_destination_types.update(new_column_types)
             self._managed_table_checked = True
-            return TablePreparation(
-                self._managed_records_for_write(records, config.table),
-                ddl=ddl,
-                warnings=warnings,
+            return self._remember_preparation(
+                TablePreparation(
+                    self._managed_records_for_write(records, config.table),
+                    ddl=ddl,
+                    warnings=warnings,
+                )
             )
         finally:
             client.close()
+
+    def _remember_preparation(self, preparation: TablePreparation) -> TablePreparation:
+        """Make a preparation consumable by a following engine ``load()``."""
+        self._prepared_records = preparation.records
+        self._prepared_table_preparation = preparation
+        return preparation
+
+    def _take_preparation(self, records: list[dict[str, Any]]) -> TablePreparation | None:
+        """Return and clear the preparation matching this exact record list."""
+        if self._prepared_records is not records:
+            return None
+        preparation = self._prepared_table_preparation
+        self._prepared_records = None
+        self._prepared_table_preparation = None
+        return preparation
 
     @staticmethod
     def _managed_union_columns(records: list[dict[str, Any]]) -> list[str]:
@@ -522,10 +550,19 @@ class ClickHouseDestination:
         # cursors and DLQ records after this preparation step.
         if records and not any(filtered):
             raise ValueError(
-                f"Destination table {table!r} has no columns shared with the source batch; "
+                f"Destination table {table!r} has no writable columns (no columns shared with "
+                "the source batch); "
                 "on_schema_change='ignore' would discard every source row."
             )
         return filtered
+
+    @staticmethod
+    def _managed_no_writable_columns_error(table: str) -> ValueError:
+        return ValueError(
+            f"Destination table {table!r} has no writable columns (no columns shared with "
+            "the source batch); "
+            "on_schema_change='ignore' would discard every source row."
+        )
 
     def _managed_records_for_write(
         self, records: list[dict[str, Any]], table: str
@@ -1336,6 +1373,8 @@ class ClickHouseDestination:
         self._managed_engine_version_column = None
         self._managed_json_columns = set()
         self._managed_decimal_string_columns = set()
+        self._prepared_records = None
+        self._prepared_table_preparation = None
 
     def load(
         self,
@@ -1347,24 +1386,31 @@ class ClickHouseDestination:
         if not records:
             return SyncResult()
 
-        # This must run before prepare_table: managed ClickHouse configs may
-        # create or alter the destination table during preparation.
-        self._validate_mirror_config(records, config, sync_options)
-        preparation = self.prepare_table(
-            records,
-            config,
-            sync_options,
-            dry_run=False,
-        )
-        records = preparation.records
-        records = self._managed_encode_json_columns(records)
-        for warning in preparation.warnings:
-            logging.getLogger(__name__).warning(warning)
-        if not records:
-            raise ValueError(
-                f"Destination table {config.table!r} has no columns shared with the source "
-                "batch; on_schema_change='ignore' would discard every source row."
+        preparation = self._take_preparation(records)
+        prepared_by_engine = preparation is not None
+        if preparation is None:
+            # This must run before prepare_table: managed ClickHouse configs
+            # may create or alter the destination table during preparation.
+            self._validate_mirror_config(records, config, sync_options)
+            preparation = self.prepare_table(
+                records,
+                config,
+                sync_options,
+                dry_run=False,
             )
+            # A direct load() owns the preparation it just performed.
+            self._take_preparation(preparation.records)
+
+        prepared_records = self._managed_encode_json_columns(preparation.records)
+        if not prepared_by_engine:
+            for warning in preparation.warnings:
+                logging.getLogger(__name__).warning(warning)
+
+        record_indices = [index for index, record in enumerate(prepared_records) if record]
+        records = [prepared_records[index] for index in record_indices]
+        if not records:
+            raise self._managed_no_writable_columns_error(config.table)
+        skipped_count = len(prepared_records) - len(records)
 
         client = self._connect(config)
         result = SyncResult()
@@ -1376,6 +1422,7 @@ class ClickHouseDestination:
                     records,
                     config.table,
                     sync_options,
+                    record_indices=record_indices,
                 )
             else:
                 if sync_options.mode == "replace" and not self._replace_truncated:
@@ -1389,7 +1436,15 @@ class ClickHouseDestination:
                 # (see clickhouse_connect/driver/insert.py), so pre-quote here.
                 table_q = self._quote_ident(config.table)
 
-                if not self._insert_all_runs(client, table_q, records, sync_options, result):
+                if not self._insert_all_runs(
+                    client,
+                    table_q,
+                    records,
+                    sync_options,
+                    result,
+                    record_indices=record_indices,
+                ):
+                    result.skipped += skipped_count
                     return result
 
                 # sync.mode: mirror (#340 Step 3) — accumulate upsert_key
@@ -1406,7 +1461,7 @@ class ClickHouseDestination:
                     if scope_cols and self._mirror_scopes is None:
                         self._mirror_scopes = set()
                     failed_indices = {re.batch_index for re in result.row_errors}
-                    for idx, record in enumerate(records):
+                    for idx, record in zip(record_indices, records, strict=True):
                         if idx in failed_indices:
                             continue
                         self._mirror_keys.append(
@@ -1425,7 +1480,9 @@ class ClickHouseDestination:
         finally:
             client.close()
 
-        result.ddl.extend(preparation.ddl)
+        result.skipped += skipped_count
+        if not prepared_by_engine:
+            result.ddl.extend(preparation.ddl)
         return result
 
     def _contiguous_signature_runs(
@@ -1463,6 +1520,8 @@ class ClickHouseDestination:
         records: list[dict[str, Any]],
         sync_options: SyncOptions,
         result: SyncResult,
+        *,
+        record_indices: list[int] | None = None,
     ) -> bool:
         """Dispatch ``_insert_batched`` once per contiguous key-signature run
         (#1091) instead of once for the whole batch with the batch-wide
@@ -1486,6 +1545,7 @@ class ClickHouseDestination:
                 sync_options,
                 result,
                 base_index=base_index,
+                record_indices=record_indices,
             ):
                 return False
             base_index += len(run_records)
@@ -1501,6 +1561,7 @@ class ClickHouseDestination:
         result: SyncResult,
         *,
         base_index: int = 0,
+        record_indices: list[int] | None = None,
     ) -> bool:
         """Insert batches, falling back to rows for exact error attribution."""
         for start in range(0, len(records), sync_options.batch_size):
@@ -1542,7 +1603,9 @@ class ClickHouseDestination:
                 else:
                     # Two failed identical batch requests fall back to the
                     # existing row path for exact RowError attribution.
-                    for i, record in enumerate(record_batch, start=base_index + start):
+                    for local_index, record in enumerate(record_batch):
+                        index = base_index + start + local_index
+                        batch_index = record_indices[index] if record_indices is not None else index
                         try:
                             row = [[record.get(c) for c in columns]]
                             client.insert(table_q, row, column_names=columns)
@@ -1551,7 +1614,7 @@ class ClickHouseDestination:
                             result.failed += 1
                             result.row_errors.append(
                                 RowError(
-                                    batch_index=i,
+                                    batch_index=batch_index,
                                     record_preview=json.dumps(record, default=str)[:200],
                                     http_status=None,
                                     error_message=str(e),
@@ -1570,10 +1633,12 @@ class ClickHouseDestination:
                 client.insert(table_q, row, column_names=columns)
                 result.success += 1
             except Exception as e:
+                index = base_index + start
+                batch_index = record_indices[index] if record_indices is not None else index
                 result.failed += 1
                 result.row_errors.append(
                     RowError(
-                        batch_index=base_index + start,
+                        batch_index=batch_index,
                         record_preview=json.dumps(record, default=str)[:200],
                         http_status=None,
                         error_message=str(e),
@@ -1590,6 +1655,8 @@ class ClickHouseDestination:
         records: list[dict[str, Any]],
         table: str,
         sync_options: SyncOptions,
+        *,
+        record_indices: list[int] | None = None,
     ) -> SyncResult:
         """Build a shadow table per sync; atomic EXCHANGE happens in finalize_sync.
 
@@ -1608,7 +1675,14 @@ class ClickHouseDestination:
             self._swap_shadow_created = True
             self._swap_table = table
 
-        if not self._insert_all_runs(client, shadow_q, records, sync_options, result):
+        if not self._insert_all_runs(
+            client,
+            shadow_q,
+            records,
+            sync_options,
+            result,
+            record_indices=record_indices,
+        ):
             # Drop the partial shadow + reset state so finalize_sync() cannot
             # EXCHANGE partial data into the live table. try/finally guarantees
             # state reset even if DROP fails; at worst we leave an orphan
