@@ -34,6 +34,29 @@ metadata before every merge. This constraint check is mandatory even when
 so merge performs this one key-metadata read before writing.
 `mode: insert` is append-only and does not imply idempotency.
 
+With `on_error: skip`, SQL Server writes the batch in one transaction first. If
+one row fails, the batch is rolled back and replayed row by row, with one
+transaction and commit per row. Successful rows are retained, failed rows are
+reported with their original batch index, and merge rows replay both the locked
+`UPDATE` and conditional `INSERT` together. A commit failure, rollback failure,
+or lost connection during replay is delivery-unknown: the load stops, the
+connection is reset, and no ordinary skippable row error is recorded. This
+replay is required because some SQL Server errors can roll back the whole
+transaction even with `XACT_ABORT OFF`, so named-transaction recovery is not
+reliable for this destination.
+
+Only these SQL Server error numbers are treated as row-level failures during
+replay: `245` (conversion), `8115` (arithmetic overflow), `8152` and `2628`
+(string or binary truncation), `515` (NULL in a non-nullable column), `547`
+(constraint), and `2601` and `2627` (duplicate keys). The number is read from
+`pymssql`'s `exception.args[0]`; the DB-Lib message text is not used as the
+classification key. Deadlocks (`1205`), invalid objects or columns (`208`,
+`207`), permission failures (`229`, `230`), syntax errors (`102`, `156`), and
+unknown SQL Server numbers abort the batch without attributing the same error
+to every row. Connection/timeout failures, including `OperationalError`,
+`InterfaceError`, `MSSQLDriverException`, `20003`, `20006`, `20047`, and
+`08S01`, are delivery-unknown and reset the connection.
+
 `sync.mode: replace` is not supported yet: the destination opens a separate
 transaction for each batch, so a destructive `DELETE` cannot be committed
 atomically with all later inserts. Use destination `mode: merge` or `insert`.

@@ -11,7 +11,6 @@ Requires: ``pip install drt-core[sqlserver]``
 from __future__ import annotations
 
 import json
-from collections.abc import Callable
 from typing import Any
 
 from drt.config.credentials import resolve_env
@@ -20,7 +19,6 @@ from drt.destinations._serializer import serialize_complex_value
 from drt.destinations.base import SyncResult
 from drt.destinations.retry import DeliveryUnknownError
 from drt.destinations.sql_base import (
-    _ROW_SAVEPOINT,
     BaseSqlDestination,
     DestinationTableColumn,
     _sql_type_family,
@@ -35,6 +33,17 @@ _MIRROR_UNSUPPORTED_REASON = (
 _REPLACE_UNSUPPORTED_REASON = (
     "SQL Server sync.mode: replace is not supported yet; use destination.mode: merge or insert."
 )
+
+# These are the SQL Server errors that can be attributed to one input row.
+# pymssql exposes the server error number as ``exc.args[0]``.  Keep this
+# deliberately small: an unknown number may describe the statement, object,
+# session, or permissions rather than the row that happened to trigger it.
+_ROW_ERROR_NUMBERS = frozenset({245, 515, 547, 8152, 2601, 2627, 2628, 8115})
+_DELIVERY_UNKNOWN_NUMBERS = frozenset({20003, 20006, 20047})
+
+
+class SQLServerBatchError(RuntimeError):
+    """A non-row SQL Server failure that must abort the whole batch."""
 
 
 def _split_table(table: str, schema: str) -> tuple[str, str]:
@@ -396,28 +405,180 @@ class SQLServerDestination(BaseSqlDestination):
             )
 
     @staticmethod
-    def _commit_or_raise_delivery_unknown(conn: Any) -> None:
+    def _reset_connection(conn: Any, *, rollback: bool = True) -> None:
+        """Leave a failed write connection unusable and close it."""
+        if rollback:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        try:
+            conn.close()
+        except Exception:
+            pass
+
+    @classmethod
+    def _raise_delivery_unknown(cls, conn: Any, cause: Exception, *, rollback: bool = True) -> None:
+        """Raise the standard ambiguous-write error after resetting the connection."""
+        if rollback:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+        cls._reset_connection(conn, rollback=False)
+        raise DeliveryUnknownError(
+            "SQL Server transaction commit delivery is unknown: the transaction "
+            "may have committed. Verify the destination before replay.",
+            cause=cause,
+            attempt=1,
+        ) from cause
+
+    @classmethod
+    def _commit_or_raise_delivery_unknown(cls, conn: Any) -> None:
         try:
             conn.commit()
         except Exception as exc:
-            try:
-                conn.rollback()
-            finally:
-                raise DeliveryUnknownError(
-                    "SQL Server transaction commit delivery is unknown: the transaction "
-                    "may have committed. Verify the destination before replay.",
-                    cause=exc,
-                    attempt=1,
-                ) from exc
+            cls._raise_delivery_unknown(conn, exc)
 
-    def _recover_row_savepoint(self, conn: Any, cur: Any) -> bool:
-        """Recover one skipped row using SQL Server's named transactions."""
-        try:
-            cur.execute(f"ROLLBACK TRANSACTION {_ROW_SAVEPOINT}")
+    @staticmethod
+    def _error_number(exc: Exception) -> int | None:
+        """Return pymssql's numeric server error code, when present."""
+        first = exc.args[0] if exc.args else None
+        if isinstance(first, tuple) and first:  # some drivers nest: ((245, b"msg"),)
+            first = first[0]
+        if isinstance(first, int) and not isinstance(first, bool):
+            return first
+        return None
+
+    @classmethod
+    def _is_delivery_unknown(cls, exc: Exception) -> bool:
+        """Recognize write/connection failures whose delivery cannot be proven."""
+        if isinstance(exc, (BrokenPipeError, ConnectionError, EOFError)):
             return True
-        except Exception:
-            conn.rollback()
+        if isinstance(exc, TimeoutError):
+            return True
+        number = cls._error_number(exc)
+        if number is not None:
+            # pymssql raises OperationalError for SERVER errors too (verified on a real
+            # SQL Server 2022: a conversion failure, Msg 245, arrives as OperationalError), so
+            # the exception type says nothing about delivery. The number does: 20000-20999 are
+            # DB-Lib CLIENT errors (timeouts, write/read failures, dead DBPROCESS: the request
+            # may or may not have reached the server); every other number is a server message
+            # that was received, so the statement was answered and delivery is known.
+            if number in _DELIVERY_UNKNOWN_NUMBERS or 20000 <= number < 21000:
+                return True
+            if number in _ROW_ERROR_NUMBERS:
+                return False
+        else:
+            error_names = {base.__name__.casefold() for base in type(exc).__mro__}
+            if error_names & {"operationalerror", "interfaceerror", "mssqldriverexception"}:
+                return True
+        sqlstate_values = [
+            value
+            for name in ("sqlstate", "sql_state")
+            if isinstance((value := getattr(exc, name, None)), str)
+        ]
+        sqlstate_values.extend(value for value in exc.args if isinstance(value, str))
+        if any("08S01" in value.upper() for value in sqlstate_values):
+            return True
+        message = str(exc).casefold()
+        return any(
+            marker in message
+            for marker in (
+                "connection reset",
+                "connection lost",
+                "connection closed",
+                "connection is broken",
+                "communication link failure",
+                "dbprocess is dead",
+                "server has gone away",
+                "socket",
+                "transport-level error",
+                "broken pipe",
+                "timed out",
+                "timeout",
+            )
+        )
+
+    @classmethod
+    def _is_skippable_row_error(cls, exc: Exception) -> bool:
+        """Return whether a write failure is safe to attribute to one row.
+
+        Driver errors are fail-closed: only the explicit SQL Server number
+        allowlist is row-scoped.  Exceptions raised while serializing one
+        Python value are not pymssql errors and remain row-local.
+        """
+        if cls._is_delivery_unknown(exc):
             return False
+        number = cls._error_number(exc)
+        if number is not None:
+            return number in _ROW_ERROR_NUMBERS
+        error_names = {base.__name__.casefold() for base in type(exc).__mro__}
+        if error_names & {
+            "dataerror",
+            "integrityerror",
+            "programmingerror",
+            "databaseerror",
+            "mssqldriverexception",
+        }:
+            return False
+        module = type(exc).__module__.casefold()
+        return not module.startswith("pymssql")
+
+    @classmethod
+    def _raise_batch_error(cls, conn: Any, cause: Exception) -> None:
+        """Abort without copying a batch/session error onto every input row."""
+        del cause
+        try:
+            conn.rollback()
+        except Exception as exc:
+            if not cls._transaction_already_gone(exc):
+                cls._raise_delivery_unknown(conn, exc, rollback=False)
+        raise SQLServerBatchError(
+            "SQL Server batch write failed; no individual row was attributed."
+        ) from None
+
+    @classmethod
+    def _raise_replay_batch_error(cls, conn: Any, cause: Exception, committed: int) -> None:
+        """A non-row error during row-by-row replay.
+
+        Earlier replay rows are already durable, so a plain batch error would invite a
+        blind re-send of the whole batch (duplicate inserts / repeated side effects).
+        """
+        if committed:
+            cls._raise_delivery_unknown(conn, cause)
+        cls._raise_batch_error(conn, cause)
+
+    @classmethod
+    def _rollback_replay_row_or_raise(cls, conn: Any) -> None:
+        try:
+            conn.rollback()
+        except Exception as exc:
+            if cls._transaction_already_gone(exc):
+                return
+            cls._raise_delivery_unknown(conn, exc, rollback=False)
+
+    @classmethod
+    def _transaction_already_gone(cls, exc: BaseException) -> bool:
+        """True for 'ROLLBACK has no corresponding BEGIN' (Msg 3903).
+
+        Verified on a real SQL Server 2022: a data error such as a conversion failure
+        (Msg 245) rolls the whole transaction back on the server, so the driver's own
+        ROLLBACK afterwards fails with 3903. The transaction is gone, which is exactly
+        what the rollback was meant to achieve, so it is not a delivery-unknown signal.
+        pymssql wraps the server error, so look at the whole exception chain.
+        """
+        seen: set[int] = set()
+        current: BaseException | None = exc
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            if cls._error_number(current) == 3903:  # type: ignore[arg-type]
+                return True
+            text = " ".join(str(arg) for arg in current.args)
+            if "(3903," in text or "no corresponding BEGIN TRANSACTION" in text:
+                return "ROLLBACK" in text.upper()
+            current = current.__cause__ or current.__context__
+        return False
 
     @staticmethod
     def _table_name(config: SQLServerDestinationConfig) -> str:
@@ -520,6 +681,17 @@ class SQLServerDestination(BaseSqlDestination):
             self._validate_sqlserver_key_equality(cur, records, config)
         schema = self._resolve_schema(config)
         result = SyncResult()
+        if sync_options.on_error == "skip":
+            if config.mode == "insert" and sync_options.mode != "mirror":
+                self._write_insert_batch_skip(
+                    conn, cur, records, sync_options, result, config, schema
+                )
+            else:
+                self._write_merge_batch_skip(
+                    conn, cur, records, sync_options, result, config, schema
+                )
+            return result
+
         offset = 0
         for run_columns, run_records in self._contiguous_signature_runs(records):
             if config.mode == "insert" and sync_options.mode != "mirror":
@@ -530,15 +702,12 @@ class SQLServerDestination(BaseSqlDestination):
                     run_columns,
                     self._build_insert_sql(self._table_name(config), run_columns),
                     run_columns,
-                    sync_options,
                     result,
                     base_index=offset,
                     schema=schema,
                     config=config,
                     batch_records=records,
                 )
-                if not completed:
-                    return result
             else:
                 assert config.upsert_key
                 missing = [key for key in config.upsert_key if key not in run_columns]
@@ -550,14 +719,13 @@ class SQLServerDestination(BaseSqlDestination):
                     run_records,
                     run_columns,
                     config,
-                    sync_options,
                     result,
                     offset,
                     schema,
                     records,
                 )
-                if not completed:
-                    return result
+            if not completed:
+                return result
             offset += len(run_records)
         self._commit_or_raise_delivery_unknown(conn)
         return result
@@ -570,6 +738,204 @@ class SQLServerDestination(BaseSqlDestination):
         del config, sync_options
         raise ValueError(_MIRROR_UNSUPPORTED_REASON)
 
+    @staticmethod
+    def _reset_batch_result(
+        result: SyncResult, success: int, failed: int, row_error_count: int
+    ) -> None:
+        result.success = success
+        result.failed = failed
+        del result.row_errors[row_error_count:]
+
+    def _execute_merge_row(
+        self,
+        cur: Any,
+        record: dict[str, Any],
+        columns: list[str],
+        config: SQLServerDestinationConfig,
+        schema: dict[str, str] | None,
+        update_sql: str,
+        insert_sql: str,
+        update_columns: list[str],
+    ) -> None:
+        assert config.upsert_key
+        key_values = tuple(
+            _serialize_config_value(record[column], column, config, schema)
+            for column in config.upsert_key
+        )
+        update_values = tuple(
+            _serialize_config_value(record[column], column, config, schema)
+            for column in update_columns
+        )
+        cur.execute(update_sql, update_values + key_values)
+        rowcount = getattr(cur, "rowcount", 0)
+        updated = isinstance(rowcount, int) and not isinstance(rowcount, bool) and rowcount > 0
+        if not updated:
+            cur.execute(
+                insert_sql,
+                tuple(
+                    _serialize_config_value(record[column], column, config, schema)
+                    for column in columns
+                ),
+            )
+
+    def _replay_insert_rows(
+        self,
+        conn: Any,
+        cur: Any,
+        records: list[dict[str, Any]],
+        result: SyncResult,
+        base_index: int,
+        config: SQLServerDestinationConfig,
+        schema: dict[str, str] | None,
+    ) -> None:
+        """Replay an insert batch as one transaction per row after batch rollback."""
+        committed = 0
+        for index, record in enumerate(records):
+            columns = list(record)
+            statement = self._build_insert_sql(self._table_name(config), columns)
+            try:
+                values = tuple(
+                    _serialize_config_value(record[column], column, config, schema)
+                    for column in columns
+                )
+                cur.execute(statement, values)
+            except Exception as exc:
+                if self._is_delivery_unknown(exc):
+                    self._raise_delivery_unknown(conn, exc)
+                if not self._is_skippable_row_error(exc):
+                    self._raise_replay_batch_error(conn, exc, committed)
+                self._rollback_replay_row_or_raise(conn)
+                self._record_row_error(result, base_index + index, record, exc)
+                continue
+            self._commit_or_raise_delivery_unknown(conn)
+            committed += 1
+            result.success += 1
+
+    def _replay_merge_rows(
+        self,
+        conn: Any,
+        cur: Any,
+        records: list[dict[str, Any]],
+        result: SyncResult,
+        base_index: int,
+        config: SQLServerDestinationConfig,
+        schema: dict[str, str] | None,
+    ) -> None:
+        """Replay a merge batch as one transaction per row after batch rollback."""
+        assert config.upsert_key
+        committed = 0
+        for index, record in enumerate(records):
+            columns = list(record)
+            update_columns = [column for column in columns if column not in config.upsert_key]
+            update_sql = self._build_update_sql(
+                self._table_name(config), update_columns, config.upsert_key
+            )
+            insert_sql = self._build_insert_sql(self._table_name(config), columns)
+            try:
+                self._execute_merge_row(
+                    cur,
+                    record,
+                    columns,
+                    config,
+                    schema,
+                    update_sql,
+                    insert_sql,
+                    update_columns,
+                )
+            except Exception as exc:
+                if self._is_delivery_unknown(exc):
+                    self._raise_delivery_unknown(conn, exc)
+                if not self._is_skippable_row_error(exc):
+                    self._raise_replay_batch_error(conn, exc, committed)
+                self._rollback_replay_row_or_raise(conn)
+                self._record_row_error(result, base_index + index, record, exc)
+                continue
+            self._commit_or_raise_delivery_unknown(conn)
+            committed += 1
+            result.success += 1
+
+    def _write_insert_batch_skip(
+        self,
+        conn: Any,
+        cur: Any,
+        records: list[dict[str, Any]],
+        sync_options: SyncOptions,
+        result: SyncResult,
+        config: SQLServerDestinationConfig,
+        schema: dict[str, str] | None,
+    ) -> None:
+        del sync_options
+        success_before = result.success
+        failed_before = result.failed
+        row_errors_before = len(result.row_errors)
+        try:
+            for run_columns, run_records in self._contiguous_signature_runs(records):
+                statement = self._build_insert_sql(self._table_name(config), run_columns)
+                for record in run_records:
+                    values = tuple(
+                        _serialize_config_value(record[column], column, config, schema)
+                        for column in run_columns
+                    )
+                    cur.execute(statement, values)
+                    result.success += 1
+        except Exception as exc:
+            if self._is_delivery_unknown(exc):
+                self._raise_delivery_unknown(conn, exc)
+            if not self._is_skippable_row_error(exc):
+                self._raise_batch_error(conn, exc)
+            self._rollback_replay_row_or_raise(conn)
+            self._reset_batch_result(result, success_before, failed_before, row_errors_before)
+            self._replay_insert_rows(conn, cur, records, result, 0, config, schema)
+            return
+        self._commit_or_raise_delivery_unknown(conn)
+
+    def _write_merge_batch_skip(
+        self,
+        conn: Any,
+        cur: Any,
+        records: list[dict[str, Any]],
+        sync_options: SyncOptions,
+        result: SyncResult,
+        config: SQLServerDestinationConfig,
+        schema: dict[str, str] | None,
+    ) -> None:
+        del sync_options
+        assert config.upsert_key
+        success_before = result.success
+        failed_before = result.failed
+        row_errors_before = len(result.row_errors)
+        try:
+            for run_columns, run_records in self._contiguous_signature_runs(records):
+                update_columns = [
+                    column for column in run_columns if column not in config.upsert_key
+                ]
+                update_sql = self._build_update_sql(
+                    self._table_name(config), update_columns, config.upsert_key
+                )
+                insert_sql = self._build_insert_sql(self._table_name(config), run_columns)
+                for record in run_records:
+                    self._execute_merge_row(
+                        cur,
+                        record,
+                        run_columns,
+                        config,
+                        schema,
+                        update_sql,
+                        insert_sql,
+                        update_columns,
+                    )
+                    result.success += 1
+        except Exception as exc:
+            if self._is_delivery_unknown(exc):
+                self._raise_delivery_unknown(conn, exc)
+            if not self._is_skippable_row_error(exc):
+                self._raise_batch_error(conn, exc)
+            self._rollback_replay_row_or_raise(conn)
+            self._reset_batch_result(result, success_before, failed_before, row_errors_before)
+            self._replay_merge_rows(conn, cur, records, result, 0, config, schema)
+            return
+        self._commit_or_raise_delivery_unknown(conn)
+
     def _write_rows(
         self,
         conn: Any,
@@ -578,20 +944,15 @@ class SQLServerDestination(BaseSqlDestination):
         columns: list[str],
         statement: str,
         value_columns: list[str],
-        sync_options: SyncOptions,
         result: SyncResult,
         base_index: int,
         *,
         schema: dict[str, str] | None,
         config: SQLServerDestinationConfig,
         batch_records: list[dict[str, Any]],
-        on_transaction_rollback: Callable[[], None] | None = None,
     ) -> bool:
-        use_savepoint = sync_options.on_error == "skip"
         for index, record in enumerate(records):
             try:
-                if use_savepoint:
-                    cur.execute(f"SAVE TRANSACTION {_ROW_SAVEPOINT}")
                 values = tuple(
                     _serialize_config_value(record[column], column, config, schema)
                     for column in value_columns
@@ -599,19 +960,12 @@ class SQLServerDestination(BaseSqlDestination):
                 cur.execute(statement, values)
                 result.success += 1
             except Exception as exc:
-                if sync_options.on_error != "skip":
-                    self._record_row_error(result, base_index + index, record, exc)
-                    conn.rollback()
-                    if on_transaction_rollback is not None:
-                        on_transaction_rollback()
-                    self._mark_batch_aborted(result, batch_records, base_index + index)
-                    return False
+                if self._is_delivery_unknown(exc):
+                    self._raise_delivery_unknown(conn, exc)
                 self._record_row_error(result, base_index + index, record, exc)
-                if not self._recover_row_savepoint(conn, cur):
-                    if on_transaction_rollback is not None:
-                        on_transaction_rollback()
-                    self._mark_batch_aborted(result, batch_records, base_index + index)
-                    return False
+                self._rollback_replay_row_or_raise(conn)
+                self._mark_batch_aborted(result, batch_records, base_index + index)
+                return False
         return True
 
     def _write_merge_rows(
@@ -621,7 +975,6 @@ class SQLServerDestination(BaseSqlDestination):
         records: list[dict[str, Any]],
         columns: list[str],
         config: SQLServerDestinationConfig,
-        sync_options: SyncOptions,
         result: SyncResult,
         base_index: int,
         schema: dict[str, str] | None,
@@ -633,43 +986,26 @@ class SQLServerDestination(BaseSqlDestination):
             self._table_name(config), update_columns, config.upsert_key
         )
         insert_sql = self._build_insert_sql(self._table_name(config), columns)
-        use_savepoint = sync_options.on_error == "skip"
         for index, record in enumerate(records):
             try:
-                if use_savepoint:
-                    cur.execute(f"SAVE TRANSACTION {_ROW_SAVEPOINT}")
-                key_values = tuple(
-                    _serialize_config_value(record[column], column, config, schema)
-                    for column in config.upsert_key
+                self._execute_merge_row(
+                    cur,
+                    record,
+                    columns,
+                    config,
+                    schema,
+                    update_sql,
+                    insert_sql,
+                    update_columns,
                 )
-                update_values = tuple(
-                    _serialize_config_value(record[column], column, config, schema)
-                    for column in update_columns
-                )
-                cur.execute(update_sql, update_values + key_values)
-                rowcount = getattr(cur, "rowcount", 0)
-                updated = (
-                    isinstance(rowcount, int) and not isinstance(rowcount, bool) and rowcount > 0
-                )
-                if not updated:
-                    cur.execute(
-                        insert_sql,
-                        tuple(
-                            _serialize_config_value(record[column], column, config, schema)
-                            for column in columns
-                        ),
-                    )
                 result.success += 1
             except Exception as exc:
-                if sync_options.on_error != "skip":
-                    self._record_row_error(result, base_index + index, record, exc)
-                    conn.rollback()
-                    self._mark_batch_aborted(result, batch_records, base_index + index)
-                    return False
+                if self._is_delivery_unknown(exc):
+                    self._raise_delivery_unknown(conn, exc)
                 self._record_row_error(result, base_index + index, record, exc)
-                if not self._recover_row_savepoint(conn, cur):
-                    self._mark_batch_aborted(result, batch_records, base_index + index)
-                    return False
+                self._rollback_replay_row_or_raise(conn)
+                self._mark_batch_aborted(result, batch_records, base_index + index)
+                return False
         return True
 
     def _load_replace(
@@ -693,11 +1029,13 @@ class SQLServerDestination(BaseSqlDestination):
         columns: list[str],
         config: SQLServerDestinationConfig,
         sync_options: SyncOptions,
-        *,
-        on_transaction_rollback: Callable[[], None] | None = None,
     ) -> SyncResult:
         result = SyncResult()
         schema = self._resolve_schema(config)
+        if sync_options.on_error == "skip":
+            self._write_insert_batch_skip(conn, cur, records, sync_options, result, config, schema)
+            return result
+
         offset = 0
         for run_columns, run_records in self._contiguous_signature_runs(records):
             completed = self._write_rows(
@@ -707,13 +1045,11 @@ class SQLServerDestination(BaseSqlDestination):
                 run_columns,
                 self._build_insert_sql(self._table_name(config), run_columns),
                 run_columns,
-                sync_options,
                 result,
                 offset,
                 schema=schema,
                 config=config,
                 batch_records=records,
-                on_transaction_rollback=on_transaction_rollback,
             )
             if not completed:
                 return result

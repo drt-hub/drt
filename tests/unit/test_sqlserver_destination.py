@@ -13,7 +13,32 @@ from drt.config.models import SQLServerDestinationConfig, SyncConfig, SyncOption
 from drt.destinations.base import ModeCapable, QueryableDestination
 from drt.destinations.retry import DeliveryUnknownError
 from drt.destinations.sql_utils import bracket_quote_ident
-from drt.destinations.sqlserver import SQLServerDestination, _serialize_value, _split_table
+from drt.destinations.sqlserver import (
+    SQLServerBatchError,
+    SQLServerDestination,
+    _serialize_value,
+    _split_table,
+)
+
+
+class DataError(Exception):
+    """pymssql-shaped data error for classification tests."""
+
+
+class DatabaseError(Exception):
+    """pymssql-shaped SQL error for classification tests."""
+
+
+class OperationalError(Exception):
+    """pymssql-shaped connection error for classification tests."""
+
+
+class InterfaceError(Exception):
+    """pymssql-shaped broken-connection error for classification tests."""
+
+
+class MSSQLDriverException(Exception):
+    """pymssql._mssql-shaped driver error for classification tests."""
 
 
 def _config(**overrides: Any) -> SQLServerDestinationConfig:
@@ -402,7 +427,9 @@ def test_merge_accepts_exact_composite_constraint_with_schema_introspection_disa
 
 
 @patch.object(SQLServerDestination, "_connect")
-def test_skip_uses_savepoint_and_preserves_other_rows(mock_connect: MagicMock) -> None:
+def test_skip_rolls_back_batch_and_replays_each_insert_in_its_own_transaction(
+    mock_connect: MagicMock,
+) -> None:
     conn, cur = _connection()
 
     def execute(statement: str, params: Any = None) -> None:
@@ -416,17 +443,178 @@ def test_skip_uses_savepoint_and_preserves_other_rows(mock_connect: MagicMock) -
     )
     assert result.success == 1
     assert result.failed == 1
+    assert len(result.row_errors) == 1
     assert result.row_errors[0].batch_index == 1
     assert [call.args[0] for call in cur.execute.call_args_list] == [
         SQLServerDestination._generated_always_type_support_query(),
         SQLServerDestination._writable_columns_query(),
-        "SAVE TRANSACTION drt_row_sp",
         "INSERT INTO [dbo].[users] ([id]) VALUES (%s)",
-        "SAVE TRANSACTION drt_row_sp",
         "INSERT INTO [dbo].[users] ([id]) VALUES (%s)",
-        "ROLLBACK TRANSACTION drt_row_sp",
+        "INSERT INTO [dbo].[users] ([id]) VALUES (%s)",
+        "INSERT INTO [dbo].[users] ([id]) VALUES (%s)",
     ]
+    assert conn.rollback.call_count == 2
     conn.commit.assert_called_once()
+
+
+@pytest.mark.parametrize("error_number", [245, 8115, 8152, 2628, 515, 547, 2601, 2627])
+@patch.object(SQLServerDestination, "_connect")
+def test_skip_records_only_explicit_row_error_numbers(
+    mock_connect: MagicMock, error_number: int
+) -> None:
+    conn, cur = _connection()
+
+    def execute(statement: str, params: Any = None) -> None:
+        if statement.startswith("INSERT") and params == (2,):
+            raise DataError(error_number, "row data rejected")
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+
+    result = SQLServerDestination().load(
+        [{"id": 1}, {"id": 2}], _config(mode="insert"), SyncOptions(on_error="skip")
+    )
+
+    assert (result.success, result.failed, len(result.row_errors)) == (1, 1, 1)
+    assert result.row_errors[0].batch_index == 1
+    assert conn.commit.call_count == 1
+    assert conn.rollback.call_count == 2
+
+
+@pytest.mark.parametrize("error_number", [1205, 208, 207, 229, 230, 102, 156, 999])
+@patch.object(SQLServerDestination, "_connect")
+def test_unknown_sql_errors_abort_without_replaying_rows(
+    mock_connect: MagicMock, error_number: int
+) -> None:
+    conn, cur = _connection()
+
+    def execute(statement: str, params: Any = None) -> None:
+        if statement.startswith("INSERT"):
+            raise DatabaseError(error_number, "database detail must not be copied to rows")
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+
+    with pytest.raises(SQLServerBatchError, match="no individual row was attributed"):
+        SQLServerDestination().load(
+            [{"id": 1}, {"id": 2}, {"id": 3}],
+            _config(mode="insert"),
+            SyncOptions(on_error="skip"),
+        )
+
+    assert cur.execute.call_count == 3  # metadata + one failed write; no row replay
+    assert conn.commit.call_count == 0
+    assert conn.rollback.call_count == 1
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_unknown_sql_error_during_replay_stops_without_row_attribution(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    attempts_for_bad_row = 0
+
+    def execute(statement: str, params: Any = None) -> None:
+        nonlocal attempts_for_bad_row
+        if statement.startswith("INSERT") and params == (2,):
+            attempts_for_bad_row += 1
+            if attempts_for_bad_row == 1:
+                raise DataError(245, "conversion failed")
+            raise DatabaseError(208, "invalid object name must not become a row error")
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+
+    with pytest.raises(DeliveryUnknownError):  # a prefix is already durable
+        SQLServerDestination().load(
+            [{"id": 1}, {"id": 2}, {"id": 3}],
+            _config(mode="insert"),
+            SyncOptions(on_error="skip"),
+        )
+
+    assert attempts_for_bad_row == 2
+    assert cur.execute.call_args_list[-1].args[1] == (2,)
+    assert conn.commit.call_count == 1  # row 1 committed before row 2 stopped replay
+    assert conn.rollback.call_count == 2
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_merge_unknown_sql_error_during_replay_stops_without_row_attribution(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.rowcount = 0
+    attempts_for_bad_row = 0
+
+    def execute(statement: str, params: Any = None) -> None:
+        nonlocal attempts_for_bad_row
+        if statement.startswith("UPDATE"):
+            cur.rowcount = 0
+        elif statement.startswith("INSERT") and params == (2, "bad"):
+            attempts_for_bad_row += 1
+            if attempts_for_bad_row == 1:
+                raise DataError(245, "conversion failed")
+            raise DatabaseError(208, "invalid object name must not become a row error")
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+
+    with pytest.raises(DeliveryUnknownError):  # a prefix is already durable
+        SQLServerDestination().load(
+            [{"id": 1, "name": "ok"}, {"id": 2, "name": "bad"}, {"id": 3, "name": "later"}],
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(on_error="skip"),
+        )
+
+    assert attempts_for_bad_row == 2
+    assert conn.commit.call_count == 1
+    assert conn.rollback.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("error_type", "error_argument"),
+    [
+        (OperationalError, 20003),
+        (OperationalError, 20006),
+        (OperationalError, 20047),
+        (InterfaceError, 20047),
+        (MSSQLDriverException, 20006),
+        (InterfaceError, "08S01"),
+        (TimeoutError, "timed out"),
+        (Exception, 20003),
+    ],
+)
+@patch.object(SQLServerDestination, "_connect")
+def test_replay_transport_failures_are_delivery_unknown_and_stop(
+    mock_connect: MagicMock,
+    error_type: type[Exception],
+    error_argument: int | str,
+) -> None:
+    conn, cur = _connection()
+    attempts = 0
+
+    def execute(statement: str, params: Any = None) -> None:
+        nonlocal attempts
+        if not statement.startswith("INSERT"):
+            return
+        attempts += 1
+        if attempts == 1:
+            raise DataError(245, "conversion failed")
+        raise error_type(error_argument, "write or connection failure")
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+
+    with pytest.raises(DeliveryUnknownError) as exc_info:
+        SQLServerDestination().load(
+            [{"id": 1}, {"id": 2}], _config(mode="insert"), SyncOptions(on_error="skip")
+        )
+
+    assert isinstance(exc_info.value.cause, error_type)
+    assert attempts == 2
+    assert conn.commit.call_count == 0
+    assert conn.close.called
+    assert conn.rollback.call_count == 2
 
 
 @patch.object(SQLServerDestination, "_connect")
@@ -763,18 +951,21 @@ def test_merge_on_error_skip_recovers_and_commits(mock_connect: MagicMock) -> No
         SQLServerDestination._merge_constraint_query(),
         "SELECT column_name, COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS "
         "WHERE table_schema = %s AND table_name = %s AND column_name IN (%s)",
-        "SAVE TRANSACTION drt_row_sp",
         "UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK) SET [name] = %s WHERE [id] = %s",
         "INSERT INTO [dbo].[users] ([id], [name]) VALUES (%s, %s)",
-        "SAVE TRANSACTION drt_row_sp",
         "UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK) SET [name] = %s WHERE [id] = %s",
         "INSERT INTO [dbo].[users] ([id], [name]) VALUES (%s, %s)",
-        "ROLLBACK TRANSACTION drt_row_sp",
+        "UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK) SET [name] = %s WHERE [id] = %s",
+        "INSERT INTO [dbo].[users] ([id], [name]) VALUES (%s, %s)",
+        "UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK) SET [name] = %s WHERE [id] = %s",
+        "INSERT INTO [dbo].[users] ([id], [name]) VALUES (%s, %s)",
     ]
+    assert conn.rollback.call_count == 2
+    assert conn.commit.call_count == 1
 
 
 @patch.object(SQLServerDestination, "_connect")
-def test_merge_skip_savepoint_precedes_key_serialization_and_preserves_prior_row(
+def test_merge_skip_replays_key_serialization_failures_row_by_row(
     mock_connect: MagicMock,
 ) -> None:
     conn, cur = _connection()
@@ -784,19 +975,17 @@ def test_merge_skip_savepoint_precedes_key_serialization_and_preserves_prior_row
         [("id", None)],
     ]
     persisted: list[int] = []
-    savepoint_state: list[int] = []
+    committed: list[list[int]] = []
 
     def execute(statement: str, params: Any = None) -> None:
-        if statement.startswith("SAVE TRANSACTION"):
-            savepoint_state[:] = persisted
-        elif statement.startswith("UPDATE"):
+        if statement.startswith("UPDATE"):
             assert params is not None
             persisted.append(params[-1])
             cur.rowcount = 1
-        elif statement.startswith("ROLLBACK TRANSACTION"):
-            persisted[:] = savepoint_state
 
     cur.execute.side_effect = execute
+    conn.rollback.side_effect = persisted.clear
+    conn.commit.side_effect = lambda: committed.append(persisted.copy())
     mock_connect.return_value = conn
 
     def serialize(value: Any, column: str, config: Any, schema: Any) -> Any:
@@ -814,8 +1003,8 @@ def test_merge_skip_savepoint_precedes_key_serialization_and_preserves_prior_row
 
     assert result.success == 1
     assert result.failed == 1
-    assert persisted == [1]
-    conn.commit.assert_called_once()
+    assert committed == [[1]]
+    assert conn.rollback.call_count == 2
 
 
 @patch.object(SQLServerDestination, "_connect")
@@ -863,45 +1052,211 @@ def test_merge_on_error_fail_rolls_back_and_aborts(mock_connect: MagicMock) -> N
 
 
 @patch.object(SQLServerDestination, "_connect")
-def test_merge_skip_savepoint_recovery_failure_aborts(mock_connect: MagicMock) -> None:
+def test_merge_skip_replay_rollback_failure_is_delivery_unknown(mock_connect: MagicMock) -> None:
     conn, cur = _connection()
 
     def execute(statement: str, params: Any = None) -> None:
         if statement.startswith("UPDATE"):
-            raise RuntimeError("deadlock")
-        if statement.startswith("ROLLBACK TRANSACTION"):
-            raise RuntimeError("savepoint unavailable")
+            raise RuntimeError("bad row")
 
     cur.execute.side_effect = execute
+    conn.rollback.side_effect = [None, RuntimeError("rollback failed")]
     mock_connect.return_value = conn
-    result = SQLServerDestination().load(
-        [{"id": 1, "name": "bad"}],
-        _config(mode="merge", upsert_key=["id"]),
-        SyncOptions(on_error="skip"),
-    )
-    assert result.success == 0
-    assert result.failed == 1
-    conn.rollback.assert_called_once()
+    with pytest.raises(DeliveryUnknownError) as exc_info:
+        SQLServerDestination().load(
+            [{"id": 1, "name": "bad"}],
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(on_error="skip"),
+        )
+    assert str(exc_info.value.cause) == "rollback failed"
+    assert conn.close.called
+    assert conn.commit.call_count == 0
 
 
 @patch.object(SQLServerDestination, "_connect")
-def test_skip_savepoint_recovery_failure_aborts_the_whole_batch(mock_connect: MagicMock) -> None:
+def test_skip_replay_lost_connection_is_delivery_unknown(mock_connect: MagicMock) -> None:
     conn, cur = _connection()
 
+    calls = 0
+
     def execute(statement: str, params: Any = None) -> None:
+        nonlocal calls
         if statement.startswith("INSERT"):
-            raise RuntimeError("bad row")
-        if statement.startswith("ROLLBACK TRANSACTION"):
-            raise RuntimeError("transaction gone")
+            calls += 1
+            if calls == 1:
+                raise RuntimeError("bad row")
+            raise ConnectionError("connection reset")
 
     cur.execute.side_effect = execute
     mock_connect.return_value = conn
-    result = SQLServerDestination().load(
-        [{"id": 1}, {"id": 2}], _config(), SyncOptions(on_error="skip")
-    )
-    assert result.success == 0
-    assert result.failed == 2
+    with pytest.raises(DeliveryUnknownError) as exc_info:
+        SQLServerDestination().load([{"id": 1}], _config(), SyncOptions(on_error="skip"))
+    assert str(exc_info.value.cause) == "connection reset"
+    assert conn.close.called
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_skip_replay_commit_failure_is_delivery_unknown(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+
+    def execute(statement: str, params: Any = None) -> None:
+        if statement.startswith("INSERT") and params == (2,):
+            raise RuntimeError("bad row")
+
+    cur.execute.side_effect = execute
+    conn.commit.side_effect = RuntimeError("commit failed")
+    mock_connect.return_value = conn
+    with pytest.raises(DeliveryUnknownError) as exc_info:
+        SQLServerDestination().load(
+            [{"id": 1}, {"id": 2}, {"id": 3}], _config(), SyncOptions(on_error="skip")
+        )
+    assert str(exc_info.value.cause) == "commit failed"
+    assert conn.close.called
+    assert [call.args[1] for call in cur.execute.call_args_list[2:]] == [(1,), (2,), (1,)]
+    assert conn.rollback.call_count == 2
+
+
+def test_reset_connection_swallows_rollback_and_close_failures() -> None:
+    conn = MagicMock()
+    conn.rollback.side_effect = RuntimeError("rollback cleanup failed")
+    conn.close.side_effect = RuntimeError("close cleanup failed")
+
+    SQLServerDestination._reset_connection(conn)
+
     conn.rollback.assert_called_once()
+    assert conn.close.called
+
+
+def test_delivery_unknown_swallows_rollback_cleanup_failure() -> None:
+    conn = MagicMock()
+    conn.rollback.side_effect = RuntimeError("rollback cleanup failed")
+    cause = RuntimeError("commit failed")
+
+    with pytest.raises(DeliveryUnknownError) as exc_info:
+        SQLServerDestination._raise_delivery_unknown(conn, cause)
+
+    assert exc_info.value.cause is cause
+    conn.rollback.assert_called_once()
+    assert conn.close.called
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_insert_batch_rollback_failure_is_delivery_unknown(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+
+    def execute(statement: str, params: Any = None) -> None:
+        del params
+        if statement.startswith("INSERT"):
+            raise RuntimeError("bad row")
+
+    cur.execute.side_effect = execute
+    conn.rollback.side_effect = RuntimeError("rollback failed")
+    mock_connect.return_value = conn
+
+    with pytest.raises(DeliveryUnknownError) as exc_info:
+        SQLServerDestination().load([{"id": 1}], _config(), SyncOptions(on_error="skip"))
+
+    assert str(exc_info.value.cause) == "rollback failed"
+    assert [call.args[0] for call in cur.execute.call_args_list[2:]] == [
+        "INSERT INTO [dbo].[users] ([id]) VALUES (%s)"
+    ]
+    assert conn.close.called
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_merge_batch_rollback_failure_is_delivery_unknown(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+
+    def execute(statement: str, params: Any = None) -> None:
+        del params
+        if statement.startswith("UPDATE"):
+            raise RuntimeError("bad row")
+
+    cur.execute.side_effect = execute
+    conn.rollback.side_effect = RuntimeError("rollback failed")
+    mock_connect.return_value = conn
+
+    with pytest.raises(DeliveryUnknownError) as exc_info:
+        SQLServerDestination().load(
+            [{"id": 1, "name": "bad"}],
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(on_error="skip"),
+        )
+
+    assert str(exc_info.value.cause) == "rollback failed"
+    assert cur.execute.call_args_list[-1].args[0].startswith("UPDATE")
+    assert conn.close.called
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_merge_replay_connection_loss_is_delivery_unknown_and_stops(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    update_calls = 0
+
+    class InterfaceError(Exception):
+        pass
+
+    def execute(statement: str, params: Any = None) -> None:
+        nonlocal update_calls
+        if not statement.startswith("UPDATE"):
+            return
+        assert params is not None
+        update_calls += 1
+        if params[-1] == 2:
+            if update_calls == 2:
+                raise RuntimeError("bad row")
+            raise InterfaceError("driver connection lost")
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+
+    with pytest.raises(DeliveryUnknownError) as exc_info:
+        SQLServerDestination().load(
+            [{"id": 1, "name": "ok"}, {"id": 2, "name": "bad"}],
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(on_error="skip"),
+        )
+
+    assert str(exc_info.value.cause) == "driver connection lost"
+    assert update_calls == 4
+    assert conn.commit.call_count == 1
+    assert conn.rollback.call_count == 2
+    assert conn.close.called
+
+
+def test_skip_empty_insert_batch_commits_without_statements() -> None:
+    destination = SQLServerDestination()
+    conn, cur = _connection()
+
+    result = destination._load_insert_records(
+        conn, cur, [], [], _config(), SyncOptions(on_error="skip")
+    )
+
+    assert (result.success, result.failed, len(result.row_errors)) == (0, 0, 0)
+    cur.execute.assert_not_called()
+    conn.commit.assert_called_once()
+
+
+def test_skip_empty_merge_batch_commits_without_statements() -> None:
+    destination = SQLServerDestination()
+    conn, cur = _connection()
+
+    result = destination._load_upsert(
+        conn,
+        cur,
+        [],
+        [],
+        _config(mode="merge", upsert_key=["id"]),
+        SyncOptions(on_error="skip"),
+    )
+
+    assert (result.success, result.failed, len(result.row_errors)) == (0, 0, 0)
+    assert not any(
+        call.args[0].startswith(("INSERT", "UPDATE")) for call in cur.execute.call_args_list
+    )
+    conn.commit.assert_called_once()
 
 
 def test_unsupported_replace_and_swap_paths() -> None:
@@ -1010,4 +1365,90 @@ def test_mirror_destination_finalize_uses_delete_sql_and_commits() -> None:
     with pytest.raises(ValueError, match="bounded mirror finalization staging"):
         destination._finalize_mirror(
             _config(mode="merge", upsert_key=["id"]), SyncOptions(mode="mirror")
+        )
+
+
+class _FakeDriverError(Exception):
+    """Stands in for pymssql errors, which carry a numeric code in args[0]."""
+
+
+class OperationalError(_FakeDriverError):
+    pass
+
+
+@pytest.mark.parametrize("number", [245, 515, 547, 2601, 2627, 2628, 8115, 8152])
+def test_row_level_server_errors_are_not_delivery_unknown_even_as_operational_error(
+    number: int,
+) -> None:
+    from drt.destinations.sqlserver import SQLServerDestination
+
+    exc = OperationalError(number, b"Conversion failed ... socket")
+    assert SQLServerDestination._is_delivery_unknown(exc) is False
+
+
+@pytest.mark.parametrize("number", [20003, 20006, 20047, 20999])
+def test_dblib_client_errors_are_delivery_unknown(number: int) -> None:
+    from drt.destinations.sqlserver import SQLServerDestination
+
+    assert SQLServerDestination._is_delivery_unknown(OperationalError(number, b"x")) is True
+
+
+def test_operational_error_without_a_number_stays_delivery_unknown() -> None:
+    from drt.destinations.sqlserver import SQLServerDestination
+
+    assert SQLServerDestination._is_delivery_unknown(OperationalError("boom")) is True
+
+
+def test_nested_pymssql_error_tuple_is_classified_by_number() -> None:
+    from drt.destinations.sqlserver import SQLServerDestination
+
+    assert SQLServerDestination._is_delivery_unknown(OperationalError((245, b"x"))) is False
+    assert SQLServerDestination._is_delivery_unknown(OperationalError((20003, b"x"))) is True
+
+
+def test_non_row_error_after_a_committed_replay_row_is_delivery_unknown() -> None:
+    from drt.destinations.sqlserver import SQLServerBatchError, SQLServerDestination
+
+    conn = MagicMock()
+    with pytest.raises(DeliveryUnknownError):
+        SQLServerDestination._raise_replay_batch_error(conn, RuntimeError("boom"), 1)
+    with pytest.raises(SQLServerBatchError):
+        SQLServerDestination._raise_replay_batch_error(conn, RuntimeError("boom"), 0)
+
+
+@pytest.mark.parametrize("mode", ["insert", "merge"])
+@patch.object(SQLServerDestination, "_connect")
+def test_fail_mode_transport_error_is_delivery_unknown_not_a_row_error(
+    mock_connect: MagicMock, mode: str
+) -> None:
+    conn, cur = _connection()
+    cur.rowcount = 0
+    cur.execute.side_effect = lambda statement, params=None: (
+        (_ for _ in ()).throw(OperationalError(20006, b"write to the server failed"))
+        if statement.startswith(("INSERT", "UPDATE"))
+        else None
+    )
+    mock_connect.return_value = conn
+    kwargs = {"upsert_key": ["id"]} if mode == "merge" else {}
+
+    with pytest.raises(DeliveryUnknownError):
+        SQLServerDestination().load(
+            [{"id": 1}], _config(mode=mode, **kwargs), SyncOptions(on_error="fail")
+        )
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_fail_mode_rollback_failure_is_delivery_unknown(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    cur.execute.side_effect = lambda statement, params=None: (
+        (_ for _ in ()).throw(DataError(245, "conversion failed"))
+        if statement.startswith("INSERT")
+        else None
+    )
+    conn.rollback.side_effect = OperationalError(20006, b"dead")
+    mock_connect.return_value = conn
+
+    with pytest.raises(DeliveryUnknownError):
+        SQLServerDestination().load(
+            [{"id": 1}], _config(mode="insert"), SyncOptions(on_error="fail")
         )
