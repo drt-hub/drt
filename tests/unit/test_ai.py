@@ -1198,6 +1198,23 @@ def test_anthropic_adapter_contract_and_client_factory() -> None:
     assert isinstance(get_ai_client(config), AnthropicAdapter)
 
 
+def test_ai_factory_builds_the_claude_code_adapter() -> None:
+    from drt.ai.providers.claude_code import ClaudeCodeAdapter
+    from drt.config.ai import AiConfig
+
+    config = AiConfig.model_validate(
+        {
+            "provider": "claude_code",
+            "enabled": True,
+            "acknowledge_experimental": True,
+            "binary": "claude",
+            "prompt": "x",
+            "output_schema": {"type": "object"},
+        }
+    )
+    assert isinstance(get_ai_client(config), ClaudeCodeAdapter)
+
+
 def test_anthropic_adapter_uses_structured_output_and_stable_prefix_cache() -> None:
     sync = _sync(**_ai(prompt_cache=True, max_output_tokens=23))
     config = sync.sync.ai
@@ -1325,6 +1342,31 @@ def test_anthropic_adapter_treats_only_proven_connect_failures_as_pre_send() -> 
         .kind
         == "delivery_unknown"
     )
+
+
+def test_anthropic_pre_send_marker_and_token_counting_provider_error() -> None:
+    from drt.ai.providers.anthropic import _pre_send_connection_failure
+
+    marked = RuntimeError("not sent")
+    marked.request_sent = False  # type: ignore[attr-defined]
+    assert _pre_send_connection_failure(marked) is True
+
+    class _Messages:
+        def count_tokens(self, **kwargs: Any) -> Any:
+            del kwargs
+            raise AiProviderError("already classified", request_sent=True)
+
+    adapter = AnthropicAdapter(client=SimpleNamespace(messages=_Messages()))
+    with pytest.raises(AiProviderError, match="already classified"):
+        adapter.estimate_tokens(AiRequest("model", "prompt", {}))
+
+
+def test_anthropic_render_request_rejects_missing_model() -> None:
+    from drt.config.ai import AiConfig
+
+    config = AiConfig.model_construct(model=None)
+    with pytest.raises(ValueError, match="sync.ai.model is required"):
+        AnthropicAdapter().render_request(config, "prompt")
 
 
 def test_anthropic_error_scrubber_removes_literal_and_common_key_forms() -> None:

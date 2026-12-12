@@ -97,8 +97,9 @@ The adapter follows Anthropic's [structured outputs](https://platform.claude.com
 The `claude_code` provider is an explicit, experimental opt-in. It runs the
 unmodified `claude` executable installed and signed in by the user, once per
 row, in an empty temporary working directory. It invokes `-p` with structured
-JSON output and passes the strongest subscription-compatible isolation flags
-currently documented by Claude Code: `--restricted`, `--tools ""`,
+JSON output and passes the documented print-mode session boundary
+`--no-session-persistence`, plus the strongest subscription-compatible
+isolation flags currently documented by Claude Code: `--restricted`, `--tools ""`,
 `--disallowedTools "mcp__*"`, `--disable-slash-commands`,
 `--strict-mcp-config`, `--settings '{}'`, and `--mcp-config '{}'`. It also
 passes `--setting-sources ""`; the CLI reference documents the accepted
@@ -108,12 +109,15 @@ serialized to one child process at a time.
 
 `--bare` is intentionally not used: Claude Code's headless documentation says
 that bare mode does not use a claude.ai subscription login. The provider checks
-`claude --version` and refuses binaries older than v2.1.259, the minimum version
-explicitly documented for `--permission-prompts none`; the individual
+`claude --version` and then performs a no-op print-mode flag probe for
+`--no-session-persistence` before the first model request. It refuses binaries
+older than v2.1.259, the minimum version explicitly documented for
+`--permission-prompts none`, and refuses a binary that rejects the session
+flag. Both paths fail with `claude binary too old: upgrade` rather than
+weakening the flags or treating the binary as delivery-unknown. The individual
 introduction versions of the other isolation flags are not published in the
-CLI reference. If a binary still reports an unknown option/usage error, drt
-fails with `Claude Code binary too old: upgrade` rather than weakening the
-flags or treating it as delivery-unknown.
+CLI reference, so they remain covered by the real invocation's fail-closed
+unknown-option handling.
 
 The documented guarantees are narrower than a sandbox: `--restricted` loads
 managed settings and command-line settings, and the CLI reference does not
@@ -133,14 +137,23 @@ The official documentation relied on here is quoted and linked for auditability:
 > “Skip the MCP servers configured in places such as `.mcp.json`,
 > `~/.claude.json`, or a plugin.”
 >
+> “Disable session persistence so sessions are not saved to disk and cannot be
+> resumed.”
+>
+> “The `CLAUDE_CODE_SKIP_PROMPT_HISTORY` environment variable does the same in
+> any mode.”
+>
 > “In this mode, Claude Code doesn’t use your claude.ai login” (about
 > `--bare`).
 
 Sources: [headless mode](https://code.claude.com/docs/en/headless) and the
 [CLI reference](https://code.claude.com/docs/en/cli-reference). These links
 are authoritative for the quoted behavior. The empty `--setting-sources`
-behavior and the exact unknown-option exit code are unverified because those
-details are not stated in the referenced pages.
+behavior, the no-op probe invocation, and the exact unknown-option exit code are
+unverified because those details are not stated in the referenced pages. Those
+pages also list no documented telemetry-disable environment variable, so drt
+does not claim to disable telemetry. The child explicitly sets
+`CLAUDE_CODE_SKIP_PROMPT_HISTORY=1`; it is not inherited from the parent.
 
 ```yaml
 sync:

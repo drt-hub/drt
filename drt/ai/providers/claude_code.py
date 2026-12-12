@@ -40,6 +40,8 @@ MAX_STDOUT_BYTES = 8 * 1024 * 1024
 MAX_STDERR_BYTES = 64 * 1024
 DEFAULT_TIMEOUT_SECONDS = 120.0
 CLAUDE_CODE_DISABLE_ENV = "DRT_DISABLE_CLAUDE_CODE_PROVIDER"
+CLAUDE_CODE_SKIP_PROMPT_HISTORY_ENV = "CLAUDE_CODE_SKIP_PROMPT_HISTORY"
+NO_SESSION_PERSISTENCE_FLAG = "--no-session-persistence"
 MIN_CLAUDE_CODE_VERSION = (2, 1, 259)
 MIN_CLAUDE_CODE_VERSION_TEXT = ".".join(str(part) for part in MIN_CLAUDE_CODE_VERSION)
 CLAUDE_CODE_STARTUP_WARNING = (
@@ -328,8 +330,27 @@ class ClaudeCodeAdapter(AiClient):
                 )
             if version < MIN_CLAUDE_CODE_VERSION:
                 raise RuntimeError(
-                    "Claude Code binary too old: upgrade to Claude Code "
-                    f"v{MIN_CLAUDE_CODE_VERSION_TEXT} or later for the required isolation flags."
+                    "claude binary too old: upgrade; Claude Code "
+                    f"v{MIN_CLAUDE_CODE_VERSION_TEXT} or later is required for the "
+                    "documented isolation flags."
+                )
+            try:
+                flag_probe = subprocess.run(
+                    [binary, "-p", NO_SESSION_PERSISTENCE_FLAG, "--help"],
+                    stdin=subprocess.DEVNULL,
+                    capture_output=True,
+                    check=False,
+                    timeout=5,
+                )
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise RuntimeError(
+                    "Unable to verify Claude Code session-persistence flags; refusing to "
+                    "run the claude_code provider."
+                ) from exc
+            if flag_probe.returncode != 0 or _unknown_option(flag_probe.stdout + flag_probe.stderr):
+                raise RuntimeError(
+                    "claude binary too old: upgrade; it does not support "
+                    f"{NO_SESSION_PERSISTENCE_FLAG}."
                 )
             self._verified_binaries.add(binary)
 
@@ -346,6 +367,7 @@ class ClaudeCodeAdapter(AiClient):
         argv = [
             binary,
             "-p",
+            NO_SESSION_PERSISTENCE_FLAG,
             "--output-format",
             "json",
             "--json-schema",
@@ -395,20 +417,30 @@ class ClaudeCodeAdapter(AiClient):
                 "AI provider 'claude_code' is disabled by DRT_DISABLE_CLAUDE_CODE_PROVIDER."
             )
 
+        binary = request.provider_options.get("binary")
+        if not isinstance(binary, str) or not binary:
+            raise RuntimeError("sync.ai.binary is required for provider 'claude_code'.")
+        self._ensure_binary_version(binary)
+
         process: subprocess.Popen[bytes] | None = None
         try:
             with _CLAUDE_CODE_PROCESS_LIMIT:
                 with tempfile.TemporaryDirectory(prefix="drt-claude-code-") as workdir:
                     try:
+                        child_env = _child_environment(
+                            request.provider_options.get("env_passthrough", [])
+                        )
+                        # The CLI documents this variable as equivalent to
+                        # --no-session-persistence.  Set it explicitly so a
+                        # parent value cannot weaken the child boundary.
+                        child_env[CLAUDE_CODE_SKIP_PROMPT_HISTORY_ENV] = "1"
                         process = subprocess.Popen(
                             argv,
                             stdin=subprocess.PIPE,
                             stdout=subprocess.PIPE,
                             stderr=subprocess.PIPE,
                             cwd=Path(workdir),
-                            env=_child_environment(
-                                request.provider_options.get("env_passthrough", [])
-                            ),
+                            env=child_env,
                             start_new_session=True,
                         )
                     except OSError:
@@ -438,8 +470,7 @@ class ClaudeCodeAdapter(AiClient):
         if process.returncode != 0:
             if process.returncode == 2 or _unknown_option(child_output.stderr):
                 raise AiProviderError(
-                    "Claude Code binary too old: upgrade to a version supporting the "
-                    "required isolation flags.",
+                    "claude binary too old: upgrade; it rejected the required isolation flags.",
                     request_sent=False,
                     status_code=400,
                 )
