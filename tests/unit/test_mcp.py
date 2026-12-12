@@ -1212,7 +1212,7 @@ async def test_run_sync_guard_refusal_is_structured(project_dir: Path, monkeypat
 
     result = await call(create_server(project_dir), "drt_run_sync", sync_name="notify")
 
-    assert result["failed"] == 1
+    assert result["failed"] == 0
     assert result["guards"]["forced"] is False
     assert result["guards"]["tripped"][0]["guard"] == "max_deletes"
 

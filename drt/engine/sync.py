@@ -226,7 +226,13 @@ def _attach_sync_failure_metadata(exc: BaseException, result: SyncResult) -> Non
         "rows_synced": result.success,
         "rows_failed": result.failed,
         "rows_skipped": result.skipped,
-        "delivery_unknown_count": delivery_unknown_count(result, failure=exc),
+        # Keep the returned-batch count separate from the raised batch's
+        # unaccounted remainder. The MCP response derives both counts from one
+        # progress summary so mixed row and batch failures cannot be collapsed
+        # by ``max(rows_failed, delivery_unknown_count)``.
+        "delivery_unknown_count": delivery_unknown_count(result),
+        "batch_failure": True,
+        "delivery_unknown_batch": is_delivery_unknown_message(str(exc)),
     }
     try:
         setattr(exc, "_drt_sync_failure", metadata)

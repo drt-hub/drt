@@ -48,8 +48,16 @@ def _progress_summary(
     rows_failed: int,
     rows_skipped: int,
     run_failed: bool,
+    delivery_unknown_count: int = 0,
+    batch_failure: bool = False,
+    delivery_unknown_batch: bool = False,
 ) -> dict[str, Any]:
     """Build status and all progress counts from one set of counters."""
+    unaccounted_rows = (
+        max(rows_extracted - rows_synced - rows_failed - rows_skipped, 0) if batch_failure else 0
+    )
+    rows_failed += unaccounted_rows
+    delivery_unknown_rows = unaccounted_rows if delivery_unknown_batch else 0
     status = (
         "failed"
         if rows_failed > 0 and rows_synced == 0
@@ -67,6 +75,7 @@ def _progress_summary(
         "rows_synced": rows_synced,
         "rows_failed": rows_failed,
         "rows_skipped": rows_skipped,
+        "delivery_unknown_count": delivery_unknown_count + delivery_unknown_rows,
     }
 
 
@@ -286,25 +295,21 @@ def run_sync(
         ):
             raise
         progress = progress_metadata or backfill_metadata or {}
-        delivery_unknown = int(progress.get("delivery_unknown_count", 0))
-        rows_failed = int(progress.get("rows_failed", 0))
-        if delivery_unknown:
-            rows_failed = max(rows_failed, delivery_unknown)
-        else:
-            rows_failed = max(rows_failed, 1)
         failure_response: dict[str, Any] = {
             "sync_name": sync_name,
             "dry_run": dry_run,
             "retry_creates": bool(getattr(sync.destination, "retry_creates", False)),
-            "delivery_unknown_count": delivery_unknown,
         }
         failure_response.update(
             _progress_summary(
                 rows_extracted=int(progress.get("rows_extracted", 0)),
                 rows_synced=int(progress.get("rows_synced", 0)),
-                rows_failed=rows_failed,
+                rows_failed=int(progress.get("rows_failed", 0)),
                 rows_skipped=int(progress.get("rows_skipped", 0)),
                 run_failed=True,
+                delivery_unknown_count=int(progress.get("delivery_unknown_count", 0)),
+                batch_failure=bool(progress.get("batch_failure", False)),
+                delivery_unknown_batch=bool(progress.get("delivery_unknown_batch", False)),
             )
         )
         failure_response.update(error_summary(exc))
@@ -324,7 +329,6 @@ def run_sync(
         "rows_skipped_no_match": result.skipped_no_match,
         "row_errors": row_error_details[:100],
         "row_errors_truncated": len(result.row_errors) > 100,
-        "delivery_unknown_count": delivery_unknown_count(result),
         "retry_creates": bool(getattr(sync.destination, "retry_creates", False)),
     }
     response.update(
@@ -334,6 +338,7 @@ def run_sync(
             rows_failed=result.failed,
             rows_skipped=result.skipped,
             run_failed=False,
+            delivery_unknown_count=delivery_unknown_count(result),
         )
     )
     response.update(_error_summary(result.row_errors, sync_error_count=len(result.errors)))

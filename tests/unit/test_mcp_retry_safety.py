@@ -16,6 +16,25 @@ from drt.mcp.tools.retry import retry
 from drt.mcp.tools.run_sync import _progress_summary, run_sync
 
 
+def _run_mcp_sync(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+    engine_run: Any,
+) -> dict[str, Any]:
+    (tmp_path / "drt_project.yml").write_text("name: test\nprofile: default\n")
+    syncs = tmp_path / "syncs"
+    syncs.mkdir()
+    (syncs / "notify.yml").write_text(
+        "name: notify\nmodel: SELECT 1\n"
+        "destination:\n  type: rest_api\n  url: https://example.com/hook\n"
+    )
+    monkeypatch.setattr("drt.engine.sync.run_sync", engine_run)
+    monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: object())
+    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: object())
+    monkeypatch.setattr("drt.config.credentials.load_profile", lambda _name: object())
+    return run_sync(McpContext(tmp_path), "notify")
+
+
 @pytest.mark.parametrize(
     "message",
     ["Delivery is unknown", "delivery-unknown", "DELIVERY UNKNOWN"],
@@ -122,6 +141,119 @@ def test_run_sync_output_keeps_counts_and_drops_row_runtime_text(
     assert secret not in str(result)
     assert "errors" not in result
     assert "record_preview" not in str(result)
+
+
+def test_run_sync_counts_row_errors_without_ambiguous_batch(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    result = _run_mcp_sync(
+        tmp_path,
+        monkeypatch,
+        lambda *_args, **_kwargs: SyncResult(
+            rows_extracted=4,
+            success=2,
+            failed=2,
+            row_errors=[
+                RowError(
+                    batch_index=0,
+                    record_preview="row",
+                    error_message="delivery is unknown",
+                    http_status=502,
+                ),
+                RowError(
+                    batch_index=1,
+                    record_preview="row",
+                    error_message="validation failed",
+                    http_status=400,
+                ),
+            ],
+        ),
+    )
+
+    assert result["status"] == "partial"
+    assert result["rows_failed"] == 2
+    assert result["delivery_unknown_count"] == 1
+    assert (
+        result["rows_synced"] + result["rows_failed"] + result["rows_skipped"]
+        <= result["rows_extracted"]
+    )
+
+
+def test_run_sync_counts_only_a_raised_ambiguous_batch(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_with_unknown_delivery(*_args: Any, **_kwargs: Any) -> None:
+        from drt.engine.sync import _attach_sync_failure_metadata
+
+        error = RuntimeError("batch delivery is unknown")
+        _attach_sync_failure_metadata(error, SyncResult(rows_extracted=5, success=2))
+        raise error
+
+    result = _run_mcp_sync(tmp_path, monkeypatch, fail_with_unknown_delivery)
+
+    assert result["status"] == "partial"
+    assert result["rows_failed"] == 3
+    assert result["delivery_unknown_count"] == 3
+    assert (
+        result["rows_synced"] + result["rows_failed"] + result["rows_skipped"]
+        <= result["rows_extracted"]
+    )
+
+
+def test_run_sync_adds_ambiguous_batch_to_existing_row_errors(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_with_mixed_errors(*_args: Any, **_kwargs: Any) -> None:
+        from drt.engine.sync import _attach_sync_failure_metadata
+
+        error = RuntimeError("batch delivery is unknown")
+        _attach_sync_failure_metadata(
+            error,
+            SyncResult(
+                rows_extracted=7,
+                success=2,
+                failed=1,
+                row_errors=[
+                    RowError(
+                        batch_index=0,
+                        record_preview="row",
+                        error_message="delivery is unknown",
+                        http_status=502,
+                    )
+                ],
+            ),
+        )
+        raise error
+
+    result = _run_mcp_sync(tmp_path, monkeypatch, fail_with_mixed_errors)
+
+    assert result["status"] == "partial"
+    assert result["rows_failed"] == 5
+    assert result["delivery_unknown_count"] == 5
+    assert (
+        result["rows_synced"] + result["rows_failed"] + result["rows_skipped"]
+        <= result["rows_extracted"]
+    )
+
+
+def test_run_sync_keeps_zero_row_counts_when_failure_precedes_extraction(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_before_extraction(*_args: Any, **_kwargs: Any) -> None:
+        from drt.engine.sync import _attach_sync_failure_metadata
+
+        error = RuntimeError("batch delivery is unknown")
+        _attach_sync_failure_metadata(error, SyncResult())
+        raise error
+
+    result = _run_mcp_sync(tmp_path, monkeypatch, fail_before_extraction)
+
+    assert result["status"] == "failed"
+    assert result["rows_extracted"] == 0
+    assert result["rows_synced"] == 0
+    assert result["rows_failed"] == 0
+    assert result["rows_skipped"] == 0
+    assert result["delivery_unknown_count"] == 0
 
 
 def test_run_sync_surfaces_batch_delivery_unknown_count(
