@@ -22,6 +22,9 @@ warehouse:
 
 - `drt-core[duckdb]` — DuckDB is an optional dependency for both the source and
   destination.
+- `TIMESTAMPTZ` / `TIMESTAMP WITH TIME ZONE` destination columns require the
+  `pytz` package for DuckDB's Python client to read them back. It is included by
+  `drt-core[duckdb]`; without it, a diff or plan cannot read the destination.
 - Each sync's `model` SQL is executed against this database; reference any table
   or view it contains.
 - `drt init --template duckdb_to_rest` scaffolds a runnable DuckDB → REST project.

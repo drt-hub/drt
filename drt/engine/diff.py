@@ -920,6 +920,18 @@ def compute_diff(
             select_query = f"SELECT * FROM {relation}"  # noqa: S608 — trusted config
             dest_rows = fetch_rows(config, select_query, columns=[], field_hint=field_hint)
     except Exception as e:
+        if isinstance(config, DuckDBDestinationConfig):
+            # DuckDB documents that TIMESTAMPTZ fetches need the optional pytz
+            # module; keep this failure content-free and never turn it into
+            # the false claim that the destination has no changes.
+            return DiffResult(
+                total_source_rows=len(records),
+                total_destination_rows=None,
+                supported=False,
+                fallback_reason=(
+                    f"could not read the DuckDB destination for the diff: {type(e).__name__}"
+                ),
+            )
         return DiffResult(
             sample=list(records[:limit]),
             total_source_rows=len(records),

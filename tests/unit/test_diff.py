@@ -20,6 +20,7 @@ from drt.config.models import (
     BigQueryDestinationConfig,
     ClickHouseDestinationConfig,
     DatabricksDestinationConfig,
+    DuckDBDestinationConfig,
     MySQLDestinationConfig,
     PostgresDestinationConfig,
     RestApiDestinationConfig,
@@ -28,6 +29,7 @@ from drt.config.models import (
     SyncOptions,
 )
 from drt.destinations._mirror_state import key_hash, key_json
+from drt.destinations.duckdb import DuckDBDestination
 from drt.engine.diff import RESET_TO_DESTINATION_DEFAULT, DiffResult, compute_diff
 
 
@@ -88,6 +90,16 @@ def _databricks_config(
     )
 
 
+def _duckdb_config(table: str = "users") -> DuckDBDestinationConfig:
+    return DuckDBDestinationConfig(
+        type="duckdb",
+        database="warehouse.duckdb",
+        table=table,
+        mode="merge",
+        upsert_key=["id"],
+    )
+
+
 def _options(mode: str = "full") -> SyncOptions:
     return SyncOptions(mode=mode)  # type: ignore[arg-type]
 
@@ -134,6 +146,33 @@ class TestComputeDiffSampleMode:
         assert len(result.sample) == 20
         assert result.truncated is True
         assert result.total_source_rows == 100
+
+
+def test_duckdb_read_back_failure_is_unavailable_not_no_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FailingConnection:
+        def execute(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("secret connection details")
+
+        def close(self) -> None:
+            pass
+
+    def fail_read(_cls: Any, _config: DuckDBDestinationConfig) -> _FailingConnection:
+        return _FailingConnection()
+
+    monkeypatch.setattr(DuckDBDestination, "_connect_read_only", classmethod(fail_read))
+
+    result = compute_diff([{"id": 1, "name": "Ada"}], _duckdb_config(), _options())
+
+    assert result.supported is False
+    assert result.added == []
+    assert result.updated == []
+    assert result.deleted == []
+    assert result.fallback_reason == (
+        "could not read the DuckDB destination for the diff: RuntimeError"
+    )
+    assert "secret connection details" not in result.fallback_reason
 
 
 # ---------------------------------------------------------------------------
