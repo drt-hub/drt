@@ -34,6 +34,17 @@ metadata before every merge. This constraint check is mandatory even when
 so merge performs this one key-metadata read before writing.
 `mode: insert` is append-only and does not imply idempotency.
 
+With `on_error: skip`, SQL Server writes the batch in one transaction first. If
+one row fails, the batch is rolled back and replayed row by row, with one
+transaction and commit per row. Successful rows are retained, failed rows are
+reported with their original batch index, and merge rows replay both the locked
+`UPDATE` and conditional `INSERT` together. A commit failure, rollback failure,
+or lost connection during replay is delivery-unknown: the load stops, the
+connection is reset, and no ordinary skippable row error is recorded. This
+replay is required because some SQL Server errors can roll back the whole
+transaction even with `XACT_ABORT OFF`, so named-transaction recovery is not
+reliable for this destination.
+
 `sync.mode: replace` is not supported yet: the destination opens a separate
 transaction for each batch, so a destructive `DELETE` cannot be committed
 atomically with all later inserts. Use destination `mode: merge` or `insert`.
