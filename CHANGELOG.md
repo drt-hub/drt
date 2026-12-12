@@ -68,6 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Tests run in parallel with `pytest-xdist`** (dev extra; `make test` and the CI test job use `-n auto`). Measured on a 10-core machine: the unit suite 100s to 41s and the integration suite 146s to 67s with identical test counts. Use `pytest -p no:xdist` or `-n 0` to run serially when debugging.
 - **ClickHouse managed-table schema policy narrowed** (PR #1396 follow-up): ClickHouse managed
   destination tables now support only `on_schema_change: fail` and `append_new_columns`.
   `on_schema_change: ignore` is rejected during configuration validation with an actionable
