@@ -94,11 +94,12 @@ may have one semicolon only as its final non-whitespace character. A semicolon
 anywhere else is rejected textually, including inside a string literal, comment,
 or dollar-quoted body; drt does not try to parse or tokenize hook SQL. Anything
 that needs semicolons should live in a SQL function or view that the hook calls.
-The one supported utility form is `REFRESH MATERIALIZED VIEW [CONCURRENTLY]`
-followed by one or two plain or double-quoted identifiers, with no comment,
-backslash, or other extra syntax. `CALL`, `DO`, DDL, `VACUUM`, and other utility
-statements are not supported for PostgreSQL destinations yet. Other source
-connectors retain their backend-specific SQL behavior.
+The one supported utility form is `REFRESH MATERIALIZED VIEW` followed by one
+or two plain or double-quoted identifiers, with no comment, backslash, or other
+extra syntax. `REFRESH MATERIALIZED VIEW CONCURRENTLY` is rejected because
+hooks run inside a transaction block. `CALL`, `DO`, DDL, `VACUUM`, and other
+utility statements are not supported for PostgreSQL destinations yet. Other
+source connectors retain their backend-specific SQL behavior.
 
 Configuration validation does only cheap, parser-free checks: SQL must be
 non-blank, no longer than 64 KiB, and a statement beginning with `REFRESH` must

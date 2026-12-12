@@ -12,15 +12,20 @@ from drt.sources.base import HookExecutionStatement, SqlHookExecutionError
 
 
 class _Cursor:
-    def __init__(self, *, fail_prepare: bool = False, fail_execute: bool = False) -> None:
+    def __init__(
+        self,
+        *,
+        prepare_error: BaseException | None = None,
+        fail_execute: bool = False,
+    ) -> None:
         self.calls: list[tuple[str, Any]] = []
-        self.fail_prepare = fail_prepare
+        self.prepare_error = prepare_error
         self.fail_execute = fail_execute
 
     def execute(self, statement: str, params: Any = None) -> None:
         self.calls.append((statement, params))
-        if self.fail_prepare and statement.startswith("PREPARE"):
-            raise RuntimeError("server error contains SELECT secret")
+        if self.prepare_error is not None and statement.startswith("PREPARE"):
+            raise self.prepare_error
         if self.fail_execute and statement.startswith("EXECUTE"):
             raise RuntimeError("server error contains SELECT secret")
 
@@ -46,6 +51,12 @@ class _Connection:
 
     def close(self) -> None:
         self.closed = True
+
+
+class _PostgresError(Exception):
+    def __init__(self, message: str, pgcode: str) -> None:
+        super().__init__(message)
+        self.pgcode = pgcode
 
 
 def _config() -> PostgresDestinationConfig:
@@ -110,10 +121,19 @@ def test_postgres_refresh_hook_uses_the_strict_utility_path(
     ]
 
 
-def test_postgres_prepare_error_is_content_free_and_does_not_execute(
+@pytest.mark.parametrize(
+    ("message", "pgcode"),
+    [
+        ('syntax error at or near "COMMIT"', "42601"),
+        ("utility statements cannot be prepared", "42P14"),
+    ],
+)
+def test_postgres_prepare_policy_errors_are_content_free_and_do_not_execute(
     monkeypatch: pytest.MonkeyPatch,
+    message: str,
+    pgcode: str,
 ) -> None:
-    cursor = _Cursor(fail_prepare=True)
+    cursor = _Cursor(prepare_error=_PostgresError(message, pgcode))
     connection = _Connection(cursor)
     monkeypatch.setattr(PostgresDestination, "_connect", lambda _self, _config: connection)
 
@@ -130,6 +150,81 @@ def test_postgres_prepare_error_is_content_free_and_does_not_execute(
     assert all(not call[0].startswith("EXECUTE") for call in cursor.calls)
     assert all(not call[0].startswith("DEALLOCATE") for call in cursor.calls)
     assert connection.committed is False
+    assert connection.rolled_back is True
+
+
+@pytest.mark.parametrize(
+    ("message", "pgcode", "expected_code"),
+    [
+        ('syntax error at or near "SELECT"', "42601", "_PostgresError:42601"),
+        ("permission denied", "42501", "_PostgresError:42501"),
+        ("deadlock detected", "40P01", "_PostgresError:40P01"),
+        ("connection lost", "08006", "_PostgresError:08006"),
+    ],
+)
+def test_postgres_prepare_operational_errors_keep_their_normal_classification(
+    monkeypatch: pytest.MonkeyPatch,
+    message: str,
+    pgcode: str,
+    expected_code: str,
+) -> None:
+    cursor = _Cursor(prepare_error=_PostgresError(message, pgcode))
+    connection = _Connection(cursor)
+    monkeypatch.setattr(PostgresDestination, "_connect", lambda _self, _config: connection)
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        PostgresDestination().execute_hook(
+            [HookExecutionStatement("SELECT 1", 3.5)],
+            _config(),
+            {"phase": "post_load"},
+            None,
+        )
+
+    assert raised.value.outcome.error_code == expected_code
+    assert connection.rolled_back is True
+
+
+def test_postgres_prepare_timeout_keeps_timeout_classification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cursor = _Cursor(
+        prepare_error=_PostgresError("canceling statement due to statement timeout", "57014")
+    )
+    connection = _Connection(cursor)
+    monkeypatch.setattr(PostgresDestination, "_connect", lambda _self, _config: connection)
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        PostgresDestination().execute_hook(
+            [HookExecutionStatement("SELECT 1", 3.5)],
+            _config(),
+            {"phase": "post_load"},
+            None,
+        )
+
+    assert raised.value.outcome.status == "timeout"
+    assert raised.value.outcome.error_code == "hook_timed_out"
+    assert connection.rolled_back is True
+
+
+def test_postgres_refresh_concurrently_is_rejected_at_runtime(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cursor = _Cursor()
+    connection = _Connection(cursor)
+    monkeypatch.setattr(PostgresDestination, "_connect", lambda _self, _config: connection)
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        PostgresDestination().execute_hook(
+            [HookExecutionStatement('REFRESH MATERIALIZED VIEW CONCURRENTLY "secret_view"', 3.5)],
+            _config(),
+            {"phase": "post_load"},
+            None,
+        )
+
+    assert raised.value.outcome.error_code == "hook_refresh_concurrently_not_allowed"
+    assert "transaction block" in str(raised.value)
+    assert "secret_view" not in str(raised.value)
+    assert [call[0] for call in cursor.calls] == ["cursor.close"]
     assert connection.rolled_back is True
 
 

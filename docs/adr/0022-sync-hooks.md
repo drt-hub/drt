@@ -523,7 +523,7 @@ database identities remain the security boundary.
 The hand-written SQL tokenizer was removed. Configuration performs only cheap,
 parser-free checks: non-blank SQL, a 64 KiB size limit, and a strict fullmatch
 for the one supported PostgreSQL utility form,
-`REFRESH MATERIALIZED VIEW [CONCURRENTLY] <identifier>[.<identifier>]`, where
+`REFRESH MATERIALIZED VIEW <identifier>[.<identifier>]`, where
 each identifier is plain or double-quoted. That utility form permits no
 semicolon, comment, backslash, or other syntax. For PostgreSQL destinations,
 all other hook statements are sent to the server as `PREPARE drt_hook_<n> AS
@@ -532,6 +532,8 @@ The server is the validator: prepared statements accept exactly one
 `SELECT`/`INSERT`/`UPDATE`/`DELETE`/`MERGE`/`VALUES` statement and reject
 `COMMIT`, `ROLLBACK`, `BEGIN`, `SET`, `RESET`, and multi-statement strings.
 `CALL`, `DO`, DDL, `VACUUM`, and other utility statements are not supported yet.
+`REFRESH MATERIALIZED VIEW CONCURRENTLY` is rejected because hooks execute
+inside a transaction block.
 Server validation failures become the content-free `hook_statement_not_allowed`
 outcome; SQL text and driver error text never cross the connector boundary.
 

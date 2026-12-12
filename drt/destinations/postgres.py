@@ -22,6 +22,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from typing import Any
@@ -30,6 +31,7 @@ from drt.config.credentials import resolve_env
 from drt.config.hooks import (
     HookSqlValidationError,
     is_postgres_refresh_materialized_view,
+    is_postgres_refresh_materialized_view_concurrently,
     validate_postgres_hook_sql_shape,
 )
 from drt.config.models import (
@@ -66,12 +68,93 @@ def _is_postgres_statement_timeout(exc: BaseException) -> bool:
     return any(getattr(exc, name, None) == "57014" for name in ("pgcode", "sqlstate"))
 
 
+_POSTGRES_PREPARE_UTILITY_MESSAGE = "utility statements cannot be prepared"
+_POSTGRES_UTILITY_COMMANDS = frozenset(
+    {
+        "ABORT",
+        "ALTER",
+        "ANALYZE",
+        "BEGIN",
+        "CALL",
+        "CHECKPOINT",
+        "CLUSTER",
+        "COMMENT",
+        "COMMIT",
+        "CREATE",
+        "DEALLOCATE",
+        "DECLARE",
+        "DISCARD",
+        "DO",
+        "DROP",
+        "END",
+        "EXECUTE",
+        "EXPLAIN",
+        "GRANT",
+        "IMPORT",
+        "LISTEN",
+        "LOAD",
+        "LOCK",
+        "NOTIFY",
+        "PREPARE",
+        "REASSIGN",
+        "REFRESH",
+        "REINDEX",
+        "RELEASE",
+        "RESET",
+        "REVOKE",
+        "ROLLBACK",
+        "SAVEPOINT",
+        "SECURITY",
+        "SET",
+        "SHOW",
+        "START",
+        "TRUNCATE",
+        "UNLISTEN",
+        "VACUUM",
+    }
+)
+_POSTGRES_PREPARE_SYNTAX_ERROR = re.compile(
+    r"^syntax error at or near [\"]?([A-Za-z_]+)[\"]?$", re.IGNORECASE
+)
+
+
+def _postgres_prepare_rejects_statement(exc: BaseException) -> bool:
+    """Recognize only PostgreSQL errors meaning PREPARE cannot accept the SQL."""
+    code = next(
+        (
+            value
+            for name in ("pgcode", "sqlstate")
+            if isinstance(value := getattr(exc, name, None), str)
+        ),
+        None,
+    )
+    if code == "42P14":
+        primary = getattr(getattr(exc, "diag", None), "message_primary", None)
+        return (primary if isinstance(primary, str) else str(exc)).strip() == (
+            _POSTGRES_PREPARE_UTILITY_MESSAGE
+        )
+    if code != "42601":
+        return False
+    primary = getattr(getattr(exc, "diag", None), "message_primary", None)
+    message = (primary if isinstance(primary, str) else str(exc)).strip()
+    match = _POSTGRES_PREPARE_SYNTAX_ERROR.fullmatch(message)
+    return match is not None and match.group(1).upper() in _POSTGRES_UTILITY_COMMANDS
+
+
 class _PostgresHookStatementNotAllowed(Exception):
     """Marker for a PostgreSQL PREPARE rejection of hook SQL."""
 
 
+class _PostgresRefreshConcurrentlyNotAllowed(Exception):
+    """Marker for the unsupported transactional concurrent-refresh hook form."""
+
+
 def _postgres_hook_error_code(exc: BaseException) -> str:
+    if isinstance(exc, _PostgresRefreshConcurrentlyNotAllowed):
+        return "hook_refresh_concurrently_not_allowed"
     if isinstance(exc, _PostgresHookStatementNotAllowed):
+        return "hook_statement_not_allowed"
+    if _postgres_prepare_rejects_statement(exc):
         return "hook_statement_not_allowed"
     from drt.sources.hooks import safe_error_code
 
@@ -336,6 +419,8 @@ class PostgresDestination(BaseSqlDestination):
             statement_name = f"drt_hook_{statement_counter}"
             statement_counter += 1
             try:
+                if is_postgres_refresh_materialized_view_concurrently(statement.sql):
+                    raise _PostgresRefreshConcurrentlyNotAllowed
                 validate_postgres_hook_sql_shape(statement.sql)
             except HookSqlValidationError:
                 raise _PostgresHookStatementNotAllowed from None
@@ -347,7 +432,9 @@ class PostgresDestination(BaseSqlDestination):
             except Exception as exc:
                 if _is_postgres_statement_timeout(exc):
                     raise
-                raise _PostgresHookStatementNotAllowed from None
+                if _postgres_prepare_rejects_statement(exc):
+                    raise _PostgresHookStatementNotAllowed from None
+                raise
 
             try:
                 cur.execute(f"EXECUTE {statement_name}")
@@ -363,6 +450,8 @@ class PostgresDestination(BaseSqlDestination):
             cur.execute(f"DEALLOCATE {statement_name}")
 
         def validate_statement(statement: HookExecutionStatement) -> None:
+            if is_postgres_refresh_materialized_view_concurrently(statement.sql):
+                raise _PostgresRefreshConcurrentlyNotAllowed
             try:
                 validate_postgres_hook_sql_shape(statement.sql)
             except HookSqlValidationError:

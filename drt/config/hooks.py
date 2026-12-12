@@ -61,9 +61,17 @@ BIGQUERY_SOURCE_HOOKS_UNSUPPORTED = "BigQuery source hooks are not supported yet
 
 _HOOK_IDENTIFIER = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"\\;]|"")*")'
 POSTGRES_REFRESH_MATERIALIZED_VIEW = re.compile(
-    rf"\s*REFRESH\s+MATERIALIZED\s+VIEW(?:\s+CONCURRENTLY)?\s+"
+    rf"\s*REFRESH\s+MATERIALIZED\s+VIEW\s+"
     rf"{_HOOK_IDENTIFIER}(?:\.{_HOOK_IDENTIFIER})?\s*;?\s*",
     re.IGNORECASE,
+)
+POSTGRES_REFRESH_MATERIALIZED_VIEW_CONCURRENTLY = re.compile(
+    r"\s*REFRESH\s+MATERIALIZED\s+VIEW\s+CONCURRENTLY(?:\s|$)",
+    re.IGNORECASE,
+)
+POSTGRES_REFRESH_CONCURRENTLY_UNSUPPORTED = (
+    "REFRESH MATERIALIZED VIEW CONCURRENTLY is not supported in hooks because "
+    "hooks run inside a transaction block."
 )
 
 
@@ -77,12 +85,13 @@ def validate_hook_sql_shape(sql: str) -> None:
         raise HookSqlValidationError("hook SQL must be non-blank.")
     if len(sql) > MAX_HOOK_SQL_LENGTH:
         raise HookSqlValidationError("hook SQL exceeds the 64 KiB size limit.")
-    if sql.lstrip().upper().startswith("REFRESH") and not is_postgres_refresh_materialized_view(
-        sql
-    ):
-        raise HookSqlValidationError(
-            "REFRESH MATERIALIZED VIEW hooks must use the supported identifier form."
-        )
+    if sql.lstrip().upper().startswith("REFRESH"):
+        if is_postgres_refresh_materialized_view_concurrently(sql):
+            raise HookSqlValidationError(POSTGRES_REFRESH_CONCURRENTLY_UNSUPPORTED)
+        if not is_postgres_refresh_materialized_view(sql):
+            raise HookSqlValidationError(
+                "REFRESH MATERIALIZED VIEW hooks must use the supported identifier form."
+            )
 
 
 def validate_postgres_hook_sql_shape(sql: str) -> None:
@@ -91,6 +100,8 @@ def validate_postgres_hook_sql_shape(sql: str) -> None:
     This is deliberately a textual check, not a SQL tokenizer.  A semicolon in
     a string, comment, or dollar-quoted body is therefore rejected too.
     """
+    if is_postgres_refresh_materialized_view_concurrently(sql):
+        raise HookSqlValidationError(POSTGRES_REFRESH_CONCURRENTLY_UNSUPPORTED)
     stripped = sql.rstrip()
     semicolon = stripped.find(";")
     if semicolon < 0:
@@ -106,6 +117,11 @@ def validate_postgres_hook_sql_shape(sql: str) -> None:
 def is_postgres_refresh_materialized_view(sql: str) -> bool:
     """Return whether *sql* is the one supported PostgreSQL utility hook."""
     return POSTGRES_REFRESH_MATERIALIZED_VIEW.fullmatch(sql) is not None
+
+
+def is_postgres_refresh_materialized_view_concurrently(sql: str) -> bool:
+    """Return whether *sql* starts with the unsupported concurrent refresh form."""
+    return POSTGRES_REFRESH_MATERIALIZED_VIEW_CONCURRENTLY.match(sql) is not None
 
 
 def _not_executed_yet(phase: str) -> str:

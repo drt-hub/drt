@@ -157,6 +157,14 @@ def test_hook_sql_rejects_oversize_and_malformed_refresh_without_echoing_sql() -
     )
 
 
+def test_hook_sql_rejects_concurrent_refresh_with_a_content_free_reason() -> None:
+    with pytest.raises(ValidationError, match="transaction block") as raised:
+        HookStatement(sql='REFRESH MATERIALIZED VIEW CONCURRENTLY "secret_view"')
+    assert "secret_view" not in json.dumps(
+        raised.value.errors(include_input=False, include_url=False)
+    )
+
+
 @pytest.mark.parametrize(
     "sql",
     [
@@ -164,7 +172,6 @@ def test_hook_sql_rejects_oversize_and_malformed_refresh_without_echoing_sql() -
         "UPDATE hook_audit SET id = 2",
         "DELETE FROM hook_audit WHERE id = 2",
         "REFRESH MATERIALIZED VIEW hook_view",
-        'REFRESH MATERIALIZED VIEW CONCURRENTLY "hook schema"."hook view"',
         "SELECT fn()",
         "LOCK TABLE hook_audit IN ACCESS SHARE MODE",
     ],
