@@ -30,8 +30,14 @@ class AiConfig(BaseModel):
     output_schema: dict[str, Any]
     max_rows: int = Field(default=1000, gt=0)
     max_input_tokens: int = Field(default=200_000, gt=0)
+    # PR 2b will add the durable sidecar.  Keep the shape parseable so
+    # validation/documentation can describe it, but the execution paths reject
+    # it until that state implementation exists.
     skip_unchanged: bool = False
     key: str | None = Field(default=None, min_length=1)
+    prompt_cache: bool = False
+    concurrency: int = Field(default=4, gt=0, le=32)
+    max_output_tokens: int = Field(default=1024, gt=0)
     auth: AiAuthConfig = Field(default_factory=AiAuthConfig)
 
     @field_validator("prompt")

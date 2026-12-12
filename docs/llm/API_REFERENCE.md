@@ -337,7 +337,7 @@ sync:                       # optional: all fields have defaults
     email: hash             # "hash" (SHA-256 hex) | "redact" ("[REDACTED]"); keys reference the DESTINATION-facing name (post field_mappings)
     name: { strategy: truncate, length: 2 }  # object form for parameterised strategies (truncate keeps the first N chars)
     # runs as the last SOURCE-DATA transform (after computed_fields and field_mappings); nulls pass through; works on every destination; source SQL untouched
-  ai:                       # optional (#1406, ADR 0028): dry-run prompt rendering only until PR 2
+  ai:                       # optional (#1406, ADR 0028): realtime execution for `drt run`; other entry points fail closed
     provider: anthropic     # only supported provider in phase 1
     mode: realtime           # only supported mode in phase 1
     model: claude-sonnet-5-5  # required; no permanent default
