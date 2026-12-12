@@ -209,6 +209,13 @@
           ],
           "default": null,
           "title": "Timeout"
+        },
+        "env_passthrough": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Env Passthrough",
+          "type": "array"
         }
       },
       "required": [
