@@ -433,18 +433,17 @@ vendor SDK would retry more broadly.
   pricing statement and a generation idempotency key are **unverified**.
   [Pricing/data handling](https://ai.google.dev/gemini-api/docs/pricing).
 
-### Open question for the maintainer: HTTP 429
+### Decision: HTTP 429 (maintainer, 2026-12-12)
 
-This amendment is conservative: a returned 429 after send is `delivery_unknown`
-unless the vendor documents that the request was not accepted. The Anthropic
-adapter (PR 2a) instead treats 429 as retryable and honors `Retry-After`. In
-practice a 429 is a rate-limit rejection (no generation happened), and treating
-it as `delivery_unknown` will send many rows to the DLQ under normal throttling.
-Recommendation: treat a documented rate-limit 429 as retryable (bounded retries,
-`Retry-After`) for OpenAI, OpenAI-compatible and Gemini as for Anthropic, but
-keep `insufficient_quota`/billing errors fatal, and keep 5xx and timeouts after
-send as `delivery_unknown`. Verify each vendor's 429 body shapes against the
-docs before implementation; until then the conservative rule above applies.
+The conservative rule above (a returned 429 after send is `delivery_unknown`) is
+**superseded for rate-limit rejections**. A documented rate-limit 429 is
+retryable for OpenAI, OpenAI-compatible endpoints and Gemini, as it is for the
+Anthropic adapter (PR 2a): bounded retries, honor a valid `Retry-After`, shared
+backoff. `insufficient_quota`, billing and other quota-exhaustion errors stay
+fatal (stop the run, no per-row DLQ spam). 5xx responses and timeouts or resets
+after send stay `delivery_unknown` (ADR 0023). Each adapter must verify the
+vendor's 429 body shapes against its documentation before implementation and
+classify anything it cannot recognise as `delivery_unknown`, not retryable.
 
 ### Delivery plan and test gate
 
