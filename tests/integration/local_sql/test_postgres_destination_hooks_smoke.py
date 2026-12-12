@@ -103,7 +103,7 @@ def test_postgres_destination_post_load_hook_commits_insert_update_delete() -> N
 
 
 def test_postgres_hook_server_rejects_transaction_control_and_multistatements() -> None:
-    """PREPARE rejects unsafe forms and the surrounding transaction rolls back."""
+    """Unsafe forms are rejected and the surrounding transaction rolls back."""
     require_docker()
     with testcontainers_postgres.PostgresContainer(
         "postgres:16-alpine",
@@ -139,7 +139,13 @@ def test_postgres_hook_server_rejects_transaction_control_and_multistatements() 
             setup.close()
 
         for index, sql in enumerate(
-            ["COMMIT", "SET statement_timeout = 0", "SELECT 1; SELECT 2", "BEGIN"],
+            [
+                "COMMIT",
+                "SET statement_timeout = 0",
+                "BEGIN",
+                "SELECT 1; SELECT 2",
+                "SELECT 1; COMMIT",
+            ],
             start=1,
         ):
             with pytest.raises(SqlHookExecutionError) as raised:

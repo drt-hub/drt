@@ -89,10 +89,14 @@ For PostgreSQL destinations, the server validates each ordinary hook statement
 with `PREPARE`, `EXECUTE`, and `DEALLOCATE`. PostgreSQL therefore accepts only
 one prepared `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, or `VALUES`
 statement; `COMMIT`, `ROLLBACK`, `BEGIN`, `SET`, `RESET`, and multi-statement
-strings are rejected without exposing SQL text in the outcome. The one supported
-utility form is `REFRESH MATERIALIZED VIEW [CONCURRENTLY]` followed by one or
-two plain or double-quoted identifiers, with no semicolon, comment, backslash,
-or other extra syntax. `CALL`, `DO`, DDL, `VACUUM`, and other utility
+strings are rejected without exposing SQL text in the outcome. A hook statement
+may have one semicolon only as its final non-whitespace character. A semicolon
+anywhere else is rejected textually, including inside a string literal, comment,
+or dollar-quoted body; drt does not try to parse or tokenize hook SQL. Anything
+that needs semicolons should live in a SQL function or view that the hook calls.
+The one supported utility form is `REFRESH MATERIALIZED VIEW [CONCURRENTLY]`
+followed by one or two plain or double-quoted identifiers, with no comment,
+backslash, or other extra syntax. `CALL`, `DO`, DDL, `VACUUM`, and other utility
 statements are not supported for PostgreSQL destinations yet. Other source
 connectors retain their backend-specific SQL behavior.
 

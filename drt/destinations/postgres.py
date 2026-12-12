@@ -27,7 +27,11 @@ from datetime import timedelta
 from typing import Any
 
 from drt.config.credentials import resolve_env
-from drt.config.hooks import is_postgres_refresh_materialized_view
+from drt.config.hooks import (
+    HookSqlValidationError,
+    is_postgres_refresh_materialized_view,
+    validate_postgres_hook_sql_shape,
+)
 from drt.config.models import (
     DestinationConfig,
     PostgresDestinationConfig,
@@ -331,15 +335,38 @@ class PostgresDestination(BaseSqlDestination):
             nonlocal statement_counter
             statement_name = f"drt_hook_{statement_counter}"
             statement_counter += 1
+            try:
+                validate_postgres_hook_sql_shape(statement.sql)
+            except HookSqlValidationError:
+                raise _PostgresHookStatementNotAllowed from None
             if is_postgres_refresh_materialized_view(statement.sql):
                 cur.execute(tagged_sql)
                 return
             try:
                 cur.execute(f"PREPARE {statement_name} AS {tagged_sql}")
-            except Exception:
+            except Exception as exc:
+                if _is_postgres_statement_timeout(exc):
+                    raise
                 raise _PostgresHookStatementNotAllowed from None
-            cur.execute(f"EXECUTE {statement_name}")
+
+            try:
+                cur.execute(f"EXECUTE {statement_name}")
+            except Exception:
+                # EXECUTE aborts the transaction on PostgreSQL.  Attempt the
+                # cleanup for drivers/backends that still permit it, but keep
+                # the original failure when the aborted transaction rejects it.
+                try:
+                    cur.execute(f"DEALLOCATE {statement_name}")
+                except Exception:
+                    pass
+                raise
             cur.execute(f"DEALLOCATE {statement_name}")
+
+        def validate_statement(statement: HookExecutionStatement) -> None:
+            try:
+                validate_postgres_hook_sql_shape(statement.sql)
+            except HookSqlValidationError:
+                raise _PostgresHookStatementNotAllowed from None
 
         return dbapi_hook_executor(
             statements,
@@ -348,6 +375,7 @@ class PostgresDestination(BaseSqlDestination):
             connect=lambda: self._connect(config),
             cursor=lambda conn: conn.cursor(),
             configure_timeout=configure_timeout,
+            validate_statement=validate_statement,
             execute_statement=execute_statement,
             client_watchdog=False,
             is_timeout=_is_postgres_statement_timeout,

@@ -96,7 +96,14 @@ def test_postgres_destination_hook_uses_server_side_timeout(
     assert [outcome.status for outcome in outcomes] == ["success"]
     assert cursor.calls[0][1] == ((5000,),)
     assert cursor.calls[0][0].startswith("SET LOCAL statement_timeout")
-    assert "hook_phase=post_load" in cursor.calls[-1][0]
+    assert "hook_phase=post_load" in next(
+        sql for sql, _args in cursor.calls if sql.startswith("PREPARE")
+    )
+    assert [sql.split(" ", 1)[0] for sql, _args in cursor.calls[1:]] == [
+        "PREPARE",
+        "EXECUTE",
+        "DEALLOCATE",
+    ]
     assert connection.committed
 
 

@@ -482,6 +482,38 @@ def test_destination_validation_names_phase_and_connector() -> None:
     }
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT 1; SELECT 2",
+        "SELECT 1; COMMIT",
+        "SELECT ';'",
+        "SELECT 1; -- comment",
+        "DO $$ BEGIN; END $$",
+        ";",
+        ";;",
+    ],
+)
+def test_postgres_destination_hook_validation_rejects_semicolons(sql: str) -> None:
+    sync = _sync(
+        hooks={"post_load": [{"sql": sql}]},
+        destination_type="postgres",
+    )
+
+    errors = hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="postgres")
+
+    assert "must not contain ';'" in " ".join(errors["users"])
+
+
+def test_postgres_destination_hook_validation_accepts_one_trailing_semicolon() -> None:
+    sync = _sync(
+        hooks={"post_load": [{"sql": "UPDATE users SET name = 'x';  "}]},
+        destination_type="postgres",
+    )
+
+    assert not hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="postgres")
+
+
 def test_direct_engine_call_repeats_capability_validation_before_connectors(
     tmp_path: Path,
 ) -> None:

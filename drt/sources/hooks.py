@@ -242,6 +242,7 @@ def dbapi_hook_executor(
     cursor: Callable[[Any], Any],
     execute: Callable[[Any, Any, str, float], None] | None = None,
     configure_timeout: Callable[[Any, Any, float], None] | None = None,
+    validate_statement: Callable[[HookExecutionStatement], None] | None = None,
     cancel: Callable[[Any], bool | None] | None = None,
     autocommit: bool = False,
     client_watchdog: bool = True,
@@ -277,9 +278,11 @@ def dbapi_hook_executor(
     def run(conn: Any, sql: str, timeout_seconds: float) -> None:
         nonlocal statement_index
         cur = holder["cursor"]
+        statement = statements[statement_index]
+        if validate_statement is not None:
+            validate_statement(statement)
         if configure_timeout is not None:
             configure_timeout(conn, cur, timeout_seconds)
-        statement = statements[statement_index]
         statement_index += 1
         if execute_statement is not None:
             execute_statement(conn, cur, statement, sql, timeout_seconds)

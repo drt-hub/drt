@@ -62,7 +62,7 @@ BIGQUERY_SOURCE_HOOKS_UNSUPPORTED = "BigQuery source hooks are not supported yet
 _HOOK_IDENTIFIER = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"\\;]|"")*")'
 POSTGRES_REFRESH_MATERIALIZED_VIEW = re.compile(
     rf"\s*REFRESH\s+MATERIALIZED\s+VIEW(?:\s+CONCURRENTLY)?\s+"
-    rf"{_HOOK_IDENTIFIER}(?:\.{_HOOK_IDENTIFIER})?\s*",
+    rf"{_HOOK_IDENTIFIER}(?:\.{_HOOK_IDENTIFIER})?\s*;?\s*",
     re.IGNORECASE,
 )
 
@@ -82,6 +82,24 @@ def validate_hook_sql_shape(sql: str) -> None:
     ):
         raise HookSqlValidationError(
             "REFRESH MATERIALIZED VIEW hooks must use the supported identifier form."
+        )
+
+
+def validate_postgres_hook_sql_shape(sql: str) -> None:
+    """Reject PostgreSQL hook semicolons except for one trailing terminator.
+
+    This is deliberately a textual check, not a SQL tokenizer.  A semicolon in
+    a string, comment, or dollar-quoted body is therefore rejected too.
+    """
+    stripped = sql.rstrip()
+    semicolon = stripped.find(";")
+    if semicolon < 0:
+        return
+    if not stripped[:semicolon].strip() or semicolon != len(stripped) - 1:
+        raise HookSqlValidationError(
+            "PostgreSQL hook statements must not contain ';' except as one final "
+            "terminator; put SQL that needs semicolons in a SQL function or view "
+            "called by the hook."
         )
 
 
@@ -468,7 +486,7 @@ def hook_validation_errors(
             status: HookStatus = "running" if phase == "pre_extract" else "success"
             for index, statement in enumerate(statements, start=1):
                 try:
-                    render_hook_sql(
+                    rendered_sql = render_hook_sql(
                         statement,
                         phase,
                         run_id="validation-run-id",
@@ -478,6 +496,8 @@ def hook_validation_errors(
                         sync_name=sync.name,
                         sync_run_id="validation-sync-run-id",
                     )
+                    if phase == "post_load" and sync.destination.type == "postgres":
+                        validate_postgres_hook_sql_shape(rendered_sql)
                 except ValueError as exc:
                     sync_errors.append(f"sync.hooks.{phase}[{index}]: {exc}")
         if sync_errors:
