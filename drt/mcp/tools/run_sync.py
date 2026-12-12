@@ -286,17 +286,23 @@ def run_sync(
         ):
             raise
         progress = progress_metadata or backfill_metadata or {}
+        delivery_unknown = int(progress.get("delivery_unknown_count", 0))
+        rows_failed = int(progress.get("rows_failed", 0))
+        if delivery_unknown:
+            rows_failed = max(rows_failed, delivery_unknown)
+        else:
+            rows_failed = max(rows_failed, 1)
         failure_response: dict[str, Any] = {
             "sync_name": sync_name,
             "dry_run": dry_run,
             "retry_creates": bool(getattr(sync.destination, "retry_creates", False)),
-            "delivery_unknown_count": int(progress.get("delivery_unknown_count", 0)),
+            "delivery_unknown_count": delivery_unknown,
         }
         failure_response.update(
             _progress_summary(
                 rows_extracted=int(progress.get("rows_extracted", 0)),
                 rows_synced=int(progress.get("rows_synced", 0)),
-                rows_failed=max(int(progress.get("rows_failed", 0)), 1),
+                rows_failed=rows_failed,
                 rows_skipped=int(progress.get("rows_skipped", 0)),
                 run_failed=True,
             )

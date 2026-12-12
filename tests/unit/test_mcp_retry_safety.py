@@ -168,7 +168,7 @@ def test_run_sync_surfaces_batch_delivery_unknown_from_failure_metadata(
         from drt.engine.sync import _attach_sync_failure_metadata
 
         error = RuntimeError("batch delivery is unknown")
-        _attach_sync_failure_metadata(error, SyncResult(rows_extracted=3))
+        _attach_sync_failure_metadata(error, SyncResult(rows_extracted=5, success=2))
         raise error
 
     monkeypatch.setattr("drt.engine.sync.run_sync", fail_with_unknown_delivery)
@@ -179,7 +179,9 @@ def test_run_sync_surfaces_batch_delivery_unknown_from_failure_metadata(
     result = run_sync(McpContext(tmp_path), "notify")
 
     assert result["delivery_unknown_count"] == 3
-    assert result["rows_failed"] == 1
+    assert result["rows_synced"] == 2
+    assert result["rows_failed"] == 3
+    assert result["status"] == "partial"
 
 
 def test_get_status_uses_dlq_count_capability_without_reading_records(
