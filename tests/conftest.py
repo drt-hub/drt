@@ -1,6 +1,14 @@
 """Shared pytest fixtures for drt tests."""
 
+import os
+
 import pytest
+
+# Rich wraps CLI output at 80 columns when stdout is not a terminal, and a few tests assert on
+# phrases that contain a temp path. Under pytest-xdist the path gains a "popen-gwN" segment, so
+# the wrap point moved and "outside the project" was split across lines. Give every test (and
+# every xdist worker, which imports this conftest) a wide, fixed console.
+os.environ.setdefault("COLUMNS", "200")
 
 from drt.destinations.rate_limiter import _reset_limiter_registry
 from drt.sources.fake import FakeSource
