@@ -24,6 +24,8 @@ needed.
 
 from __future__ import annotations
 
+from decimal import Decimal
+
 import pytest
 
 pytest.importorskip("clickhouse_connect")
@@ -231,6 +233,23 @@ def test_finalize_mirror_composite_key_delete_shape() -> None:
     assert pairs == {("a", "x"), ("b", "y")}
 
 
+def test_finalize_mirror_quotes_embedded_backticks_in_key_and_scope() -> None:
+    dest = ClickHouseDestination()
+    load_client = _fake_client()
+    finalize_client = _fake_client()
+    config = _config(upsert_key=["back`tick", "scope`part"])
+    opts = _options(mirror={"scope": ["scope`part"]})
+
+    with patch.object(ClickHouseDestination, "_connect", return_value=load_client):
+        dest.load([{"back`tick": "a", "scope`part": "s", "value": 1}], config, opts)
+    with patch.object(ClickHouseDestination, "_connect", return_value=finalize_client):
+        dest.finalize_sync(config, opts)
+
+    sql = finalize_client.command.call_args.args[0]
+    assert "toString(`scope``part`) IN" in sql
+    assert "toString(`back``tick`)" in sql
+
+
 def test_finalize_diff_mirror_deletes_exact_removed_keys() -> None:
     """Diff mirror uses IN against the removed list, independent of loaded keys."""
     dest = ClickHouseDestination()
@@ -279,6 +298,87 @@ def test_finalize_diff_mirror_skips_empty_removed_list() -> None:
 
     assert result is None
     client.command.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("source_type", "value", "expected"),
+    [
+        ("numeric", Decimal("1E+40"), "10000000000000000000000000000000000000000"),
+        ("json", {"a": 1}, '{"a": 1}'),
+    ],
+)
+def test_managed_tracked_mirror_uses_the_inserted_key_encoding(
+    source_type: str, value: Any, expected: str
+) -> None:
+    """A managed String key must use one representation for INSERT and tracking."""
+    dest = ClickHouseDestination()
+    load_client = _fake_client()
+    load_client.query.side_effect = [
+        MagicMock(result_rows=[(1,)]),
+        MagicMock(result_rows=[("id", "String", "", "", "", "")]),
+        MagicMock(result_rows=[("ReplacingMergeTree", "ReplacingMergeTree")]),
+    ]
+    from drt.destinations._mirror_state import key_hash
+
+    finalize_client = _state_client(previous_exists=True)
+    config = _config(manage_table=True)
+    opts = _tracked_options()
+    opts._source_column_types = {"id": source_type}
+
+    with patch.object(ClickHouseDestination, "_connect", return_value=load_client):
+        dest.load([{"id": value}], config, opts)
+    with patch.object(ClickHouseDestination, "_connect", return_value=finalize_client):
+        dest.finalize_sync(config, opts)
+
+    assert load_client.insert.call_args.args[1] == [[expected]]
+    diff_call = next(
+        call
+        for call in finalize_client.query.call_args_list
+        if call.args and str(call.args[0]).startswith("SELECT key_hash, key_json")
+    )
+    assert diff_call.kwargs["parameters"]["current_hashes"] == [key_hash((expected,))]
+    assert not any(
+        "DELETE" in (call.args[0] if call.args else "") and "`scores`" in call.args[0]
+        for call in finalize_client.command.call_args_list
+    )
+
+
+def test_managed_tracked_mirror_migrates_key_representation_without_deleting_current_row() -> None:
+    """A legacy state key must not delete its canonical replacement row."""
+    from drt.destinations._mirror_state import key_hash, key_json
+
+    dest = ClickHouseDestination()
+    load_client = _fake_client()
+    load_client.query.side_effect = [
+        MagicMock(result_rows=[(1,)]),
+        MagicMock(result_rows=[("id", "String", "", "", "", "")]),
+        MagicMock(result_rows=[("ReplacingMergeTree", "ReplacingMergeTree")]),
+    ]
+    finalize_client = _state_client(
+        raw_diff=[(key_hash((1,)), key_json((1,)))],
+        new_hashes=[key_hash(("1",))],
+        previous_exists=True,
+    )
+    config = _config(manage_table=True)
+    opts = _tracked_options()
+    opts._source_column_types = {"id": "string"}
+
+    with patch.object(ClickHouseDestination, "_connect", return_value=load_client):
+        dest.load([{"id": "1"}], config, opts)
+    with patch.object(ClickHouseDestination, "_connect", return_value=finalize_client):
+        dest.finalize_sync(config, opts)
+
+    assert not any(
+        "DELETE" in (call.args[0] if call.args else "") and "`scores`" in call.args[0]
+        for call in finalize_client.command.call_args_list
+    )
+    state_delete = next(
+        call
+        for call in finalize_client.command.call_args_list
+        if "key_hash IN" in (call.args[0] if call.args else "")
+    )
+    assert state_delete.kwargs["parameters"]["hashes"] == [key_hash((1,))]
+    assert finalize_client.insert.call_args.args[1] == [["scores_sync", key_hash(("1",)), '["1"]']]
 
 
 # ---------------------------------------------------------------------------
@@ -337,6 +437,47 @@ def test_mirror_raises_when_upsert_key_missing() -> None:
             dest.load([{"id": 1, "score": 100}], config, opts)
 
     # ValueError raised BEFORE any INSERT — table was never touched.
+    client.insert.assert_not_called()
+
+
+def test_invalid_mirror_config_is_rejected_before_managed_table_preparation() -> None:
+    dest = ClickHouseDestination()
+    client = _fake_client()
+    config = _config(upsert_key=None, manage_table=True)
+    opts = _options()
+
+    with patch.object(ClickHouseDestination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="mirror requires destination.upsert_key"):
+            dest.load([{"id": 1}], config, opts)
+
+    client.query.assert_not_called()
+    client.command.assert_not_called()
+    client.insert.assert_not_called()
+
+
+def test_invalid_tracked_scope_is_rejected_before_managed_table_preparation() -> None:
+    dest = ClickHouseDestination()
+    client = _fake_client()
+    config = _config(manage_table=True, upsert_key=["id"])
+    opts = _options(mirror={"strategy": "tracked", "scope": ["parent_id"]})
+
+    with patch.object(ClickHouseDestination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="mirror.scope columns must be part of"):
+            dest.load([{"id": 1, "parent_id": 10}], config, opts)
+
+    client.query.assert_not_called()
+    client.command.assert_not_called()
+    client.insert.assert_not_called()
+
+
+def test_null_mirror_upsert_key_is_rejected_for_unmanaged_tables() -> None:
+    dest = ClickHouseDestination()
+    client = _fake_client()
+
+    with patch.object(ClickHouseDestination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="Every upsert_key value must be non-null"):
+            dest.load([{"id": None, "score": 100}], _config(), _options())
+
     client.insert.assert_not_called()
 
 
@@ -871,3 +1012,20 @@ def test_unscoped_tracked_never_probes_scope_columns_clickhouse() -> None:
     assert not any(
         "system.columns" in str(c.args[0]) for c in client.query.call_args_list if c.args
     )
+
+
+def test_scoped_tracked_fresh_state_table_uses_scope_columns_in_sql() -> None:
+    from drt.destinations._mirror_state import key_hash
+
+    client = _state_client(exists=False, raw_diff=[], new_hashes=[key_hash((1, "a"))])
+    dest = ClickHouseDestination()
+    config = _config(upsert_key=["parent_id", "id"])
+    options = _tracked_scoped_options()
+    with patch.object(ClickHouseDestination, "_connect", return_value=_fake_client()):
+        dest.load([{"parent_id": 1, "id": "a"}], config, options)
+    with patch.object(ClickHouseDestination, "_connect", return_value=client):
+        dest.finalize_sync(config, options)
+    create_sql = next(
+        call.args[0] for call in client.command.call_args_list if "CREATE TABLE" in call.args[0]
+    )
+    assert "scope_spec Nullable(String)" in create_sql
