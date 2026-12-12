@@ -27,6 +27,7 @@ from datetime import timedelta
 from typing import Any
 
 from drt.config.credentials import resolve_env
+from drt.config.hooks import is_postgres_refresh_materialized_view
 from drt.config.models import (
     DestinationConfig,
     PostgresDestinationConfig,
@@ -59,6 +60,18 @@ except Exception:  # pragma: no cover — fires only when drt-core[postgres] is 
 def _is_postgres_statement_timeout(exc: BaseException) -> bool:
     """Recognize PostgreSQL's server-side statement timeout error."""
     return any(getattr(exc, name, None) == "57014" for name in ("pgcode", "sqlstate"))
+
+
+class _PostgresHookStatementNotAllowed(Exception):
+    """Marker for a PostgreSQL PREPARE rejection of hook SQL."""
+
+
+def _postgres_hook_error_code(exc: BaseException) -> str:
+    if isinstance(exc, _PostgresHookStatementNotAllowed):
+        return "hook_statement_not_allowed"
+    from drt.sources.hooks import safe_error_code
+
+    return safe_error_code(exc)
 
 
 def _pg_dict_encoder(value: dict[str, Any]) -> Any:
@@ -306,6 +319,28 @@ class PostgresDestination(BaseSqlDestination):
         def configure_timeout(_conn: Any, cur: Any, timeout: float) -> None:
             cur.execute("SET LOCAL statement_timeout = %s", (int(timeout * 1000),))
 
+        statement_counter = 1
+
+        def execute_statement(
+            _conn: Any,
+            cur: Any,
+            statement: HookExecutionStatement,
+            tagged_sql: str,
+            _timeout: float,
+        ) -> None:
+            nonlocal statement_counter
+            statement_name = f"drt_hook_{statement_counter}"
+            statement_counter += 1
+            if is_postgres_refresh_materialized_view(statement.sql):
+                cur.execute(tagged_sql)
+                return
+            try:
+                cur.execute(f"PREPARE {statement_name} AS {tagged_sql}")
+            except Exception:
+                raise _PostgresHookStatementNotAllowed from None
+            cur.execute(f"EXECUTE {statement_name}")
+            cur.execute(f"DEALLOCATE {statement_name}")
+
         return dbapi_hook_executor(
             statements,
             context,
@@ -313,8 +348,10 @@ class PostgresDestination(BaseSqlDestination):
             connect=lambda: self._connect(config),
             cursor=lambda conn: conn.cursor(),
             configure_timeout=configure_timeout,
+            execute_statement=execute_statement,
             client_watchdog=False,
             is_timeout=_is_postgres_statement_timeout,
+            map_error_code=_postgres_hook_error_code,
         )
 
     def _load_replace(

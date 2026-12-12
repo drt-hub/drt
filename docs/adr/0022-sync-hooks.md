@@ -511,19 +511,29 @@ Permission checks for running a sync still happen before connector setup on the
 CLI path (`drt/cli/commands/run.py:221-238`) and must wrap the shared invocation
 runner as well.
 
-Hooks are not restricted to a read-only verb allowlist: refresh and
-materialization hooks require DDL/DML freedom. The narrower transaction-safety
-contract is enforced both at configuration validation and immediately before
-execution. Each item must tokenize as one statement, with at most one trailing
-semicolon; semicolons inside quoted values, dollar-quoted values, and comments
-are ignored. A leading transaction-control command (`BEGIN`, `START`,
-`COMMIT`, `END`, `ROLLBACK`, `ABORT`, `SAVEPOINT`, `RELEASE`, `SET`, `RESET`,
-`DISCARD`, or `DEALLOCATE`) is rejected, as is `PREPARE TRANSACTION`.
-`LOCK` remains allowed. The runtime check happens before opening the hook
-connection, so a rendered hook cannot use these forms to escape the
-transaction or reset its timeout. `CALL` and `DO` bodies are intentionally not
-inspected; a procedure or anonymous block may still perform transaction-like
-work, so this is not a complete SQL security boundary.
+Hooks are operator-authored trusted code, with the same trust boundary as the
+sync YAML and raw model SQL. The guard is for accidents—an unintended
+`COMMIT`, `SET`, or second statement ending the hook transaction or changing
+the timeout—not for defending against malicious SQL from an untrusted author.
+The residual risks are explicit: `SELECT set_config('statement_timeout', '0',
+true)`, functions that issue their own transaction control, and `DO`/`CALL`
+bodies are not claimed to be prevented. Repository review and least-privilege
+database identities remain the security boundary.
+
+The hand-written SQL tokenizer was removed. Configuration performs only cheap,
+parser-free checks: non-blank SQL, a 64 KiB size limit, and a strict fullmatch
+for the one supported PostgreSQL utility form,
+`REFRESH MATERIALIZED VIEW [CONCURRENTLY] <identifier>[.<identifier>]`, where
+each identifier is plain or double-quoted. That utility form permits no
+semicolon, comment, backslash, or other syntax. For PostgreSQL destinations,
+all other hook statements are sent to the server as `PREPARE drt_hook_<n> AS
+<statement>`, followed by `EXECUTE drt_hook_<n>` and `DEALLOCATE drt_hook_<n>`.
+The server is the validator: prepared statements accept exactly one
+`SELECT`/`INSERT`/`UPDATE`/`DELETE`/`MERGE`/`VALUES` statement and reject
+`COMMIT`, `ROLLBACK`, `BEGIN`, `SET`, `RESET`, and multi-statement strings.
+`CALL`, `DO`, DDL, `VACUUM`, and other utility statements are not supported yet.
+Server validation failures become the content-free `hook_statement_not_allowed`
+outcome; SQL text and driver error text never cross the connector boundary.
 
 Security otherwise comes from repository review, protected branches, MCP's
 inability to supply hook text, and least-privilege database identities.

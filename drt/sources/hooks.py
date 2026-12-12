@@ -13,7 +13,6 @@ import time
 from collections.abc import Callable, Mapping, Sequence
 from typing import Any
 
-from drt.config.hooks import HookSqlValidationError, validate_hook_sql_shape
 from drt.config.query_tags import render_comment_header
 from drt.sources.base import (
     HookExecutionStatement,
@@ -22,18 +21,6 @@ from drt.sources.base import (
 )
 
 _SAFE_CODE = re.compile(r"^[A-Za-z0-9_.-]{1,32}$")
-
-
-def _validate_runtime_hook_statements(
-    statements: Sequence[HookExecutionStatement], phase: str
-) -> None:
-    """Preflight rendered SQL before opening a hook connection."""
-    for index, statement in enumerate(statements, start=1):
-        try:
-            validate_hook_sql_shape(statement.sql)
-        except HookSqlValidationError:
-            outcome = _outcome(phase, index, "failed", time.perf_counter(), "invalid_hook_sql")
-            raise SqlHookExecutionError(outcome) from None
 
 
 def hook_sql(sql: str, phase: str, query_tags: dict[str, str] | None) -> str:
@@ -94,6 +81,7 @@ def execute_hook_statements(
     cancel: Callable[[Any], bool | None] | None = None,
     client_watchdog: bool = True,
     is_timeout: Callable[[BaseException], bool] | None = None,
+    map_error_code: Callable[[BaseException], str] | None = None,
 ) -> list[HookStatementOutcome]:
     """Run a phase on one fresh connection, with no retry.
 
@@ -104,7 +92,6 @@ def execute_hook_statements(
     server-side timeout may disable the watchdog and provide ``is_timeout``.
     """
     phase = str(context["phase"])
-    _validate_runtime_hook_statements(statements, phase)
     if statements and client_watchdog and cancel is None:
         failure = _outcome(
             phase,
@@ -191,6 +178,8 @@ def execute_hook_statements(
                     if status == "timeout" and cancellation_failed.is_set()
                     else "hook_timed_out"
                     if status == "timeout"
+                    else map_error_code(exc)
+                    if map_error_code is not None
                     else safe_error_code(exc)
                 )
                 failure = _outcome(phase, index, status, started, code)
@@ -220,7 +209,13 @@ def execute_hook_statements(
                 except Exception:
                     pass
         index = len(outcomes) + 1
-        failure = _outcome(phase, index, "failed", time.perf_counter(), safe_error_code(exc))
+        failure = _outcome(
+            phase,
+            index,
+            "failed",
+            time.perf_counter(),
+            map_error_code(exc) if map_error_code is not None else safe_error_code(exc),
+        )
         raise SqlHookExecutionError(failure) from None
     except BaseException:
         raise
@@ -251,10 +246,12 @@ def dbapi_hook_executor(
     autocommit: bool = False,
     client_watchdog: bool = True,
     is_timeout: Callable[[BaseException], bool] | None = None,
+    execute_statement: Callable[[Any, Any, HookExecutionStatement, str, float], None] | None = None,
+    map_error_code: Callable[[BaseException], str] | None = None,
 ) -> list[HookStatementOutcome]:
     """Adapt a DB-API cursor to :func:`execute_hook_statements`."""
-    _validate_runtime_hook_statements(statements, str(context["phase"]))
     holder: dict[str, Any] = {}
+    statement_index = 0
     conn: Any | None = None
     try:
         conn = connect()
@@ -278,10 +275,15 @@ def dbapi_hook_executor(
         raise
 
     def run(conn: Any, sql: str, timeout_seconds: float) -> None:
+        nonlocal statement_index
         cur = holder["cursor"]
         if configure_timeout is not None:
             configure_timeout(conn, cur, timeout_seconds)
-        if execute is not None:
+        statement = statements[statement_index]
+        statement_index += 1
+        if execute_statement is not None:
+            execute_statement(conn, cur, statement, sql, timeout_seconds)
+        elif execute is not None:
             execute(conn, cur, sql, timeout_seconds)
         else:
             cur.execute(sql)
@@ -319,4 +321,5 @@ def dbapi_hook_executor(
         else None,
         client_watchdog=client_watchdog,
         is_timeout=is_timeout,
+        map_error_code=map_error_code,
     )

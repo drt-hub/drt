@@ -75,16 +75,30 @@ duration vocabulary (`30s`, `5m`, `1 hour`), defaults to `5m`, applies per
 statement, and may not exceed `1h`. Scalar SQL entries and empty phase lists
 are invalid.
 
-Each hook item must be exactly one SQL statement. One trailing semicolon is
-allowed; semicolons inside single- or double-quoted values, dollar-quoted
-values, and SQL comments do not count as statement separators. drt rejects
-transaction-control statements that begin with `BEGIN`, `START`, `COMMIT`,
-`END`, `ROLLBACK`, `ABORT`, `SAVEPOINT`, `RELEASE`, `SET`, `RESET`, `DISCARD`,
-or `DEALLOCATE`, as well as `PREPARE TRANSACTION`. `LOCK` is allowed. This is
-checked when configuration is loaded and again immediately before execution;
-unsafe SQL is reported without echoing the SQL text. `CALL` and `DO` bodies
-are not inspected, so procedures and anonymous blocks remain a residual risk;
-use a least-privilege database role and review hook code accordingly.
+Hook SQL is operator-authored trusted code, with the same trust boundary as the
+sync YAML and raw model SQL. The guard is an accident-prevention measure, not a
+defense against a malicious operator or SQL: it prevents an accidental
+transaction-control command, timeout change, or second statement from ending
+the hook transaction or changing its timeout. It is not a complete SQL
+security boundary. For example, `SELECT set_config('statement_timeout', '0',
+true)`, functions that perform their own transaction control, and `DO`/`CALL`
+bodies remain residual risks and are documented rather than claimed to be
+prevented. Use code review and least-privilege database roles accordingly.
+
+For PostgreSQL destinations, the server validates each ordinary hook statement
+with `PREPARE`, `EXECUTE`, and `DEALLOCATE`. PostgreSQL therefore accepts only
+one prepared `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, or `VALUES`
+statement; `COMMIT`, `ROLLBACK`, `BEGIN`, `SET`, `RESET`, and multi-statement
+strings are rejected without exposing SQL text in the outcome. The one supported
+utility form is `REFRESH MATERIALIZED VIEW [CONCURRENTLY]` followed by one or
+two plain or double-quoted identifiers, with no semicolon, comment, backslash,
+or other extra syntax. `CALL`, `DO`, DDL, `VACUUM`, and other utility
+statements are not supported for PostgreSQL destinations yet. Other source
+connectors retain their backend-specific SQL behavior.
+
+Configuration validation does only cheap, parser-free checks: SQL must be
+non-blank, no longer than 64 KiB, and a statement beginning with `REFRESH` must
+match the supported utility form. It does not attempt to tokenize SQL.
 
 Templates are strict. Every phase receives `run_id`, `rows_synced`, `status`,
 and `var('name', default)`. Sync phases also receive `sync_name` and

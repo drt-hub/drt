@@ -134,36 +134,27 @@ def test_hook_defaults_and_duration_vocabulary() -> None:
     assert long.timeout_seconds == 3600
 
 
-@pytest.mark.parametrize(
-    "sql",
-    [
+def test_hook_sql_config_validation_does_not_parse_sql() -> None:
+    for sql in (
         "BEGIN",
-        "START TRANSACTION",
-        "COMMIT",
-        "END",
-        "ROLLBACK",
-        "ABORT",
-        "SAVEPOINT hook_savepoint",
-        "RELEASE SAVEPOINT hook_savepoint",
         "SET statement_timeout = 0",
-        "RESET statement_timeout",
-        "DISCARD ALL",
-        "DEALLOCATE hook_statement",
-        "PREPARE TRANSACTION 'hook-transaction'",
-        "COMMIT PREPARED 'hook-transaction'",
-        "ROLLBACK PREPARED 'hook-transaction'",
         "SELECT 1; SELECT 2",
-        "SELECT 1;;",
-        "SELECT 'unterminated",
-        "SELECT $$unterminated",
-        "SELECT 1 /* unterminated",
-    ],
-)
-def test_hook_sql_rejects_transaction_control_and_unsafe_shapes(sql: str) -> None:
-    with pytest.raises(ValidationError) as raised:
-        HookStatement(sql=sql)
+        "SELECT E'escaped\\\\; semicolon'",
+    ):
+        assert HookStatement(sql=sql).sql == sql
 
-    assert sql not in json.dumps(raised.value.errors(include_input=False, include_url=False))
+
+def test_hook_sql_rejects_oversize_and_malformed_refresh_without_echoing_sql() -> None:
+    with pytest.raises(ValidationError) as raised:
+        HookStatement(sql="x" * (64 * 1024 + 1))
+    assert "64 KiB" in str(raised.value)
+
+    malformed = "REFRESH MATERIALIZED VIEW hook_view; SELECT secret_hook_value"
+    with pytest.raises(ValidationError) as raised:
+        HookStatement(sql=malformed)
+    assert "secret_hook_value" not in json.dumps(
+        raised.value.errors(include_input=False, include_url=False)
+    )
 
 
 @pytest.mark.parametrize(
@@ -173,11 +164,8 @@ def test_hook_sql_rejects_transaction_control_and_unsafe_shapes(sql: str) -> Non
         "UPDATE hook_audit SET id = 2",
         "DELETE FROM hook_audit WHERE id = 2",
         "REFRESH MATERIALIZED VIEW hook_view",
+        'REFRESH MATERIALIZED VIEW CONCURRENTLY "hook schema"."hook view"',
         "SELECT fn()",
-        "SELECT 'a; b'",
-        "SELECT $$a; b$$",
-        "-- a semicolon in a comment ;\nSELECT 1",
-        "/* a semicolon in a comment ; */ SELECT 1;",
         "LOCK TABLE hook_audit IN ACCESS SHARE MODE",
     ],
 )
@@ -194,7 +182,7 @@ destination: {type: rest_api, url: https://example.test}
 sync:
   hooks:
     pre_extract:
-      - sql: "COMMIT secret_hook_value"
+      - sql: "REFRESH MATERIALIZED VIEW secret_hook_value; SELECT 1"
 """
     )
 

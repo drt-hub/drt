@@ -35,6 +35,7 @@ HookStatus = Literal["running", "success", "partial", "failed", "interrupted"]
 
 DEFAULT_HOOK_TIMEOUT = "5m"
 MAX_HOOK_TIMEOUT = timedelta(hours=1)
+MAX_HOOK_SQL_LENGTH = 64 * 1024
 _DURATION_JSON_PATTERN = DURATION_JSON_PATTERN
 
 # Source hooks require a cancellation path in addition to a native statement
@@ -58,166 +59,35 @@ MYSQL_DESTINATION_HOOKS_UNSUPPORTED = (
 )
 BIGQUERY_SOURCE_HOOKS_UNSUPPORTED = "BigQuery source hooks are not supported yet"
 
-_HOOK_IDENTIFIER = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
-_HOOK_DOLLAR_QUOTE = re.compile(r"\$(?:[A-Za-z_][A-Za-z0-9_]*)?\$")
-_JINJA_DELIMITERS = (("{{", "}}"), ("{%", "%}"), ("{#", "#}"))
-_FORBIDDEN_HOOK_FIRST_KEYWORDS = frozenset(
-    {
-        "BEGIN",
-        "START",
-        "COMMIT",
-        "END",
-        "ROLLBACK",
-        "ABORT",
-        "SAVEPOINT",
-        "RELEASE",
-        "SET",
-        "RESET",
-        "DISCARD",
-        "DEALLOCATE",
-    }
+_HOOK_IDENTIFIER = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"\\;]|"")*")'
+POSTGRES_REFRESH_MATERIALIZED_VIEW = re.compile(
+    rf"\s*REFRESH\s+MATERIALIZED\s+VIEW(?:\s+CONCURRENTLY)?\s+"
+    rf"{_HOOK_IDENTIFIER}(?:\.{_HOOK_IDENTIFIER})?\s*",
+    re.IGNORECASE,
 )
 
 
 class HookSqlValidationError(ValueError):
-    """A content-free error for an unsafe hook SQL shape."""
-
-
-def _skip_quoted_hook_sql(sql: str, index: int, quote: str) -> int:
-    """Return the index after a SQL single- or double-quoted value."""
-    index += 1
-    while index < len(sql):
-        if sql[index] == "\\" and quote == "'":
-            # Accept the escape form used by PostgreSQL E-strings and reject
-            # neither it nor a semicolon hidden behind the escaped character.
-            if index + 1 >= len(sql):
-                raise HookSqlValidationError("hook SQL cannot be safely tokenized.")
-            index += 2
-            continue
-        if sql[index] == quote:
-            if index + 1 < len(sql) and sql[index + 1] == quote:
-                index += 2
-                continue
-            return index + 1
-        index += 1
-    raise HookSqlValidationError("hook SQL cannot be safely tokenized.")
-
-
-def _skip_hook_block_comment(sql: str, index: int) -> int:
-    """Return the index after a (possibly nested) SQL block comment."""
-    depth = 1
-    index += 2
-    while index < len(sql):
-        if sql.startswith("/*", index):
-            depth += 1
-            index += 2
-        elif sql.startswith("*/", index):
-            depth -= 1
-            index += 2
-            if depth == 0:
-                return index
-        else:
-            index += 1
-    raise HookSqlValidationError("hook SQL cannot be safely tokenized.")
-
-
-def _tokenize_hook_sql(sql: str) -> tuple[str, ...]:
-    """Tokenize only what is needed to police hook transaction boundaries.
-
-    This is deliberately not a SQL parser. It recognizes comments, quoted
-    strings/identifiers, dollar-quoted strings, identifiers, and top-level
-    semicolons. Anything else is treated as statement content. That keeps the
-    check small while ensuring semicolons inside SQL literals/comments cannot
-    be mistaken for statement separators.
-    """
-    tokens: list[str] = []
-    saw_statement_content = False
-    saw_separator = False
-    separator_count = 0
-    index = 0
-    while index < len(sql):
-        char = sql[index]
-        if char.isspace():
-            index += 1
-            continue
-        if sql.startswith("--", index):
-            newline = sql.find("\n", index + 2)
-            index = len(sql) if newline < 0 else newline + 1
-            continue
-        if sql.startswith("/*", index):
-            index = _skip_hook_block_comment(sql, index)
-            continue
-        jinja_skipped = False
-        for opening, closing in _JINJA_DELIMITERS:
-            if sql.startswith(opening, index):
-                end = sql.find(closing, index + 2)
-                if end < 0:
-                    raise HookSqlValidationError("hook SQL cannot be safely tokenized.")
-                index = end + 2
-                saw_statement_content = True
-                jinja_skipped = True
-                break
-        if jinja_skipped:
-            continue
-        if char == ";":
-            separator_count += 1
-            if separator_count > 1:
-                raise HookSqlValidationError("hook SQL must contain exactly one statement.")
-            saw_separator = True
-            index += 1
-            continue
-        if ord(char) == 0:
-            raise HookSqlValidationError("hook SQL cannot be safely tokenized.")
-        if char in {"'", '"'}:
-            if saw_separator:
-                raise HookSqlValidationError("hook SQL must contain exactly one statement.")
-            index = _skip_quoted_hook_sql(sql, index, char)
-            saw_statement_content = True
-            continue
-        if char == "$":
-            match = _HOOK_DOLLAR_QUOTE.match(sql, index)
-            if match is not None:
-                if saw_separator:
-                    raise HookSqlValidationError("hook SQL must contain exactly one statement.")
-                delimiter = match.group(0)
-                end = sql.find(delimiter, match.end())
-                if end < 0:
-                    raise HookSqlValidationError("hook SQL cannot be safely tokenized.")
-                index = end + len(delimiter)
-                saw_statement_content = True
-                continue
-        identifier = _HOOK_IDENTIFIER.match(sql, index)
-        if identifier is not None:
-            if saw_separator:
-                raise HookSqlValidationError("hook SQL must contain exactly one statement.")
-            tokens.append(identifier.group(0).upper())
-            saw_statement_content = True
-            index = identifier.end()
-            continue
-        if saw_separator:
-            raise HookSqlValidationError("hook SQL must contain exactly one statement.")
-        saw_statement_content = True
-        index += 1
-
-    if not saw_statement_content:
-        raise HookSqlValidationError("hook SQL must contain one statement.")
-    return tuple(tokens)
+    """A content-free error for an invalid cheap hook SQL check."""
 
 
 def validate_hook_sql_shape(sql: str) -> None:
-    """Reject multi-statement and transaction-control hook SQL.
+    """Run only cheap checks; the PostgreSQL server validates executable SQL."""
+    if not sql.strip():
+        raise HookSqlValidationError("hook SQL must be non-blank.")
+    if len(sql) > MAX_HOOK_SQL_LENGTH:
+        raise HookSqlValidationError("hook SQL exceeds the 64 KiB size limit.")
+    if sql.lstrip().upper().startswith("REFRESH") and not is_postgres_refresh_materialized_view(
+        sql
+    ):
+        raise HookSqlValidationError(
+            "REFRESH MATERIALIZED VIEW hooks must use the supported identifier form."
+        )
 
-    The check intentionally does not inspect ``CALL`` or ``DO`` bodies; a
-    procedure or anonymous block can still perform transaction-like work
-    according to the backend's rules. The database role and code review remain
-    the security boundary for that residual risk.
-    """
-    tokens = _tokenize_hook_sql(sql)
-    first = tokens[0] if tokens else None
-    if first in _FORBIDDEN_HOOK_FIRST_KEYWORDS:
-        raise HookSqlValidationError("hook SQL may not begin with a transaction-control command.")
-    if first == "PREPARE" and len(tokens) > 1 and tokens[1] == "TRANSACTION":
-        raise HookSqlValidationError("hook SQL may not prepare a transaction.")
+
+def is_postgres_refresh_materialized_view(sql: str) -> bool:
+    """Return whether *sql* is the one supported PostgreSQL utility hook."""
+    return POSTGRES_REFRESH_MATERIALIZED_VIEW.fullmatch(sql) is not None
 
 
 def _not_executed_yet(phase: str) -> str:
@@ -252,12 +122,25 @@ class HookStatement(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    sql: str = Field(min_length=1, json_schema_extra={"pattern": r"\S"})
+    sql: str = Field(
+        min_length=1,
+        max_length=MAX_HOOK_SQL_LENGTH,
+        json_schema_extra={"pattern": r"\S"},
+    )
     timeout: str = Field(
         default=DEFAULT_HOOK_TIMEOUT,
         pattern=_DURATION_JSON_PATTERN,
         description="Positive per-statement duration, at most 1 hour.",
     )
+
+    @field_validator("sql", mode="before")
+    @classmethod
+    def _hook_sql_size(cls, value: Any) -> Any:
+        if isinstance(value, str) and len(value) > MAX_HOOK_SQL_LENGTH:
+            raise PydanticCustomError(
+                "hook_sql_too_long", "hook SQL exceeds the 64 KiB size limit."
+            )
+        return value
 
     @field_validator("sql")
     @classmethod

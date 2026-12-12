@@ -16,7 +16,7 @@ psycopg2 = pytest.importorskip("psycopg2")
 testcontainers_postgres = pytest.importorskip("testcontainers.postgres")
 
 
-def test_postgres_destination_post_load_hook_commits_transaction() -> None:
+def test_postgres_destination_post_load_hook_commits_insert_update_delete() -> None:
     require_docker()
     with testcontainers_postgres.PostgresContainer(
         "postgres:16-alpine",
@@ -46,13 +46,15 @@ def test_postgres_destination_post_load_hook_commits_transaction() -> None:
         )
         try:
             with connection.cursor() as cursor:
-                cursor.execute("CREATE TABLE hook_audit (id INTEGER NOT NULL)")
+                cursor.execute(
+                    "CREATE TABLE hook_audit (id INTEGER NOT NULL, value INTEGER NOT NULL)"
+                )
             connection.commit()
         finally:
             connection.close()
 
         PostgresDestination().execute_hook(
-            [HookExecutionStatement("INSERT INTO hook_audit VALUES (7)", 5.0)],
+            [HookExecutionStatement("INSERT INTO hook_audit VALUES (7, 1)", 5.0)],
             config,
             {"phase": "post_load"},
             None,
@@ -72,9 +74,36 @@ def test_postgres_destination_post_load_hook_commits_transaction() -> None:
         finally:
             verify.close()
 
+        PostgresDestination().execute_hook(
+            [HookExecutionStatement("UPDATE hook_audit SET value = 2 WHERE id = 7", 5.0)],
+            config,
+            {"phase": "post_load"},
+            None,
+        )
+        PostgresDestination().execute_hook(
+            [HookExecutionStatement("DELETE FROM hook_audit WHERE id = 7", 5.0)],
+            config,
+            {"phase": "post_load"},
+            None,
+        )
 
-def test_postgres_hook_cannot_end_transaction_before_the_executor_commits() -> None:
-    """Runtime preflight blocks transaction control before any hook SQL runs."""
+        verify = psycopg2.connect(
+            host=host,
+            port=port,
+            dbname="testdb",
+            user="admin",
+            password="adminpass",
+        )
+        try:
+            with verify.cursor() as cursor:
+                cursor.execute("SELECT count(*) FROM hook_audit")
+                assert cursor.fetchone()[0] == 0
+        finally:
+            verify.close()
+
+
+def test_postgres_hook_server_rejects_transaction_control_and_multistatements() -> None:
+    """PREPARE rejects unsafe forms and the surrounding transaction rolls back."""
     require_docker()
     with testcontainers_postgres.PostgresContainer(
         "postgres:16-alpine",
@@ -109,18 +138,24 @@ def test_postgres_hook_cannot_end_transaction_before_the_executor_commits() -> N
         finally:
             setup.close()
 
-        with pytest.raises(SqlHookExecutionError) as raised:
-            PostgresDestination().execute_hook(
-                [
-                    HookExecutionStatement("INSERT INTO hook_transaction_guard VALUES (9)", 5.0),
-                    HookExecutionStatement("COMMIT", 5.0),
-                ],
-                config,
-                {"phase": "post_load"},
-                None,
-            )
+        for index, sql in enumerate(
+            ["COMMIT", "SET statement_timeout = 0", "SELECT 1; SELECT 2", "BEGIN"],
+            start=1,
+        ):
+            with pytest.raises(SqlHookExecutionError) as raised:
+                PostgresDestination().execute_hook(
+                    [
+                        HookExecutionStatement(
+                            f"INSERT INTO hook_transaction_guard VALUES ({index})", 5.0
+                        ),
+                        HookExecutionStatement(sql, 5.0),
+                    ],
+                    config,
+                    {"phase": "post_load"},
+                    None,
+                )
 
-        assert raised.value.outcome.error_code == "invalid_hook_sql"
+            assert raised.value.outcome.error_code == "hook_statement_not_allowed"
 
         verify = psycopg2.connect(
             host=host,
@@ -133,6 +168,67 @@ def test_postgres_hook_cannot_end_transaction_before_the_executor_commits() -> N
             with verify.cursor() as cursor:
                 cursor.execute("SELECT count(*) FROM hook_transaction_guard")
                 assert cursor.fetchone()[0] == 0
+        finally:
+            verify.close()
+
+
+def test_postgres_destination_refresh_materialized_view_hook_works() -> None:
+    require_docker()
+    with testcontainers_postgres.PostgresContainer(
+        "postgres:16-alpine",
+        username="admin",
+        password="adminpass",
+        dbname="testdb",
+        driver=None,
+    ) as container:
+        config = PostgresDestinationConfig(
+            type="postgres",
+            host=container.get_container_host_ip(),
+            port=int(container.get_exposed_port(5432)),
+            dbname="testdb",
+            user="admin",
+            password="adminpass",
+            table="dest_users",
+            upsert_key=["id"],
+        )
+        connection = psycopg2.connect(
+            host=config.host,
+            port=config.port,
+            dbname=config.dbname,
+            user=config.user,
+            password=config.password,
+        )
+        try:
+            with connection.cursor() as cursor:
+                cursor.execute("CREATE TABLE hook_source (id INTEGER NOT NULL)")
+                cursor.execute("INSERT INTO hook_source VALUES (1)")
+                cursor.execute(
+                    "CREATE MATERIALIZED VIEW hook_view AS SELECT count(*) AS row_count "
+                    "FROM hook_source"
+                )
+                cursor.execute("INSERT INTO hook_source VALUES (2)")
+            connection.commit()
+        finally:
+            connection.close()
+
+        PostgresDestination().execute_hook(
+            [HookExecutionStatement("REFRESH MATERIALIZED VIEW hook_view", 5.0)],
+            config,
+            {"phase": "post_load"},
+            None,
+        )
+
+        verify = psycopg2.connect(
+            host=config.host,
+            port=config.port,
+            dbname=config.dbname,
+            user=config.user,
+            password=config.password,
+        )
+        try:
+            with verify.cursor() as cursor:
+                cursor.execute("SELECT row_count FROM hook_view")
+                assert cursor.fetchone()[0] == 2
         finally:
             verify.close()
 
