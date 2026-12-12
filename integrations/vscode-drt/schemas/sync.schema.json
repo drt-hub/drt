@@ -2218,6 +2218,7 @@
       "description": "One ordered SQL statement in a hook phase.",
       "properties": {
         "sql": {
+          "maxLength": 65536,
           "minLength": 1,
           "pattern": "\\S",
           "title": "Sql",
