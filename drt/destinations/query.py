@@ -75,7 +75,11 @@ def validate_read_back_keys(config: DestinationConfig, key_cols: list[str]) -> l
     if not isinstance(config, DuckDBDestinationConfig):
         return key_cols
 
-    from drt.destinations.duckdb import DuckDBDestination
+    from drt.destinations.duckdb import (
+        DuckDBDestination,
+        _require_matching_merge_constraint,
+        _table_parts,
+    )
 
     conn = DuckDBDestination._connect_read_only(config)
     try:
@@ -111,6 +115,22 @@ def validate_read_back_keys(config: DestinationConfig, key_cols: list[str]) -> l
                     f"logical column {actual!r}."
                 )
             resolved.append(actual)
+        schema, table = _table_parts(config.table)
+        table_result = conn.execute(
+            """SELECT schema_name, table_name
+            FROM duckdb_tables()
+            WHERE lower(schema_name) = lower(?) AND lower(table_name) = lower(?)""",
+            [schema, table],
+        )
+        table_matches = table_result.fetchall()
+        if len(table_matches) == 1:
+            actual_schema, actual_table = (str(value) for value in table_matches[0])
+            constraints = conn.execute(
+                """SELECT constraint_type, constraint_column_names
+                FROM duckdb_constraints() WHERE schema_name = ? AND table_name = ?""",
+                [actual_schema, actual_table],
+            ).fetchall()
+            _require_matching_merge_constraint(key_cols, resolved, config.table, constraints)
         return resolved
     finally:
         conn.close()
@@ -412,11 +432,17 @@ def _fetch_rows_databricks(
 
 
 class _DuckDBRows(list[dict[str, Any]]):
-    """Rows plus the native JSON columns found in the DuckDB result."""
+    """Rows plus DuckDB result metadata used by the diff engine."""
 
-    def __init__(self, rows: list[dict[str, Any]], json_columns: set[str]) -> None:
+    def __init__(
+        self,
+        rows: list[dict[str, Any]],
+        json_columns: set[str],
+        column_types: dict[str, str],
+    ) -> None:
         super().__init__(rows)
         self.json_columns = json_columns
+        self.column_types = column_types
 
 
 def _fetch_rows_duckdb(
@@ -464,9 +490,15 @@ def _normalize_duckdb_rows(
         for position, column in enumerate(description)
         if len(column) > 1 and str(column[1]).upper() == "JSON"
     }
+    column_types = {
+        columns[position]: str(description[position][1]).upper()
+        for position in range(len(columns))
+        if position < len(description) and len(description[position]) > 1
+    }
     return _DuckDBRows(
         [dict(zip(columns, row)) for row in rows],
         {columns[position] for position in json_positions},
+        column_types,
     )
 
 
@@ -704,6 +736,7 @@ def _fetch_rows_by_keys_duckdb(
     try:
         result: list[dict[str, Any]] = []
         json_columns: set[str] = set()
+        column_types: dict[str, str] = {}
         for batch in _chunks(key_tuples, batch_size):
             if len(key_cols) == 1:
                 placeholders = ", ".join("?" for _ in batch)
@@ -717,7 +750,8 @@ def _fetch_rows_by_keys_duckdb(
             )
             result.extend(rows)
             json_columns.update(rows.json_columns)
-        return _DuckDBRows(result, json_columns)
+            column_types.update(rows.column_types)
+        return _DuckDBRows(result, json_columns, column_types)
     finally:
         conn.close()
 

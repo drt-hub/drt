@@ -776,6 +776,77 @@ def test_compute_diff_compares_duckdb_json_scalars_as_writer_serialized_text(
     ]
 
 
+def test_compute_diff_coerces_source_values_to_duckdb_types(tmp_path: Path) -> None:
+    path = tmp_path / "typed-diff.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users ("
+        "id INTEGER PRIMARY KEY, amount DECIMAL(10, 2), "
+        "event_ts TIMESTAMP, event_tstz TIMESTAMP WITH TIME ZONE, "
+        "event_date DATE, enabled BOOLEAN, external_id UUID"
+        "); INSERT INTO users VALUES ("
+        "1, 12.34, TIMESTAMP '2026-01-02 03:04:05', "
+        "TIMESTAMPTZ '2026-01-02 03:04:05+00', DATE '2026-01-02', "
+        "true, '12345678-1234-5678-1234-567812345678')",
+    )
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    unchanged = compute_diff(
+        [
+            {
+                "id": 1,
+                "amount": "12.34",
+                "event_ts": "2026-01-02 03:04:05",
+                "event_tstz": "2026-01-02T03:04:05+00:00",
+                "event_date": "2026-01-02",
+                "enabled": "true",
+                "external_id": "12345678-1234-5678-1234-567812345678",
+            }
+        ],
+        config,
+        _options(),
+    )
+    changed = compute_diff(
+        [
+            {
+                "id": 1,
+                "amount": "12.35",
+                "event_ts": "2026-01-02 03:04:05",
+                "event_tstz": "2026-01-02T03:04:05+00:00",
+                "event_date": "2026-01-02",
+                "enabled": "true",
+                "external_id": "12345678-1234-5678-1234-567812345678",
+            }
+        ],
+        config,
+        _options(),
+    )
+
+    assert unchanged.updated == []
+    assert len(changed.updated) == 1
+    old, new = changed.updated[0]
+    assert old["amount"] == Decimal("12.34")
+    assert old["event_ts"] == dt.datetime(2026, 1, 2, 3, 4, 5)
+    assert old["event_date"] == dt.date(2026, 1, 2)
+    assert old["enabled"] is True
+    assert new["amount"] == "12.35"
+
+
+def test_compute_diff_requires_matching_merge_constraint(tmp_path: Path) -> None:
+    path = tmp_path / "no-key-diff.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER, name VARCHAR)")
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    with pytest.raises(
+        ValueError,
+        match=(
+            r"DuckDB destination upsert_key \['id'\] must match a PRIMARY KEY "
+            r"or UNIQUE constraint on table 'users'\."
+        ),
+    ):
+        compute_diff([{"id": 1, "name": "Ada"}], config, _options())
+
+
 def test_compute_diff_resolves_duckdb_upsert_key_case_insensitively(tmp_path: Path) -> None:
     path = tmp_path / "case-insensitive-key-diff.duckdb"
     _seed(

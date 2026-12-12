@@ -84,6 +84,26 @@ def _table_parts(table: str) -> tuple[str, str]:
     return parts[-2], parts[-1]
 
 
+def _require_matching_merge_constraint(
+    configured_key: list[str] | None,
+    resolved_key: list[str],
+    table: str,
+    constraints: list[tuple[Any, Any]],
+) -> None:
+    """Require a PRIMARY KEY or UNIQUE constraint covering the merge key."""
+    normalized_key = set(resolved_key)
+    usable = any(
+        str(constraint_type).upper() in {"PRIMARY KEY", "UNIQUE"}
+        and {str(column) for column in constraint_columns} == normalized_key
+        for constraint_type, constraint_columns in constraints
+    )
+    if not usable:
+        raise ValueError(
+            f"DuckDB destination upsert_key {configured_key!r} must match a PRIMARY KEY "
+            f"or UNIQUE constraint on table {table!r}."
+        )
+
+
 class DuckDBDestination:
     """Write rows to, and read back rows from, a pre-created local DuckDB table."""
 
@@ -295,17 +315,9 @@ class DuckDBDestination:
             [actual_schema, actual_table],
         )
         constraints = cur.fetchall()
-        normalized_key = set(key_columns)
-        usable = any(
-            str(constraint_type).upper() in {"PRIMARY KEY", "UNIQUE"}
-            and {str(column) for column in constraint_columns} == normalized_key
-            for constraint_type, constraint_columns in constraints
+        _require_matching_merge_constraint(
+            config.upsert_key, key_columns, config.table, constraints
         )
-        if not usable:
-            raise ValueError(
-                f"DuckDB destination upsert_key {config.upsert_key!r} must match a PRIMARY KEY "
-                f"or UNIQUE constraint on table {config.table!r}."
-            )
         self._table_columns = columns
         self._table_types = types
         self._upsert_key = key_columns

@@ -16,8 +16,11 @@ Out of scope (tracked separately):
 
 from __future__ import annotations
 
+import datetime as dt
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 from typing import Any
+from uuid import UUID
 
 from drt.config.models import (
     ClickHouseDestinationConfig,
@@ -265,17 +268,86 @@ def _changed_fields_for_config(
     new: dict[str, Any],
     *,
     json_columns: set[str] | None = None,
+    column_types: dict[str, str] | None = None,
     include_removed: bool = False,
 ) -> dict[str, tuple[Any, Any]]:
     """Compare rows using the destination's value representation."""
     if isinstance(config, DuckDBDestinationConfig):
         old = _align_case_insensitive(old, new)
         json_columns = set(json_columns or ())
+        column_types = {name.lower(): type_name for name, type_name in (column_types or {}).items()}
         new = {
-            column: _json_bind(value) if column in json_columns else value
+            column: (
+                _json_bind(value)
+                if column in json_columns
+                else _coerce_duckdb_value(value, column_types.get(column.lower()), old.get(column))
+            )
             for column, value in new.items()
         }
     return DiffResult.changed_fields(old, new, include_removed=include_removed)
+
+
+def _coerce_duckdb_value(value: Any, column_type: str | None, old: Any = None) -> Any:
+    """Coerce a source value to the Python value DuckDB returns for a column."""
+    if value is None or not column_type:
+        return value
+    normalized = column_type.upper()
+    base = normalized.split("(", 1)[0].strip()
+    try:
+        if base in {"VARCHAR", "CHAR", "BPCHAR", "TEXT", "STRING"}:
+            return value if isinstance(value, str) else str(value)
+        if base in {
+            "TINYINT",
+            "SMALLINT",
+            "INTEGER",
+            "BIGINT",
+            "HUGEINT",
+            "UTINYINT",
+            "USMALLINT",
+            "UINTEGER",
+            "UBIGINT",
+        }:
+            return value if isinstance(value, int) and not isinstance(value, bool) else int(value)
+        if base in {"FLOAT", "REAL", "DOUBLE"}:
+            return value if isinstance(value, float) else float(value)
+        if base in {"DECIMAL", "NUMERIC"}:
+            return value if isinstance(value, Decimal) else Decimal(str(value))
+        if base == "BOOLEAN":
+            if isinstance(value, str):
+                lowered = value.strip().lower()
+                if lowered in {"true", "t", "1"}:
+                    return True
+                if lowered in {"false", "f", "0"}:
+                    return False
+                return value
+            return bool(value)
+        if base == "DATE":
+            if isinstance(value, dt.datetime):
+                return value.date()
+            if isinstance(value, str):
+                return dt.date.fromisoformat(value)
+            return value
+        if base.startswith("TIMESTAMP"):
+            parsed = value
+            if isinstance(parsed, str):
+                parsed = dt.datetime.fromisoformat(parsed.replace("Z", "+00:00"))
+            if not isinstance(parsed, dt.datetime):
+                return value
+            with_timezone = "WITH TIME ZONE" in base or "WITH TIMEZONE" in base
+            if with_timezone:
+                if parsed.tzinfo is None:
+                    timezone = old.tzinfo if isinstance(old, dt.datetime) else None
+                    timezone = timezone or dt.datetime.now().astimezone().tzinfo
+                    return parsed.replace(tzinfo=timezone)
+                return parsed
+            if parsed.tzinfo is not None:
+                return parsed.astimezone().replace(tzinfo=None)
+            return parsed
+        if base == "UUID":
+            return value if isinstance(value, UUID) else UUID(str(value))
+    except (TypeError, ValueError, InvalidOperation):
+        return value
+    return value
 
 
 def _full_scan_relation(config: DestinationConfig, table: str) -> str:
@@ -772,6 +844,7 @@ def compute_diff(
     replaced: list[tuple[dict[str, Any], dict[str, Any]]] = []
     writes_full_row = _writes_full_row(config, sync_options)
     json_columns = set(getattr(dest_rows, "json_columns", set()))
+    column_types = dict(getattr(dest_rows, "column_types", {}))
 
     kept_values = 0
     # With fill_empty the writes are order-dependent when a key repeats in the source: the
@@ -791,6 +864,7 @@ def compute_diff(
             existing,
             record,
             json_columns=json_columns,
+            column_types=column_types,
             include_removed=writes_full_row,
         )
         if not changed:
@@ -810,7 +884,9 @@ def compute_diff(
         if kept:
             kept_values += len(kept)
             record = {**record, **{column: existing.get(column) for column in kept}}
-            if not _changed_fields_for_config(config, existing, record, json_columns=json_columns):
+            if not _changed_fields_for_config(
+                config, existing, record, json_columns=json_columns, column_types=column_types
+            ):
                 continue  # every difference was a kept value: nothing is written
         updated.append((existing, record))
         if track_writes:
