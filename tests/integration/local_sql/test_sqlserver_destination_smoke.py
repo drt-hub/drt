@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import os
+import platform
 from collections.abc import Iterator
 from typing import Any
 
@@ -11,7 +13,7 @@ from drt.config.models import SQLServerDestinationConfig, SyncOptions
 from drt.destinations.sql_utils import bracket_quote_ident
 from drt.destinations.sqlserver import SQLServerDestination
 
-from .conftest import require_docker
+from .conftest import require_docker, should_skip_sqlserver_startup_failure
 
 pytestmark = pytest.mark.local_sql_smoke
 
@@ -48,12 +50,18 @@ def sqlserver() -> Iterator[Any]:
         try:
             container.start()
             started = True
-        except Exception as exc:  # noqa: BLE001 — platform/image startup is skippable
+        except Exception as exc:  # noqa: BLE001 — startup policy decides whether to skip
             try:
                 container.stop()
-            except Exception:  # noqa: BLE001 — preserve the startup skip
+            except Exception:  # noqa: BLE001 — preserve the original startup exception
                 pass
-            pytest.skip(f"SQL Server container could not start within 120s: {exc}")
+            if should_skip_sqlserver_startup_failure(
+                ci=os.environ.get("CI"),
+                system=platform.system(),
+                machine=platform.machine(),
+            ):
+                pytest.skip(f"SQL Server container could not start within 120s: {exc}")
+            raise
         yield container
     finally:
         testcontainers_config.max_tries = old_max_tries
