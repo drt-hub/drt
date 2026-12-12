@@ -561,12 +561,6 @@ class SQLServerDestination(BaseSqlDestination):
                 self._validate_merge_upsert_constraint(cur, config)
             self._validate_sqlserver_key_equality(cur, records, config)
         schema = self._resolve_schema(config)
-        if config.mode == "merge":
-            assert config.upsert_key
-            for run_columns, _run_records in self._contiguous_signature_runs(records):
-                missing = [key for key in config.upsert_key if key not in run_columns]
-                if missing:
-                    raise ValueError(f"upsert_key columns missing from the model output: {missing}")
         result = SyncResult()
         if sync_options.on_error == "skip":
             if config.mode == "insert" and sync_options.mode != "mirror":
