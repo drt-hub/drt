@@ -143,7 +143,7 @@ def test_unsupported_destination_rejects_reserved_keys(key: str) -> None:
     destination = {"type": "slack", "webhook_url_env": "SLACK_WEBHOOK", key: True}
     if key == "on_schema_change":
         destination[key] = "ignore"
-    with pytest.raises(ValidationError, match="supported only for postgres and mysql"):
+    with pytest.raises(ValidationError, match="supported only for postgres, mysql, and clickhouse"):
         SyncConfig.model_validate(
             {"name": "users", "model": "select 1", "destination": destination}
         )

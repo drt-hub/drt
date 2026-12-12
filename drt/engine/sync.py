@@ -3056,7 +3056,9 @@ def _run_sync_body(
             # through an additive capability; otherwise the destination uses
             # its documented portable TEXT fallback.
             managed_fields = set(getattr(sync.destination, "model_fields_set", set()))
-            managed_table_configured = bool({"manage_table", "on_schema_change"} & managed_fields)
+            managed_table_configured = bool(
+                {"manage_table", "on_schema_change", "version_column"} & managed_fields
+            )
             if (
                 managed_table_configured
                 and isinstance(destination, ManagedDestinationTableCapable)

@@ -51,20 +51,38 @@ Example sync YAML:
 from __future__ import annotations
 
 import json
+import logging
 import uuid
+from dataclasses import dataclass
+from datetime import date, datetime
+from decimal import Decimal
 from typing import Any, Literal
 
 from drt.config.credentials import resolve_env
 from drt.config.models import ClickHouseDestinationConfig, DestinationConfig, SyncOptions
-from drt.destinations.base import SyncResult
+from drt.destinations.base import SyncResult, TablePreparation
 from drt.destinations.row_errors import RowError
-from drt.destinations.sql_utils import tag_query
+from drt.destinations.sql_utils import (
+    backtick_quote_ident_part,
+    check_mirror_supported,
+    tag_query,
+)
 from drt.engine.guards import (
     GuardTripped,
     delete_guards_enabled,
     judge_delete_guards,
     run_cleanup_preserving_guard,
 )
+
+
+@dataclass(frozen=True)
+class _ClickHouseTableColumn:
+    """The small part of DESCRIBE TABLE needed by managed-table checks."""
+
+    name: str
+    data_type: str
+    nullable: bool
+    has_default: bool
 
 
 class ClickHouseDestination:
@@ -88,10 +106,1181 @@ class ClickHouseDestination:
         # tracked strategy) is restricted to rows whose scope values are in
         # this set.
         self._mirror_scopes: set[tuple[Any, ...]] | None = None
+        # Managed destination tables (#760). ClickHouse has a separate HTTP
+        # command/query API rather than the DB-API cursor used by the SQL base.
+        self._managed_table_checked = False
+        self._managed_known_columns: dict[str, str] = {}
+        self._managed_known_destination_types: dict[str, str] = {}
+        self._managed_required_columns: set[str] = set()
+        self._managed_dry_run_created = False
+        self._managed_is_replacing_merge_tree: bool | None = None
+        self._managed_engine_name: str | None = None
+        self._managed_engine_version_column: str | None = None
+        self._managed_json_columns: set[str] = set()
+        self._managed_decimal_string_columns: set[str] = set()
 
     def supported_modes(self) -> frozenset[str]:
         """Declare the advanced sync modes implemented by ClickHouse."""
         return frozenset({"replace", "mirror"})
+
+    def prepare_table(
+        self,
+        records: list[dict[str, Any]],
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+        *,
+        dry_run: bool,
+    ) -> TablePreparation:
+        """Reconcile an opted-in ClickHouse table before a batch is written.
+
+        The check is deliberately independent of the insert path. Existing
+        ClickHouse configs do not issue an extra query, while managed configs
+        get the same plan/dry-run DDL preview contract as Postgres/MySQL.
+        """
+        configured_fields = set(getattr(config, "model_fields_set", set()))
+        self._managed_validate_record_shape(records)
+        if records:
+            self._validate_mirror_config(records, config, sync_options)
+        if (
+            not records
+            or not isinstance(config, ClickHouseDestinationConfig)
+            or not ({"manage_table", "on_schema_change", "version_column"} & configured_fields)
+        ):
+            return TablePreparation(records)
+        batch_columns = self._managed_union_columns(records)
+        normalized_batch = {column: column for column in batch_columns}
+        # Preserve the first-seen order from the batch. This is part of the
+        # plan/apply contract: iterating a set here made equivalent plans vary
+        # with PYTHONHASHSEED.
+        unseen = [
+            column for column in normalized_batch if column not in self._managed_known_columns
+        ]
+        active_upsert_keys = list(config.upsert_key or [])
+        self._managed_validate_upsert_key_values(records, active_upsert_keys, config.table)
+
+        source_by_name = dict(self._managed_known_columns)
+        source_by_name.update(normalized_batch)
+        source_columns = list(source_by_name.values())
+        self._managed_validate_version_column(
+            config,
+            source_by_name,
+            sync_options._source_column_types,
+            records,
+        )
+
+        if self._managed_table_checked:
+            self._managed_validate_declared_string_values(
+                records, sync_options._source_column_types
+            )
+            self._managed_validate_required_columns(records, config.table)
+            sparse = bool(config.upsert_key) and self._managed_batch_is_sparse(
+                records, self._managed_known_destination_types
+            )
+            if self._managed_is_replacing_merge_tree:
+                self._managed_validate_replacing_merge_records(
+                    records, self._managed_known_destination_types, config.table
+                )
+            self._managed_reconstruct_encoded_columns(
+                records,
+                self._managed_destination_columns(),
+                sync_options._source_column_types,
+                config.table,
+            )
+            self._managed_validate_values_against_destination_types(
+                records, self._managed_known_destination_types, config.table
+            )
+            if not unseen and not (sparse and self._managed_is_replacing_merge_tree is None):
+                return TablePreparation(self._managed_encode_json_columns(records))
+
+        table_q = self._quote_ident(config.table)
+        client = self._connect(config)
+        ddl: list[str] = []
+        warnings: list[str] = []
+        try:
+            exists_result = client.query(tag_query(f"EXISTS TABLE {table_q}", sync_options))
+            exists = bool(exists_result.result_rows and exists_result.result_rows[0][0])
+
+            if not exists and self._managed_dry_run_created:
+                new_columns = [normalized_batch[column] for column in unseen]
+                sync_options._managed_new_columns.update(new_columns)
+                if config.on_schema_change == "fail" and new_columns:
+                    raise self._managed_new_columns_error(config.table, new_columns)
+                self._managed_validate_declared_string_values(
+                    records, sync_options._source_column_types
+                )
+                if new_columns:
+                    for column in new_columns:
+                        ddl.append(
+                            self._managed_build_add_column(
+                                config,
+                                column,
+                                sync_options._source_column_types.get(column),
+                                records,
+                            )
+                        )
+                self._managed_known_columns.update(normalized_batch)
+                new_types = {
+                    column: self._managed_clickhouse_type(
+                        column, sync_options._source_column_types.get(column), records
+                    )
+                    for column in unseen
+                }
+                if self._managed_is_replacing_merge_tree:
+                    self._managed_validate_replacing_merge_records(
+                        records,
+                        {**self._managed_known_destination_types, **new_types},
+                        config.table,
+                    )
+                self._managed_known_destination_types.update(new_types)
+                self._managed_validate_values_against_destination_types(
+                    records, self._managed_known_destination_types, config.table
+                )
+                self._managed_table_checked = True
+                return TablePreparation(
+                    self._managed_encode_json_columns(records),
+                    ddl=ddl,
+                    warnings=warnings,
+                )
+
+            if not exists:
+                sync_options._managed_table_missing = True
+                if not config.manage_table:
+                    message = (
+                        f"Destination table {config.table!r} does not exist. Create it first, "
+                        "or set destination.manage_table: true to let drt create it."
+                    )
+                    if sync_options._planning:
+                        sync_options._managed_table_unavailable_reason = message
+                        self._managed_known_columns.update(normalized_batch)
+                        self._managed_table_checked = True
+                        return TablePreparation(records)
+                    raise ValueError(message)
+
+                self._managed_validate_declared_string_values(
+                    records, sync_options._source_column_types
+                )
+                statement = self._managed_build_create_table(
+                    config, source_columns, sync_options._source_column_types, records
+                )
+                if config.upsert_key:
+                    self._managed_engine_name = "ReplacingMergeTree"
+                    self._managed_is_replacing_merge_tree = True
+                    self._managed_engine_version_column = config.version_column
+                    self._managed_validate_replacing_merge_records(
+                        records, source_columns, config.table
+                    )
+                else:
+                    self._managed_engine_name = "MergeTree"
+                    self._managed_is_replacing_merge_tree = False
+                ddl.append(statement)
+                if config.upsert_key and not config.version_column:
+                    warnings.append(self._managed_replacing_warning(config.table))
+                if dry_run:
+                    self._managed_dry_run_created = True
+                    self._managed_required_columns = set(active_upsert_keys)
+                    self._managed_validate_required_columns(records, config.table)
+                    self._managed_known_columns.update(normalized_batch)
+                    self._managed_known_destination_types.update(
+                        {
+                            column: self._managed_clickhouse_type(
+                                column, sync_options._source_column_types.get(column), records
+                            )
+                            for column in normalized_batch
+                        }
+                    )
+                    self._managed_validate_values_against_destination_types(
+                        records, self._managed_known_destination_types, config.table
+                    )
+                    self._managed_table_checked = True
+                    return TablePreparation(
+                        self._managed_encode_json_columns(records),
+                        ddl=ddl,
+                        warnings=warnings,
+                    )
+
+                self._execute_managed_ddl(client, statement, "CREATE", config.table)
+                sync_options._executed_ddl.append(statement)
+                # IF NOT EXISTS may have raced with another creator, or the
+                # table may already have used a different engine.  Force the
+                # subsequent validation to inspect the real table metadata.
+                self._managed_engine_name = None
+                self._managed_is_replacing_merge_tree = None
+                self._managed_engine_version_column = None
+                exists = True
+
+            destination_columns = self._managed_describe_table(client, table_q)
+            if not destination_columns:
+                raise RuntimeError(
+                    f"Destination table {config.table!r} is still unavailable after CREATE."
+                )
+            by_name = {column.name: column for column in destination_columns}
+            self._managed_known_destination_types = {
+                column.name: column.data_type for column in destination_columns
+            }
+            self._managed_required_columns = {
+                column.name
+                for column in destination_columns
+                if not column.nullable and not column.has_default
+            }
+            new_columns = [column for column in source_columns if column not in by_name]
+            self._managed_validate_required_columns(records, config.table)
+            missing_upsert_columns = [key for key in active_upsert_keys if key not in by_name]
+            if missing_upsert_columns:
+                raise ValueError(
+                    f"Destination table {config.table!r} is missing upsert_key column(s) "
+                    f"{missing_upsert_columns}; drt never adds or changes key constraints."
+                )
+            sparse_columns = dict(self._managed_known_destination_types)
+            new_column_types: dict[str, str] = {}
+            if config.on_schema_change == "append_new_columns":
+                new_column_types = {
+                    column: self._managed_clickhouse_type(
+                        column, sync_options._source_column_types.get(column), records
+                    )
+                    for column in new_columns
+                }
+                sparse_columns.update(new_column_types)
+            engine_name, engine_version_column = self._managed_describe_engine(client, config.table)
+            if config.version_column and (
+                not self._managed_is_replacing_merge_tree
+                or engine_version_column != config.version_column
+            ):
+                configured = config.version_column
+                actual = engine_version_column or "no version column"
+                raise ValueError(
+                    f"Managed ClickHouse table {config.table!r} uses engine "
+                    f"{engine_name} with {actual}, not the configured version_column "
+                    f"{configured!r}; it must use ReplacingMergeTree({configured})."
+                )
+            if config.upsert_key and not self._managed_is_replacing_merge_tree:
+                raise ValueError(
+                    f"Managed ClickHouse table {config.table!r} has engine {engine_name}, but "
+                    "destination.upsert_key requires ReplacingMergeTree."
+                )
+            if not config.upsert_key and self._managed_is_replacing_merge_tree:
+                raise ValueError(
+                    f"Managed ClickHouse table {config.table!r} has engine {engine_name}, but "
+                    "destination.upsert_key is not configured; use the table's ReplacingMergeTree "
+                    "key or migrate the table to MergeTree."
+                )
+            if config.version_column:
+                destination_version = by_name.get(config.version_column)
+                if destination_version is None:
+                    raise ValueError(
+                        f"Destination table {config.table!r} is missing configured "
+                        f"destination.version_column {config.version_column!r}; migrate the "
+                        "table manually before using versioned replacement."
+                    )
+                destination_version_family = self._managed_type_family(
+                    destination_version.data_type
+                )
+                if destination_version_family not in {"integer", "datetime"}:
+                    raise ValueError(
+                        f"Destination table {config.table!r} version column "
+                        f"{config.version_column!r} has type {destination_version.data_type}, "
+                        "but it must be a UInt/Int or DateTime family column. Migrate the "
+                        "table before loading."
+                    )
+            self._managed_validate_declared_string_values(
+                records, sync_options._source_column_types
+            )
+            if self._managed_is_replacing_merge_tree:
+                self._managed_validate_replacing_merge_records(
+                    records, sparse_columns, config.table
+                )
+
+            self._managed_reconstruct_encoded_columns(
+                records,
+                by_name,
+                sync_options._source_column_types,
+                config.table,
+            )
+            incompatible = self._managed_incompatible_columns(
+                source_columns,
+                by_name,
+                sync_options._source_column_types,
+                records,
+            )
+            if incompatible:
+                raise ValueError(
+                    f"Source and destination types are incompatible for column(s) "
+                    f"{incompatible} in {config.table!r}. Migrate the table or cast/rename the "
+                    "model output; drt never retypes destination columns."
+                )
+            destination_types = {**self._managed_known_destination_types, **new_column_types}
+            self._managed_validate_values_against_destination_types(
+                records, destination_types, config.table
+            )
+
+            sync_options._managed_new_columns.update(new_columns)
+            if new_columns and config.on_schema_change == "fail":
+                raise self._managed_new_columns_error(config.table, new_columns)
+            elif new_columns:
+                statements = [
+                    self._managed_build_add_column(
+                        config,
+                        column,
+                        sync_options._source_column_types.get(column),
+                        records,
+                        data_type=new_column_types[column],
+                    )
+                    for column in new_columns
+                ]
+                if dry_run:
+                    ddl.extend(statements)
+                else:
+                    for statement in statements:
+                        self._execute_managed_ddl(client, statement, "ALTER", config.table)
+                        ddl.append(statement)
+                        sync_options._executed_ddl.append(statement)
+
+            self._managed_known_columns.update(normalized_batch)
+            self._managed_known_destination_types.update(new_column_types)
+            self._managed_table_checked = True
+            return TablePreparation(
+                self._managed_encode_json_columns(records),
+                ddl=ddl,
+                warnings=warnings,
+            )
+        finally:
+            client.close()
+
+    @staticmethod
+    def _managed_union_columns(records: list[dict[str, Any]]) -> list[str]:
+        columns: list[str] = []
+        seen: set[str] = set()
+        for record in records:
+            for column in record:
+                if column not in seen:
+                    seen.add(column)
+                    columns.append(column)
+        return columns
+
+    @staticmethod
+    def _managed_validate_record_shape(records: list[dict[str, Any]]) -> None:
+        """Reject empty records before any managed-table DDL can run."""
+        empty_indices = [i for i, record in enumerate(records) if not record]
+        if empty_indices:
+            raise ValueError(
+                f"records at index {empty_indices} have no fields at all -- nothing to write"
+            )
+
+    @staticmethod
+    def _managed_batch_is_sparse(
+        records: list[dict[str, Any]], destination_columns: dict[str, str]
+    ) -> bool:
+        return any(column not in record for record in records for column in destination_columns)
+
+    @staticmethod
+    def _managed_new_columns_error(table: str, columns: list[str]) -> ValueError:
+        return ValueError(
+            f"Source has new column(s) {sorted(columns)} not present in destination table "
+            f"{table!r}. Set destination.on_schema_change to fail or append_new_columns, "
+            "or migrate the table manually. drt never drops, renames, or retypes columns."
+        )
+
+    @staticmethod
+    def _managed_engine_arguments(engine_full: str) -> list[str]:
+        """Return top-level arguments from a ClickHouse engine expression."""
+        open_index = engine_full.find("(")
+        if open_index < 0:
+            return []
+
+        arguments: list[str] = []
+        argument_start = open_index + 1
+        depth = 0
+        quote: str | None = None
+        index = argument_start
+        while index < len(engine_full):
+            character = engine_full[index]
+            if quote is not None:
+                if character == quote:
+                    if index + 1 < len(engine_full) and engine_full[index + 1] == quote:
+                        index += 2
+                        continue
+                    quote = None
+                elif character == "\\" and quote in {"'", '"'}:
+                    index += 2
+                    continue
+            elif character in {"`", "'", '"'}:
+                quote = character
+            elif character == "(":
+                depth += 1
+            elif character == ")":
+                if depth == 0:
+                    arguments.append(engine_full[argument_start:index].strip())
+                    return arguments
+                depth -= 1
+            elif character == "," and depth == 0:
+                arguments.append(engine_full[argument_start:index].strip())
+                argument_start = index + 1
+            index += 1
+        return []
+
+    @classmethod
+    def _managed_replacing_version_column(cls, engine_full: str) -> str | None:
+        """Extract ReplacingMergeTree's first argument, if it has one."""
+        arguments = cls._managed_engine_arguments(engine_full)
+        version = arguments[0] if arguments else ""
+        if version.startswith("`") and version.endswith("`"):
+            version = version[1:-1].replace("``", "`")
+        return version or None
+
+    def _managed_describe_engine(self, client: Any, table: str) -> tuple[str, str | None]:
+        """Inspect the existing table engine and ReplacingMergeTree version."""
+        if self._managed_engine_name is None:
+            table_name = table.rsplit(".", 1)[-1]
+            if "." in table:
+                database_clause = "database = {database_name:String}"
+                parameters = {
+                    "database_name": table.rsplit(".", 1)[0],
+                    "table_name": table_name,
+                }
+            else:
+                database_clause = "database = currentDatabase()"
+                parameters = {"table_name": table_name}
+            result = client.query(
+                "SELECT engine, engine_full FROM system.tables "
+                f"WHERE {database_clause} AND name = {{table_name:String}}",
+                parameters=parameters,
+            )
+            if not result.result_rows:
+                raise RuntimeError(
+                    f"Could not inspect the engine for managed ClickHouse table {table!r}."
+                )
+            row = result.result_rows[0]
+            engine_name = str(row[0]).strip() if row else ""
+            if not engine_name:
+                raise RuntimeError(
+                    f"Could not determine the engine for managed ClickHouse table {table!r}."
+                )
+            engine_full = str(row[1]).strip() if len(row) > 1 else engine_name
+            engine_key = engine_name.casefold()
+            if engine_key not in {"mergetree", "replacingmergetree"}:
+                raise ValueError(
+                    f"Managed ClickHouse table {table!r} uses unsupported engine "
+                    f"{engine_name!r}; managed tables must use MergeTree or "
+                    "ReplacingMergeTree."
+                )
+            self._managed_engine_name = engine_name
+            self._managed_is_replacing_merge_tree = engine_key == "replacingmergetree"
+            if self._managed_is_replacing_merge_tree:
+                self._managed_engine_version_column = self._managed_replacing_version_column(
+                    engine_full
+                )
+        assert self._managed_is_replacing_merge_tree is not None
+        return self._managed_engine_name, self._managed_engine_version_column
+
+    def _managed_destination_columns(self) -> dict[str, _ClickHouseTableColumn]:
+        return {
+            column: _ClickHouseTableColumn(column, data_type, True, False)
+            for column, data_type in self._managed_known_destination_types.items()
+        }
+
+    def _managed_validate_required_columns(self, records: list[dict[str, Any]], table: str) -> None:
+        if not self._managed_required_columns:
+            return
+        missing = sorted(
+            {
+                column
+                for record in records
+                for column in self._managed_required_columns
+                if column not in record
+            }
+        )
+        if missing:
+            raise ValueError(
+                f"Destination table {table!r} has required column(s) {missing} missing from one "
+                "or more source records. Make them nullable, add a default, or include them "
+                "in every record; drt will not drop or weaken columns."
+            )
+
+    @staticmethod
+    def _managed_validate_replacing_merge_records(
+        records: list[dict[str, Any]], destination_columns: Any, table: str
+    ) -> None:
+        """Reject sparse rows whose ReplacingMergeTree write would reset columns.
+
+        ClickHouse replaces a keyed row as a whole during a ReplacingMergeTree
+        merge. Omitting a column from INSERT therefore writes its default value
+        in the replacement row; it is not a partial update.
+        """
+        missing = sorted(
+            {column for record in records for column in destination_columns if column not in record}
+        )
+        if missing:
+            raise ValueError(
+                f"Managed ClickHouse table {table!r} uses ReplacingMergeTree with an "
+                f"upsert_key; sparse records are unsafe because omitted columns are "
+                f"replaced by their defaults. Every record must include every destination "
+                f"column; missing column(s): {missing}."
+            )
+
+    @staticmethod
+    def _managed_validate_upsert_key_values(
+        records: list[dict[str, Any]], keys: list[str], table: str
+    ) -> None:
+        if not keys:
+            return
+        missing = sorted({key for record in records for key in keys if key not in record})
+        if missing:
+            raise ValueError(
+                f"upsert_key columns missing from the model output: {missing} "
+                "(every record must include every upsert_key column)"
+            )
+        null = sorted({key for record in records for key in keys if record[key] is None})
+        if null:
+            raise ValueError(
+                f"destination.upsert_key column(s) {null} are missing or null in one or "
+                f"more source records for {table!r}; refusing schema reconciliation before "
+                "any DDL or write. Every upsert_key value must be non-null."
+            )
+
+    def _validate_mirror_config(
+        self,
+        records: list[dict[str, Any]],
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> None:
+        """Validate mirror settings before managed-table preparation or INSERT."""
+        check_mirror_supported(
+            config,
+            sync_options,
+            "clickhouse",
+            supports_tracked_scope=True,
+            supports_diff_strategy=True,
+        )
+        if sync_options.mode != "mirror":
+            return
+
+        assert isinstance(config, ClickHouseDestinationConfig)
+        self._managed_validate_upsert_key_values(
+            records, list(config.upsert_key or []), config.table
+        )
+        scope = sync_options.mirror.scope if sync_options.mirror is not None else None
+        if scope:
+            missing = sorted(
+                {column for record in records for column in scope if column not in record}
+            )
+            if missing:
+                columns = self._managed_union_columns(records)
+                raise ValueError(
+                    "mirror.scope columns missing from the model output: "
+                    f"{missing} (available: {sorted(columns)})"
+                )
+
+    @classmethod
+    def _managed_validate_version_column(
+        cls,
+        config: ClickHouseDestinationConfig,
+        source_columns: dict[str, str],
+        source_types: dict[str, str],
+        records: list[dict[str, Any]],
+    ) -> None:
+        """Validate the optional ReplacingMergeTree version before connecting."""
+        column = config.version_column
+        if column is None:
+            return
+        if column not in source_columns:
+            raise ValueError(
+                f"destination.version_column {column!r} is absent from the source batch; "
+                "include it in every record or remove destination.version_column."
+            )
+        missing = [
+            index
+            for index, record in enumerate(records)
+            if column not in record or record[column] is None
+        ]
+        if missing:
+            raise ValueError(
+                f"destination.version_column {column!r} is missing or null at record index "
+                f"{missing}; every version value must be present and non-null."
+            )
+        data_type = cls._managed_clickhouse_type(column, source_types.get(column), records)
+        family = cls._managed_type_family(data_type)
+        if family not in {"integer", "datetime"}:
+            raise ValueError(
+                f"destination.version_column {column!r} maps to {data_type}, but it must be "
+                "a UInt/Int or DateTime family column for ReplacingMergeTree."
+            )
+
+    @staticmethod
+    def _managed_replacing_warning(table: str) -> str:
+        return (
+            f"Managed ClickHouse table {table!r} uses ReplacingMergeTree without a version "
+            "column; duplicate-key replacement is resolved at merge time and is "
+            "nondeterministic. Set destination.version_column to a monotonic UInt/Int or "
+            "DateTime column for deterministic winner selection."
+        )
+
+    def _managed_encode_json_columns(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        """Encode managed JSON and numeric values for String columns."""
+        if not self._managed_json_columns and not self._managed_decimal_string_columns:
+            return records
+        return [
+            {
+                key: json.dumps(value, default=str)
+                if key in self._managed_json_columns and isinstance(value, (dict, list))
+                else self._managed_numeric_text(value)
+                if key in self._managed_decimal_string_columns
+                else value
+                for key, value in record.items()
+            }
+            for record in records
+        ]
+
+    def _managed_canonical_key_tuple(
+        self, columns: list[str], values: tuple[Any, ...]
+    ) -> tuple[Any, ...]:
+        """Use the exact key representation sent to a managed INSERT."""
+        encoded = self._managed_encode_json_columns([dict(zip(columns, values, strict=True))])[0]
+        return tuple(encoded[column] for column in columns)
+
+    def _managed_canonical_key_tuples(
+        self, columns: list[str], values: list[tuple[Any, ...]]
+    ) -> list[tuple[Any, ...]]:
+        return [self._managed_canonical_key_tuple(columns, value) for value in values]
+
+    def _managed_mirror_target_key_tuple(
+        self, columns: list[str], values: tuple[Any, ...]
+    ) -> tuple[str, ...]:
+        """Return the representation used by ClickHouse mirror predicates."""
+        return tuple(str(value) for value in self._managed_canonical_key_tuple(columns, values))
+
+    def _managed_validate_values_against_destination_types(
+        self,
+        records: list[dict[str, Any]],
+        destination_types: dict[str, str],
+        table: str,
+    ) -> None:
+        """Validate every batch against the types already present in ClickHouse."""
+        for column, data_type in destination_types.items():
+            values = [record[column] for record in records if column in record]
+            if not values:
+                continue
+            family = self._managed_type_family(data_type)
+            if family == "integer":
+                invalid_types = [
+                    value
+                    for value in values
+                    if value is not None and (not isinstance(value, int) or isinstance(value, bool))
+                ]
+                if invalid_types:
+                    raise ValueError(
+                        f"Values for ClickHouse column {column!r} in {table!r} must be integers "
+                        f"for destination type {data_type}; refusing the batch before INSERT."
+                    )
+                self._managed_validate_integer_values(column, data_type, values)
+            elif family == "bool" and any(
+                not isinstance(value, bool) for value in values if value is not None
+            ):
+                raise ValueError(
+                    f"Values for ClickHouse column {column!r} in {table!r} must be booleans "
+                    f"for destination type {data_type}; refusing the batch before INSERT."
+                )
+            elif family == "float" and any(
+                not isinstance(value, (int, float, Decimal)) or isinstance(value, bool)
+                for value in values
+                if value is not None
+            ):
+                raise ValueError(
+                    f"Values for ClickHouse column {column!r} in {table!r} must be numeric "
+                    f"for destination type {data_type}; refusing the batch before INSERT."
+                )
+            elif family == "decimal" and any(
+                not isinstance(value, (int, float, Decimal)) or isinstance(value, bool)
+                for value in values
+                if value is not None
+            ):
+                raise ValueError(
+                    f"Values for ClickHouse column {column!r} in {table!r} must be numeric "
+                    f"for destination type {data_type}; refusing the batch before INSERT."
+                )
+            elif family == "datetime" and any(
+                not isinstance(value, (datetime, str)) for value in values if value is not None
+            ):
+                raise ValueError(
+                    f"Values for ClickHouse column {column!r} in {table!r} must be datetimes "
+                    f"for destination type {data_type}; refusing the batch before INSERT."
+                )
+            elif family == "date" and any(
+                not isinstance(value, (date, str)) for value in values if value is not None
+            ):
+                raise ValueError(
+                    f"Values for ClickHouse column {column!r} in {table!r} must be dates "
+                    f"for destination type {data_type}; refusing the batch before INSERT."
+                )
+
+    @staticmethod
+    def _managed_validate_declared_string_values(
+        records: list[dict[str, Any]], source_types: dict[str, str]
+    ) -> None:
+        for column, source_type in source_types.items():
+            normalized_source_type = source_type.strip().lower()
+            if not any(
+                token in normalized_source_type for token in ("char", "text", "string", "uuid")
+            ):
+                continue
+            values = [
+                record[column]
+                for record in records
+                if column in record and record[column] is not None
+            ]
+            ClickHouseDestination._managed_validate_string_values(column, source_type, values)
+
+    @staticmethod
+    def _managed_numeric_text(value: Any) -> Any:
+        if isinstance(value, Decimal):
+            return format(value, "f")
+        if isinstance(value, (bool, int, float)):
+            return str(value)
+        return value
+
+    @staticmethod
+    def _managed_unwrap_type(type_name: str) -> tuple[str, set[str]]:
+        """Unwrap ClickHouse's nullable/low-cardinality type wrappers."""
+        normalized = type_name.strip().lower()
+        wrappers: set[str] = set()
+        while normalized.endswith(")"):
+            opening = normalized.find("(")
+            if opening <= 0:
+                break
+            wrapper = normalized[:opening].strip()
+            if wrapper not in {"nullable", "lowcardinality"}:
+                break
+            wrappers.add(wrapper)
+            normalized = normalized[opening + 1 : -1].strip()
+        return normalized, wrappers
+
+    @staticmethod
+    def _managed_describe_table(client: Any, table_q: str) -> list[_ClickHouseTableColumn]:
+        result = client.query(f"DESCRIBE TABLE {table_q}")
+        columns: list[_ClickHouseTableColumn] = []
+        for row in result.result_rows:
+            name = str(row[0])
+            data_type = str(row[1])
+            default_type = str(row[2]) if len(row) > 2 else ""
+            _, wrappers = ClickHouseDestination._managed_unwrap_type(data_type)
+            columns.append(
+                _ClickHouseTableColumn(
+                    name=name,
+                    data_type=data_type,
+                    nullable="nullable" in wrappers,
+                    has_default=bool(default_type),
+                )
+            )
+        return columns
+
+    @staticmethod
+    def _managed_clickhouse_type(
+        column: str,
+        source_type: str | None,
+        records: list[dict[str, Any]],
+    ) -> str:
+        if source_type:
+            normalized, _ = ClickHouseDestination._managed_unwrap_type(source_type)
+            if any(token in normalized for token in ("bool", "boolean")):
+                return "Bool"
+            if any(token in normalized for token in ("date_time", "datetime", "timestamp")):
+                return "DateTime64(6)"
+            if normalized in {"date", "date32"} or normalized.startswith("date("):
+                return "Date"
+            if normalized.startswith(("decimal", "numeric")):
+                values = [
+                    record[column]
+                    for record in records
+                    if column in record and isinstance(record[column], Decimal)
+                ]
+                if values:
+                    return ClickHouseDestination._managed_decimal_type(values)
+                return "Decimal(38,9)"
+            integer_type = ClickHouseDestination._managed_declared_integer_type(normalized)
+            if integer_type is not None:
+                values = [
+                    record[column]
+                    for record in records
+                    if column in record and record[column] is not None
+                ]
+                ClickHouseDestination._managed_validate_integer_values(column, integer_type, values)
+                return integer_type
+            if any(
+                token in normalized for token in ("float", "double", "decimal", "numeric", "number")
+            ):
+                return "Float64"
+            if any(token in normalized for token in ("json", "variant", "object", "array", "map")):
+                return "String"
+            if any(token in normalized for token in ("char", "text", "string", "uuid")):
+                return "String"
+            raise ValueError(
+                f"Cannot map source type {source_type!r} for ClickHouse column {column!r}; "
+                "declare a supported sync.columns type or cast the model output."
+            )
+
+        values = [
+            record[column] for record in records if column in record and record[column] is not None
+        ]
+        if not values:
+            raise ValueError(
+                f"Cannot infer a ClickHouse type for column {column!r}: all values are null. "
+                "Declare sync.columns[].type or provide a non-null value."
+            )
+        if all(isinstance(value, bool) for value in values):
+            return "Bool"
+        if all(isinstance(value, int) and not isinstance(value, bool) for value in values):
+            minimum = min(values)
+            maximum = max(values)
+            if minimum >= -(2**63) and maximum <= 2**63 - 1:
+                return "Int64"
+            if minimum >= 0 and maximum <= 2**64 - 1:
+                return "UInt64"
+            if minimum >= -(2**127) and maximum <= 2**127 - 1:
+                return "Int128"
+            raise ValueError(
+                f"Cannot map integer values for ClickHouse column {column!r}: values exceed "
+                "the supported Int128 range. Declare a string column and cast the model "
+                "output if these values are identifiers, or reduce their range."
+            )
+        if all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in values):
+            return "Float64"
+        if all(isinstance(value, Decimal) for value in values):
+            return ClickHouseDestination._managed_decimal_type(values)
+        if all(isinstance(value, datetime) for value in values):
+            return "DateTime64(6)"
+        if all(isinstance(value, date) and not isinstance(value, datetime) for value in values):
+            return "Date"
+        if all(isinstance(value, str) for value in values):
+            return "String"
+        if all(isinstance(value, (dict, list)) for value in values):
+            return "String"
+        found = sorted({type(value).__name__ for value in values})
+        raise ValueError(
+            f"Cannot map Python value type(s) {found} for ClickHouse column {column!r}; "
+            "supported values are str, int, float, Decimal, bool, date, datetime, and JSON "
+            "objects/lists."
+        )
+
+    @staticmethod
+    def _managed_decimal_type(values: list[Decimal]) -> str:
+        """Choose a lossless Decimal128 type, falling back to String if needed."""
+        max_scale = 0
+        max_integer_digits = 1
+        for value in values:
+            if not value.is_finite():
+                return "String"
+            exponent = value.as_tuple().exponent
+            if not isinstance(exponent, int):  # pragma: no cover - NaN/Inf handled above
+                return "String"
+            scale = max(-exponent, 0)
+            integer_digits = max(value.adjusted() + 1, 1) if value else 1
+            max_scale = max(max_scale, scale)
+            max_integer_digits = max(max_integer_digits, integer_digits)
+        precision = max_integer_digits + max_scale
+        if precision > 38 or max_scale > 38:
+            return "String"
+        return f"Decimal({max(precision, 1)},{max_scale})"
+
+    @staticmethod
+    def _managed_declared_integer_type(normalized: str) -> str | None:
+        """Map declared integer names while preserving explicit UInt widths."""
+        normalized, _ = ClickHouseDestination._managed_unwrap_type(normalized)
+        widths = {8, 16, 32, 64, 128, 256}
+        if normalized.startswith("uint"):
+            suffix = normalized[4:]
+            width = int(suffix) if suffix.isdigit() else 64
+            if width not in widths:
+                raise ValueError(
+                    f"Unsupported UInt width in declared ClickHouse type {normalized!r}."
+                )
+            return f"UInt{width}"
+        if normalized.startswith("int") and normalized[3:].isdigit():
+            width = int(normalized[3:])
+            if width not in widths:
+                raise ValueError(
+                    f"Unsupported Int width in declared ClickHouse type {normalized!r}."
+                )
+            return f"Int{width}"
+        if normalized in {"int", "integer", "bigint", "smallint", "tinyint"}:
+            return "Int64"
+        return None
+
+    @staticmethod
+    def _managed_validate_integer_values(column: str, data_type: str, values: list[Any]) -> None:
+        bounds = ClickHouseDestination._managed_integer_bounds(data_type)
+        if bounds is None:
+            return
+        lower, upper = bounds
+        invalid = [
+            value
+            for value in values
+            if isinstance(value, int)
+            and not isinstance(value, bool)
+            and not lower <= value <= upper
+        ]
+        if invalid:
+            raise ValueError(
+                f"Values for ClickHouse column {column!r} exceed {data_type} range "
+                f"[{lower}, {upper}]; refusing the batch before CREATE or INSERT."
+            )
+
+    @staticmethod
+    def _managed_validate_string_values(column: str, source_type: str, values: list[Any]) -> None:
+        if any(not isinstance(value, (bytes, str)) for value in values):
+            raise ValueError(
+                f"Values for ClickHouse column {column!r} declared as {source_type!r} "
+                "must be strings (bytes or str); refusing the batch before CREATE or ALTER."
+            )
+
+    @staticmethod
+    def _managed_integer_bounds(data_type: str) -> tuple[int, int] | None:
+        normalized, _ = ClickHouseDestination._managed_unwrap_type(data_type)
+        if normalized.startswith("uint") and normalized[4:].isdigit():
+            width = int(normalized[4:])
+            return 0, 2**width - 1
+        if normalized.startswith("int") and normalized[3:].isdigit():
+            width = int(normalized[3:])
+            return -(2 ** (width - 1)), 2 ** (width - 1) - 1
+        return None
+
+    @staticmethod
+    def _managed_type_family(type_name: str) -> str:
+        """Return the ClickHouse managed-table compatibility family."""
+        normalized, _ = ClickHouseDestination._managed_unwrap_type(type_name)
+        if normalized.startswith(("decimal", "numeric")):
+            return "decimal"
+        if normalized.startswith(("datetime", "date_time")):
+            return "datetime"
+        if normalized.startswith(("date",)):
+            return "date"
+        if normalized in {"bool", "boolean"} or "bool" in normalized:
+            return "bool"
+        if normalized.startswith(("float", "double")):
+            return "float"
+        if normalized.startswith(("int", "uint")) or normalized in {"integer", "bigint"}:
+            return "integer"
+        if normalized.startswith(("string", "fixedstring")):
+            return "string"
+        if normalized.startswith("enum"):
+            return "enum"
+        if normalized.startswith("array"):
+            return "array"
+        if normalized.startswith("map"):
+            return "map"
+        if normalized.startswith("tuple"):
+            return "tuple"
+        return "unsupported"
+
+    @classmethod
+    def _managed_source_family(
+        cls,
+        column: str,
+        source_type: str | None,
+        records: list[dict[str, Any]],
+    ) -> str:
+        if source_type:
+            normalized = source_type.strip().lower()
+            if any(token in normalized for token in ("json", "variant", "object", "array", "map")):
+                return "json"
+            if any(token in normalized for token in ("decimal", "numeric")):
+                return "decimal"
+            mapped = cls._managed_type_family(
+                cls._managed_clickhouse_type(column, source_type, records)
+            )
+            if mapped:
+                return mapped
+        values = [
+            record[column] for record in records if column in record and record[column] is not None
+        ]
+        if not values:
+            return ""
+        if all(isinstance(value, bool) for value in values):
+            return "bool"
+        if all(isinstance(value, int) and not isinstance(value, bool) for value in values):
+            return "integer"
+        if all(isinstance(value, Decimal) for value in values):
+            return "decimal"
+        if all(isinstance(value, (int, float)) and not isinstance(value, bool) for value in values):
+            return "float"
+        if all(isinstance(value, datetime) for value in values):
+            return "datetime"
+        if all(isinstance(value, date) and not isinstance(value, datetime) for value in values):
+            return "date"
+        if all(isinstance(value, str) for value in values):
+            return "string"
+        if all(isinstance(value, (dict, list)) for value in values):
+            return "json"
+        return ""
+
+    @classmethod
+    def _managed_incompatible_columns(
+        cls,
+        source_columns: list[str],
+        destination_by_name: dict[str, _ClickHouseTableColumn],
+        source_types: dict[str, str],
+        records: list[dict[str, Any]],
+    ) -> list[str]:
+        incompatible: list[str] = []
+        for column in source_columns:
+            destination = destination_by_name.get(column)
+            if destination is None:
+                continue
+            source_family = cls._managed_source_family(column, source_types.get(column), records)
+            destination_family = cls._managed_type_family(destination.data_type)
+            if not source_family or destination_family == "unsupported":
+                if not source_family and destination.nullable:
+                    continue
+                detail = source_family or "unknown source"
+                if destination_family == "unsupported":
+                    detail += "; unsupported destination type family"
+                incompatible.append(f"{column} ({detail} -> {destination.data_type})")
+                continue
+            compatible = source_family == destination_family
+            compatible = compatible or (
+                source_family == "integer" and destination_family in {"float", "decimal"}
+            )
+            compatible = compatible or (
+                source_family in {"json", "bool", "integer", "float", "decimal"}
+                and destination_family == "string"
+            )
+            if not compatible:
+                incompatible.append(f"{column} ({source_family} -> {destination.data_type})")
+        return sorted(incompatible)
+
+    def _managed_reconstruct_encoded_columns(
+        self,
+        records: list[dict[str, Any]],
+        destination_by_name: dict[str, _ClickHouseTableColumn],
+        source_types: dict[str, str],
+        table: str,
+    ) -> None:
+        """Recover String encodings when a fresh destination sees an existing table."""
+        for column, destination in destination_by_name.items():
+            source_type = source_types.get(column)
+            values = [record[column] for record in records if column in record]
+            if self._managed_type_family(destination.data_type) != "string":
+                continue
+            source_family = self._managed_source_family(column, source_type, records)
+            has_json_values = any(isinstance(value, (dict, list)) for value in values)
+            if has_json_values and (source_type is None or source_family != "json"):
+                if source_type is None:
+                    raise ValueError(
+                        f"Existing ClickHouse String column {column!r} in {table!r} received "
+                        "dict/list values without a declared JSON type; declare "
+                        "sync.columns[].type: json so drt can encode them safely."
+                    )
+                raise ValueError(
+                    f"Source column {column!r} is declared as {source_type!r} but contains "
+                    "dict/list values; declare sync.columns[].type: json or cast the model "
+                    "output before loading."
+                )
+            if source_family == "json":
+                self._managed_json_columns.add(column)
+            if source_family in {"bool", "integer", "float", "decimal"}:
+                self._managed_decimal_string_columns.add(column)
+
+    def _managed_build_create_table(
+        self,
+        config: ClickHouseDestinationConfig,
+        columns: list[str],
+        source_types: dict[str, str],
+        records: list[dict[str, Any]],
+    ) -> str:
+        self._managed_validate_version_column(
+            config, {column: column for column in columns}, source_types, records
+        )
+        keys = set(config.upsert_key or [])
+        definitions = []
+        for column in columns:
+            data_type = self._managed_clickhouse_type(column, source_types.get(column), records)
+            if source_types.get(column) and any(
+                token in source_types[column].strip().lower()
+                for token in ("json", "variant", "object", "array", "map")
+            ):
+                self._managed_json_columns.add(column)
+            elif any(isinstance(record.get(column), (dict, list)) for record in records):
+                self._managed_json_columns.add(column)
+            elif data_type == "String" and any(
+                isinstance(record.get(column), (bool, int, float, Decimal)) for record in records
+            ):
+                self._managed_decimal_string_columns.add(column)
+            nullability = "" if column in keys or column == config.version_column else "Nullable"
+            definitions.append(
+                f"{backtick_quote_ident_part(column)} "
+                f"{data_type if not nullability else f'{nullability}({data_type})'}"
+            )
+        if config.upsert_key:
+            order_by = (
+                backtick_quote_ident_part(config.upsert_key[0])
+                if len(config.upsert_key) == 1
+                else "("
+                + ", ".join(backtick_quote_ident_part(column) for column in config.upsert_key)
+                + ")"
+            )
+            engine = "ReplacingMergeTree"
+            if config.version_column:
+                engine += f"({backtick_quote_ident_part(config.version_column)})"
+        else:
+            order_by = "tuple()"
+            engine = "MergeTree"
+        return (
+            f"CREATE TABLE IF NOT EXISTS {self._quote_ident(config.table)} "
+            f"({', '.join(definitions)}) ENGINE = {engine} ORDER BY {order_by}"
+        )
+
+    def _managed_build_add_column(
+        self,
+        config: ClickHouseDestinationConfig,
+        column: str,
+        source_type: str | None,
+        records: list[dict[str, Any]],
+        *,
+        data_type: str | None = None,
+    ) -> str:
+        if data_type is None:
+            data_type = self._managed_clickhouse_type(column, source_type, records)
+        if source_type and any(
+            token in source_type.strip().lower()
+            for token in ("json", "variant", "object", "array", "map")
+        ):
+            self._managed_json_columns.add(column)
+        elif any(isinstance(record.get(column), (dict, list)) for record in records):
+            self._managed_json_columns.add(column)
+        elif data_type == "String" and any(
+            isinstance(record.get(column), (bool, int, float, Decimal)) for record in records
+        ):
+            self._managed_decimal_string_columns.add(column)
+        return (
+            f"ALTER TABLE {self._quote_ident(config.table)} ADD COLUMN IF NOT EXISTS "
+            f"{backtick_quote_ident_part(column)} Nullable({data_type})"
+        )
+
+    @staticmethod
+    def _execute_managed_ddl(client: Any, statement: str, privilege: str, table: str) -> None:
+        try:
+            client.command(statement)
+        except Exception as exc:  # noqa: BLE001 — preserve a useful DDL boundary
+            raise RuntimeError(
+                f"Could not {privilege} destination table {table!r} before loading: "
+                f"{type(exc).__name__}: {exc}"
+            ) from None
+
+    def reset_write_state(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
+        """Clear per-run managed-table state after real or preview runs."""
+        del config, sync_options
+        self._replace_truncated = False
+        self._swap_shadow_created = False
+        self._swap_table = None
+        self._mirror_keys = None
+        self._mirror_scopes = None
+        self._managed_table_checked = False
+        self._managed_known_columns = {}
+        self._managed_known_destination_types = {}
+        self._managed_required_columns = set()
+        self._managed_dry_run_created = False
+        self._managed_is_replacing_merge_tree = None
+        self._managed_engine_name = None
+        self._managed_engine_version_column = None
+        self._managed_json_columns = set()
+        self._managed_decimal_string_columns = set()
 
     def load(
         self,
@@ -103,39 +1292,15 @@ class ClickHouseDestination:
         if not records:
             return SyncResult()
 
-        # A record with zero populated fields carries nothing to write --
-        # fail fast rather than let it become a signature run with
-        # column_names=[] (round 7/8 of Codex review on #1135; see
-        # BaseSqlDestination._validate_records_not_empty's docstring, whose
-        # ClickHouse-side copy this mirrors since ClickHouseDestination
-        # doesn't inherit that base class).
-        empty_indices = [i for i, record in enumerate(records) if not record]
-        if empty_indices:
-            raise ValueError(
-                f"records at index {empty_indices} have no fields at all -- nothing to write"
-            )
+        preparation = self.prepare_table(records, config, sync_options, dry_run=False)
+        records = preparation.records
+        for warning in preparation.warnings:
+            logging.getLogger(__name__).warning(warning)
 
         client = self._connect(config)
         result = SyncResult()
 
         try:
-            # #1091: union of every record's keys, not just records[0] —
-            # used only for the mirror.scope availability check below (a
-            # scope column first appearing in a later record is still
-            # readable per-record). The actual INSERT column list is built
-            # per contiguous key-signature run instead (_insert_all_runs) —
-            # an earlier version of this fix used this union for the INSERT
-            # itself too, which Codex review on #1135 caught as unsafe: an
-            # explicit NULL bind for a record lacking a column overrides
-            # that column's DEFAULT, not just an UPDATE/MERGE's clobber risk.
-            columns: list[str] = []
-            seen: set[str] = set()
-            for record in records:
-                for key in record:
-                    if key not in seen:
-                        seen.add(key)
-                        columns.append(key)
-
             if sync_options.mode == "replace" and sync_options.replace_strategy == "swap":
                 result = self._load_replace_swap(
                     client,
@@ -150,68 +1315,18 @@ class ClickHouseDestination:
                     )
                     self._replace_truncated = True
 
-                # sync.mode: mirror (#340 Step 3) — validate upsert_key
-                # before any INSERT so a misconfigured sync fails fast
-                # rather than after partially populating the table.
-                # Reject an unserveable mirror config (missing upsert_key, or
-                # a scope+tracked composition where scope isn't a subset of
-                # upsert_key, #694) before any INSERT. tracked/scope
-                # themselves are supported on ClickHouse since #692.
-                from drt.destinations.sql_utils import check_mirror_supported
-
-                check_mirror_supported(
-                    config,
-                    sync_options,
-                    "clickhouse",
-                    supports_tracked_scope=True,
-                    supports_diff_strategy=True,
-                )
-                if sync_options.mode == "mirror" and config.upsert_key:
-                    # #1091, caught in Codex review on #1135: a record
-                    # missing an upsert_key column would make
-                    # _accumulate_mirror_state's per-record record.get(k)
-                    # record a (None,) key, which can poison the
-                    # end-of-sync NOT IN delete predicate and leave stale
-                    # rows undeleted. Only mirror mode reads upsert_key on
-                    # ClickHouse -- the INSERT itself never references it.
-                    missing_keys = [
-                        c for c in config.upsert_key if not all(c in record for record in records)
-                    ]
-                    if missing_keys:
-                        raise ValueError(
-                            f"upsert_key columns missing from the model output: {missing_keys} "
-                            "(every record must include every upsert_key column)"
-                        )
-                if (
-                    sync_options.mode == "mirror"
-                    and sync_options.mirror is not None
-                    and sync_options.mirror.scope
-                ):
-                    # #1091: require every record to have every scope
-                    # column, not just records[0] (tightened after Codex
-                    # review on #1135 — see
-                    # BaseSqlDestination._validate_mirror_scope's docstring
-                    # for why a per-record omission must reject: a missing
-                    # scope value would record as None, and ClickHouse
-                    # stringifies that into the literal "None" in the
-                    # delete predicate).
-                    missing = [
-                        c
-                        for c in sync_options.mirror.scope
-                        if not all(c in record for record in records)
-                    ]
-                    if missing:
-                        raise ValueError(
-                            "mirror.scope columns missing from the model output: "
-                            f"{missing} (available: {sorted(columns)})"
-                        )
-
                 # clickhouse-connect's client.insert(table=...) interpolates
                 # the table raw into "INSERT INTO {table} ..." with no quoting
                 # (see clickhouse_connect/driver/insert.py), so pre-quote here.
                 table_q = self._quote_ident(config.table)
 
-                if not self._insert_all_runs(client, table_q, records, sync_options, result):
+                if not self._insert_all_runs(
+                    client,
+                    table_q,
+                    records,
+                    sync_options,
+                    result,
+                ):
                     return result
 
                 # sync.mode: mirror (#340 Step 3) — accumulate upsert_key
@@ -231,13 +1346,23 @@ class ClickHouseDestination:
                     for idx, record in enumerate(records):
                         if idx in failed_indices:
                             continue
-                        self._mirror_keys.append(tuple(record.get(k) for k in config.upsert_key))
+                        self._mirror_keys.append(
+                            self._managed_canonical_key_tuple(
+                                config.upsert_key,
+                                tuple(record[k] for k in config.upsert_key),
+                            )
+                        )
                         if scope_cols:
                             assert self._mirror_scopes is not None
-                            self._mirror_scopes.add(tuple(record.get(c) for c in scope_cols))
+                            self._mirror_scopes.add(
+                                self._managed_canonical_key_tuple(
+                                    scope_cols, tuple(record[c] for c in scope_cols)
+                                )
+                            )
         finally:
             client.close()
 
+        result.ddl.extend(preparation.ddl)
         return result
 
     def _contiguous_signature_runs(
@@ -354,7 +1479,9 @@ class ClickHouseDestination:
                 else:
                     # Two failed identical batch requests fall back to the
                     # existing row path for exact RowError attribution.
-                    for i, record in enumerate(record_batch, start=base_index + start):
+                    for local_index, record in enumerate(record_batch):
+                        index = base_index + start + local_index
+                        batch_index = index
                         try:
                             row = [[record.get(c) for c in columns]]
                             client.insert(table_q, row, column_names=columns)
@@ -363,7 +1490,7 @@ class ClickHouseDestination:
                             result.failed += 1
                             result.row_errors.append(
                                 RowError(
-                                    batch_index=i,
+                                    batch_index=batch_index,
                                     record_preview=json.dumps(record, default=str)[:200],
                                     http_status=None,
                                     error_message=str(e),
@@ -382,10 +1509,12 @@ class ClickHouseDestination:
                 client.insert(table_q, row, column_names=columns)
                 result.success += 1
             except Exception as e:
+                index = base_index + start
+                batch_index = index
                 result.failed += 1
                 result.row_errors.append(
                     RowError(
-                        batch_index=base_index + start,
+                        batch_index=batch_index,
                         record_preview=json.dumps(record, default=str)[:200],
                         http_status=None,
                         error_message=str(e),
@@ -420,7 +1549,13 @@ class ClickHouseDestination:
             self._swap_shadow_created = True
             self._swap_table = table
 
-        if not self._insert_all_runs(client, shadow_q, records, sync_options, result):
+        if not self._insert_all_runs(
+            client,
+            shadow_q,
+            records,
+            sync_options,
+            result,
+        ):
             # Drop the partial shadow + reset state so finalize_sync() cannot
             # EXCHANGE partial data into the live table. try/finally guarantees
             # state reset even if DROP fails; at worst we leave an orphan
@@ -498,12 +1633,14 @@ class ClickHouseDestination:
         if not (scope_cols and scopes):
             return "", {}
         if len(scope_cols) == 1:
-            scope_col_q = f"toString(`{scope_cols[0]}`)"
+            scope_col_q = f"toString({backtick_quote_ident_part(scope_cols[0])})"
             return (
                 f"{scope_col_q} IN {{scope_keys:Array(String)}} AND ",
                 {"scope_keys": [str(s[0]) for s in scopes]},
             )
-        scope_col_tuple = "(" + ", ".join(f"toString(`{c}`)" for c in scope_cols) + ")"
+        scope_col_tuple = (
+            "(" + ", ".join(f"toString({backtick_quote_ident_part(c)})" for c in scope_cols) + ")"
+        )
         scope_tuple_type = "Tuple(" + ", ".join(["String"] * len(scope_cols)) + ")"
         return (
             f"{scope_col_tuple} IN {{scope_keys:Array({scope_tuple_type})}} AND ",
@@ -582,7 +1719,11 @@ class ClickHouseDestination:
             # row would read as "kept" and the swap would delete it unseen.
             # ifNull keeps the payload non-Nullable: with the default
             # transform_null_in=0 a NULL inside a tuple never matches under IN.
-            exprs = ", ".join(f"isNull(`{c}`), ifNull(toString(`{c}`), '')" for c in upsert_cols)
+            exprs = ", ".join(
+                f"isNull({backtick_quote_ident_part(c)}), "
+                f"ifNull(toString({backtick_quote_ident_part(c)}), '')"
+                for c in upsert_cols
+            )
             lhs = rhs = f"({exprs})"
             deletes = self._count_rows(
                 client,
@@ -625,17 +1766,24 @@ class ClickHouseDestination:
         mutation finishes.
         """
         op = "NOT IN" if negate else "IN"
+        keys = [self._managed_mirror_target_key_tuple(upsert_cols, key) for key in keys]
+        if scope_cols and scopes:
+            scopes = [self._managed_mirror_target_key_tuple(scope_cols, scope) for scope in scopes]
         scope_clause, params = self._scope_clause(scope_cols, scopes)
 
         if len(upsert_cols) == 1:
-            col_q = f"toString(`{upsert_cols[0]}`)"
+            col_q = f"toString({backtick_quote_ident_part(upsert_cols[0])})"
             sql = (
                 f"ALTER TABLE {table_q} DELETE "
                 f"WHERE {scope_clause}{col_q} {op} {{keys:Array(String)}}"
             )
             params["keys"] = [str(k[0]) for k in keys]
         else:
-            col_tuple = "(" + ", ".join(f"toString(`{c}`)" for c in upsert_cols) + ")"
+            col_tuple = (
+                "("
+                + ", ".join(f"toString({backtick_quote_ident_part(c)})" for c in upsert_cols)
+                + ")"
+            )
             tuple_type = "Tuple(" + ", ".join(["String"] * len(upsert_cols)) + ")"
             sql = (
                 f"ALTER TABLE {table_q} DELETE "
@@ -844,9 +1992,14 @@ class ClickHouseDestination:
 
         assert isinstance(config, ClickHouseDestinationConfig)
         sync_name = sync_options._sync_name or config.table
-        current = list({tuple(k) for k in self._mirror_keys or []})
         upsert_cols = config.upsert_key
         assert upsert_cols  # guarded in load()
+        current = list(
+            {
+                self._managed_canonical_key_tuple(upsert_cols, tuple(k))
+                for k in self._mirror_keys or []
+            }
+        )
         table_q = self._quote_ident(config.table)
         state_q = self._quote_ident(STATE_TABLE)
         current_by_hash = {key_hash(k): k for k in current}
@@ -854,7 +2007,19 @@ class ClickHouseDestination:
 
         scope_cols = sync_options.mirror.scope if sync_options.mirror is not None else None
         scope_positions = [upsert_cols.index(c) for c in scope_cols] if scope_cols else None
-        observed_scopes = set(self._mirror_scopes or set()) if scope_positions else None
+        observed_scopes = (
+            set(self._managed_canonical_key_tuples(scope_cols, list(self._mirror_scopes or set())))
+            if scope_positions and scope_cols
+            else None
+        )
+        observed_target_scopes = (
+            {
+                self._managed_mirror_target_key_tuple(scope_cols, scope)
+                for scope in self._mirror_scopes or set()
+            }
+            if scope_positions and scope_cols
+            else None
+        )
 
         client = self._connect(config)
         try:
@@ -971,16 +2136,44 @@ class ClickHouseDestination:
             diff_result = client.query(tag_query(diff_sql, sync_options), parameters=diff_params)
             raw_diff = diff_result.result_rows
 
-            if scope_positions is not None and observed_scopes is not None:
-                to_delete = [
+            if (
+                scope_positions is not None
+                and observed_scopes is not None
+                and observed_target_scopes is not None
+            ):
+                state_to_delete = [
                     decode_key(kj)
                     for _h, kj in raw_diff
-                    if tuple(decode_key(kj)[p] for p in scope_positions) in observed_scopes
+                    if tuple(
+                        self._managed_mirror_target_key_tuple(
+                            scope_cols or [],
+                            tuple(decode_key(kj)[p] for p in scope_positions),
+                        )
+                    )
+                    in observed_target_scopes
                 ]
             else:
-                to_delete = [decode_key(kj) for _h, kj in raw_diff]
+                state_to_delete = [decode_key(kj) for _h, kj in raw_diff]
 
-            if to_delete:
+            # State written before managed String-key canonicalisation can
+            # contain a different JSON type for the same destination value
+            # (for example, ``[1]`` versus ``["1"]``).  The old state row
+            # still needs removing, but its decoded value must not be allowed
+            # to delete the current row after conversion to the destination's
+            # canonical representation.
+            current_key_set = {
+                self._managed_mirror_target_key_tuple(upsert_cols, key) for key in current
+            }
+            target_to_delete = list(
+                dict.fromkeys(
+                    canonical
+                    for key in state_to_delete
+                    if (canonical := self._managed_mirror_target_key_tuple(upsert_cols, key))
+                    not in current_key_set
+                )
+            )
+
+            if target_to_delete:
                 tracked_baseline: int | None = None
                 limits = sync_options.guards
                 if (
@@ -1001,14 +2194,14 @@ class ClickHouseDestination:
                     sync_options,
                     table_q,
                     upsert_cols,
-                    to_delete,
+                    target_to_delete,
                     None,
                     None,
                     False,
                     tracked_baseline,
                 )
                 sql, params = self._build_mirror_delete(
-                    table_q, upsert_cols, to_delete, None, None, negate=False
+                    table_q, upsert_cols, target_to_delete, None, None, negate=False
                 )
                 client.command(
                     tag_query(sql, sync_options),
@@ -1024,7 +2217,7 @@ class ClickHouseDestination:
                     len(current),
                 )
 
-            if to_delete:
+            if state_to_delete:
                 client.command(
                     tag_query(
                         f"ALTER TABLE {state_q} DELETE WHERE sync_name = {{sync_name:String}} "
@@ -1033,7 +2226,7 @@ class ClickHouseDestination:
                     ),
                     parameters={
                         "sync_name": sync_name,
-                        "hashes": [key_hash(k) for k in to_delete],
+                        "hashes": [key_hash(k) for k in state_to_delete],
                     },
                     settings={"mutations_sync": 1},
                 )
