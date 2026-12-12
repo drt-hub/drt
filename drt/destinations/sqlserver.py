@@ -454,11 +454,22 @@ class SQLServerDestination(BaseSqlDestination):
             return True
         if isinstance(exc, TimeoutError):
             return True
-        error_names = {base.__name__.casefold() for base in type(exc).__mro__}
-        if error_names & {"operationalerror", "interfaceerror", "mssqldriverexception"}:
-            return True
-        if cls._error_number(exc) in _DELIVERY_UNKNOWN_NUMBERS:
-            return True
+        number = cls._error_number(exc)
+        if number is not None:
+            # pymssql raises OperationalError for SERVER errors too (verified on a real
+            # SQL Server 2022: a conversion failure, Msg 245, arrives as OperationalError), so
+            # the exception type says nothing about delivery. The number does: 20000-20999 are
+            # DB-Lib CLIENT errors (timeouts, write/read failures, dead DBPROCESS: the request
+            # may or may not have reached the server); every other number is a server message
+            # that was received, so the statement was answered and delivery is known.
+            if number in _DELIVERY_UNKNOWN_NUMBERS or 20000 <= number < 21000:
+                return True
+            if number in _ROW_ERROR_NUMBERS:
+                return False
+        else:
+            error_names = {base.__name__.casefold() for base in type(exc).__mro__}
+            if error_names & {"operationalerror", "interfaceerror", "mssqldriverexception"}:
+                return True
         sqlstate_values = [
             value
             for name in ("sqlstate", "sql_state")
@@ -518,7 +529,8 @@ class SQLServerDestination(BaseSqlDestination):
         try:
             conn.rollback()
         except Exception as exc:
-            cls._raise_delivery_unknown(conn, exc, rollback=False)
+            if not cls._transaction_already_gone(exc):
+                cls._raise_delivery_unknown(conn, exc, rollback=False)
         raise SQLServerBatchError(
             "SQL Server batch write failed; no individual row was attributed."
         ) from None
@@ -528,7 +540,31 @@ class SQLServerDestination(BaseSqlDestination):
         try:
             conn.rollback()
         except Exception as exc:
+            if cls._transaction_already_gone(exc):
+                return
             cls._raise_delivery_unknown(conn, exc, rollback=False)
+
+    @classmethod
+    def _transaction_already_gone(cls, exc: BaseException) -> bool:
+        """True for 'ROLLBACK has no corresponding BEGIN' (Msg 3903).
+
+        Verified on a real SQL Server 2022: a data error such as a conversion failure
+        (Msg 245) rolls the whole transaction back on the server, so the driver's own
+        ROLLBACK afterwards fails with 3903. The transaction is gone, which is exactly
+        what the rollback was meant to achieve, so it is not a delivery-unknown signal.
+        pymssql wraps the server error, so look at the whole exception chain.
+        """
+        seen: set[int] = set()
+        current: BaseException | None = exc
+        while current is not None and id(current) not in seen:
+            seen.add(id(current))
+            if cls._error_number(current) == 3903:  # type: ignore[arg-type]
+                return True
+            text = " ".join(str(arg) for arg in current.args)
+            if "(3903," in text or "no corresponding BEGIN TRANSACTION" in text:
+                return "ROLLBACK" in text.upper()
+            current = current.__cause__ or current.__context__
+        return False
 
     @staticmethod
     def _table_name(config: SQLServerDestinationConfig) -> str:
@@ -829,10 +865,7 @@ class SQLServerDestination(BaseSqlDestination):
                 self._raise_delivery_unknown(conn, exc)
             if not self._is_skippable_row_error(exc):
                 self._raise_batch_error(conn, exc)
-            try:
-                conn.rollback()
-            except Exception as exc:
-                self._raise_delivery_unknown(conn, exc, rollback=False)
+            self._rollback_replay_row_or_raise(conn)
             self._reset_batch_result(result, success_before, failed_before, row_errors_before)
             self._replay_insert_rows(conn, cur, records, result, 0, config, schema)
             return
@@ -879,10 +912,7 @@ class SQLServerDestination(BaseSqlDestination):
                 self._raise_delivery_unknown(conn, exc)
             if not self._is_skippable_row_error(exc):
                 self._raise_batch_error(conn, exc)
-            try:
-                conn.rollback()
-            except Exception as exc:
-                self._raise_delivery_unknown(conn, exc, rollback=False)
+            self._rollback_replay_row_or_raise(conn)
             self._reset_batch_result(result, success_before, failed_before, row_errors_before)
             self._replay_merge_rows(conn, cur, records, result, 0, config, schema)
             return

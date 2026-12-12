@@ -1366,3 +1366,34 @@ def test_mirror_destination_finalize_uses_delete_sql_and_commits() -> None:
         destination._finalize_mirror(
             _config(mode="merge", upsert_key=["id"]), SyncOptions(mode="mirror")
         )
+
+
+class _FakeDriverError(Exception):
+    """Stands in for pymssql errors, which carry a numeric code in args[0]."""
+
+
+class OperationalError(_FakeDriverError):
+    pass
+
+
+@pytest.mark.parametrize("number", [245, 515, 547, 2601, 2627, 2628, 8115, 8152])
+def test_row_level_server_errors_are_not_delivery_unknown_even_as_operational_error(
+    number: int,
+) -> None:
+    from drt.destinations.sqlserver import SQLServerDestination
+
+    exc = OperationalError(number, b"Conversion failed ... socket")
+    assert SQLServerDestination._is_delivery_unknown(exc) is False
+
+
+@pytest.mark.parametrize("number", [20003, 20006, 20047, 20999])
+def test_dblib_client_errors_are_delivery_unknown(number: int) -> None:
+    from drt.destinations.sqlserver import SQLServerDestination
+
+    assert SQLServerDestination._is_delivery_unknown(OperationalError(number, b"x")) is True
+
+
+def test_operational_error_without_a_number_stays_delivery_unknown() -> None:
+    from drt.destinations.sqlserver import SQLServerDestination
+
+    assert SQLServerDestination._is_delivery_unknown(OperationalError("boom")) is True
