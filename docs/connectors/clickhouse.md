@@ -33,7 +33,7 @@ destination:
 | `version_column` | string \| null | null | Optional monotonic UInt/Int/DateTime column passed to `ReplacingMergeTree(version_column)` for deterministic winner selection. The column must be present and non-null in every managed batch. |
 | `secure` | bool | `false` | Use HTTPS/TLS for the connection. Set the port explicitly for your deployment (typically `8443`). |
 | `manage_table` | bool | `false` | Opt in to CREATE/ALTER schema management before the first append/upsert write. |
-| `on_schema_change` | `fail` \| `ignore` \| `append_new_columns` | `fail` | Policy for source columns absent from the target. Additions are nullable; drt never drops or retypes columns. |
+| `on_schema_change` | `fail` \| `append_new_columns` | `fail` | Policy for source columns absent from the target. Additions are nullable; drt never drops or retypes columns. `ignore` is not supported for ClickHouse managed tables yet. |
 
 ## Authentication
 
@@ -91,8 +91,7 @@ The inferred types are deliberately small: `String`, `Int64`, `Float64`, `Bool`,
 precision and scale are derived from the batch and capped at Decimal128 precision 38; a Decimal
 that cannot be represented is encoded as String. An unmappable Python value or an all-null column
 without a declared/source type fails before DDL or inserts. `append_new_columns` uses `ALTER TABLE
-... ADD COLUMN IF NOT EXISTS ... Nullable(...)`; `ignore` filters the new field from the batch;
-`fail` stops before writing. Existing columns are checked by type family before any ALTER or
+... ADD COLUMN IF NOT EXISTS ... Nullable(...)`; `fail` stops before writing. Existing columns are checked by type family before any ALTER or
 INSERT, and no policy drops or retypes one. For an existing String column, dict/list values must
 have a declared `sync.columns[].type: json`; otherwise drt refuses the batch rather than guessing
 at the encoding.

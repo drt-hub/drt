@@ -977,7 +977,6 @@
           "default": "fail",
           "enum": [
             "fail",
-            "ignore",
             "append_new_columns"
           ],
           "title": "On Schema Change",

@@ -532,6 +532,10 @@ the declared `columns:` (else `TEXT`); added columns are nullable; drt never dro
 retypes. `drt plan` and `--dry-run` report the DDL without running it; executed DDL is recorded in
 run history. Guide: `docs/guides/managed-destination-tables.md`.
 
+PostgreSQL and MySQL support all three schema-change policies. ClickHouse managed tables support
+only `fail` and `append_new_columns`; `on_schema_change: ignore` is rejected during configuration
+validation with a message directing operators to one of those policies.
+
 ### Catalog metadata (`meta:`, v1.3, #1226)
 
 `meta: {owner, owner_email, maturity: high|medium|low}` has no runtime effect; it feeds the docs

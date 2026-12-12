@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from typing import Literal
 
-from pydantic import Field, StrictBool, model_validator
+from pydantic import Field, StrictBool, field_validator, model_validator
 
 from drt.config.base import (
     DescribableConfig,
@@ -409,7 +409,17 @@ class ClickHouseDestinationConfig(BaseSqlDestinationConfig):
     # Managed destination tables (#760, ADR 0016). StrictBool prevents YAML
     # strings such as "false" from accidentally granting DDL permission.
     manage_table: StrictBool = False
-    on_schema_change: Literal["fail", "ignore", "append_new_columns"] = "fail"
+    on_schema_change: Literal["fail", "append_new_columns"] = "fail"
+
+    @field_validator("on_schema_change", mode="before")
+    @classmethod
+    def _reject_ignore_schema_change(cls, value: object) -> object:
+        if value == "ignore":
+            raise ValueError(
+                "on_schema_change: ignore is not supported for ClickHouse managed tables yet; "
+                "use fail or append_new_columns"
+            )
+        return value
 
     def _describe_detail(self) -> str:
         return f"{self.table}"

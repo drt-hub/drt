@@ -112,18 +112,12 @@ class ClickHouseDestination:
         self._managed_known_columns: dict[str, str] = {}
         self._managed_known_destination_types: dict[str, str] = {}
         self._managed_required_columns: set[str] = set()
-        self._managed_allowed_columns: set[str] | None = None
         self._managed_dry_run_created = False
         self._managed_is_replacing_merge_tree: bool | None = None
         self._managed_engine_name: str | None = None
         self._managed_engine_version_column: str | None = None
         self._managed_json_columns: set[str] = set()
         self._managed_decimal_string_columns: set[str] = set()
-        # The engine prepares a batch before calling load(). Keep the exact
-        # prepared list so load() can consume it without running schema and
-        # mirror validation again against rows that may intentionally be {}.
-        self._prepared_records: list[dict[str, Any]] | None = None
-        self._prepared_table_preparation: TablePreparation | None = None
 
     def supported_modes(self) -> frozenset[str]:
         """Declare the advanced sync modes implemented by ClickHouse."""
@@ -152,7 +146,7 @@ class ClickHouseDestination:
             or not isinstance(config, ClickHouseDestinationConfig)
             or not ({"manage_table", "on_schema_change", "version_column"} & configured_fields)
         ):
-            return self._remember_preparation(TablePreparation(records))
+            return TablePreparation(records)
         batch_columns = self._managed_union_columns(records)
         normalized_batch = {column: column for column in batch_columns}
         # Preserve the first-seen order from the batch. This is part of the
@@ -175,7 +169,6 @@ class ClickHouseDestination:
         )
 
         if self._managed_table_checked:
-            records = self._managed_filter_columns(records, config.table)
             self._managed_validate_declared_string_values(
                 records, sync_options._source_column_types
             )
@@ -197,9 +190,7 @@ class ClickHouseDestination:
                 records, self._managed_known_destination_types, config.table
             )
             if not unseen and not (sparse and self._managed_is_replacing_merge_tree is None):
-                return self._remember_preparation(
-                    TablePreparation(self._managed_records_for_write(records, config.table))
-                )
+                return TablePreparation(self._managed_encode_json_columns(records))
 
         table_q = self._quote_ident(config.table)
         client = self._connect(config)
@@ -214,15 +205,10 @@ class ClickHouseDestination:
                 sync_options._managed_new_columns.update(new_columns)
                 if config.on_schema_change == "fail" and new_columns:
                     raise self._managed_new_columns_error(config.table, new_columns)
-                if config.on_schema_change == "ignore" and new_columns:
-                    if self._managed_allowed_columns is None:
-                        self._managed_allowed_columns = set(self._managed_known_columns)
-                    warnings.append(self._managed_ignore_warning(config.table, new_columns))
-                    records = self._managed_filter_columns(records, config.table)
                 self._managed_validate_declared_string_values(
                     records, sync_options._source_column_types
                 )
-                if new_columns and config.on_schema_change != "ignore":
+                if new_columns:
                     for column in new_columns:
                         ddl.append(
                             self._managed_build_add_column(
@@ -233,30 +219,27 @@ class ClickHouseDestination:
                             )
                         )
                 self._managed_known_columns.update(normalized_batch)
-                if config.on_schema_change != "ignore":
-                    new_types = {
-                        column: self._managed_clickhouse_type(
-                            column, sync_options._source_column_types.get(column), records
-                        )
-                        for column in unseen
-                    }
-                    if self._managed_is_replacing_merge_tree:
-                        self._managed_validate_replacing_merge_records(
-                            records,
-                            {**self._managed_known_destination_types, **new_types},
-                            config.table,
-                        )
-                    self._managed_known_destination_types.update(new_types)
+                new_types = {
+                    column: self._managed_clickhouse_type(
+                        column, sync_options._source_column_types.get(column), records
+                    )
+                    for column in unseen
+                }
+                if self._managed_is_replacing_merge_tree:
+                    self._managed_validate_replacing_merge_records(
+                        records,
+                        {**self._managed_known_destination_types, **new_types},
+                        config.table,
+                    )
+                self._managed_known_destination_types.update(new_types)
                 self._managed_validate_values_against_destination_types(
                     records, self._managed_known_destination_types, config.table
                 )
                 self._managed_table_checked = True
-                return self._remember_preparation(
-                    TablePreparation(
-                        self._managed_records_for_write(records, config.table),
-                        ddl=ddl,
-                        warnings=warnings,
-                    )
+                return TablePreparation(
+                    self._managed_encode_json_columns(records),
+                    ddl=ddl,
+                    warnings=warnings,
                 )
 
             if not exists:
@@ -270,7 +253,7 @@ class ClickHouseDestination:
                         sync_options._managed_table_unavailable_reason = message
                         self._managed_known_columns.update(normalized_batch)
                         self._managed_table_checked = True
-                        return self._remember_preparation(TablePreparation(records))
+                        return TablePreparation(records)
                     raise ValueError(message)
 
                 self._managed_validate_declared_string_values(
@@ -309,12 +292,10 @@ class ClickHouseDestination:
                         records, self._managed_known_destination_types, config.table
                     )
                     self._managed_table_checked = True
-                    return self._remember_preparation(
-                        TablePreparation(
-                            self._managed_records_for_write(records, config.table),
-                            ddl=ddl,
-                            warnings=warnings,
-                        )
+                    return TablePreparation(
+                        self._managed_encode_json_columns(records),
+                        ddl=ddl,
+                        warnings=warnings,
                     )
 
                 self._execute_managed_ddl(client, statement, "CREATE", config.table)
@@ -341,15 +322,6 @@ class ClickHouseDestination:
                 for column in destination_columns
                 if not column.nullable and not column.has_default
             }
-            if config.on_schema_change == "ignore":
-                scope = sync_options.mirror.scope if sync_options.mirror is not None else None
-                missing_scope = [column for column in scope or [] if column not in by_name]
-                if missing_scope:
-                    raise ValueError(
-                        f"Destination table {config.table!r} is missing mirror.scope "
-                        f"column(s) {sorted(missing_scope)}; on_schema_change='ignore' "
-                        "cannot load a scoped mirror without those destination columns."
-                    )
             new_columns = [column for column in source_columns if column not in by_name]
             self._managed_validate_required_columns(records, config.table)
             missing_upsert_columns = [key for key in active_upsert_keys if key not in by_name]
@@ -409,9 +381,6 @@ class ClickHouseDestination:
                         "but it must be a UInt/Int or DateTime family column. Migrate the "
                         "table before loading."
                     )
-            if new_columns and config.on_schema_change == "ignore":
-                self._managed_allowed_columns = set(by_name)
-            records = self._managed_filter_columns(records, config.table)
             self._managed_validate_declared_string_values(
                 records, sync_options._source_column_types
             )
@@ -446,8 +415,6 @@ class ClickHouseDestination:
             sync_options._managed_new_columns.update(new_columns)
             if new_columns and config.on_schema_change == "fail":
                 raise self._managed_new_columns_error(config.table, new_columns)
-            if new_columns and config.on_schema_change == "ignore":
-                warnings.append(self._managed_ignore_warning(config.table, new_columns))
             elif new_columns:
                 statements = [
                     self._managed_build_add_column(
@@ -468,33 +435,15 @@ class ClickHouseDestination:
                         sync_options._executed_ddl.append(statement)
 
             self._managed_known_columns.update(normalized_batch)
-            if config.on_schema_change != "ignore":
-                self._managed_known_destination_types.update(new_column_types)
+            self._managed_known_destination_types.update(new_column_types)
             self._managed_table_checked = True
-            return self._remember_preparation(
-                TablePreparation(
-                    self._managed_records_for_write(records, config.table),
-                    ddl=ddl,
-                    warnings=warnings,
-                )
+            return TablePreparation(
+                self._managed_encode_json_columns(records),
+                ddl=ddl,
+                warnings=warnings,
             )
         finally:
             client.close()
-
-    def _remember_preparation(self, preparation: TablePreparation) -> TablePreparation:
-        """Make a preparation consumable by a following engine ``load()``."""
-        self._prepared_records = preparation.records
-        self._prepared_table_preparation = preparation
-        return preparation
-
-    def _take_preparation(self, records: list[dict[str, Any]]) -> TablePreparation | None:
-        """Return and clear the preparation matching this exact record list."""
-        if self._prepared_records is not records:
-            return None
-        preparation = self._prepared_table_preparation
-        self._prepared_records = None
-        self._prepared_table_preparation = None
-        return preparation
 
     @staticmethod
     def _managed_union_columns(records: list[dict[str, Any]]) -> list[str]:
@@ -526,49 +475,9 @@ class ClickHouseDestination:
     def _managed_new_columns_error(table: str, columns: list[str]) -> ValueError:
         return ValueError(
             f"Source has new column(s) {sorted(columns)} not present in destination table "
-            f"{table!r}. Set destination.on_schema_change to ignore or append_new_columns, "
+            f"{table!r}. Set destination.on_schema_change to fail or append_new_columns, "
             "or migrate the table manually. drt never drops, renames, or retypes columns."
         )
-
-    @staticmethod
-    def _managed_ignore_warning(table: str, columns: list[str]) -> str:
-        return (
-            f"Ignoring new source column(s) {sorted(columns)} for destination table {table!r}; "
-            "only columns already shared with the table will be loaded."
-        )
-
-    def _managed_filter_columns(
-        self, records: list[dict[str, Any]], table: str
-    ) -> list[dict[str, Any]]:
-        if self._managed_allowed_columns is None:
-            return records
-        allowed = self._managed_allowed_columns
-        filtered = [
-            {key: value for key, value in record.items() if key in allowed} for record in records
-        ]
-        # Keep empty rows in place: the engine pairs batch_index with backfill
-        # cursors and DLQ records after this preparation step.
-        if records and not any(filtered):
-            raise ValueError(
-                f"Destination table {table!r} has no writable columns (no columns shared with "
-                "the source batch); "
-                "on_schema_change='ignore' would discard every source row."
-            )
-        return filtered
-
-    @staticmethod
-    def _managed_no_writable_columns_error(table: str) -> ValueError:
-        return ValueError(
-            f"Destination table {table!r} has no writable columns (no columns shared with "
-            "the source batch); "
-            "on_schema_change='ignore' would discard every source row."
-        )
-
-    def _managed_records_for_write(
-        self, records: list[dict[str, Any]], table: str
-    ) -> list[dict[str, Any]]:
-        """Return the exact values that the managed insert path will send."""
-        return self._managed_encode_json_columns(self._managed_filter_columns(records, table))
 
     @staticmethod
     def _managed_engine_arguments(engine_full: str) -> list[str]:
@@ -1366,15 +1275,12 @@ class ClickHouseDestination:
         self._managed_known_columns = {}
         self._managed_known_destination_types = {}
         self._managed_required_columns = set()
-        self._managed_allowed_columns = None
         self._managed_dry_run_created = False
         self._managed_is_replacing_merge_tree = None
         self._managed_engine_name = None
         self._managed_engine_version_column = None
         self._managed_json_columns = set()
         self._managed_decimal_string_columns = set()
-        self._prepared_records = None
-        self._prepared_table_preparation = None
 
     def load(
         self,
@@ -1386,31 +1292,10 @@ class ClickHouseDestination:
         if not records:
             return SyncResult()
 
-        preparation = self._take_preparation(records)
-        prepared_by_engine = preparation is not None
-        if preparation is None:
-            # This must run before prepare_table: managed ClickHouse configs
-            # may create or alter the destination table during preparation.
-            self._validate_mirror_config(records, config, sync_options)
-            preparation = self.prepare_table(
-                records,
-                config,
-                sync_options,
-                dry_run=False,
-            )
-            # A direct load() owns the preparation it just performed.
-            self._take_preparation(preparation.records)
-
-        prepared_records = self._managed_encode_json_columns(preparation.records)
-        if not prepared_by_engine:
-            for warning in preparation.warnings:
-                logging.getLogger(__name__).warning(warning)
-
-        record_indices = [index for index, record in enumerate(prepared_records) if record]
-        records = [prepared_records[index] for index in record_indices]
-        if not records:
-            raise self._managed_no_writable_columns_error(config.table)
-        skipped_count = len(prepared_records) - len(records)
+        preparation = self.prepare_table(records, config, sync_options, dry_run=False)
+        records = preparation.records
+        for warning in preparation.warnings:
+            logging.getLogger(__name__).warning(warning)
 
         client = self._connect(config)
         result = SyncResult()
@@ -1422,7 +1307,6 @@ class ClickHouseDestination:
                     records,
                     config.table,
                     sync_options,
-                    record_indices=record_indices,
                 )
             else:
                 if sync_options.mode == "replace" and not self._replace_truncated:
@@ -1442,9 +1326,7 @@ class ClickHouseDestination:
                     records,
                     sync_options,
                     result,
-                    record_indices=record_indices,
                 ):
-                    result.skipped += skipped_count
                     return result
 
                 # sync.mode: mirror (#340 Step 3) — accumulate upsert_key
@@ -1461,7 +1343,7 @@ class ClickHouseDestination:
                     if scope_cols and self._mirror_scopes is None:
                         self._mirror_scopes = set()
                     failed_indices = {re.batch_index for re in result.row_errors}
-                    for idx, record in zip(record_indices, records, strict=True):
+                    for idx, record in enumerate(records):
                         if idx in failed_indices:
                             continue
                         self._mirror_keys.append(
@@ -1480,9 +1362,7 @@ class ClickHouseDestination:
         finally:
             client.close()
 
-        result.skipped += skipped_count
-        if not prepared_by_engine:
-            result.ddl.extend(preparation.ddl)
+        result.ddl.extend(preparation.ddl)
         return result
 
     def _contiguous_signature_runs(
@@ -1520,8 +1400,6 @@ class ClickHouseDestination:
         records: list[dict[str, Any]],
         sync_options: SyncOptions,
         result: SyncResult,
-        *,
-        record_indices: list[int] | None = None,
     ) -> bool:
         """Dispatch ``_insert_batched`` once per contiguous key-signature run
         (#1091) instead of once for the whole batch with the batch-wide
@@ -1545,7 +1423,6 @@ class ClickHouseDestination:
                 sync_options,
                 result,
                 base_index=base_index,
-                record_indices=record_indices,
             ):
                 return False
             base_index += len(run_records)
@@ -1561,7 +1438,6 @@ class ClickHouseDestination:
         result: SyncResult,
         *,
         base_index: int = 0,
-        record_indices: list[int] | None = None,
     ) -> bool:
         """Insert batches, falling back to rows for exact error attribution."""
         for start in range(0, len(records), sync_options.batch_size):
@@ -1605,7 +1481,7 @@ class ClickHouseDestination:
                     # existing row path for exact RowError attribution.
                     for local_index, record in enumerate(record_batch):
                         index = base_index + start + local_index
-                        batch_index = record_indices[index] if record_indices is not None else index
+                        batch_index = index
                         try:
                             row = [[record.get(c) for c in columns]]
                             client.insert(table_q, row, column_names=columns)
@@ -1634,7 +1510,7 @@ class ClickHouseDestination:
                 result.success += 1
             except Exception as e:
                 index = base_index + start
-                batch_index = record_indices[index] if record_indices is not None else index
+                batch_index = index
                 result.failed += 1
                 result.row_errors.append(
                     RowError(
@@ -1655,8 +1531,6 @@ class ClickHouseDestination:
         records: list[dict[str, Any]],
         table: str,
         sync_options: SyncOptions,
-        *,
-        record_indices: list[int] | None = None,
     ) -> SyncResult:
         """Build a shadow table per sync; atomic EXCHANGE happens in finalize_sync.
 
@@ -1681,7 +1555,6 @@ class ClickHouseDestination:
             records,
             sync_options,
             result,
-            record_indices=record_indices,
         ):
             # Drop the partial shadow + reset state so finalize_sync() cannot
             # EXCHANGE partial data into the live table. try/finally guarantees

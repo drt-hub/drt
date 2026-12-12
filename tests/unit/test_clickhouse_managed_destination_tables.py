@@ -22,7 +22,6 @@ from drt.config.sync_options import (
     WatermarkConfig,
     _find_backfill_like_unknown_key,
 )
-from drt.destinations.base import TablePreparation
 from drt.destinations.clickhouse import ClickHouseDestination
 from drt.engine.diff import compute_diff
 
@@ -143,7 +142,12 @@ def test_managed_engine_parses_version_from_top_level_replacing_arguments(
 def test_clickhouse_managed_config_is_opt_in_and_strict() -> None:
     assert _config().manage_table is False
     assert _config().on_schema_change == "fail"
-    assert _config(manage_table=True, on_schema_change="ignore").manage_table is True
+    with pytest.raises(
+        ValueError,
+        match="on_schema_change: ignore is not supported for ClickHouse managed tables yet; "
+        "use fail or append_new_columns",
+    ):
+        _config(manage_table=True, on_schema_change="ignore")
 
 
 def test_version_column_requires_an_upsert_key() -> None:
@@ -353,35 +357,6 @@ def test_existing_type_drift_is_rejected_before_any_ddl() -> None:
             destination.prepare_table(
                 [{"id": 1, "name": "wrong family"}],
                 _config(manage_table=True),
-                options,
-                dry_run=False,
-            )
-
-    client.command.assert_not_called()
-
-
-def test_ignore_still_rejects_type_drift_on_shared_columns() -> None:
-    """ignore applies to new columns, not incompatible shared columns."""
-    destination = ClickHouseDestination()
-    client = MagicMock()
-    client.query.side_effect = [
-        _result([(1,)]),
-        _result(
-            [
-                ("id", "Int64", "", "", "", ""),
-                ("name", "Int64", "", "", "", ""),
-            ]
-        ),
-        _engine_result("ReplacingMergeTree"),
-    ]
-    options = SyncOptions()
-    options._source_column_types = {"id": "integer", "name": "string"}
-
-    with patch.object(destination, "_connect", return_value=client):
-        with pytest.raises(ValueError, match="incompatible.*name.*string -> Int64"):
-            destination.prepare_table(
-                [{"id": 1, "name": "wrong family"}],
-                _config(manage_table=True, on_schema_change="ignore"),
                 options,
                 dry_run=False,
             )
@@ -625,81 +600,6 @@ def test_real_managed_load_validates_known_version_type_on_every_batch() -> None
     assert client.insert.call_count == 1
 
 
-def test_dry_run_managed_load_validates_known_types_on_later_ignore_batch() -> None:
-    """Previewing a later batch must match the real load's type guard."""
-    destination = ClickHouseDestination()
-    client = MagicMock()
-    client.query.side_effect = [
-        _result([(1,)]),
-        _result([("id", "UInt8", "", "", "", "")]),
-        _engine_result("ReplacingMergeTree"),
-    ]
-    config = _config(manage_table=True, on_schema_change="ignore")
-    options = SyncOptions()
-    options._source_column_types = {"id": "integer", "ignored": "string"}
-
-    with patch.object(destination, "_connect", return_value=client):
-        destination.prepare_table([{"id": 1}], config, options, dry_run=True)
-        with pytest.raises(ValueError, match="UInt8 range"):
-            destination.prepare_table(
-                [{"id": 256, "ignored": "not loaded"}],
-                config,
-                options,
-                dry_run=True,
-            )
-
-    client.command.assert_not_called()
-
-
-@pytest.mark.parametrize("dry_run", [True, False], ids=["dry-run-plan", "real-load"])
-def test_ignore_skips_type_inference_for_unwritable_columns(dry_run: bool) -> None:
-    destination = ClickHouseDestination()
-    client = MagicMock()
-    client.query.side_effect = [
-        _result([(1,)]),
-        _result([("id", "Int64", "", "", "", "")]),
-        _engine_result("ReplacingMergeTree"),
-    ]
-    config = _config(manage_table=True, on_schema_change="ignore")
-    records = [{"id": 1, "ignored": object()}]
-    options = SyncOptions()
-    options._source_column_types = {"ignored": "string"}
-
-    with patch.object(destination, "_connect", return_value=client):
-        if dry_run:
-            preparation = destination.prepare_table(records, config, options, dry_run=True)
-            assert preparation.records == [{"id": 1}]
-        else:
-            result = destination.load(records, config, options)
-            assert result.success == 1
-            assert client.insert.call_args.args[1] == [[1]]
-
-    client.command.assert_not_called()
-
-
-def test_dry_run_ignore_does_not_reintroduce_an_earlier_ignored_column() -> None:
-    destination = ClickHouseDestination()
-    client = MagicMock()
-    client.query.return_value = _result([(0,)])
-    config = _config(manage_table=True, on_schema_change="ignore", upsert_key=None)
-    options = SyncOptions()
-
-    with patch.object(destination, "_connect", return_value=client):
-        destination.prepare_table([{"id": 1}], config, options, dry_run=True)
-        second = destination.prepare_table(
-            [{"id": 2, "first_ignored": "x"}], config, options, dry_run=True
-        )
-        third = destination.prepare_table(
-            [{"id": 3, "first_ignored": "y", "second_ignored": "z"}],
-            config,
-            options,
-            dry_run=True,
-        )
-
-    assert second.records == [{"id": 2}]
-    assert third.records == [{"id": 3}]
-
-
 def test_existing_merge_tree_rejects_sparse_keyed_batches() -> None:
     destination = ClickHouseDestination()
     client = MagicMock()
@@ -819,13 +719,13 @@ def test_reset_write_state_starts_a_second_sync_clean_on_one_destination() -> No
     first_config = _config(
         table="analytics.first_scores",
         manage_table=True,
-        on_schema_change="ignore",
+        on_schema_change="fail",
         upsert_key=["id"],
     )
     second_config = _config(
         table="analytics.second_scores",
         manage_table=True,
-        on_schema_change="ignore",
+        on_schema_change="fail",
         upsert_key=["id"],
     )
 
@@ -1107,169 +1007,6 @@ def test_fail_refuses_schema_drift_before_any_ddl_or_write() -> None:
     client.command.assert_not_called()
 
 
-def test_ignore_filters_new_columns_from_the_insert_batch() -> None:
-    destination = ClickHouseDestination()
-    client = MagicMock()
-    client.query.side_effect = [
-        _result([(1,)]),
-        _result([("id", "Int64", "", "", "", "")]),
-        _engine_result("ReplacingMergeTree"),
-    ]
-
-    with patch.object(destination, "_connect", return_value=client):
-        preparation = destination.prepare_table(
-            [{"id": 1, "note": "ignored"}],
-            _config(manage_table=False, on_schema_change="ignore"),
-            SyncOptions(),
-            dry_run=False,
-        )
-
-    assert preparation.records == [{"id": 1}]
-    assert preparation.warnings and "note" in preparation.warnings[0]
-
-
-def test_engine_prepared_batch_is_not_prepared_again_before_load() -> None:
-    """The engine's preparation may preserve empty rows for alignment."""
-    destination = ClickHouseDestination()
-    client = MagicMock()
-    client.query.side_effect = [
-        _result([(1,)]),
-        _result([("id", "Nullable(Int64)", "", "", "", "")]),
-        _engine_result("MergeTree"),
-    ]
-    config = _config(manage_table=True, on_schema_change="ignore", upsert_key=None)
-    options = SyncOptions()
-
-    with patch.object(destination, "_connect", return_value=client):
-        preparation = destination.prepare_table(
-            [{"id": 1}, {"note": "ignored"}], config, options, dry_run=False
-        )
-        assert preparation.records == [{"id": 1}, {}]
-
-        result = destination.load(preparation.records, config, options)
-
-    assert (result.success, result.failed, result.skipped, result.total) == (1, 0, 1, 2)
-    client.insert.assert_called_once()
-    assert client.insert.call_args.args[1] == [[1]]
-    assert len(client.query.call_args_list) == 3
-
-
-def test_ignore_preserves_empty_record_positions_and_fails_an_all_new_later_batch() -> None:
-    destination = ClickHouseDestination()
-    client = MagicMock()
-    client.query.side_effect = [
-        _result([(1,)]),
-        _result([("id", "Nullable(Int64)", "", "", "", "")]),
-        _engine_result("MergeTree"),
-    ]
-    config = _config(manage_table=True, on_schema_change="ignore", upsert_key=None)
-    options = SyncOptions()
-    options._source_column_types = {"id": "integer"}
-
-    def reject_empty_record(_table: str, rows: list[list[Any]], **_kwargs: Any) -> None:
-        if not rows[0]:
-            raise Exception("no columns to insert")
-
-    client.insert.side_effect = reject_empty_record
-
-    with patch.object(destination, "_connect", return_value=client):
-        result = destination.load(
-            [{"id": 1}, {"note": "ignored"}],
-            config,
-            options,
-        )
-        with pytest.raises(ValueError, match="no writable columns.*discard every source row"):
-            destination.load([{"note": "ignored again"}], config, options)
-
-    assert (result.success, result.failed, result.skipped) == (1, 0, 1)
-    assert len(client.insert.call_args_list) == 1
-    assert [call.args[1] for call in client.insert.call_args_list] == [[[1]]]
-    assert client.insert.call_args_list[0].kwargs["column_names"] == ["id"]
-    assert [call.args[0] for call in client.query.call_args_list] == [
-        "EXISTS TABLE `analytics`.`scores`",
-        "DESCRIBE TABLE `analytics`.`scores`",
-        "SELECT engine, engine_full FROM system.tables WHERE database = {database_name:String} "
-        "AND name = {table_name:String}",
-    ]
-
-
-def test_ignore_keeps_later_row_error_aligned_after_an_empty_filtered_row() -> None:
-    destination = ClickHouseDestination()
-    client = MagicMock()
-    client.query.side_effect = [
-        _result([(1,)]),
-        _result([("id", "Nullable(Int64)", "", "", "", "")]),
-        _engine_result("MergeTree"),
-    ]
-    config = _config(manage_table=True, on_schema_change="ignore", upsert_key=None)
-    options = SyncOptions(on_error="skip")
-    options._source_column_types = {"id": "integer", "ignored": "string"}
-
-    def reject_bad_batch_or_row(_table: str, rows: list[list[Any]], **_kwargs: Any) -> None:
-        if any(row[0] == 3 for row in rows):
-            raise Exception("row rejected")
-
-    client.insert.side_effect = reject_bad_batch_or_row
-
-    with patch.object(destination, "_connect", return_value=client):
-        result = destination.load(
-            [{"id": 1}, {"ignored": "dropped"}, {"id": 3}],
-            config,
-            options,
-        )
-
-    assert (result.success, result.failed, result.skipped) == (1, 1, 1)
-    assert [error.batch_index for error in result.row_errors] == [2]
-    assert result.row_errors[0].record_preview == '{"id": 3}'
-
-
-def test_ignore_fails_dry_run_when_existing_table_shares_no_source_columns() -> None:
-    destination = ClickHouseDestination()
-    client = MagicMock()
-    client.query.side_effect = [
-        _result([(1,)]),
-        _result([("id", "Nullable(Int64)", "", "", "", "")]),
-        _engine_result("MergeTree"),
-    ]
-
-    with patch.object(destination, "_connect", return_value=client):
-        with pytest.raises(ValueError, match="no columns shared.*discard every source row"):
-            destination.prepare_table(
-                [{"note": "ignored"}],
-                _config(manage_table=False, on_schema_change="ignore", upsert_key=None),
-                SyncOptions(),
-                dry_run=True,
-            )
-
-    assert [call.args[0] for call in client.query.call_args_list] == [
-        "EXISTS TABLE `analytics`.`scores`",
-        "DESCRIBE TABLE `analytics`.`scores`",
-        "SELECT engine, engine_full FROM system.tables WHERE database = {database_name:String} "
-        "AND name = {table_name:String}",
-    ]
-    client.command.assert_not_called()
-
-
-def test_dry_run_ignore_preserves_empty_record_positions() -> None:
-    destination = ClickHouseDestination()
-    client = MagicMock()
-    client.query.return_value = _result([(0,)])
-    config = _config(manage_table=True, on_schema_change="ignore", upsert_key=None)
-    options = SyncOptions()
-
-    with patch.object(destination, "_connect", return_value=client):
-        destination.prepare_table([{"id": 1}], config, options, dry_run=True)
-        preparation = destination.prepare_table(
-            [{"id": 2, "ignored": "x"}, {"ignored": "y"}],
-            config,
-            options,
-            dry_run=True,
-        )
-
-    assert preparation.records == [{"id": 2}, {}]
-    client.command.assert_not_called()
-
-
 @pytest.mark.parametrize(
     ("value", "expected"),
     [
@@ -1334,7 +1071,6 @@ def test_swap_guard_quotes_embedded_backticks_in_key() -> None:
     ("change", "expected_ddl", "expected_warning"),
     [
         ("fail", [], "new column"),
-        ("ignore", [], "Ignoring"),
         (
             "append_new_columns",
             ["ALTER TABLE `analytics`.`scores` ADD COLUMN IF NOT EXISTS `note` Nullable(String)"],
@@ -1362,13 +1098,6 @@ def test_dry_run_missing_table_reconciles_later_columns(
             preparation = destination.prepare_table(
                 [{"id": 1, "note": "x"}], config, options, dry_run=True
             )
-            if change == "ignore":
-                later = destination.prepare_table(
-                    [{"id": 1, "note": "x", "later": "y"}],
-                    config,
-                    options,
-                    dry_run=True,
-                )
 
     if change == "fail":
         assert options._managed_new_columns == {"note"}
@@ -1378,11 +1107,7 @@ def test_dry_run_missing_table_reconciles_later_columns(
             assert expected_warning in preparation.warnings[0]
         else:
             assert preparation.warnings == []
-        assert (
-            preparation.records == [{"id": 1}] if change == "ignore" else [{"id": 1, "note": "x"}]
-        )
-        if change == "ignore":
-            assert later.records == [{"id": 1}]
+        assert preparation.records == [{"id": 1, "note": "x"}]
 
 
 def test_managed_reconciliation_reuses_checked_schema_and_rejects_missing_key() -> None:
@@ -1519,27 +1244,6 @@ def test_low_cardinality_nullable_destination_column_is_not_required() -> None:
         )
 
     assert preparation.records == [{"id": 1}]
-
-
-def test_ignore_rejects_missing_destination_mirror_scope_before_insert() -> None:
-    destination = ClickHouseDestination()
-    client = MagicMock()
-    client.query.side_effect = [
-        _result([(1,)]),
-        _result([("id", "Int64", "", "", "", "")]),
-        _engine_result("ReplacingMergeTree"),
-    ]
-    options = SyncOptions(mode="mirror", mirror={"scope": ["tenant_id"]})
-
-    with patch.object(destination, "_connect", return_value=client):
-        with pytest.raises(ValueError, match="missing mirror.scope.*tenant_id"):
-            destination.load(
-                [{"id": 1, "tenant_id": 10}],
-                _config(manage_table=True, on_schema_change="ignore"),
-                options,
-            )
-
-    client.insert.assert_not_called()
 
 
 @pytest.mark.parametrize(
@@ -1722,7 +1426,6 @@ def test_reset_write_state_clears_all_managed_metadata() -> None:
     destination._managed_table_checked = True
     destination._managed_known_columns = {"id": "id"}
     destination._managed_required_columns = {"id"}
-    destination._managed_allowed_columns = {"id"}
     destination._managed_dry_run_created = True
     destination._managed_json_columns = {"payload"}
     destination._managed_decimal_string_columns = {"amount"}
@@ -1730,7 +1433,6 @@ def test_reset_write_state_clears_all_managed_metadata() -> None:
     assert not destination._managed_table_checked
     assert destination._managed_known_columns == {}
     assert destination._managed_required_columns == set()
-    assert destination._managed_allowed_columns is None
     assert not destination._managed_dry_run_created
     assert destination._managed_json_columns == set()
     assert destination._managed_decimal_string_columns == set()
@@ -1749,18 +1451,6 @@ def test_signature_partition_and_empty_managed_load_are_safe() -> None:
     with patch.object(destination, "_connect") as connect:
         assert destination.load([], _config(manage_table=True), SyncOptions()).success == 0
     connect.assert_not_called()
-
-
-def test_managed_load_rejects_an_empty_prepared_batch() -> None:
-    destination = ClickHouseDestination()
-    preparation = TablePreparation([], ddl=["ALTER TABLE `scores` ADD COLUMN x String"])
-    with patch.object(destination, "prepare_table", return_value=preparation):
-        with pytest.raises(ValueError, match="no columns shared.*discard every source row"):
-            destination.load(
-                [{"note": "ignored"}],
-                _config(manage_table=False, on_schema_change="ignore", upsert_key=None),
-                SyncOptions(),
-            )
 
 
 def test_query_helpers_close_clients_and_return_empty_count_as_zero() -> None:
