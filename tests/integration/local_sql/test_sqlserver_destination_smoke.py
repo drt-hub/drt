@@ -1,0 +1,302 @@
+"""Real SQL Server destination coverage that DB-API mocks cannot provide (#1426)."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from typing import Any
+
+import pytest
+
+from drt.config.models import SQLServerDestinationConfig, SyncOptions
+from drt.destinations.sql_utils import bracket_quote_ident
+from drt.destinations.sqlserver import SQLServerDestination
+
+from .conftest import require_docker
+
+pytestmark = pytest.mark.local_sql_smoke
+
+pymssql = pytest.importorskip("pymssql")
+testcontainers_mssql = pytest.importorskip("testcontainers.mssql")
+
+_IMAGE = "mcr.microsoft.com/mssql/server:2022-latest"
+_PASSWORD = "DrtSmoke_2026!Password"
+
+
+@pytest.fixture(scope="module")
+def sqlserver() -> Iterator[Any]:
+    """Start one SQL Server 2022 instance, skipping bounded startup failures."""
+    require_docker()
+    from testcontainers.core.config import testcontainers_config
+
+    container = testcontainers_mssql.SqlServerContainer(
+        _IMAGE,
+        username="SA",
+        password=_PASSWORD,
+        dbname="tempdb",
+        dialect="mssql+pymssql",
+    ).with_env("ACCEPT_EULA", "Y")
+
+    # SqlServerContainer's ExecWaitStrategy reads these values when it is
+    # created in start(). Keep emulation/image-pull failures bounded on local
+    # machines while retaining enough time for the Linux CI runner.
+    old_max_tries = testcontainers_config.max_tries
+    old_sleep_time = testcontainers_config.sleep_time
+    testcontainers_config.max_tries = 120
+    testcontainers_config.sleep_time = 1
+    started = False
+    try:
+        try:
+            container.start()
+            started = True
+        except Exception as exc:  # noqa: BLE001 — platform/image startup is skippable
+            try:
+                container.stop()
+            except Exception:  # noqa: BLE001 — preserve the startup skip
+                pass
+            pytest.skip(f"SQL Server container could not start within 120s: {exc}")
+        yield container
+    finally:
+        testcontainers_config.max_tries = old_max_tries
+        testcontainers_config.sleep_time = old_sleep_time
+        if started:
+            container.stop()
+
+
+def _connect(container: Any) -> Any:
+    return pymssql.connect(
+        server=container.get_container_host_ip(),
+        port=int(container.get_exposed_port(1433)),
+        user="SA",
+        password=_PASSWORD,
+        database="tempdb",
+    )
+
+
+def _execute(container: Any, statement: str) -> None:
+    conn = _connect(container)
+    try:
+        cur = conn.cursor()
+        try:
+            cur.execute(statement)
+            conn.commit()
+        finally:
+            cur.close()
+    finally:
+        conn.close()
+
+
+def _rows(container: Any, statement: str, params: tuple[Any, ...] = ()) -> list[tuple[Any, ...]]:
+    conn = _connect(container)
+    try:
+        cur = conn.cursor()
+        try:
+            cur.execute(statement, params)
+            return list(cur.fetchall())
+        finally:
+            cur.close()
+    finally:
+        conn.close()
+
+
+def _config(
+    container: Any,
+    table: str,
+    *,
+    mode: str = "insert",
+    upsert_key: list[str] | None = None,
+) -> SQLServerDestinationConfig:
+    return SQLServerDestinationConfig(
+        type="sqlserver",
+        host=container.get_container_host_ip(),
+        port=int(container.get_exposed_port(1433)),
+        database="tempdb",
+        user="SA",
+        password=_PASSWORD,
+        table=table,
+        mode=mode,  # type: ignore[arg-type]
+        upsert_key=upsert_key,
+        introspect_schema=False,
+    )
+
+
+def _drop(container: Any, table: str) -> None:
+    _execute(container, f"DROP TABLE IF EXISTS {bracket_quote_ident(table)}")
+
+
+def test_sqlserver_append_only_insert_and_bracket_quoted_target(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_smoke_bracket]name"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        "CREATE TABLE [dbo].[drt_sqlserver_smoke_bracket]]name] "
+        "([id] INT NOT NULL, [name] NVARCHAR(100) NOT NULL)",
+    )
+
+    result = SQLServerDestination().load(
+        [{"id": 1, "name": "Ada"}, {"id": 2, "name": "Grace"}],
+        _config(sqlserver, table),
+        SyncOptions(),
+    )
+
+    assert result.success == 2
+    assert _rows(
+        sqlserver,
+        "SELECT [id], [name] FROM [dbo].[drt_sqlserver_smoke_bracket]]name] ORDER BY [id]",
+    ) == [(1, "Ada"), (2, "Grace")]
+
+
+def test_sqlserver_merge_updates_and_inserts_composite_keys(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_smoke_composite"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        "CREATE TABLE [dbo].[drt_sqlserver_smoke_composite] ("
+        "[tenant_id] INT NOT NULL, [user_id] INT NOT NULL, [name] NVARCHAR(100) NOT NULL, "
+        "CONSTRAINT [pk_drt_sqlserver_smoke_composite] PRIMARY KEY ([tenant_id], [user_id]))",
+    )
+    _execute(
+        sqlserver,
+        "INSERT INTO [dbo].[drt_sqlserver_smoke_composite] VALUES (7, 1, 'old')",
+    )
+
+    result = SQLServerDestination().load(
+        [
+            {"tenant_id": 7, "user_id": 1, "name": "updated"},
+            {"tenant_id": 7, "user_id": 2, "name": "inserted"},
+        ],
+        _config(sqlserver, table, mode="merge", upsert_key=["tenant_id", "user_id"]),
+        SyncOptions(),
+    )
+
+    assert result.success == 2
+    assert _rows(
+        sqlserver,
+        "SELECT [tenant_id], [user_id], [name] "
+        "FROM [dbo].[drt_sqlserver_smoke_composite] ORDER BY [tenant_id], [user_id]",
+    ) == [(7, 1, "updated"), (7, 2, "inserted")]
+
+
+def test_sqlserver_merge_refuses_without_exact_unique_constraint(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_smoke_no_key"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        "CREATE TABLE [dbo].[drt_sqlserver_smoke_no_key] "
+        "([id] INT NOT NULL, [name] NVARCHAR(100) NOT NULL)",
+    )
+
+    with pytest.raises(ValueError, match="requires a PRIMARY KEY or UNIQUE constraint"):
+        SQLServerDestination().load(
+            [{"id": 1, "name": "refused"}],
+            _config(sqlserver, table, mode="merge", upsert_key=["id"]),
+            SyncOptions(),
+        )
+
+    assert _rows(sqlserver, "SELECT [id] FROM [dbo].[drt_sqlserver_smoke_no_key]") == []
+
+
+def test_sqlserver_skip_recovers_after_middle_row_error(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_smoke_savepoint"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        "CREATE TABLE [dbo].[drt_sqlserver_smoke_savepoint] "
+        "([id] INT NOT NULL, [score] INT NOT NULL)",
+    )
+
+    result = SQLServerDestination().load(
+        [
+            {"id": 1, "score": 10},
+            {"id": 2, "score": "not-an-int"},
+            {"id": 3, "score": 30},
+        ],
+        _config(sqlserver, table),
+        SyncOptions(on_error="skip"),
+    )
+
+    assert result.success == 2
+    assert result.failed == 1
+    assert result.row_errors[0].batch_index == 1
+    assert _rows(
+        sqlserver,
+        "SELECT [id], [score] FROM [dbo].[drt_sqlserver_smoke_savepoint] ORDER BY [id]",
+    ) == [(1, 10), (3, 30)]
+
+
+def test_sqlserver_case_insensitive_duplicate_keys_fail_before_write(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_smoke_ci"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        "CREATE TABLE [dbo].[drt_sqlserver_smoke_ci] ("
+        "[id] NVARCHAR(100) COLLATE Latin1_General_100_CI_AS NOT NULL, "
+        "[value] INT NOT NULL, CONSTRAINT [pk_drt_sqlserver_smoke_ci] PRIMARY KEY ([id]))",
+    )
+
+    with pytest.raises(ValueError, match="duplicate at record 1"):
+        SQLServerDestination().load(
+            [{"id": "Ada", "value": 1}, {"id": "ada ", "value": 2}],
+            _config(sqlserver, table, mode="merge", upsert_key=["id"]),
+            SyncOptions(),
+        )
+
+    assert _rows(sqlserver, "SELECT [id] FROM [dbo].[drt_sqlserver_smoke_ci]") == []
+
+
+def test_sqlserver_generated_columns_are_refused_before_write(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_smoke_generated"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        "CREATE TABLE [dbo].[drt_sqlserver_smoke_generated] ("
+        "[id] INT IDENTITY(1, 1) NOT NULL, [value] INT NOT NULL, "
+        "[computed_value] AS ([value] * 2), [version] ROWVERSION)",
+    )
+
+    with pytest.raises(ValueError, match="identity|computed|rowversion"):
+        SQLServerDestination().load(
+            [{"id": 1, "value": 2, "computed_value": 4, "version": b"bad"}],
+            _config(sqlserver, table),
+            SyncOptions(),
+        )
+
+    assert _rows(sqlserver, "SELECT COUNT(*) FROM [dbo].[drt_sqlserver_smoke_generated]") == [(0,)]
+
+
+def test_sqlserver_large_batch_stays_below_parameter_budget(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_smoke_large"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        "CREATE TABLE [dbo].[drt_sqlserver_smoke_large] "
+        "([id] INT NOT NULL, [payload] NVARCHAR(40) NOT NULL)",
+    )
+
+    records = [{"id": index, "payload": f"value-{index}"} for index in range(1001)]
+    result = SQLServerDestination().load(records, _config(sqlserver, table), SyncOptions())
+
+    assert result.success == len(records)
+    assert _rows(sqlserver, "SELECT COUNT(*) FROM [dbo].[drt_sqlserver_smoke_large]") == [
+        (len(records),)
+    ]
+
+
+def test_sqlserver_metadata_lookups_handle_schema_qualified_target(sqlserver: Any) -> None:
+    schema = "drt_sqlserver_smoke_schema"
+    table = f"{schema}.users"
+    _execute(sqlserver, f"IF SCHEMA_ID(N'{schema}') IS NULL EXEC('CREATE SCHEMA [{schema}]')")
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE [{schema}].[users] ([id] INT NOT NULL, [value] INT NOT NULL, "
+        f"CONSTRAINT [uq_{schema}_users] UNIQUE ([id]))",
+    )
+
+    result = SQLServerDestination().load(
+        [{"id": 11, "value": 42}],
+        _config(sqlserver, table, mode="merge", upsert_key=["id"]),
+        SyncOptions(),
+    )
+
+    assert result.success == 1
+    assert _rows(sqlserver, f"SELECT [id], [value] FROM [{schema}].[users]") == [(11, 42)]
