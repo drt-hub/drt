@@ -1408,15 +1408,21 @@ class SyncConfig(BaseModel):
         destination = value.get("destination")
         if not isinstance(destination, dict):
             return value
-        reserved = sorted({"manage_table", "on_schema_change"} & destination.keys())
+        reserved = sorted(
+            {"manage_table", "on_schema_change", "version_column"} & destination.keys()
+        )
         destination_type = destination.get("type")
-        if reserved and destination_type not in {"postgres", "mysql", "sqlserver"}:
+        if reserved and destination_type not in {"postgres", "mysql", "clickhouse", "sqlserver"}:
             keys = ", ".join(reserved)
             raise ValueError(
-                f"destination key(s) {keys} are supported only for postgres and mysql "
-                "(and sqlserver) "
-                "in the first managed-tables release; remove them for destination "
+                f"destination key(s) {keys} are supported only for postgres, mysql, and clickhouse "
+                "for built-in managed-table destinations; remove them for destination "
                 f"type {destination_type!r}."
+            )
+        if "version_column" in destination and destination_type != "clickhouse":
+            raise ValueError(
+                "destination key version_column is supported only for clickhouse "
+                "managed destination tables."
             )
         return value
 
@@ -1442,6 +1448,25 @@ class SyncConfig(BaseModel):
                 "sync.write_policy: fill_empty needs destination.mode: merge "
                 "(or sync.mode: mirror); destination.mode: insert appends rows "
                 "and would ignore the policy."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_clickhouse_managed_table_mode(self) -> SyncConfig:
+        """Keep ClickHouse managed-table DDL on the append/upsert path."""
+        if destination_type_of(self.destination) != "clickhouse":
+            return self
+        managed_requested = bool(
+            getattr(self.destination, "manage_table", False)
+            or getattr(self.destination, "version_column", None)
+            or "on_schema_change" in getattr(self.destination, "model_fields_set", set())
+            or getattr(self.destination, "on_schema_change", "fail") != "fail"
+        )
+        if managed_requested and self.sync.mode in {"mirror", "replace"}:
+            raise ValueError(
+                "ClickHouse managed destination tables (manage_table, on_schema_change, or "
+                "version_column) are not supported with sync.mode: "
+                f"{self.sync.mode}; use an append/upsert mode or manage the table separately."
             )
         return self
 
