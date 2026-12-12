@@ -43,11 +43,50 @@ def test_local_cache_ttl_and_corrupt_state_are_misses(tmp_path: Path) -> None:
     assert store.get("enrich", "one", ttl_seconds=None) is None
 
 
+def test_local_cache_ignores_malformed_entries_and_timestamps(tmp_path: Path) -> None:
+    path = tmp_path / ".drt/state/ai/enrich.json"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        json.dumps(
+            {
+                "not-a-record": [],
+                "bad-output": {"fingerprint": "fp", "output": [], "cached_at": "now"},
+                "bad-time": {"fingerprint": "fp", "output": {}, "cached_at": "now"},
+                "naive-time": {
+                    "fingerprint": "fp",
+                    "output": {},
+                    "cached_at": "2020-01-01T00:00:00",
+                },
+            }
+        )
+    )
+
+    store = LocalAiCacheStore(tmp_path)
+    assert store.get("enrich", "not-a-record", ttl_seconds=None) is None
+    assert store.get("enrich", "bad-output", ttl_seconds=None) is None
+    assert store.get("enrich", "bad-time", ttl_seconds=1) is None
+    assert store.get("enrich", "naive-time", ttl_seconds=1) is None
+
+
+def test_local_cache_non_object_root_is_a_miss(tmp_path: Path) -> None:
+    path = tmp_path / ".drt/state/ai/enrich.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("[]")
+    assert LocalAiCacheStore(tmp_path).get("enrich", "one", ttl_seconds=None) is None
+
+
 def test_local_cache_writes_through_atomic_replace(tmp_path: Path) -> None:
     store = LocalAiCacheStore(tmp_path)
     with patch("drt.state._atomic.os.replace", wraps=os.replace) as replace:
         store.put("enrich", "one", _entry())
     assert replace.call_count == 1
+
+
+def test_local_cache_reset_tolerates_a_concurrent_unlink(tmp_path: Path) -> None:
+    store = LocalAiCacheStore(tmp_path)
+    store.put("enrich", "one", _entry())
+    with patch.object(Path, "unlink", side_effect=FileNotFoundError):
+        assert store.reset("enrich") is False
 
 
 def test_local_cache_concurrent_puts_retain_every_identity(tmp_path: Path) -> None:
@@ -115,3 +154,17 @@ def test_object_cache_contention_is_bounded() -> None:
             pass
         else:  # pragma: no cover - assertion branch
             raise AssertionError("cache writes must stop after bounded contention")
+
+
+def test_object_cache_corruption_and_read_errors_are_misses() -> None:
+    client = _ObjectClient()
+    client.body = b"not-json"
+    store = ObjectStoreAiCacheStore(client)
+    assert store.get("enrich", "one", ttl_seconds=None) is None
+
+    class BrokenClient(_ObjectClient):
+        def read_for_update(self, key: str) -> tuple[bytes | None, int]:
+            del key
+            raise OSError("remote read failed")
+
+    assert ObjectStoreAiCacheStore(BrokenClient()).get("enrich", "one", ttl_seconds=None) is None
