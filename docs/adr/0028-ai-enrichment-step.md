@@ -310,3 +310,154 @@ model ID and schema behavior it actually verifies.
   uses no real Claude binary, credentials, subscription login, or live calls.
   Non-bare behavior, including future changes to discovery or defaults, is a
   standing compatibility risk and requires re-verification before release.
+
+## SECOND AMENDMENT (2026-12-12) — major providers next
+
+- **Status:** Proposed amendment (the maintainer accepts it by merging); it does not
+  rewrite the Phase 1 or `claude_code` amendments above.
+- **Decision:** implement providers in this order: **(1) OpenAI API, (2)
+  OpenAI-compatible HTTPS endpoints, (3) Google Gemini API**. PR 1 and PR 2a
+  are merged on `main`; all three adapters implement the existing `AiClient`
+  surface (`render_request`, `output_schema`, `estimate_tokens`,
+  `classify_error`, `generate`, `report_usage`) and the existing engine policy.
+  `model` remains required and has no default. Credentials are API-key
+  environment variables only, read just in time and never stored, logged, or
+  placed in a URL.
+
+### Shared safety rules
+
+`Draft202012Validator` is necessary but insufficient. Each adapter must reject,
+at configuration/preflight time and before any generation spend, every schema
+keyword its provider cannot honor; response JSON is still validated against the
+full configured schema. `success` means a complete provider response and valid
+object; refusal, truncation/content filtering, malformed JSON, missing content,
+or schema failure map to `refusal` or `invalid_output`, never to a blind retry.
+Only a transport failure proven before request bytes leave the process is
+`retryable`. A timeout, reset, dropped response, or returned 408/429/5xx after
+send is `delivery_unknown` unless that provider's documented contract proves
+pre-acceptance; 400/401/403/404/422 are fatal configuration/auth/request
+errors. When a retry is justified, honor a valid `Retry-After` and the shared
+bounded backoff; disable SDK retries. This is the ADR 0023 rule, even where a
+vendor SDK would retry more broadly.
+
+### 1. OpenAI API (`provider: openai`)
+
+- **Request/schema:** use Chat Completions `response_format` with
+  `type: json_schema`, `strict: true`. OpenAI says, “Structured Outputs
+  constrains completed, non-refusal model output to your supplied JSON Schema,”
+  and requires `additionalProperties: false`; strict mode also requires every
+  object field to be `required`. Reject `allOf`, `not`, `dependentRequired`,
+  `dependentSchemas`, `if/then/else`, unsupported type-specific keywords,
+  missing required fields, extra properties, and provider enum/size limits
+  before spend. [Structured Outputs](https://developers.openai.com/api/docs/guides/structured-outputs).
+- **Outcomes/usage:** `message.refusal` is `refusal`; `finish_reason=length` or
+  `content_filter` is `invalid_output`; `stop` plus valid JSON is `success`.
+  Report `prompt_tokens`/`completion_tokens` (or Responses
+  `input_tokens`/`output_tokens`) into `AiUsage`; the API documents these usage
+  fields in its [Chat Completions reference](https://developers.openai.com/api/reference/typescript/resources/chat/subresources/completions/methods/create).
+- **Preflight/auth/retry:** use the official input-token count endpoint: it
+  “returns the exact count the model will receive,” so its bound is zero when
+  the exact request shape is counted; count failure is fail-closed. Default
+  `auth.api_key_env` is `OPENAI_API_KEY`; model IDs are explicit. OpenAI
+  documents 429/503 and `Retry-After`, but no generation idempotency guarantee
+  was verified for this step, so a returned 429/5xx is `delivery_unknown` under
+  ADR 0023, not automatically replayed. [Token counting](https://developers.openai.com/api/docs/guides/token-counting)
+  and [rate limits](https://developers.openai.com/api/docs/guides/rate-limits).
+- **Data:** OpenAI says API data is not used to train unless opted in, while
+  abuse-monitoring logs may contain prompts/responses and are retained up to
+  30 days by default; endpoint application-state exceptions and retention
+  controls still apply. [Data controls](https://developers.openai.com/api/docs/guides/your-data).
+
+### 2. OpenAI-compatible endpoints (`provider: openai_compatible`)
+
+- **Endpoint/auth:** require `base_url` and `model`; require `https` except
+  an explicitly local `localhost` endpoint. Reject URL userinfo, query/fragment
+  credentials, and redirects that change origin; apply an allowlist or block
+  private/link-local/cloud-metadata targets to limit SSRF. Use `auth.api_key_env`
+  (default `OPENAI_API_KEY`) even when a local server accepts a dummy key.
+- **No false portability:** share the OpenAI adapter only for an endpoint
+  profile verified to honor `response_format.type=json_schema` with strict
+  semantics. vLLM says its `guided_json` output follows a JSON schema, while
+  Ollama says it “supports a subset of the OpenAI API” and its cloud “currently
+  does not support structured outputs”; therefore Ollama, gateways, and other
+  servers are not assumed equivalent. Reject a schema outside the verified
+  profile before spend; if strict capability is unknown, reject the sync rather
+  than downgrade to JSON mode. Validate output, refusal fields, finish reasons,
+  and usage fields defensively: for a verified OpenAI-shaped endpoint,
+  `message.refusal` is `refusal`, `length`/`content_filter` is `invalid_output`,
+  and `stop` plus valid JSON is `success`; missing/unknown signals are
+  `invalid_output`, not success. [vLLM](https://docs.vllm.ai/en/v0.11.1/serving/openai_compatible_server/),
+  [Ollama compatibility](https://docs.ollama.com/api/openai-compatibility),
+  [Ollama structured outputs](https://docs.ollama.com/capabilities/structured-outputs).
+- **Tokens/retry/data:** no portable preflight token-count API or documented
+  error bound was verified. Do not use characters/4 or a tokenizer estimate as
+  a hard guard; unless the selected endpoint exposes a verified exact counter,
+  `max_input_tokens` fails closed before generation. Treat provider HTTP
+  errors and idempotency keys as endpoint-specific and **unverified**; only
+  proven pre-send failures retry. Retention/training behavior is the operator's
+  server/gateway policy and is **unverified** in the compatibility contract.
+
+### 3. Google Gemini API (`provider: gemini`)
+
+- **Request/schema:** use native GenerateContent JSON output with
+  `responseMimeType: application/json` and the documented schema field
+  (`responseJsonSchema` in the current API reference; `responseSchema` is an
+  older/client spelling and is **unverified** as interchangeable). Google says
+  Gemini supports “a subset of the JSON Schema specification.” The supported
+  subset includes object `properties`/`required`/`additionalProperties`, arrays,
+  primitive types, enum, numeric bounds and `minItems`/`maxItems`; reject
+  unsupported or ignored constraints such as `minLength`, `maxLength`,
+  `minProperties`, `maxProperties`, `uniqueItems`, `contains`, `minContains`,
+  and `maxContains` before spend. [Structured output](https://ai.google.dev/gemini-api/docs/structured-output)
+  explicitly says ignored constraints must be checked in the application.
+- **Outcomes/usage:** `promptFeedback.blockReason` or candidate
+  `finishReason` `SAFETY`, `BLOCKLIST`, `PROHIBITED_CONTENT`, `SPII`, or
+  equivalent policy blocks map to `refusal`; `MAX_TOKENS`/`CONTINUATION` map
+  to `invalid_output`; `STOP` plus valid JSON maps to `success`; unknown or
+  `MALFORMED_RESPONSE` maps to `invalid_output`. Report
+  `usageMetadata.promptTokenCount` and `candidatesTokenCount` (including
+  `thoughtsTokenCount` only as provider metadata, not `AiUsage.output_tokens`).
+  [GenerateContent reference](https://ai.google.dev/api/generate-content).
+- **Preflight/auth/retry:** default `auth.api_key_env` is `GEMINI_API_KEY`, sent
+  as `x-goog-api-key`; model IDs are explicit. `countTokens` runs the model
+  tokenizer before generation and returns input-only counts, but no documented
+  upper-bound error for schema/framing overhead was verified; count the full
+  request where supported, otherwise fail closed for `max_input_tokens` (no
+  claimed local error bound). Gemini recommends exponential backoff for 429
+  and 503; `Retry-After` support was not verified in the official docs, so
+  honor it if present, but returned 429/503 remains `delivery_unknown` unless
+  pre-acceptance is proven. [Token guide](https://ai.google.dev/gemini-api/docs/tokens),
+  [retry guidance](https://ai.google.dev/gemini-api/docs/troubleshooting).
+- **Data/idempotency:** Google documents that free-tier content is used to
+  improve products and paid-tier content is not; retention details beyond that
+  pricing statement and a generation idempotency key are **unverified**.
+  [Pricing/data handling](https://ai.google.dev/gemini-api/docs/pricing).
+
+### Open question for the maintainer: HTTP 429
+
+This amendment is conservative: a returned 429 after send is `delivery_unknown`
+unless the vendor documents that the request was not accepted. The Anthropic
+adapter (PR 2a) instead treats 429 as retryable and honors `Retry-After`. In
+practice a 429 is a rate-limit rejection (no generation happened), and treating
+it as `delivery_unknown` will send many rows to the DLQ under normal throttling.
+Recommendation: treat a documented rate-limit 429 as retryable (bounded retries,
+`Retry-After`) for OpenAI, OpenAI-compatible and Gemini as for Anthropic, but
+keep `insufficient_quota`/billing errors fatal, and keep 5xx and timeouts after
+send as `delivery_unknown`. Verify each vendor's 429 body shapes against the
+docs before implementation; until then the conservative rule above applies.
+
+### Delivery plan and test gate
+
+PR 2d: add config/schema capability validation and one lazy, `httpx`-based
+OpenAI/OpenAI-compatible adapter (prefer existing `httpx` over a vendor SDK;
+the REST surface is simple and this keeps extras small). No new vendor SDK
+extra is needed: `httpx` is already a base dependency; provider modules remain
+lazy, and `drt-core[ai]` continues to cover the existing Anthropic SDK. Include
+fake-client
+tests for every outcome, schema rejection, exact-count/fail-closed behavior,
+Retry-After, SSRF URL checks, and commit-then-drop faults. PR 2e: add the lazy
+`httpx` Gemini adapter, native schema validator, count/usage mapping and the
+same fault matrix. CI uses only fake clients—no keys and no live calls. Live
+smoke is owner-approved, non-production, pinned to model/API versions, and
+bounded by explicit row, token, request, and spend limits. Vendor behavior
+listed as **unverified** must not be promoted by a fake-client test.
