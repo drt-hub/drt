@@ -68,6 +68,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Tests run in parallel with `pytest-xdist`** (dev extra; `make test` and the CI test job use `-n auto`). Measured on a 10-core machine: the unit suite 100s to 41s and the integration suite 146s to 67s with identical test counts. Use `pytest -p no:xdist` or `-n 0` to run serially when debugging.
 - **ClickHouse managed-table schema policy narrowed** (PR #1396 follow-up): ClickHouse managed
   destination tables now support only `on_schema_change: fail` and `append_new_columns`.
   `on_schema_change: ignore` is rejected during configuration validation with an actionable
@@ -79,11 +80,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **SQL Server destination** ([ADR 0027](docs/adr/0027-sql-server-destination.md)): adds a
   `pymssql` destination with SQL-auth fields, bracket-quoted schema-qualified targets,
   append-only inserts, and transaction-scoped `UPDATE`-then-`INSERT` keyed writes. The
-  implementation uses a conservative 2000-parameter budget, savepoint row recovery,
+  implementation uses a conservative 2000-parameter budget and batch rollback with
+  row-by-row replay for `on_error: skip`,
   read-only query support, and no guessed TLS/ODBC/Azure-auth surface. `sync.mode: replace`
   (a multi-batch replace cannot be made atomic yet), managed DDL (`manage_table` /
   `on_schema_change`), mirror, replace swap/staging strategies, destination hooks, and
-  windowed backfill are not supported yet and fail closed. No cloud smoke test is included.
+  windowed backfill are not supported yet and fail closed. A real SQL Server container
+  smoke suite now verifies the write and metadata behavior against SQL Server 2022
+  ([#1426](https://github.com/drt-hub/drt/issues/1426)).
 ### Added
 
 - **Local DuckDB destination** ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md)): `type: duckdb` writes to pre-created local DuckDB tables with parameterized transactional `insert` or keyed `merge` batches. `drt test`, `drt run --dry-run --diff`, and `drt plan` now use read-only keyed target reads for local files; MotherDuck URIs, managed tables, advanced modes, and backfill remain later slices.

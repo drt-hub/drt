@@ -119,7 +119,8 @@ jobs:
             || echo "::warning::CHANGELOG.md not updated for this code-touching PR. See CONTRIBUTING.md."
 
       - name: Test (pytest)
-        run: pytest --cov=drt --cov-report=xml
+        # -n auto: pytest-xdist (dev extra). Measured locally: unit suite 100s -> 41s, integration 146s -> 67s.
+        run: pytest -n auto --cov=drt --cov-report=xml
 
       - name: Install gcs extra for object_store_smoke
         # Installed as its own late step, after the main test run above —
