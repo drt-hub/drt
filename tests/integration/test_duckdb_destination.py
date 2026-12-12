@@ -1049,8 +1049,10 @@ def test_compute_diff_duckdb_coercion_fallbacks_and_temporal_shapes(tmp_path: Pa
     )
     assert compute_diff([{"id": 1, "optional_value": None}], config, _options()).updated == []
 
-    false_value = compute_diff([{"id": 2, "enabled": "off"}], config, _options())
+    false_value = compute_diff([{"id": 2, "enabled": "no"}], config, _options())
     assert false_value.updated == []
+    unsupported_bool = compute_diff([{"id": 1, "enabled": "off"}], config, _options())
+    assert unsupported_bool.updated[0][1]["enabled"] == "off"
     unknown_bool = compute_diff([{"id": 1, "enabled": "not-a-bool"}], config, _options())
     assert unknown_bool.updated[0][1]["enabled"] == "not-a-bool"
     invalid_integer = compute_diff([{"id": 1, "whole": "not-an-integer"}], config, _options())
@@ -1063,6 +1065,73 @@ def test_compute_diff_duckdb_coercion_fallbacks_and_temporal_shapes(tmp_path: Pa
     assert invalid_timestamp.updated[0][1]["event_ts"] == 42
     invalid_blob = compute_diff([{"id": 1, "payload": 42}], config, _options())
     assert invalid_blob.updated[0][1]["payload"] == 42
+
+
+def test_compute_diff_duckdb_boolean_binding_matches_writer(tmp_path: Path) -> None:
+    path = tmp_path / "boolean-binding-diff.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, value BOOLEAN)")
+    config = _config(path, table="users", mode="merge", key=["id"])
+    records = [
+        {"id": 1, "value": "yes"},
+        {"id": 2, "value": "1"},
+        {"id": 3, "value": "true"},
+        {"id": 4, "value": "t"},
+        {"id": 5, "value": "no"},
+        {"id": 6, "value": "0"},
+        {"id": 7, "value": "false"},
+        {"id": 8, "value": "f"},
+    ]
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(records, config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+
+    assert result.failed == 0
+    assert _rows(path, "SELECT id, value FROM users ORDER BY id") == [
+        (1, True),
+        (2, True),
+        (3, True),
+        (4, True),
+        (5, False),
+        (6, False),
+        (7, False),
+        (8, False),
+    ]
+    assert compute_diff(records, config, _options()).updated == []
+
+    unsupported = compute_diff([{"id": 1, "value": "on"}], config, _options())
+    assert unsupported.updated == [({"id": 1, "value": True}, {"id": 1, "value": "on"})]
+
+
+def test_compute_diff_duckdb_treats_nan_as_equal_but_not_infinities(tmp_path: Path) -> None:
+    path = tmp_path / "nan-diff.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, value DOUBLE)")
+    config = _config(path, table="users", mode="merge", key=["id"])
+    records = [
+        {"id": 1, "value": float("nan")},
+        {"id": 2, "value": float("inf")},
+        {"id": 3, "value": float("-inf")},
+    ]
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(records, config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+
+    assert result.failed == 0
+    assert compute_diff(records, config, _options()).updated == []
+
+    changed = compute_diff(
+        [
+            {"id": 1, "value": float("nan")},
+            {"id": 2, "value": float("-inf")},
+            {"id": 3, "value": float("inf")},
+        ],
+        config,
+        _options(),
+    )
+    assert [record[0]["id"] for record in changed.updated] == [2, 3]
 
 
 def test_compute_diff_duckdb_read_failure_is_unavailable_not_empty(tmp_path: Path) -> None:

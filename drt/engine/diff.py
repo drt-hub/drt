@@ -17,6 +17,7 @@ Out of scope (tracked separately):
 from __future__ import annotations
 
 import datetime as dt
+import math
 import re
 import struct
 from collections.abc import Callable
@@ -67,6 +68,14 @@ class _ResetToDestinationDefault:
 
 
 RESET_TO_DESTINATION_DEFAULT = _ResetToDestinationDefault()
+
+
+def _values_equal(left: Any, right: Any) -> bool:
+    """Compare values as DuckDB does for ordinary scalar diff fields."""
+    if isinstance(left, float) and isinstance(right, float):
+        if math.isnan(left) and math.isnan(right):
+            return True
+    return bool(left == right)
 
 
 @dataclass
@@ -171,7 +180,11 @@ class DiffResult:
         whole row and an omitted target column resets to its destination
         default.
         """
-        changed = {col: (old.get(col), new[col]) for col in new if old.get(col) != new[col]}
+        changed = {
+            col: (old.get(col), new[col])
+            for col in new
+            if not _values_equal(old.get(col), new[col])
+        }
         if include_removed:
             for col in old:
                 if col not in new:
@@ -333,13 +346,15 @@ def _coerce_duckdb_decimal(value: Any, column_type: str, _old: Any) -> Any:
 
 def _coerce_duckdb_boolean(value: Any, _column_type: str, _old: Any) -> Any:
     if isinstance(value, str):
-        lowered = value.strip().lower()
-        if lowered in {"true", "t", "1", "yes", "y", "on"}:
+        lowered = value.lower()
+        if lowered in {"true", "t", "1", "yes", "y"}:
             return True
-        if lowered in {"false", "f", "0", "no", "n", "off"}:
+        if lowered in {"false", "f", "0", "no", "n"}:
             return False
         return value
-    return bool(value)
+    if isinstance(value, (bool, int, float, Decimal)):
+        return bool(value)
+    return value
 
 
 def _coerce_duckdb_date(value: Any, _column_type: str, _old: Any) -> Any:
