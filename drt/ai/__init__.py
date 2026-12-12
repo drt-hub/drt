@@ -14,6 +14,7 @@ from drt.ai.contract import (
     redact_prompt_preview,
 )
 from drt.ai.providers.anthropic import AnthropicAdapter
+from drt.ai.providers.openai import OpenAIAdapter
 
 __all__ = [
     "AiClient",
@@ -24,6 +25,7 @@ __all__ = [
     "AiRequest",
     "AiUsage",
     "AnthropicAdapter",
+    "OpenAIAdapter",
     "FakeAiClient",
     "ensure_ai_execution_allowed",
     "get_ai_client",

@@ -1816,8 +1816,7 @@ def test_ai_execution_gate_allows_non_ai_sync_and_rejects_unknown_provider() -> 
     config = _sync(**_ai()).sync.ai
     assert config is not None
     invalid = config.model_copy(update={"provider": "openai"})
-    with pytest.raises(ValueError, match="Unsupported AI provider"):
-        get_ai_client(invalid)
+    assert get_ai_client(invalid).__class__.__name__ == "OpenAIAdapter"
 
 
 @pytest.mark.parametrize("entrypoint", ["mcp", "serve", "plan", "apply", "retry"])

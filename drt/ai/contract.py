@@ -27,6 +27,8 @@ class AiRequest:
     max_output_tokens: int = 1024
     prompt_cache: bool = False
     api_key_env: str = "ANTHROPIC_API_KEY"
+    base_url: str | None = None
+    provider: str = "anthropic"
 
 
 class AiProviderError(RuntimeError):
@@ -39,11 +41,13 @@ class AiProviderError(RuntimeError):
         request_sent: bool,
         status_code: int | None = None,
         retry_after_seconds: float | None = None,
+        error_code: str | None = None,
     ) -> None:
         super().__init__(message)
         self.request_sent = request_sent
         self.status_code = status_code
         self.retry_after_seconds = retry_after_seconds
+        self.error_code = error_code
 
 
 @dataclass(frozen=True)
@@ -164,6 +168,10 @@ def redact_prompt_preview(prompt: str, *, max_chars: int = 500) -> str:
 
 def get_ai_client(config: AiConfig) -> AiClient:
     """Return a provider adapter without importing an optional SDK eagerly."""
+    if config.provider in {"openai", "openai_compatible"}:
+        from drt.ai.providers.openai import OpenAIAdapter
+
+        return OpenAIAdapter()
     if config.provider != "anthropic":  # defensive for callers bypassing Pydantic
         raise ValueError(f"Unsupported AI provider: {config.provider}")
     from drt.ai.providers.anthropic import AnthropicAdapter

@@ -27,8 +27,9 @@
       "description": "Secret reference for an AI provider.",
       "properties": {
         "api_key_env": {
-          "default": "ANTHROPIC_API_KEY",
+          "default": "OPENAI_API_KEY",
           "minLength": 1,
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
           "title": "Api Key Env",
           "type": "string"
         }
@@ -36,13 +37,30 @@
       "title": "AiAuthConfig",
       "type": "object"
     },
+    "AiCompatibleProfileConfig": {
+      "additionalProperties": false,
+      "description": "Verified capabilities for one OpenAI-compatible endpoint.",
+      "properties": {
+        "strict_json_schema": {
+          "default": false,
+          "title": "Strict Json Schema",
+          "type": "boolean"
+        }
+      },
+      "title": "AiCompatibleProfileConfig",
+      "type": "object"
+    },
     "AiConfig": {
       "additionalProperties": false,
       "description": "The provider-neutral, phase-one ``sync.ai`` configuration boundary.",
       "properties": {
         "provider": {
-          "const": "anthropic",
           "default": "anthropic",
+          "enum": [
+            "anthropic",
+            "openai",
+            "openai_compatible"
+          ],
           "title": "Provider",
           "type": "string"
         },
@@ -56,6 +74,29 @@
           "minLength": 1,
           "title": "Model",
           "type": "string"
+        },
+        "base_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Base Url"
+        },
+        "compatible_profile": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiCompatibleProfileConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "prompt": {
           "minLength": 1,
