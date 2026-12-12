@@ -114,6 +114,8 @@ sync:
     effort: low                # optional
     max_budget_usd: 0.05       # optional client-side budget hint
     timeout: 120s              # optional; drt's process timeout
+    env_passthrough:           # optional; additional named variables to pass
+      - MY_CLAUDE_ENDPOINT
     prompt: 'Classify this customer: {{ row | tojson_safe }}'
     output_schema:
       type: object
@@ -124,13 +126,29 @@ sync:
 This is a compliance boundary: drt never reads, stores, forwards, or asks for
 Claude credentials or session tokens, never offers a login flow, and does not
 put credential values, prompts, output, or stderr in logs, the DLQ, or
-`run_results.json`. The child inherits the user's environment so the installed
-binary can use its own configured authentication; drt does not add credential
-values to that environment or to argv. A launch failure before input is sent
-may retry. Once a child has started and input has begun, an exit or timeout is
-delivery-unknown and is never automatically replayed. `total_cost_usd`, when
-reported by Claude Code, is retained only as a client-side estimate, not as a
-billing fact.
+`run_results.json`. The child receives only an allowlist of runtime and
+provider variables: standard process variables, locale/terminal/proxy/TLS
+settings, `ANTHROPIC_*`, `CLAUDE_*`, `AWS_*`, `GOOGLE_APPLICATION_CREDENTIALS`,
+`CLOUDSDK_*`, `GCLOUD_*`, `ANTHROPIC_VERTEX_*`, `AZURE_*`, and `XDG_*`.
+`env_passthrough` may name additional variables explicitly; it passes names,
+not authored values. Unrelated parent secrets are not passed to the child.
+A launch failure before input is sent may retry. Once a child has started and
+input has begun, an exit or timeout is delivery-unknown and is never
+automatically replayed. `total_cost_usd`, when reported by Claude Code, is
+retained only as a client-side estimate, not as a billing fact.
+
+The inline `--json-schema` argument is limited to 64 KiB after UTF-8 encoding.
+Claude Code's headless documentation documents the inline JSON option but no
+schema-file alternative, so larger schemas are rejected during config
+validation.
+
+For JSON results, only `is_error: true` together with the documented
+`stop_reason: refusal` is treated as a model refusal. Other error results are
+kept content-free and classified from documented status/subtype fields: known
+HTTP retry classes can retry, known client errors are fatal, and unclassified
+post-launch errors remain delivery-unknown. The headless page does not fully
+describe every error payload; the provider follows the fuller official Python
+Agent SDK result-field reference where available.
 
 `enabled: false` is rejected, and setting
 `DRT_DISABLE_CLAUDE_CODE_PROVIDER` disables the provider with a clear error.
