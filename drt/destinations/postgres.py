@@ -68,57 +68,79 @@ def _is_postgres_statement_timeout(exc: BaseException) -> bool:
     return any(getattr(exc, name, None) == "57014" for name in ("pgcode", "sqlstate"))
 
 
-_POSTGRES_PREPARE_UTILITY_MESSAGE = "utility statements cannot be prepared"
-_POSTGRES_UTILITY_COMMANDS = frozenset(
-    {
-        "ABORT",
-        "ALTER",
-        "ANALYZE",
-        "BEGIN",
-        "CALL",
-        "CHECKPOINT",
-        "CLUSTER",
-        "COMMENT",
-        "COMMIT",
-        "CREATE",
-        "DEALLOCATE",
-        "DECLARE",
-        "DISCARD",
-        "DO",
-        "DROP",
-        "END",
-        "EXECUTE",
-        "EXPLAIN",
-        "GRANT",
-        "IMPORT",
-        "LISTEN",
-        "LOAD",
-        "LOCK",
-        "NOTIFY",
-        "PREPARE",
-        "REASSIGN",
-        "REFRESH",
-        "REINDEX",
-        "RELEASE",
-        "RESET",
-        "REVOKE",
-        "ROLLBACK",
-        "SAVEPOINT",
-        "SECURITY",
-        "SET",
-        "SHOW",
-        "START",
-        "TRUNCATE",
-        "UNLISTEN",
-        "VACUUM",
-    }
+_POSTGRES_PREPARE_STATEMENT_TYPES = frozenset(
+    {"SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "VALUES"}
 )
-_POSTGRES_PREPARE_SYNTAX_ERROR = re.compile(
-    r"^syntax error at or near [\"]?([A-Za-z_]+)[\"]?$", re.IGNORECASE
-)
+_POSTGRES_SQL_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
 
 
-def _postgres_prepare_rejects_statement(exc: BaseException) -> bool:
+def _postgres_hook_statement_type(sql: str) -> str | None:
+    """Return the top-level statement type needed for PREPARE classification.
+
+    This is intentionally a small scanner, not a SQL parser.  Leading SQL
+    comments are rejected because they could hide the first keyword; strings,
+    quoted identifiers, and nested CTE bodies are skipped only so a ``WITH``
+    statement can be classified by its top-level SELECT/DML/VALUES keyword.
+    """
+    leading = sql.lstrip()
+    if leading.startswith("--") or leading.startswith("/*"):
+        raise HookSqlValidationError(
+            "PostgreSQL hook statements must not start with a SQL comment; "
+            "put the statement keyword first."
+        )
+    match = _POSTGRES_SQL_WORD.match(leading)
+    if match is None:
+        return None
+    keyword = match.group(0).upper()
+    if keyword != "WITH":
+        return keyword
+
+    depth = 0
+    index = match.end()
+    quote: str | None = None
+    while index < len(leading):
+        char = leading[index]
+        if quote is not None:
+            if char == quote:
+                if index + 1 < len(leading) and leading[index + 1] == quote:
+                    index += 2
+                    continue
+                quote = None
+            index += 1
+            continue
+        if char in {"'", '"'}:
+            quote = char
+            index += 1
+            continue
+        if char == "-" and index + 1 < len(leading) and leading[index + 1] == "-":
+            newline = leading.find("\n", index + 2)
+            index = len(leading) if newline < 0 else newline + 1
+            continue
+        if char == "/" and index + 1 < len(leading) and leading[index + 1] == "*":
+            end_comment = leading.find("*/", index + 2)
+            index = len(leading) if end_comment < 0 else end_comment + 2
+            continue
+        if char == "(":
+            depth += 1
+            index += 1
+            continue
+        if char == ")":
+            depth = max(0, depth - 1)
+            index += 1
+            continue
+        if depth == 0:
+            word = _POSTGRES_SQL_WORD.match(leading, index)
+            if word is not None:
+                candidate = word.group(0).upper()
+                if candidate in _POSTGRES_PREPARE_STATEMENT_TYPES:
+                    return candidate
+                index = word.end()
+                continue
+        index += 1
+    return None
+
+
+def _postgres_prepare_rejects_statement(exc: BaseException, sql: str) -> bool:
     """Recognize only PostgreSQL errors meaning PREPARE cannot accept the SQL."""
     code = next(
         (
@@ -128,21 +150,32 @@ def _postgres_prepare_rejects_statement(exc: BaseException) -> bool:
         ),
         None,
     )
-    if code == "42P14":
-        primary = getattr(getattr(exc, "diag", None), "message_primary", None)
-        return (primary if isinstance(primary, str) else str(exc)).strip() == (
-            _POSTGRES_PREPARE_UTILITY_MESSAGE
-        )
     if code != "42601":
         return False
-    primary = getattr(getattr(exc, "diag", None), "message_primary", None)
-    message = (primary if isinstance(primary, str) else str(exc)).strip()
-    match = _POSTGRES_PREPARE_SYNTAX_ERROR.fullmatch(message)
-    return match is not None and match.group(1).upper() in _POSTGRES_UTILITY_COMMANDS
+    try:
+        statement_type = _postgres_hook_statement_type(sql)
+    except HookSqlValidationError:
+        return True
+    return statement_type not in _POSTGRES_PREPARE_STATEMENT_TYPES
+
+
+def _validate_postgres_hook_statement(sql: str) -> None:
+    """Apply the local checks needed before sending a hook to PREPARE."""
+    try:
+        _postgres_hook_statement_type(sql)
+        validate_postgres_hook_sql_shape(sql)
+    except HookSqlValidationError:
+        if sql.lstrip().startswith(("--", "/*")):
+            raise _PostgresHookLeadingCommentNotAllowed from None
+        raise _PostgresHookStatementNotAllowed from None
 
 
 class _PostgresHookStatementNotAllowed(Exception):
     """Marker for a PostgreSQL PREPARE rejection of hook SQL."""
+
+
+class _PostgresHookLeadingCommentNotAllowed(Exception):
+    """Marker for a hook whose first keyword is hidden by a SQL comment."""
 
 
 class _PostgresRefreshConcurrentlyNotAllowed(Exception):
@@ -150,11 +183,11 @@ class _PostgresRefreshConcurrentlyNotAllowed(Exception):
 
 
 def _postgres_hook_error_code(exc: BaseException) -> str:
+    if isinstance(exc, _PostgresHookLeadingCommentNotAllowed):
+        return "hook_leading_comment_not_allowed"
     if isinstance(exc, _PostgresRefreshConcurrentlyNotAllowed):
         return "hook_refresh_concurrently_not_allowed"
     if isinstance(exc, _PostgresHookStatementNotAllowed):
-        return "hook_statement_not_allowed"
-    if _postgres_prepare_rejects_statement(exc):
         return "hook_statement_not_allowed"
     from drt.sources.hooks import safe_error_code
 
@@ -418,12 +451,9 @@ class PostgresDestination(BaseSqlDestination):
             nonlocal statement_counter
             statement_name = f"drt_hook_{statement_counter}"
             statement_counter += 1
-            try:
-                if is_postgres_refresh_materialized_view_concurrently(statement.sql):
-                    raise _PostgresRefreshConcurrentlyNotAllowed
-                validate_postgres_hook_sql_shape(statement.sql)
-            except HookSqlValidationError:
-                raise _PostgresHookStatementNotAllowed from None
+            if is_postgres_refresh_materialized_view_concurrently(statement.sql):
+                raise _PostgresRefreshConcurrentlyNotAllowed
+            _validate_postgres_hook_statement(statement.sql)
             if is_postgres_refresh_materialized_view(statement.sql):
                 cur.execute(tagged_sql)
                 return
@@ -432,7 +462,7 @@ class PostgresDestination(BaseSqlDestination):
             except Exception as exc:
                 if _is_postgres_statement_timeout(exc):
                     raise
-                if _postgres_prepare_rejects_statement(exc):
+                if _postgres_prepare_rejects_statement(exc, statement.sql):
                     raise _PostgresHookStatementNotAllowed from None
                 raise
 
@@ -452,10 +482,7 @@ class PostgresDestination(BaseSqlDestination):
         def validate_statement(statement: HookExecutionStatement) -> None:
             if is_postgres_refresh_materialized_view_concurrently(statement.sql):
                 raise _PostgresRefreshConcurrentlyNotAllowed
-            try:
-                validate_postgres_hook_sql_shape(statement.sql)
-            except HookSqlValidationError:
-                raise _PostgresHookStatementNotAllowed from None
+            _validate_postgres_hook_statement(statement.sql)
 
         return dbapi_hook_executor(
             statements,

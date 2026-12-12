@@ -71,6 +71,11 @@ class SqlHookExecutionError(RuntimeError):
                 "REFRESH MATERIALIZED VIEW CONCURRENTLY is not supported in hooks because "
                 "hooks run inside a transaction block"
             )
+        elif self.outcome.error_code == "hook_leading_comment_not_allowed":
+            detail = (
+                "PostgreSQL hook statements must not start with a SQL comment; "
+                "put the statement keyword first"
+            )
         else:
             detail = self.outcome.error_code or self.outcome.status
         super().__init__(

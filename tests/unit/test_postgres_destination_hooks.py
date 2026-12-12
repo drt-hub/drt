@@ -125,7 +125,7 @@ def test_postgres_refresh_hook_uses_the_strict_utility_path(
     ("message", "pgcode"),
     [
         ('syntax error at or near "COMMIT"', "42601"),
-        ("utility statements cannot be prepared", "42P14"),
+        ('syntax error at or near "SELECT"', "42601"),
     ],
 )
 def test_postgres_prepare_policy_errors_are_content_free_and_do_not_execute(
@@ -154,12 +154,103 @@ def test_postgres_prepare_policy_errors_are_content_free_and_do_not_execute(
 
 
 @pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT 1",
+        "INSERT INTO audit VALUES (1)",
+        "UPDATE audit SET value = 1",
+        "DELETE FROM audit",
+        (
+            "MERGE INTO audit USING source ON audit.id = source.id "
+            "WHEN MATCHED THEN UPDATE SET value = source.value"
+        ),
+        "VALUES (1)",
+        "WITH source AS (SELECT 1 AS value) SELECT value FROM source",
+        "WITH source AS (SELECT 1 AS value) INSERT INTO audit SELECT value FROM source",
+    ],
+)
+def test_postgres_prepare_syntax_errors_for_preparable_types_are_plain_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    sql: str,
+) -> None:
+    cursor = _Cursor(prepare_error=_PostgresError('syntax error at or near "COMMIT"', "42601"))
+    connection = _Connection(cursor)
+    monkeypatch.setattr(PostgresDestination, "_connect", lambda _self, _config: connection)
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        PostgresDestination().execute_hook(
+            [HookExecutionStatement(sql, 3.5)],
+            _config(),
+            {"phase": "post_load"},
+            None,
+        )
+
+    assert raised.value.outcome.error_code == "_PostgresError:42601"
+    assert raised.value.outcome.status == "failed"
+    assert connection.rolled_back is True
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "COMMIT",
+        "SET statement_timeout = 1",
+        "WITH source AS (SELECT 1 AS value) VACUUM audit",
+    ],
+)
+def test_postgres_prepare_syntax_errors_for_unpreparable_types_are_policy_failures(
+    monkeypatch: pytest.MonkeyPatch,
+    sql: str,
+) -> None:
+    cursor = _Cursor(prepare_error=_PostgresError('syntax error at or near "SELECT"', "42601"))
+    connection = _Connection(cursor)
+    monkeypatch.setattr(PostgresDestination, "_connect", lambda _self, _config: connection)
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        PostgresDestination().execute_hook(
+            [HookExecutionStatement(sql, 3.5)],
+            _config(),
+            {"phase": "post_load"},
+            None,
+        )
+
+    assert raised.value.outcome.error_code == "hook_statement_not_allowed"
+    assert raised.value.outcome.status == "failed"
+    assert connection.rolled_back is True
+
+
+@pytest.mark.parametrize("sql", ["-- COMMIT\nSELECT 1", "/* SELECT */ COMMIT"])
+def test_postgres_hook_rejects_leading_comments_with_a_clear_message(
+    monkeypatch: pytest.MonkeyPatch,
+    sql: str,
+) -> None:
+    cursor = _Cursor()
+    connection = _Connection(cursor)
+    monkeypatch.setattr(PostgresDestination, "_connect", lambda _self, _config: connection)
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        PostgresDestination().execute_hook(
+            [HookExecutionStatement(sql, 3.5)],
+            _config(),
+            {"phase": "post_load"},
+            None,
+        )
+
+    assert raised.value.outcome.error_code == "hook_leading_comment_not_allowed"
+    assert "must not start with a SQL comment" in str(raised.value)
+    assert [call[0] for call in cursor.calls] == ["cursor.close"]
+    assert connection.rolled_back is True
+
+
+@pytest.mark.parametrize(
     ("message", "pgcode", "expected_code"),
     [
-        ('syntax error at or near "SELECT"', "42601", "_PostgresError:42601"),
+        ('syntax error at or near "COMMIT"', "42601", "_PostgresError:42601"),
         ("permission denied", "42501", "_PostgresError:42501"),
         ("deadlock detected", "40P01", "_PostgresError:40P01"),
         ("connection lost", "08006", "_PostgresError:08006"),
+        ("relation does not exist", "42P01", "_PostgresError:42P01"),
+        ("utility statements cannot be prepared", "42P14", "_PostgresError:42P14"),
     ],
 )
 def test_postgres_prepare_operational_errors_keep_their_normal_classification(
