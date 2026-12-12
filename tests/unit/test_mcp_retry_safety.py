@@ -124,6 +124,64 @@ def test_run_sync_output_keeps_counts_and_drops_row_runtime_text(
     assert "record_preview" not in str(result)
 
 
+def test_run_sync_surfaces_batch_delivery_unknown_count(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "drt_project.yml").write_text("name: test\nprofile: default\n")
+    syncs = tmp_path / "syncs"
+    syncs.mkdir()
+    (syncs / "notify.yml").write_text(
+        "name: notify\nmodel: SELECT 1\n"
+        "destination:\n  type: rest_api\n  url: https://example.com/hook\n"
+    )
+
+    monkeypatch.setattr(
+        "drt.engine.sync.run_sync",
+        lambda *_args, **_kwargs: SyncResult(
+            rows_extracted=3,
+            failed=3,
+            errors=["batch delivery is unknown"],
+        ),
+    )
+    monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: object())
+    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: object())
+    monkeypatch.setattr("drt.config.credentials.load_profile", lambda _name: object())
+
+    result = run_sync(McpContext(tmp_path), "notify")
+
+    assert result["delivery_unknown_count"] == 3
+    assert result["row_errors"] == []
+
+
+def test_run_sync_surfaces_batch_delivery_unknown_from_failure_metadata(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "drt_project.yml").write_text("name: test\nprofile: default\n")
+    syncs = tmp_path / "syncs"
+    syncs.mkdir()
+    (syncs / "notify.yml").write_text(
+        "name: notify\nmodel: SELECT 1\n"
+        "destination:\n  type: rest_api\n  url: https://example.com/hook\n"
+    )
+
+    def fail_with_unknown_delivery(*_args: Any, **_kwargs: Any) -> None:
+        from drt.engine.sync import _attach_sync_failure_metadata
+
+        error = RuntimeError("batch delivery is unknown")
+        _attach_sync_failure_metadata(error, SyncResult(rows_extracted=3))
+        raise error
+
+    monkeypatch.setattr("drt.engine.sync.run_sync", fail_with_unknown_delivery)
+    monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: object())
+    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: object())
+    monkeypatch.setattr("drt.config.credentials.load_profile", lambda _name: object())
+
+    result = run_sync(McpContext(tmp_path), "notify")
+
+    assert result["delivery_unknown_count"] == 3
+    assert result["rows_failed"] == 1
+
+
 def test_get_status_uses_dlq_count_capability_without_reading_records(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -168,6 +226,40 @@ def test_get_status_uses_dlq_count_capability_without_reading_records(
 
     assert result["customers"]["delivery_unknown_count"] == 7
     assert result["customers"]["retry_creates"] is False
+
+
+def test_get_status_lists_dlq_only_sync_with_delivery_unknown_count(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class CountOnlyDlq:
+        def all_depths(self) -> dict[str, int]:
+            return {"orphan": 2}
+
+        def count_delivery_unknown(self, sync_name: str) -> int:
+            assert sync_name == "orphan"
+            return 1
+
+        def read(self, sync_name: str) -> list[Any]:
+            raise AssertionError(f"status must not load DLQ records for {sync_name}")
+
+    class States:
+        def get_all(self) -> dict[str, Any]:
+            return {}
+
+    bundle = SimpleNamespace(state=States(), dlq=CountOnlyDlq(), history=SimpleNamespace())
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", lambda *_: bundle)
+    ctx = SimpleNamespace(
+        project_dir=None,
+        load_project_for_state=lambda: SimpleNamespace(),
+        load_syncs_safe=lambda: SimpleNamespace(syncs=[], errors={}),
+    )
+
+    result = get_status(ctx)
+
+    assert result["orphan"] == {
+        "status": "unknown",
+        "delivery_unknown_count": 1,
+    }
 
 
 def test_get_status_removes_state_error_text(monkeypatch: pytest.MonkeyPatch) -> None:

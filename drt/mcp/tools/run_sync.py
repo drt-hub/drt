@@ -95,7 +95,7 @@ def run_sync(
     from drt.config.parser import format_validation_error
     from drt.config.parser import project_vars as resolve_project_vars
     from drt.engine.observer import CompositeObserver, DlqObserver, StatePersistingObserver
-    from drt.engine.sync import ensure_sync_hooks_allowed
+    from drt.engine.sync import delivery_unknown_count, ensure_sync_hooks_allowed
     from drt.engine.sync import run_sync as engine_run_sync
     from drt.state.factory import build_state_bundle
 
@@ -318,7 +318,7 @@ def run_sync(
         "rows_skipped_no_match": result.skipped_no_match,
         "row_errors": row_error_details[:100],
         "row_errors_truncated": len(result.row_errors) > 100,
-        "delivery_unknown_count": sum(detail["delivery_unknown"] for detail in row_error_details),
+        "delivery_unknown_count": delivery_unknown_count(result),
         "retry_creates": bool(getattr(sync.destination, "retry_creates", False)),
     }
     response.update(

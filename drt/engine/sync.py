@@ -212,9 +212,7 @@ def _attach_sync_failure_metadata(exc: BaseException, result: SyncResult) -> Non
         "rows_synced": result.success,
         "rows_failed": result.failed,
         "rows_skipped": result.skipped,
-        "delivery_unknown_count": sum(
-            is_delivery_unknown_message(error.error_message) for error in result.row_errors
-        ),
+        "delivery_unknown_count": delivery_unknown_count(result, failure=exc),
     }
     try:
         setattr(exc, "_drt_sync_failure", metadata)
@@ -232,6 +230,26 @@ def backfill_failure_metadata(exc: BaseException) -> dict[str, Any] | None:
     """Return sanitized structured metadata attached to a raised backfill."""
     metadata = getattr(exc, "_drt_backfill_failure", None)
     return metadata if isinstance(metadata, dict) else None
+
+
+def delivery_unknown_count(result: SyncResult, *, failure: BaseException | None = None) -> int:
+    """Count rows whose delivery cannot safely be assumed to have failed.
+
+    Per-row errors are authoritative when present.  A destination can instead
+    report one aggregate failure for a whole batch, or raise after the request
+    boundary; in those cases the failed/unaccounted rows are the affected set.
+    This is shared by the CLI-facing failure metadata and MCP presentation so
+    neither surface silently encourages a blind replay.
+    """
+    row_count = sum(is_delivery_unknown_message(error.error_message) for error in result.row_errors)
+    if row_count:
+        return row_count
+    if any(is_delivery_unknown_message(str(error)) for error in result.errors):
+        return max(result.failed, 0)
+    if failure is not None and is_delivery_unknown_message(str(failure)):
+        accounted = result.success + result.failed + result.skipped
+        return max(result.rows_extracted - accounted, 0)
+    return 0
 
 
 def _apply_watermark_lag(value: str, lag: str | int) -> str:

@@ -6,7 +6,7 @@ Public docstring lives on the ``@mcp.tool()`` wrapper in
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from drt.mcp.tools._retry_safety import error_summary, is_delivery_unknown
 
@@ -38,6 +38,25 @@ def get_status(
         return error_summary(exc)
     sync_configs = {sync.name: sync for sync in loaded.syncs}
     unparseable = set(getattr(loaded, "errors", {}))
+    try:
+        all_depths: dict[str, int] = cast(
+            dict[str, int], getattr(bundle.dlq, "all_depths", lambda: {})()
+        )
+    except Exception:
+        # A broken DLQ listing must not hide state for otherwise healthy syncs.
+        all_depths = {}
+
+    def delivery_unknown_payload(name: str) -> int | None:
+        try:
+            count_delivery_unknown = getattr(bundle.dlq, "count_delivery_unknown", None)
+            if callable(count_delivery_unknown):
+                return int(count_delivery_unknown(name))
+            return int(
+                sum(is_delivery_unknown(entry.error_message) for entry in bundle.dlq.read(name))
+            )
+        except Exception:
+            # One broken backend read must not hide status for other syncs.
+            return None
 
     def state_payload(name: str, state: Any) -> dict[str, Any]:
         sync = sync_configs.get(name)
@@ -54,21 +73,10 @@ def get_status(
             payload["unparseable"] = True
         if sync is not None:
             payload["retry_creates"] = bool(getattr(sync.destination, "retry_creates", False))
-            if sync.sync.dlq is not None and sync.sync.dlq.enabled:
-                try:
-                    count_delivery_unknown = getattr(bundle.dlq, "count_delivery_unknown", None)
-                    if callable(count_delivery_unknown):
-                        payload["delivery_unknown_count"] = count_delivery_unknown(name)
-                    else:
-                        # Preserve compatibility with third-party frozen DlqBackend
-                        # implementations until they add the optional capability.
-                        payload["delivery_unknown_count"] = sum(
-                            is_delivery_unknown(entry.error_message)
-                            for entry in bundle.dlq.read(name)
-                        )
-                except Exception:
-                    # One broken backend read must not hide status for other syncs.
-                    payload["delivery_unknown_count"] = None
+        if name in all_depths or (
+            sync is not None and sync.sync.dlq is not None and sync.sync.dlq.enabled
+        ):
+            payload["delivery_unknown_count"] = delivery_unknown_payload(name)
         return payload
 
     if check:
@@ -133,11 +141,23 @@ def get_status(
                         **error_summary(ValueError()),
                     }
                 }
+            if sync_name in all_depths:
+                return {
+                    sync_name: {
+                        "status": "unknown",
+                        "delivery_unknown_count": delivery_unknown_payload(sync_name),
+                    }
+                }
             return {"error": f"No state found for sync '{sync_name}'."}
         s = states[sync_name]
         return {sync_name: state_payload(sync_name, s)}
 
     result = {name: state_payload(name, s) for name, s in states.items()}
+    for name in sorted(set(all_depths) - states.keys()):
+        result[name] = {
+            "status": "unknown",
+            "delivery_unknown_count": delivery_unknown_payload(name),
+        }
     for name in sorted(unparseable - states.keys()):
         result[name] = {"status": "unparseable", "unparseable": True, **error_summary(ValueError())}
     return result
