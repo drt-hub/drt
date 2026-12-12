@@ -6,7 +6,7 @@ install:
 	uv pip install -e .
 
 dev:
-	uv pip install -e ".[dev,bigquery]"
+	uv pip install -e ".[dev,ai,bigquery]"
 
 lint:
 	ruff check drt tests
