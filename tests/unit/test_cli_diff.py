@@ -246,6 +246,24 @@ def test_print_diff_table_renders_sql_null_literally() -> None:
     assert "payload: SQL NULL → null" in out
 
 
+def test_duckdb_diff_output_formats_null_keys_and_full_row_changes() -> None:
+    from drt.engine import diff as diff_mod
+
+    diff = diff_mod.DiffResult(
+        added=[{"id": 2, "name": None}],
+        updated=[({"id": 1, "name": None}, {"id": 1, "name": "Ada"})],
+        replaced=[({"id": 3, "name": "Bea"}, {"id": 3, "name": None})],
+        total_source_rows=3,
+        total_destination_rows=3,
+        supported=True,
+    )
+
+    out = _rendered(diff)
+    assert "+ id=2, name=SQL NULL" in out
+    assert "id=1 — name: SQL NULL → Ada" in out
+    assert "id=3 — name: Bea → SQL NULL" in out
+
+
 def test_print_diff_table_labels_append_only_rows_as_inserts() -> None:
     """A duplicate append key is still shown as a new physical INSERT."""
     from drt.cli.output import diff_to_dict

@@ -696,6 +696,64 @@ def test_read_back_helpers_are_real_and_read_only(tmp_path: Path) -> None:
     assert diff.updated == [({"id": 1, "name": "Ada"}, {"id": 1, "name": "Ada Lovelace"})]
 
 
+def test_duckdb_composite_read_back_and_scoped_key_queries(tmp_path: Path) -> None:
+    path = tmp_path / "composite-read-back.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users ("
+        "tenant_id INTEGER, user_id INTEGER, region VARCHAR, tier VARCHAR, name VARCHAR, "
+        "PRIMARY KEY (tenant_id, user_id)); "
+        "INSERT INTO users VALUES "
+        "(1, 10, 'apac', 'gold', 'Ada'), "
+        "(1, 11, 'emea', 'silver', 'Bea'), "
+        "(2, 10, 'apac', 'gold', 'Cy')",
+    )
+    config = _config(path, mode="merge", key=["tenant_id", "user_id"])
+
+    assert fetch_rows_by_keys(
+        config,
+        ["tenant_id", "user_id"],
+        [(1, 11), (2, 10)],
+        columns=["tenant_id", "user_id", "name"],
+        batch_size=1,
+    ) == [
+        {"tenant_id": 1, "user_id": 11, "name": "Bea"},
+        {"tenant_id": 2, "user_id": 10, "name": "Cy"},
+    ]
+    assert fetch_all_keys(
+        config,
+        ["tenant_id", "user_id"],
+        scope_cols=["region", "tier"],
+        scopes=[("apac", "gold"), ("emea", "silver")],
+    ) == [(1, 10), (1, 11), (2, 10)]
+
+
+def test_duckdb_read_back_reports_missing_key_and_duplicate_aliases(tmp_path: Path) -> None:
+    path = tmp_path / "read-back-errors.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    config = _config(path, mode="merge", key=["id"])
+
+    with pytest.raises(ValueError, match="read-back key column 'missing' is not present"):
+        validate_read_back_keys(config, ["missing"])
+
+    with pytest.raises(ValueError, match="ambiguous after case-insensitive matching"):
+        fetch_rows(config, "SELECT 1 AS id, 2 AS ID", columns=[], field_hint=["id"])
+
+
+def test_duckdb_case_insensitive_json_binding_uses_catalog_type(tmp_path: Path) -> None:
+    path = tmp_path / "case-insensitive-json.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, Payload JSON)")
+    config = _config(path)
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([{"id": 1, "payload": {"a": 1}}], config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+
+    assert result.success == 1
+    assert _rows(path, "SELECT Payload::VARCHAR FROM users") == [('{"a": 1}',)]
+
+
 def test_compute_diff_compares_duckdb_json_as_writer_serialized_text(tmp_path: Path) -> None:
     path = tmp_path / "json-text-diff.duckdb"
     _seed(
@@ -892,6 +950,137 @@ def test_compute_diff_duckdb_decimal_rounding_matches_writer(tmp_path: Path) -> 
     assert (
         len(compute_diff([{"id": 1, "value": Decimal("12.344")}], config, _options()).updated) == 1
     )
+
+
+def test_compute_diff_duckdb_coercion_fallbacks_and_temporal_shapes(tmp_path: Path) -> None:
+    path = tmp_path / "coercion-edges.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users ("
+        "id INTEGER PRIMARY KEY, whole INTEGER, amount DECIMAL(10, 2), enabled BOOLEAN, "
+        "event_date DATE, event_time TIME, event_ts TIMESTAMP, event_tstz TIMESTAMPTZ, "
+        "payload BLOB, optional_value VARCHAR); "
+        "INSERT INTO users VALUES ("
+        "1, 13, 12.35, true, DATE '2026-01-02', TIME '03:04:05', "
+        "TIMESTAMP '2026-01-02 12:04:05', TIMESTAMPTZ '2026-01-02 03:04:05+00', "
+        "'round-trip'::BLOB, NULL), "
+        "(2, 13, 12.35, false, DATE '2026-01-02', TIME '03:04:05', "
+        "TIMESTAMP '2026-01-02 12:04:05', TIMESTAMPTZ '2026-01-02 03:04:05+00', "
+        "'round-trip'::BLOB, NULL)",
+    )
+    config = _config(path, mode="merge", key=["id"])
+
+    # These values coerce to the values DuckDB read back, including its local
+    # timezone conversion for an aware value bound to a naive TIMESTAMP.
+    assert compute_diff([{"id": 1, "whole": Decimal("12.6")}], config, _options()).updated == []
+    assert compute_diff([{"id": 1, "amount": "12.346"}], config, _options()).updated == []
+    assert (
+        compute_diff(
+            [{"id": 1, "event_date": dt.datetime(2026, 1, 2, 8, 9)}], config, _options()
+        ).updated
+        == []
+    )
+    assert (
+        compute_diff([{"id": 1, "event_date": dt.date(2026, 1, 2)}], config, _options()).updated
+        == []
+    )
+    assert (
+        compute_diff(
+            [{"id": 1, "event_time": dt.datetime(2026, 1, 2, 3, 4, 5)}], config, _options()
+        ).updated
+        == []
+    )
+    assert (
+        compute_diff([{"id": 1, "event_time": dt.time(3, 4, 5)}], config, _options()).updated == []
+    )
+    date_timestamp = compute_diff([{"id": 1, "event_ts": dt.date(2026, 1, 2)}], config, _options())
+    assert date_timestamp.updated[0][1]["event_ts"] == dt.date(2026, 1, 2)
+    assert (
+        compute_diff(
+            [{"id": 1, "event_ts": dt.datetime(2026, 1, 2, 3, 4, 5, tzinfo=dt.timezone.utc)}],
+            config,
+            _options(),
+        ).updated
+        == []
+    )
+    assert (
+        compute_diff(
+            [{"id": 1, "event_tstz": dt.datetime(2026, 1, 2, 12, 4, 5)}],
+            config,
+            _options(),
+        ).updated
+        == []
+    )
+    assert (
+        compute_diff([{"id": 1, "payload": bytearray(b"round-trip")}], config, _options()).updated
+        == []
+    )
+    assert compute_diff([{"id": 1, "optional_value": None}], config, _options()).updated == []
+
+    false_value = compute_diff([{"id": 2, "enabled": "off"}], config, _options())
+    assert false_value.updated == []
+    unknown_bool = compute_diff([{"id": 1, "enabled": "not-a-bool"}], config, _options())
+    assert unknown_bool.updated[0][1]["enabled"] == "not-a-bool"
+    invalid_integer = compute_diff([{"id": 1, "whole": "not-an-integer"}], config, _options())
+    assert invalid_integer.updated[0][1]["whole"] == "not-an-integer"
+    invalid_decimal = compute_diff([{"id": 1, "amount": "not-a-decimal"}], config, _options())
+    assert invalid_decimal.updated[0][1]["amount"] == "not-a-decimal"
+    invalid_time = compute_diff([{"id": 1, "event_time": 42}], config, _options())
+    assert invalid_time.updated[0][1]["event_time"] == 42
+    invalid_timestamp = compute_diff([{"id": 1, "event_ts": 42}], config, _options())
+    assert invalid_timestamp.updated[0][1]["event_ts"] == 42
+    invalid_blob = compute_diff([{"id": 1, "payload": 42}], config, _options())
+    assert invalid_blob.updated[0][1]["payload"] == 42
+
+
+def test_compute_diff_duckdb_read_failure_is_unavailable_not_empty(tmp_path: Path) -> None:
+    path = tmp_path / "not-a-database.duckdb"
+    path.write_bytes(b"this is not a DuckDB database")
+    config = _config(path, mode="merge", key=["id"])
+
+    result = compute_diff([{"id": 1, "name": "Ada"}], config, _options())
+
+    assert result.supported is False
+    assert result.total_destination_rows is None
+    assert result.added == []
+    assert result.updated == []
+    assert result.deleted == []
+    assert result.fallback_reason == (
+        "could not read the DuckDB destination for the diff: IOException"
+    )
+
+
+def test_compute_diff_duckdb_replace_reports_physical_deletes(tmp_path: Path) -> None:
+    path = tmp_path / "replace-diff.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR); "
+        "INSERT INTO users VALUES (1, 'Ada'), (2, 'Bea')",
+    )
+    config = _config(path, mode="merge", key=["id"])
+
+    result = compute_diff(
+        [{"id": 1, "name": "Ada"}],
+        config,
+        SyncOptions(mode="replace"),
+    )
+
+    assert result.deleted == [{"id": 2, "name": "Bea"}]
+    assert result.delete_reason == "replace"
+
+
+def test_compute_diff_duckdb_rejects_unknown_catalog_type(tmp_path: Path) -> None:
+    path = tmp_path / "enum-diff.duckdb"
+    _seed(
+        path,
+        "CREATE TYPE mood AS ENUM ('sad', 'happy'); "
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, mood mood); "
+        "INSERT INTO users VALUES (1, 'happy')",
+    )
+    config = _config(path, mode="merge", key=["id"])
+
+    with pytest.raises(ValueError, match=r"DuckDB diff not available for column type ENUM"):
+        compute_diff([{"id": 1, "mood": "happy"}], config, _options())
 
 
 @pytest.mark.parametrize(
