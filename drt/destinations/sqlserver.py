@@ -34,6 +34,17 @@ _REPLACE_UNSUPPORTED_REASON = (
     "SQL Server sync.mode: replace is not supported yet; use destination.mode: merge or insert."
 )
 
+# These are the SQL Server errors that can be attributed to one input row.
+# pymssql exposes the server error number as ``exc.args[0]``.  Keep this
+# deliberately small: an unknown number may describe the statement, object,
+# session, or permissions rather than the row that happened to trigger it.
+_ROW_ERROR_NUMBERS = frozenset({245, 515, 547, 8152, 2601, 2627, 2628, 8115})
+_DELIVERY_UNKNOWN_NUMBERS = frozenset({20003, 20006, 20047})
+
+
+class SQLServerBatchError(RuntimeError):
+    """A non-row SQL Server failure that must abort the whole batch."""
+
 
 def _split_table(table: str, schema: str) -> tuple[str, str]:
     parts = table.split(".")
@@ -430,12 +441,31 @@ class SQLServerDestination(BaseSqlDestination):
             cls._raise_delivery_unknown(conn, exc)
 
     @staticmethod
-    def _is_lost_connection(exc: Exception) -> bool:
-        """Recognize connection failures without treating SQL data errors as such."""
+    def _error_number(exc: Exception) -> int | None:
+        """Return pymssql's numeric server error code, when present."""
+        if exc.args and isinstance(exc.args[0], int) and not isinstance(exc.args[0], bool):
+            return exc.args[0]
+        return None
+
+    @classmethod
+    def _is_delivery_unknown(cls, exc: Exception) -> bool:
+        """Recognize write/connection failures whose delivery cannot be proven."""
         if isinstance(exc, (BrokenPipeError, ConnectionError, EOFError)):
             return True
-        error_type = type(exc).__name__.casefold()
-        if error_type == "interfaceerror":
+        if isinstance(exc, TimeoutError):
+            return True
+        error_names = {base.__name__.casefold() for base in type(exc).__mro__}
+        if error_names & {"operationalerror", "interfaceerror", "mssqldriverexception"}:
+            return True
+        if cls._error_number(exc) in _DELIVERY_UNKNOWN_NUMBERS:
+            return True
+        sqlstate_values = [
+            value
+            for name in ("sqlstate", "sql_state")
+            if isinstance((value := getattr(exc, name, None)), str)
+        ]
+        sqlstate_values.extend(value for value in exc.args if isinstance(value, str))
+        if any("08S01" in value.upper() for value in sqlstate_values):
             return True
         message = str(exc).casefold()
         return any(
@@ -451,8 +481,47 @@ class SQLServerDestination(BaseSqlDestination):
                 "socket",
                 "transport-level error",
                 "broken pipe",
+                "timed out",
+                "timeout",
             )
         )
+
+    @classmethod
+    def _is_skippable_row_error(cls, exc: Exception) -> bool:
+        """Return whether a write failure is safe to attribute to one row.
+
+        Driver errors are fail-closed: only the explicit SQL Server number
+        allowlist is row-scoped.  Exceptions raised while serializing one
+        Python value are not pymssql errors and remain row-local.
+        """
+        if cls._is_delivery_unknown(exc):
+            return False
+        number = cls._error_number(exc)
+        if number is not None:
+            return number in _ROW_ERROR_NUMBERS
+        error_names = {base.__name__.casefold() for base in type(exc).__mro__}
+        if error_names & {
+            "dataerror",
+            "integrityerror",
+            "programmingerror",
+            "databaseerror",
+            "mssqldriverexception",
+        }:
+            return False
+        module = type(exc).__module__.casefold()
+        return not module.startswith("pymssql")
+
+    @classmethod
+    def _raise_batch_error(cls, conn: Any, cause: Exception) -> None:
+        """Abort without copying a batch/session error onto every input row."""
+        del cause
+        try:
+            conn.rollback()
+        except Exception as exc:
+            cls._raise_delivery_unknown(conn, exc, rollback=False)
+        raise SQLServerBatchError(
+            "SQL Server batch write failed; no individual row was attributed."
+        ) from None
 
     @classmethod
     def _rollback_replay_row_or_raise(cls, conn: Any) -> None:
@@ -680,8 +749,10 @@ class SQLServerDestination(BaseSqlDestination):
                 )
                 cur.execute(statement, values)
             except Exception as exc:
-                if self._is_lost_connection(exc):
+                if self._is_delivery_unknown(exc):
                     self._raise_delivery_unknown(conn, exc)
+                if not self._is_skippable_row_error(exc):
+                    self._raise_batch_error(conn, exc)
                 self._rollback_replay_row_or_raise(conn)
                 self._record_row_error(result, base_index + index, record, exc)
                 continue
@@ -719,8 +790,10 @@ class SQLServerDestination(BaseSqlDestination):
                     update_columns,
                 )
             except Exception as exc:
-                if self._is_lost_connection(exc):
+                if self._is_delivery_unknown(exc):
                     self._raise_delivery_unknown(conn, exc)
+                if not self._is_skippable_row_error(exc):
+                    self._raise_batch_error(conn, exc)
                 self._rollback_replay_row_or_raise(conn)
                 self._record_row_error(result, base_index + index, record, exc)
                 continue
@@ -751,7 +824,11 @@ class SQLServerDestination(BaseSqlDestination):
                     )
                     cur.execute(statement, values)
                     result.success += 1
-        except Exception:
+        except Exception as exc:
+            if self._is_delivery_unknown(exc):
+                self._raise_delivery_unknown(conn, exc)
+            if not self._is_skippable_row_error(exc):
+                self._raise_batch_error(conn, exc)
             try:
                 conn.rollback()
             except Exception as exc:
@@ -797,7 +874,11 @@ class SQLServerDestination(BaseSqlDestination):
                         update_columns,
                     )
                     result.success += 1
-        except Exception:
+        except Exception as exc:
+            if self._is_delivery_unknown(exc):
+                self._raise_delivery_unknown(conn, exc)
+            if not self._is_skippable_row_error(exc):
+                self._raise_batch_error(conn, exc)
             try:
                 conn.rollback()
             except Exception as exc:
