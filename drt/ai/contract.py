@@ -27,6 +27,7 @@ class AiRequest:
     max_output_tokens: int = 1024
     prompt_cache: bool = False
     api_key_env: str = "ANTHROPIC_API_KEY"
+    provider_options: dict[str, Any] = field(default_factory=dict)
 
 
 class AiProviderError(RuntimeError):
@@ -50,6 +51,9 @@ class AiProviderError(RuntimeError):
 class AiUsage:
     input_tokens: int = 0
     output_tokens: int = 0
+    # Providers may expose a client-side estimate.  It is never a billing
+    # assertion and is intentionally not rendered into logs or run results.
+    total_cost_usd: float | None = None
 
 
 @dataclass(frozen=True)
@@ -90,7 +94,7 @@ class FakeAiClient:
     reported_usage: list[AiUsage] = field(default_factory=list)
 
     def render_request(self, config: AiConfig, prompt: str) -> AiRequest:
-        request = AiRequest(config.model, prompt, self.output_schema(config))
+        request = AiRequest(config.model or "", prompt, self.output_schema(config))
         self.requests.append(request)
         return request
 
@@ -164,8 +168,12 @@ def redact_prompt_preview(prompt: str, *, max_chars: int = 500) -> str:
 
 def get_ai_client(config: AiConfig) -> AiClient:
     """Return a provider adapter without importing an optional SDK eagerly."""
-    if config.provider != "anthropic":  # defensive for callers bypassing Pydantic
-        raise ValueError(f"Unsupported AI provider: {config.provider}")
-    from drt.ai.providers.anthropic import AnthropicAdapter
+    if config.provider == "anthropic":
+        from drt.ai.providers.anthropic import AnthropicAdapter
 
-    return AnthropicAdapter()
+        return AnthropicAdapter()
+    if config.provider == "claude_code":
+        from drt.ai.providers.claude_code import ClaudeCodeAdapter
+
+        return ClaudeCodeAdapter()
+    raise ValueError(f"Unsupported AI provider: {config.provider}")

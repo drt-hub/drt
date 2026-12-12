@@ -1,0 +1,861 @@
+"""Fake-executable tests for the experimental Claude Code provider."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+import time
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from typing import Any
+from unittest.mock import MagicMock
+
+import pytest
+
+from drt.ai import AiOutcome, AiProviderError, AiRequest, ClaudeCodeAdapter
+from drt.config.credentials import BigQueryProfile
+from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
+from drt.destinations.base import SyncResult
+from drt.engine.sync import run_sync
+
+FAKE_CLAUDE = """#!/usr/bin/env python3
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+record_path = os.environ.get("DRT_FAKE_CLAUDE_RECORD")
+mode = os.environ.get("DRT_FAKE_CLAUDE_MODE", "success")
+if "--version" in sys.argv[1:] or "-v" in sys.argv[1:]:
+    print(os.environ.get("DRT_FAKE_CLAUDE_VERSION", "2.1.300"))
+    sys.exit(0)
+if mode == "old_no_session" and "--no-session-persistence" in sys.argv[1:]:
+    print("error: unknown option '--no-session-persistence'", file=sys.stderr)
+    sys.exit(2)
+if "--help" in sys.argv[1:]:
+    print("fake claude help")
+    sys.exit(0)
+if mode == "close_stdin":
+    sys.exit(0)
+if "--no-session-persistence" not in sys.argv[1:]:
+    session_dir = Path(os.environ["HOME"]) / ".claude"
+    session_dir.mkdir(parents=True, exist_ok=True)
+    (session_dir / "session.jsonl").write_text(sys.stdin.read(), encoding="utf-8")
+record = {
+    "argv": sys.argv[1:],
+    "cwd": os.getcwd(),
+    "cwd_files": sorted(os.listdir(".")),
+    "env": dict(os.environ),
+    "stdin": sys.stdin.read(),
+}
+if record_path:
+    Path(record_path).write_text(json.dumps(record), encoding="utf-8")
+
+if mode == "timeout":
+    child = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            "import signal, time; signal.signal(signal.SIGTERM, signal.SIG_IGN); time.sleep(30)",
+        ]
+    )
+    if record_path:
+        Path(record_path).write_text(
+            json.dumps({**record, "child_pid": os.getpid(), "grandchild_pid": child.pid}),
+            encoding="utf-8",
+        )
+    time.sleep(30)
+elif mode == "overlap":
+    active_path = Path(os.environ["DRT_FAKE_CLAUDE_ACTIVE"])
+    if active_path.exists():
+        Path(os.environ["DRT_FAKE_CLAUDE_OVERLAP"]).touch()
+    active_path.touch()
+    try:
+        time.sleep(0.15)
+    finally:
+        active_path.unlink(missing_ok=True)
+    print(json.dumps({"structured_output": {"label": "ok"}}))
+elif mode == "nonzero":
+    print("stderr-secret", file=sys.stderr)
+    sys.exit(7)
+elif mode == "unknown_option":
+    print("error: unknown option '--restricted'", file=sys.stderr)
+    sys.exit(2)
+elif mode == "huge_output":
+    sys.stdout.buffer.write(b"x" * (8 * 1024 * 1024 + 1))
+    sys.stdout.flush()
+elif mode == "huge_output_wait":
+    sys.stdout.buffer.write(b"x" * (8 * 1024 * 1024 + 1))
+    sys.stdout.flush()
+    time.sleep(30)
+elif mode == "invalid_json":
+    print("not-json")
+elif mode == "non_object":
+    print("[]")
+elif mode == "structured_non_object":
+    print(json.dumps({"structured_output": []}))
+elif mode == "schema_invalid":
+    print(json.dumps({"structured_output": {"label": 7}, "total_cost_usd": 0.01}))
+elif mode == "refusal":
+    print(
+        json.dumps(
+            {"is_error": True, "stop_reason": "refusal", "result": "private refusal text"}
+        )
+    )
+elif mode == "provider_error":
+    print(
+        json.dumps(
+            {
+                "is_error": True,
+                "subtype": "success",
+                "stop_reason": "api_error",
+                "api_error_status": 429,
+            }
+        )
+    )
+elif mode == "fatal_provider_error":
+    print(
+        json.dumps(
+            {
+                "is_error": True,
+                "subtype": "success",
+                "stop_reason": "api_error",
+                "api_error_status": 401,
+            }
+        )
+    )
+elif mode == "provider_error_max_turns":
+    print(json.dumps({"is_error": True, "subtype": "error_max_turns"}))
+elif mode == "provider_error_unknown":
+    print(json.dumps({"is_error": True, "subtype": "other"}))
+else:
+    print(json.dumps({"structured_output": {"label": "ok"}, "total_cost_usd": 0.0123}))
+"""
+
+
+class _Source:
+    def extract(
+        self,
+        query: str,
+        config: BigQueryProfile,
+        *,
+        query_tags: dict[str, str] | None = None,
+    ) -> Any:
+        del query, config, query_tags
+        yield {"id": 1, "name": "Ada"}
+
+
+class _Destination:
+    def __init__(self) -> None:
+        self.records: list[dict[str, Any]] = []
+
+    def load(
+        self,
+        records: list[dict[str, Any]],
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult:
+        del config, sync_options
+        self.records.extend(records)
+        return SyncResult(success=len(records))
+
+
+def _binary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str = "success"
+) -> tuple[str, Path]:
+    path = tmp_path / "claude"
+    path.write_text(FAKE_CLAUDE, encoding="utf-8")
+    path.chmod(0o755)
+    record = tmp_path / "record.json"
+    (tmp_path / "fake-home").mkdir()
+    monkeypatch.setenv("HOME", str(tmp_path / "fake-home"))
+    monkeypatch.setenv("DRT_FAKE_CLAUDE_RECORD", str(record))
+    monkeypatch.setenv("DRT_FAKE_CLAUDE_MODE", mode)
+    return str(path), record
+
+
+def _config(binary: str, **overrides: Any) -> Any:
+    from drt.config.ai import AiConfig
+
+    values: dict[str, Any] = {
+        "provider": "claude_code",
+        "mode": "realtime",
+        "enabled": True,
+        "acknowledge_experimental": True,
+        "binary": binary,
+        "prompt": "classify {{ row.name }}",
+        "output_schema": {
+            "type": "object",
+            "properties": {"label": {"type": "string"}},
+            "required": ["label"],
+        },
+        "concurrency": 4,
+        "env_passthrough": [
+            "DRT_FAKE_CLAUDE_RECORD",
+            "DRT_FAKE_CLAUDE_MODE",
+            "DRT_FAKE_CLAUDE_ACTIVE",
+            "DRT_FAKE_CLAUDE_OVERLAP",
+        ],
+    }
+    values.update(overrides)
+    return AiConfig.model_validate(values)
+
+
+def _request(binary: str, **options: Any) -> AiRequest:
+    config = _config(binary, **options)
+    return ClaudeCodeAdapter().render_request(config, "masked input")
+
+
+def test_claude_code_fake_executable_asserts_argv_cwd_and_stdin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, record_path = _binary(tmp_path, monkeypatch)
+    request = _request(
+        binary,
+        model="claude-sonnet",
+        effort="low",
+        max_budget_usd=0.05,
+        timeout="5s",
+    )
+
+    outcome = ClaudeCodeAdapter().generate(request)
+
+    assert outcome == AiOutcome(
+        "success",
+        output={"label": "ok"},
+        usage=outcome.usage,
+        stop_reason="end_turn",
+    )
+    assert outcome.usage is not None
+    assert outcome.usage.total_cost_usd == pytest.approx(0.0123)
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    argv = record["argv"]
+    assert argv[:6] == [
+        "-p",
+        "--no-session-persistence",
+        "--output-format",
+        "json",
+        "--json-schema",
+        argv[5],
+    ]
+    assert "--allowedTools" not in argv
+    assert ["--model", "claude-sonnet"] == argv[6:8]
+    assert "--effort" in argv and "low" in argv
+    assert "--max-budget-usd" in argv and "0.05" in argv
+    assert "--bare" not in argv
+    assert argv[argv.index("--restricted") :].index("--tools") == 1
+    assert argv[argv.index("--tools") + 1] == ""
+    assert argv[argv.index("--disallowedTools") + 1] == "mcp__*"
+    assert "--disable-slash-commands" in argv
+    assert argv[argv.index("--setting-sources") + 1] == ""
+    assert "--strict-mcp-config" in argv
+    assert argv[argv.index("--permission-mode") : argv.index("--permission-mode") + 2] == [
+        "--permission-mode",
+        "dontAsk",
+    ]
+    assert argv[argv.index("--permission-prompts") :] == [
+        "--permission-prompts",
+        "none",
+        "--settings",
+        "{}",
+        "--mcp-config",
+        "{}",
+    ]
+    assert record["stdin"] == "masked input"
+    assert record["cwd_files"] == []
+    assert Path(record["cwd"]).name.startswith("drt-claude-code-")
+    assert record["env"]["CLAUDE_CODE_SKIP_PROMPT_HISTORY"] == "1"
+    assert list((tmp_path / "fake-home").rglob("*")) == []
+
+
+@pytest.mark.parametrize(
+    ("mode", "kind", "category"),
+    [
+        ("invalid_json", "invalid_output", "invalid_json"),
+        ("schema_invalid", "invalid_output", "invalid_output"),
+        ("refusal", "refusal", "refusal"),
+        ("provider_error", "retryable", "provider_error"),
+        ("nonzero", "delivery_unknown", "process_exit"),
+    ],
+)
+def test_claude_code_fake_failures_are_content_free(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    kind: str,
+    category: str,
+) -> None:
+    binary, _ = _binary(tmp_path, monkeypatch, mode)
+    outcome = ClaudeCodeAdapter().generate(_request(binary))
+    assert outcome.kind == kind
+    assert outcome.error_category == category
+    assert "private" not in repr(outcome)
+    assert "stderr-secret" not in repr(outcome)
+
+
+def test_claude_code_unknown_option_is_fatal_pre_send_configuration_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, _ = _binary(tmp_path, monkeypatch, "unknown_option")
+    with pytest.raises(AiProviderError, match="binary too old: upgrade"):
+        ClaudeCodeAdapter().generate(_request(binary))
+
+
+def test_claude_code_binary_without_session_flag_is_rejected_before_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, record_path = _binary(tmp_path, monkeypatch, "old_no_session")
+    with pytest.raises(RuntimeError, match="claude binary too old: upgrade"):
+        ClaudeCodeAdapter().generate(_request(binary))
+    assert not record_path.exists()
+    assert list((tmp_path / "fake-home").rglob("*")) == []
+
+
+def test_claude_code_old_binary_is_rejected_before_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, _ = _binary(tmp_path, monkeypatch)
+    monkeypatch.setenv("DRT_FAKE_CLAUDE_VERSION", "2.1.258")
+    with pytest.raises(RuntimeError, match="binary too old: upgrade"):
+        ClaudeCodeAdapter().ensure_available(_config(binary))
+
+
+def test_claude_code_stdout_cap_is_invalid_output(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, _ = _binary(tmp_path, monkeypatch, "huge_output")
+    outcome = ClaudeCodeAdapter().generate(_request(binary))
+    assert outcome.kind == "invalid_output"
+    assert outcome.error_category == "output_too_large"
+
+
+def test_claude_code_stdout_cap_kills_a_still_running_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, record_path = _binary(tmp_path, monkeypatch, "huge_output_wait")
+    outcome = ClaudeCodeAdapter().generate(_request(binary))
+    assert outcome == AiOutcome("invalid_output", error_category="output_too_large")
+    assert json.loads(record_path.read_text(encoding="utf-8"))["argv"]
+
+
+def test_claude_code_bounded_reader_kills_after_stdout_cap(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import drt.ai.providers.claude_code as provider
+
+    class _Process:
+        args = ["fake-claude"]
+
+        def __init__(self) -> None:
+            self.stdin = io.BytesIO()
+            self.stdout = io.BytesIO(b"x" * (provider.MAX_STDOUT_BYTES + 1))
+            self.stderr = io.BytesIO()
+            self.killed = False
+
+        def poll(self) -> int | None:
+            return 0 if self.killed else None
+
+    process = _Process()
+    monkeypatch.setattr(
+        provider, "_kill_process_group", lambda child: setattr(child, "killed", True)
+    )
+    result = provider._communicate_bounded(process, b"prompt", 1)
+    assert result.stdout_exceeded is True
+    assert process.killed is True
+
+
+def test_claude_code_bounded_writer_handles_close_failure() -> None:
+    import drt.ai.providers.claude_code as provider
+
+    class _Input:
+        def write(self, prompt: bytes) -> None:
+            del prompt
+            raise BrokenPipeError
+
+        def close(self) -> None:
+            raise OSError("already closed")
+
+    class _Process:
+        args = ["fake-claude"]
+        stdin = _Input()
+        stdout = io.BytesIO()
+        stderr = io.BytesIO()
+
+        @staticmethod
+        def poll() -> int:
+            return 0
+
+    result = provider._communicate_bounded(_Process(), b"prompt", 1)
+    assert result.write_failed is True
+
+
+def test_claude_code_closed_stdin_is_delivery_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, _ = _binary(tmp_path, monkeypatch, "close_stdin")
+    request = _request(binary)
+    request = AiRequest(
+        request.model,
+        "x" * (1024 * 1024),
+        request.output_schema,
+        provider_options=request.provider_options,
+    )
+    outcome = ClaudeCodeAdapter().generate(request)
+    assert outcome == AiOutcome("delivery_unknown", error_category="io_failure")
+
+
+def test_claude_code_generic_error_is_not_a_refusal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, _ = _binary(tmp_path, monkeypatch, "fatal_provider_error")
+    with pytest.raises(AiProviderError) as error:
+        ClaudeCodeAdapter().generate(_request(binary))
+    assert "fatal provider error" in str(error.value)
+
+
+def test_claude_code_missing_binary_is_rejected_during_preflight(tmp_path: Path) -> None:
+    request = _request(str(tmp_path / "does-not-exist"))
+    with pytest.raises(RuntimeError, match="Unable to verify Claude Code version"):
+        ClaudeCodeAdapter().generate(request)
+
+
+def test_claude_code_version_probe_failures_are_safe(tmp_path: Path) -> None:
+    adapter = ClaudeCodeAdapter()
+    with pytest.raises(RuntimeError, match="Unable to verify Claude Code version"):
+        adapter.ensure_available(_config(str(tmp_path / "missing-claude")))
+
+    binary = tmp_path / "invalid-version"
+    binary.write_text("#!/bin/sh\necho not-a-version\n", encoding="utf-8")
+    binary.chmod(0o755)
+    with pytest.raises(RuntimeError, match="Unable to verify Claude Code version"):
+        adapter.ensure_available(_config(str(binary)))
+
+
+def test_claude_code_kill_group_falls_back_when_wait_races(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import drt.ai.providers.claude_code as provider
+
+    class _Process:
+        pid = 123
+        args = ["fake-claude"]
+
+        def __init__(self) -> None:
+            self.wait_calls = 0
+            self.kill_calls = 0
+
+        def wait(self, timeout: float) -> None:
+            del timeout
+            self.wait_calls += 1
+            raise provider.subprocess.TimeoutExpired(self.args, 1)
+
+        def kill(self) -> None:
+            self.kill_calls += 1
+            raise OSError("already gone")
+
+    process = _Process()
+    monkeypatch.setattr(provider.os, "killpg", lambda *_: (_ for _ in ()).throw(OSError()))
+    provider._kill_process_group(process)
+    assert process.wait_calls == 2
+    assert process.kill_calls == 1
+
+
+def test_claude_code_timeout_kills_the_process_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, record_path = _binary(tmp_path, monkeypatch, "timeout")
+    outcome = ClaudeCodeAdapter().generate(_request(binary, timeout="1s"))
+    assert outcome.kind == "delivery_unknown"
+    assert outcome.error_category == "timeout"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    for pid_name in ("child_pid", "grandchild_pid"):
+        pid = record[pid_name]
+        for _ in range(20):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            pytest.fail(f"timeout left the fake Claude {pid_name} alive")
+
+
+def test_claude_code_engine_bound_is_one_process(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, _ = _binary(tmp_path, monkeypatch, "overlap")
+    active = tmp_path / "active"
+    overlap = tmp_path / "overlap"
+    monkeypatch.setenv("DRT_FAKE_CLAUDE_ACTIVE", str(active))
+    monkeypatch.setenv("DRT_FAKE_CLAUDE_OVERLAP", str(overlap))
+    config = _config(binary)
+    from drt.engine.sync import _execute_ai_batch
+
+    successes, failures = _execute_ai_batch(
+        [{"name": "Ada"}, {"name": "Grace"}],
+        config,
+        ClaudeCodeAdapter(),
+        SyncOptions(),
+    )
+    assert len(successes) == 2
+    assert failures == []
+    assert not overlap.exists()
+
+
+def test_claude_code_process_bound_is_global_across_syncs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, _ = _binary(tmp_path, monkeypatch, "overlap")
+    active = tmp_path / "active"
+    overlap = tmp_path / "overlap"
+    monkeypatch.setenv("DRT_FAKE_CLAUDE_ACTIVE", str(active))
+    monkeypatch.setenv("DRT_FAKE_CLAUDE_OVERLAP", str(overlap))
+    request = _request(binary)
+
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        outcomes = list(executor.map(ClaudeCodeAdapter().generate, [request, request]))
+
+    assert [outcome.kind for outcome in outcomes] == ["success", "success"]
+    assert not overlap.exists()
+
+
+def test_claude_code_config_acknowledgement_and_kill_switches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, _ = _binary(tmp_path, monkeypatch)
+    from drt.config.ai import AiConfig
+
+    for field in ("enabled", "acknowledge_experimental"):
+        values = {
+            "provider": "claude_code",
+            "binary": binary,
+            "prompt": "x",
+            "output_schema": {"type": "object"},
+            "enabled": True,
+            "acknowledge_experimental": True,
+        }
+        values[field] = False
+        with pytest.raises(ValueError, match=field):
+            AiConfig.model_validate(values)
+
+    adapter = ClaudeCodeAdapter()
+    adapter.ensure_available(_config(binary))
+    monkeypatch.setenv("DRT_DISABLE_CLAUDE_CODE_PROVIDER", "1")
+    with pytest.raises(RuntimeError, match="DRT_DISABLE_CLAUDE_CODE_PROVIDER"):
+        adapter.ensure_available(_config(binary))
+
+
+def test_claude_code_config_validators_cover_provider_boundaries(
+    tmp_path: Path,
+) -> None:
+    from drt.config.ai import AiConfig
+
+    with pytest.raises(ValueError, match="valid environment variable names"):
+        _config(str(tmp_path / "claude"), env_passthrough=["NOT-A-NAME"])
+    with pytest.raises(ValueError, match="must not contain duplicate"):
+        _config(str(tmp_path / "claude"), env_passthrough=["DUPLICATE", "DUPLICATE"])
+    with pytest.raises(ValueError, match="sync.ai.timeout"):
+        _config(str(tmp_path / "claude"), timeout="999999999999999999999999999999999s")
+    with pytest.raises(ValueError, match="binary is required"):
+        AiConfig.model_validate(
+            {
+                "provider": "claude_code",
+                "enabled": True,
+                "acknowledge_experimental": True,
+                "prompt": "x",
+                "output_schema": {"type": "object"},
+            }
+        )
+    with pytest.raises(ValueError, match="model is required"):
+        AiConfig.model_validate(
+            {"provider": "anthropic", "prompt": "x", "output_schema": {"type": "object"}}
+        )
+    with pytest.raises(ValueError, match="only valid when provider"):
+        AiConfig.model_validate(
+            {
+                "provider": "anthropic",
+                "model": "model",
+                "binary": "claude",
+                "prompt": "x",
+                "output_schema": {"type": "object"},
+            }
+        )
+    for field in ("auth", "prompt_cache", "max_output_tokens"):
+        with pytest.raises(ValueError, match="only valid when provider"):
+            _config(
+                str(tmp_path / "claude"),
+                **{field: ({"api_key_env": "KEY"} if field == "auth" else True)},
+            )
+
+
+def test_claude_code_kill_switch_uses_normal_sync_cleanup(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, _ = _binary(tmp_path, monkeypatch)
+    sync = SyncConfig.model_validate(
+        {
+            "name": "claude-cleanup",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "sync": {
+                "batch_size": 1,
+                "ai": {
+                    "provider": "claude_code",
+                    "enabled": True,
+                    "acknowledge_experimental": True,
+                    "binary": binary,
+                    "prompt": "{{ row.name }}",
+                    "output_schema": {"type": "object"},
+                },
+            },
+        }
+    )
+    observer = MagicMock()
+    history = MagicMock()
+    monkeypatch.setenv("DRT_DISABLE_CLAUDE_CODE_PROVIDER", "1")
+
+    with pytest.raises(RuntimeError, match="DRT_DISABLE_CLAUDE_CODE_PROVIDER"):
+        run_sync(
+            sync,
+            _Source(),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            observer=observer,
+            history_manager=history,
+            ai_client=ClaudeCodeAdapter(),
+            allow_ai_execution=True,
+        )
+
+    observer.on_sync_started.assert_called_once()
+    observer.on_sync_ended.assert_called_once_with("claude-cleanup")
+    history.append.assert_called_once()
+
+
+def test_claude_code_generate_honors_kill_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, _ = _binary(tmp_path, monkeypatch)
+    monkeypatch.setenv("DRT_DISABLE_CLAUDE_CODE_PROVIDER", "1")
+    with pytest.raises(RuntimeError, match="DRT_DISABLE_CLAUDE_CODE_PROVIDER"):
+        ClaudeCodeAdapter().generate(_request(binary))
+
+
+def test_claude_code_communicate_and_workspace_failures_are_safe(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import drt.ai.providers.claude_code as provider
+
+    binary, _ = _binary(tmp_path, monkeypatch)
+
+    def fail_communicate(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        raise OSError("pipe failure")
+
+    monkeypatch.setattr(provider, "_communicate_bounded", fail_communicate)
+    outcome = ClaudeCodeAdapter().generate(_request(binary))
+    assert outcome == AiOutcome("delivery_unknown", error_category="io_failure")
+
+    def fail_tempdir(*args: Any, **kwargs: Any) -> Any:
+        del args, kwargs
+        raise OSError("workspace failure")
+
+    monkeypatch.setattr(provider.tempfile, "TemporaryDirectory", fail_tempdir)
+    outcome = ClaudeCodeAdapter().generate(_request(binary))
+    assert outcome == AiOutcome("retryable", error_category="launch_failure")
+
+
+def test_claude_code_warning_is_emitted_once_at_run_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, _ = _binary(tmp_path, monkeypatch)
+    sync = SyncConfig.model_validate(
+        {
+            "name": "claude-enrich",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "sync": {
+                "batch_size": 1,
+                "ai": {
+                    "provider": "claude_code",
+                    "enabled": True,
+                    "acknowledge_experimental": True,
+                    "binary": binary,
+                    "prompt": "{{ row.name }}",
+                    "output_schema": {
+                        "type": "object",
+                        "properties": {"label": {"type": "string"}},
+                        "required": ["label"],
+                    },
+                },
+            },
+        }
+    )
+    observer = MagicMock()
+    run_sync(
+        sync,
+        _Source(),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        observer=observer,
+        ai_client=ClaudeCodeAdapter(),
+        allow_ai_execution=True,
+    )
+    warnings = [call.args[1] for call in observer.on_warning.call_args_list]
+    assert [warning for warning in warnings if "claude_code" in warning] == [
+        "AI provider 'claude_code' is experimental: drt runs the user's installed Claude Code "
+        "binary with the user's own authentication and does not handle credentials."
+    ]
+
+
+def test_claude_code_child_environment_is_allowlisted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, record_path = _binary(tmp_path, monkeypatch)
+    monkeypatch.setenv("HUBSPOT_TOKEN", "unrelated-secret")
+    monkeypatch.setenv("DB_PASSWORD", "another-secret")
+    monkeypatch.setenv("DRT_EXPLICIT_VALUE", "explicit-value")
+    fake_env = [
+        "DRT_FAKE_CLAUDE_RECORD",
+        "DRT_FAKE_CLAUDE_MODE",
+        "DRT_FAKE_CLAUDE_ACTIVE",
+        "DRT_FAKE_CLAUDE_OVERLAP",
+        "DRT_EXPLICIT_VALUE",
+    ]
+    outcome = ClaudeCodeAdapter().generate(_request(binary, env_passthrough=fake_env))
+    assert outcome.kind == "success"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert "HUBSPOT_TOKEN" not in record["env"]
+    assert "DB_PASSWORD" not in record["env"]
+    assert record["env"]["DRT_EXPLICIT_VALUE"] == "explicit-value"
+    assert "PATH" in record["env"]
+    assert "unrelated-secret" not in json.dumps(record["env"])
+
+
+def test_claude_code_prompt_cap_is_enforced(tmp_path: Path) -> None:
+    adapter = ClaudeCodeAdapter()
+    with pytest.raises(ValueError, match="10MB"):
+        adapter.render_request(
+            _config("claude"),
+            "x" * (10 * 1024 * 1024 + 1),
+        )
+
+
+def test_claude_code_generate_prompt_cap_is_enforced() -> None:
+    outcome = ClaudeCodeAdapter().generate(AiRequest("", "x" * (10 * 1024 * 1024 + 1), {}))
+    assert outcome == AiOutcome("invalid_output", error_category="input_too_large")
+
+
+def test_claude_code_request_validation_and_classification_branches(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    with pytest.raises(RuntimeError, match="binary is required"):
+        ClaudeCodeAdapter().generate(AiRequest("", "prompt", {}))
+
+    adapter = ClaudeCodeAdapter()
+    assert (
+        adapter.classify_error(
+            AiProviderError("rate", request_sent=True, status_code=429), request_sent=True
+        )
+        == "retryable"
+    )
+    assert (
+        adapter.classify_error(
+            AiProviderError("timeout", request_sent=True, status_code=408), request_sent=True
+        )
+        == "retryable"
+    )
+    assert (
+        adapter.classify_error(
+            AiProviderError("server", request_sent=True, status_code=503), request_sent=True
+        )
+        == "retryable"
+    )
+    assert (
+        adapter.classify_error(
+            AiProviderError("bad", request_sent=True, status_code=400), request_sent=True
+        )
+        == "fatal"
+    )
+    assert (
+        adapter.classify_error(AiProviderError("unknown", request_sent=True), request_sent=False)
+        == "delivery_unknown"
+    )
+    assert (
+        adapter.classify_error(AiProviderError("not-sent", request_sent=False), request_sent=True)
+        == "retryable"
+    )
+    assert adapter.classify_error(RuntimeError("before"), request_sent=False) == "retryable"
+    assert adapter.classify_error(RuntimeError("after"), request_sent=True) == "delivery_unknown"
+
+    binary, _ = _binary(tmp_path, monkeypatch)
+    with pytest.raises(ValueError, match="64 KiB"):
+        ClaudeCodeAdapter().generate(
+            AiRequest(
+                "model",
+                "prompt",
+                {"description": "x" * (64 * 1024)},
+                provider_options={"binary": binary},
+            )
+        )
+
+
+def test_claude_code_schema_cap_is_enforced(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="64 KiB"):
+        _config(
+            "claude",
+            output_schema={"type": "object", "description": "x" * (64 * 1024)},
+        )
+
+
+@pytest.mark.parametrize(
+    ("mode", "kind", "category"),
+    [
+        ("non_object", "invalid_output", "invalid_json"),
+        ("structured_non_object", "invalid_output", "invalid_output"),
+        ("provider_error_max_turns", "invalid_output", "provider_error"),
+        ("provider_error_unknown", "delivery_unknown", "provider_error"),
+    ],
+)
+def test_claude_code_handles_additional_structured_payloads(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    mode: str,
+    kind: str,
+    category: str,
+) -> None:
+    binary, _ = _binary(tmp_path, monkeypatch, mode)
+    outcome = ClaudeCodeAdapter().generate(_request(binary))
+    assert outcome.kind == kind
+    assert outcome.error_category == category
+
+
+def test_claude_code_rejects_non_object_output_and_bad_request_schema(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, _ = _binary(tmp_path, monkeypatch)
+    outcome = ClaudeCodeAdapter().generate(
+        AiRequest(
+            "model",
+            "prompt",
+            {"type": "object"},
+            provider_options={"binary": binary},
+        )
+    )
+    assert outcome.kind == "success"
+
+    invalid_schema = ClaudeCodeAdapter().generate(
+        AiRequest(
+            "model",
+            "prompt",
+            {"type": "not-a-schema"},
+            provider_options={"binary": binary},
+        )
+    )
+    assert invalid_schema.kind == "invalid_output"
+    assert invalid_schema.error_category == "invalid_output"
+    assert invalid_schema.usage is not None

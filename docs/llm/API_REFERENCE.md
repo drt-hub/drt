@@ -338,7 +338,7 @@ sync:                       # optional: all fields have defaults
     name: { strategy: truncate, length: 2 }  # object form for parameterised strategies (truncate keeps the first N chars)
     # runs as the last SOURCE-DATA transform (after computed_fields and field_mappings); nulls pass through; works on every destination; source SQL untouched
   ai:                       # optional (#1406, ADR 0028): realtime execution for `drt run`; other entry points fail closed
-    provider: anthropic     # only supported provider in phase 1
+    provider: anthropic     # or claude_code (experimental, explicit opt-in)
     mode: realtime           # only supported mode in phase 1
     model: claude-sonnet-5-5  # required; no permanent default
     prompt: "Classify: {{ row | tojson_safe }}"  # required sandboxed Jinja template

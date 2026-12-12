@@ -804,9 +804,10 @@ def _execute_ai_batch(
             finally:
                 work_queue.task_done()
 
+    concurrency_limit = getattr(adapter, "max_concurrency", config.concurrency)
     workers = [
         Thread(target=worker, name=f"drt-ai-{index}", daemon=True)
-        for index in range(min(config.concurrency, len(requests)))
+        for index in range(min(config.concurrency, concurrency_limit, len(requests)))
     ]
     for worker_thread in workers:
         worker_thread.start()
@@ -1210,6 +1211,11 @@ def run_sync(
     tracer = get_tracer()
 
     observer.on_sync_started(sync.name, started_at)
+    # Provider startup warnings belong to the run boundary, not the row loop.
+    # Resolve the adapter once here so a windowed run also emits one warning.
+    run_ai_client = ai_client
+    if sync.sync.ai is not None and allow_ai_execution and not dry_run:
+        run_ai_client = ai_client or get_ai_client(sync.sync.ai)
     if backfill is not None:
         begin_backfill = getattr(observer, "begin_backfill", None)
         if callable(begin_backfill):
@@ -1251,12 +1257,20 @@ def run_sync(
             if run_id is not None:
                 run_span.set_attribute("run.id", run_id)
             try:
+                if sync.sync.ai is not None and allow_ai_execution and not dry_run:
+                    assert run_ai_client is not None
+                    ensure_available = getattr(run_ai_client, "ensure_available", None)
+                    if callable(ensure_available):
+                        ensure_available(sync.sync.ai)
+                    startup_warning = getattr(run_ai_client, "startup_warning", None)
+                    if isinstance(startup_warning, str):
+                        observer.on_warning(sync.name, startup_warning)
                 body: Callable[..., SyncResult] = (
                     partial(
                         _run_backfill_body,
                         backfill_start=backfill_start,
                         backfill_end=backfill_end,
-                        ai_client=ai_client,
+                        ai_client=run_ai_client,
                         ai_preview=ai_preview,
                         allow_ai_execution=allow_ai_execution,
                     )
@@ -1289,7 +1303,7 @@ def run_sync(
                     audit_trail=audit_trail,
                     audit_fields=audit_fields,
                     exact=bool(exact),
-                    ai_client=ai_client,
+                    ai_client=run_ai_client,
                     ai_preview=ai_preview,
                     allow_ai_execution=allow_ai_execution,
                 )

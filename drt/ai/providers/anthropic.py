@@ -146,6 +146,9 @@ class AnthropicAdapter(AiClient):
     client: Any | None = None
 
     def render_request(self, config: AiConfig, prompt: str) -> AiRequest:
+        if config.model is None:
+            raise ValueError("sync.ai.model is required for provider 'anthropic'.")
+        auth = config.auth
         system_prompt = (
             "Return exactly one JSON object that conforms to the configured output schema."
             if config.prompt_cache
@@ -158,7 +161,7 @@ class AnthropicAdapter(AiClient):
             system_prompt=system_prompt,
             max_output_tokens=config.max_output_tokens,
             prompt_cache=config.prompt_cache,
-            api_key_env=config.auth.api_key_env,
+            api_key_env=auth.api_key_env,
         )
 
     def output_schema(self, config: AiConfig) -> dict[str, Any]:
