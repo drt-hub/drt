@@ -17,7 +17,7 @@ fmt:
 	ruff check --fix drt tests
 
 test:
-	pytest
+	pytest -n auto
 
 benchmark:  ## Run local sync-performance scenarios; writes benchmarks/results/*.json
 	python3 scripts/run_benchmarks.py

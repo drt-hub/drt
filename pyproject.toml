@@ -117,6 +117,7 @@ dev = [
     "pytest-asyncio>=0.23",
     "pytest-cov>=5.0",
     "pytest-httpserver>=1.0",
+    "pytest-xdist>=3.5",
     "sqlglot>=30.30.0,<31",
     "mypy>=1.10,<3",
     "ruff==0.17.6",
