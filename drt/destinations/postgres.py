@@ -22,10 +22,18 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from typing import Any
 
 from drt.config.credentials import resolve_env
+from drt.config.hooks import (
+    HookSqlValidationError,
+    is_postgres_refresh_materialized_view,
+    is_postgres_refresh_materialized_view_concurrently,
+    validate_postgres_hook_sql_shape,
+)
 from drt.config.models import (
     DestinationConfig,
     PostgresDestinationConfig,
@@ -40,6 +48,8 @@ from drt.destinations.sql_base import (
     _sql_type_family,
 )
 from drt.destinations.sql_utils import double_quote_ident_part
+from drt.sources.base import HookExecutionStatement, HookStatementOutcome
+from drt.sources.hooks import dbapi_hook_executor
 
 try:
     from psycopg2.extras import Json as _Psycopg2Json
@@ -51,6 +61,104 @@ try:
     from psycopg2 import sql  # type: ignore
 except Exception:  # pragma: no cover — fires only when drt-core[postgres] is not installed
     sql = None  # type: ignore
+
+
+def _is_postgres_statement_timeout(exc: BaseException) -> bool:
+    """Recognize PostgreSQL's server-side statement timeout error."""
+    return any(getattr(exc, name, None) == "57014" for name in ("pgcode", "sqlstate"))
+
+
+_POSTGRES_PREPARE_UTILITY_MESSAGE = "utility statements cannot be prepared"
+_POSTGRES_UTILITY_COMMANDS = frozenset(
+    {
+        "ABORT",
+        "ALTER",
+        "ANALYZE",
+        "BEGIN",
+        "CALL",
+        "CHECKPOINT",
+        "CLUSTER",
+        "COMMENT",
+        "COMMIT",
+        "CREATE",
+        "DEALLOCATE",
+        "DECLARE",
+        "DISCARD",
+        "DO",
+        "DROP",
+        "END",
+        "EXECUTE",
+        "EXPLAIN",
+        "GRANT",
+        "IMPORT",
+        "LISTEN",
+        "LOAD",
+        "LOCK",
+        "NOTIFY",
+        "PREPARE",
+        "REASSIGN",
+        "REFRESH",
+        "REINDEX",
+        "RELEASE",
+        "RESET",
+        "REVOKE",
+        "ROLLBACK",
+        "SAVEPOINT",
+        "SECURITY",
+        "SET",
+        "SHOW",
+        "START",
+        "TRUNCATE",
+        "UNLISTEN",
+        "VACUUM",
+    }
+)
+_POSTGRES_PREPARE_SYNTAX_ERROR = re.compile(
+    r"^syntax error at or near [\"]?([A-Za-z_]+)[\"]?$", re.IGNORECASE
+)
+
+
+def _postgres_prepare_rejects_statement(exc: BaseException) -> bool:
+    """Recognize only PostgreSQL errors meaning PREPARE cannot accept the SQL."""
+    code = next(
+        (
+            value
+            for name in ("pgcode", "sqlstate")
+            if isinstance(value := getattr(exc, name, None), str)
+        ),
+        None,
+    )
+    if code == "42P14":
+        primary = getattr(getattr(exc, "diag", None), "message_primary", None)
+        return (primary if isinstance(primary, str) else str(exc)).strip() == (
+            _POSTGRES_PREPARE_UTILITY_MESSAGE
+        )
+    if code != "42601":
+        return False
+    primary = getattr(getattr(exc, "diag", None), "message_primary", None)
+    message = (primary if isinstance(primary, str) else str(exc)).strip()
+    match = _POSTGRES_PREPARE_SYNTAX_ERROR.fullmatch(message)
+    return match is not None and match.group(1).upper() in _POSTGRES_UTILITY_COMMANDS
+
+
+class _PostgresHookStatementNotAllowed(Exception):
+    """Marker for a PostgreSQL PREPARE rejection of hook SQL."""
+
+
+class _PostgresRefreshConcurrentlyNotAllowed(Exception):
+    """Marker for the unsupported transactional concurrent-refresh hook form."""
+
+
+def _postgres_hook_error_code(exc: BaseException) -> str:
+    if isinstance(exc, _PostgresRefreshConcurrentlyNotAllowed):
+        return "hook_refresh_concurrently_not_allowed"
+    if isinstance(exc, _PostgresHookStatementNotAllowed):
+        return "hook_statement_not_allowed"
+    if _postgres_prepare_rejects_statement(exc):
+        return "hook_statement_not_allowed"
+    from drt.sources.hooks import safe_error_code
+
+    return safe_error_code(exc)
 
 
 def _pg_dict_encoder(value: dict[str, Any]) -> Any:
@@ -284,6 +392,84 @@ class PostgresDestination(BaseSqlDestination):
             return int(result)
         finally:
             conn.close()
+
+    def execute_hook(
+        self,
+        statements: Sequence[HookExecutionStatement],
+        config: DestinationConfig,
+        context: Mapping[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        """Execute one transactional destination hook phase."""
+        assert isinstance(config, PostgresDestinationConfig)
+
+        def configure_timeout(_conn: Any, cur: Any, timeout: float) -> None:
+            cur.execute("SET LOCAL statement_timeout = %s", (int(timeout * 1000),))
+
+        statement_counter = 1
+
+        def execute_statement(
+            _conn: Any,
+            cur: Any,
+            statement: HookExecutionStatement,
+            tagged_sql: str,
+            _timeout: float,
+        ) -> None:
+            nonlocal statement_counter
+            statement_name = f"drt_hook_{statement_counter}"
+            statement_counter += 1
+            try:
+                if is_postgres_refresh_materialized_view_concurrently(statement.sql):
+                    raise _PostgresRefreshConcurrentlyNotAllowed
+                validate_postgres_hook_sql_shape(statement.sql)
+            except HookSqlValidationError:
+                raise _PostgresHookStatementNotAllowed from None
+            if is_postgres_refresh_materialized_view(statement.sql):
+                cur.execute(tagged_sql)
+                return
+            try:
+                cur.execute(f"PREPARE {statement_name} AS {tagged_sql}")
+            except Exception as exc:
+                if _is_postgres_statement_timeout(exc):
+                    raise
+                if _postgres_prepare_rejects_statement(exc):
+                    raise _PostgresHookStatementNotAllowed from None
+                raise
+
+            try:
+                cur.execute(f"EXECUTE {statement_name}")
+            except Exception:
+                # EXECUTE aborts the transaction on PostgreSQL.  Attempt the
+                # cleanup for drivers/backends that still permit it, but keep
+                # the original failure when the aborted transaction rejects it.
+                try:
+                    cur.execute(f"DEALLOCATE {statement_name}")
+                except Exception:
+                    pass
+                raise
+            cur.execute(f"DEALLOCATE {statement_name}")
+
+        def validate_statement(statement: HookExecutionStatement) -> None:
+            if is_postgres_refresh_materialized_view_concurrently(statement.sql):
+                raise _PostgresRefreshConcurrentlyNotAllowed
+            try:
+                validate_postgres_hook_sql_shape(statement.sql)
+            except HookSqlValidationError:
+                raise _PostgresHookStatementNotAllowed from None
+
+        return dbapi_hook_executor(
+            statements,
+            context,
+            query_tags,
+            connect=lambda: self._connect(config),
+            cursor=lambda conn: conn.cursor(),
+            configure_timeout=configure_timeout,
+            validate_statement=validate_statement,
+            execute_statement=execute_statement,
+            client_watchdog=False,
+            is_timeout=_is_postgres_statement_timeout,
+            map_error_code=_postgres_hook_error_code,
+        )
 
     def _load_replace(
         self,

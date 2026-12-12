@@ -10,6 +10,7 @@ import hashlib
 import hmac
 import json
 import os
+import re
 from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from pathlib import Path
@@ -34,6 +35,7 @@ HookStatus = Literal["running", "success", "partial", "failed", "interrupted"]
 
 DEFAULT_HOOK_TIMEOUT = "5m"
 MAX_HOOK_TIMEOUT = timedelta(hours=1)
+MAX_HOOK_SQL_LENGTH = 64 * 1024
 _DURATION_JSON_PATTERN = DURATION_JSON_PATTERN
 
 # Source hooks require a cancellation path in addition to a native statement
@@ -51,8 +53,75 @@ SOURCE_HOOK_TYPES = frozenset(
         "sqlserver",
     }
 )
-DESTINATION_HOOK_TYPES = frozenset({"postgres", "mysql", "clickhouse", "snowflake", "databricks"})
+DESTINATION_HOOK_TYPES = frozenset({"postgres"})
+MYSQL_DESTINATION_HOOKS_UNSUPPORTED = (
+    "post_load is not supported for mysql yet; MySQL has no server-side statement timeout for DML"
+)
 BIGQUERY_SOURCE_HOOKS_UNSUPPORTED = "BigQuery source hooks are not supported yet"
+
+_HOOK_IDENTIFIER = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"\\;]|"")*")'
+POSTGRES_REFRESH_MATERIALIZED_VIEW = re.compile(
+    rf"\s*REFRESH\s+MATERIALIZED\s+VIEW\s+"
+    rf"{_HOOK_IDENTIFIER}(?:\.{_HOOK_IDENTIFIER})?\s*;?\s*",
+    re.IGNORECASE,
+)
+POSTGRES_REFRESH_MATERIALIZED_VIEW_CONCURRENTLY = re.compile(
+    r"\s*REFRESH\s+MATERIALIZED\s+VIEW\s+CONCURRENTLY(?:\s|$)",
+    re.IGNORECASE,
+)
+POSTGRES_REFRESH_CONCURRENTLY_UNSUPPORTED = (
+    "REFRESH MATERIALIZED VIEW CONCURRENTLY is not supported in hooks because "
+    "hooks run inside a transaction block."
+)
+
+
+class HookSqlValidationError(ValueError):
+    """A content-free error for an invalid cheap hook SQL check."""
+
+
+def validate_hook_sql_shape(sql: str) -> None:
+    """Run only cheap checks; the PostgreSQL server validates executable SQL."""
+    if not sql.strip():
+        raise HookSqlValidationError("hook SQL must be non-blank.")
+    if len(sql) > MAX_HOOK_SQL_LENGTH:
+        raise HookSqlValidationError("hook SQL exceeds the 64 KiB size limit.")
+    if sql.lstrip().upper().startswith("REFRESH"):
+        if is_postgres_refresh_materialized_view_concurrently(sql):
+            raise HookSqlValidationError(POSTGRES_REFRESH_CONCURRENTLY_UNSUPPORTED)
+        if not is_postgres_refresh_materialized_view(sql):
+            raise HookSqlValidationError(
+                "REFRESH MATERIALIZED VIEW hooks must use the supported identifier form."
+            )
+
+
+def validate_postgres_hook_sql_shape(sql: str) -> None:
+    """Reject PostgreSQL hook semicolons except for one trailing terminator.
+
+    This is deliberately a textual check, not a SQL tokenizer.  A semicolon in
+    a string, comment, or dollar-quoted body is therefore rejected too.
+    """
+    if is_postgres_refresh_materialized_view_concurrently(sql):
+        raise HookSqlValidationError(POSTGRES_REFRESH_CONCURRENTLY_UNSUPPORTED)
+    stripped = sql.rstrip()
+    semicolon = stripped.find(";")
+    if semicolon < 0:
+        return
+    if not stripped[:semicolon].strip() or semicolon != len(stripped) - 1:
+        raise HookSqlValidationError(
+            "PostgreSQL hook statements must not contain ';' except as one final "
+            "terminator; put SQL that needs semicolons in a SQL function or view "
+            "called by the hook."
+        )
+
+
+def is_postgres_refresh_materialized_view(sql: str) -> bool:
+    """Return whether *sql* is the one supported PostgreSQL utility hook."""
+    return POSTGRES_REFRESH_MATERIALIZED_VIEW.fullmatch(sql) is not None
+
+
+def is_postgres_refresh_materialized_view_concurrently(sql: str) -> bool:
+    """Return whether *sql* starts with the unsupported concurrent refresh form."""
+    return POSTGRES_REFRESH_MATERIALIZED_VIEW_CONCURRENTLY.match(sql) is not None
 
 
 def _not_executed_yet(phase: str) -> str:
@@ -77,17 +146,35 @@ def source_hook_type_supported(source_type: str | None) -> bool:
     return registered_source_supports_sql_hooks(source_type)
 
 
+def destination_hook_type_supported(destination_type: str | None) -> bool:
+    """Return whether this slice supports destination ``post_load`` hooks."""
+    return destination_type in DESTINATION_HOOK_TYPES
+
+
 class HookStatement(BaseModel):
     """One ordered SQL statement in a hook phase."""
 
     model_config = ConfigDict(extra="forbid")
 
-    sql: str = Field(min_length=1, json_schema_extra={"pattern": r"\S"})
+    sql: str = Field(
+        min_length=1,
+        max_length=MAX_HOOK_SQL_LENGTH,
+        json_schema_extra={"pattern": r"\S"},
+    )
     timeout: str = Field(
         default=DEFAULT_HOOK_TIMEOUT,
         pattern=_DURATION_JSON_PATTERN,
         description="Positive per-statement duration, at most 1 hour.",
     )
+
+    @field_validator("sql", mode="before")
+    @classmethod
+    def _hook_sql_size(cls, value: Any) -> Any:
+        if isinstance(value, str) and len(value) > MAX_HOOK_SQL_LENGTH:
+            raise PydanticCustomError(
+                "hook_sql_too_long", "hook SQL exceeds the 64 KiB size limit."
+            )
+        return value
 
     @field_validator("sql")
     @classmethod
@@ -116,6 +203,10 @@ class HookStatement(BaseModel):
                 "hook_sql_template",
                 "hook SQL template error type TemplateSyntaxError.",
             ) from None
+        try:
+            validate_hook_sql_shape(value)
+        except HookSqlValidationError as exc:
+            raise PydanticCustomError("hook_sql_unsafe", str(exc)) from None
         return value
 
     @field_validator("timeout")
@@ -321,6 +412,7 @@ def render_hook_sql(
             environment.globals,
         )
         rendered = template.render(**context)
+        validate_hook_sql_shape(rendered)
     except (TemplateError, ValueError) as exc:
         # Jinja exception messages and helper ValueErrors may embed authored
         # identifiers, constants, or source fragments.  Preserve only a safe
@@ -328,7 +420,7 @@ def render_hook_sql(
         # exception type.  Statement phase/index is added by the caller.  Raise
         # after leaving this handler so the original exception is absent from
         # both ``__cause__`` and ``__context__``.
-        if isinstance(exc, _HookAstError):
+        if isinstance(exc, (_HookAstError, HookSqlValidationError)):
             diagnostic = f"{phase} hook template error: {exc}"
         else:
             diagnostic = f"{phase} hook template error type {type(exc).__name__}."
@@ -410,7 +502,7 @@ def hook_validation_errors(
             status: HookStatus = "running" if phase == "pre_extract" else "success"
             for index, statement in enumerate(statements, start=1):
                 try:
-                    render_hook_sql(
+                    rendered_sql = render_hook_sql(
                         statement,
                         phase,
                         run_id="validation-run-id",
@@ -420,6 +512,8 @@ def hook_validation_errors(
                         sync_name=sync.name,
                         sync_run_id="validation-sync-run-id",
                     )
+                    if phase == "post_load" and sync.destination.type == "postgres":
+                        validate_postgres_hook_sql_shape(rendered_sql)
                 except ValueError as exc:
                     sync_errors.append(f"sync.hooks.{phase}[{index}]: {exc}")
         if sync_errors:
@@ -451,17 +545,28 @@ def hook_validation_errors(
     return errors
 
 
-def sync_hook_capability_errors(sync: SyncConfig, *, source_type: str | None) -> list[str]:
+def sync_hook_capability_errors(
+    sync: SyncConfig,
+    *,
+    source_type: str | None,
+    destination_type: str | None = None,
+) -> list[str]:
     """Connector errors available to direct single-sync library callers."""
     hooks = sync.sync.hooks
     if hooks is None:
         return []
     errors: list[str] = []
-    if source_type == "bigquery":
+    if source_type == "bigquery" and hooks.pre_extract:
         errors.append(BIGQUERY_SOURCE_HOOKS_UNSUPPORTED)
         return errors
     if hooks.post_load:
-        errors.append(_not_executed_yet("post_load"))
+        actual_destination_type = destination_type or sync.destination.type
+        if not destination_hook_type_supported(actual_destination_type):
+            errors.append(
+                MYSQL_DESTINATION_HOOKS_UNSUPPORTED
+                if actual_destination_type == "mysql"
+                else f"post_load is not supported for {actual_destination_type} yet."
+            )
     if (
         hooks.pre_extract
         and source_type is not None
@@ -473,9 +578,13 @@ def sync_hook_capability_errors(sync: SyncConfig, *, source_type: str | None) ->
     return errors
 
 
-def ensure_sync_hook_capabilities(sync: SyncConfig, *, source_type: str) -> None:
+def ensure_sync_hook_capabilities(
+    sync: SyncConfig, *, source_type: str, destination_type: str | None = None
+) -> None:
     """Fail before connector calls when a direct library call is unsupported."""
-    errors = sync_hook_capability_errors(sync, source_type=source_type)
+    errors = sync_hook_capability_errors(
+        sync, source_type=source_type, destination_type=destination_type
+    )
     if errors:
         raise ValueError("Invalid hook configuration: " + "; ".join(errors))
 

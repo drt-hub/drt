@@ -356,14 +356,21 @@ def _run_one(
             failure_metadata = backfill_failure_metadata(e)
             if failure_metadata is not None:
                 entry.update(failure_metadata)
+            from drt.engine.sync import hook_failure_metadata
+
+            hook_metadata = hook_failure_metadata(e)
+            if hook_metadata is not None:
+                entry.update(hook_metadata)
+                rows_synced = int(hook_metadata.get("rows_synced", 0))
+                status_str = "partial"
             if ctx.log_json:
                 logging.error(
                     "sync_complete",
                     extra={
                         "sync": sync.name,
-                        "rows": 0,
+                        "rows": rows_synced,
                         "duration_ms": round(elapsed * 1000),
-                        "status": "failed",
+                        "status": str(entry.get("status", "failed")),
                         "error_stage": fe.stage.value,
                         "error_type": fe.error_type,
                         "run_id": ctx.run_id,
@@ -414,6 +421,9 @@ def _run_one(
             entry["watermark_lag"] = result.watermark_lag
         if result.limit_applied is not None:
             entry["limit"] = result.limit_applied
+        hook_outcomes = getattr(result, "hook_outcomes", [])
+        if hook_outcomes:
+            entry["hook_outcomes"] = [dict(outcome) for outcome in hook_outcomes]
         guards_outcome = getattr(result, "guards", None)
         if guards_outcome is not None:
             entry["guards"] = guards_outcome

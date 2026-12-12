@@ -1122,7 +1122,14 @@ class MySQLDestination(BaseSqlDestination):
         return f"SELECT 1 FROM {table_q} WHERE {where_clause} LIMIT 1"
 
     @classmethod
-    def _connect(cls, config: MySQLDestinationConfig) -> Any:
+    def _connect(
+        cls,
+        config: MySQLDestinationConfig,
+        *,
+        connect_timeout: float | None = None,
+        read_timeout: float | None = None,
+        write_timeout: float | None = None,
+    ) -> Any:
         try:
             import pymysql
         except ImportError as e:
@@ -1149,6 +1156,12 @@ class MySQLDestination(BaseSqlDestination):
                 kwargs["user"] = parsed.username
             if parsed.password:
                 kwargs["password"] = parsed.password
+            if connect_timeout is not None:
+                kwargs["connect_timeout"] = connect_timeout
+            if read_timeout is not None:
+                kwargs["read_timeout"] = read_timeout
+            if write_timeout is not None:
+                kwargs["write_timeout"] = write_timeout
             return pymysql.connect(**kwargs)
 
         # Fall back to individual parameters
@@ -1173,6 +1186,12 @@ class MySQLDestination(BaseSqlDestination):
             kwargs_individual["user"] = user
         if password:
             kwargs_individual["password"] = password
+        if connect_timeout is not None:
+            kwargs_individual["connect_timeout"] = connect_timeout
+        if read_timeout is not None:
+            kwargs_individual["read_timeout"] = read_timeout
+        if write_timeout is not None:
+            kwargs_individual["write_timeout"] = write_timeout
 
         if config.ssl and config.ssl.enabled:
             ssl_dict: dict[str, Any] = {}

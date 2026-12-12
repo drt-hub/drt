@@ -5,11 +5,14 @@ Designed with Rust-compatibility in mind: clear boundaries, no magic.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from inspect import Parameter, isasyncgenfunction, iscoroutinefunction, signature
+from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, runtime_checkable
 
 from drt.config.models import DestinationConfig, SyncOptions
+from drt.sources.base import HookExecutionStatement, HookStatementOutcome
 
 if TYPE_CHECKING:
     from drt.destinations.row_errors import RowError
@@ -108,7 +111,7 @@ class SyncResult:
     # attribute these skips let DLQ replay distinguish them from confirmed
     # successes without changing the frozen Destination Protocol (ADR 0007).
     unattempted: list[int] = field(default_factory=list)
-    # Safe source-hook outcomes for PR 2. SQL, rendered values and driver
+    # Safe SQL-hook outcomes for ADR 0022. SQL, rendered values and driver
     # messages never cross into the result object. Appended for positional
     # constructor compatibility.
     hook_outcomes: list[dict[str, Any]] = field(default_factory=list)
@@ -520,6 +523,50 @@ class QueryableDestination(Protocol):
             Exception: connection or query failure.
         """
         ...
+
+
+@runtime_checkable
+class SqlHookDestination(Protocol):
+    """Optional arbitrary-SQL hook capability for destinations.
+
+    This is deliberately separate from the frozen :class:`Destination` and
+    :class:`QueryableDestination` protocols.  A hook phase needs ordered
+    statement execution, transaction handling, timeout and cancellation
+    semantics; a scalar validation query is not that capability.
+    """
+
+    def execute_hook(
+        self,
+        statements: Sequence[HookExecutionStatement],
+        config: DestinationConfig,
+        context: Mapping[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        """Execute one ordered hook phase and return safe statement outcomes."""
+
+
+def is_sql_hook_destination(destination: object) -> TypeGuard[SqlHookDestination]:
+    """Reject async or incompatible destination hook lookalikes defensively."""
+    method = getattr(destination, "execute_hook", None)
+    if not callable(method) or iscoroutinefunction(method) or isasyncgenfunction(method):
+        return False
+    try:
+        parameters = list(signature(method).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    required = ("statements", "config", "context", "query_tags")
+    if len(parameters) < len(required):
+        return False
+    for parameter, name in zip(parameters[: len(required)], required):
+        if parameter.name != name or parameter.default is not Parameter.empty:
+            return False
+        if parameter.kind not in {Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD}:
+            return False
+    return all(
+        parameter.default is not Parameter.empty
+        and parameter.kind not in {Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD}
+        for parameter in parameters[len(required) :]
+    )
 
 
 @runtime_checkable

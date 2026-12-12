@@ -275,7 +275,7 @@ def test_run_sync_rejects_full_refresh_with_source_hooks_before_state_change(
     state.get_last_sync.assert_not_called()
 
 
-def test_run_sync_rejects_post_load_before_extraction_even_for_sql_destination(
+def test_run_sync_rejects_post_load_for_unsupported_destination_before_extraction(
     tmp_path: Path,
 ) -> None:
     sync = SyncConfig.model_validate(
@@ -283,11 +283,8 @@ def test_run_sync_rejects_post_load_before_extraction_even_for_sql_destination(
             "name": "post_load_not_ready",
             "model": "SELECT 1 AS id",
             "destination": {
-                "type": "postgres",
-                "host": "localhost",
-                "dbname": "drt",
-                "table": "users",
-                "upsert_key": ["id"],
+                "type": "rest_api",
+                "url": "https://example.test",
             },
             "sync": {"hooks": {"post_load": [{"sql": "SELECT 1"}]}},
         }
@@ -298,7 +295,7 @@ def test_run_sync_rejects_post_load_before_extraction_even_for_sql_destination(
             raise AssertionError("unexecuted post_load hooks must precede extraction")
             yield {}
 
-    with pytest.raises(ValueError, match=r"sync\.hooks\.post_load is not executed yet"):
+    with pytest.raises(ValueError, match=r"post_load is not supported for rest_api yet"):
         run_sync(
             sync,
             Source(),  # type: ignore[arg-type]
