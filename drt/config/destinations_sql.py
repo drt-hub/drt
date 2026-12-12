@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from typing import Literal
 
-from pydantic import Field, StrictBool, model_validator
+from pydantic import Field, StrictBool, field_validator, model_validator
 
 from drt.config.base import (
     DescribableConfig,
@@ -392,10 +392,34 @@ class ClickHouseDestinationConfig(BaseSqlDestinationConfig):
     database_env: str | None = None
     table: str  # unqualified table name (database set via database/database_env)
 
-    # Informational only for ClickHouse. drt does not enforce/create
-    # ReplacingMergeTree tables or apply upsert semantics from this field.
+    # Used by the managed INSERT path's ReplacingMergeTree ordering; this is
+    # still not an update-in-place guarantee.
     upsert_key: list[str] | None = None
+    # Optional monotonic version for deterministic ReplacingMergeTree merges.
+    version_column: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Optional monotonic UInt/Int/DateTime column passed to "
+            "ReplacingMergeTree; without it, duplicate-key replacement is "
+            "merge-time and nondeterministic."
+        ),
+    )
     secure: bool = False  # use HTTPS/TLS; set port explicitly for your deployment (commonly 8443)
+    # Managed destination tables (#760, ADR 0016). StrictBool prevents YAML
+    # strings such as "false" from accidentally granting DDL permission.
+    manage_table: StrictBool = False
+    on_schema_change: Literal["fail", "append_new_columns"] = "fail"
+
+    @field_validator("on_schema_change", mode="before")
+    @classmethod
+    def _reject_ignore_schema_change(cls, value: object) -> object:
+        if value == "ignore":
+            raise ValueError(
+                "on_schema_change: ignore is not supported for ClickHouse managed tables yet; "
+                "use fail or append_new_columns"
+            )
+        return value
 
     def _describe_detail(self) -> str:
         return f"{self.table}"
@@ -408,4 +432,13 @@ class ClickHouseDestinationConfig(BaseSqlDestinationConfig):
             raise ValueError("Either host, host_env, or connection_string_env is required.")
         if not self.database and not self.database_env:
             raise ValueError("Either database, database_env, or connection_string_env is required.")
+        return self
+
+    @model_validator(mode="after")
+    def _check_version_column_requires_upsert_key(self) -> ClickHouseDestinationConfig:
+        if self.version_column and not self.upsert_key:
+            raise ValueError(
+                "destination.version_column requires destination.upsert_key; configure "
+                "upsert_key to use deterministic ReplacingMergeTree versions."
+            )
         return self
