@@ -281,6 +281,31 @@ def test_mcp_get_status_check_returns_the_same_verdict(project: Path) -> None:
     assert verdict["ok"] is False and verdict["syncs"][0]["state"] == "stale"
 
 
+def test_mcp_get_status_lists_unparseable_sync_as_failed_check(project: Path) -> None:
+    import asyncio
+
+    from drt.mcp.server import create_server
+
+    _write_sync(project, "daily", {"max_age": "6h"})
+    (project / "syncs" / "broken.yml").write_text(
+        "name: broken\nmodel: SELECT 1\ndestination: [not valid\n"
+    )
+    server = create_server(project)
+
+    async def call(**kwargs: Any) -> dict[str, Any]:
+        result = await server.call_tool("drt_get_status", kwargs)
+        return result.structured_content  # type: ignore[no-any-return]
+
+    checked = asyncio.run(call(check=True))
+    broken = next(item for item in checked["syncs"] if item["sync"] == "broken")
+
+    assert checked["ok"] is False
+    assert broken["state"] == "unparseable"
+    assert broken["unparseable"] is True
+    assert broken["severity"] == "error"
+    assert broken["error_category"] == "validation"
+
+
 def test_mcp_check_filters_to_one_sync_and_rejects_an_unknown_name(project: Path) -> None:
     import asyncio
 

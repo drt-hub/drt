@@ -39,6 +39,31 @@ from drt.state._atomic import _fsync_parent_directory
 from drt.state._filelock import advisory_lock
 
 
+def is_delivery_unknown_message(message: str) -> bool:
+    """Recognize the stable delivery-unknown wording stored in a DLQ."""
+    normalized = message.casefold()
+    return (
+        "delivery is unknown" in normalized
+        or "delivery-unknown" in normalized
+        or "delivery unknown" in normalized
+    )
+
+
+def count_delivery_unknown_lines(lines: Iterable[str]) -> int:
+    """Count delivery-unknown JSONL entries without decoding their records."""
+    count = 0
+    for raw_line in lines:
+        if not raw_line.strip():
+            continue
+        try:
+            error_message = json.loads(raw_line).get("error_message", "")
+        except (json.JSONDecodeError, AttributeError):
+            continue
+        if is_delivery_unknown_message(str(error_message)):
+            count += 1
+    return count
+
+
 @dataclass
 class DeadLetter:
     """A single record that failed to load, plus why and when.
@@ -583,6 +608,14 @@ class LocalDlqStore:
     def read(self, sync_name: str) -> list[DeadLetter]:
         """Return every dead-letter entry for ``sync_name`` (corrupt lines skipped)."""
         return self._read_entries(sync_name)
+
+    def count_delivery_unknown(self, sync_name: str) -> int:
+        """Count matching errors without materializing full dead-letter records."""
+        path = self._path(sync_name)
+        if not path.exists():
+            return 0
+        with path.open() as handle:
+            return count_delivery_unknown_lines(handle)
 
     def reconcile(
         self,

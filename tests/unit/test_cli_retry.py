@@ -502,6 +502,34 @@ def test_retry_all_success_drains_queue(project: Path, monkeypatch: pytest.Monke
     assert [len(c) for c in dest.calls] == [2, 1]
 
 
+def test_retry_skips_delivery_unknown_even_when_retry_creates_is_enabled(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sync_path = project / "syncs" / "post_users.yml"
+    config = yaml.safe_load(sync_path.read_text())
+    config["destination"]["retry_creates"] = True
+    sync_path.write_text(yaml.safe_dump(config))
+
+    store = DlqStore(project)
+    store.append(
+        "post_users",
+        [
+            DeadLetter(record={"id": 1}, error_message="delivery is unknown after timeout"),
+            DeadLetter(record={"id": 2}, error_message="ordinary failure"),
+        ],
+    )
+    dest = _FakeDestination(fail_ids=set())
+    _patch_dest(monkeypatch, dest)
+
+    result = runner.invoke(app, ["retry", "post_users"])
+
+    assert result.exit_code == 0, result.output
+    assert "1 delivery-unknown record(s) skipped" in result.output
+    assert [rec["id"] for call in dest.calls for rec in call] == [2]
+    remaining = store.read("post_users")
+    assert [entry.record["id"] for entry in remaining] == [1]
+
+
 def test_retry_staged_success_drains_queue(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = _seed(project, [1, 2, 3])
     dest = _FakeStagedDestination(fail_ids=set())

@@ -68,6 +68,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- **Agent skills and MCP recovery surfaces**: retry safety now documents
+  delivery-unknown recovery, `destination.retry_creates`, keyed/reconcilable
+  creates, supported windowed backfill limits, Kafka, Zendesk bulk polling, and
+  Salesforce Bulk match policies. MCP run/retry/status responses now expose
+  structured retry-safety outcomes without row previews.
+- **Known follow-up:** broader MCP output hardening for `drt_test` results and
+  manifest state errors remains intentionally out of this PR; the existing
+  `drt_get_manifest(full_labels=...)` contract is unchanged.
 - **MySQL source hooks: the server-side `MAX_EXECUTION_TIME` backstop now fires after the hook watchdog** (follow-up to ADR 0022 PR 2): both used the statement timeout, so when the server ended a `SELECT` (for example `SLEEP`) first it returned quietly and the hook was reported as succeeded. The server-side cap is now the timeout plus a 2 second grace.
 
 - **SQL Server destination** ([ADR 0027](docs/adr/0027-sql-server-destination.md)): adds a

@@ -162,6 +162,13 @@ burning quota — skipped syncs report `status: "skipped"` in `--output json`.
   persist to `.drt/dlq/<sync>.jsonl` instead of being dropped. `drt status`
   shows the queue depth; `drt retry <sync>` re-sends just the failures once
   you've fixed the root cause. See `docs/guides/dead-letter-queue.md`.
+- **Delivery unknown:** a row error that says delivery is unknown means the
+  destination may already have accepted the create. Search the destination
+  before replaying that DLQ row; do not blindly run `drt retry`. The default
+  `destination.retry_creates: false` prevents ambiguous create replay; `true`
+  is an explicit duplicate-risk opt-in. Use the per-destination table in
+  `docs/guides/retry-safety.md` to classify the write as blind, keyed, or
+  reconcilable.
 - **Re-running whole syncs that failed:** `drt retry` replays *records* from
   the DLQ; `drt run --failed` (#773) re-runs the *syncs* whose last status
   wasn't `success` — the sync-level recovery loop after you've fixed config.
@@ -212,4 +219,4 @@ drt test --unit --select <name>              # offline unit_tests fixtures throu
 
 ## Windowed backfill rollout
 
-`sync.backfill: {window, start, end?}` executes only through `drt run` and MCP `drt_run_sync` in ADR 0021 slice 3. Dry-run/diff, `--limit`, `--cursor-value`, `--full-refresh`, build, serve, library calls, Airflow/Prefect/Dagster, test, plan/apply, exact replay, and retry are unsupported and must be reported as refusals, not workarounds. Use `drt state reset`, never hand-edit checkpoint files; same-sync concurrent runs and downgrading against backfill-written state are unsupported.
+`sync.backfill: {window, start, end?}` is only for `mode: incremental` cursor syncs using a non-empty `destination.upsert_key` and the proven keyed merge/upsert backfill capability on PostgreSQL, MySQL, Snowflake, Databricks, or BigQuery; Snowflake, Databricks, and BigQuery also require `destination.mode: merge`. It is not for `incremental_strategy: diff`, blind/API/message/file destinations, or unsupported connectors. It executes only through `drt run` and MCP `drt_run_sync`. Dry-run/diff, `--limit`, `--cursor-value`, `--full-refresh`, build, serve, library calls, Airflow/Prefect/Dagster, test, plan/apply, exact replay, and retry are unsupported and must be reported as refusals, not workarounds. Use `drt state reset`, never hand-edit checkpoint files; same-sync concurrent runs and downgrading against backfill-written state are unsupported.

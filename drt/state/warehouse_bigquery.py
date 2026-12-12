@@ -769,6 +769,23 @@ class BigQueryWarehouseDlqBackend:
         )
         return int(rows[0][0]) if rows else 0
 
+    def count_delivery_unknown(self, sync_name: str) -> int:
+        if not _table_exists(self._profile, _DLQ_TABLE):
+            return 0
+        client = _connect(self._profile)
+        rows = list(
+            _query(
+                client,
+                f"SELECT COUNT(*) FROM {_qualified(self._profile, _DLQ_TABLE)} "
+                "WHERE sync_name = @sync_name AND ("
+                "LOWER(error_message) LIKE '%delivery is unknown%' OR "
+                "LOWER(error_message) LIKE '%delivery-unknown%' OR "
+                "LOWER(error_message) LIKE '%delivery unknown%')",
+                [_scalar("sync_name", "STRING", sync_name)],
+            )
+        )
+        return int(rows[0][0]) if rows else 0
+
     def all_depths(self) -> dict[str, int]:
         if not _table_exists(self._profile, _DLQ_TABLE):
             return {}

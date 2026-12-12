@@ -156,7 +156,44 @@ def test_dlq_store_alias_preserved() -> None:
 def test_dlq_backend_protocol_covers_local_public_api() -> None:
     from drt.state.dlq import LocalDlqStore
 
-    assert public_methods(LocalDlqStore) == _DLQ_BACKEND_METHODS
+    # ``count_delivery_unknown`` is an optional capability layered on top of
+    # the frozen DlqBackend Protocol; it must not become a required method for
+    # third-party backends.
+    assert public_methods(LocalDlqStore) - {"count_delivery_unknown"} == _DLQ_BACKEND_METHODS
+
+
+def test_count_delivery_unknown_does_not_decode_records(tmp_path: Path) -> None:
+    store = DlqStore(tmp_path)
+    store.append(
+        "s",
+        [
+            DeadLetter(
+                record={"secret": "do-not-decode"},
+                error_message="delivery is unknown",
+            ),
+            DeadLetter(record={"id": 2}, error_message="ordinary row failure"),
+        ],
+    )
+
+    assert store.count_delivery_unknown("s") == 1
+
+
+def test_count_delivery_unknown_skips_blank_and_invalid_json_lines(tmp_path: Path) -> None:
+    store = DlqStore(tmp_path)
+    store._path("s").parent.mkdir(parents=True)
+    store._path("s").write_text(
+        "\n"
+        "not-json\n"
+        '{"error_message": "delivery-unknown"}\n'
+        '{"error_message": "ordinary failure"}\n'
+        '{"record": {"secret": "not decoded"}}\n'
+    )
+
+    assert store.count_delivery_unknown("s") == 1
+
+
+def test_count_delivery_unknown_returns_zero_for_missing_file(tmp_path: Path) -> None:
+    assert DlqStore(tmp_path).count_delivery_unknown("missing") == 0
 
 
 # --- Correlation ID (#762) ----------------------------------------------------

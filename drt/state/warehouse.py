@@ -882,6 +882,31 @@ class PostgresWarehouseDlqBackend:
         finally:
             conn.close()
 
+    def count_delivery_unknown(self, sync_name: str) -> int:
+        from psycopg2 import sql as _pgsql
+
+        conn = _connect(self._profile)
+        try:
+            cur = conn.cursor()
+            try:
+                cur.execute(
+                    _pgsql.SQL(
+                        "SELECT COUNT(*) FROM {} WHERE sync_name = %s AND ("
+                        "LOWER(error_message) LIKE '%delivery is unknown%' OR "
+                        "LOWER(error_message) LIKE '%delivery-unknown%' OR "
+                        "LOWER(error_message) LIKE '%delivery unknown%')"
+                    ).format(_qualified(self._profile, _DLQ_TABLE)),
+                    (sync_name,),
+                )
+            except Exception as exc:
+                if _is_undefined_table(exc):
+                    return 0
+                raise
+            row = cur.fetchone()
+            return int(row[0]) if row else 0
+        finally:
+            conn.close()
+
     def all_depths(self) -> dict[str, int]:
         from psycopg2 import sql as _pgsql
 

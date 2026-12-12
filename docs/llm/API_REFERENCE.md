@@ -514,7 +514,7 @@ validation error. Guide: `docs/guides/column-contracts.md`.
 
 ### Managed destination tables (`manage_table` / `on_schema_change`, v1.3, #760)
 
-PostgreSQL, MySQL, and SQL Server destinations (other destinations reject the keys at validation):
+PostgreSQL and MySQL destinations (other destinations, including SQL Server, reject the keys at validation):
 
 ```yaml
 destination:
@@ -1320,7 +1320,7 @@ destination:
 > destination opens a separate transaction for each batch and cannot atomically
 > combine the destructive delete with all later inserts. Use destination
 > `mode: merge` or `insert`. Mirror, swap replacement, tracked/diff mirror
-> strategies, hooks, and windowed backfill are unsupported.
+> strategies, managed tables, hooks, and windowed backfill are unsupported.
 
 ### `type: clickhouse` (destination)
 

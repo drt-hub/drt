@@ -2,8 +2,9 @@
 
 When a sync runs with ``sync.dlq.enabled: true``, records that fail during
 ``destination.load()`` are persisted to ``.drt/dlq/<sync_name>.jsonl``. This
-command re-sends just those records to the destination, drops the ones that
-now succeed, and writes the rest back with a bumped ``attempts`` count.
+command re-sends retryable records to the destination, drops the ones that
+now succeed, and writes the rest back with a bumped ``attempts`` count. Rows
+whose prior failure was delivery-unknown stay queued for destination inspection.
 
 Retry needs only the destination (records are stored post-mapping, so they
 replay verbatim) — no source extraction or profile resolution involved.
@@ -22,6 +23,7 @@ import typer
 
 from drt.cli._app import app
 from drt.cli.output import console, print_error
+from drt.mcp.tools._retry_safety import is_delivery_unknown
 
 if TYPE_CHECKING:
     from drt.config.models import ProjectConfig, SyncConfig
@@ -125,7 +127,7 @@ def _replay_dead_letters(
     """Inspect / replay / clear a sync's Dead Letter Queue.
 
     Pure core shared by the ``drt retry`` CLI command and the MCP ``drt_retry``
-    tool — no console output. Records replay verbatim (they're stored
+    tool — no console output. Retryable records replay verbatim (they're stored
     post-mapping), so this needs only the destination, no source or profile.
 
     Returns a summary dict whose ``status`` is one of:
@@ -187,14 +189,33 @@ def _replay_dead_letters(
 
     to_retry = entries if limit is None else entries[:limit]
     untouched = [] if limit is None else entries[limit:]
+    delivery_unknown_entries = [
+        entry for entry in to_retry if is_delivery_unknown(entry.error_message)
+    ]
+    to_retry = [entry for entry in to_retry if not is_delivery_unknown(entry.error_message)]
 
     if dry_run:
         return {
             "sync": sync.name,
             "queued": len(entries),
             "would_retry": len(to_retry),
+            "skipped_delivery_unknown": len(delivery_unknown_entries),
             "untouched": len(untouched),
             "status": "dry_run",
+        }
+
+    if not to_retry:
+        return {
+            "sync": sync.name,
+            "queued": len(entries),
+            "retried": 0,
+            "succeeded": 0,
+            "still_failing": 0,
+            "skipped_duplicate": 0,
+            "skipped_delivery_unknown": len(delivery_unknown_entries),
+            "delivery_unknown": 0,
+            "remaining_depth": len(entries),
+            "status": "ok",
         }
 
     dest = acquire_destination()
@@ -281,6 +302,7 @@ def _replay_dead_letters(
 
     succeeded = 0
     failed_again = 0
+    delivery_unknown_again = 0
     retry_groups: Iterator[tuple[list[DeadLetter], SyncResult]]
 
     if isinstance(dest, StagedDestination) and not to_retry:
@@ -468,19 +490,22 @@ def _replay_dead_letters(
                             group_delivered_ids.add(entry.id)
                         continue
                     err = err_by_idx.get(i)
+                    error_message = (
+                        err.error_message
+                        if err is not None
+                        else (
+                            "not attempted: the destination stopped after a failure"
+                            if i in unattempted_idx
+                            or (unattempted_skips and not attributed_unattempted)
+                            else (result.errors[0] if result.errors else "retry failed")
+                        )
+                    )
+                    if is_delivery_unknown(error_message):
+                        delivery_unknown_again += 1
                     updates[entry.id] = DeadLetter(
                         id=entry.id,  # same identity — a retried entry is not a new one (#955)
                         record=entry.record,
-                        error_message=(
-                            err.error_message
-                            if err is not None
-                            else (
-                                "not attempted: the destination stopped after a failure"
-                                if i in unattempted_idx
-                                or (unattempted_skips and not attributed_unattempted)
-                                else (result.errors[0] if result.errors else "retry failed")
-                            )
-                        ),
+                        error_message=error_message,
                         http_status=err.http_status if err is not None else None,
                         timestamp=entry.timestamp,  # preserve first-seen time
                         # A row the destination never reached (attributed unattempted)
@@ -625,6 +650,8 @@ def _replay_dead_letters(
         "succeeded": succeeded,
         "still_failing": failed_again,
         "skipped_duplicate": len(duplicate_ids),
+        "skipped_delivery_unknown": len(delivery_unknown_entries),
+        "delivery_unknown": delivery_unknown_again,
         "remaining_depth": len(final),
         "status": "ok",
     }
@@ -649,7 +676,7 @@ def retry(
     """Replay failed records from a sync's Dead Letter Queue.
 
     Examples:
-      drt retry post_users                 # replay every queued record
+      drt retry post_users                 # replay retryable queued records
       drt retry post_users --limit 100     # replay the oldest 100
       drt retry post_users --dry-run        # preview depth, send nothing
       drt retry post_users --clear          # give up — empty the queue
@@ -695,6 +722,11 @@ def retry(
             f"[cyan]Would retry {summary['would_retry']} of {summary['queued']} queued "
             f"record(s) for '{sync_name}'.[/cyan]"
         )
+        if summary.get("skipped_delivery_unknown"):
+            console.print(
+                f"[yellow]{summary['skipped_delivery_unknown']} delivery-unknown "
+                "record(s) left queued for destination inspection.[/yellow]"
+            )
         if summary["untouched"]:
             console.print(f"[dim]{summary['untouched']} record(s) left untouched (--limit).[/dim]")
         return
@@ -716,6 +748,11 @@ def retry(
         console.print(
             f"[dim]{summary['skipped_duplicate']} record(s) skipped (already delivered) "
             "and left queued.[/dim]"
+        )
+    if summary.get("skipped_delivery_unknown"):
+        console.print(
+            f"[yellow]{summary['skipped_delivery_unknown']} delivery-unknown "
+            "record(s) skipped and left queued for destination inspection.[/yellow]"
         )
     if summary["remaining_depth"]:
         console.print(f"[dim]{summary['remaining_depth']} record(s) remain in the queue.[/dim]")

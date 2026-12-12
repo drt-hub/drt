@@ -44,6 +44,7 @@ from pydantic import ValidationError
 
 from drt.config.credentials import secrets_project_dir
 from drt.mcp._context import _load_ctx
+from drt.mcp.tools._retry_safety import error_summary
 from drt.mcp.tools.apply import apply as _apply
 from drt.mcp.tools.dlq import dlq as _dlq
 from drt.mcp.tools.doctor import doctor as _doctor
@@ -217,9 +218,10 @@ def create_server(project_dir: Path | None = None) -> Any:
                 exclusions as ``backfill_start``.
 
         Returns:
-            Result summary with success count, failed count, errors, and
-            (when ``compute_diff=True``) a ``diff`` field with the
-            structured preview.
+            Result summary with row counts, retry policy, delivery-unknown
+            count, and content-free error categories. Partial failures retain
+            aggregate progress; when ``compute_diff=True`` a structured diff
+            is included only for an error-free result.
         """
         return _run_sync(
             ctx,
@@ -443,9 +445,14 @@ def create_server(project_dir: Path | None = None) -> Any:
 
         Returns:
             Dict of sync_name → last run status (last_run_at, records_synced,
-            status, last_cursor_value); with ``check``, the freshness verdict.
+            status, last_cursor_value, retry_creates). For enabled DLQs,
+            delivery_unknown_count counts queued delivery-unknown rows. With
+            ``check``, returns the freshness verdict.
         """
-        return _get_status(ctx, sync_name, check, allow_empty)
+        try:
+            return _get_status(ctx, sync_name, check, allow_empty)
+        except Exception as exc:
+            return error_summary(exc)
 
     # -----------------------------------------------------------------------
     # drt_state_show / drt_state_reset (#776)
@@ -650,10 +657,11 @@ def create_server(project_dir: Path | None = None) -> Any:
         dry_run: bool = False,
         clear: bool = False,
     ) -> dict[str, Any]:
-        """Replay records from a sync's Dead Letter Queue (mirrors ``drt retry``).
+        """Replay retryable records from a sync's Dead Letter Queue (mirrors ``drt retry``).
 
         Re-sends queued records (stored post-mapping, so they replay verbatim),
-        drops the ones that now succeed, and writes the rest back with a bumped
+        leaves delivery-unknown rows queued for destination inspection, drops
+        records that now succeed, and writes other failures back with a bumped
         attempt count.
 
         Args:
@@ -666,9 +674,14 @@ def create_server(project_dir: Path | None = None) -> Any:
             A summary with ``status``
             ("empty" | "cleared" | "dry_run" | "ok" | "failed") and, for a
             real run, ``succeeded`` / ``still_failing`` / ``remaining_depth``
-            counts. A failed staged finalize also includes ``error``.
+            counts including skipped delivery-unknown rows and the configured
+            retry policy. A failed staged finalize includes only error
+            categories and counts.
         """
-        return _retry(ctx, sync_name, limit=limit, dry_run=dry_run, clear=clear)
+        try:
+            return _retry(ctx, sync_name, limit=limit, dry_run=dry_run, clear=clear)
+        except Exception as exc:
+            return error_summary(exc)
 
     # -----------------------------------------------------------------------
     # drt_get_manifest

@@ -50,6 +50,11 @@ Debug a failing drt sync.
 - **Recover the rows that still failed**: enable the dead letter queue (`sync.dlq.enabled: true` + `on_error: skip`, v0.7.9+) so per-record failures persist to `.drt/dlq/<sync>.jsonl` instead of being dropped, then `drt retry <sync>` re-sends just those once the limit clears. `drt status` shows the queue depth.
 - **Staged Upload**: when one vendor quota spans multiple hosts, or separate accounts share one host, set `destination.rate_limit_key` to the real stable quota identity; this public YAML field overrides the host-derived key (`rate_limit_key_override` is internal, not YAML).
 
+### Delivery unknown after a create
+- **Meaning**: a response-read failure or retryable 5xx happened after the request may have reached the destination. The row is not confirmed absent; blind creates are reported as a delivery-unknown `RowError` and are not automatically resent.
+- **Fix**: search the destination first using safe business context or the configured natural key, then decide whether to replay that DLQ row. Do not call `drt retry` blindly. `destination.retry_creates` defaults to `false`; `true` restores the duplicate-risk replay escape hatch. Use the per-destination matrix in `docs/guides/retry-safety.md` to distinguish blind, keyed, and reconcilable writes.
+- **Connector specifics**: Kafka delivery timeouts can still have reached the broker; Zendesk user bulk polling never re-posts an accepted job; Salesforce Bulk `match_policy` requires `operation: upsert` and a non-empty external ID field.
+
 ### Connection errors / timeouts
 - **Cause**: Wrong URL, network issue, or destination is down.
 - **Fix**: Verify `url` with `curl -X POST <url>` manually. `drt run --dry-run` confirms config parses correctly without sending traffic.
@@ -144,4 +149,4 @@ drt ships anonymous opt-in telemetry (PostHog Cloud EU, off by default, v0.7.2+)
 
 ## Windowed backfill rollout
 
-`sync.backfill: {window, start, end?}` executes only through `drt run` and MCP `drt_run_sync` in ADR 0021 slice 3. Dry-run/diff, `--limit`, `--cursor-value`, `--full-refresh`, build, serve, library calls, Airflow/Prefect/Dagster, test, plan/apply, exact replay, and retry are unsupported and must be reported as refusals, not workarounds. Use `drt state reset`, never hand-edit checkpoint files; same-sync concurrent runs and downgrading against backfill-written state are unsupported.
+`sync.backfill: {window, start, end?}` is only for `mode: incremental` cursor syncs using a non-empty `destination.upsert_key` and the proven keyed merge/upsert backfill capability on PostgreSQL, MySQL, Snowflake, Databricks, or BigQuery; Snowflake, Databricks, and BigQuery also require `destination.mode: merge`. It is not for `incremental_strategy: diff`, blind/API/message/file destinations, or unsupported connectors. It executes only through `drt run` and MCP `drt_run_sync`. Dry-run/diff, `--limit`, `--cursor-value`, `--full-refresh`, build, serve, library calls, Airflow/Prefect/Dagster, test, plan/apply, exact replay, and retry are unsupported and must be reported as refusals, not workarounds. Use `drt state reset`, never hand-edit checkpoint files; same-sync concurrent runs and downgrading against backfill-written state are unsupported.

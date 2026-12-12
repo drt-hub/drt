@@ -399,6 +399,48 @@ class TestSnowflakeWarehouseDlqBackend:
         with patch("drt.state.warehouse_snowflake._table_exists", return_value=False):
             assert SnowflakeWarehouseDlqBackend(_profile()).depth("s") == 0
 
+    def test_count_delivery_unknown_returns_count_and_generated_sql(self) -> None:
+        profile = _profile()
+        conn = _mock_conn(fetchone=(4,))
+        with (
+            patch("drt.state.warehouse_snowflake._table_exists", return_value=True),
+            patch("drt.state.warehouse_snowflake._connect", return_value=conn),
+        ):
+            assert SnowflakeWarehouseDlqBackend(profile).count_delivery_unknown("customers") == 4
+
+        sql, params = conn.cursor.return_value.execute.call_args.args
+        assert str(sql) == (
+            "SELECT COUNT(*) FROM ANALYTICS._drt._drt_dlq "
+            "WHERE sync_name = %s AND ("
+            "LOWER(error_message) LIKE '%delivery is unknown%' OR "
+            "LOWER(error_message) LIKE '%delivery-unknown%' OR "
+            "LOWER(error_message) LIKE '%delivery unknown%')"
+        )
+        assert params == ("customers",)
+        conn.close.assert_called_once()
+
+    def test_count_delivery_unknown_returns_zero_for_empty_or_missing_table(self) -> None:
+        with patch("drt.state.warehouse_snowflake._table_exists", return_value=False):
+            assert SnowflakeWarehouseDlqBackend(_profile()).count_delivery_unknown("s") == 0
+
+        conn = _mock_conn(fetchone=None)
+        with (
+            patch("drt.state.warehouse_snowflake._table_exists", return_value=True),
+            patch("drt.state.warehouse_snowflake._connect", return_value=conn),
+        ):
+            assert SnowflakeWarehouseDlqBackend(_profile()).count_delivery_unknown("s") == 0
+
+    def test_count_delivery_unknown_closes_connection_on_query_error(self) -> None:
+        conn = _mock_conn()
+        conn.cursor.return_value.execute.side_effect = RuntimeError("query failed")
+        with (
+            patch("drt.state.warehouse_snowflake._table_exists", return_value=True),
+            patch("drt.state.warehouse_snowflake._connect", return_value=conn),
+            pytest.raises(RuntimeError, match="query failed"),
+        ):
+            SnowflakeWarehouseDlqBackend(_profile()).count_delivery_unknown("s")
+        conn.close.assert_called_once()
+
     def test_all_depths_returns_empty_before_any_table_exists(self) -> None:
         with patch("drt.state.warehouse_snowflake._table_exists", return_value=False):
             assert SnowflakeWarehouseDlqBackend(_profile()).all_depths() == {}

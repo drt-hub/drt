@@ -115,6 +115,7 @@ from drt.state.audit_trail import AuditEntry, ComplianceAuditTrail, json_safe_au
 from drt.state.dlq import (
     DeadLetter,
     backfill_dead_letter_id,
+    is_delivery_unknown_message,
     validate_keyless_backfill_identities,
 )
 from drt.state.history import HistoryEntry, HistoryStore
@@ -218,10 +219,51 @@ def _attach_backfill_failure_metadata(exc: BaseException, result: SyncResult) ->
         pass
 
 
+def _attach_sync_failure_metadata(exc: BaseException, result: SyncResult) -> None:
+    """Carry only aggregate progress through a raised sync failure."""
+    metadata: dict[str, Any] = {
+        "rows_extracted": result.rows_extracted,
+        "rows_synced": result.success,
+        "rows_failed": result.failed,
+        "rows_skipped": result.skipped,
+        "delivery_unknown_count": delivery_unknown_count(result, failure=exc),
+    }
+    try:
+        setattr(exc, "_drt_sync_failure", metadata)
+    except Exception:  # noqa: BLE001 — metadata must never replace the original failure
+        pass
+
+
+def sync_failure_metadata(exc: BaseException) -> dict[str, Any] | None:
+    """Return sanitized aggregate progress attached to a raised sync."""
+    metadata = getattr(exc, "_drt_sync_failure", None)
+    return metadata if isinstance(metadata, dict) else None
+
+
 def backfill_failure_metadata(exc: BaseException) -> dict[str, Any] | None:
     """Return sanitized structured metadata attached to a raised backfill."""
     metadata = getattr(exc, "_drt_backfill_failure", None)
     return metadata if isinstance(metadata, dict) else None
+
+
+def delivery_unknown_count(result: SyncResult, *, failure: BaseException | None = None) -> int:
+    """Count rows whose delivery cannot safely be assumed to have failed.
+
+    Per-row errors are authoritative when present.  A destination can instead
+    report one aggregate failure for a whole batch, or raise after the request
+    boundary; in those cases the failed/unaccounted rows are the affected set.
+    This is shared by the CLI-facing failure metadata and MCP presentation so
+    neither surface silently encourages a blind replay.
+    """
+    row_count = sum(is_delivery_unknown_message(error.error_message) for error in result.row_errors)
+    if row_count:
+        return row_count
+    if any(is_delivery_unknown_message(str(error)) for error in result.errors):
+        return max(result.failed, 0)
+    if failure is not None and is_delivery_unknown_message(str(failure)):
+        accounted = result.success + result.failed + result.skipped
+        return max(result.rows_extracted - accounted, 0)
+    return 0
 
 
 def _apply_watermark_lag(value: str, lag: str | int) -> str:
@@ -1295,6 +1337,7 @@ def run_sync(
                 )
             except BaseException as exc:
                 raised = exc
+                _attach_sync_failure_metadata(exc, total_result)
                 if backfill is not None:
                     _attach_backfill_failure_metadata(exc, total_result)
                 run_span.record_exception(exc)

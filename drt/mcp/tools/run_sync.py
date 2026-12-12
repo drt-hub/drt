@@ -17,6 +17,58 @@ from typing import TYPE_CHECKING, Any
 if TYPE_CHECKING:
     from drt.mcp._context import McpContext
 
+from drt.mcp.tools._retry_safety import (
+    error_summary,
+    row_error_to_dict,
+    safe_record,
+)
+
+
+def _error_summary(
+    row_errors: list[Any],
+    sync_error_count: int = 0,
+) -> dict[str, Any]:
+    """Return MCP-safe error counts without carrying exception/row text."""
+    categories: dict[str, int] = {}
+    for error in row_errors:
+        category = row_error_to_dict(error)["category"]
+        categories[category] = categories.get(category, 0) + 1
+    if sync_error_count:
+        categories["sync_error"] = sync_error_count
+    return {
+        "error_count": sum(categories.values()),
+        "error_categories": categories,
+    }
+
+
+def _progress_summary(
+    *,
+    rows_extracted: int,
+    rows_synced: int,
+    rows_failed: int,
+    rows_skipped: int,
+    run_failed: bool,
+) -> dict[str, Any]:
+    """Build status and all progress counts from one set of counters."""
+    status = (
+        "failed"
+        if rows_failed > 0 and rows_synced == 0
+        else "partial"
+        if rows_failed > 0 and rows_synced > 0
+        else "failed"
+        if run_failed
+        else "success"
+    )
+    return {
+        "status": status,
+        "success": rows_synced,
+        "failed": rows_failed,
+        "rows_extracted": rows_extracted,
+        "rows_synced": rows_synced,
+        "rows_failed": rows_failed,
+        "rows_skipped": rows_skipped,
+    }
+
 
 def run_sync(
     ctx: McpContext,
@@ -43,7 +95,7 @@ def run_sync(
     from drt.config.parser import format_validation_error
     from drt.config.parser import project_vars as resolve_project_vars
     from drt.engine.observer import CompositeObserver, DlqObserver, StatePersistingObserver
-    from drt.engine.sync import ensure_sync_hooks_allowed
+    from drt.engine.sync import delivery_unknown_count, ensure_sync_hooks_allowed
     from drt.engine.sync import run_sync as engine_run_sync
     from drt.state.factory import build_state_bundle
 
@@ -223,31 +275,68 @@ def run_sync(
         )
     except Exception as exc:
         from drt.engine.guards import GuardTripped, guards_outcome_of
-        from drt.engine.sync import backfill_failure_metadata
+        from drt.engine.sync import backfill_failure_metadata, sync_failure_metadata
 
-        failure_metadata = backfill_failure_metadata(exc)
-        if not isinstance(exc, GuardTripped) and failure_metadata is None:
+        progress_metadata = sync_failure_metadata(exc)
+        backfill_metadata = backfill_failure_metadata(exc)
+        if (
+            not isinstance(exc, GuardTripped)
+            and progress_metadata is None
+            and backfill_metadata is None
+        ):
             raise
+        progress = progress_metadata or backfill_metadata or {}
+        delivery_unknown = int(progress.get("delivery_unknown_count", 0))
+        rows_failed = int(progress.get("rows_failed", 0))
+        if delivery_unknown:
+            rows_failed = max(rows_failed, delivery_unknown)
+        else:
+            rows_failed = max(rows_failed, 1)
         failure_response: dict[str, Any] = {
             "sync_name": sync_name,
             "dry_run": dry_run,
-            "success": 0,
-            "failed": 1,
-            "errors": [str(exc)],
+            "retry_creates": bool(getattr(sync.destination, "retry_creates", False)),
+            "delivery_unknown_count": delivery_unknown,
         }
+        failure_response.update(
+            _progress_summary(
+                rows_extracted=int(progress.get("rows_extracted", 0)),
+                rows_synced=int(progress.get("rows_synced", 0)),
+                rows_failed=rows_failed,
+                rows_skipped=int(progress.get("rows_skipped", 0)),
+                run_failed=True,
+            )
+        )
+        failure_response.update(error_summary(exc))
         if isinstance(exc, GuardTripped):
             failure_response["guards"] = guards_outcome_of(exc)
-        if failure_metadata is not None:
-            failure_response.update(failure_metadata)
+        if backfill_metadata is not None:
+            failure_response["backfill"] = backfill_metadata["backfill"]
+            failure_response["windows"] = backfill_metadata["windows"]
+            if backfill_metadata.get("sync_run_id") is not None:
+                failure_response["sync_run_id"] = backfill_metadata["sync_run_id"]
         return failure_response
 
+    row_error_details = [row_error_to_dict(error) for error in result.row_errors]
     response: dict[str, Any] = {
         "sync_name": sync_name,
         "dry_run": dry_run,
-        "success": result.success,
-        "failed": result.failed,
-        "errors": result.errors[:10],  # cap at 10 to avoid huge payloads
+        "rows_skipped_no_match": result.skipped_no_match,
+        "row_errors": row_error_details[:100],
+        "row_errors_truncated": len(result.row_errors) > 100,
+        "delivery_unknown_count": delivery_unknown_count(result),
+        "retry_creates": bool(getattr(sync.destination, "retry_creates", False)),
     }
+    response.update(
+        _progress_summary(
+            rows_extracted=result.rows_extracted,
+            rows_synced=result.success,
+            rows_failed=result.failed,
+            rows_skipped=result.skipped,
+            run_failed=False,
+        )
+    )
+    response.update(_error_summary(result.row_errors, sync_error_count=len(result.errors)))
     if result.ddl:
         response["ddl"] = result.ddl
     if sync.sync.ai is not None:
@@ -278,8 +367,13 @@ def run_sync(
     if force_guards:
         response["approved_by"] = approver
     diff_value = getattr(result, "diff", None)
-    if compute_diff and diff_value is not None:
+    if (
+        compute_diff
+        and diff_value is not None
+        and response["error_count"] == 0
+        and result.failed == 0
+    ):
         from drt.cli.output import diff_to_dict
 
-        response["diff"] = diff_to_dict(diff_value)
+        response["diff"] = safe_record(diff_to_dict(diff_value))
     return response
