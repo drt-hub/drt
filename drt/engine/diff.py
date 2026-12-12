@@ -17,8 +17,11 @@ Out of scope (tracked separately):
 from __future__ import annotations
 
 import datetime as dt
+import re
+import struct
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from decimal import Decimal, InvalidOperation
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
 from uuid import UUID
 
@@ -287,67 +290,166 @@ def _changed_fields_for_config(
     return DiffResult.changed_fields(old, new, include_removed=include_removed)
 
 
+def _duckdb_diff_error(column_type: str) -> ValueError:
+    """Return the stable error used when a DuckDB type is not diffable."""
+    return ValueError(f"DuckDB diff not available for column type {column_type}")
+
+
+def _coerce_duckdb_text(value: Any, _column_type: str, _old: Any) -> Any:
+    return value if isinstance(value, str) else str(value)
+
+
+def _coerce_duckdb_integer(value: Any, _column_type: str, _old: Any) -> Any:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    # DuckDB casts numeric values to integral types using half-away-from-zero
+    # rounding, rather than Python's truncating int().
+    return int(Decimal(str(value)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _coerce_duckdb_float(value: Any, column_type: str, _old: Any) -> Any:
+    rounded = float(value)
+    if column_type == "FLOAT" or column_type == "REAL":
+        # The Python DuckDB driver binds FLOAT through a float32 conversion.
+        return struct.unpack("!f", struct.pack("!f", rounded))[0]
+    return rounded
+
+
+def _coerce_duckdb_decimal(value: Any, column_type: str, _old: Any) -> Any:
+    match = re.fullmatch(r"(?:DECIMAL|NUMERIC)\s*\(\s*\d+\s*,\s*(\d+)\s*\)", column_type)
+    if match is None:
+        raise _duckdb_diff_error(column_type)
+    scale = int(match.group(1))
+    quantum = Decimal(1).scaleb(-scale)
+    return Decimal(str(value)).quantize(quantum, rounding=ROUND_HALF_UP)
+
+
+def _coerce_duckdb_boolean(value: Any, _column_type: str, _old: Any) -> Any:
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "t", "1", "yes", "y", "on"}:
+            return True
+        if lowered in {"false", "f", "0", "no", "n", "off"}:
+            return False
+        return value
+    return bool(value)
+
+
+def _coerce_duckdb_date(value: Any, _column_type: str, _old: Any) -> Any:
+    if isinstance(value, dt.datetime):
+        return value.date()
+    if isinstance(value, str):
+        return dt.date.fromisoformat(value)
+    return value
+
+
+def _coerce_duckdb_time(value: Any, _column_type: str, _old: Any) -> Any:
+    if isinstance(value, dt.datetime):
+        return value.time().replace(tzinfo=None)
+    if isinstance(value, dt.time):
+        return value.replace(tzinfo=None)
+    if isinstance(value, str):
+        return dt.time.fromisoformat(value).replace(tzinfo=None)
+    return value
+
+
+def _coerce_duckdb_timestamp(value: Any, column_type: str, old: Any) -> Any:
+    parsed = value
+    if isinstance(parsed, str):
+        parsed = dt.datetime.fromisoformat(parsed.replace("Z", "+00:00"))
+    elif isinstance(parsed, dt.date) and not isinstance(parsed, dt.datetime):
+        parsed = dt.datetime.combine(parsed, dt.time())
+    if not isinstance(parsed, dt.datetime):
+        return value
+
+    with_timezone = column_type in {"TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE"}
+    if with_timezone:
+        if parsed.tzinfo is None:
+            timezone = old.tzinfo if isinstance(old, dt.datetime) else None
+            timezone = timezone or dt.datetime.now().astimezone().tzinfo
+            return parsed.replace(tzinfo=timezone)
+        return parsed
+    if parsed.tzinfo is not None:
+        # This is also what DuckDB does when an aware datetime is bound to a
+        # naive TIMESTAMP: convert it in the local session timezone, then drop
+        # the timezone information.
+        return parsed.astimezone().replace(tzinfo=None)
+    return parsed
+
+
+def _coerce_duckdb_uuid(value: Any, _column_type: str, _old: Any) -> Any:
+    return value if isinstance(value, UUID) else UUID(str(value))
+
+
+def _coerce_duckdb_blob(value: Any, _column_type: str, _old: Any) -> Any:
+    if isinstance(value, str):
+        return value.encode()
+    if isinstance(value, (bytearray, memoryview)):
+        return bytes(value)
+    return value
+
+
+_DUCKDB_DIFF_COERCERS = {
+    "VARCHAR": _coerce_duckdb_text,
+    "CHAR": _coerce_duckdb_text,
+    "BPCHAR": _coerce_duckdb_text,
+    "TEXT": _coerce_duckdb_text,
+    "STRING": _coerce_duckdb_text,
+    "TINYINT": _coerce_duckdb_integer,
+    "SMALLINT": _coerce_duckdb_integer,
+    "INTEGER": _coerce_duckdb_integer,
+    "BIGINT": _coerce_duckdb_integer,
+    "HUGEINT": _coerce_duckdb_integer,
+    "UTINYINT": _coerce_duckdb_integer,
+    "USMALLINT": _coerce_duckdb_integer,
+    "UINTEGER": _coerce_duckdb_integer,
+    "UBIGINT": _coerce_duckdb_integer,
+    "FLOAT": _coerce_duckdb_float,
+    "REAL": _coerce_duckdb_float,
+    "DOUBLE": _coerce_duckdb_float,
+    "DECIMAL": _coerce_duckdb_decimal,
+    "NUMERIC": _coerce_duckdb_decimal,
+    "BOOLEAN": _coerce_duckdb_boolean,
+    "DATE": _coerce_duckdb_date,
+    "TIME": _coerce_duckdb_time,
+    "TIMESTAMP": _coerce_duckdb_timestamp,
+    "TIMESTAMPTZ": _coerce_duckdb_timestamp,
+    "TIMESTAMP WITH TIME ZONE": _coerce_duckdb_timestamp,
+    "UUID": _coerce_duckdb_uuid,
+    "BLOB": _coerce_duckdb_blob,
+}
+
+
+def _duckdb_diff_coercer(column_type: str) -> Callable[[Any, str, Any], Any]:
+    normalized = " ".join(column_type.upper().split())
+    base = normalized.split("(", 1)[0].strip()
+    if base in {"LIST", "STRUCT", "MAP"} or normalized.endswith("[]"):
+        raise _duckdb_diff_error(column_type)
+    try:
+        return _DUCKDB_DIFF_COERCERS[base]
+    except KeyError:
+        raise _duckdb_diff_error(column_type) from None
+
+
+def _validate_duckdb_diff_types(column_types: dict[str, str]) -> None:
+    """Fail closed before comparing any rows when target types are unsupported."""
+    for column_type in column_types.values():
+        if column_type.upper() == "JSON":
+            continue
+        _duckdb_diff_coercer(column_type)
+
+
 def _coerce_duckdb_value(value: Any, column_type: str | None, old: Any = None) -> Any:
     """Coerce a source value to the Python value DuckDB returns for a column."""
-    if value is None or not column_type:
-        return value
-    normalized = column_type.upper()
-    base = normalized.split("(", 1)[0].strip()
+    if not column_type:
+        raise _duckdb_diff_error("unknown")
+    if value is None:
+        _duckdb_diff_coercer(column_type)
+        return None
     try:
-        if base in {"VARCHAR", "CHAR", "BPCHAR", "TEXT", "STRING"}:
-            return value if isinstance(value, str) else str(value)
-        if base in {
-            "TINYINT",
-            "SMALLINT",
-            "INTEGER",
-            "BIGINT",
-            "HUGEINT",
-            "UTINYINT",
-            "USMALLINT",
-            "UINTEGER",
-            "UBIGINT",
-        }:
-            return value if isinstance(value, int) and not isinstance(value, bool) else int(value)
-        if base in {"FLOAT", "REAL", "DOUBLE"}:
-            return value if isinstance(value, float) else float(value)
-        if base in {"DECIMAL", "NUMERIC"}:
-            return value if isinstance(value, Decimal) else Decimal(str(value))
-        if base == "BOOLEAN":
-            if isinstance(value, str):
-                lowered = value.strip().lower()
-                if lowered in {"true", "t", "1"}:
-                    return True
-                if lowered in {"false", "f", "0"}:
-                    return False
-                return value
-            return bool(value)
-        if base == "DATE":
-            if isinstance(value, dt.datetime):
-                return value.date()
-            if isinstance(value, str):
-                return dt.date.fromisoformat(value)
-            return value
-        if base.startswith("TIMESTAMP"):
-            parsed = value
-            if isinstance(parsed, str):
-                parsed = dt.datetime.fromisoformat(parsed.replace("Z", "+00:00"))
-            if not isinstance(parsed, dt.datetime):
-                return value
-            with_timezone = "WITH TIME ZONE" in base or "WITH TIMEZONE" in base
-            if with_timezone:
-                if parsed.tzinfo is None:
-                    timezone = old.tzinfo if isinstance(old, dt.datetime) else None
-                    timezone = timezone or dt.datetime.now().astimezone().tzinfo
-                    return parsed.replace(tzinfo=timezone)
-                return parsed
-            if parsed.tzinfo is not None:
-                return parsed.astimezone().replace(tzinfo=None)
-            return parsed
-        if base == "UUID":
-            return value if isinstance(value, UUID) else UUID(str(value))
-    except (TypeError, ValueError, InvalidOperation):
+        return _duckdb_diff_coercer(column_type)(value, column_type.upper(), old)
+    except (TypeError, ValueError, InvalidOperation, OverflowError):
         return value
-    return value
 
 
 def _full_scan_relation(config: DestinationConfig, table: str) -> str:
@@ -845,6 +947,8 @@ def compute_diff(
     writes_full_row = _writes_full_row(config, sync_options)
     json_columns = set(getattr(dest_rows, "json_columns", set()))
     column_types = dict(getattr(dest_rows, "column_types", {}))
+    if isinstance(config, DuckDBDestinationConfig):
+        _validate_duckdb_diff_types(column_types)
 
     kept_values = 0
     # With fill_empty the writes are order-dependent when a key repeats in the source: the

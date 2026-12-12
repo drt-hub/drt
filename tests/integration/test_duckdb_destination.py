@@ -29,6 +29,7 @@ from drt.destinations.query import (  # noqa: E402
     fetch_rows_by_keys,
     get_table_name,
     is_queryable,
+    validate_read_back_keys,
 )
 from drt.engine.diff import compute_diff  # noqa: E402
 from drt.engine.plan import build_plan  # noqa: E402
@@ -830,6 +831,96 @@ def test_compute_diff_coerces_source_values_to_duckdb_types(tmp_path: Path) -> N
     assert old["event_date"] == dt.date(2026, 1, 2)
     assert old["enabled"] is True
     assert new["amount"] == "12.35"
+
+
+@pytest.mark.parametrize(
+    ("column_type", "value"),
+    [
+        ("BOOLEAN", "true"),
+        ("TINYINT", 8),
+        ("SMALLINT", 800),
+        ("INTEGER", 80000),
+        ("BIGINT", 8000000000),
+        ("HUGEINT", 80000000000000000000),
+        ("UTINYINT", 8),
+        ("USMALLINT", 800),
+        ("UINTEGER", 80000),
+        ("UBIGINT", 8000000000),
+        ("FLOAT", Decimal("1.23456789")),
+        ("DOUBLE", Decimal("1.2345678901234567")),
+        ("DECIMAL(10, 2)", Decimal("12.345")),
+        ("VARCHAR", 123),
+        ("DATE", "2026-01-02"),
+        ("TIME", "03:04:05.123456"),
+        ("TIMESTAMP", "2026-01-02T03:04:05.123456"),
+        ("TIMESTAMP WITH TIME ZONE", "2026-01-02T03:04:05+00:00"),
+        ("UUID", "12345678-1234-5678-1234-567812345678"),
+        ("BLOB", "round-trip"),
+    ],
+)
+def test_compute_diff_duckdb_supported_type_round_trip(
+    tmp_path: Path, column_type: str, value: Any
+) -> None:
+    """A value read back from DuckDB compares equal to the value the writer bound."""
+    path = tmp_path / f"round-trip-{column_type.replace(' ', '-').lower()}.duckdb"
+    _seed(path, f"CREATE TABLE users (id INTEGER PRIMARY KEY, value {column_type})")
+    config = _config(path, table="users", mode="merge", key=["id"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([{"id": 1, "value": value}], config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+
+    assert result.failed == 0
+    diff = compute_diff([{"id": 1, "value": value}], config, _options())
+    assert diff.updated == []
+
+
+def test_compute_diff_duckdb_decimal_rounding_matches_writer(tmp_path: Path) -> None:
+    path = tmp_path / "decimal-rounding-diff.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, value DECIMAL(10, 2))")
+    config = _config(path, table="users", mode="merge", key=["id"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([{"id": 1, "value": Decimal("12.345")}], config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+
+    assert result.failed == 0
+    # Both source values round to the stored 12.35, while 12.344 rounds to 12.34.
+    assert compute_diff([{"id": 1, "value": Decimal("12.346")}], config, _options()).updated == []
+    assert (
+        len(compute_diff([{"id": 1, "value": Decimal("12.344")}], config, _options()).updated) == 1
+    )
+
+
+@pytest.mark.parametrize(
+    ("column_type", "value"),
+    [("INTEGER[]", [1]), ("STRUCT(a INTEGER)", {"a": 1})],
+)
+def test_compute_diff_duckdb_nested_type_fails_closed(
+    tmp_path: Path, column_type: str, value: Any
+) -> None:
+    path = tmp_path / "unsupported-diff.duckdb"
+    _seed(path, f"CREATE TABLE users (id INTEGER PRIMARY KEY, value {column_type})")
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    with pytest.raises(ValueError, match=r"DuckDB diff not available for column type"):
+        compute_diff([{"id": 1, "value": value}], config, _options())
+
+
+def test_compute_diff_refuses_keyed_read_back_from_duckdb_view(tmp_path: Path) -> None:
+    path = tmp_path / "view-diff.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users_base (id INTEGER, name VARCHAR); "
+        "INSERT INTO users_base VALUES (1, 'Ada'); "
+        "CREATE VIEW users AS SELECT * FROM users_base",
+    )
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    with pytest.raises(ValueError, match=r"target 'users' is a view.*merge cannot target a view"):
+        validate_read_back_keys(config, ["id"])
 
 
 def test_compute_diff_requires_matching_merge_constraint(tmp_path: Path) -> None:

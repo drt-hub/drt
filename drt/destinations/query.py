@@ -83,6 +83,20 @@ def validate_read_back_keys(config: DestinationConfig, key_cols: list[str]) -> l
 
     conn = DuckDBDestination._connect_read_only(config)
     try:
+        schema, table = _table_parts(config.table)
+        view_result = conn.execute(
+            """SELECT schema_name, view_name
+            FROM duckdb_views()
+            WHERE NOT internal
+              AND lower(schema_name) = lower(?) AND lower(view_name) = lower(?)""",
+            [schema, table],
+        )
+        if view_result.fetchall():
+            raise ValueError(
+                f"DuckDB destination target {config.table!r} is a view; keyed read-back "
+                "diff is not available because views cannot carry PRIMARY KEY or UNIQUE "
+                "constraints and merge cannot target a view."
+            )
         result = conn.execute(f"SELECT * FROM {get_table_name(config)} LIMIT 0")
         description = result.description
         columns = [str(item[0]) for item in description]
@@ -115,7 +129,6 @@ def validate_read_back_keys(config: DestinationConfig, key_cols: list[str]) -> l
                     f"logical column {actual!r}."
                 )
             resolved.append(actual)
-        schema, table = _table_parts(config.table)
         table_result = conn.execute(
             """SELECT schema_name, table_name
             FROM duckdb_tables()
