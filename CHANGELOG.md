@@ -68,6 +68,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Tests run in parallel with `pytest-xdist`** (dev extra; `make test` and the CI test job use `-n auto`). Measured on a 10-core machine: the unit suite 100s to 41s and the integration suite 146s to 67s with identical test counts. Use `pytest -p no:xdist` or `-n 0` to run serially when debugging.
+- **ClickHouse managed-table schema policy narrowed** (PR #1396 follow-up): ClickHouse managed
+  destination tables now support only `on_schema_change: fail` and `append_new_columns`.
+  `on_schema_change: ignore` is rejected during configuration validation with an actionable
+  message. The ClickHouse destination no longer filters columns or carries empty-row alignment
+  state; PostgreSQL and MySQL retain their existing `ignore` behavior.
+- **ClickHouse managed destination tables** ([#760](https://github.com/drt-hub/drt/issues/760), [ADR 0016](docs/adr/0016-managed-destination-tables.md)): `manage_table: true` can create a missing target as `ReplacingMergeTree` ordered by `upsert_key`, or as `MergeTree ORDER BY tuple()` without one. `on_schema_change` supports `fail` and nullable `ADD COLUMN IF NOT EXISTS` via `append_new_columns`; `ignore` is rejected for ClickHouse managed tables. Columns are never dropped or retyped. CREATE/ALTER DDL is previewed by `drt plan` and `--dry-run` for append/upsert-family syncs. Managed `mirror` and `replace` configurations are rejected at validation; existing versioned tables must use `ReplacingMergeTree` with the configured version column, and sparse-row protection also covers batches that add columns. ClickHouse's merge-time deduplication, retry tokens, and backfill exclusion are unchanged.
 - **MySQL source hooks: the server-side `MAX_EXECUTION_TIME` backstop now fires after the hook watchdog** (follow-up to ADR 0022 PR 2): both used the statement timeout, so when the server ended a `SELECT` (for example `SLEEP`) first it returned quietly and the hook was reported as succeeded. The server-side cap is now the timeout plus a 2 second grace.
 
 - **SQL Server destination** ([ADR 0027](docs/adr/0027-sql-server-destination.md)): adds a
