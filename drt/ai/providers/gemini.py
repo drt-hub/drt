@@ -1,0 +1,483 @@
+"""Plain-HTTP Google Gemini GenerateContent adapter.
+
+This module intentionally uses no Google SDK.  The REST contract was checked
+against the official documentation on 2026-12-12:
+
+* the GenerateContent reference names ``responseJsonSchema`` and says,
+  ``Use responseJsonSchema rather than this field``;
+* the structured-output guide lists the constraints that are ignored by
+  constrained decoding; and
+* the troubleshooting guide documents ``429 RESOURCE_EXHAUSTED`` as a
+  backoff case.
+
+The older/client spelling ``responseSchema`` is not treated as interchangeable
+because that equivalence is unverified.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+from dataclasses import dataclass, field
+from typing import Any, Literal
+
+import httpx
+from jsonschema import Draft202012Validator
+
+from drt.ai.contract import (
+    AiClient,
+    AiErrorKind,
+    AiOutcome,
+    AiProviderError,
+    AiRequest,
+    AiUsage,
+)
+from drt.config.ai import AiConfig
+from drt.destinations.retry import parse_retry_after
+
+_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+_REFUSAL_REASONS = frozenset(
+    {
+        "SAFETY",
+        "BLOCKLIST",
+        "PROHIBITED_CONTENT",
+        "SPII",
+        "RECITATION",
+        "LANGUAGE",
+        "IMAGE_SAFETY",
+        "IMAGE_PROHIBITED_CONTENT",
+        "IMAGE_RECITATION",
+        "IMAGE_OTHER",
+        "CONTENT_BLOCKED",
+        "ESCALATION",
+        "PUP_LIMITED_DISABLED",
+    }
+)
+_INVALID_REASONS = frozenset({"MAX_TOKENS", "CONTINUATION", "MALFORMED_RESPONSE"})
+_UNENFORCED_SCHEMA_KEYS = frozenset(
+    {
+        "minLength",
+        "maxLength",
+        "minProperties",
+        "maxProperties",
+        "uniqueItems",
+        "contains",
+        "minContains",
+        "maxContains",
+        "default",
+        "min_length",
+        "max_length",
+        "min_properties",
+        "max_properties",
+        "unique_items",
+        "min_contains",
+        "max_contains",
+    }
+)
+_FATAL_429_MARKERS = (
+    "billing",
+    "prepay",
+    "prepaid",
+    "credit balance",
+    "spend cap",
+    "payment required",
+    "daily quota",
+    "quota exhausted",
+    "quota exceeded",
+    "exceeded your current quota",
+    "check your plan",
+    "depleted",
+    "insufficient quota",
+)
+_RATE_LIMIT_MARKERS = (
+    "rate limit",
+    "too many requests",
+    "per minute",
+    "per second",
+    "requests per",
+    "tokens per",
+    "rpm",
+    "tpm",
+)
+
+
+def _scrub_error_text(text: str, key: str | None = None) -> str:
+    """Scrub a key even if a future httpx/provider error includes request text."""
+    if key:
+        text = text.replace(key, "« redacted »")
+    return text.replace("x-goog-api-key", "x-goog-api-key: « redacted »")
+
+
+def _validate_schema(schema: dict[str, Any]) -> None:
+    """Reject schema constraints Gemini's structured output cannot enforce."""
+    try:
+        Draft202012Validator.check_schema(schema)
+    except Exception:
+        raise ValueError("sync.ai.output_schema must be a valid JSON Schema.") from None
+
+    rejected: list[str] = []
+
+    def visit(value: Any) -> None:
+        if isinstance(value, dict):
+            rejected.extend(key for key in value if key in _UNENFORCED_SCHEMA_KEYS)
+            for child in value.values():
+                visit(child)
+        elif isinstance(value, list):
+            for child in value:
+                visit(child)
+
+    visit(schema)
+    if rejected:
+        names = ", ".join(sorted(set(rejected)))
+        raise ValueError(
+            "sync.ai.output_schema uses Gemini-unsupported or unenforced "
+            f"keyword(s): {names}. Remove them or enforce them after generation."
+        )
+
+
+class _GeminiHttpError(AiProviderError):
+    """Safe provider error carrying classification for token-count retries."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        kind: AiErrorKind,
+        status_code: int | None,
+        retry_after_seconds: float | None,
+    ) -> None:
+        super().__init__(
+            message,
+            request_sent=True,
+            status_code=status_code,
+            retry_after_seconds=retry_after_seconds,
+        )
+        self.kind = kind
+
+
+def _error_body(response: httpx.Response) -> dict[str, Any]:
+    try:
+        body = response.json()
+    except (ValueError, json.JSONDecodeError):
+        return {}
+    return body if isinstance(body, dict) else {}
+
+
+def _error_message(body: dict[str, Any]) -> str:
+    error = body.get("error")
+    message = error.get("message") if isinstance(error, dict) else None
+    return message.lower() if isinstance(message, str) else ""
+
+
+def _is_rate_limit_429(body: dict[str, Any]) -> bool:
+    error = body.get("error")
+    if not isinstance(error, dict):
+        return False
+    code = error.get("code")
+    status = error.get("status")
+    code_text = code.upper() if isinstance(code, str) else ""
+    status_text = status.upper() if isinstance(status, str) else ""
+    message = _error_message(body)
+    if code_text in {"RATE_LIMIT_EXCEEDED", "TOO_MANY_REQUESTS"}:
+        return True
+    if code_text in {"QUOTA_EXCEEDED", "PAYMENT_REQUIRED"}:
+        return False
+    if status_text == "RESOURCE_EXHAUSTED":
+        # The troubleshooting guide names 429 RESOURCE_EXHAUSTED as a retry
+        # case. Explicit billing/daily/prepay exhaustion is not that case.
+        if any(marker in message for marker in _FATAL_429_MARKERS):
+            return False
+        return (
+            not message
+            or message == "resource has been exhausted (e.g. check quota)."
+            or any(marker in message for marker in _RATE_LIMIT_MARKERS)
+        )
+    return False
+
+
+def _is_fatal_429(body: dict[str, Any]) -> bool:
+    error = body.get("error")
+    if not isinstance(error, dict):
+        return False
+    code = error.get("code")
+    status = error.get("status")
+    code_text = code.upper() if isinstance(code, str) else ""
+    status_text = status.upper() if isinstance(status, str) else ""
+    message = _error_message(body)
+    return (
+        code_text in {"QUOTA_EXCEEDED", "PAYMENT_REQUIRED"}
+        or status_text == "PAYMENT_REQUIRED"
+        or any(marker in message for marker in _FATAL_429_MARKERS)
+    )
+
+
+def _retry_after(response: httpx.Response) -> float | None:
+    return parse_retry_after(response.headers.get("retry-after"))
+
+
+def _pre_send_transport_failure(error: BaseException) -> bool:
+    return isinstance(error, (httpx.ConnectError, httpx.ConnectTimeout, httpx.PoolTimeout))
+
+
+def _usage(response_body: dict[str, Any]) -> tuple[AiUsage, dict[str, Any]]:
+    raw = response_body.get("usageMetadata")
+    metadata = raw if isinstance(raw, dict) else {}
+
+    def nonnegative_int(name: str) -> int:
+        value = metadata.get(name, 0)
+        return value if isinstance(value, int) and value >= 0 else 0
+
+    return (
+        AiUsage(
+            input_tokens=nonnegative_int("promptTokenCount"),
+            output_tokens=nonnegative_int("candidatesTokenCount"),
+        ),
+        {"thoughtsTokenCount": nonnegative_int("thoughtsTokenCount")}
+        if "thoughtsTokenCount" in metadata
+        else {},
+    )
+
+
+def _text_from_candidate(candidate: dict[str, Any]) -> str | None:
+    content = candidate.get("content")
+    parts = content.get("parts") if isinstance(content, dict) else None
+    if not isinstance(parts, list):
+        return None
+    for part in parts:
+        if isinstance(part, dict):
+            text = part.get("text")
+            if isinstance(text, str):
+                return text
+    return None
+
+
+@dataclass
+class GeminiAdapter(AiClient):
+    """Gemini GenerateContent adapter using one httpx request per operation."""
+
+    transport: httpx.BaseTransport | None = None
+    timeout: float = 60.0
+    base_url: str = _BASE_URL
+    usage_metadata: dict[str, Any] = field(default_factory=dict, init=False)
+
+    def render_request(self, config: AiConfig, prompt: str) -> AiRequest:
+        _validate_schema(config.output_schema)
+        return AiRequest(
+            model=config.model,
+            prompt=prompt,
+            output_schema=self.output_schema(config),
+            max_output_tokens=config.max_output_tokens,
+            api_key_env=config.auth.api_key_env,
+        )
+
+    def output_schema(self, config: AiConfig) -> dict[str, Any]:
+        _validate_schema(config.output_schema)
+        return config.output_schema
+
+    @staticmethod
+    def _generation_payload(request: AiRequest) -> dict[str, Any]:
+        return {
+            "contents": [{"role": "user", "parts": [{"text": request.prompt}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                # The current REST reference explicitly prefers this field.
+                "responseJsonSchema": request.output_schema,
+                "maxOutputTokens": request.max_output_tokens,
+            },
+        }
+
+    def _key(self, request: AiRequest) -> str:
+        key = os.environ.get(request.api_key_env)
+        if not key:
+            raise RuntimeError(
+                f"AI provider 'gemini' could not find the API key in {request.api_key_env}; "
+                "set that environment variable."
+            )
+        return key
+
+    def _post(
+        self,
+        request: AiRequest,
+        operation: Literal["countTokens", "generateContent"],
+        body: dict[str, Any],
+    ) -> httpx.Response:
+        key = self._key(request)
+        url = f"{self.base_url}/models/{request.model}:{operation}"
+        try:
+            with httpx.Client(transport=self.transport, timeout=self.timeout) as client:
+                return client.post(
+                    url,
+                    headers={"x-goog-api-key": key, "content-type": "application/json"},
+                    json=body,
+                )
+        except httpx.HTTPError as exc:
+            sent = not _pre_send_transport_failure(exc)
+            category: AiErrorKind = "delivery_unknown" if sent else "retryable"
+            raise AiProviderError(
+                _scrub_error_text(
+                    f"Gemini {operation} transport failure; request outcome is {category}.", key
+                ),
+                request_sent=sent,
+            ) from None
+        except Exception:
+            raise AiProviderError(
+                "Gemini request failed without a safe provider response.", request_sent=True
+            ) from None
+
+    def _response_error(self, response: httpx.Response) -> AiOutcome | None:
+        if response.is_success:
+            return None
+        status = response.status_code
+        body = _error_body(response)
+        retry_after = _retry_after(response)
+        if status == 429 and _is_rate_limit_429(body):
+            return AiOutcome(
+                "retryable", error_category="rate_limit", retry_after_seconds=retry_after
+            )
+        if status == 429 and not _is_fatal_429(body):
+            return AiOutcome(
+                "delivery_unknown",
+                error_category="unrecognized_rate_limit",
+                retry_after_seconds=retry_after,
+            )
+        if status >= 500:
+            return AiOutcome("delivery_unknown", error_category="server_error")
+        raise _GeminiHttpError(
+            "Gemini request was rejected; check model, credentials, quota, and "
+            "request configuration.",
+            kind="fatal",
+            status_code=status,
+            retry_after_seconds=retry_after,
+        )
+
+    def estimate_tokens(self, request: AiRequest) -> int:
+        body = {"generateContentRequest": self._generation_payload(request)}
+        try:
+            response = self._post(request, "countTokens", body)
+            outcome = self._response_error(response)
+            if outcome is not None:
+                if outcome.kind == "retryable":
+                    kind: AiErrorKind = "retryable"
+                elif outcome.kind == "delivery_unknown":
+                    kind = "delivery_unknown"
+                else:
+                    kind = "fatal"
+                raise _GeminiHttpError(
+                    "Gemini token counting did not return a safe estimate.",
+                    kind=kind,
+                    status_code=response.status_code,
+                    retry_after_seconds=outcome.retry_after_seconds,
+                )
+            result = response.json()
+        except (AiProviderError, RuntimeError):
+            raise
+        except (ValueError, json.JSONDecodeError):
+            raise RuntimeError(
+                "Gemini input token counting returned no safe token estimate; "
+                "refusing to spend model tokens."
+            ) from None
+        except Exception:
+            raise RuntimeError(
+                "Gemini input token counting failed; refusing to spend model tokens."
+            ) from None
+        count = result.get("totalTokens") if isinstance(result, dict) else None
+        if not isinstance(count, int) or count < 0:
+            raise RuntimeError(
+                "Gemini input token counting returned no safe token estimate; "
+                "refusing to spend model tokens."
+            )
+        return count
+
+    def classify_error(self, error: BaseException, *, request_sent: bool) -> AiErrorKind:
+        if isinstance(error, _GeminiHttpError):
+            return error.kind
+        if not request_sent:
+            return "retryable"
+        status = getattr(error, "status_code", None)
+        if status == 429:
+            return "delivery_unknown"
+        if isinstance(status, int) and 400 <= status < 500:
+            return "fatal"
+        return "delivery_unknown"
+
+    def report_usage(self, usage: AiUsage) -> None:
+        del usage
+
+    def generate(self, request: AiRequest) -> AiOutcome:
+        try:
+            response = self._post(request, "generateContent", self._generation_payload(request))
+            http_outcome = self._response_error(response)
+            if http_outcome is not None:
+                return http_outcome
+            response_body = response.json()
+        except AiProviderError as exc:
+            kind = self.classify_error(exc, request_sent=exc.request_sent)
+            if kind == "fatal":
+                raise
+            return AiOutcome(
+                kind,
+                error_category=kind,
+                retry_after_seconds=exc.retry_after_seconds,
+            )
+        except (RuntimeError, ImportError):
+            raise
+        except (ValueError, json.JSONDecodeError):
+            return AiOutcome("invalid_output", error_category="malformed_response")
+
+        usage, metadata = _usage(response_body if isinstance(response_body, dict) else {})
+        self.usage_metadata = metadata
+        if not isinstance(response_body, dict):
+            return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
+
+        prompt_feedback = response_body.get("promptFeedback")
+        block_reason = (
+            prompt_feedback.get("blockReason") if isinstance(prompt_feedback, dict) else None
+        )
+        if isinstance(block_reason, str) and block_reason not in {"", "BLOCK_REASON_UNSPECIFIED"}:
+            return AiOutcome(
+                "refusal", usage=usage, stop_reason=block_reason, error_category="refusal"
+            )
+
+        candidates = response_body.get("candidates")
+        if (
+            not isinstance(candidates, list)
+            or not candidates
+            or not isinstance(candidates[0], dict)
+        ):
+            return AiOutcome("invalid_output", usage=usage, error_category="missing_content")
+        candidate = candidates[0]
+        finish_reason = candidate.get("finishReason")
+        if finish_reason in _REFUSAL_REASONS:
+            return AiOutcome(
+                "refusal", usage=usage, stop_reason=finish_reason, error_category="refusal"
+            )
+        if finish_reason in _INVALID_REASONS or finish_reason != "STOP":
+            return AiOutcome(
+                "invalid_output",
+                usage=usage,
+                stop_reason=finish_reason if isinstance(finish_reason, str) else None,
+                error_category="invalid_output",
+            )
+        text = _text_from_candidate(candidate)
+        if text is None:
+            return AiOutcome("invalid_output", usage=usage, error_category="missing_content")
+        try:
+            output = json.loads(text)
+        except (TypeError, ValueError, json.JSONDecodeError):
+            return AiOutcome("invalid_output", usage=usage, error_category="malformed_json")
+        if not isinstance(output, dict) or not Draft202012Validator(request.output_schema).is_valid(
+            output
+        ):
+            return AiOutcome("invalid_output", usage=usage, error_category="schema_failure")
+        return AiOutcome("success", output=output, usage=usage, stop_reason="STOP")
+
+    def ensure_available(self, config: AiConfig) -> None:
+        _validate_schema(config.output_schema)
+        request = AiRequest(
+            model=config.model,
+            prompt="",
+            output_schema=config.output_schema,
+            max_output_tokens=config.max_output_tokens,
+            api_key_env=config.auth.api_key_env,
+        )
+        self._key(request)

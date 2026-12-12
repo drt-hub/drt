@@ -1,7 +1,7 @@
 # AI enrichment step (`sync.ai`)
 
 Status: **executes for `drt run`**. A realtime run renders the post-mask
-prompt, calls the configured Anthropic model per row, and merges the structured
+prompt, calls the configured Anthropic or Google Gemini model per row, and merges the structured
 result under `row.ai`. `drt plan`/`drt apply`, MCP execution, `drt serve`,
 `drt retry`, `drt test`/`drt build`, and library/orchestrator execution remain
 fail-closed; they never call the model. `skip_unchanged` is reserved for PR 2b
@@ -53,7 +53,7 @@ added by a lookup. The prompt uses the project's strict sandboxed Jinja
 renderer and only receives `row`.
 
 `drt run --dry-run` renders one prompt for each eligible row and reports the
-prompt count and Anthropic `count_tokens` estimate without a generation call.
+prompt count and provider-native token estimate without a generation call.
 `max_rows` and `max_input_tokens` are checked before any model spend. Prompt
 previews are omitted unless `--verbose` is requested, and are bounded and
 redacted. `--dry-run --diff` may still show deterministic source changes, but
@@ -91,3 +91,74 @@ for them to exit before returning the fatal error. Calls already sent may still
 be billed by the provider.
 
 The adapter follows Anthropic's [structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs), [token counting](https://platform.claude.com/docs/en/api/beta/messages/count_tokens), [prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching), and [stop-reason](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons) documentation. The SDK's [retry configuration](https://platform.claude.com/docs/en/cli-sdks-libraries/sdks/python) is set to `max_retries=0`.
+
+## Google Gemini provider
+
+Set `provider: gemini` to use the Gemini Developer API through the native
+`generateContent` REST method. `model` remains required and has no default.
+Gemini uses the `x-goog-api-key` header; the key is read from
+`auth.api_key_env`, which defaults to `GEMINI_API_KEY`, and is never placed in
+the URL or operational output.
+
+```yaml
+sync:
+  ai:
+    provider: gemini
+    mode: realtime
+    model: gemini-2.5-flash
+    prompt: 'Classify this customer: {{ row | tojson_safe }}'
+    output_schema:
+      type: object
+      properties:
+        segment: {type: string}
+      required: [segment]
+    auth:
+      api_key_env: GEMINI_API_KEY
+```
+
+The current Gemini REST reference uses the `responseJsonSchema` generation
+field and says: “Use `responseJsonSchema` rather than this field.” The older or
+client spelling `responseSchema` is **unverified** as interchangeable and is
+not sent by drt. The request also sets `responseMimeType: application/json`.
+Gemini supports only a subset of JSON Schema. Before any generation spend, drt
+rejects the documented unenforced constraints `minLength`, `maxLength`,
+`minProperties`, `maxProperties`, `uniqueItems`, `contains`, `minContains`,
+and `maxContains`, plus the documented ignored `default` annotation, including
+the snake_case variants where applicable. The complete authored schema is
+still validated against JSON Schema after a response is received.
+
+`countTokens` receives the full GenerateContent request shape before the first
+generation call. If Gemini cannot return a non-negative input count, the
+`max_input_tokens` guard fails closed; drt does not invent a local tokenizer
+bound or an undocumented schema/framing margin. Successful usage maps
+`promptTokenCount` and `candidatesTokenCount` to the provider-neutral usage
+fields. `thoughtsTokenCount` is retained only as provider metadata and is not
+added to output tokens.
+
+Gemini prompt or candidate policy blocks such as `SAFETY`, `BLOCKLIST`,
+`PROHIBITED_CONTENT`, and `SPII` are refusals. `MAX_TOKENS` and `CONTINUATION`
+are invalid output; only `STOP` with valid JSON that passes the full schema is
+success. Unknown finish reasons, malformed JSON, missing content, and schema
+failures are invalid output. A documented rate-limit 429 is retryable with a
+valid `Retry-After` honored when present; quota or billing exhaustion is fatal,
+an unrecognized 429 is delivery-unknown, and 5xx responses, timeouts, and
+resets after send remain delivery-unknown. Client-level retries are disabled;
+the shared bounded engine policy owns retry attempts.
+
+### Gemini data handling and verification status
+
+Google documents that free-tier content is used to improve products and
+paid-tier content is not. Retention details beyond that pricing statement and
+a generation idempotency key are **unverified**. These are provider terms, not
+claims made by drt; review Google's current [pricing/data handling
+documentation](https://ai.google.dev/gemini-api/docs/pricing) for the account
+tier being used.
+
+The REST field spelling, supported schema subset, usage fields, token-counting
+request, and 429 guidance above were checked against Google's current
+[structured output](https://ai.google.dev/gemini-api/docs/structured-output),
+[GenerateContent reference](https://ai.google.dev/api/generate-content),
+[token guide](https://ai.google.dev/gemini-api/docs/tokens), and
+[troubleshooting](https://ai.google.dev/gemini-api/docs/troubleshooting)
+pages. Live model compatibility and billing/account behavior are not claimed
+by the fake-client test suite.

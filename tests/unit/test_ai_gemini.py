@@ -1,0 +1,396 @@
+"""Contract tests for the plain-HTTP Gemini adapter."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import httpx
+import pytest
+
+from drt.ai import GeminiAdapter, get_ai_client
+from drt.ai.contract import AiProviderError, AiRequest, AiUsage
+from drt.config.ai import AiConfig
+
+
+def _config(**overrides: Any) -> AiConfig:
+    value: dict[str, Any] = {
+        "provider": "gemini",
+        "mode": "realtime",
+        "model": "gemini-test",
+        "prompt": "Classify {{ row.name }}",
+        "output_schema": {
+            "type": "object",
+            "properties": {"label": {"type": "string"}},
+            "required": ["label"],
+        },
+    }
+    value.update(overrides)
+    return AiConfig.model_validate(value)
+
+
+def _request(config: AiConfig | None = None) -> AiRequest:
+    config = config or _config()
+    return GeminiAdapter().render_request(config, "Classify Ada")
+
+
+def _response(payload: dict[str, Any], status_code: int = 200, **headers: str) -> httpx.Response:
+    return httpx.Response(status_code, json=payload, headers=headers)
+
+
+@pytest.fixture(autouse=True)
+def _gemini_test_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "test-gemini-key")
+
+
+def test_gemini_config_uses_provider_default_and_preserves_explicit_key_env() -> None:
+    assert _config().auth.api_key_env == "GEMINI_API_KEY"
+    assert _config(auth={"api_key_env": "CUSTOM_GEMINI_KEY"}).auth.api_key_env == (
+        "CUSTOM_GEMINI_KEY"
+    )
+
+
+def test_gemini_dispatches_without_a_vendor_sdk() -> None:
+    assert isinstance(get_ai_client(_config()), GeminiAdapter)
+
+
+def test_gemini_request_uses_header_and_full_count_request(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-secret")
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if request.url.path.endswith(":countTokens"):
+            return _response({"totalTokens": 17})
+        return _response(
+            {
+                "candidates": [
+                    {
+                        "finishReason": "STOP",
+                        "content": {"parts": [{"text": '{"label":"ok"}'}]},
+                    }
+                ],
+                "usageMetadata": {
+                    "promptTokenCount": 11,
+                    "candidatesTokenCount": 4,
+                    "thoughtsTokenCount": 9,
+                },
+            }
+        )
+
+    adapter = GeminiAdapter(transport=httpx.MockTransport(handler))
+    request = _request()
+    assert adapter.estimate_tokens(request) == 17
+    outcome = adapter.generate(request)
+    assert outcome.kind == "success"
+    assert outcome.output == {"label": "ok"}
+    assert outcome.usage is not None
+    assert outcome.usage.input_tokens == 11
+    assert outcome.usage.output_tokens == 4
+    assert adapter.usage_metadata == {"thoughtsTokenCount": 9}
+    assert len(seen) == 2
+    assert all(item.headers["x-goog-api-key"] == "gemini-secret" for item in seen)
+    assert all("gemini-secret" not in str(item.url) for item in seen)
+    count_body = seen[0].read().decode()
+    assert '"generateContentRequest"' in count_body
+    assert '"responseJsonSchema"' in count_body
+    assert "responseSchema" not in count_body
+
+
+@pytest.mark.parametrize(
+    "keyword",
+    [
+        "minLength",
+        "maxLength",
+        "minProperties",
+        "maxProperties",
+        "uniqueItems",
+        "contains",
+        "minContains",
+        "maxContains",
+        "min_length",
+        "max_length",
+        "min_properties",
+        "max_properties",
+        "unique_items",
+        "min_contains",
+        "max_contains",
+        "default",
+    ],
+)
+def test_gemini_rejects_ignored_schema_keywords_before_spend(keyword: str) -> None:
+    schema = {"type": "object", "properties": {"value": {"type": "string", keyword: 1}}}
+    with pytest.raises(ValueError, match=keyword):
+        GeminiAdapter().render_request(_config(output_schema=schema), "prompt")
+
+
+@pytest.mark.parametrize("finish_reason", ["SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"])
+def test_gemini_policy_finish_reasons_are_refusals(finish_reason: str) -> None:
+    adapter = GeminiAdapter(
+        transport=httpx.MockTransport(
+            lambda request: _response(
+                {
+                    "candidates": [{"finishReason": finish_reason}],
+                }
+            )
+        )
+    )
+    outcome = adapter.generate(_request())
+    assert outcome.kind == "refusal"
+    assert outcome.stop_reason == finish_reason
+
+
+def test_gemini_prompt_block_is_refusal() -> None:
+    adapter = GeminiAdapter(
+        transport=httpx.MockTransport(
+            lambda request: _response({"promptFeedback": {"blockReason": "SAFETY"}})
+        )
+    )
+    assert adapter.generate(_request()).kind == "refusal"
+
+
+@pytest.mark.parametrize(
+    "finish_reason", ["MAX_TOKENS", "CONTINUATION", "MALFORMED_RESPONSE", "OTHER"]
+)
+def test_gemini_incomplete_or_unknown_finish_reasons_are_invalid(finish_reason: str) -> None:
+    adapter = GeminiAdapter(
+        transport=httpx.MockTransport(
+            lambda request: _response(
+                {
+                    "candidates": [
+                        {
+                            "finishReason": finish_reason,
+                            "content": {"parts": [{"text": '{"label":"ok"}'}]},
+                        }
+                    ]
+                }
+            )
+        )
+    )
+    outcome = adapter.generate(_request())
+    assert outcome.kind == "invalid_output"
+    assert outcome.stop_reason == finish_reason
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {},
+        {"candidates": [{"finishReason": "STOP"}]},
+        {"candidates": [{"finishReason": "STOP", "content": {"parts": [{"text": "no"}]}}]},
+        {
+            "candidates": [
+                {"finishReason": "STOP", "content": {"parts": [{"text": '{"label": 3}'}]}}
+            ]
+        },
+    ],
+)
+def test_gemini_missing_malformed_and_schema_invalid_output_is_not_success(
+    payload: dict[str, Any],
+) -> None:
+    adapter = GeminiAdapter(transport=httpx.MockTransport(lambda request: _response(payload)))
+    assert adapter.generate(_request()).kind == "invalid_output"
+
+
+@pytest.mark.parametrize(
+    ("payload", "expected"),
+    [
+        (
+            {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "rate limit"}},
+            "retryable",
+        ),
+        (
+            {"error": {"code": "rate_limit_exceeded", "message": "slow down"}},
+            "retryable",
+        ),
+        (
+            {
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": (
+                        "You exceeded your current quota; check your plan and billing details."
+                    ),
+                }
+            },
+            "fatal",
+        ),
+        (
+            {
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": "Quota exceeded for this model.",
+                }
+            },
+            "fatal",
+        ),
+        ({"message": "429"}, "delivery_unknown"),
+    ],
+)
+def test_gemini_429_body_classification(
+    monkeypatch: pytest.MonkeyPatch,
+    payload: dict[str, Any],
+    expected: str,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "key")
+    adapter = GeminiAdapter(
+        transport=httpx.MockTransport(
+            lambda request: _response(payload, 429, **{"Retry-After": "7"})
+        )
+    )
+    if expected == "fatal":
+        with pytest.raises(AiProviderError):
+            adapter.generate(_request())
+    else:
+        outcome = adapter.generate(_request())
+        assert outcome.kind == expected
+        assert outcome.retry_after_seconds == 7
+
+
+@pytest.mark.parametrize("status_code", [400, 401, 403, 404, 402])
+def test_gemini_client_and_billing_errors_are_fatal(status_code: int) -> None:
+    adapter = GeminiAdapter(
+        transport=httpx.MockTransport(lambda request: _response({}, status_code))
+    )
+    with pytest.raises(AiProviderError):
+        adapter.generate(_request())
+
+
+def test_gemini_5xx_is_delivery_unknown() -> None:
+    adapter = GeminiAdapter(transport=httpx.MockTransport(lambda request: _response({}, 503)))
+    outcome = adapter.generate(_request())
+    assert outcome.kind == "delivery_unknown"
+
+
+def test_gemini_count_failure_fails_closed_and_does_not_generate(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "key")
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return _response({"notTotalTokens": 12})
+
+    with pytest.raises(RuntimeError, match="refusing to spend"):
+        GeminiAdapter(transport=httpx.MockTransport(handler)).estimate_tokens(_request())
+    assert calls == 1
+
+
+def test_gemini_count_malformed_json_fails_closed() -> None:
+    transport = httpx.MockTransport(
+        lambda request: httpx.Response(200, content=b"not-json", request=request)
+    )
+    with pytest.raises(RuntimeError, match="refusing to spend"):
+        GeminiAdapter(transport=transport).estimate_tokens(_request())
+
+
+def test_gemini_count_rate_limit_is_classifiable_for_engine_retry() -> None:
+    adapter = GeminiAdapter(
+        transport=httpx.MockTransport(
+            lambda request: _response(
+                {"error": {"code": "TOO_MANY_REQUESTS", "message": "slow down"}}, 429
+            )
+        )
+    )
+    with pytest.raises(AiProviderError) as error:
+        adapter.estimate_tokens(_request())
+    assert adapter.classify_error(error.value, request_sent=True) == "retryable"
+
+
+def test_gemini_transport_boundaries_classify_pre_send_and_response_lost() -> None:
+    pre_send = GeminiAdapter(
+        transport=httpx.MockTransport(
+            lambda request: (_ for _ in ()).throw(httpx.ConnectError("key should not leak"))
+        )
+    )
+    pre_outcome = pre_send.generate(_request())
+    assert pre_outcome.kind == "retryable"
+    assert pre_send.classify_error(httpx.ConnectError("safe"), request_sent=False) == "retryable"
+
+    response_lost = GeminiAdapter(
+        transport=httpx.MockTransport(
+            lambda request: (_ for _ in ()).throw(httpx.ReadTimeout("key should not leak"))
+        )
+    )
+    outcome = response_lost.generate(_request())
+    assert outcome.kind == "delivery_unknown"
+    assert "key should not leak" not in str(outcome)
+
+
+def test_gemini_unexpected_transport_exception_is_safe_delivery_unknown() -> None:
+    adapter = GeminiAdapter(
+        transport=httpx.MockTransport(
+            lambda request: (_ for _ in ()).throw(RuntimeError("provider key leaked"))
+        )
+    )
+    outcome = adapter.generate(_request())
+    assert outcome.kind == "delivery_unknown"
+    assert "provider key leaked" not in str(outcome)
+
+
+def test_gemini_key_scrubbing_and_missing_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    from drt.ai.providers.gemini import _scrub_error_text
+
+    assert "secret-key" not in _scrub_error_text("secret-key in exception", "secret-key")
+    monkeypatch.delenv("GEMINI_API_KEY", raising=False)
+    with pytest.raises(RuntimeError, match="GEMINI_API_KEY"):
+        GeminiAdapter().generate(_request())
+
+
+def test_gemini_classify_error_is_conservative() -> None:
+    adapter = GeminiAdapter()
+    assert adapter.classify_error(RuntimeError(), request_sent=False) == "retryable"
+    assert adapter.classify_error(RuntimeError(), request_sent=True) == "delivery_unknown"
+    assert (
+        adapter.classify_error(
+            AiProviderError("safe", request_sent=True, status_code=429), request_sent=True
+        )
+        == "delivery_unknown"
+    )
+    fatal = AiProviderError("safe", request_sent=True, status_code=401)
+    assert adapter.classify_error(fatal, request_sent=True) == "fatal"
+    adapter.report_usage(AiUsage(input_tokens=1, output_tokens=2))
+
+
+def test_gemini_ensure_available_validates_key_and_schema(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("GEMINI_API_KEY", "key")
+    GeminiAdapter().ensure_available(_config())
+    with pytest.raises(ValueError, match="minLength"):
+        GeminiAdapter().ensure_available(_config(output_schema={"type": "object", "minLength": 1}))
+
+
+def test_gemini_schema_and_response_edge_cases() -> None:
+    from drt.ai.providers.gemini import _validate_schema
+
+    with pytest.raises(ValueError, match="valid JSON Schema"):
+        _validate_schema({"type": "not-a-schema-type"})
+
+    no_text = GeminiAdapter(
+        transport=httpx.MockTransport(
+            lambda request: _response(
+                {
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {"parts": [{"inlineData": {"data": "x"}}]},
+                        }
+                    ]
+                }
+            )
+        )
+    )
+    assert no_text.generate(_request()).error_category == "missing_content"
+
+    malformed_response = GeminiAdapter(
+        transport=httpx.MockTransport(
+            lambda request: httpx.Response(200, content=b"not-json", request=request)
+        )
+    )
+    assert malformed_response.generate(_request()).error_category == "malformed_response"
+
+    non_object_response = GeminiAdapter(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, json=[]))
+    )
+    assert non_object_response.generate(_request()).error_category == "invalid_output"
