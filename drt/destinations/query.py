@@ -8,6 +8,7 @@ from drt.config.models import (
     ClickHouseDestinationConfig,
     DatabricksDestinationConfig,
     DestinationConfig,
+    DuckDBDestinationConfig,
     MySQLDestinationConfig,
     PostgresDestinationConfig,
     SnowflakeDestinationConfig,
@@ -15,6 +16,7 @@ from drt.config.models import (
 )
 from drt.connectors.registry import get_destination
 from drt.destinations.base import QueryableDestination
+from drt.destinations.sql_utils import double_quote_ident, double_quote_ident_part
 
 
 def _queryable_destination(config: DestinationConfig) -> QueryableDestination | None:
@@ -60,6 +62,91 @@ def execute_test_query(config: DestinationConfig, query: str) -> int:
     if dest is None:
         raise TypeError(f"Cannot query {type(config).__name__}")
     return dest.execute_test_query(config, query)
+
+
+def validate_read_back_keys(config: DestinationConfig, key_cols: list[str]) -> list[str]:
+    """Validate and resolve columns used to read destination keys.
+
+    DuckDB's JSON values are deliberately not supported as diff keys: their
+    Python representation is not a stable key contract, and binding them in
+    a keyed read is needlessly dialect-specific.  Return the catalog spelling
+    so callers can use the same resolved names for the read.
+    """
+    if not isinstance(config, DuckDBDestinationConfig):
+        return key_cols
+
+    from drt.destinations.duckdb import (
+        DuckDBDestination,
+        _require_matching_merge_constraint,
+        _table_parts,
+    )
+
+    conn = DuckDBDestination._connect_read_only(config)
+    try:
+        schema, table = _table_parts(config.table)
+        view_result = conn.execute(
+            """SELECT schema_name, view_name
+            FROM duckdb_views()
+            WHERE NOT internal
+              AND lower(schema_name) = lower(?) AND lower(view_name) = lower(?)""",
+            [schema, table],
+        )
+        if view_result.fetchall():
+            raise ValueError(
+                f"DuckDB destination target {config.table!r} is a view; keyed read-back "
+                "diff is not available because views cannot carry PRIMARY KEY or UNIQUE "
+                "constraints and merge cannot target a view."
+            )
+        result = conn.execute(f"SELECT * FROM {get_table_name(config)} LIMIT 0")
+        description = result.description
+        columns = [str(item[0]) for item in description]
+        resolved: list[str] = []
+        for key in key_cols:
+            if key in columns:
+                actual = key
+            else:
+                matches = [column for column in columns if column.lower() == key.lower()]
+                if len(matches) > 1:
+                    raise ValueError(
+                        f"DuckDB destination read-back key column {key!r} is ambiguous; "
+                        f"it matches catalog columns {matches!r}. Use the exact column name."
+                    )
+                if not matches:
+                    raise ValueError(
+                        f"DuckDB destination read-back key column {key!r} is not present "
+                        "in the target table."
+                    )
+                actual = matches[0]
+            position = columns.index(actual)
+            if len(description[position]) > 1 and str(description[position][1]).upper() == "JSON":
+                raise ValueError(
+                    f"DuckDB destination read-back key column {actual!r} has JSON type; "
+                    "JSON-typed columns cannot be used as upsert_key or read-back keys."
+                )
+            if actual in resolved:
+                raise ValueError(
+                    f"DuckDB destination read-back upsert_key {key_cols!r} contains duplicate "
+                    f"logical column {actual!r}."
+                )
+            resolved.append(actual)
+        table_result = conn.execute(
+            """SELECT schema_name, table_name
+            FROM duckdb_tables()
+            WHERE lower(schema_name) = lower(?) AND lower(table_name) = lower(?)""",
+            [schema, table],
+        )
+        table_matches = table_result.fetchall()
+        if len(table_matches) == 1:
+            actual_schema, actual_table = (str(value) for value in table_matches[0])
+            constraints = conn.execute(
+                """SELECT constraint_type, constraint_column_names
+                FROM duckdb_constraints() WHERE schema_name = ? AND table_name = ?""",
+                [actual_schema, actual_table],
+            ).fetchall()
+            _require_matching_merge_constraint(key_cols, resolved, config.table, constraints)
+        return resolved
+    finally:
+        conn.close()
 
 
 # ---------------------------------------------------------------------------
@@ -217,6 +304,8 @@ def fetch_rows(
         return _fetch_rows_snowflake(config, query, columns, field_hint)
     if isinstance(config, DatabricksDestinationConfig):
         return _fetch_rows_databricks(config, query, columns)
+    if isinstance(config, DuckDBDestinationConfig):
+        return _fetch_rows_duckdb(config, query, columns, field_hint)
     if isinstance(config, SQLServerDestinationConfig):
         return _fetch_rows_sqlserver(config, query, columns)
     raise TypeError(f"Cannot fetch rows from {type(config).__name__}")
@@ -227,7 +316,13 @@ def _reconcile_column_case(metadata_names: list[str], field_hint: list[str] | No
     onto ``field_hint``'s casing wherever a case-insensitive match exists,
     falling back to lowercase for the rest (the common, non-hinted case)."""
     hint_by_lower = {c.lower(): c for c in field_hint} if field_hint else {}
-    return [hint_by_lower.get(name.lower(), name.lower()) for name in metadata_names]
+    resolved = [hint_by_lower.get(name.lower(), name.lower()) for name in metadata_names]
+    collisions = sorted({name for name in resolved if resolved.count(name) > 1})
+    if collisions:
+        raise ValueError(
+            f"destination columns are ambiguous after case-insensitive matching: {collisions}"
+        )
+    return resolved
 
 
 def _fetch_rows_postgres(
@@ -349,6 +444,53 @@ def _fetch_rows_databricks(
         conn.close()
 
 
+class _DuckDBRows(list[dict[str, Any]]):
+    """Rows plus DuckDB result metadata used by the diff engine."""
+
+    def __init__(
+        self,
+        rows: list[dict[str, Any]],
+        json_columns: set[str],
+        column_types: dict[str, str],
+        session_timezone: str | None = None,
+    ) -> None:
+        super().__init__(rows)
+        self.json_columns = json_columns
+        self.column_types = column_types
+        self.session_timezone = session_timezone
+
+
+def _duckdb_session_timezone(conn: Any) -> str | None:
+    """Read DuckDB's timezone from the connection used for the row query."""
+    try:
+        row = conn.execute("SELECT current_setting('TimeZone')").fetchone()
+    except Exception:
+        return None
+    return str(row[0]) if row and row[0] else None
+
+
+def _fetch_rows_duckdb(
+    config: DuckDBDestinationConfig,
+    query: str,
+    columns: list[str],
+    field_hint: list[str] | None = None,
+) -> list[dict[str, Any]]:
+    """DuckDB leg — read target rows through an existing read-only file handle."""
+    from drt.destinations.duckdb import DuckDBDestination
+
+    conn = DuckDBDestination._connect_read_only(config)
+    try:
+        session_timezone = _duckdb_session_timezone(conn)
+        result = conn.execute(query)
+        metadata_columns = [str(description[0]) for description in result.description]
+        cols = columns or _reconcile_column_case(metadata_columns, field_hint)
+        rows = _normalize_duckdb_rows(result.fetchall(), cols, result.description)
+        rows.session_timezone = session_timezone
+        return rows
+    finally:
+        conn.close()
+
+
 def _fetch_rows_sqlserver(
     config: SQLServerDestinationConfig,
     query: str,
@@ -364,6 +506,27 @@ def _fetch_rows_sqlserver(
         return [dict(zip(cols, row)) for row in cur.fetchall()]
     finally:
         conn.close()
+
+
+def _normalize_duckdb_rows(
+    rows: list[tuple[Any, ...]], columns: list[str], description: Any
+) -> _DuckDBRows:
+    """Keep DuckDB JSON values as the text returned by the driver."""
+    json_positions = {
+        position
+        for position, column in enumerate(description)
+        if len(column) > 1 and str(column[1]).upper() == "JSON"
+    }
+    column_types = {
+        columns[position]: str(description[position][1]).upper()
+        for position in range(len(columns))
+        if position < len(description) and len(description[position]) > 1
+    }
+    return _DuckDBRows(
+        [dict(zip(columns, row)) for row in rows],
+        {columns[position] for position in json_positions},
+        column_types,
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -407,7 +570,8 @@ def fetch_rows_by_keys(
     the same ``list[dict]`` shape as :func:`fetch_rows`, keyed by the explicit
     ``columns``.
 
-    Supported for Postgres / MySQL / Snowflake / Databricks / SQL Server. ClickHouse uses a
+    Supported for Postgres / MySQL / Snowflake / Databricks / DuckDB / SQL Server.
+    ClickHouse uses a
     different paramstyle (``client.query`` in ``_fetch_rows_clickhouse``) and is
     unsupported here — a :class:`NotImplementedError` is raised so the caller
     can fall back to a full scan rather than a silently-wrong query.
@@ -422,6 +586,8 @@ def fetch_rows_by_keys(
         return _fetch_rows_by_keys_snowflake(config, key_cols, key_tuples, columns, batch_size)
     if isinstance(config, DatabricksDestinationConfig):
         return _fetch_rows_by_keys_databricks(config, key_cols, key_tuples, columns, batch_size)
+    if isinstance(config, DuckDBDestinationConfig):
+        return _fetch_rows_by_keys_duckdb(config, key_cols, key_tuples, columns, batch_size)
     if isinstance(config, SQLServerDestinationConfig):
         return _fetch_rows_by_keys_sqlserver(config, key_cols, key_tuples, columns, batch_size)
     if isinstance(config, ClickHouseDestinationConfig):
@@ -572,6 +738,48 @@ def _fetch_rows_by_keys_databricks(
                 cur.execute(stmt, _flatten_key_params(batch))
                 result.extend(dict(zip(columns, row)) for row in cur.fetchall())
         return result
+    finally:
+        conn.close()
+
+
+def _fetch_rows_by_keys_duckdb(
+    config: DuckDBDestinationConfig,
+    key_cols: list[str],
+    key_tuples: list[tuple[Any, ...]],
+    columns: list[str],
+    batch_size: int,
+) -> list[dict[str, Any]]:
+    """DuckDB leg — parameterized ``?`` binds and quoted identifiers."""
+    from drt.destinations.duckdb import DuckDBDestination
+
+    table_q = double_quote_ident(config.table)
+    col_list = ", ".join(double_quote_ident_part(column) for column in columns)
+    if len(key_cols) == 1:
+        key_expr = double_quote_ident_part(key_cols[0])
+    else:
+        key_expr = "(" + ", ".join(double_quote_ident_part(c) for c in key_cols) + ")"
+
+    conn = DuckDBDestination._connect_read_only(config)
+    try:
+        result: list[dict[str, Any]] = []
+        json_columns: set[str] = set()
+        column_types: dict[str, str] = {}
+        session_timezone = _duckdb_session_timezone(conn)
+        for batch in _chunks(key_tuples, batch_size):
+            if len(key_cols) == 1:
+                placeholders = ", ".join("?" for _ in batch)
+            else:
+                row = "(" + ", ".join("?" for _ in key_cols) + ")"
+                placeholders = ", ".join(row for _ in batch)
+            stmt = f"SELECT {col_list} FROM {table_q} WHERE {key_expr} IN ({placeholders})"
+            query_result = conn.execute(stmt, _flatten_key_params(batch))
+            rows = _normalize_duckdb_rows(
+                query_result.fetchall(), columns, query_result.description
+            )
+            result.extend(rows)
+            json_columns.update(rows.json_columns)
+            column_types.update(rows.column_types)
+        return _DuckDBRows(result, json_columns, column_types, session_timezone)
     finally:
         conn.close()
 
@@ -866,6 +1074,8 @@ def fetch_all_keys(
         return _fetch_all_keys_clickhouse(config, key_cols, scope_cols, scopes)
     if isinstance(config, DatabricksDestinationConfig):
         return _fetch_all_keys_databricks(config, key_cols, scope_cols, scopes)
+    if isinstance(config, DuckDBDestinationConfig):
+        return _fetch_all_keys_duckdb(config, key_cols, scope_cols, scopes)
     if isinstance(config, SQLServerDestinationConfig):
         return _fetch_all_keys_sqlserver(config, key_cols, scope_cols, scopes)
     raise TypeError(f"Cannot fetch keys from {type(config).__name__}")
@@ -1086,6 +1296,37 @@ def _fetch_all_keys_databricks(
                 cur.execute(stmt, params)
                 result.extend(_key_tuples_from_rows(cur.fetchall(), key_cols))
         return result
+    finally:
+        conn.close()
+
+
+def _fetch_all_keys_duckdb(
+    config: DuckDBDestinationConfig,
+    key_cols: list[str],
+    scope_cols: list[str] | None,
+    scopes: list[tuple[Any, ...]] | None,
+) -> list[tuple[Any, ...]]:
+    """DuckDB leg — read only the key columns with ``?`` binds."""
+    from drt.destinations.duckdb import DuckDBDestination
+
+    key_list = ", ".join(double_quote_ident_part(column) for column in key_cols)
+    stmt = f"SELECT {key_list} FROM {double_quote_ident(config.table)}"
+    params: list[Any] = []
+    if scope_cols and scopes:
+        if len(scope_cols) == 1:
+            markers = ", ".join("?" for _ in scopes)
+            stmt += f" WHERE {double_quote_ident_part(scope_cols[0])} IN ({markers})"
+            params = [scope[0] for scope in scopes]
+        else:
+            scope_tuple = "(" + ", ".join(double_quote_ident_part(c) for c in scope_cols) + ")"
+            row = "(" + ", ".join("?" for _ in scope_cols) + ")"
+            stmt += f" WHERE {scope_tuple} IN ({', '.join(row for _ in scopes)})"
+            params = [value for scope in scopes for value in scope]
+
+    conn = DuckDBDestination._connect_read_only(config)
+    try:
+        rows = conn.execute(stmt, params).fetchall() if params else conn.execute(stmt).fetchall()
+        return _key_tuples_from_rows(rows, key_cols)
     finally:
         conn.close()
 

@@ -20,6 +20,7 @@ from drt.config.models import (
     BigQueryDestinationConfig,
     ClickHouseDestinationConfig,
     DatabricksDestinationConfig,
+    DuckDBDestinationConfig,
     MySQLDestinationConfig,
     PostgresDestinationConfig,
     RestApiDestinationConfig,
@@ -28,7 +29,16 @@ from drt.config.models import (
     SyncOptions,
 )
 from drt.destinations._mirror_state import key_hash, key_json
-from drt.engine.diff import RESET_TO_DESTINATION_DEFAULT, DiffResult, compute_diff
+from drt.destinations.duckdb import DuckDBDestination
+from drt.engine.diff import (
+    RESET_TO_DESTINATION_DEFAULT,
+    DiffResult,
+    _align_case_insensitive,
+    _coerce_duckdb_decimal,
+    _preview_tracked_mirror_deletes,
+    _resolve_key_columns,
+    compute_diff,
+)
 
 
 def _has_psycopg2() -> bool:
@@ -88,6 +98,16 @@ def _databricks_config(
     )
 
 
+def _duckdb_config(table: str = "users") -> DuckDBDestinationConfig:
+    return DuckDBDestinationConfig(
+        type="duckdb",
+        database="warehouse.duckdb",
+        table=table,
+        mode="merge",
+        upsert_key=["id"],
+    )
+
+
 def _options(mode: str = "full") -> SyncOptions:
     return SyncOptions(mode=mode)  # type: ignore[arg-type]
 
@@ -134,6 +154,68 @@ class TestComputeDiffSampleMode:
         assert len(result.sample) == 20
         assert result.truncated is True
         assert result.total_source_rows == 100
+
+
+def test_duckdb_read_back_failure_is_unavailable_not_no_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FailingConnection:
+        def execute(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("secret connection details")
+
+        def close(self) -> None:
+            pass
+
+    def fail_read(_cls: Any, _config: DuckDBDestinationConfig) -> _FailingConnection:
+        return _FailingConnection()
+
+    monkeypatch.setattr(DuckDBDestination, "_connect_read_only", classmethod(fail_read))
+
+    result = compute_diff([{"id": 1, "name": "Ada"}], _duckdb_config(), _options())
+
+    assert result.supported is False
+    assert result.added == []
+    assert result.updated == []
+    assert result.deleted == []
+    assert result.fallback_reason == (
+        "could not read the DuckDB destination for the diff: RuntimeError"
+    )
+    assert "secret connection details" not in result.fallback_reason
+
+
+def test_duckdb_diff_helper_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise defensive branches used by DuckDB's keyed diff path."""
+    assert _resolve_key_columns({"id": 1}, ["id"], case_insensitive=False) == ["id"]
+    with pytest.raises(ValueError, match="ambiguous"):
+        _align_case_insensitive({"ID": 1, "id": 2}, {"Id": 3})
+    with pytest.raises(ValueError, match="DECIMAL"):
+        _coerce_duckdb_decimal("1.2", "DECIMAL", None)
+
+    options = SyncOptions(mode="mirror", mirror={"strategy": "tracked"})  # type: ignore[arg-type]
+    config = _duckdb_config()
+    with patch("drt.engine.diff.fetch_tracked_state", return_value={"bad": "{"}):
+        deleted, reason, baseline = _preview_tracked_mirror_deletes(
+            config, options, ["id"], {(1,)}, [{"id": 1}]
+        )
+    assert deleted == []
+    assert reason is not None
+    assert baseline is None
+
+    monkeypatch.setattr("drt.engine.diff.fetch_tracked_state", lambda *_args: {})
+    assert _preview_tracked_mirror_deletes(config, options, ["id"], {(1,)}, [{"id": 1}]) == (
+        [],
+        None,
+        0,
+    )
+    monkeypatch.setattr(
+        "drt.engine.diff.fetch_tracked_state",
+        lambda *_args: {key_hash((2,)): key_json((2,))},
+    )
+    assert _preview_tracked_mirror_deletes(config, options, ["id"], {(1,)}, [{"id": 1}]) == (
+        [{"id": 2}],
+        None,
+        1,
+    )
 
 
 # ---------------------------------------------------------------------------

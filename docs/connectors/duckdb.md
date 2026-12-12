@@ -22,6 +22,9 @@ warehouse:
 
 - `drt-core[duckdb]` — DuckDB is an optional dependency for both the source and
   destination.
+- `TIMESTAMPTZ` / `TIMESTAMP WITH TIME ZONE` destination columns require the
+  `pytz` package for DuckDB's Python client to read them back. It is included by
+  `drt-core[duckdb]`; without it, a diff or plan cannot read the destination.
 - Each sync's `model` SQL is executed against this database; reference any table
   or view it contains.
 - `drt init --template duckdb_to_rest` scaffolds a runnable DuckDB → REST project.
@@ -47,9 +50,17 @@ Relative destination paths resolve against the project directory. Empty and
 `:memory:` databases are rejected because each load opens a fresh connection.
 `md:`, `motherduck:` and `scheme://` database URIs are rejected; MotherDuck
 support lands only after the live verification planned in ADR 0026 PR 7. The
-destination does not yet implement managed tables,
-replace/mirror, plan/diff, backfill or hooks, and it does not create the target
-table.
+destination does not yet implement managed tables, replace/mirror, backfill or
+hooks, and it does not create the target table. `drt test`,
+`drt run --dry-run --diff`, and `drt plan` read existing target rows through a
+read-only DuckDB connection; these commands never create the database file or
+write to it. DuckDB destination planning is available for the supported
+insert/merge write shapes when the sync has an `upsert_key`.
+
+JSON-typed columns are compared as serialized text during diff and plan reads.
+The comparison uses the same serialization as the writer; formatting-only
+differences are therefore reported as changes. JSON-typed columns cannot be
+used in `upsert_key`.
 
 Writes use explicit transactions per engine batch. A failed batch is rolled
 back; `on_error: skip` isolates and skips failing rows, while `on_error: fail`

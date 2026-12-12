@@ -13,8 +13,10 @@ from drt.config.models import SyncOptions
 from drt.connectors import registry
 from drt.destinations import query
 from drt.destinations.base import ModeCapable
+from drt.destinations.duckdb import DuckDBDestination
 from drt.engine.diff import _is_append_only
 from drt.engine.plan_coverage import PLAN_COVERAGE, PLAN_STATUSES, plan_coverage
+from drt.engine.sync import _check_mode_supported
 
 
 def _is_builtin(destination_type: str) -> bool:
@@ -121,6 +123,18 @@ def test_sqlserver_plan_coverage_documents_exact_string_key_diff() -> None:
     coverage = PLAN_COVERAGE["sqlserver"]
     assert "exact-match-only" in coverage.reason
     assert "collation-equivalent keys" in coverage.reason
+
+
+@pytest.mark.parametrize("mode", ["replace", "mirror"])
+def test_duckdb_coverage_matches_unsupported_advanced_mode(mode: str) -> None:
+    coverage = PLAN_COVERAGE["duckdb"]
+    assert coverage.status == "available"
+    assert "`insert` and `merge`" in coverage.reason
+    assert "`full`, `incremental`, and `upsert`" in coverage.reason
+    assert "`replace` and `mirror` are not implemented yet" in coverage.reason
+
+    with pytest.raises(ValueError, match=rf"sync\.mode: {mode} is not supported"):
+        _check_mode_supported(mode, DuckDBDestination())
 
 
 def test_the_generated_coverage_page_is_current() -> None:

@@ -347,9 +347,10 @@ def build_plan(
         return plan
 
     hashed = mask_columns or set()
+    effective_key_columns = diff.resolved_key_columns or key_columns
 
     def key(record: dict[str, Any]) -> dict[str, Any]:
-        return _key_of(record, key_columns, hashed, redact_keys, plan_key)
+        return _key_of(record, effective_key_columns, hashed, redact_keys, plan_key)
 
     skipped_columns = exclude_columns or set()
 

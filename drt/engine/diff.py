@@ -16,17 +16,26 @@ Out of scope (tracked separately):
 
 from __future__ import annotations
 
+import datetime as dt
+import re
+import struct
+from collections.abc import Callable
 from dataclasses import dataclass, field
+from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
 from typing import Any
+from uuid import UUID
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from drt.config.models import (
     ClickHouseDestinationConfig,
     DestinationConfig,
+    DuckDBDestinationConfig,
     PostgresDestinationConfig,
     SQLServerDestinationConfig,
     SyncOptions,
 )
 from drt.destinations._mirror_state import decode_key, diff_keys
+from drt.destinations.duckdb import _json_bind
 from drt.destinations.query import (
     fetch_all_keys,
     fetch_rows,
@@ -34,6 +43,7 @@ from drt.destinations.query import (
     fetch_tracked_state,
     get_table_name,
     is_queryable,
+    validate_read_back_keys,
 )
 
 
@@ -140,6 +150,9 @@ class DiffResult:
     # Values a ``write_policy: fill_empty`` run keeps because the destination already holds
     # one (#1238): counted, never written, and left out of ``updated``.
     kept_values: int = 0
+    # Resolved catalog spelling for case-insensitive DuckDB keys. Plan entry
+    # keys must use the same spelling as the destination read-back.
+    resolved_key_columns: list[str] | None = None
 
     @staticmethod
     def changed_fields(
@@ -184,6 +197,283 @@ def _writes_full_row(config: DestinationConfig, sync_options: SyncOptions) -> bo
     """
     del config
     return sync_options.mode == "replace"
+
+
+def _resolve_key_columns(
+    row: dict[str, Any], key_columns: list[str], *, case_insensitive: bool
+) -> list[str]:
+    """Resolve a row's key names once and reject case-folding collisions."""
+    if not case_insensitive:
+        return key_columns
+    resolved: list[str] = []
+    for key in key_columns:
+        matches = [name for name in row if name.lower() == key.lower()]
+        if len(matches) > 1:
+            raise ValueError(
+                f"destination.upsert_key column {key!r} is ambiguous after "
+                "case-insensitive matching in row columns "
+                f"{matches!r}; use one casing only."
+            )
+        resolved.append(matches[0] if matches else key)
+    return resolved
+
+
+def _normalize_key_names(
+    records: list[dict[str, Any]],
+    source_key_columns: list[list[str]],
+    destination_key_columns: list[str],
+) -> list[dict[str, Any]]:
+    """Use destination key spelling in records emitted by the diff."""
+    normalized: list[dict[str, Any]] = []
+    for record, source_columns in zip(records, source_key_columns):
+        if source_columns == destination_key_columns:
+            normalized.append(record)
+            continue
+        row = dict(record)
+        for source_column, destination_column in zip(source_columns, destination_key_columns):
+            if source_column != destination_column and source_column in row:
+                row[destination_column] = row.pop(source_column)
+        normalized.append(row)
+    return normalized
+
+
+def _dedupe_case_insensitive(columns: list[str]) -> list[str]:
+    """Keep one projection column for each case-insensitive identifier."""
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for column in columns:
+        normalized = column.lower()
+        if normalized not in seen:
+            seen.add(normalized)
+            deduped.append(column)
+    return deduped
+
+
+def _align_case_insensitive(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    """Align destination field names with source names for comparison."""
+    aligned: dict[str, Any] = {}
+    used: set[str] = set()
+    for column in new:
+        matches = [name for name in old if name.lower() == column.lower()]
+        if len(matches) > 1:
+            raise ValueError(
+                f"destination columns are ambiguous after case-insensitive matching: {matches}"
+            )
+        if matches:
+            aligned[column] = old[matches[0]]
+            used.add(matches[0])
+    aligned.update({column: value for column, value in old.items() if column not in used})
+    return aligned
+
+
+def _changed_fields_for_config(
+    config: DestinationConfig,
+    old: dict[str, Any],
+    new: dict[str, Any],
+    *,
+    json_columns: set[str] | None = None,
+    column_types: dict[str, str] | None = None,
+    session_timezone: ZoneInfo | None = None,
+    include_removed: bool = False,
+) -> dict[str, tuple[Any, Any]]:
+    """Compare rows using the destination's value representation."""
+    if isinstance(config, DuckDBDestinationConfig):
+        old = _align_case_insensitive(old, new)
+        json_columns = set(json_columns or ())
+        column_types = {name.lower(): type_name for name, type_name in (column_types or {}).items()}
+        new = {
+            column: (
+                _json_bind(value)
+                if column in json_columns
+                else _coerce_duckdb_value(
+                    value,
+                    column_types.get(column.lower()),
+                    old.get(column),
+                    session_timezone=session_timezone,
+                )
+            )
+            for column, value in new.items()
+        }
+    return DiffResult.changed_fields(old, new, include_removed=include_removed)
+
+
+def _duckdb_diff_error(column_type: str) -> ValueError:
+    """Return the stable error used when a DuckDB type is not diffable."""
+    return ValueError(f"DuckDB diff not available for column type {column_type}")
+
+
+def _coerce_duckdb_text(value: Any, _column_type: str, _old: Any) -> Any:
+    return value if isinstance(value, str) else str(value)
+
+
+def _coerce_duckdb_integer(value: Any, _column_type: str, _old: Any) -> Any:
+    if isinstance(value, int) and not isinstance(value, bool):
+        return value
+    # DuckDB casts numeric values to integral types using half-away-from-zero
+    # rounding, rather than Python's truncating int().
+    return int(Decimal(str(value)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
+
+
+def _coerce_duckdb_float(value: Any, column_type: str, _old: Any) -> Any:
+    rounded = float(value)
+    if column_type == "FLOAT" or column_type == "REAL":
+        # The Python DuckDB driver binds FLOAT through a float32 conversion.
+        return struct.unpack("!f", struct.pack("!f", rounded))[0]
+    return rounded
+
+
+def _coerce_duckdb_decimal(value: Any, column_type: str, _old: Any) -> Any:
+    match = re.fullmatch(r"(?:DECIMAL|NUMERIC)\s*\(\s*\d+\s*,\s*(\d+)\s*\)", column_type)
+    if match is None:
+        raise _duckdb_diff_error(column_type)
+    scale = int(match.group(1))
+    quantum = Decimal(1).scaleb(-scale)
+    return Decimal(str(value)).quantize(quantum, rounding=ROUND_HALF_UP)
+
+
+def _coerce_duckdb_boolean(value: Any, _column_type: str, _old: Any) -> Any:
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in {"true", "t", "1", "yes", "y", "on"}:
+            return True
+        if lowered in {"false", "f", "0", "no", "n", "off"}:
+            return False
+        return value
+    return bool(value)
+
+
+def _coerce_duckdb_date(value: Any, _column_type: str, _old: Any) -> Any:
+    if isinstance(value, dt.datetime):
+        return value.date()
+    if isinstance(value, str):
+        return dt.date.fromisoformat(value)
+    return value
+
+
+def _coerce_duckdb_time(value: Any, _column_type: str, _old: Any) -> Any:
+    if isinstance(value, dt.datetime):
+        return value.time().replace(tzinfo=None)
+    if isinstance(value, dt.time):
+        return value.replace(tzinfo=None)
+    if isinstance(value, str):
+        return dt.time.fromisoformat(value).replace(tzinfo=None)
+    return value
+
+
+def _coerce_duckdb_timestamp(
+    value: Any,
+    column_type: str,
+    old: Any,
+    session_timezone: ZoneInfo | None = None,
+) -> Any:
+    parsed = value
+    if isinstance(parsed, str):
+        parsed = dt.datetime.fromisoformat(parsed.replace("Z", "+00:00"))
+    elif isinstance(parsed, dt.date) and not isinstance(parsed, dt.datetime):
+        parsed = dt.datetime.combine(parsed, dt.time())
+    if not isinstance(parsed, dt.datetime):
+        return value
+
+    with_timezone = column_type in {"TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE"}
+    if with_timezone:
+        if parsed.tzinfo is None:
+            timezone = old.tzinfo if isinstance(old, dt.datetime) else None
+            timezone = timezone or dt.datetime.now().astimezone().tzinfo
+            if session_timezone is not None:
+                timezone = session_timezone
+            return parsed.replace(tzinfo=timezone)
+        return parsed
+    if parsed.tzinfo is not None:
+        # This is also what DuckDB does when an aware datetime is bound to a
+        # naive TIMESTAMP: convert it in the local session timezone, then drop
+        # the timezone information.
+        timezone = session_timezone or dt.datetime.now().astimezone().tzinfo
+        return parsed.astimezone(timezone).replace(tzinfo=None)
+    return parsed
+
+
+def _coerce_duckdb_uuid(value: Any, _column_type: str, _old: Any) -> Any:
+    return value if isinstance(value, UUID) else UUID(str(value))
+
+
+def _coerce_duckdb_blob(value: Any, _column_type: str, _old: Any) -> Any:
+    if isinstance(value, str):
+        return value.encode()
+    if isinstance(value, (bytearray, memoryview)):
+        return bytes(value)
+    return value
+
+
+_DUCKDB_DIFF_COERCERS: dict[str, Callable[..., Any]] = {
+    "VARCHAR": _coerce_duckdb_text,
+    "CHAR": _coerce_duckdb_text,
+    "BPCHAR": _coerce_duckdb_text,
+    "TEXT": _coerce_duckdb_text,
+    "STRING": _coerce_duckdb_text,
+    "TINYINT": _coerce_duckdb_integer,
+    "SMALLINT": _coerce_duckdb_integer,
+    "INTEGER": _coerce_duckdb_integer,
+    "BIGINT": _coerce_duckdb_integer,
+    "HUGEINT": _coerce_duckdb_integer,
+    "UTINYINT": _coerce_duckdb_integer,
+    "USMALLINT": _coerce_duckdb_integer,
+    "UINTEGER": _coerce_duckdb_integer,
+    "UBIGINT": _coerce_duckdb_integer,
+    "FLOAT": _coerce_duckdb_float,
+    "REAL": _coerce_duckdb_float,
+    "DOUBLE": _coerce_duckdb_float,
+    "DECIMAL": _coerce_duckdb_decimal,
+    "NUMERIC": _coerce_duckdb_decimal,
+    "BOOLEAN": _coerce_duckdb_boolean,
+    "DATE": _coerce_duckdb_date,
+    "TIME": _coerce_duckdb_time,
+    "TIMESTAMP": _coerce_duckdb_timestamp,
+    "TIMESTAMPTZ": _coerce_duckdb_timestamp,
+    "TIMESTAMP WITH TIME ZONE": _coerce_duckdb_timestamp,
+    "UUID": _coerce_duckdb_uuid,
+    "BLOB": _coerce_duckdb_blob,
+}
+
+
+def _duckdb_diff_coercer(column_type: str) -> Callable[..., Any]:
+    normalized = " ".join(column_type.upper().split())
+    base = normalized.split("(", 1)[0].strip()
+    if base in {"LIST", "STRUCT", "MAP"} or normalized.endswith("[]"):
+        raise _duckdb_diff_error(column_type)
+    try:
+        return _DUCKDB_DIFF_COERCERS[base]
+    except KeyError:
+        raise _duckdb_diff_error(column_type) from None
+
+
+def _validate_duckdb_diff_types(column_types: dict[str, str]) -> None:
+    """Fail closed before comparing any rows when target types are unsupported."""
+    for column_type in column_types.values():
+        if column_type.upper() == "JSON":
+            continue
+        _duckdb_diff_coercer(column_type)
+
+
+def _coerce_duckdb_value(
+    value: Any,
+    column_type: str | None,
+    old: Any = None,
+    *,
+    session_timezone: ZoneInfo | None = None,
+) -> Any:
+    """Coerce a source value to the Python value DuckDB returns for a column."""
+    if not column_type:
+        raise _duckdb_diff_error("unknown")
+    if value is None:
+        _duckdb_diff_coercer(column_type)
+        return None
+    try:
+        coercer = _duckdb_diff_coercer(column_type)
+        if coercer is _coerce_duckdb_timestamp:
+            return coercer(value, column_type.upper(), old, session_timezone)
+        return coercer(value, column_type.upper(), old)
+    except (TypeError, ValueError, InvalidOperation, OverflowError):
+        return value
 
 
 def _full_scan_relation(config: DestinationConfig, table: str) -> str:
@@ -401,8 +691,26 @@ def _append_only_diff(
     writes additionally need their independent DELETE preview, but that key
     read must not turn the appended source rows into matches.
     """
+    from drt.connectors import get_destination
+
+    case_insensitive = bool(getattr(get_destination(config), "identifiers_case_insensitive", False))
+    source_key_columns = (
+        [
+            _resolve_key_columns(record, upsert_key, case_insensitive=case_insensitive)
+            for record in records
+        ]
+        if upsert_key
+        else []
+    )
+    resolved_key_columns = list(upsert_key) if upsert_key else None
+    if upsert_key:
+        records = _normalize_key_names(records, source_key_columns, upsert_key)
+        source_key_columns = [list(upsert_key) for _ in records]
     source_keys = (
-        {tuple(record.get(column) for column in upsert_key) for record in records}
+        {
+            tuple(record.get(column) for column in key_columns)
+            for record, key_columns in zip(records, source_key_columns)
+        }
         if upsert_key
         else set()
     )
@@ -449,6 +757,7 @@ def _append_only_diff(
         delete_reason=delete_reason if deleted else None,
         delete_preview_unavailable_reason=delete_preview_unavailable_reason,
         delete_baseline=delete_baseline,
+        resolved_key_columns=resolved_key_columns,
     )
 
 
@@ -542,6 +851,20 @@ def compute_diff(
     from drt.connectors import get_destination
 
     case_insensitive = bool(getattr(get_destination(config), "identifiers_case_insensitive", False))
+    resolved_key_columns: list[str] | None = None
+    try:
+        upsert_key = validate_read_back_keys(config, upsert_key)
+        resolved_key_columns = list(upsert_key)
+    except ValueError:
+        raise
+    except Exception:
+        # The actual read below preserves the existing unsupported-diff
+        # fallback for unavailable databases/tables.
+        pass
+    source_key_columns = [
+        _resolve_key_columns(record, upsert_key, case_insensitive=case_insensitive)
+        for record in records
+    ]
     unseen = sync_options.unseen_write_policy_overrides(
         {c for r in records for c in r}, case_insensitive=case_insensitive
     )
@@ -559,6 +882,9 @@ def compute_diff(
             ),
         )
 
+    records = _normalize_key_names(records, source_key_columns, upsert_key)
+    source_key_columns = [list(upsert_key) for _ in records]
+
     table = get_table_name(config)
 
     # Pre-compute the source key set. In non-replace modes this lets us fetch
@@ -567,8 +893,8 @@ def compute_diff(
     # whole table (deleted = dest rows whose key is NOT in the source), which a
     # keyed fetch can never see — so that path keeps the full ``SELECT *`` scan.
     source_keys: set[tuple[Any, ...]] = set()
-    for record in records:
-        source_keys.add(tuple(record.get(c) for c in upsert_key))
+    for record, key_columns in zip(records, source_key_columns):
+        source_keys.add(tuple(record.get(column) for column in key_columns))
 
     # keyed fetch is sound only when ``deleted`` is not the source-key
     # complement (mode != "replace") and there are records to key on (we read
@@ -595,7 +921,11 @@ def compute_diff(
             # record's keys for partial updates, avoiding the rejected
             # union-based *comparison* that would report omitted fields as
             # ``value → None``.
-            columns = readable_field_hint
+            columns = (
+                _dedupe_case_insensitive(readable_field_hint)
+                if case_insensitive
+                else readable_field_hint
+            )
             try:
                 dest_rows = fetch_rows_by_keys(
                     config,
@@ -614,6 +944,18 @@ def compute_diff(
             select_query = f"SELECT * FROM {relation}"  # noqa: S608 — trusted config
             dest_rows = fetch_rows(config, select_query, columns=[], field_hint=field_hint)
     except Exception as e:
+        if isinstance(config, DuckDBDestinationConfig):
+            # DuckDB documents that TIMESTAMPTZ fetches need the optional pytz
+            # module; keep this failure content-free and never turn it into
+            # the false claim that the destination has no changes.
+            return DiffResult(
+                total_source_rows=len(records),
+                total_destination_rows=None,
+                supported=False,
+                fallback_reason=(
+                    f"could not read the DuckDB destination for the diff: {type(e).__name__}"
+                ),
+            )
         return DiffResult(
             sample=list(records[:limit]),
             total_source_rows=len(records),
@@ -628,29 +970,51 @@ def compute_diff(
 
     # Build dest lookup keyed on upsert_key tuple
     dest_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
+    dest_key_values: list[tuple[Any, ...]] = []
     for row in dest_rows:
-        key = tuple(row.get(c) for c in upsert_key)
+        key_columns = _resolve_key_columns(row, upsert_key, case_insensitive=case_insensitive)
+        key = tuple(row.get(column) for column in key_columns)
+        dest_key_values.append(key)
         dest_by_key[key] = row
 
     added: list[dict[str, Any]] = []
     updated: list[tuple[dict[str, Any], dict[str, Any]]] = []
     replaced: list[tuple[dict[str, Any], dict[str, Any]]] = []
     writes_full_row = _writes_full_row(config, sync_options)
+    json_columns = set(getattr(dest_rows, "json_columns", set()))
+    column_types = dict(getattr(dest_rows, "column_types", {}))
+    session_timezone: ZoneInfo | None = None
+    if isinstance(config, DuckDBDestinationConfig):
+        _validate_duckdb_diff_types(column_types)
+        timezone_name = getattr(dest_rows, "session_timezone", None)
+        if timezone_name:
+            try:
+                session_timezone = ZoneInfo(timezone_name)
+            except (ValueError, ZoneInfoNotFoundError):
+                pass
 
     kept_values = 0
     # With fill_empty the writes are order-dependent when a key repeats in the source: the
     # first row fills an empty column and the next row finds it taken. Track the destination
     # as the writes would leave it so the diff (and the plan hashes) match the real run.
     track_writes = sync_options.uses_fill_empty and not writes_full_row
-    for record in records:
-        key = tuple(record.get(c) for c in upsert_key)
+    for record, key_columns in zip(records, source_key_columns):
+        key = tuple(record.get(column) for column in key_columns)
         existing = dest_by_key.get(key)
         if existing is None:
             added.append(record)
             if track_writes:
                 dest_by_key[key] = record  # a later duplicate sees the inserted row
             continue
-        changed = DiffResult.changed_fields(existing, record, include_removed=writes_full_row)
+        changed = _changed_fields_for_config(
+            config,
+            existing,
+            record,
+            json_columns=json_columns,
+            column_types=column_types,
+            session_timezone=session_timezone,
+            include_removed=writes_full_row,
+        )
         if not changed:
             continue  # row matches destination exactly — no entry
         if writes_full_row:
@@ -668,7 +1032,14 @@ def compute_diff(
         if kept:
             kept_values += len(kept)
             record = {**record, **{column: existing.get(column) for column in kept}}
-            if not DiffResult.changed_fields(existing, record):
+            if not _changed_fields_for_config(
+                config,
+                existing,
+                record,
+                json_columns=json_columns,
+                column_types=column_types,
+                session_timezone=session_timezone,
+            ):
                 continue  # every difference was a kept value: nothing is written
         updated.append((existing, record))
         if track_writes:
@@ -694,9 +1065,7 @@ def compute_diff(
         # Physical rows, not distinct keys: replace removes every destination row
         # whose key the source lacks, including duplicates of one key, and a
         # delete guard must not undercount a table without a unique key.
-        deleted = [
-            row for row in dest_rows if tuple(row.get(c) for c in upsert_key) not in source_keys
-        ]
+        deleted = [row for row, key in zip(dest_rows, dest_key_values) if key not in source_keys]
         delete_reason = "replace"
         delete_baseline = len(dest_rows)
     # ``and records`` on both mirror legs: ``_finalize_mirror`` returns early
@@ -752,4 +1121,5 @@ def compute_diff(
         writes_full_row=writes_full_row,
         delete_baseline=delete_baseline,
         kept_values=kept_values,
+        resolved_key_columns=resolved_key_columns,
     )
