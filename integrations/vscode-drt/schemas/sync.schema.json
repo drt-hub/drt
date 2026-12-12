@@ -41,11 +41,11 @@
       "description": "The provider-neutral, phase-one ``sync.ai`` configuration boundary.",
       "properties": {
         "provider": {
+          "default": "anthropic",
           "enum": [
             "anthropic",
             "gemini"
           ],
-          "default": "anthropic",
           "title": "Provider",
           "type": "string"
         },
