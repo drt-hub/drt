@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import json
+import re
 from typing import Any
 
 import httpx
@@ -90,10 +92,61 @@ def test_gemini_request_uses_header_and_full_count_request(monkeypatch: pytest.M
     assert len(seen) == 2
     assert all(item.headers["x-goog-api-key"] == "gemini-secret" for item in seen)
     assert all("gemini-secret" not in str(item.url) for item in seen)
-    count_body = seen[0].read().decode()
-    assert '"generateContentRequest"' in count_body
-    assert '"responseJsonSchema"' in count_body
-    assert "responseSchema" not in count_body
+    count_body = json.loads(seen[0].read())
+    assert count_body == {
+        "generateContentRequest": {
+            "model": "models/gemini-test",
+            "contents": [{"role": "user", "parts": [{"text": "Classify Ada"}]}],
+            "generationConfig": {
+                "responseMimeType": "application/json",
+                "responseJsonSchema": {
+                    "type": "object",
+                    "properties": {"label": {"type": "string"}},
+                    "required": ["label"],
+                },
+                "maxOutputTokens": 1024,
+            },
+        }
+    }
+    generated_body = json.loads(seen[1].read())
+    expected_generation_body = dict(count_body["generateContentRequest"])
+    expected_generation_body.pop("model")
+    assert generated_body == expected_generation_body
+
+
+def test_gemini_count_request_includes_system_instruction_exactly_as_generation() -> None:
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.read()))
+        return _response({"totalTokens": 17})
+
+    request = AiRequest(
+        "gemini-test",
+        "Classify Ada",
+        {"type": "object", "properties": {"label": {"type": "string"}}},
+        system_prompt="Return JSON only.",
+        api_key_env="GEMINI_API_KEY",
+    )
+    adapter = GeminiAdapter(transport=httpx.MockTransport(handler))
+    assert adapter.estimate_tokens(request) == 17
+    assert seen == [
+        {
+            "generateContentRequest": {
+                "model": "models/gemini-test",
+                "systemInstruction": {"parts": [{"text": "Return JSON only."}]},
+                "contents": [{"role": "user", "parts": [{"text": "Classify Ada"}]}],
+                "generationConfig": {
+                    "responseMimeType": "application/json",
+                    "responseJsonSchema": {
+                        "type": "object",
+                        "properties": {"label": {"type": "string"}},
+                    },
+                    "maxOutputTokens": 1024,
+                },
+            }
+        }
+    ]
 
 
 @pytest.mark.parametrize(
@@ -107,6 +160,7 @@ def test_gemini_request_uses_header_and_full_count_request(monkeypatch: pytest.M
         "contains",
         "minContains",
         "maxContains",
+        "pattern",
         "min_length",
         "max_length",
         "min_properties",
@@ -121,6 +175,88 @@ def test_gemini_rejects_ignored_schema_keywords_before_spend(keyword: str) -> No
     schema = {"type": "object", "properties": {"value": {"type": "string", keyword: 1}}}
     with pytest.raises(ValueError, match=keyword):
         GeminiAdapter().render_request(_config(output_schema=schema), "prompt")
+
+
+@pytest.mark.parametrize(
+    ("path", "schema"),
+    [
+        (
+            "properties.payload.items.minLength",
+            {
+                "type": "object",
+                "properties": {
+                    "payload": {"type": "array", "items": {"type": "string", "minLength": 1}}
+                },
+            },
+        ),
+        (
+            "properties.choice.anyOf[0].maxProperties",
+            {
+                "type": "object",
+                "properties": {
+                    "choice": {"anyOf": [{"type": "object", "maxProperties": 1}, {"type": "null"}]}
+                },
+            },
+        ),
+        (
+            "properties.choice.oneOf[0].uniqueItems",
+            {
+                "type": "object",
+                "properties": {"choice": {"oneOf": [{"type": "array", "uniqueItems": True}]}},
+            },
+        ),
+        (
+            "$defs.Payload.maxLength",
+            {
+                "type": "object",
+                "$defs": {"Payload": {"type": "string", "maxLength": 3}},
+                "properties": {"payload": {"$ref": "#/$defs/Payload"}},
+            },
+        ),
+        (
+            "definitions.Payload.contains",
+            {
+                "type": "object",
+                "definitions": {"Payload": {"type": "array", "contains": {"type": "string"}}},
+                "properties": {"payload": {"$ref": "#/definitions/Payload"}},
+            },
+        ),
+        (
+            "properties.payload.additionalProperties.minProperties",
+            {
+                "type": "object",
+                "properties": {
+                    "payload": {
+                        "type": "object",
+                        "additionalProperties": {"type": "object", "minProperties": 1},
+                    }
+                },
+            },
+        ),
+        (
+            "properties.payload.prefixItems[0].maxContains",
+            {
+                "type": "object",
+                "properties": {
+                    "payload": {
+                        "type": "array",
+                        "prefixItems": [{"type": "array", "maxContains": 1}],
+                    }
+                },
+            },
+        ),
+    ],
+)
+def test_gemini_rejects_nested_unsupported_schema_keyword_with_path(
+    path: str, schema: dict[str, Any]
+) -> None:
+    with pytest.raises(ValueError, match=re.escape(path)):
+        GeminiAdapter().render_request(_config(output_schema=schema), "prompt")
+
+
+def test_gemini_accepts_documented_format_keyword() -> None:
+    schema = {"type": "object", "properties": {"date": {"type": "string", "format": "date"}}}
+    GeminiAdapter().render_request(_config(output_schema=schema), "prompt")
 
 
 @pytest.mark.parametrize("finish_reason", ["SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"])
@@ -196,7 +332,7 @@ def test_gemini_missing_malformed_and_schema_invalid_output_is_not_success(
     [
         (
             {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "rate limit"}},
-            "retryable",
+            "delivery_unknown",
         ),
         (
             {"error": {"code": "rate_limit_exceeded", "message": "slow down"}},
@@ -207,9 +343,25 @@ def test_gemini_missing_malformed_and_schema_invalid_output_is_not_success(
                 "error": {
                     "code": 429,
                     "status": "RESOURCE_EXHAUSTED",
-                    "message": (
-                        "You exceeded your current quota; check your plan and billing details."
-                    ),
+                    "message": "Quota exceeded for a daily quota.",
+                    "details": [
+                        {
+                            "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                            "violations": [
+                                {
+                                    "quotaId": "GenerateRequestsPerDayPerProjectPerModel-FreeTier",
+                                    "quotaMetric": (
+                                        "generativelanguage.googleapis.com/"
+                                        "generate_content_free_tier_requests"
+                                    ),
+                                }
+                            ],
+                        },
+                        {
+                            "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                            "retryDelay": "45s",
+                        },
+                    ],
                 }
             },
             "fatal",
@@ -219,10 +371,42 @@ def test_gemini_missing_malformed_and_schema_invalid_output_is_not_success(
                 "error": {
                     "code": 429,
                     "status": "RESOURCE_EXHAUSTED",
-                    "message": "Quota exceeded for this model.",
+                    "message": "Quota exceeded for a per-minute quota.",
+                    "details": [
+                        {
+                            "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                            "violations": [
+                                {
+                                    "quotaId": (
+                                        "GenerateContentInputTokensPerModelPerMinute-FreeTier"
+                                    ),
+                                    "quotaMetric": (
+                                        "generativelanguage.googleapis.com/"
+                                        "generate_content_free_tier_input_token_count"
+                                    ),
+                                }
+                            ],
+                        }
+                    ],
                 }
             },
-            "fatal",
+            "retryable",
+        ),
+        (
+            {
+                "error": {
+                    "code": 429,
+                    "status": "RESOURCE_EXHAUSTED",
+                    "message": "Resource has been exhausted.",
+                    "details": [
+                        {
+                            "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                            "retryDelay": "1s",
+                        }
+                    ],
+                }
+            },
+            "retryable",
         ),
         ({"message": "429"}, "delivery_unknown"),
     ],
@@ -276,6 +460,15 @@ def test_gemini_count_failure_fails_closed_and_does_not_generate(
     with pytest.raises(RuntimeError, match="refusing to spend"):
         GeminiAdapter(transport=httpx.MockTransport(handler)).estimate_tokens(_request())
     assert calls == 1
+
+
+@pytest.mark.parametrize("count", [True, False, 1.0, -1, "12", None])
+def test_gemini_malformed_token_counts_fail_closed(count: Any) -> None:
+    adapter = GeminiAdapter(
+        transport=httpx.MockTransport(lambda request: _response({"totalTokens": count}))
+    )
+    with pytest.raises(RuntimeError, match="refusing to spend"):
+        adapter.estimate_tokens(_request())
 
 
 def test_gemini_count_malformed_json_fails_closed() -> None:

@@ -54,51 +54,33 @@ _REFUSAL_REASONS = frozenset(
     }
 )
 _INVALID_REASONS = frozenset({"MAX_TOKENS", "CONTINUATION", "MALFORMED_RESPONSE"})
-_UNENFORCED_SCHEMA_KEYS = frozenset(
-    {
-        "minLength",
-        "maxLength",
-        "minProperties",
-        "maxProperties",
-        "uniqueItems",
-        "contains",
-        "minContains",
-        "maxContains",
-        "default",
-        "min_length",
-        "max_length",
-        "min_properties",
-        "max_properties",
-        "unique_items",
-        "min_contains",
-        "max_contains",
-    }
-)
-_FATAL_429_MARKERS = (
-    "billing",
-    "prepay",
-    "prepaid",
-    "credit balance",
-    "spend cap",
-    "payment required",
-    "daily quota",
-    "quota exhausted",
-    "quota exceeded",
-    "exceeded your current quota",
-    "check your plan",
-    "depleted",
-    "insufficient quota",
-)
-_RATE_LIMIT_MARKERS = (
-    "rate limit",
-    "too many requests",
-    "per minute",
-    "per second",
-    "requests per",
-    "tokens per",
-    "rpm",
-    "tpm",
-)
+# The structured-output guide says: "minLength, maxLength, minProperties,
+# maxProperties, uniqueItems, contains, minContains, and maxContains ... are
+# not enforced ... and are ignored by the server." It also says those names'
+# snake_case variants are ignored. ``pattern`` is not in the guide's supported
+# string-property list (which does list ``format``), so reject it as outside
+# the documented subset. Keep this table aligned with that documentation.
+_UNENFORCED_SCHEMA_KEYS: dict[str, str] = {
+    "minLength": "ignored by Gemini",
+    "maxLength": "ignored by Gemini",
+    "minProperties": "ignored by Gemini",
+    "maxProperties": "ignored by Gemini",
+    "uniqueItems": "ignored by Gemini",
+    "contains": "ignored by Gemini",
+    "minContains": "ignored by Gemini",
+    "maxContains": "ignored by Gemini",
+    "min_length": "ignored by Gemini",
+    "max_length": "ignored by Gemini",
+    "min_properties": "ignored by Gemini",
+    "max_properties": "ignored by Gemini",
+    "unique_items": "ignored by Gemini",
+    "min_contains": "ignored by Gemini",
+    "max_contains": "ignored by Gemini",
+    "pattern": "not supported by Gemini's documented subset",
+    # ``default`` is an annotation that Gemini does not use to constrain
+    # output; rejecting it keeps the preflight contract fail-closed.
+    "default": "not enforced by Gemini",
+}
 
 
 def _scrub_error_text(text: str, key: str | None = None) -> str:
@@ -115,23 +97,25 @@ def _validate_schema(schema: dict[str, Any]) -> None:
     except Exception:
         raise ValueError("sync.ai.output_schema must be a valid JSON Schema.") from None
 
-    rejected: list[str] = []
+    rejected: list[tuple[str, str]] = []
 
-    def visit(value: Any) -> None:
+    def visit(value: Any, path: str = "$") -> None:
         if isinstance(value, dict):
-            rejected.extend(key for key in value if key in _UNENFORCED_SCHEMA_KEYS)
-            for child in value.values():
-                visit(child)
+            for key, child in value.items():
+                child_path = f"{path}.{key}"
+                if key in _UNENFORCED_SCHEMA_KEYS:
+                    rejected.append((key, child_path))
+                visit(child, child_path)
         elif isinstance(value, list):
-            for child in value:
-                visit(child)
+            for index, child in enumerate(value):
+                visit(child, f"{path}[{index}]")
 
     visit(schema)
     if rejected:
-        names = ", ".join(sorted(set(rejected)))
+        findings = ", ".join(f"{keyword} at {path}" for keyword, path in rejected)
         raise ValueError(
             "sync.ai.output_schema uses Gemini-unsupported or unenforced "
-            f"keyword(s): {names}. Remove them or enforce them after generation."
+            f"keyword(s): {findings}. Remove them or enforce them after generation."
         )
 
 
@@ -163,12 +147,6 @@ def _error_body(response: httpx.Response) -> dict[str, Any]:
     return body if isinstance(body, dict) else {}
 
 
-def _error_message(body: dict[str, Any]) -> str:
-    error = body.get("error")
-    message = error.get("message") if isinstance(error, dict) else None
-    return message.lower() if isinstance(message, str) else ""
-
-
 def _is_rate_limit_429(body: dict[str, Any]) -> bool:
     error = body.get("error")
     if not isinstance(error, dict):
@@ -177,21 +155,12 @@ def _is_rate_limit_429(body: dict[str, Any]) -> bool:
     status = error.get("status")
     code_text = code.upper() if isinstance(code, str) else ""
     status_text = status.upper() if isinstance(status, str) else ""
-    message = _error_message(body)
     if code_text in {"RATE_LIMIT_EXCEEDED", "TOO_MANY_REQUESTS"}:
         return True
     if code_text in {"QUOTA_EXCEEDED", "PAYMENT_REQUIRED"}:
         return False
     if status_text == "RESOURCE_EXHAUSTED":
-        # The troubleshooting guide names 429 RESOURCE_EXHAUSTED as a retry
-        # case. Explicit billing/daily/prepay exhaustion is not that case.
-        if any(marker in message for marker in _FATAL_429_MARKERS):
-            return False
-        return (
-            not message
-            or message == "resource has been exhausted (e.g. check quota)."
-            or any(marker in message for marker in _RATE_LIMIT_MARKERS)
-        )
+        return _classify_resource_exhausted(body) == "retryable"
     return False
 
 
@@ -203,12 +172,67 @@ def _is_fatal_429(body: dict[str, Any]) -> bool:
     status = error.get("status")
     code_text = code.upper() if isinstance(code, str) else ""
     status_text = status.upper() if isinstance(status, str) else ""
-    message = _error_message(body)
     return (
         code_text in {"QUOTA_EXCEEDED", "PAYMENT_REQUIRED"}
         or status_text == "PAYMENT_REQUIRED"
-        or any(marker in message for marker in _FATAL_429_MARKERS)
+        or _classify_resource_exhausted(body) == "fatal"
     )
+
+
+def _detail_type(detail: dict[str, Any]) -> str:
+    value = detail.get("@type")
+    return value.lower() if isinstance(value, str) else ""
+
+
+def _quota_names(body: dict[str, Any]) -> list[str]:
+    error = body.get("error")
+    details = error.get("details") if isinstance(error, dict) else None
+    if not isinstance(details, list):
+        return []
+    names: list[str] = []
+    for detail in details:
+        if not isinstance(detail, dict) or "quotafailure" not in _detail_type(detail):
+            continue
+        violations = detail.get("violations")
+        if not isinstance(violations, list):
+            continue
+        for violation in violations:
+            if not isinstance(violation, dict):
+                continue
+            for key in ("quotaId", "quotaMetric", "description"):
+                value = violation.get(key)
+                if isinstance(value, str):
+                    names.append(value.lower())
+    return names
+
+
+def _has_retry_info(body: dict[str, Any]) -> bool:
+    error = body.get("error")
+    details = error.get("details") if isinstance(error, dict) else None
+    return isinstance(details, list) and any(
+        isinstance(detail, dict) and "retryinfo" in _detail_type(detail) for detail in details
+    )
+
+
+def _classify_resource_exhausted(body: dict[str, Any]) -> AiErrorKind | None:
+    """Classify documented RESOURCE_EXHAUSTED quota detail shapes.
+
+    Gemini documents minute-based RPM/TPM limits separately from daily RPD
+    quotas. A daily/billing name wins over RetryInfo: a reset delay does not
+    make a quota that cannot succeed during this run retryable.
+    """
+    names = _quota_names(body)
+    normalized = "".join(character for character in " ".join(names) if character.isalnum())
+    if any(
+        marker in normalized
+        for marker in ("perday", "daily", "billing", "spendcap", "prepay", "credit")
+    ):
+        return "fatal"
+    if any(marker in normalized for marker in ("perminute", "persecond", "rolling", "rpm", "tpm")):
+        return "retryable"
+    if _has_retry_info(body):
+        return "retryable"
+    return None
 
 
 def _retry_after(response: httpx.Response) -> float | None:
@@ -276,7 +300,7 @@ class GeminiAdapter(AiClient):
 
     @staticmethod
     def _generation_payload(request: AiRequest) -> dict[str, Any]:
-        return {
+        payload: dict[str, Any] = {
             "contents": [{"role": "user", "parts": [{"text": request.prompt}]}],
             "generationConfig": {
                 "responseMimeType": "application/json",
@@ -285,6 +309,11 @@ class GeminiAdapter(AiClient):
                 "maxOutputTokens": request.max_output_tokens,
             },
         }
+        if request.system_prompt:
+            payload["systemInstruction"] = {
+                "parts": [{"text": request.system_prompt}],
+            }
+        return payload
 
     def _key(self, request: AiRequest) -> str:
         key = os.environ.get(request.api_key_env)
@@ -351,7 +380,12 @@ class GeminiAdapter(AiClient):
         )
 
     def estimate_tokens(self, request: AiRequest) -> int:
-        body = {"generateContentRequest": self._generation_payload(request)}
+        body = {
+            "generateContentRequest": {
+                "model": f"models/{request.model}",
+                **self._generation_payload(request),
+            }
+        }
         try:
             response = self._post(request, "countTokens", body)
             outcome = self._response_error(response)
@@ -381,7 +415,7 @@ class GeminiAdapter(AiClient):
                 "Gemini input token counting failed; refusing to spend model tokens."
             ) from None
         count = result.get("totalTokens") if isinstance(result, dict) else None
-        if not isinstance(count, int) or count < 0:
+        if type(count) is not int or count < 0:
             raise RuntimeError(
                 "Gemini input token counting returned no safe token estimate; "
                 "refusing to spend model tokens."
