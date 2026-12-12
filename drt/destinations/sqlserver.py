@@ -443,8 +443,11 @@ class SQLServerDestination(BaseSqlDestination):
     @staticmethod
     def _error_number(exc: Exception) -> int | None:
         """Return pymssql's numeric server error code, when present."""
-        if exc.args and isinstance(exc.args[0], int) and not isinstance(exc.args[0], bool):
-            return exc.args[0]
+        first = exc.args[0] if exc.args else None
+        if isinstance(first, tuple) and first:  # some drivers nest: ((245, b"msg"),)
+            first = first[0]
+        if isinstance(first, int) and not isinstance(first, bool):
+            return first
         return None
 
     @classmethod
@@ -534,6 +537,17 @@ class SQLServerDestination(BaseSqlDestination):
         raise SQLServerBatchError(
             "SQL Server batch write failed; no individual row was attributed."
         ) from None
+
+    @classmethod
+    def _raise_replay_batch_error(cls, conn: Any, cause: Exception, committed: int) -> None:
+        """A non-row error during row-by-row replay.
+
+        Earlier replay rows are already durable, so a plain batch error would invite a
+        blind re-send of the whole batch (duplicate inserts / repeated side effects).
+        """
+        if committed:
+            cls._raise_delivery_unknown(conn, cause)
+        cls._raise_batch_error(conn, cause)
 
     @classmethod
     def _rollback_replay_row_or_raise(cls, conn: Any) -> None:
@@ -775,6 +789,7 @@ class SQLServerDestination(BaseSqlDestination):
         schema: dict[str, str] | None,
     ) -> None:
         """Replay an insert batch as one transaction per row after batch rollback."""
+        committed = 0
         for index, record in enumerate(records):
             columns = list(record)
             statement = self._build_insert_sql(self._table_name(config), columns)
@@ -788,11 +803,12 @@ class SQLServerDestination(BaseSqlDestination):
                 if self._is_delivery_unknown(exc):
                     self._raise_delivery_unknown(conn, exc)
                 if not self._is_skippable_row_error(exc):
-                    self._raise_batch_error(conn, exc)
+                    self._raise_replay_batch_error(conn, exc, committed)
                 self._rollback_replay_row_or_raise(conn)
                 self._record_row_error(result, base_index + index, record, exc)
                 continue
             self._commit_or_raise_delivery_unknown(conn)
+            committed += 1
             result.success += 1
 
     def _replay_merge_rows(
@@ -807,6 +823,7 @@ class SQLServerDestination(BaseSqlDestination):
     ) -> None:
         """Replay a merge batch as one transaction per row after batch rollback."""
         assert config.upsert_key
+        committed = 0
         for index, record in enumerate(records):
             columns = list(record)
             update_columns = [column for column in columns if column not in config.upsert_key]
@@ -829,11 +846,12 @@ class SQLServerDestination(BaseSqlDestination):
                 if self._is_delivery_unknown(exc):
                     self._raise_delivery_unknown(conn, exc)
                 if not self._is_skippable_row_error(exc):
-                    self._raise_batch_error(conn, exc)
+                    self._raise_replay_batch_error(conn, exc, committed)
                 self._rollback_replay_row_or_raise(conn)
                 self._record_row_error(result, base_index + index, record, exc)
                 continue
             self._commit_or_raise_delivery_unknown(conn)
+            committed += 1
             result.success += 1
 
     def _write_insert_batch_skip(

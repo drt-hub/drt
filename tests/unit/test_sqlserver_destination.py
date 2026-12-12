@@ -1397,3 +1397,20 @@ def test_operational_error_without_a_number_stays_delivery_unknown() -> None:
     from drt.destinations.sqlserver import SQLServerDestination
 
     assert SQLServerDestination._is_delivery_unknown(OperationalError("boom")) is True
+
+
+def test_nested_pymssql_error_tuple_is_classified_by_number() -> None:
+    from drt.destinations.sqlserver import SQLServerDestination
+
+    assert SQLServerDestination._is_delivery_unknown(OperationalError((245, b"x"))) is False
+    assert SQLServerDestination._is_delivery_unknown(OperationalError((20003, b"x"))) is True
+
+
+def test_non_row_error_after_a_committed_replay_row_is_delivery_unknown() -> None:
+    from drt.destinations.sqlserver import SQLServerBatchError, SQLServerDestination
+
+    conn = MagicMock()
+    with pytest.raises(DeliveryUnknownError):
+        SQLServerDestination._raise_replay_batch_error(conn, RuntimeError("boom"), 1)
+    with pytest.raises(SQLServerBatchError):
+        SQLServerDestination._raise_replay_batch_error(conn, RuntimeError("boom"), 0)
