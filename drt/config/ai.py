@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from jsonschema import Draft202012Validator
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from drt.templates.renderer import validate_sandboxed_template_syntax
 
@@ -23,7 +23,7 @@ class AiConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal["anthropic"] = "anthropic"
+    provider: Literal["anthropic", "gemini"] = "anthropic"
     mode: Literal["realtime"] = "realtime"
     model: str = Field(min_length=1)
     prompt: str = Field(min_length=1)
@@ -61,3 +61,10 @@ class AiConfig(BaseModel):
         if value.get("type") != "object":
             raise ValueError("sync.ai.output_schema must describe a JSON object.")
         return value
+
+    @model_validator(mode="after")
+    def _provider_default_auth(self) -> AiConfig:
+        """Give Gemini its provider-specific key default without changing auth shape."""
+        if self.provider == "gemini" and not self.auth.model_fields_set:
+            self.auth = self.auth.model_copy(update={"api_key_env": "GEMINI_API_KEY"})
+        return self
