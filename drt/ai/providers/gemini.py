@@ -79,6 +79,7 @@ _UNENFORCED_SCHEMA_KEYS: dict[str, str] = {
     "min_contains": "ignored by Gemini",
     "max_contains": "ignored by Gemini",
     "pattern": "not supported by Gemini's documented subset",
+    "format": "not enforced locally",
     # ``default`` is an annotation that Gemini does not use to constrain
     # output; rejecting it keeps the preflight contract fail-closed.
     "default": "not enforced by Gemini",
@@ -91,7 +92,6 @@ _SUPPORTED_SCHEMA_KEYS = frozenset(
         "anyOf",
         "description",
         "enum",
-        "format",
         "items",
         "maximum",
         "maxItems",
@@ -332,7 +332,7 @@ def _text_from_candidate(candidate: dict[str, Any]) -> str | None:
     if not isinstance(parts, list):
         return None
     for part in parts:
-        if isinstance(part, dict):
+        if isinstance(part, dict) and part.get("thought") is not True:
             text = part.get("text")
             if isinstance(text, str):
                 return text

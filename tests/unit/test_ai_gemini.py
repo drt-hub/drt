@@ -291,9 +291,10 @@ def test_gemini_rejects_nested_unsupported_schema_keyword_with_path(
         GeminiAdapter().render_request(_config(output_schema=schema), "prompt")
 
 
-def test_gemini_accepts_documented_format_keyword() -> None:
+def test_gemini_rejects_format_keyword_at_config_validation() -> None:
     schema = {"type": "object", "properties": {"date": {"type": "string", "format": "date"}}}
-    GeminiAdapter().render_request(_config(output_schema=schema), "prompt")
+    with pytest.raises(ValueError, match="format"):
+        _config(output_schema=schema)
 
 
 @pytest.mark.parametrize("additional_properties", [True, False])
@@ -389,6 +390,53 @@ def test_gemini_missing_malformed_and_schema_invalid_output_is_not_success(
 ) -> None:
     adapter = GeminiAdapter(transport=httpx.MockTransport(lambda request: _response(payload)))
     assert adapter.generate(_request()).kind == "invalid_output"
+
+
+def test_gemini_ignores_thought_parts_when_extracting_output() -> None:
+    adapter = GeminiAdapter(
+        transport=httpx.MockTransport(
+            lambda request: _response(
+                {
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {
+                                "parts": [
+                                    {"thought": True, "text": '{"label":"thought"}'},
+                                    {"text": '{"label":"answer"}'},
+                                ]
+                            },
+                        }
+                    ]
+                }
+            )
+        )
+    )
+    outcome = adapter.generate(_request())
+    assert outcome.kind == "success"
+    assert outcome.output == {"label": "answer"}
+
+
+def test_gemini_thought_only_response_is_invalid_output() -> None:
+    adapter = GeminiAdapter(
+        transport=httpx.MockTransport(
+            lambda request: _response(
+                {
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {
+                                "parts": [{"thought": True, "text": '{"label":"thought"}'}]
+                            },
+                        }
+                    ]
+                }
+            )
+        )
+    )
+    outcome = adapter.generate(_request())
+    assert outcome.kind == "invalid_output"
+    assert outcome.error_category == "missing_content"
 
 
 @pytest.mark.parametrize(
