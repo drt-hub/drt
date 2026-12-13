@@ -149,6 +149,7 @@ class OutcomeAwareFakeDestination(FakeDestination):
         commit_error: BaseException | None = None,
         commit_result: SyncResult | None = None,
         abort_error: BaseException | None = None,
+        commit_applies_before_error: bool = False,
         unforced_guard_failure: bool = False,
     ) -> None:
         super().__init__(fail_indices)
@@ -157,6 +158,7 @@ class OutcomeAwareFakeDestination(FakeDestination):
         self.commit_error = commit_error
         self.commit_result = commit_result
         self.abort_error = abort_error
+        self.commit_applies_before_error = commit_applies_before_error
         self.unforced_guard_failure = unforced_guard_failure
 
     def load(
@@ -175,9 +177,12 @@ class OutcomeAwareFakeDestination(FakeDestination):
         sync_options: SyncOptions,
     ) -> SyncResult | None:
         self.events.append("commit_sync")
+        if self.commit_applies_before_error:
+            self.destructive_work += 1
         if self.commit_error is not None:
             raise self.commit_error
-        self.destructive_work += 1
+        if not self.commit_applies_before_error:
+            self.destructive_work += 1
         return self.commit_result
 
     def abort_sync(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
@@ -356,19 +361,25 @@ def test_outcome_aware_ambiguous_commit_does_not_abort(tmp_path: Path) -> None:
     assert destination.events == ["commit_sync", "reset_write_state"]
 
 
-def test_outcome_aware_commit_error_aborts_before_reset(tmp_path: Path) -> None:
-    destination = OutcomeAwareFakeDestination(commit_error=RuntimeError("commit failed"))
+def test_outcome_aware_commit_error_after_partial_apply_does_not_abort(tmp_path: Path) -> None:
+    sync = _make_sync()
+    destination = OutcomeAwareFakeDestination(
+        commit_error=RuntimeError("commit failed"),
+        commit_applies_before_error=True,
+    )
 
     with pytest.raises(RuntimeError, match="commit failed"):
         run_sync(
-            _make_sync(),
+            sync,
             FakeSource([{"id": 1}]),
             destination,
             _make_profile(),
             tmp_path,
         )
 
-    assert destination.events == ["commit_sync", "abort_sync", "reset_write_state"]
+    assert destination.events == ["commit_sync", "reset_write_state"]
+    assert destination.destructive_work == 1
+    assert sync.sync._outcome_aware_commit_delivery_unknown is True
 
 
 class DeliveryUnknownError(RuntimeError):

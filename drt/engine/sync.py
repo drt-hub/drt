@@ -251,9 +251,12 @@ def _dispatch_commit(
         sync_options._outcome_aware_commit_attempted = True
         try:
             result = destination.commit_sync(config, sync_options)
-        except BaseException as exc:
-            if _commit_failure_is_delivery_unknown(exc):
-                sync_options._outcome_aware_commit_delivery_unknown = True
+        except BaseException:
+            # A commit exception leaves the target outcome unknown even when
+            # the destination did not attach its own delivery-unknown marker.
+            # Never run abort_sync after that point: it may destroy a commit
+            # that already reached the live target.
+            sync_options._outcome_aware_commit_delivery_unknown = True
             raise
         if result is not None and _commit_failure_is_delivery_unknown(result):
             sync_options._outcome_aware_commit_delivery_unknown = True
@@ -2731,6 +2734,8 @@ def _run_sync_body(
         if idempotency_ledger is not None and not is_staged and not _swap_mode
         else None
     )
+    deferred_commit_ledger_keys: list[str] = []
+    deferred_commit_audit_entries: list[AuditEntry] = []
 
     # Compliance audit trail (#1100) — same exclusions as the ledger above,
     # for the same reason: a batch's reported success under `is_staged` or
@@ -3379,10 +3384,10 @@ def _run_sync_body(
                 # (result.row_errors[*].batch_index indexes into the
                 # record_batch just sent). Ordinary destinations write both
                 # records here, keeping the crash-loses-data window scoped to
-                # one batch. A PendingFlushCapable backfill destination only
-                # queued these successes, so the window driver defers both
-                # mutations until flush_pending() acknowledges durable target
-                # acceptance.
+                # one batch. Outcome-aware destinations defer both mutations
+                # until commit_sync() succeeds; a PendingFlushCapable
+                # backfill destination defers them until flush_pending()
+                # acknowledges durable target acceptance.
                 needs_delivered_at = (
                     idempotency_ledger is not None
                     and any(k is not None for k in batch_idempotency_keys)
@@ -3402,7 +3407,13 @@ def _run_sync_body(
                     defer_until_flush = window_bounds is not None and isinstance(
                         destination, PendingFlushCapable
                     )
-                    if defer_until_flush:
+                    defer_until_commit = (
+                        isinstance(destination, OutcomeAwareFinalizer) and not defer_until_flush
+                    )
+                    if defer_until_commit:
+                        deferred_commit_ledger_keys.extend(delivered_keys)
+                        deferred_commit_audit_entries.extend(audit_entries)
+                    elif defer_until_flush:
                         total_result._deferred_ledger_keys.extend(delivered_keys)
                         total_result._deferred_audit_entries.extend(audit_entries)
                     else:
@@ -3681,6 +3692,24 @@ def _run_sync_body(
             if commit_result.failed > 0:
                 total_result._stream_consumed = False
                 stream_consumed = False
+
+        if (
+            isinstance(destination, OutcomeAwareFinalizer)
+            and getattr(sync.sync, "_outcome_aware_commit_succeeded", False)
+            and (deferred_commit_ledger_keys or deferred_commit_audit_entries)
+        ):
+            _record_confirmed_delivery(
+                idempotency_ledger=idempotency_ledger,
+                audit_trail=audit_trail,
+                sync_name=sync.name,
+                run_id=total_result.run_id,
+                sync_run_id=total_result.sync_run_id,
+                destination_type=sync.destination.type,
+                delivered_keys=deferred_commit_ledger_keys,
+                audit_entries=deferred_commit_audit_entries,
+                delivered_at=datetime.now(timezone.utc).isoformat(),
+                renew_idempotency_marks=renew_idempotency_marks,
+            )
 
     if sync.sync._forced_guard_trips:
         total_result.guards = {
