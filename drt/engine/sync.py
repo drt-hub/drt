@@ -2086,7 +2086,12 @@ def _mark_post_load_replay_warning(
         return
     if _POST_LOAD_REPLAY_WARNING not in result.warnings:
         result.warnings.append(_POST_LOAD_REPLAY_WARNING)
-        observer.on_warning(sync_name, _POST_LOAD_REPLAY_WARNING)
+        try:
+            observer.on_warning(sync_name, _POST_LOAD_REPLAY_WARNING)
+        except Exception:
+            # The warning is advisory; never let a broken observer replace the
+            # failure whose replay risk it is reporting.
+            pass
     _attach_hook_failure_metadata(exc, result)
 
 
@@ -3698,8 +3703,12 @@ def _run_sync_body(
     # above reflects rows *seen* during extraction regardless of dry_run,
     # since extraction itself is not skipped; only destination.load() is.
     if notify_completion:
-        observer.on_sync_completed(
-            sync.name, total_result, started_at, new_cursor_value, cursor_field
-        )
+        try:
+            observer.on_sync_completed(
+                sync.name, total_result, started_at, new_cursor_value, cursor_field
+            )
+        except BaseException as exc:
+            _mark_post_load_replay_warning(exc, total_result, observer, sync.name)
+            raise
 
     return total_result

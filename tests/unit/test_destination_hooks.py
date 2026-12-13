@@ -246,8 +246,9 @@ class _Destination:
 
 
 class _CompletionFailureObserver(NullObserver):
-    def __init__(self) -> None:
+    def __init__(self, *, fail_warning: bool = False) -> None:
         self.warnings: list[tuple[str, str]] = []
+        self.fail_warning = fail_warning
 
     def on_sync_completed(
         self,
@@ -261,6 +262,8 @@ class _CompletionFailureObserver(NullObserver):
         raise RuntimeError("state promotion failed after hook commit")
 
     def on_warning(self, sync_name: str, message: str) -> None:
+        if self.fail_warning:
+            raise RuntimeError("warning observer failed")
         self.warnings.append((sync_name, message))
 
 
@@ -369,6 +372,29 @@ def test_completed_post_load_hook_warns_when_a_later_step_fails(tmp_path: Path) 
         "side effects again (hooks are at-least-once)."
     ]
     assert observer.warnings == [("destination_hook", metadata["warnings"][0])]
+
+
+def test_warning_observer_cannot_mask_post_load_completion_failure(tmp_path: Path) -> None:
+    observer = _CompletionFailureObserver(fail_warning=True)
+
+    with pytest.raises(RuntimeError, match="state promotion failed") as raised:
+        run_sync(
+            _sync(),
+            _Source([{"id": 1, "updated_at": "2026-12-10T00:00:00+00:00"}]),  # type: ignore[arg-type]
+            _Destination(),  # type: ignore[arg-type]
+            SQLiteProfile(type="sqlite", database=":memory:"),
+            tmp_path,
+            observer=observer,
+            allow_hooks=True,
+            hook_entry_point="test",
+        )
+
+    metadata = hook_failure_metadata(raised.value)
+    assert metadata is not None
+    assert metadata["warnings"] == [
+        "post_load hook completed before the sync failed; retry/replay may execute its "
+        "side effects again (hooks are at-least-once)."
+    ]
 
 
 def test_post_load_is_skipped_for_dry_run(tmp_path: Path) -> None:
