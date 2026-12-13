@@ -50,9 +50,7 @@ CLAUDE_CODE_STARTUP_WARNING = (
     "binary with the user's own authentication and does not handle credentials."
 )
 _CLAUDE_CODE_PROCESS_LIMIT = threading.Semaphore(1)
-_PROXY_ENV_NAMES = frozenset(
-    {"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"}
-)
+_PROXY_ENV_NAMES = frozenset({"http_proxy", "https_proxy", "no_proxy"})
 
 
 def _proxy_has_userinfo(value: str) -> bool:
@@ -88,14 +86,20 @@ def _child_environment(extra_names: list[str]) -> dict[str, str]:
         "LC_",
         "XDG_",
     )
-    # Keep the common lowercase spellings of proxy variables usable without
-    # broadening the allowlist to arbitrary lowercase environment variables.
+    # Keep proxy variable spellings usable without broadening the allowlist to
+    # arbitrary case variants of other environment variables.
     requested = set(extra_names)
+    requested_proxy_names = {name.casefold() for name in requested}
     child_env: dict[str, str] = {}
     for name, value in os.environ.items():
-        if name not in exact and name not in requested and not name.startswith(prefixes):
+        is_proxy_name = name.casefold() in _PROXY_ENV_NAMES
+        if not (name in exact or is_proxy_name or name in requested or name.startswith(prefixes)):
             continue
-        if name in _PROXY_ENV_NAMES and _proxy_has_userinfo(value) and name not in requested:
+        if (
+            is_proxy_name
+            and _proxy_has_userinfo(value)
+            and name.casefold() not in requested_proxy_names
+        ):
             continue
         child_env[name] = value
     return child_env

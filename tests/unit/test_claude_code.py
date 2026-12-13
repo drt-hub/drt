@@ -841,6 +841,8 @@ def test_claude_code_drops_credentialed_proxy_by_default_and_allows_explicit_opt
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     binary, record_path = _binary(tmp_path, monkeypatch)
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
     monkeypatch.setenv("HTTP_PROXY", "http://proxy-user:proxy-password@proxy.invalid:8080")
     monkeypatch.setenv("HTTPS_PROXY", "https://proxy-user:proxy-password@proxy.invalid:8443")
     monkeypatch.setenv("NO_PROXY", "example.invalid")
@@ -850,6 +852,22 @@ def test_claude_code_drops_credentialed_proxy_by_default_and_allows_explicit_opt
     assert "HTTP_PROXY" not in default_env
     assert "HTTPS_PROXY" not in default_env
     assert default_env["NO_PROXY"] == "example.invalid"
+
+    monkeypatch.setenv("http_proxy", "http://proxy.invalid:8080")
+    monkeypatch.setenv("https_proxy", "https://proxy.invalid:8443")
+    monkeypatch.setenv("no_proxy", "lower.example.invalid")
+    assert ClaudeCodeAdapter().generate(_request(binary)).kind == "success"
+    lowercase_default_env = json.loads(record_path.read_text(encoding="utf-8"))["env"]
+    assert lowercase_default_env["http_proxy"] == "http://proxy.invalid:8080"
+    assert lowercase_default_env["https_proxy"] == "https://proxy.invalid:8443"
+    assert lowercase_default_env["no_proxy"] == "lower.example.invalid"
+
+    monkeypatch.setenv("http_proxy", "http://lower-user:lower-password@proxy.invalid:8080")
+    monkeypatch.setenv("https_proxy", "https://lower-user:lower-password@proxy.invalid:8443")
+    assert ClaudeCodeAdapter().generate(_request(binary)).kind == "success"
+    lowercase_credentialed_env = json.loads(record_path.read_text(encoding="utf-8"))["env"]
+    assert "http_proxy" not in lowercase_credentialed_env
+    assert "https_proxy" not in lowercase_credentialed_env
 
     monkeypatch.setenv("HTTP_PROXY", "http://proxy-user:proxy-password@[::1")
     assert ClaudeCodeAdapter().generate(_request(binary)).kind == "success"
@@ -862,6 +880,8 @@ def test_claude_code_drops_credentialed_proxy_by_default_and_allows_explicit_opt
         "DRT_FAKE_CLAUDE_MODE",
         "HTTP_PROXY",
         "HTTPS_PROXY",
+        "http_proxy",
+        "https_proxy",
     ]
     assert (
         ClaudeCodeAdapter().generate(_request(binary, env_passthrough=fake_env)).kind == "success"
@@ -869,6 +889,8 @@ def test_claude_code_drops_credentialed_proxy_by_default_and_allows_explicit_opt
     opted_in_env = json.loads(record_path.read_text(encoding="utf-8"))["env"]
     assert opted_in_env["HTTP_PROXY"].startswith("http://proxy-user:proxy-password@")
     assert opted_in_env["HTTPS_PROXY"].startswith("https://proxy-user:proxy-password@")
+    assert opted_in_env["http_proxy"].startswith("http://lower-user:lower-password@")
+    assert opted_in_env["https_proxy"].startswith("https://lower-user:lower-password@")
 
 
 def test_claude_code_probes_and_call_do_not_inherit_parent_secrets(
