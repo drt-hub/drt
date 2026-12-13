@@ -1264,8 +1264,21 @@ class ClickHouseDestination:
             ) from None
 
     def reset_write_state(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
-        """Clear per-run managed-table state after real or preview runs."""
-        del config, sync_options
+        """Drop an incomplete swap shadow and clear per-run state."""
+        cleanup_error: Exception | None = None
+        if self._swap_shadow_created and self._swap_table is not None:
+            client = None
+            try:
+                assert isinstance(config, ClickHouseDestinationConfig)
+                client = self._connect(config)
+                shadow = self._quote_ident(f"{self._swap_table}__drt_swap")
+                client.command(tag_query(f"DROP TABLE IF EXISTS {shadow}", sync_options))
+            except Exception as exc:  # noqa: BLE001 — cleanup must not mask the run error
+                cleanup_error = exc
+            finally:
+                if client is not None:
+                    client.close()
+
         self._replace_truncated = False
         self._swap_shadow_created = False
         self._swap_table = None
@@ -1281,6 +1294,9 @@ class ClickHouseDestination:
         self._managed_engine_version_column = None
         self._managed_json_columns = set()
         self._managed_decimal_string_columns = set()
+
+        if cleanup_error is not None:
+            raise cleanup_error
 
     def load(
         self,

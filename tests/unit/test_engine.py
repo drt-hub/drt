@@ -282,6 +282,25 @@ def test_outcome_aware_unforced_guard_failure_aborts(tmp_path: Path) -> None:
     assert destination.destructive_work == 0
 
 
+def test_incomplete_outcome_aware_run_is_recorded_as_failed(tmp_path: Path) -> None:
+    from drt.state.history import HistoryManager
+
+    destination = OutcomeAwareFakeDestination(unforced_guard_failure=True)
+    history = HistoryManager(tmp_path)
+
+    result = run_sync(
+        _make_sync(),
+        FakeSource([{"id": 1}]),
+        destination,
+        _make_profile(),
+        tmp_path,
+        history_manager=history,
+    )
+
+    assert result.failed == 0
+    assert history.read("test_sync")[0].status == "failed"
+
+
 def test_outcome_aware_ai_stop_aborts_without_commit(tmp_path: Path) -> None:
     sync = SyncConfig.model_validate(
         {
@@ -2654,6 +2673,41 @@ class FakeDestinationWithResetWriteState:
         self.reset_args = (config, sync_options)
 
 
+class FakeLegacyStagingDestination(FakeDestinationWithResetWriteState):
+    """Legacy finalizer with a separate, non-destructive failure cleanup path."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.staging = False
+        self.finalize_call_count = 0
+
+    def load(
+        self,
+        records: list[dict],
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult:
+        self.staging = True
+        return super().load(records, config, sync_options)
+
+    def finalize_sync(
+        self,
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult:
+        self.finalize_call_count += 1
+        self.staging = False
+        return SyncResult()
+
+    def reset_write_state(
+        self,
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> None:
+        super().reset_write_state(config, sync_options)
+        self.staging = False
+
+
 class _RaisingAfterNSource:
     """Yields the first ``n`` rows, then raises -- simulates a dropped
     source connection mid-extraction (#1145). ``n=0`` raises before any
@@ -2733,6 +2787,25 @@ def test_reset_write_state_called_when_source_raises_after_first_batch(tmp_path:
 
     assert dest.calls == [[{"id": 0}, {"id": 1}, {"id": 2}]]
     assert dest.reset_call_count == 1
+
+
+def test_legacy_staging_is_cleaned_without_running_finalize_on_source_failure(
+    tmp_path: Path,
+) -> None:
+    destination = FakeLegacyStagingDestination()
+
+    with pytest.raises(RuntimeError, match="source connection dropped"):
+        run_sync(
+            _make_sync(batch_size=3),
+            _RaisingAfterNSource([{"id": i} for i in range(5)], n=3),
+            destination,
+            _make_profile(),
+            tmp_path,
+        )
+
+    assert destination.staging is False
+    assert destination.finalize_call_count == 0
+    assert destination.reset_call_count == 1
 
 
 def test_reset_write_state_called_when_source_raises_before_any_batch(tmp_path: Path) -> None:

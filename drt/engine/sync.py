@@ -1482,7 +1482,26 @@ def run_sync(
         # Skip dry-run so test/preview invocations don't pollute history.
         if not dry_run and history_manager is not None:
             try:
+                incomplete_outcome_aware = (
+                    isinstance(destination, OutcomeAwareFinalizer)
+                    and calculate_run_outcome(
+                        total_result,
+                        body_returned_normally=raised is None,
+                        source_consumed=getattr(total_result, "_stream_consumed", False),
+                        unforced_guard_failure=bool(
+                            getattr(sync.sync, "_unforced_guard_failure", False)
+                        ),
+                    )
+                    is RunOutcome.ABORT
+                )
                 if raised is not None:
+                    status = "failed"
+                elif incomplete_outcome_aware:
+                    # An outcome-aware destination did not commit this run.
+                    # This can happen without an exception (for example, an
+                    # interruption or an unforced guard), so do not record it
+                    # as a successful history entry merely because no row
+                    # failure was reported.
                     status = "failed"
                 elif total_result.interrupted:
                     status = "partial"
