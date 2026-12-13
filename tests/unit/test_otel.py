@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import Any
@@ -108,9 +109,13 @@ class _FakeMetricsApi:
 
 
 @pytest.fixture(autouse=True)
-def _reset_state(monkeypatch: pytest.MonkeyPatch) -> None:
+def _reset_state(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
     otel._STATE = otel._ProviderState()
     monkeypatch.setattr(otel, "_load_observability_block", lambda _config_dir=None: None)
+    yield
+    # A test's fake tracer/meter would otherwise stay cached in the module state and leak
+    # into whichever unrelated test the same xdist worker runs next.
+    otel._STATE = otel._ProviderState()
 
 
 def test_get_tracer_returns_noop_when_otel_is_missing(monkeypatch: pytest.MonkeyPatch) -> None:
