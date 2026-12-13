@@ -80,11 +80,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **SQL Server destination** ([ADR 0027](docs/adr/0027-sql-server-destination.md)): adds a
   `pymssql` destination with SQL-auth fields, bracket-quoted schema-qualified targets,
   append-only inserts, and transaction-scoped `UPDATE`-then-`INSERT` keyed writes. The
-  implementation uses a conservative 2000-parameter budget, savepoint row recovery,
+  implementation uses a conservative 2000-parameter budget and batch rollback with
+  row-by-row replay for `on_error: skip`,
   read-only query support, and no guessed TLS/ODBC/Azure-auth surface. `sync.mode: replace`
   (a multi-batch replace cannot be made atomic yet), managed DDL (`manage_table` /
   `on_schema_change`), mirror, replace swap/staging strategies, destination hooks, and
-  windowed backfill are not supported yet and fail closed. No cloud smoke test is included.
+  windowed backfill are not supported yet and fail closed. A real SQL Server container
+  smoke suite now verifies the write and metadata behavior against SQL Server 2022
+  ([#1426](https://github.com/drt-hub/drt/issues/1426)).
 ### Added
 
 - **PostgreSQL destination hook statement guard:** runtime and configuration
