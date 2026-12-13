@@ -89,7 +89,12 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
         "read-back and DuckDB-specific plan/diff support are not yet implemented "
         "(later ADR 0026 slices).",
     ),
-    "clickhouse": _SQL_READ,
+    "clickhouse": PlanCoverage(
+        "available",
+        "Managed-table CREATE/ALTER statements are previewed for append/upsert-family syncs; "
+        "ClickHouse supports on_schema_change: fail and append_new_columns only; managed mirror "
+        "and replace configurations are rejected.",
+    ),
     "bigquery": PlanCoverage(
         "partial",
         "Only `mode: insert` (append-only) can be planned. `merge`, mirror and replace need a "
