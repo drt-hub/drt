@@ -590,43 +590,14 @@ class BaseSqlDestination:
         config: DestinationConfig,
         sync_options: SyncOptions,
     ) -> None:
-        """Clean incomplete swap work and clear per-run state.
-
-        ``finalize_sync`` is the legacy commit hook and must not run after a
-        source-side failure or interruption.  A replace-swap shadow created by
-        an earlier successful batch still needs to be removed, though; leaving
-        it behind lets a reused destination instance retain an incomplete
-        cutover candidate and leaks a database object.  Mirror bookkeeping is
-        process-local, so clearing it below is its complete cleanup path.
-        """
-        cleanup_error: Exception | None = None
-        if self._swap_shadow_created and self._swap_table is not None:
-            conn = None
-            cur = None
-            try:
-                conn = self._dialect_connect(config, getattr(sync_options, "_query_tags", None))
-                cur = _tagged_cursor(conn.cursor(), sync_options)
-                cur.execute(self._build_drop_table(self._shadow_name(self._swap_table)))
-                self._commit_mirror(conn)
-            except Exception as exc:  # noqa: BLE001 — cleanup must not mask the run error
-                cleanup_error = exc
-            finally:
-                if conn is not None:
-                    conn.close()
-
-        self._replace_truncated = False
-        self._reset_swap_state()
-        self._mirror_keys = None
-        self._mirror_scopes = None
+        """Clear per-run schema state, including after a failed first write."""
+        del config, sync_options
         self._managed_table_checked = False
         self._managed_known_columns = {}
         self._managed_required_columns = {}
         self._managed_allowed_columns = None
         self._managed_dry_run_created = False
         self._schema_cache.clear()
-
-        if cleanup_error is not None:
-            raise cleanup_error
 
     def load(
         self,
@@ -803,7 +774,6 @@ class BaseSqlDestination:
 
         conn = self._dialect_connect(config, getattr(sync_options, "_query_tags", None))
         swap_locked = False
-        swap_completed = False
         active_guard: GuardTripped | None = None
         try:
             with self._swap_cursor_context(conn, sync_options) as cur:
@@ -852,7 +822,6 @@ class BaseSqlDestination:
                         self._reset_swap_state()
                         raise
                 self._complete_swap(conn, cur, table, shadow)
-                swap_completed = True
         except GuardTripped as guard_error:
             active_guard = guard_error
             raise
@@ -861,27 +830,8 @@ class BaseSqlDestination:
                 if swap_locked:
                     self._unlock_swap_tables(conn)
             finally:
-                try:
-                    self._close_finalize_connection(conn, active_guard)
-                except BaseException:
-                    # Preserve the existing recovery behavior when connection
-                    # close itself is uncertain: retain swap state so the
-                    # operator can recover it with ``drt clean --orphans``.
-                    raise
-                else:
-                    if not swap_completed and self._swap_shadow_created:
-                        try:
-                            # finalize_sync is the legacy commit hook and may
-                            # fail after staging a shadow. Reuse the normal
-                            # per-run cleanup before clearing its state.
-                            self.reset_write_state(config, sync_options)
-                        except Exception as cleanup_error:  # noqa: BLE001
-                            logging.getLogger(__name__).warning(
-                                "replace-swap shadow cleanup failed after finalize failure: %s: %s",
-                                type(cleanup_error).__name__,
-                                cleanup_error,
-                            )
-                    self._reset_swap_state_after_completion()
+                self._close_finalize_connection(conn, active_guard)
+                self._reset_swap_state_after_completion()
 
         return SyncResult()
 

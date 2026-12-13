@@ -848,69 +848,10 @@ class TestPostgresReplaceSwap:
         dest = PostgresDestination()
         opts = _options(mode="replace", replace_strategy="swap")
         dest.load([{"id": 1, "score": 0.95}], _config(), opts)
-        cur.execute.side_effect = [Exception("rename boom"), None]
+        cur.execute.side_effect = Exception("rename boom")
 
         with pytest.raises(Exception, match="rename boom"):
             dest.finalize_sync(_config(), opts)
-
-        sqls = [_query_text(c[0][0]) for c in cur.execute.call_args_list]
-        assert any("DROP TABLE IF EXISTS" in sql and "__drt_swap" in sql for sql in sqls)
-        assert dest._swap_shadow_created is False
-        assert dest._swap_table is None
-
-    @patch("drt.destinations.postgres.PostgresDestination._connect")
-    def test_swap_finalize_cleanup_failure_preserves_finalize_error(
-        self, mock_connect: MagicMock, caplog: pytest.LogCaptureFixture
-    ) -> None:
-        conn = _fake_connection()
-        cur = conn.cursor()
-        mock_connect.return_value = conn
-        dest = PostgresDestination()
-        opts = _options(mode="replace", replace_strategy="swap")
-        dest.load([{"id": 1, "score": 0.95}], _config(), opts)
-        cur.execute.side_effect = [Exception("rename boom"), Exception("drop failed")]
-
-        with caplog.at_level("WARNING"):
-            with pytest.raises(Exception, match="rename boom"):
-                dest.finalize_sync(_config(), opts)
-
-        assert "shadow cleanup failed after finalize failure" in caplog.text
-        assert dest._swap_shadow_created is False
-        assert dest._swap_table is None
-
-    @patch("drt.destinations.postgres.PostgresDestination._connect")
-    def test_reset_write_state_drops_incomplete_swap_shadow(self, mock_connect: MagicMock) -> None:
-        """A source failure must clean the shadow without promoting it."""
-        conn = _fake_connection()
-        cur = conn.cursor()
-        mock_connect.return_value = conn
-        dest = PostgresDestination()
-        config = _config()
-        opts = _options(mode="replace", replace_strategy="swap")
-        dest._swap_shadow_created = True
-        dest._swap_table = config.table
-
-        dest.reset_write_state(config, opts)
-
-        sqls = [_query_text(c[0][0]) for c in cur.execute.call_args_list]
-        assert any("DROP TABLE IF EXISTS" in sql and "__drt_swap" in sql for sql in sqls)
-        assert not any("RENAME TO" in sql for sql in sqls)
-        assert dest._swap_shadow_created is False
-        assert dest._swap_table is None
-
-    @patch("drt.destinations.postgres.PostgresDestination._connect")
-    def test_reset_write_state_clears_state_when_shadow_cleanup_fails(
-        self, mock_connect: MagicMock
-    ) -> None:
-        conn = _fake_connection()
-        conn.cursor().execute.side_effect = RuntimeError("drop failed")
-        mock_connect.return_value = conn
-        dest = PostgresDestination()
-        dest._swap_shadow_created = True
-        dest._swap_table = "public.scores"
-
-        with pytest.raises(RuntimeError, match="drop failed"):
-            dest.reset_write_state(_config(), _options(mode="replace", replace_strategy="swap"))
 
         assert dest._swap_shadow_created is False
         assert dest._swap_table is None
