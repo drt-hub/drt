@@ -3367,15 +3367,17 @@ def _run_sync_body(
                 total_result.row_errors.extend(destination_row_errors)
 
                 if ai_config is not None and ai_cache is not None:
-                    for index in successful_indices(record_batch, result):
-                        entry = batch_ai_cache_entries[index]
-                        if entry is not None:
-                            try:
-                                identity = batch_ai_cache_identities[index]
-                                if identity is not None:
-                                    ai_cache.put(sync.name, identity, entry)
-                            except Exception:
-                                pass
+                    cache_entries = {
+                        identity: entry
+                        for index in successful_indices(record_batch, result)
+                        if (entry := batch_ai_cache_entries[index]) is not None
+                        and (identity := batch_ai_cache_identities[index]) is not None
+                    }
+                    if cache_entries:
+                        try:
+                            ai_cache.put_many(sync.name, cache_entries)
+                        except Exception:
+                            pass
 
                 # Idempotency ledger mark (#1099) + compliance audit log
                 # (#1100) — both only for records this load() call actually
@@ -3553,14 +3555,17 @@ def _run_sync_body(
         total_result.row_errors.extend(finalize_row_errors)
 
         if ai_config is not None and ai_cache is not None:
-            for index in successful_indices(staged_records, finalize_result):
-                entry = staged_ai_cache_entries[index]
-                identity = staged_ai_cache_identities[index]
-                if entry is not None and identity is not None:
-                    try:
-                        ai_cache.put(sync.name, identity, entry)
-                    except Exception:
-                        pass
+            cache_entries = {
+                identity: entry
+                for index in successful_indices(staged_records, finalize_result)
+                if (entry := staged_ai_cache_entries[index]) is not None
+                and (identity := staged_ai_cache_identities[index]) is not None
+            }
+            if cache_entries:
+                try:
+                    ai_cache.put_many(sync.name, cache_entries)
+                except Exception:
+                    pass
 
         if finalize_result.row_errors:
             if (
@@ -3702,6 +3707,8 @@ def _run_sync_body(
         and stream_consumed
         and not total_result.interrupted
         and total_result.failed == 0
+        and extract_limit is None
+        and total_result.skipped == 0
     ):
         try:
             ai_cache.prune(sync.name, ai_cache_seen)

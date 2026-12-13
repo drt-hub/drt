@@ -38,6 +38,8 @@ class AiCacheStore(Protocol):
 
     def put(self, sync_name: str, identity: str, entry: AiCacheEntry) -> None: ...
 
+    def put_many(self, sync_name: str, entries: dict[str, AiCacheEntry]) -> None: ...
+
     def prune(self, sync_name: str, identities: set[str]) -> None: ...
 
     def reset(self, sync_name: str) -> bool: ...
@@ -106,11 +108,16 @@ class LocalAiCacheStore:
         return entry
 
     def put(self, sync_name: str, identity: str, entry: AiCacheEntry) -> None:
+        self.put_many(sync_name, {identity: entry})
+
+    def put_many(self, sync_name: str, updates: dict[str, AiCacheEntry]) -> None:
+        if not updates:
+            return
         path = self._path(sync_name)
         with advisory_lock(path):
             with self._lock:
                 entries = self._load(path)
-                entries[identity] = entry
+                entries.update(updates)
                 atomic_write_json(path, {key: vars(value) for key, value in entries.items()})
 
     def prune(self, sync_name: str, identities: set[str]) -> None:

@@ -34,6 +34,7 @@ from drt.config.credentials import BigQueryProfile
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
 from drt.destinations.base import SyncResult
 from drt.engine.sync import run_sync
+from drt.state.ai import atomic_write_json
 
 
 class _Source:
@@ -80,6 +81,20 @@ class _FailingDestination(_Destination):
         return SyncResult(failed=len(records))
 
 
+class _FailOnIdDestination(_Destination):
+    def load(
+        self,
+        records: list[dict[str, Any]],
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult:
+        del config, sync_options
+        self.calls.append(records)
+        if records[0]["id"] == 2:
+            return SyncResult(failed=len(records))
+        return SyncResult(success=len(records))
+
+
 class _StagedDestination:
     def __init__(self) -> None:
         self.records: list[dict[str, Any]] = []
@@ -105,6 +120,9 @@ class _BrokenAiCache:
 
     def put(self, sync_name: str, identity: str, entry: Any) -> None:
         del sync_name, identity, entry
+
+    def put_many(self, sync_name: str, entries: dict[str, Any]) -> None:
+        del sync_name, entries
 
     def prune(self, sync_name: str, identities: set[str]) -> None:
         del sync_name, identities
@@ -760,6 +778,40 @@ def test_ai_skip_unchanged_does_not_cache_destination_failure(tmp_path: Path) ->
     assert retry.generated == 1
 
 
+def test_ai_cache_keeps_completed_batch_when_a_later_batch_fails(tmp_path: Path) -> None:
+    sync = _sync(**_ai(skip_unchanged=True, key="id", batch_size=1, prompt="classify {{ row.id }}"))
+    result = run_sync(
+        sync,
+        _Source([{"id": 1}, {"id": 2}]),
+        _FailOnIdDestination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"})),
+        allow_ai_execution=True,
+    )
+
+    saved = json.loads((tmp_path / ".drt/state/ai/enrich.json").read_text())
+    assert result.failed == 1
+    assert len(saved) == 1
+
+
+def test_ai_cache_writes_once_per_successful_batch(tmp_path: Path) -> None:
+    sync = _sync(**_ai(skip_unchanged=True, key="id", batch_size=2, prompt="classify {{ row.id }}"))
+    with patch("drt.state.ai.atomic_write_json", wraps=atomic_write_json) as write:
+        result = run_sync(
+            sync,
+            _Source([{"id": 1}, {"id": 2}, {"id": 3}]),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"})),
+            allow_ai_execution=True,
+        )
+
+    assert result.success == 3
+    assert write.call_count == 2
+
+
 def test_ai_skip_unchanged_cache_write_failure_is_nonfatal_and_uncached(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -879,6 +931,85 @@ def test_ai_skip_unchanged_prunes_disappeared_rows_after_clean_run(tmp_path: Pat
     assert result.ai_rows_skipped_unchanged == 1
     assert client.generated == 0
     assert len(saved) == 1
+
+
+def test_ai_skip_unchanged_does_not_prune_outside_a_sample(tmp_path: Path) -> None:
+    sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="classify {{ row.id }}"))
+    profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
+    run_sync(
+        sync,
+        _Source([{"id": 1}, {"id": 2}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"})),
+        allow_ai_execution=True,
+    )
+
+    client = FakeAiClient(outcome=AiOutcome("refusal"))
+    result = run_sync(
+        sync,
+        _Source([{"id": 1}, {"id": 2}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=client,
+        allow_ai_execution=True,
+        extract_limit=1,
+    )
+
+    saved = json.loads((tmp_path / ".drt/state/ai/enrich.json").read_text())
+    assert result.success == 1
+    assert result.limit_applied == 1
+    assert result.ai_rows_skipped_unchanged == 1
+    assert client.generated == 0
+    assert len(saved) == 2
+
+
+def test_ai_skip_unchanged_does_not_prune_after_nonfatal_transform_skip(
+    tmp_path: Path,
+) -> None:
+    sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="classify {{ row.name }}"))
+    profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
+    run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}, {"id": 2, "name": "Grace"}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"})),
+        allow_ai_execution=True,
+    )
+
+    skipping_sync = sync.model_copy(
+        update={
+            "sync": sync.sync.model_copy(
+                update={
+                    "on_error": "skip",
+                    "computed_fields": {"derived": "{{ row.optional }}"},
+                }
+            )
+        }
+    )
+    result = run_sync(
+        skipping_sync,
+        _Source(
+            [
+                {"id": 1, "name": "Ada", "optional": "present"},
+                {"id": 2, "name": "Grace"},
+            ]
+        ),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("refusal")),
+        allow_ai_execution=True,
+    )
+
+    saved = json.loads((tmp_path / ".drt/state/ai/enrich.json").read_text())
+    assert result.skipped == 1
+    assert result.success == 1
+    assert len(saved) == 2
 
 
 def test_ai_skip_unchanged_distinguishes_type_colliding_keys(tmp_path: Path) -> None:

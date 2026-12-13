@@ -229,8 +229,14 @@ class ObjectStoreAiCacheStore(_ObjectStoreBase):
         return False  # pragma: no cover
 
     def put(self, sync_name: str, identity: str, entry: AiCacheEntry) -> None:
-        def update(entries: dict[str, AiCacheEntry]) -> bool:
-            entries[identity] = entry
+        self.put_many(sync_name, {identity: entry})
+
+    def put_many(self, sync_name: str, updates: dict[str, AiCacheEntry]) -> None:
+        if not updates:
+            return
+
+        def update(current: dict[str, AiCacheEntry]) -> bool:
+            current.update(updates)
             return True
 
         self._rewrite(sync_name, update)
