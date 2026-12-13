@@ -29,13 +29,23 @@ from pathlib import Path
 
 record_path = os.environ.get("DRT_FAKE_CLAUDE_RECORD")
 mode = os.environ.get("DRT_FAKE_CLAUDE_MODE", "success")
+probe_name = None
 if "--version" in sys.argv[1:] or "-v" in sys.argv[1:]:
+    probe_name = "version"
+elif "--help" in sys.argv[1:]:
+    probe_name = "help"
+if probe_name is not None:
+    if record_path:
+        Path(record_path).with_suffix(f".{probe_name}.json").write_text(
+            json.dumps({"env": dict(os.environ)}), encoding="utf-8"
+        )
+if probe_name == "version":
     print(os.environ.get("DRT_FAKE_CLAUDE_VERSION", "2.1.300"))
     sys.exit(0)
 if mode == "old_no_session" and "--no-session-persistence" in sys.argv[1:]:
     print("error: unknown option '--no-session-persistence'", file=sys.stderr)
     sys.exit(2)
-if "--help" in sys.argv[1:]:
+if probe_name == "help":
     print("fake claude help")
     sys.exit(0)
 if mode == "close_stdin":
@@ -196,6 +206,7 @@ def _config(binary: str, **overrides: Any) -> Any:
         "env_passthrough": [
             "DRT_FAKE_CLAUDE_RECORD",
             "DRT_FAKE_CLAUDE_MODE",
+            "DRT_FAKE_CLAUDE_VERSION",
             "DRT_FAKE_CLAUDE_ACTIVE",
             "DRT_FAKE_CLAUDE_OVERLAP",
         ],
@@ -734,6 +745,30 @@ def test_claude_code_child_environment_is_allowlisted(
     assert record["env"]["DRT_EXPLICIT_VALUE"] == "explicit-value"
     assert "PATH" in record["env"]
     assert "unrelated-secret" not in json.dumps(record["env"])
+
+
+def test_claude_code_probes_and_call_do_not_inherit_parent_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, record_path = _binary(tmp_path, monkeypatch)
+    secrets = {
+        "ANTHROPIC_API_KEY": "anthropic-secret",
+        "AWS_SECRET_ACCESS_KEY": "aws-secret",
+        "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/service-account.json",
+        "CLAUDE_CODE_OAUTH_TOKEN": "claude-secret",
+        "DRT_SECRETS_KEY": "drt-secret",
+    }
+    for name, value in secrets.items():
+        monkeypatch.setenv(name, value)
+
+    outcome = ClaudeCodeAdapter().generate(_request(binary))
+
+    assert outcome.kind == "success"
+    for suffix in ("version", "help", ""):
+        path = record_path.with_suffix(f".{suffix}.json" if suffix else ".json")
+        environment = json.loads(path.read_text(encoding="utf-8"))["env"]
+        assert not secrets.keys() & environment.keys()
+        assert not set(secrets.values()) & set(environment.values())
 
 
 def test_claude_code_prompt_cap_is_enforced(tmp_path: Path) -> None:

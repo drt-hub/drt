@@ -2,9 +2,9 @@
 
 This adapter is deliberately a subprocess boundary.  drt does not inspect or
 handle Claude credentials, session files, login state, or provider text.  The
-child receives an explicit authentication-focused environment allowlist and
-is otherwise constrained to an empty working directory, no tools, and one
-process at a time.
+child receives an explicit minimal runtime environment allowlist and is
+otherwise constrained to an empty working directory, no tools, and one process
+at a time.
 """
 
 from __future__ import annotations
@@ -67,17 +67,9 @@ def _child_environment(extra_names: list[str]) -> dict[str, str]:
         "NO_PROXY",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
-        "GOOGLE_APPLICATION_CREDENTIALS",
     }
     prefixes = (
         "LC_",
-        "ANTHROPIC_",
-        "CLAUDE_",
-        "AWS_",
-        "CLOUDSDK_",
-        "GCLOUD_",
-        "ANTHROPIC_VERTEX_",
-        "AZURE_",
         "XDG_",
     )
     # Keep the common lowercase spellings of proxy variables usable without
@@ -302,12 +294,13 @@ class ClaudeCodeAdapter(AiClient):
             )
         if config.binary is None:  # pragma: no cover - config validation owns this invariant
             raise RuntimeError("sync.ai.binary is required for provider 'claude_code'.")
-        self._ensure_binary_version(config.binary)
+        self._ensure_binary_version(config.binary, config.env_passthrough)
 
-    def _ensure_binary_version(self, binary: str) -> None:
+    def _ensure_binary_version(self, binary: str, extra_names: list[str] | None = None) -> None:
         with self._version_lock:
             if binary in self._verified_binaries:
                 return
+            child_env = _child_environment(extra_names or [])
             try:
                 version_probe = subprocess.run(
                     [binary, "--version"],
@@ -315,6 +308,7 @@ class ClaudeCodeAdapter(AiClient):
                     capture_output=True,
                     check=False,
                     timeout=5,
+                    env=child_env,
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise RuntimeError(
@@ -341,6 +335,7 @@ class ClaudeCodeAdapter(AiClient):
                     capture_output=True,
                     check=False,
                     timeout=5,
+                    env=child_env,
                 )
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise RuntimeError(
@@ -420,7 +415,10 @@ class ClaudeCodeAdapter(AiClient):
         binary = request.provider_options.get("binary")
         if not isinstance(binary, str) or not binary:
             raise RuntimeError("sync.ai.binary is required for provider 'claude_code'.")
-        self._ensure_binary_version(binary)
+        self._ensure_binary_version(
+            binary,
+            request.provider_options.get("env_passthrough", []),
+        )
 
         process: subprocess.Popen[bytes] | None = None
         try:

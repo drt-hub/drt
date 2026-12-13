@@ -262,8 +262,9 @@ model ID and schema behavior it actually verifies.
   user installed and signed in to. drt never reads, stores, forwards, or asks
   for Claude credentials or session tokens, never offers a login flow, and
   passes no credential value in its config, arguments, logs, or outputs. The
-  child may use whatever authentication it is configured for: API key,
-  Bedrock/Vertex/Foundry environment, or the user's own Claude sign-in. The
+  child may use its local Claude sign-in, or variables explicitly named in
+  `env_passthrough`; credential-bearing parent environment variables are not
+  inherited. The
   [Anthropic legal/compliance page](https://code.claude.com/docs/en/legal-and-compliance)
   says “OAuth authentication is intended exclusively for purchasers of Claude
   Free, Pro, Max, Ultra, Team, and Enterprise subscription plans” and that
