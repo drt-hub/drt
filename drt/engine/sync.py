@@ -1496,15 +1496,17 @@ def run_sync(
                 )
                 if raised is not None:
                     status = "failed"
+                elif total_result.interrupted:
+                    # Preserve the legacy interruption status even when an
+                    # outcome-aware destination correctly aborts the run.
+                    status = "partial"
                 elif incomplete_outcome_aware:
                     # An outcome-aware destination did not commit this run.
                     # This can happen without an exception (for example, an
-                    # interruption or an unforced guard), so do not record it
-                    # as a successful history entry merely because no row
-                    # failure was reported.
+                    # unforced guard), so do not record it as a successful
+                    # history entry merely because no row failure was
+                    # reported.
                     status = "failed"
-                elif total_result.interrupted:
-                    status = "partial"
                 elif total_result.failed == 0:
                     status = "success"
                 elif total_result.success > 0:

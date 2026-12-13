@@ -555,6 +555,9 @@ def test_outcome_aware_staged_success_finalizes_not_commit(tmp_path: Path) -> No
 def test_outcome_aware_staged_stop_aborts_without_finalize(tmp_path: Path) -> None:
     stop_event = threading.Event()
     destination = OutcomeAwareStagedFakeDestination(stop_event)
+    from drt.state.history import HistoryManager
+
+    history = HistoryManager(tmp_path)
 
     result = run_sync(
         _make_sync(batch_size=1),
@@ -563,10 +566,12 @@ def test_outcome_aware_staged_stop_aborts_without_finalize(tmp_path: Path) -> No
         _make_profile(),
         tmp_path,
         stop_event=stop_event,
+        history_manager=history,
     )
 
     assert result.interrupted is True
     assert destination.events == ["stage", "abort_sync", "reset_write_state"]
+    assert history.read("test_sync")[0].status == "partial"
 
 
 def test_outcome_aware_staged_ambiguous_finalize_error_does_not_abort(tmp_path: Path) -> None:
