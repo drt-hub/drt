@@ -3700,9 +3700,11 @@ def _run_sync_body(
         with _stage_ctx("source"):
             source.commit_snapshot_diff(profile, sync.name)
 
-    # A complete, failure-free source run is the only safe point to remove
-    # identities that disappeared from the source.  A partial/failed run must
-    # leave them available for a later retry (ADR 0028 / ADR 0030).
+    # A complete, failure-free full-source run is the only safe point to
+    # remove identities that disappeared from the source. Incremental,
+    # watermark, diff, and exact-replay runs see only a subset of the source.
+    # A partial/failed run must leave them available for a later retry
+    # (ADR 0028 / ADR 0030).
     if (
         ai_config is not None
         and ai_config.skip_unchanged
@@ -3713,6 +3715,9 @@ def _run_sync_body(
         and total_result.failed == 0
         and extract_limit is None
         and total_result.skipped == 0
+        and cursor_field is None
+        and sync.sync.incremental_strategy == "cursor"
+        and not exact
     ):
         try:
             ai_cache.prune(sync.name, ai_cache_seen)

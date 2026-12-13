@@ -971,6 +971,46 @@ def test_ai_skip_unchanged_prunes_disappeared_rows_after_clean_run(tmp_path: Pat
     assert len(saved) == 1
 
 
+def test_ai_skip_unchanged_does_not_prune_unseen_rows_on_incremental_run(
+    tmp_path: Path,
+) -> None:
+    sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="classify {{ row.id }}"))
+    sync = sync.model_copy(
+        update={
+            "sync": sync.sync.model_copy(
+                update={"mode": "incremental", "cursor_field": "updated_at"}
+            )
+        }
+    )
+    profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
+    run_sync(
+        sync,
+        _Source([{"id": 1, "updated_at": "2026-01-01"}, {"id": 2, "updated_at": "2026-01-02"}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"})),
+        allow_ai_execution=True,
+    )
+
+    client = FakeAiClient(outcome=AiOutcome("refusal"))
+    result = run_sync(
+        sync,
+        _Source([{"id": 1, "updated_at": "2026-01-03"}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=client,
+        allow_ai_execution=True,
+    )
+
+    saved = json.loads((tmp_path / ".drt/state/ai/enrich.json").read_text())
+    assert result.success == 1
+    assert result.ai_rows_skipped_unchanged == 1
+    assert client.generated == 0
+    assert len(saved) == 2
+
+
 def test_ai_skip_unchanged_does_not_prune_outside_a_sample(tmp_path: Path) -> None:
     sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="classify {{ row.id }}"))
     profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
