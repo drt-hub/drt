@@ -236,10 +236,10 @@ def test_gemini_rejects_boolean_schema_subschemas(schema: dict[str, Any], path: 
             },
         ),
         (
-            "properties.choice.oneOf[0].uniqueItems",
+            "properties.choice.anyOf[0].uniqueItems",
             {
                 "type": "object",
-                "properties": {"choice": {"oneOf": [{"type": "array", "uniqueItems": True}]}},
+                "properties": {"choice": {"anyOf": [{"type": "array", "uniqueItems": True}]}},
             },
         ),
         (
@@ -251,11 +251,11 @@ def test_gemini_rejects_boolean_schema_subschemas(schema: dict[str, Any], path: 
             },
         ),
         (
-            "definitions.Payload.contains",
+            "$defs.Payload.contains",
             {
                 "type": "object",
-                "definitions": {"Payload": {"type": "array", "contains": {"type": "string"}}},
-                "properties": {"payload": {"$ref": "#/definitions/Payload"}},
+                "$defs": {"Payload": {"type": "array", "contains": {"type": "string"}}},
+                "properties": {"payload": {"$ref": "#/$defs/Payload"}},
             },
         ),
         (
@@ -302,6 +302,25 @@ def test_gemini_accepts_boolean_additional_properties_schema(
 ) -> None:
     schema = {"type": "object", "additionalProperties": additional_properties}
     GeminiAdapter().render_request(_config(output_schema=schema), "prompt")
+
+
+def test_gemini_rejects_unknown_schema_keyword_before_provider_call() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return _response({})
+
+    request = AiRequest(
+        "gemini-test",
+        "Classify Ada",
+        {"type": "object", "properties": {}, "x-unknown": True},
+        api_key_env="GEMINI_API_KEY",
+    )
+    with pytest.raises(ValueError, match="x-unknown"):
+        GeminiAdapter(transport=httpx.MockTransport(handler)).generate(request)
+    assert calls == 0
 
 
 @pytest.mark.parametrize("finish_reason", ["SAFETY", "BLOCKLIST", "PROHIBITED_CONTENT", "SPII"])
@@ -384,6 +403,14 @@ def test_gemini_missing_malformed_and_schema_invalid_output_is_not_success(
             "retryable",
         ),
         (
+            {"error": {"code": 429, "message": "Billing account required for this request."}},
+            "fatal",
+        ),
+        (
+            {"error": {"code": 429, "message": "Daily limit exceeded."}},
+            "fatal",
+        ),
+        (
             {
                 "error": {
                     "code": 429,
@@ -451,9 +478,9 @@ def test_gemini_missing_malformed_and_schema_invalid_output_is_not_success(
                     ],
                 }
             },
-            "retryable",
+            "fatal",
         ),
-        ({"message": "429"}, "retryable"),
+        ({"message": "429"}, "fatal"),
     ],
 )
 def test_gemini_429_body_classification(
@@ -483,9 +510,13 @@ def test_gemini_429_retry_info_delay_is_returned_and_http_hint_cannot_shorten_it
             "status": "RESOURCE_EXHAUSTED",
             "details": [
                 {
+                    "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    "violations": [{"quotaId": "GenerateContentPerMinute"}],
+                },
+                {
                     "@type": "type.googleapis.com/google.rpc.RetryInfo",
                     "retryDelay": "45.250s",
-                }
+                },
             ],
         }
     }
@@ -499,12 +530,11 @@ def test_gemini_429_retry_info_delay_is_returned_and_http_hint_cannot_shorten_it
     assert outcome.retry_after_seconds == 45.25
 
 
-def test_gemini_unclassified_429_is_retryable() -> None:
+def test_gemini_unclassified_429_is_fatal() -> None:
     adapter = GeminiAdapter(transport=httpx.MockTransport(lambda request: _response({}, 429)))
 
-    outcome = adapter.generate(_request())
-
-    assert outcome.kind == "retryable"
+    with pytest.raises(AiProviderError):
+        adapter.generate(_request())
 
 
 def test_gemini_invalid_retry_info_delay_falls_back_to_backoff() -> None:
@@ -514,9 +544,13 @@ def test_gemini_invalid_retry_info_delay_falls_back_to_backoff() -> None:
             "status": "RESOURCE_EXHAUSTED",
             "details": [
                 {
+                    "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    "violations": [{"quotaId": "GenerateContentPerMinute"}],
+                },
+                {
                     "@type": "type.googleapis.com/google.rpc.RetryInfo",
                     "retryDelay": "45",
-                }
+                },
             ],
         }
     }
@@ -542,9 +576,13 @@ def test_gemini_retry_info_delay_is_honored_but_capped_by_retry_config(
                         "status": "RESOURCE_EXHAUSTED",
                         "details": [
                             {
+                                "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                                "violations": [{"quotaId": "GenerateContentPerMinute"}],
+                            },
+                            {
                                 "@type": "type.googleapis.com/google.rpc.RetryInfo",
                                 "retryDelay": "45s",
-                            }
+                            },
                         ],
                     }
                 },
@@ -579,6 +617,52 @@ def test_gemini_retry_info_delay_is_honored_but_capped_by_retry_config(
     outcome = _generate_ai_with_policy(adapter, _request(), retry, _Limiter())
     assert outcome.kind == "success"
     assert sleeps == [10.0]
+
+
+def test_gemini_daily_quota_is_not_retried_by_engine(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from drt.engine.sync import _generate_ai_with_policy
+
+    calls = 0
+    payload = {
+        "error": {
+            "code": 429,
+            "status": "RESOURCE_EXHAUSTED",
+            "message": "Quota exceeded for a daily limit.",
+            "details": [
+                {
+                    "@type": "type.googleapis.com/google.rpc.QuotaFailure",
+                    "violations": [{"quotaId": "GenerateRequestsPerDayPerProject"}],
+                },
+                {
+                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                    "retryDelay": "1s",
+                },
+            ],
+        }
+    }
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return _response(payload, 429)
+
+    class _Limiter:
+        def acquire(self) -> None:
+            pass
+
+    retry = SimpleNamespace(
+        max_attempts=3,
+        initial_backoff=1.0,
+        backoff_multiplier=2.0,
+        max_backoff=10.0,
+    )
+    monkeypatch.setattr("drt.engine.sync.time.sleep", lambda _: None)
+    adapter = GeminiAdapter(transport=httpx.MockTransport(handler))
+    with pytest.raises(AiProviderError):
+        _generate_ai_with_policy(adapter, _request(), retry, _Limiter())
+    assert calls == 1
 
 
 def test_gemini_usage_metadata_does_not_accept_bool_token_counts() -> None:

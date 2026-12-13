@@ -83,26 +83,30 @@ _UNENFORCED_SCHEMA_KEYS: dict[str, str] = {
     # output; rejecting it keeps the preflight contract fail-closed.
     "default": "not enforced by Gemini",
 }
-_SCHEMA_MAP_KEYS = frozenset(
-    {"$defs", "definitions", "dependentSchemas", "patternProperties", "properties"}
-)
-_SCHEMA_LIST_KEYS = frozenset({"allOf", "anyOf", "oneOf", "prefixItems"})
-_SCHEMA_SINGLE_KEYS = frozenset(
+_SUPPORTED_SCHEMA_KEYS = frozenset(
     {
-        "additionalItems",
+        "$defs",
+        "$ref",
         "additionalProperties",
-        "contains",
-        "contentSchema",
-        "else",
-        "if",
+        "anyOf",
+        "description",
+        "enum",
+        "format",
         "items",
-        "not",
-        "propertyNames",
-        "then",
-        "unevaluatedItems",
-        "unevaluatedProperties",
+        "maximum",
+        "maxItems",
+        "minimum",
+        "minItems",
+        "prefixItems",
+        "properties",
+        "required",
+        "title",
+        "type",
     }
 )
+_SCHEMA_MAP_KEYS = frozenset({"$defs", "properties"})
+_SCHEMA_LIST_KEYS = frozenset({"anyOf", "prefixItems"})
+_SCHEMA_SINGLE_KEYS = frozenset({"additionalProperties", "items"})
 _RETRY_DURATION_RE = re.compile(r"(?:0|[1-9][0-9]*)(?:\.[0-9]{1,9})?s\Z")
 
 
@@ -114,7 +118,7 @@ def _scrub_error_text(text: str, key: str | None = None) -> str:
 
 
 def _validate_schema(schema: dict[str, Any]) -> None:
-    """Reject schema constraints Gemini's structured output cannot enforce."""
+    """Reject schema keywords outside Gemini's documented supported subset."""
     try:
         Draft202012Validator.check_schema(schema)
     except Exception:
@@ -131,7 +135,7 @@ def _validate_schema(schema: dict[str, Any]) -> None:
             return
         for key, child in value.items():
             child_path = f"{path}.{key}"
-            if key in _UNENFORCED_SCHEMA_KEYS:
+            if key not in _SUPPORTED_SCHEMA_KEYS or key in _UNENFORCED_SCHEMA_KEYS:
                 rejected.append((key, child_path))
             if key in _SCHEMA_MAP_KEYS and isinstance(child, dict):
                 for property_name, property_schema in child.items():
@@ -187,19 +191,14 @@ def _error_body(response: httpx.Response) -> dict[str, Any]:
     return body if isinstance(body, dict) else {}
 
 
-def _is_fatal_429(body: dict[str, Any]) -> bool:
+def _error_message(body: dict[str, Any]) -> str:
     error = body.get("error")
-    if not isinstance(error, dict):
-        return False
-    code = error.get("code")
-    status = error.get("status")
-    code_text = code.upper() if isinstance(code, str) else ""
-    status_text = status.upper() if isinstance(status, str) else ""
-    return (
-        code_text in {"QUOTA_EXCEEDED", "PAYMENT_REQUIRED"}
-        or status_text == "PAYMENT_REQUIRED"
-        or _classify_resource_exhausted(body) == "fatal"
-    )
+    message = error.get("message") if isinstance(error, dict) else None
+    return message.lower() if isinstance(message, str) else ""
+
+
+def _is_fatal_429(body: dict[str, Any]) -> bool:
+    return _classify_429(body) == "fatal"
 
 
 def _detail_type(detail: dict[str, Any]) -> str:
@@ -229,14 +228,6 @@ def _quota_names(body: dict[str, Any]) -> list[str]:
     return names
 
 
-def _has_retry_info(body: dict[str, Any]) -> bool:
-    error = body.get("error")
-    details = error.get("details") if isinstance(error, dict) else None
-    return isinstance(details, list) and any(
-        isinstance(detail, dict) and "retryinfo" in _detail_type(detail) for detail in details
-    )
-
-
 def _classify_resource_exhausted(body: dict[str, Any]) -> AiErrorKind | None:
     """Classify documented RESOURCE_EXHAUSTED quota detail shapes.
 
@@ -245,17 +236,45 @@ def _classify_resource_exhausted(body: dict[str, Any]) -> AiErrorKind | None:
     make a quota that cannot succeed during this run retryable.
     """
     names = _quota_names(body)
-    normalized = "".join(character for character in " ".join(names) if character.isalnum())
+    normalized = "".join(
+        character for character in " ".join([*names, _error_message(body)]) if character.isalnum()
+    )
     if any(
         marker in normalized
-        for marker in ("perday", "daily", "billing", "spendcap", "prepay", "credit")
+        for marker in (
+            "perday",
+            "daily",
+            "dailylimit",
+            "billing",
+            "spendcap",
+            "prepay",
+            "credit",
+            "quotaexhausted",
+            "insufficientquota",
+        )
     ):
         return "fatal"
-    if any(marker in normalized for marker in ("perminute", "persecond", "rolling", "rpm", "tpm")):
-        return "retryable"
-    if _has_retry_info(body):
+    if any(marker in normalized for marker in ("perminute", "rpm", "tpm", "ratelimit")):
         return "retryable"
     return None
+
+
+def _classify_429(body: dict[str, Any]) -> AiErrorKind:
+    error = body.get("error")
+    if not isinstance(error, dict):
+        return "fatal"
+    code = error.get("code")
+    status = error.get("status")
+    code_text = code.upper() if isinstance(code, str) else ""
+    status_text = status.upper() if isinstance(status, str) else ""
+    resource_classification = _classify_resource_exhausted(body)
+    if resource_classification is not None:
+        return resource_classification
+    if code_text in {"RATE_LIMIT_EXCEEDED", "TOO_MANY_REQUESTS"}:
+        return "retryable"
+    if status_text == "RESOURCE_EXHAUSTED":
+        return "fatal"
+    return "fatal"
 
 
 def _retry_info_delay(body: dict[str, Any]) -> float | None:
@@ -345,6 +364,7 @@ class GeminiAdapter(AiClient):
 
     @staticmethod
     def _generation_payload(request: AiRequest) -> dict[str, Any]:
+        _validate_schema(request.output_schema)
         payload: dict[str, Any] = {
             "contents": [{"role": "user", "parts": [{"text": request.prompt}]}],
             "generationConfig": {
@@ -406,10 +426,8 @@ class GeminiAdapter(AiClient):
         retry_after = _retry_after(response, body)
         if status == 429:
             if not _is_fatal_429(body):
-                # A 429 is an acknowledged provider response, so delivery is
-                # known to have been rejected. Unknown quota/rate-limit shapes
-                # remain retryable; the engine applies the configured bounded
-                # retry policy.
+                # Only an identified per-minute/rate-limit rejection is safe
+                # to retry; quota and billing exhaustion must stop the run.
                 return AiOutcome(
                     "retryable", error_category="rate_limit", retry_after_seconds=retry_after
                 )
@@ -482,6 +500,7 @@ class GeminiAdapter(AiClient):
         del usage
 
     def generate(self, request: AiRequest) -> AiOutcome:
+        _validate_schema(request.output_schema)
         try:
             response = self._post(request, "generateContent", self._generation_payload(request))
             http_outcome = self._response_error(response)
