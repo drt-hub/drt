@@ -19,7 +19,7 @@ from drt.config.credentials import (
 )
 from drt.config.hooks import HookStatement, SyncHooksConfig
 from drt.config.models import ProjectConfig, SyncConfig
-from drt.destinations.base import SyncResult
+from drt.destinations.base import SyncResult, is_sql_hook_destination
 from drt.engine.sync import run_sync
 from drt.sources.base import (
     HookExecutionStatement,
@@ -70,6 +70,45 @@ def test_bigquery_source_does_not_expose_sql_hook_capability() -> None:
 )
 def test_all_cancellable_sql_hook_sources_expose_additive_capability(source: Any) -> None:
     assert is_sql_hook_capable(source)
+
+
+def test_destination_hook_capability_guard_rejects_malformed_signatures() -> None:
+    class AsyncDestination:
+        async def execute_hook(self, statements, config, context, query_tags):
+            return []
+
+    class TooShortDestination:
+        def execute_hook(self, statements, config, context):
+            return []
+
+    class WrongDestination:
+        def execute_hook(self, wrong, config, context, query_tags):
+            return []
+
+    class KeywordOnlyDestination:
+        def execute_hook(self, statements, config, context, *, query_tags):
+            return []
+
+    class Uninspectable:
+        __signature__ = object()
+
+        def __call__(self, *args: Any) -> list[Any]:
+            return []
+
+    class UninspectableDestination:
+        execute_hook = Uninspectable()
+
+    class OptionalArgumentDestination:
+        def execute_hook(self, statements, config, context, query_tags, *, timeout: float = 1.0):
+            return []
+
+    assert not is_sql_hook_destination(object())
+    assert not is_sql_hook_destination(AsyncDestination())
+    assert not is_sql_hook_destination(TooShortDestination())
+    assert not is_sql_hook_destination(WrongDestination())
+    assert not is_sql_hook_destination(KeywordOnlyDestination())
+    assert not is_sql_hook_destination(UninspectableDestination())
+    assert is_sql_hook_destination(OptionalArgumentDestination())
 
 
 class _HookCursor:
@@ -602,6 +641,36 @@ def test_execute_hook_statements_timeout_cancels_and_redacts_failure(
     assert raised.value.outcome.status == "timeout"
     assert raised.value.outcome.error_code == "timeout_cancellation_failed"
     assert "timeout not enforceable; the statement may still be running" in str(raised.value)
+    assert "secret_password" not in str(raised.value)
+
+
+def test_execute_hook_statements_reports_unconfirmed_cancellation(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class ImmediateTimer:
+        def __init__(self, _seconds: float, callback: Any) -> None:
+            self.callback = callback
+
+        def start(self) -> None:
+            self.callback()
+
+        def cancel(self) -> None:
+            pass
+
+    monkeypatch.setattr("drt.sources.hooks.threading.Timer", ImmediateTimer)
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        execute_hook_statements(
+            [HookExecutionStatement("SELECT secret_password", 0.1)],
+            {"phase": "pre_extract"},
+            None,
+            connect=lambda: object(),
+            execute=lambda *_args: None,
+            cancel=lambda _conn: False,
+        )
+
+    assert raised.value.outcome.status == "timeout"
+    assert raised.value.outcome.error_code == "timeout_cancellation_unconfirmed"
     assert "secret_password" not in str(raised.value)
 
 

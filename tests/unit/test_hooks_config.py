@@ -19,6 +19,7 @@ from drt.config.hooks import (
     DESTINATION_HOOK_TYPES,
     MYSQL_DESTINATION_HOOKS_UNSUPPORTED,
     SOURCE_HOOK_TYPES,
+    HookSqlValidationError,
     HookStatement,
     SyncHooksConfig,
     configured_hook_phases,
@@ -29,6 +30,8 @@ from drt.config.hooks import (
     project_hook_validation_errors,
     render_hook_sql,
     source_hook_type_supported,
+    validate_hook_sql_shape,
+    validate_postgres_hook_sql_shape,
 )
 from drt.config.models import ProjectConfig, SyncConfig
 from drt.config.parser import (
@@ -242,6 +245,23 @@ def test_strict_phase_context_and_trusted_vars() -> None:
             status="running",
         )
     assert "sync_name" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("sql", "message"),
+    [
+        ("   \n", "non-blank"),
+        ("x" * (64 * 1024 + 1), "64 KiB"),
+    ],
+)
+def test_hook_sql_shape_limits_are_content_free(sql: str, message: str) -> None:
+    with pytest.raises(HookSqlValidationError, match=message):
+        validate_hook_sql_shape(sql)
+
+
+def test_postgres_hook_shape_rejects_concurrent_refresh_before_execution() -> None:
+    with pytest.raises(HookSqlValidationError, match="transaction block"):
+        validate_postgres_hook_sql_shape("REFRESH MATERIALIZED VIEW CONCURRENTLY audit_view")
 
 
 def test_hook_vars_use_defaults_and_missing_vars_name_the_phase_and_remedy() -> None:

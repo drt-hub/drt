@@ -7,6 +7,7 @@ from typing import Any
 import pytest
 
 from drt.config.models import PostgresDestinationConfig
+from drt.destinations import postgres as postgres_module
 from drt.destinations.postgres import PostgresDestination
 from drt.sources.base import HookExecutionStatement, SqlHookExecutionError
 
@@ -17,10 +18,12 @@ class _Cursor:
         *,
         prepare_error: BaseException | None = None,
         fail_execute: bool = False,
+        fail_deallocate: bool = False,
     ) -> None:
         self.calls: list[tuple[str, Any]] = []
         self.prepare_error = prepare_error
         self.fail_execute = fail_execute
+        self.fail_deallocate = fail_deallocate
 
     def execute(self, statement: str, params: Any = None) -> None:
         self.calls.append((statement, params))
@@ -28,6 +31,8 @@ class _Cursor:
             raise self.prepare_error
         if self.fail_execute and statement.startswith("EXECUTE"):
             raise RuntimeError("server error contains SELECT secret")
+        if self.fail_deallocate and statement.startswith("DEALLOCATE"):
+            raise RuntimeError("transaction is aborted")
 
     def close(self) -> None:
         self.calls.append(("cursor.close", None))
@@ -190,6 +195,38 @@ def test_postgres_prepare_syntax_errors_for_preparable_types_are_plain_failures(
     assert connection.rolled_back is True
 
 
+def test_postgres_prepare_classification_scans_nested_quotes_and_comments(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    sql = (
+        "WITH source AS (\n"
+        "  SELECT 'COMMIT', 'it''s', \"quoted\"\"identifier\"\n"
+        "  -- SELECT hidden in a line comment\n"
+        "  /* UPDATE hidden in a block comment */\n"
+        ") UPDATE audit SET value = 1"
+    )
+    cursor = _Cursor(prepare_error=_PostgresError('syntax error at or near "COMMIT"', "42601"))
+    connection = _Connection(cursor)
+    monkeypatch.setattr(PostgresDestination, "_connect", lambda _self, _config: connection)
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        PostgresDestination().execute_hook(
+            [HookExecutionStatement(sql, 3.5)],
+            _config(),
+            {"phase": "post_load"},
+            None,
+        )
+
+    assert raised.value.outcome.error_code == "_PostgresError:42601"
+    assert connection.rolled_back is True
+
+
+def test_postgres_prepare_classification_rejects_unclassifiable_leading_comment() -> None:
+    error = _PostgresError('syntax error at or near "SELECT"', "42601")
+
+    assert postgres_module._postgres_prepare_rejects_statement(error, "-- hidden\nSELECT 1")
+
+
 @pytest.mark.parametrize(
     "sql",
     [
@@ -341,6 +378,55 @@ def test_postgres_execute_error_attempts_deallocate(
         "DEALLOCATE drt_hook_1",
         "cursor.close",
     ]
+    assert connection.rolled_back is True
+
+
+def test_postgres_execute_error_swallows_failed_deallocate_and_keeps_original_failure(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cursor = _Cursor(fail_execute=True, fail_deallocate=True)
+    connection = _Connection(cursor)
+    monkeypatch.setattr(PostgresDestination, "_connect", lambda _self, _config: connection)
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        PostgresDestination().execute_hook(
+            [HookExecutionStatement("INSERT INTO audit VALUES (1)", 3.5)],
+            _config(),
+            {"phase": "post_load"},
+            None,
+        )
+
+    assert raised.value.outcome.error_code == "RuntimeError"
+    assert [call[0] for call in cursor.calls][-3:-1] == [
+        "EXECUTE drt_hook_1",
+        "DEALLOCATE drt_hook_1",
+    ]
+    assert connection.rolled_back is True
+
+
+def test_postgres_execute_path_rechecks_concurrent_refresh_rejection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cursor = _Cursor()
+    connection = _Connection(cursor)
+    calls = iter([False, True])
+    monkeypatch.setattr(PostgresDestination, "_connect", lambda _self, _config: connection)
+    monkeypatch.setattr(
+        postgres_module,
+        "is_postgres_refresh_materialized_view_concurrently",
+        lambda _sql: next(calls),
+    )
+    monkeypatch.setattr(postgres_module, "_validate_postgres_hook_statement", lambda _sql: None)
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        PostgresDestination().execute_hook(
+            [HookExecutionStatement("SELECT 1", 3.5)],
+            _config(),
+            {"phase": "post_load"},
+            None,
+        )
+
+    assert raised.value.outcome.error_code == "hook_refresh_concurrently_not_allowed"
     assert connection.rolled_back is True
 
 
