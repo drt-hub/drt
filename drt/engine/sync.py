@@ -50,7 +50,6 @@ from drt.destinations.base import (
     MatchPolicyCapable,
     ModeCapable,
     PendingFlushCapable,
-    QueryableDestination,
     StagedDestination,
     SyncResult,
     ensure_windowed_backfill_destination,
@@ -1124,10 +1123,7 @@ def run_sync(
             source_type=source_type,
             destination_type=getattr(sync.destination, "type", None),
         )
-        if sync.sync.hooks.post_load and (
-            not isinstance(destination, QueryableDestination)
-            or not is_sql_hook_destination(destination)
-        ):
+        if sync.sync.hooks.post_load and not is_sql_hook_destination(destination):
             raise ValueError(
                 f"post_load is not supported for {sync.destination.type} yet: "
                 "the destination does not implement the required SQL hook capability."
@@ -1325,6 +1321,7 @@ def run_sync(
                 raised = exc
                 if backfill is not None:
                     _attach_backfill_failure_metadata(exc, total_result)
+                _mark_post_load_replay_warning(exc, total_result, observer, sync.name)
                 run_span.record_exception(exc)
                 run_span.set_status(build_status(ok=False, description=str(exc)))
                 raise
@@ -2058,6 +2055,7 @@ def _attach_hook_failure_metadata(exc: BaseException, result: SyncResult) -> Non
         "rows_skipped": result.skipped,
         "sync_run_id": result.sync_run_id,
         "hook_outcomes": [dict(outcome) for outcome in result.hook_outcomes],
+        "warnings": list(result.warnings),
     }
     try:
         setattr(exc, "_drt_hook_failure", metadata)
@@ -2069,6 +2067,27 @@ def hook_failure_metadata(exc: BaseException) -> dict[str, Any] | None:
     """Return sanitized structured metadata attached to a post-load failure."""
     metadata = getattr(exc, "_drt_hook_failure", None)
     return metadata if isinstance(metadata, dict) else None
+
+
+_POST_LOAD_REPLAY_WARNING = (
+    "post_load hook completed before the sync failed; retry/replay may execute its "
+    "side effects again (hooks are at-least-once)."
+)
+
+
+def _mark_post_load_replay_warning(
+    exc: BaseException,
+    result: SyncResult,
+    observer: SyncObserver,
+    sync_name: str,
+) -> None:
+    """Carry a completed hook's replay risk across a later raised failure."""
+    if not getattr(result, "_post_load_hook_completed", False):
+        return
+    if _POST_LOAD_REPLAY_WARNING not in result.warnings:
+        result.warnings.append(_POST_LOAD_REPLAY_WARNING)
+        observer.on_warning(sync_name, _POST_LOAD_REPLAY_WARNING)
+    _attach_hook_failure_metadata(exc, result)
 
 
 def _run_pre_extract_hook(
@@ -2172,9 +2191,7 @@ def _run_post_load_hook(
             )
         return
 
-    if not isinstance(destination, QueryableDestination) or not is_sql_hook_destination(
-        destination
-    ):
+    if not is_sql_hook_destination(destination):
         outcome = HookStatementOutcome(
             phase, 1, "failed", 0.0, "unsupported_destination_capability"
         )
@@ -3619,6 +3636,11 @@ def _run_sync_body(
                 result=total_result,
                 observer=observer,
             )
+        if any(
+            outcome.get("phase") == "post_load" and outcome.get("status") == "success"
+            for outcome in total_result.hook_outcomes
+        ):
+            total_result._post_load_hook_completed = True  # type: ignore[attr-defined]
     except SqlHookExecutionError as exc:
         _attach_hook_failure_metadata(exc, total_result)
         raise

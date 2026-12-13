@@ -132,6 +132,10 @@ class SyncResult:
     ai_rows: int = 0
     ai_input_tokens_estimate: int = 0
     ai_prompt_previews: list[str] = field(default_factory=list)
+    # Non-fatal run warnings that must travel with the result. Appended after
+    # all pre-existing fields so positional SyncResult construction remains
+    # compatible.
+    warnings: list[str] = field(default_factory=list)
     # Internal signal used by the sequential window driver.  It distinguishes
     # a fully consumed stream from an on_error=fail/contract/interruption break.
     _stream_consumed: bool = field(default=True, init=False, repr=False, compare=False)
@@ -555,6 +559,35 @@ def is_sql_hook_destination(destination: object) -> TypeGuard[SqlHookDestination
     except (TypeError, ValueError):
         return False
     required = ("statements", "config", "context", "query_tags")
+    if len(parameters) < len(required):
+        return False
+    for parameter, name in zip(parameters[: len(required)], required):
+        if parameter.name != name or parameter.default is not Parameter.empty:
+            return False
+        if parameter.kind not in {Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD}:
+            return False
+    return all(
+        parameter.default is not Parameter.empty
+        and parameter.kind not in {Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD}
+        for parameter in parameters[len(required) :]
+    )
+
+
+def is_sql_hook_destination_class(destination_class: type[Any]) -> bool:
+    """Return whether a destination class declares the SQL-hook capability.
+
+    The connector registry has the plugin class before it has an instance, so
+    this mirrors :func:`is_sql_hook_destination` without constructing a
+    destination (which may require credentials or network configuration).
+    """
+    method = getattr(destination_class, "execute_hook", None)
+    if not callable(method) or iscoroutinefunction(method) or isasyncgenfunction(method):
+        return False
+    try:
+        parameters = list(signature(method).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    required = ("self", "statements", "config", "context", "query_tags")
     if len(parameters) < len(required):
         return False
     for parameter, name in zip(parameters[: len(required)], required):

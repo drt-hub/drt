@@ -245,6 +245,25 @@ class _Destination:
         return [HookStatementOutcome("post_load", 1, "success", 0.01)]
 
 
+class _CompletionFailureObserver(NullObserver):
+    def __init__(self) -> None:
+        self.warnings: list[tuple[str, str]] = []
+
+    def on_sync_completed(
+        self,
+        sync_name: str,
+        result: SyncResult,
+        started_at: str,
+        new_cursor_value: str | None,
+        cursor_field: str | None,
+    ) -> None:
+        del sync_name, result, started_at, new_cursor_value, cursor_field
+        raise RuntimeError("state promotion failed after hook commit")
+
+    def on_warning(self, sync_name: str, message: str) -> None:
+        self.warnings.append((sync_name, message))
+
+
 def _sync(
     *,
     mode: str = "full",
@@ -325,6 +344,31 @@ def test_post_load_failure_carries_partial_counts_and_does_not_promote_state(
     assert destination.events == ["load", "finalize", "post_load"]
     assert state.get_last_sync("destination_hook") is None
     assert history.read("destination_hook", limit=1)[0].status == "partial"
+
+
+def test_completed_post_load_hook_warns_when_a_later_step_fails(tmp_path: Path) -> None:
+    observer = _CompletionFailureObserver()
+
+    with pytest.raises(RuntimeError, match="state promotion failed") as raised:
+        run_sync(
+            _sync(),
+            _Source([{"id": 1, "updated_at": "2026-12-10T00:00:00+00:00"}]),  # type: ignore[arg-type]
+            _Destination(),  # type: ignore[arg-type]
+            SQLiteProfile(type="sqlite", database=":memory:"),
+            tmp_path,
+            observer=observer,
+            allow_hooks=True,
+            hook_entry_point="test",
+        )
+
+    metadata = hook_failure_metadata(raised.value)
+    assert metadata is not None
+    assert metadata["hook_outcomes"] == [{"phase": "post_load", "index": 1, "status": "success"}]
+    assert metadata["warnings"] == [
+        "post_load hook completed before the sync failed; retry/replay may execute its "
+        "side effects again (hooks are at-least-once)."
+    ]
+    assert observer.warnings == [("destination_hook", metadata["warnings"][0])]
 
 
 def test_post_load_is_skipped_for_dry_run(tmp_path: Path) -> None:

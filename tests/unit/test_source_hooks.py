@@ -19,7 +19,11 @@ from drt.config.credentials import (
 )
 from drt.config.hooks import HookStatement, SyncHooksConfig
 from drt.config.models import ProjectConfig, SyncConfig
-from drt.destinations.base import SyncResult, is_sql_hook_destination
+from drt.destinations.base import (
+    SyncResult,
+    is_sql_hook_destination,
+    is_sql_hook_destination_class,
+)
 from drt.engine.sync import run_sync
 from drt.sources.base import (
     HookExecutionStatement,
@@ -109,6 +113,12 @@ def test_destination_hook_capability_guard_rejects_malformed_signatures() -> Non
     assert not is_sql_hook_destination(KeywordOnlyDestination())
     assert not is_sql_hook_destination(UninspectableDestination())
     assert is_sql_hook_destination(OptionalArgumentDestination())
+    assert not is_sql_hook_destination_class(AsyncDestination)
+    assert not is_sql_hook_destination_class(TooShortDestination)
+    assert not is_sql_hook_destination_class(WrongDestination)
+    assert not is_sql_hook_destination_class(KeywordOnlyDestination)
+    assert not is_sql_hook_destination_class(UninspectableDestination)
+    assert is_sql_hook_destination_class(OptionalArgumentDestination)
 
 
 class _HookCursor:

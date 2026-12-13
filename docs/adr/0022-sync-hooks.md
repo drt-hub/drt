@@ -386,8 +386,11 @@ configuration and source extraction retry do not apply. A timeout or ambiguous
 connection loss may mean the database committed even though drt saw an error;
 authors must make hooks idempotent, preferably by using database-native
 `CREATE ... IF NOT EXISTS`, idempotent refresh operations, or a ledger keyed by
-`run_id`/`sync_run_id`. An orchestrator retry is a new invocation and may execute
-the hook again.
+`run_id`/`sync_run_id`. Hooks are therefore at-least-once. If a `post_load` hook
+completes and a later sync step fails, the result and observer carry a warning
+that retry/replay may execute the hook's committed side effects again. An
+orchestrator retry is a new invocation and may execute the hook again; this
+slice deliberately adds no deduplication mechanism.
 
 `timeout` applies per statement, not to the whole phase. PostgreSQL destination
 hooks set a transaction-local server timeout before each statement and map

@@ -23,6 +23,7 @@ from drt.config.hooks import (
     HookStatement,
     SyncHooksConfig,
     configured_hook_phases,
+    destination_hook_type_supported,
     ensure_hook_configuration,
     hook_config_digest,
     hook_template_context,
@@ -458,6 +459,39 @@ def test_registered_plugin_source_can_opt_into_pre_extract_hooks(
     assert not hook_validation_errors(
         ProjectConfig(name="demo"), [sync], source_type="plugin_sql_hooks_test"
     )
+
+
+def test_registered_plugin_destination_can_opt_into_post_load_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class PluginDestination:
+        def execute_hook(
+            self, statements: Any, config: Any, context: Any, query_tags: Any
+        ) -> list[Any]:
+            return []
+
+    monkeypatch.setitem(
+        registry._destination_registry,
+        "plugin_sql_hooks_test",
+        (object, PluginDestination),
+    )
+    sync = SyncConfig.model_validate(
+        {
+            "name": "plugin_users",
+            "model": "SELECT 1",
+            "destination": {"type": "plugin_sql_hooks_test"},
+            "sync": {"hooks": {"post_load": [{"sql": "SELECT 1"}]}},
+        }
+    )
+
+    assert destination_hook_type_supported("plugin_sql_hooks_test") is True
+    assert not hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="sqlite")
+
+
+def test_destination_hook_support_is_fail_closed_for_unknown_and_builtin_types() -> None:
+    assert destination_hook_type_supported(None) is False
+    assert destination_hook_type_supported("not_registered") is False
+    assert destination_hook_type_supported("mysql") is False
 
 
 def test_run_hook_validation_names_phase_and_source_connector() -> None:

@@ -18,6 +18,11 @@ watchdog or cancellation worker; a stuck network call may outlast the timeout,
 subject to the driver's connection/keepalive settings. BigQuery source hooks are
 not supported yet; its job-based timeout and cancellation semantics need a
 separate design.
+
+Hooks are at-least-once. If a `post_load` hook completes and a later step in
+the sync fails, the result carries a warning that retry or replay may execute
+the hook's committed side effects again, and the observer surfaces the same
+warning. Make hook SQL idempotent when a retry could repeat its side effects.
 Source hook capability is available for Databricks, DuckDB, MySQL, PostgreSQL,
 Redshift, SQLite, and SQL Server.
 Registered plugin source types may opt in by implementing the optional
@@ -39,9 +44,10 @@ entry points report `sync.hooks are not supported through <entry point> yet
 in PR 4 will widen execution beyond `drt run`.
 
 `on_run_start` and `on_run_end` remain rejected as not executed yet. `post_load`
-is supported only for PostgreSQL in this slice; MySQL is explicitly rejected
-because it has no server-side statement timeout for DML. Every other
-destination is rejected during validation and again before a direct engine run
+is supported for PostgreSQL and for registered plugin destinations that declare
+the `SqlHookDestination.execute_hook` capability in this slice; MySQL is explicitly rejected
+because it has no server-side statement timeout for DML. Destinations without
+the SQL-hook capability are rejected during validation and again before a direct engine run
 with `post_load is not supported for <type> yet.` MySQL uses the more specific
 message `post_load is not supported for mysql yet; MySQL has no server-side
 statement timeout for DML`.
@@ -116,10 +122,11 @@ The accepted connector matrix is deliberately narrow:
 
 - `pre_extract`, `on_run_start`, and `on_run_end`: Databricks, DuckDB, MySQL,
   PostgreSQL, Redshift, SQLite, SQL Server.
-- `post_load`: PostgreSQL.
+- `post_load`: PostgreSQL and registered plugin destinations that declare the
+  `SqlHookDestination.execute_hook` capability.
 
 BigQuery, REST API, Delta Lake, and Iceberg sources are rejected for source/run
-hooks. MySQL and every destination other than PostgreSQL are rejected for
+hooks. MySQL and destinations without the SQL-hook capability are rejected for
 `post_load` in this slice; warehouse destinations are follow-ups. Hook
 configuration cannot be combined with `sync.backfill` in v1.
 

@@ -150,8 +150,14 @@ def source_hook_type_supported(source_type: str | None) -> bool:
 
 
 def destination_hook_type_supported(destination_type: str | None) -> bool:
-    """Return whether this slice supports destination ``post_load`` hooks."""
-    return destination_type in DESTINATION_HOOK_TYPES
+    """Return whether a destination declares the ``post_load`` capability."""
+    if destination_type is None:
+        return False
+    if destination_type in DESTINATION_HOOK_TYPES:
+        return True
+    from drt.connectors.registry import registered_destination_supports_sql_hooks
+
+    return registered_destination_supports_sql_hooks(destination_type)
 
 
 class HookStatement(BaseModel):
