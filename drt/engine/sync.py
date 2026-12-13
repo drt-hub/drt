@@ -2097,7 +2097,16 @@ def _run_backfill_body(
 
             _accumulate_result(total_result, window_result)
             window_succeeded = window_result._stream_consumed and not window_result.interrupted
-            if sync.sync.on_error == "fail" and window_result.failed:
+            if isinstance(destination, OutcomeAwareFinalizer):
+                window_succeeded = calculate_run_outcome(
+                    window_result,
+                    body_returned_normally=True,
+                    source_consumed=window_result._stream_consumed,
+                    unforced_guard_failure=bool(
+                        getattr(sync.sync, "_unforced_guard_failure", False)
+                    ),
+                ).complete
+            elif sync.sync.on_error == "fail" and window_result.failed:
                 window_succeeded = False
 
             detail = {

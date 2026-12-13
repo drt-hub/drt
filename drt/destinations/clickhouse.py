@@ -1276,8 +1276,13 @@ class ClickHouseDestination:
             except Exception as exc:  # noqa: BLE001 — cleanup must not mask the run error
                 cleanup_error = exc
             finally:
-                if client is not None:
-                    client.close()
+                try:
+                    if client is not None:
+                        client.close()
+                finally:
+                    self._replace_truncated = False
+                    self._swap_shadow_created = False
+                    self._swap_table = None
 
         self._replace_truncated = False
         self._swap_shadow_created = False

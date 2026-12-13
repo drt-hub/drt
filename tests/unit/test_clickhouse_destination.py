@@ -475,6 +475,23 @@ class TestClickHouseReplaceSwap:
         assert dest._swap_table is None
 
     @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_reset_write_state_clears_swap_state_when_close_fails(
+        self, mock_connect: MagicMock
+    ) -> None:
+        client = _fake_client()
+        client.close.side_effect = RuntimeError("close failed")
+        mock_connect.return_value = client
+        dest = ClickHouseDestination()
+        dest._swap_shadow_created = True
+        dest._swap_table = "analytics.scores"
+
+        with pytest.raises(RuntimeError, match="close failed"):
+            dest.reset_write_state(_config(), _options(mode="replace", replace_strategy="swap"))
+
+        assert dest._swap_shadow_created is False
+        assert dest._swap_table is None
+
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
     def test_swap_creates_shadow_only_once_across_batches(self, mock_connect: MagicMock) -> None:
         client = _fake_client()
         mock_connect.return_value = client
