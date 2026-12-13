@@ -18,14 +18,9 @@ from __future__ import annotations
 
 import datetime as dt
 import math
-import re
-import struct
-from collections.abc import Callable
 from dataclasses import dataclass, field
-from decimal import ROUND_HALF_UP, Decimal, InvalidOperation
+from decimal import Decimal
 from typing import Any
-from uuid import UUID
-from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from drt.config.models import (
     ClickHouseDestinationConfig,
@@ -36,7 +31,6 @@ from drt.config.models import (
     SyncOptions,
 )
 from drt.destinations._mirror_state import decode_key, diff_keys
-from drt.destinations.duckdb import _json_bind
 from drt.destinations.query import (
     fetch_all_keys,
     fetch_rows,
@@ -284,211 +278,123 @@ def _changed_fields_for_config(
     old: dict[str, Any],
     new: dict[str, Any],
     *,
-    json_columns: set[str] | None = None,
     column_types: dict[str, str] | None = None,
-    session_timezone: ZoneInfo | None = None,
     include_removed: bool = False,
 ) -> dict[str, tuple[Any, Any]]:
-    """Compare rows using the destination's value representation."""
+    """Compare rows using the destination's exact Python representation."""
     if isinstance(config, DuckDBDestinationConfig):
         old = _align_case_insensitive(old, new)
-        json_columns = set(json_columns or ())
         column_types = {name.lower(): type_name for name, type_name in (column_types or {}).items()}
+        old = {
+            column: _duckdb_compare_value(value, column_types[column.lower()])
+            if column.lower() in column_types
+            else value
+            for column, value in old.items()
+        }
         new = {
-            column: (
-                _json_bind(value)
-                if column in json_columns
-                else _coerce_duckdb_value(
-                    value,
-                    column_types.get(column.lower()),
-                    old.get(column),
-                    session_timezone=session_timezone,
-                )
-            )
+            column: _duckdb_compare_value(value, column_types[column.lower()])
+            if column.lower() in column_types
+            else value
             for column, value in new.items()
         }
     return DiffResult.changed_fields(old, new, include_removed=include_removed)
 
 
-def _duckdb_diff_error(column_type: str) -> ValueError:
-    """Return the stable error used when a DuckDB type is not diffable."""
-    return ValueError(f"DuckDB diff not available for column type {column_type}")
-
-
-def _coerce_duckdb_text(value: Any, _column_type: str, _old: Any) -> Any:
-    return value if isinstance(value, str) else str(value)
-
-
-def _coerce_duckdb_integer(value: Any, _column_type: str, _old: Any) -> Any:
-    if isinstance(value, int) and not isinstance(value, bool):
-        return value
-    # DuckDB casts numeric values to integral types using half-away-from-zero
-    # rounding, rather than Python's truncating int().
-    return int(Decimal(str(value)).quantize(Decimal("1"), rounding=ROUND_HALF_UP))
-
-
-def _coerce_duckdb_float(value: Any, column_type: str, _old: Any) -> Any:
-    rounded = float(value)
-    if column_type == "FLOAT" or column_type == "REAL":
-        # The Python DuckDB driver binds FLOAT through a float32 conversion.
-        return struct.unpack("!f", struct.pack("!f", rounded))[0]
-    return rounded
-
-
-def _coerce_duckdb_decimal(value: Any, column_type: str, _old: Any) -> Any:
-    match = re.fullmatch(r"(?:DECIMAL|NUMERIC)\s*\(\s*\d+\s*,\s*(\d+)\s*\)", column_type)
-    if match is None:
-        raise _duckdb_diff_error(column_type)
-    scale = int(match.group(1))
-    quantum = Decimal(1).scaleb(-scale)
-    return Decimal(str(value)).quantize(quantum, rounding=ROUND_HALF_UP)
-
-
-def _coerce_duckdb_boolean(value: Any, _column_type: str, _old: Any) -> Any:
-    if isinstance(value, str):
-        lowered = value.lower()
-        if lowered in {"true", "t", "1", "yes", "y"}:
-            return True
-        if lowered in {"false", "f", "0", "no", "n"}:
-            return False
-        return value
-    if isinstance(value, (bool, int, float, Decimal)):
-        return bool(value)
-    return value
-
-
-def _coerce_duckdb_date(value: Any, _column_type: str, _old: Any) -> Any:
-    if isinstance(value, dt.datetime):
-        return value.date()
-    if isinstance(value, str):
-        return dt.date.fromisoformat(value)
-    return value
-
-
-def _coerce_duckdb_time(value: Any, _column_type: str, _old: Any) -> Any:
-    if isinstance(value, dt.datetime):
-        return value.time().replace(tzinfo=None)
-    if isinstance(value, dt.time):
-        return value.replace(tzinfo=None)
-    if isinstance(value, str):
-        return dt.time.fromisoformat(value).replace(tzinfo=None)
-    return value
-
-
-def _coerce_duckdb_timestamp(
-    value: Any,
-    column_type: str,
-    old: Any,
-    session_timezone: ZoneInfo | None = None,
-) -> Any:
-    parsed = value
-    if isinstance(parsed, str):
-        parsed = dt.datetime.fromisoformat(parsed.replace("Z", "+00:00"))
-    elif isinstance(parsed, dt.date) and not isinstance(parsed, dt.datetime):
-        parsed = dt.datetime.combine(parsed, dt.time())
-    if not isinstance(parsed, dt.datetime):
-        return value
-
-    with_timezone = column_type in {"TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE"}
-    if with_timezone:
-        if parsed.tzinfo is None:
-            timezone = old.tzinfo if isinstance(old, dt.datetime) else None
-            timezone = timezone or dt.datetime.now().astimezone().tzinfo
-            if session_timezone is not None:
-                timezone = session_timezone
-            return parsed.replace(tzinfo=timezone)
-        return parsed
-    if parsed.tzinfo is not None:
-        # This is also what DuckDB does when an aware datetime is bound to a
-        # naive TIMESTAMP: convert it in the local session timezone, then drop
-        # the timezone information.
-        timezone = session_timezone or dt.datetime.now().astimezone().tzinfo
-        return parsed.astimezone(timezone).replace(tzinfo=None)
-    return parsed
-
-
-def _coerce_duckdb_uuid(value: Any, _column_type: str, _old: Any) -> Any:
-    return value if isinstance(value, UUID) else UUID(str(value))
-
-
-def _coerce_duckdb_blob(value: Any, _column_type: str, _old: Any) -> Any:
-    if isinstance(value, str):
-        return value.encode()
-    if isinstance(value, (bytearray, memoryview)):
-        return bytes(value)
-    return value
-
-
-_DUCKDB_DIFF_COERCERS: dict[str, Callable[..., Any]] = {
-    "VARCHAR": _coerce_duckdb_text,
-    "CHAR": _coerce_duckdb_text,
-    "BPCHAR": _coerce_duckdb_text,
-    "TEXT": _coerce_duckdb_text,
-    "STRING": _coerce_duckdb_text,
-    "TINYINT": _coerce_duckdb_integer,
-    "SMALLINT": _coerce_duckdb_integer,
-    "INTEGER": _coerce_duckdb_integer,
-    "BIGINT": _coerce_duckdb_integer,
-    "HUGEINT": _coerce_duckdb_integer,
-    "UTINYINT": _coerce_duckdb_integer,
-    "USMALLINT": _coerce_duckdb_integer,
-    "UINTEGER": _coerce_duckdb_integer,
-    "UBIGINT": _coerce_duckdb_integer,
-    "FLOAT": _coerce_duckdb_float,
-    "REAL": _coerce_duckdb_float,
-    "DOUBLE": _coerce_duckdb_float,
-    "DECIMAL": _coerce_duckdb_decimal,
-    "NUMERIC": _coerce_duckdb_decimal,
-    "BOOLEAN": _coerce_duckdb_boolean,
-    "DATE": _coerce_duckdb_date,
-    "TIME": _coerce_duckdb_time,
-    "TIMESTAMP": _coerce_duckdb_timestamp,
-    "TIMESTAMPTZ": _coerce_duckdb_timestamp,
-    "TIMESTAMP WITH TIME ZONE": _coerce_duckdb_timestamp,
-    "UUID": _coerce_duckdb_uuid,
-    "BLOB": _coerce_duckdb_blob,
-}
-
-
-def _duckdb_diff_coercer(column_type: str) -> Callable[..., Any]:
+def _duckdb_diff_kind(column_type: str) -> str | None:
+    """Return the exact-comparison family for a DuckDB type, if supported."""
     normalized = " ".join(column_type.upper().split())
     base = normalized.split("(", 1)[0].strip()
-    if base in {"LIST", "STRUCT", "MAP"} or normalized.endswith("[]"):
-        raise _duckdb_diff_error(column_type)
-    try:
-        return _DUCKDB_DIFF_COERCERS[base]
-    except KeyError:
-        raise _duckdb_diff_error(column_type) from None
+    if base in {
+        "TINYINT",
+        "SMALLINT",
+        "INTEGER",
+        "BIGINT",
+        "HUGEINT",
+        "UTINYINT",
+        "USMALLINT",
+        "UINTEGER",
+        "UBIGINT",
+    }:
+        return "integer"
+    if base in {"VARCHAR", "CHAR", "BPCHAR", "TEXT", "STRING"}:
+        return "varchar"
+    if base == "BOOLEAN":
+        return "boolean"
+    if base == "DATE":
+        return "date"
+    if base == "TIMESTAMP":
+        return "timestamp"
+    if base in {"DECIMAL", "NUMERIC"}:
+        return "decimal"
+    return None
 
 
-def _validate_duckdb_diff_types(column_types: dict[str, str]) -> None:
-    """Fail closed before comparing any rows when target types are unsupported."""
-    for column_type in column_types.values():
-        if column_type.upper() == "JSON":
-            continue
-        _duckdb_diff_coercer(column_type)
+_DUCKDB_EXACT_DIFF_MESSAGE = (
+    "DuckDB diff is unavailable for this column: exact round-trip comparison supports "
+    "integer, VARCHAR, BOOLEAN, DATE, naive TIMESTAMP, and DECIMAL values as exact strings; "
+    "type coercion is not attempted"
+)
 
 
-def _coerce_duckdb_value(
-    value: Any,
-    column_type: str | None,
-    old: Any = None,
-    *,
-    session_timezone: ZoneInfo | None = None,
-) -> Any:
-    """Coerce a source value to the Python value DuckDB returns for a column."""
-    if not column_type:
-        raise _duckdb_diff_error("unknown")
-    if value is None:
-        _duckdb_diff_coercer(column_type)
-        return None
-    try:
-        coercer = _duckdb_diff_coercer(column_type)
-        if coercer is _coerce_duckdb_timestamp:
-            return coercer(value, column_type.upper(), old, session_timezone)
-        return coercer(value, column_type.upper(), old)
-    except (TypeError, ValueError, InvalidOperation, OverflowError):
-        return value
+def _duckdb_type_for(column_types: dict[str, str], column: str) -> str | None:
+    """Find a catalog type without changing the destination's column spelling."""
+    return next(
+        (type_name for name, type_name in column_types.items() if name.lower() == column.lower()),
+        None,
+    )
+
+
+def _duckdb_compare_value(value: Any, column_type: str) -> Any:
+    """Use only stable read-back representations; never emulate a DuckDB cast."""
+    if _duckdb_diff_kind(column_type) == "decimal" and value is not None:
+        return str(value)
+    return value
+
+
+def _duckdb_source_value_error(
+    records: list[dict[str, Any]], column_types: dict[str, str]
+) -> str | None:
+    """Reject source values that DuckDB would cast instead of round-tripping."""
+    for record in records:
+        for column, value in record.items():
+            if value is None:
+                continue
+            column_type = _duckdb_type_for(column_types, column)
+            if column_type is None:
+                return f"{_DUCKDB_EXACT_DIFF_MESSAGE}; column {column!r} has unknown type"
+            kind = _duckdb_diff_kind(column_type)
+            exact_by_kind = {
+                "integer": type(value) is int,
+                "varchar": isinstance(value, str),
+                "boolean": type(value) is bool,
+                "date": type(value) is dt.date,
+                "timestamp": isinstance(value, dt.datetime) and value.tzinfo is None,
+                "decimal": isinstance(value, (Decimal, str)),
+            }
+            exact = exact_by_kind.get(kind, False) if kind is not None else False
+            if not exact:
+                return (
+                    f"{_DUCKDB_EXACT_DIFF_MESSAGE}; source column {column!r} has value type "
+                    f"{type(value).__name__}, which is not an exact {column_type} round-trip"
+                )
+    return None
+
+
+def _duckdb_unsupported_type_error(column_types: dict[str, str]) -> str | None:
+    """Return a clear unavailable reason for the first non-exact target type."""
+    for column, column_type in column_types.items():
+        if _duckdb_diff_kind(column_type) is None:
+            return f"{_DUCKDB_EXACT_DIFF_MESSAGE}; column {column!r} has type {column_type}"
+    return None
+
+
+def _duckdb_key(
+    record: dict[str, Any], key_columns: list[str], column_types: dict[str, str]
+) -> tuple[Any, ...]:
+    return tuple(
+        _duckdb_compare_value(record.get(column), _duckdb_type_for(column_types, column) or "")
+        for column in key_columns
+    )
 
 
 def _full_scan_relation(config: DestinationConfig, table: str) -> str:
@@ -983,12 +889,39 @@ def compute_diff(
             fallback_reason=f"Could not query destination ({type(e).__name__})",
         )
 
+    column_types = dict(getattr(dest_rows, "column_types", {}))
+    if isinstance(config, DuckDBDestinationConfig):
+        unsupported_type = _duckdb_unsupported_type_error(column_types)
+        if unsupported_type:
+            return DiffResult(
+                total_source_rows=len(records),
+                total_destination_rows=len(dest_rows),
+                supported=False,
+                fallback_reason=unsupported_type,
+            )
+        source_type_error = _duckdb_source_value_error(records, column_types)
+        if source_type_error:
+            return DiffResult(
+                total_source_rows=len(records),
+                total_destination_rows=len(dest_rows),
+                supported=False,
+                fallback_reason=source_type_error,
+            )
+        source_keys = {
+            _duckdb_key(record, key_columns, column_types)
+            for record, key_columns in zip(records, source_key_columns)
+        }
+
     # Build dest lookup keyed on upsert_key tuple
     dest_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
     dest_key_values: list[tuple[Any, ...]] = []
     for row in dest_rows:
         key_columns = _resolve_key_columns(row, upsert_key, case_insensitive=case_insensitive)
-        key = tuple(row.get(column) for column in key_columns)
+        key = (
+            _duckdb_key(row, key_columns, column_types)
+            if isinstance(config, DuckDBDestinationConfig)
+            else tuple(row.get(column) for column in key_columns)
+        )
         dest_key_values.append(key)
         dest_by_key[key] = row
 
@@ -996,17 +929,6 @@ def compute_diff(
     updated: list[tuple[dict[str, Any], dict[str, Any]]] = []
     replaced: list[tuple[dict[str, Any], dict[str, Any]]] = []
     writes_full_row = _writes_full_row(config, sync_options)
-    json_columns = set(getattr(dest_rows, "json_columns", set()))
-    column_types = dict(getattr(dest_rows, "column_types", {}))
-    session_timezone: ZoneInfo | None = None
-    if isinstance(config, DuckDBDestinationConfig):
-        _validate_duckdb_diff_types(column_types)
-        timezone_name = getattr(dest_rows, "session_timezone", None)
-        if timezone_name:
-            try:
-                session_timezone = ZoneInfo(timezone_name)
-            except (ValueError, ZoneInfoNotFoundError):
-                pass
 
     kept_values = 0
     # With fill_empty the writes are order-dependent when a key repeats in the source: the
@@ -1014,7 +936,11 @@ def compute_diff(
     # as the writes would leave it so the diff (and the plan hashes) match the real run.
     track_writes = sync_options.uses_fill_empty and not writes_full_row
     for record, key_columns in zip(records, source_key_columns):
-        key = tuple(record.get(column) for column in key_columns)
+        key = (
+            _duckdb_key(record, key_columns, column_types)
+            if isinstance(config, DuckDBDestinationConfig)
+            else tuple(record.get(column) for column in key_columns)
+        )
         existing = dest_by_key.get(key)
         if existing is None:
             added.append(record)
@@ -1025,9 +951,7 @@ def compute_diff(
             config,
             existing,
             record,
-            json_columns=json_columns,
             column_types=column_types,
-            session_timezone=session_timezone,
             include_removed=writes_full_row,
         )
         if not changed:
@@ -1051,9 +975,7 @@ def compute_diff(
                 config,
                 existing,
                 record,
-                json_columns=json_columns,
                 column_types=column_types,
-                session_timezone=session_timezone,
             ):
                 continue  # every difference was a kept value: nothing is written
         updated.append((existing, record))

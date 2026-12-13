@@ -34,7 +34,6 @@ from drt.engine.diff import (
     RESET_TO_DESTINATION_DEFAULT,
     DiffResult,
     _align_case_insensitive,
-    _coerce_duckdb_decimal,
     _preview_tracked_mirror_deletes,
     _resolve_key_columns,
     compute_diff,
@@ -188,8 +187,6 @@ def test_duckdb_diff_helper_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
     assert _resolve_key_columns({"id": 1}, ["id"], case_insensitive=False) == ["id"]
     with pytest.raises(ValueError, match="ambiguous"):
         _align_case_insensitive({"ID": 1, "id": 2}, {"Id": 3})
-    with pytest.raises(ValueError, match="DECIMAL"):
-        _coerce_duckdb_decimal("1.2", "DECIMAL", None)
 
     options = SyncOptions(mode="mirror", mirror={"strategy": "tracked"})  # type: ignore[arg-type]
     config = _duckdb_config()

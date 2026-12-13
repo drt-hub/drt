@@ -755,7 +755,8 @@ def test_duckdb_case_insensitive_json_binding_uses_catalog_type(tmp_path: Path) 
     assert _rows(path, "SELECT Payload::VARCHAR FROM users") == [('{"a": 1}',)]
 
 
-def test_compute_diff_compares_duckdb_json_as_writer_serialized_text(tmp_path: Path) -> None:
+def test_compute_diff_duckdb_json_is_unavailable(tmp_path: Path) -> None:
+    """JSON is intentionally outside the exact diff contract."""
     path = tmp_path / "json-text-diff.duckdb"
     _seed(
         path,
@@ -765,19 +766,14 @@ def test_compute_diff_compares_duckdb_json_as_writer_serialized_text(tmp_path: P
     config = _config(path, table="users", mode="merge", key=["id"])
 
     exact_text = compute_diff([{"id": 1, "payload": '{"a":1}'}], config, _options())
-    formatting_changed = compute_diff([{"id": 1, "payload": {"a": 1}}], config, _options())
-    bare_json_string = compute_diff([{"id": 2, "payload": "x"}], config, _options())
-
-    assert exact_text.updated == []
-    assert formatting_changed.updated == [
-        ({"id": 1, "payload": '{"a":1}'}, {"id": 1, "payload": {"a": 1}})
-    ]
-    assert bare_json_string.updated == [({"id": 2, "payload": '"x"'}, {"id": 2, "payload": "x"})]
+    assert not exact_text.supported
+    assert "JSON" in (exact_text.fallback_reason or "")
 
 
-def test_compute_diff_compares_duckdb_json_scalars_as_writer_serialized_text(
+def test_compute_diff_duckdb_json_scalars_are_unavailable(
     tmp_path: Path,
 ) -> None:
+    """JSON scalars are not made diffable by serializing them in the engine."""
     path = tmp_path / "json-scalar-diff.duckdb"
     _seed(
         path,
@@ -801,42 +797,12 @@ def test_compute_diff_compares_duckdb_json_scalars_as_writer_serialized_text(
         config,
         _options(),
     )
-    changed = compute_diff(
-        [
-            {
-                "id": 1,
-                "bool_value": False,
-                "int_value": 2,
-                "float_value": 2.5,
-                "string_value": '"y"',
-            }
-        ],
-        config,
-        _options(),
-    )
-
-    assert equal.updated == []
-    assert changed.updated == [
-        (
-            {
-                "id": 1,
-                "bool_value": "true",
-                "int_value": "1",
-                "float_value": "1.5",
-                "string_value": '"x"',
-            },
-            {
-                "id": 1,
-                "bool_value": False,
-                "int_value": 2,
-                "float_value": 2.5,
-                "string_value": '"y"',
-            },
-        )
-    ]
+    assert not equal.supported
+    assert "JSON" in (equal.fallback_reason or "")
 
 
-def test_compute_diff_coerces_source_values_to_duckdb_types(tmp_path: Path) -> None:
+def test_compute_diff_duckdb_decimal_string_is_exact(tmp_path: Path) -> None:
+    """Decimal strings are compared literally; no scale or numeric cast is inferred."""
     path = tmp_path / "typed-diff.duckdb"
     _seed(
         path,
@@ -851,51 +817,15 @@ def test_compute_diff_coerces_source_values_to_duckdb_types(tmp_path: Path) -> N
     )
     config = _config(path, table="users", mode="merge", key=["id"])
 
-    unchanged = compute_diff(
-        [
-            {
-                "id": 1,
-                "amount": "12.34",
-                "event_ts": "2026-01-02 03:04:05",
-                "event_tstz": "2026-01-02T03:04:05+00:00",
-                "event_date": "2026-01-02",
-                "enabled": "true",
-                "external_id": "12345678-1234-5678-1234-567812345678",
-            }
-        ],
-        config,
-        _options(),
-    )
-    changed = compute_diff(
-        [
-            {
-                "id": 1,
-                "amount": "12.35",
-                "event_ts": "2026-01-02 03:04:05",
-                "event_tstz": "2026-01-02T03:04:05+00:00",
-                "event_date": "2026-01-02",
-                "enabled": "true",
-                "external_id": "12345678-1234-5678-1234-567812345678",
-            }
-        ],
-        config,
-        _options(),
-    )
-
-    assert unchanged.updated == []
-    assert len(changed.updated) == 1
-    old, new = changed.updated[0]
-    assert old["amount"] == Decimal("12.34")
-    assert old["event_ts"] == dt.datetime(2026, 1, 2, 3, 4, 5)
-    assert old["event_date"] == dt.date(2026, 1, 2)
-    assert old["enabled"] is True
-    assert new["amount"] == "12.35"
+    result = compute_diff([{"id": 1, "amount": "12.34"}], config, _options())
+    assert result.supported
+    assert result.updated == []
 
 
 @pytest.mark.parametrize(
     ("column_type", "value"),
     [
-        ("BOOLEAN", "true"),
+        ("BOOLEAN", True),
         ("TINYINT", 8),
         ("SMALLINT", 800),
         ("INTEGER", 80000),
@@ -905,16 +835,10 @@ def test_compute_diff_coerces_source_values_to_duckdb_types(tmp_path: Path) -> N
         ("USMALLINT", 800),
         ("UINTEGER", 80000),
         ("UBIGINT", 8000000000),
-        ("FLOAT", Decimal("1.23456789")),
-        ("DOUBLE", Decimal("1.2345678901234567")),
-        ("DECIMAL(10, 2)", Decimal("12.345")),
-        ("VARCHAR", 123),
-        ("DATE", "2026-01-02"),
-        ("TIME", "03:04:05.123456"),
-        ("TIMESTAMP", "2026-01-02T03:04:05.123456"),
-        ("TIMESTAMP WITH TIME ZONE", "2026-01-02T03:04:05+00:00"),
-        ("UUID", "12345678-1234-5678-1234-567812345678"),
-        ("BLOB", "round-trip"),
+        ("DECIMAL(10, 2)", Decimal("12.34")),
+        ("VARCHAR", "round-trip"),
+        ("DATE", dt.date(2026, 1, 2)),
+        ("TIMESTAMP", dt.datetime(2026, 1, 2, 3, 4, 5, 123456)),
     ],
 )
 def test_compute_diff_duckdb_supported_type_round_trip(
@@ -935,136 +859,115 @@ def test_compute_diff_duckdb_supported_type_round_trip(
     assert diff.updated == []
 
 
-def test_compute_diff_duckdb_decimal_rounding_matches_writer(tmp_path: Path) -> None:
+def test_compute_diff_duckdb_decimal_uses_exact_string_comparison(tmp_path: Path) -> None:
     path = tmp_path / "decimal-rounding-diff.duckdb"
     _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, value DECIMAL(10, 2))")
     config = _config(path, table="users", mode="merge", key=["id"])
     destination = DuckDBDestination()
     try:
-        result = destination.load([{"id": 1, "value": Decimal("12.345")}], config, _options())
+        result = destination.load([{"id": 1, "value": Decimal("12.34")}], config, _options())
     finally:
         destination.reset_write_state(config, _options())
 
     assert result.failed == 0
-    # Both source values round to the stored 12.35, while 12.344 rounds to 12.34.
-    assert compute_diff([{"id": 1, "value": Decimal("12.346")}], config, _options()).updated == []
-    assert (
-        len(compute_diff([{"id": 1, "value": Decimal("12.344")}], config, _options()).updated) == 1
-    )
+    assert compute_diff([{"id": 1, "value": Decimal("12.34")}], config, _options()).updated == []
+    assert compute_diff([{"id": 1, "value": Decimal("12.340")}], config, _options()).updated
 
 
-def test_compute_diff_duckdb_coercion_fallbacks_and_temporal_shapes(tmp_path: Path) -> None:
-    path = tmp_path / "coercion-edges.duckdb"
+@pytest.mark.parametrize(
+    ("column_type", "sql_value", "source_value"),
+    [
+        (
+            "TIMESTAMPTZ",
+            "TIMESTAMPTZ '2026-03-29 01:30:00+00'",
+            dt.datetime(2026, 3, 29, 1, 30, tzinfo=dt.timezone.utc),
+        ),
+        ("INTERVAL", "INTERVAL '1 day'", dt.timedelta(days=1)),
+        ("INTEGER[]", "[1, 2]", [1, 2]),
+        ("STRUCT(a INTEGER)", "{'a': 1}", {"a": 1}),
+        ("DOUBLE", "1.0", float("nan")),
+        ("JSON", "'1'", 1),
+    ],
+)
+def test_compute_diff_duckdb_unsupported_types_are_unavailable(
+    tmp_path: Path, column_type: str, sql_value: str, source_value: Any
+) -> None:
+    path = tmp_path / f"unsupported-{column_type.replace(' ', '-').lower()}.duckdb"
     _seed(
         path,
-        "CREATE TABLE users ("
-        "id INTEGER PRIMARY KEY, whole INTEGER, amount DECIMAL(10, 2), enabled BOOLEAN, "
-        "event_date DATE, event_time TIME, event_ts TIMESTAMP, event_tstz TIMESTAMPTZ, "
-        "payload BLOB, optional_value VARCHAR); "
-        "INSERT INTO users VALUES ("
-        "1, 13, 12.35, true, DATE '2026-01-02', TIME '03:04:05', "
-        "TIMESTAMP '2026-01-02 12:04:05', TIMESTAMPTZ '2026-01-02 03:04:05+00', "
-        "'round-trip'::BLOB, NULL), "
-        "(2, 13, 12.35, false, DATE '2026-01-02', TIME '03:04:05', "
-        "TIMESTAMP '2026-01-02 12:04:05', TIMESTAMPTZ '2026-01-02 03:04:05+00', "
-        "'round-trip'::BLOB, NULL)",
+        f"CREATE TABLE users (id INTEGER PRIMARY KEY, value {column_type}); "
+        f"INSERT INTO users VALUES (1, {sql_value})",
     )
-    config = _config(path, mode="merge", key=["id"])
+    config = _config(path, table="users", mode="merge", key=["id"])
 
-    stored_timestamp, stored_timestamptz, timezone_name = _rows(
+    result = compute_diff([{"id": 1, "value": source_value}], config, _options())
+
+    assert not result.supported
+    assert result.added == []
+    assert result.updated == []
+    expected_type = (
+        "TIMESTAMP WITH TIME ZONE" if column_type == "TIMESTAMPTZ" else column_type.upper()
+    )
+    assert expected_type in (result.fallback_reason or "")
+    assert "type coercion is not attempted" in (result.fallback_reason or "")
+
+
+def test_compute_diff_duckdb_key_cast_is_unavailable_not_added(tmp_path: Path) -> None:
+    path = tmp_path / "key-cast-diff.duckdb"
+    _seed(
         path,
-        "SELECT event_ts, event_tstz, current_setting('TimeZone') FROM users WHERE id = 1",
-    )[0]
-    session_timezone = ZoneInfo(timezone_name)
-    timestamp_unchanged = stored_timestamp.replace(tzinfo=session_timezone)
-    timestamptz_unchanged_naive = stored_timestamptz.astimezone(session_timezone).replace(
-        tzinfo=None
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR); "
+        "INSERT INTO users VALUES (1, 'Ada')",
     )
-    timestamptz_unchanged_plus_nine = stored_timestamptz.astimezone(
-        dt.timezone(dt.timedelta(hours=9))
-    )
+    config = _config(path, table="users", mode="merge", key=["id"])
 
-    # These values coerce to the values DuckDB read back using DuckDB's session
-    # timezone, rather than the test process's current timezone.
-    assert compute_diff([{"id": 1, "whole": Decimal("12.6")}], config, _options()).updated == []
-    assert compute_diff([{"id": 1, "amount": "12.346"}], config, _options()).updated == []
-    assert (
-        compute_diff(
-            [{"id": 1, "event_date": dt.datetime(2026, 1, 2, 8, 9)}], config, _options()
-        ).updated
-        == []
+    result = compute_diff([{"id": "1", "name": "Ada"}], config, _options())
+
+    assert not result.supported
+    assert result.added == []
+    assert "source column 'id'" in (result.fallback_reason or "")
+    assert "INTEGER" in (result.fallback_reason or "")
+
+    plan = build_plan(
+        result,
+        sync_name="users",
+        sync_mode="full",
+        match_policy="upsert",
+        destination="duckdb",
+        config_fingerprint="sha256:config",
+        environment_fingerprint="sha256:environment",
+        plan_key=b"test-key",
+        drt_version="test",
+        key_columns=["id"],
     )
-    assert (
-        compute_diff([{"id": 1, "event_date": dt.date(2026, 1, 2)}], config, _options()).updated
-        == []
+    assert not plan.available
+    assert plan.unavailable_reason == result.fallback_reason
+
+
+def test_compute_diff_duckdb_dst_aware_value_is_unavailable(tmp_path: Path) -> None:
+    path = tmp_path / "dst-timestamp-diff.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, event_ts TIMESTAMP); "
+        "INSERT INTO users VALUES (1, TIMESTAMP '2026-03-29 01:30:00')",
     )
-    assert (
-        compute_diff(
-            [{"id": 1, "event_time": dt.datetime(2026, 1, 2, 3, 4, 5)}], config, _options()
-        ).updated
-        == []
-    )
-    assert (
-        compute_diff([{"id": 1, "event_time": dt.time(3, 4, 5)}], config, _options()).updated == []
-    )
-    date_timestamp = compute_diff([{"id": 1, "event_ts": dt.date(2026, 1, 2)}], config, _options())
-    assert date_timestamp.updated[0][1]["event_ts"] == dt.date(2026, 1, 2)
-    assert (
-        compute_diff(
-            [{"id": 1, "event_ts": timestamp_unchanged}],
-            config,
-            _options(),
-        ).updated
-        == []
-    )
-    assert (
-        compute_diff(
-            [{"id": 1, "event_tstz": timestamptz_unchanged_naive}],
-            config,
-            _options(),
-        ).updated
-        == []
-    )
-    assert (
-        compute_diff(
-            [{"id": 1, "event_tstz": timestamptz_unchanged_plus_nine}],
-            config,
-            _options(),
-        ).updated
-        == []
-    )
-    assert compute_diff(
-        [{"id": 1, "event_ts": timestamp_unchanged + dt.timedelta(hours=1)}],
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    result = compute_diff(
+        [
+            {
+                "id": 1,
+                "event_ts": dt.datetime(2026, 3, 29, 3, 30, tzinfo=ZoneInfo("Europe/Berlin")),
+            }
+        ],
         config,
         _options(),
-    ).updated
-    assert compute_diff(
-        [{"id": 1, "event_tstz": timestamptz_unchanged_naive + dt.timedelta(hours=1)}],
-        config,
-        _options(),
-    ).updated
-    assert (
-        compute_diff([{"id": 1, "payload": bytearray(b"round-trip")}], config, _options()).updated
-        == []
     )
-    assert compute_diff([{"id": 1, "optional_value": None}], config, _options()).updated == []
 
-    false_value = compute_diff([{"id": 2, "enabled": "no"}], config, _options())
-    assert false_value.updated == []
-    unsupported_bool = compute_diff([{"id": 1, "enabled": "off"}], config, _options())
-    assert unsupported_bool.updated[0][1]["enabled"] == "off"
-    unknown_bool = compute_diff([{"id": 1, "enabled": "not-a-bool"}], config, _options())
-    assert unknown_bool.updated[0][1]["enabled"] == "not-a-bool"
-    invalid_integer = compute_diff([{"id": 1, "whole": "not-an-integer"}], config, _options())
-    assert invalid_integer.updated[0][1]["whole"] == "not-an-integer"
-    invalid_decimal = compute_diff([{"id": 1, "amount": "not-a-decimal"}], config, _options())
-    assert invalid_decimal.updated[0][1]["amount"] == "not-a-decimal"
-    invalid_time = compute_diff([{"id": 1, "event_time": 42}], config, _options())
-    assert invalid_time.updated[0][1]["event_time"] == 42
-    invalid_timestamp = compute_diff([{"id": 1, "event_ts": 42}], config, _options())
-    assert invalid_timestamp.updated[0][1]["event_ts"] == 42
-    invalid_blob = compute_diff([{"id": 1, "payload": 42}], config, _options())
-    assert invalid_blob.updated[0][1]["payload"] == 42
+    assert not result.supported
+    assert "event_ts" in (result.fallback_reason or "")
+    assert "TIMESTAMP" in (result.fallback_reason or "")
+    assert "type coercion is not attempted" in (result.fallback_reason or "")
 
 
 def test_compute_diff_duckdb_boolean_binding_matches_writer(tmp_path: Path) -> None:
@@ -1098,13 +1001,12 @@ def test_compute_diff_duckdb_boolean_binding_matches_writer(tmp_path: Path) -> N
         (7, False),
         (8, False),
     ]
-    assert compute_diff(records, config, _options()).updated == []
+    unsupported = compute_diff(records, config, _options())
+    assert not unsupported.supported
+    assert "BOOLEAN" in (unsupported.fallback_reason or "")
 
-    unsupported = compute_diff([{"id": 1, "value": "on"}], config, _options())
-    assert unsupported.updated == [({"id": 1, "value": True}, {"id": 1, "value": "on"})]
 
-
-def test_compute_diff_duckdb_treats_nan_as_equal_but_not_infinities(tmp_path: Path) -> None:
+def test_compute_diff_duckdb_float_nan_is_unavailable(tmp_path: Path) -> None:
     path = tmp_path / "nan-diff.duckdb"
     _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, value DOUBLE)")
     config = _config(path, table="users", mode="merge", key=["id"])
@@ -1120,18 +1022,9 @@ def test_compute_diff_duckdb_treats_nan_as_equal_but_not_infinities(tmp_path: Pa
         destination.reset_write_state(config, _options())
 
     assert result.failed == 0
-    assert compute_diff(records, config, _options()).updated == []
-
-    changed = compute_diff(
-        [
-            {"id": 1, "value": float("nan")},
-            {"id": 2, "value": float("-inf")},
-            {"id": 3, "value": float("inf")},
-        ],
-        config,
-        _options(),
-    )
-    assert [record[0]["id"] for record in changed.updated] == [2, 3]
+    unsupported = compute_diff(records, config, _options())
+    assert not unsupported.supported
+    assert "DOUBLE" in (unsupported.fallback_reason or "")
 
 
 def test_compute_diff_duckdb_read_failure_is_unavailable_not_empty(tmp_path: Path) -> None:
@@ -1170,7 +1063,7 @@ def test_compute_diff_duckdb_replace_reports_physical_deletes(tmp_path: Path) ->
     assert result.delete_reason == "replace"
 
 
-def test_compute_diff_duckdb_rejects_unknown_catalog_type(tmp_path: Path) -> None:
+def test_compute_diff_duckdb_unknown_catalog_type_is_unavailable(tmp_path: Path) -> None:
     path = tmp_path / "enum-diff.duckdb"
     _seed(
         path,
@@ -1180,23 +1073,27 @@ def test_compute_diff_duckdb_rejects_unknown_catalog_type(tmp_path: Path) -> Non
     )
     config = _config(path, mode="merge", key=["id"])
 
-    with pytest.raises(ValueError, match=r"DuckDB diff not available for column type ENUM"):
-        compute_diff([{"id": 1, "mood": "happy"}], config, _options())
+    result = compute_diff([{"id": 1, "mood": "happy"}], config, _options())
+
+    assert not result.supported
+    assert "ENUM" in (result.fallback_reason or "")
 
 
 @pytest.mark.parametrize(
     ("column_type", "value"),
     [("INTEGER[]", [1]), ("STRUCT(a INTEGER)", {"a": 1})],
 )
-def test_compute_diff_duckdb_nested_type_fails_closed(
+def test_compute_diff_duckdb_nested_type_is_unavailable(
     tmp_path: Path, column_type: str, value: Any
 ) -> None:
     path = tmp_path / "unsupported-diff.duckdb"
     _seed(path, f"CREATE TABLE users (id INTEGER PRIMARY KEY, value {column_type})")
     config = _config(path, table="users", mode="merge", key=["id"])
 
-    with pytest.raises(ValueError, match=r"DuckDB diff not available for column type"):
-        compute_diff([{"id": 1, "value": value}], config, _options())
+    result = compute_diff([{"id": 1, "value": value}], config, _options())
+
+    assert not result.supported
+    assert "type coercion is not attempted" in (result.fallback_reason or "")
 
 
 def test_compute_diff_refuses_keyed_read_back_from_duckdb_view(tmp_path: Path) -> None:
