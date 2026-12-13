@@ -140,6 +140,8 @@ def _validate_schema(schema: dict[str, Any]) -> None:
                 for index, schema_item in enumerate(child):
                     visit(schema_item, f"{child_path}[{index}]")
             elif key in _SCHEMA_SINGLE_KEYS:
+                if key == "additionalProperties" and isinstance(child, bool):
+                    continue
                 visit(child, child_path)
 
     visit(schema)

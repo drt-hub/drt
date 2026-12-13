@@ -201,10 +201,6 @@ def test_gemini_allows_schema_property_names_that_match_keywords(property_name: 
             "$.properties.default",
         ),
         (
-            {"type": "object", "additionalProperties": False},
-            "$.additionalProperties",
-        ),
-        (
             {
                 "type": "object",
                 "properties": {"items": {"type": "array", "items": True}},
@@ -297,6 +293,14 @@ def test_gemini_rejects_nested_unsupported_schema_keyword_with_path(
 
 def test_gemini_accepts_documented_format_keyword() -> None:
     schema = {"type": "object", "properties": {"date": {"type": "string", "format": "date"}}}
+    GeminiAdapter().render_request(_config(output_schema=schema), "prompt")
+
+
+@pytest.mark.parametrize("additional_properties", [True, False])
+def test_gemini_accepts_boolean_additional_properties_schema(
+    additional_properties: bool,
+) -> None:
+    schema = {"type": "object", "additionalProperties": additional_properties}
     GeminiAdapter().render_request(_config(output_schema=schema), "prompt")
 
 
@@ -493,6 +497,14 @@ def test_gemini_429_retry_info_delay_is_returned_and_http_hint_cannot_shorten_it
     outcome = adapter.generate(_request())
     assert outcome.kind == "retryable"
     assert outcome.retry_after_seconds == 45.25
+
+
+def test_gemini_unclassified_429_is_retryable() -> None:
+    adapter = GeminiAdapter(transport=httpx.MockTransport(lambda request: _response({}, 429)))
+
+    outcome = adapter.generate(_request())
+
+    assert outcome.kind == "retryable"
 
 
 def test_gemini_invalid_retry_info_delay_falls_back_to_backoff() -> None:
