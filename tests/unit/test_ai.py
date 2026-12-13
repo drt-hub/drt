@@ -910,6 +910,50 @@ def test_ai_skip_unchanged_distinguishes_type_colliding_keys(tmp_path: Path) -> 
     assert client.generated == 0
 
 
+def test_ai_skip_unchanged_does_not_collapse_masked_identity_keys(tmp_path: Path) -> None:
+    sync = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "sync": {
+                "mask": {"id": "redact"},
+                "ai": _ai(skip_unchanged=True, key="id", prompt="classify {{ row.name }}"),
+            },
+        }
+    )
+    profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
+    rows = [{"id": 1, "name": "Ada"}, {"id": 2, "name": "Grace"}]
+    first_client = FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"}))
+    run_sync(
+        sync,
+        _Source(rows),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=first_client,
+        allow_ai_execution=True,
+    )
+
+    cache_path = tmp_path / ".drt/state/ai/enrich.json"
+    assert len(json.loads(cache_path.read_text())) == 2
+
+    second_client = FakeAiClient(outcome=AiOutcome("refusal"))
+    result = run_sync(
+        sync,
+        _Source(rows),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=second_client,
+        allow_ai_execution=True,
+    )
+
+    assert result.success == 2
+    assert result.ai_rows_skipped_unchanged == 2
+    assert second_client.generated == 0
+
+
 def test_ai_skip_unchanged_does_not_cache_a_row_missing_its_key(tmp_path: Path) -> None:
     sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="classify {{ row.name }}"))
     client = FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"}))

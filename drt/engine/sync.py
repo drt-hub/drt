@@ -481,8 +481,9 @@ def _preflight_ai(
         )
         record_batch = apply_field_mappings(record_batch, sync.sync.field_mappings)
         _reject_reserved_ai_fields(record_batch)
+        identity_records = record_batch
         record_batch = apply_mask(record_batch, sync.sync.mask)
-        for record in record_batch:
+        for record, identity_record in zip(record_batch, identity_records, strict=True):
             if not ai_config.skip_unchanged:
                 eligible_rows += 1
                 if eligible_rows > ai_config.max_rows:
@@ -492,7 +493,7 @@ def _preflight_ai(
                     )
             prompt = render_sandboxed_template(ai_config.prompt, record)
             request = ai_adapter.render_request(ai_config, prompt)
-            identity = _ai_identity_digest(record, identity_fields)
+            identity = _ai_identity_digest(identity_record, identity_fields)
             fingerprint = _ai_request_fingerprint(ai_config, request)
             if (
                 ai_config.skip_unchanged
@@ -806,6 +807,7 @@ def _execute_ai_batch(
     sync_name: str = "",
     ai_cache: AiCacheStore | None = None,
     identity_fields: list[str] | None = None,
+    identity_records: list[dict[str, Any]] | None = None,
     cache_candidates: list[tuple[dict[str, Any], str, AiCacheEntry]] | None = None,
     cache_skipped: list[int] | None = None,
     cache_seen: set[str] | None = None,
@@ -835,7 +837,8 @@ def _execute_ai_batch(
             if sync_options.on_error == "fail":
                 stop_event.set()
             continue
-        identity = _ai_identity_digest(record, identity_fields)
+        identity_record = record if identity_records is None else identity_records[index]
+        identity = _ai_identity_digest(identity_record, identity_fields)
         if identity is not None:
             if cache_seen is not None:
                 cache_seen.add(identity)
@@ -960,7 +963,8 @@ def _execute_ai_batch(
             enriched["ai"] = dict(outcome.output)
             successes_by_index[index] = enriched
             if cache_candidates is not None:
-                identity = _ai_identity_digest(record, identity_fields)
+                identity_record = record if identity_records is None else identity_records[index]
+                identity = _ai_identity_digest(identity_record, identity_fields)
                 if identity is not None:
                     cache_candidates.append(
                         (
@@ -2999,6 +3003,7 @@ def _run_sync_body(
             # PII masking (#427). Applied after field_mappings, so mask keys
             # reference the destination-facing (post-rename) field names.
             # Pure transform; no observer side effects.
+            identity_records = record_batch
             record_batch = apply_mask(record_batch, sync.sync.mask)
             batch_ai_cache_entries: list[AiCacheEntry | None] = [None] * len(record_batch)
             batch_ai_cache_identities: list[str | None] = [None] * len(record_batch)
@@ -3023,6 +3028,7 @@ def _run_sync_body(
                     sync_name=sync.name,
                     ai_cache=ai_cache,
                     identity_fields=ai_identity_fields,
+                    identity_records=identity_records,
                     cache_candidates=ai_cache_candidates,
                     cache_skipped=ai_cache_skipped,
                     cache_seen=ai_cache_seen,

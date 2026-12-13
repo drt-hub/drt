@@ -33,6 +33,23 @@ def test_local_cache_round_trips_prunes_and_resets(tmp_path: Path) -> None:
     assert store.reset("enrich") is False
 
 
+def test_local_cache_uses_distinct_sidecars_for_previously_colliding_names(
+    tmp_path: Path,
+) -> None:
+    store = LocalAiCacheStore(tmp_path)
+    slash_name = "team/users"
+    backslash_name = r"team\users"
+    slash_entry = _entry("slash")
+    backslash_entry = _entry("backslash")
+
+    store.put(slash_name, "one", slash_entry)
+    store.put(backslash_name, "two", backslash_entry)
+
+    assert store.get(slash_name, "one", ttl_seconds=None) == slash_entry
+    assert store.get(backslash_name, "two", ttl_seconds=None) == backslash_entry
+    assert len(list((tmp_path / ".drt/state/ai").glob("*.json"))) == 2
+
+
 def test_local_cache_ttl_and_corrupt_state_are_misses(tmp_path: Path) -> None:
     store = LocalAiCacheStore(tmp_path)
     store.put("enrich", "one", _entry(age=timedelta(hours=2)))

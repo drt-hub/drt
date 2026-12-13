@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import quote
 
 from drt.state._atomic import atomic_write_json
 from drt.state._filelock import advisory_lock
@@ -70,17 +71,19 @@ def _entry_expired(entry: AiCacheEntry, ttl_seconds: float | None) -> bool:
 
 
 class LocalAiCacheStore:
-    """Atomic JSON sidecars under ``.drt/state/ai/<sync>.json``."""
+    """Atomic JSON sidecars under ``.drt/state/ai/<encoded-sync>.json``."""
 
     def __init__(self, project_dir: Path = Path(".")) -> None:
         self._directory = project_dir / ".drt" / "state" / "ai"
         self._lock = threading.Lock()
 
     def _path(self, sync_name: str) -> Path:
-        # Sync names are validated as identifiers by config loading.  Keep a
-        # defensive filename fallback for library callers that bypass parsing.
-        safe_name = sync_name.replace("/", "_").replace("\\", "_")
-        return self._directory / f"{safe_name}.json"
+        # Sync names are validated as identifiers by config loading, but cache
+        # stores are also usable directly by library callers. Percent-encoding
+        # is injective, including for names containing path separators, so two
+        # syncs can never silently share a sidecar.
+        encoded_name = quote(sync_name, safe="-_.~")
+        return self._directory / f"{encoded_name}.json"
 
     def _load(self, path: Path) -> dict[str, AiCacheEntry]:
         if not path.exists():
