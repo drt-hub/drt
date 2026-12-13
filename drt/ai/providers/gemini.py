@@ -17,7 +17,9 @@ because that equivalence is unverified.
 from __future__ import annotations
 
 import json
+import math
 import os
+import re
 from dataclasses import dataclass, field
 from typing import Any, Literal
 
@@ -81,6 +83,27 @@ _UNENFORCED_SCHEMA_KEYS: dict[str, str] = {
     # output; rejecting it keeps the preflight contract fail-closed.
     "default": "not enforced by Gemini",
 }
+_SCHEMA_MAP_KEYS = frozenset(
+    {"$defs", "definitions", "dependentSchemas", "patternProperties", "properties"}
+)
+_SCHEMA_LIST_KEYS = frozenset({"allOf", "anyOf", "oneOf", "prefixItems"})
+_SCHEMA_SINGLE_KEYS = frozenset(
+    {
+        "additionalItems",
+        "additionalProperties",
+        "contains",
+        "contentSchema",
+        "else",
+        "if",
+        "items",
+        "not",
+        "propertyNames",
+        "then",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+    }
+)
+_RETRY_DURATION_RE = re.compile(r"(?:0|[1-9][0-9]*)(?:\.[0-9]{1,9})?s\Z")
 
 
 def _scrub_error_text(text: str, key: str | None = None) -> str:
@@ -100,15 +123,20 @@ def _validate_schema(schema: dict[str, Any]) -> None:
     rejected: list[tuple[str, str]] = []
 
     def visit(value: Any, path: str = "$") -> None:
-        if isinstance(value, dict):
-            for key, child in value.items():
-                child_path = f"{path}.{key}"
-                if key in _UNENFORCED_SCHEMA_KEYS:
-                    rejected.append((key, child_path))
+        if not isinstance(value, dict):
+            return
+        for key, child in value.items():
+            child_path = f"{path}.{key}"
+            if key in _UNENFORCED_SCHEMA_KEYS:
+                rejected.append((key, child_path))
+            if key in _SCHEMA_MAP_KEYS and isinstance(child, dict):
+                for property_name, property_schema in child.items():
+                    visit(property_schema, f"{child_path}.{property_name}")
+            elif key in _SCHEMA_LIST_KEYS and isinstance(child, list):
+                for index, schema_item in enumerate(child):
+                    visit(schema_item, f"{child_path}[{index}]")
+            elif key in _SCHEMA_SINGLE_KEYS:
                 visit(child, child_path)
-        elif isinstance(value, list):
-            for index, child in enumerate(value):
-                visit(child, f"{path}[{index}]")
 
     visit(schema)
     if rejected:
@@ -235,8 +263,30 @@ def _classify_resource_exhausted(body: dict[str, Any]) -> AiErrorKind | None:
     return None
 
 
-def _retry_after(response: httpx.Response) -> float | None:
-    return parse_retry_after(response.headers.get("retry-after"))
+def _retry_info_delay(body: dict[str, Any]) -> float | None:
+    error = body.get("error")
+    details = error.get("details") if isinstance(error, dict) else None
+    if not isinstance(details, list):
+        return None
+    for detail in details:
+        if not isinstance(detail, dict) or "retryinfo" not in _detail_type(detail):
+            continue
+        retry_delay = detail.get("retryDelay")
+        if not isinstance(retry_delay, str) or not _RETRY_DURATION_RE.fullmatch(retry_delay):
+            continue
+        seconds = float(retry_delay[:-1])
+        if math.isfinite(seconds):
+            return seconds
+    return None
+
+
+def _retry_after(response: httpx.Response, body: dict[str, Any]) -> float | None:
+    hints = [
+        parse_retry_after(response.headers.get("retry-after")),
+        _retry_info_delay(body),
+    ]
+    valid_hints = [hint for hint in hints if hint is not None]
+    return max(valid_hints) if valid_hints else None
 
 
 def _pre_send_transport_failure(error: BaseException) -> bool:
@@ -249,7 +299,7 @@ def _usage(response_body: dict[str, Any]) -> tuple[AiUsage, dict[str, Any]]:
 
     def nonnegative_int(name: str) -> int:
         value = metadata.get(name, 0)
-        return value if isinstance(value, int) and value >= 0 else 0
+        return value if type(value) is int and value >= 0 else 0
 
     return (
         AiUsage(
@@ -358,7 +408,7 @@ class GeminiAdapter(AiClient):
             return None
         status = response.status_code
         body = _error_body(response)
-        retry_after = _retry_after(response)
+        retry_after = _retry_after(response, body)
         if status == 429 and _is_rate_limit_429(body):
             return AiOutcome(
                 "retryable", error_category="rate_limit", retry_after_seconds=retry_after

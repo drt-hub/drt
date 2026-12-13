@@ -177,6 +177,24 @@ def test_gemini_rejects_ignored_schema_keywords_before_spend(keyword: str) -> No
         GeminiAdapter().render_request(_config(output_schema=schema), "prompt")
 
 
+@pytest.mark.parametrize("property_name", ["default", "additionalProperties"])
+def test_gemini_allows_schema_property_names_that_match_keywords(property_name: str) -> None:
+    schema = {
+        "type": "object",
+        "properties": {property_name: {"type": "string"}},
+        "required": [property_name],
+    }
+    GeminiAdapter().render_request(_config(output_schema=schema), "prompt")
+
+
+def test_gemini_schema_walker_accepts_boolean_property_schemas() -> None:
+    schema = {
+        "type": "object",
+        "properties": {"default": True, "additionalProperties": {"type": "string"}},
+    }
+    GeminiAdapter().render_request(_config(output_schema=schema), "prompt")
+
+
 @pytest.mark.parametrize(
     ("path", "schema"),
     [
@@ -429,6 +447,129 @@ def test_gemini_429_body_classification(
         outcome = adapter.generate(_request())
         assert outcome.kind == expected
         assert outcome.retry_after_seconds == 7
+
+
+def test_gemini_429_retry_info_delay_is_returned_and_http_hint_cannot_shorten_it() -> None:
+    payload = {
+        "error": {
+            "code": 429,
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [
+                {
+                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                    "retryDelay": "45.250s",
+                }
+            ],
+        }
+    }
+    adapter = GeminiAdapter(
+        transport=httpx.MockTransport(
+            lambda request: _response(payload, 429, **{"Retry-After": "7"})
+        )
+    )
+    outcome = adapter.generate(_request())
+    assert outcome.kind == "retryable"
+    assert outcome.retry_after_seconds == 45.25
+
+
+def test_gemini_invalid_retry_info_delay_falls_back_to_backoff() -> None:
+    payload = {
+        "error": {
+            "code": 429,
+            "status": "RESOURCE_EXHAUSTED",
+            "details": [
+                {
+                    "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                    "retryDelay": "45",
+                }
+            ],
+        }
+    }
+    adapter = GeminiAdapter(transport=httpx.MockTransport(lambda request: _response(payload, 429)))
+    outcome = adapter.generate(_request())
+    assert outcome.kind == "retryable"
+    assert outcome.retry_after_seconds is None
+
+
+def test_gemini_retry_info_delay_is_honored_but_capped_by_retry_config(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from types import SimpleNamespace
+
+    from drt.engine.sync import _generate_ai_with_policy
+
+    responses = iter(
+        [
+            _response(
+                {
+                    "error": {
+                        "code": 429,
+                        "status": "RESOURCE_EXHAUSTED",
+                        "details": [
+                            {
+                                "@type": "type.googleapis.com/google.rpc.RetryInfo",
+                                "retryDelay": "45s",
+                            }
+                        ],
+                    }
+                },
+                429,
+            ),
+            _response(
+                {
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {"parts": [{"text": '{"label":"ok"}'}]},
+                        }
+                    ]
+                }
+            ),
+        ]
+    )
+    adapter = GeminiAdapter(transport=httpx.MockTransport(lambda request: next(responses)))
+    sleeps: list[float] = []
+    monkeypatch.setattr("drt.engine.sync.time.sleep", sleeps.append)
+
+    class _Limiter:
+        def acquire(self) -> None:
+            pass
+
+    retry = SimpleNamespace(
+        max_attempts=2,
+        initial_backoff=1.0,
+        backoff_multiplier=2.0,
+        max_backoff=10.0,
+    )
+    outcome = _generate_ai_with_policy(adapter, _request(), retry, _Limiter())
+    assert outcome.kind == "success"
+    assert sleeps == [10.0]
+
+
+def test_gemini_usage_metadata_does_not_accept_bool_token_counts() -> None:
+    adapter = GeminiAdapter(
+        transport=httpx.MockTransport(
+            lambda request: _response(
+                {
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {"parts": [{"text": '{"label":"ok"}'}]},
+                        }
+                    ],
+                    "usageMetadata": {
+                        "promptTokenCount": True,
+                        "candidatesTokenCount": False,
+                        "thoughtsTokenCount": True,
+                    },
+                }
+            )
+        )
+    )
+    outcome = adapter.generate(_request())
+    assert outcome.kind == "success"
+    assert outcome.usage == AiUsage()
+    assert adapter.usage_metadata == {"thoughtsTokenCount": 0}
 
 
 @pytest.mark.parametrize("status_code", [400, 401, 403, 404, 402])
