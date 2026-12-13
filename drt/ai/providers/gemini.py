@@ -121,8 +121,12 @@ def _validate_schema(schema: dict[str, Any]) -> None:
         raise ValueError("sync.ai.output_schema must be a valid JSON Schema.") from None
 
     rejected: list[tuple[str, str]] = []
+    boolean_subschemas: list[str] = []
 
     def visit(value: Any, path: str = "$") -> None:
+        if isinstance(value, bool):
+            boolean_subschemas.append(path)
+            return
         if not isinstance(value, dict):
             return
         for key, child in value.items():
@@ -139,6 +143,12 @@ def _validate_schema(schema: dict[str, Any]) -> None:
                 visit(child, child_path)
 
     visit(schema)
+    if boolean_subschemas:
+        paths = ", ".join(boolean_subschemas)
+        raise ValueError(
+            "sync.ai.output_schema uses boolean JSON Schema subschema(s), which Gemini "
+            f"cannot represent: {paths}. Replace them with object schemas."
+        )
     if rejected:
         findings = ", ".join(f"{keyword} at {path}" for keyword, path in rejected)
         raise ValueError(
@@ -173,23 +183,6 @@ def _error_body(response: httpx.Response) -> dict[str, Any]:
     except (ValueError, json.JSONDecodeError):
         return {}
     return body if isinstance(body, dict) else {}
-
-
-def _is_rate_limit_429(body: dict[str, Any]) -> bool:
-    error = body.get("error")
-    if not isinstance(error, dict):
-        return False
-    code = error.get("code")
-    status = error.get("status")
-    code_text = code.upper() if isinstance(code, str) else ""
-    status_text = status.upper() if isinstance(status, str) else ""
-    if code_text in {"RATE_LIMIT_EXCEEDED", "TOO_MANY_REQUESTS"}:
-        return True
-    if code_text in {"QUOTA_EXCEEDED", "PAYMENT_REQUIRED"}:
-        return False
-    if status_text == "RESOURCE_EXHAUSTED":
-        return _classify_resource_exhausted(body) == "retryable"
-    return False
 
 
 def _is_fatal_429(body: dict[str, Any]) -> bool:
@@ -409,16 +402,15 @@ class GeminiAdapter(AiClient):
         status = response.status_code
         body = _error_body(response)
         retry_after = _retry_after(response, body)
-        if status == 429 and _is_rate_limit_429(body):
-            return AiOutcome(
-                "retryable", error_category="rate_limit", retry_after_seconds=retry_after
-            )
-        if status == 429 and not _is_fatal_429(body):
-            return AiOutcome(
-                "delivery_unknown",
-                error_category="unrecognized_rate_limit",
-                retry_after_seconds=retry_after,
-            )
+        if status == 429:
+            if not _is_fatal_429(body):
+                # A 429 is an acknowledged provider response, so delivery is
+                # known to have been rejected. Unknown quota/rate-limit shapes
+                # remain retryable; the engine applies the configured bounded
+                # retry policy.
+                return AiOutcome(
+                    "retryable", error_category="rate_limit", retry_after_seconds=retry_after
+                )
         if status >= 500:
             return AiOutcome("delivery_unknown", error_category="server_error")
         raise _GeminiHttpError(
@@ -479,7 +471,7 @@ class GeminiAdapter(AiClient):
             return "retryable"
         status = getattr(error, "status_code", None)
         if status == 429:
-            return "delivery_unknown"
+            return "retryable"
         if isinstance(status, int) and 400 <= status < 500:
             return "fatal"
         return "delivery_unknown"

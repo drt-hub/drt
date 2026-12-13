@@ -187,12 +187,35 @@ def test_gemini_allows_schema_property_names_that_match_keywords(property_name: 
     GeminiAdapter().render_request(_config(output_schema=schema), "prompt")
 
 
-def test_gemini_schema_walker_accepts_boolean_property_schemas() -> None:
-    schema = {
-        "type": "object",
-        "properties": {"default": True, "additionalProperties": {"type": "string"}},
-    }
-    GeminiAdapter().render_request(_config(output_schema=schema), "prompt")
+@pytest.mark.parametrize(
+    ("schema", "path"),
+    [
+        (
+            {
+                "type": "object",
+                "properties": {
+                    "default": True,
+                    "additionalProperties": {"type": "string"},
+                },
+            },
+            "$.properties.default",
+        ),
+        (
+            {"type": "object", "additionalProperties": False},
+            "$.additionalProperties",
+        ),
+        (
+            {
+                "type": "object",
+                "properties": {"items": {"type": "array", "items": True}},
+            },
+            "$.properties.items.items",
+        ),
+    ],
+)
+def test_gemini_rejects_boolean_schema_subschemas(schema: dict[str, Any], path: str) -> None:
+    with pytest.raises(ValueError, match=re.escape(path)):
+        GeminiAdapter().render_request(_config(output_schema=schema), "prompt")
 
 
 @pytest.mark.parametrize(
@@ -350,7 +373,7 @@ def test_gemini_missing_malformed_and_schema_invalid_output_is_not_success(
     [
         (
             {"error": {"code": 429, "status": "RESOURCE_EXHAUSTED", "message": "rate limit"}},
-            "delivery_unknown",
+            "retryable",
         ),
         (
             {"error": {"code": "rate_limit_exceeded", "message": "slow down"}},
@@ -426,7 +449,7 @@ def test_gemini_missing_malformed_and_schema_invalid_output_is_not_success(
             },
             "retryable",
         ),
-        ({"message": "429"}, "delivery_unknown"),
+        ({"message": "429"}, "retryable"),
     ],
 )
 def test_gemini_429_body_classification(
@@ -681,7 +704,7 @@ def test_gemini_classify_error_is_conservative() -> None:
         adapter.classify_error(
             AiProviderError("safe", request_sent=True, status_code=429), request_sent=True
         )
-        == "delivery_unknown"
+        == "retryable"
     )
     fatal = AiProviderError("safe", request_sent=True, status_code=401)
     assert adapter.classify_error(fatal, request_sent=True) == "fatal"
