@@ -10,6 +10,7 @@ at a time.
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import re
@@ -51,6 +52,7 @@ CLAUDE_CODE_STARTUP_WARNING = (
 )
 _CLAUDE_CODE_PROCESS_LIMIT = threading.Semaphore(1)
 _PROXY_ENV_NAMES = frozenset({"http_proxy", "https_proxy", "no_proxy"})
+logger = logging.getLogger(__name__)
 
 
 def _proxy_has_userinfo(value: str) -> bool:
@@ -449,6 +451,7 @@ class ClaudeCodeAdapter(AiClient):
         )
 
         process: subprocess.Popen[bytes] | None = None
+        child_output: _BoundedChildOutput | None = None
         try:
             with _CLAUDE_CODE_PROCESS_LIMIT:
                 with tempfile.TemporaryDirectory(prefix="drt-claude-code-") as workdir:
@@ -490,10 +493,16 @@ class ClaudeCodeAdapter(AiClient):
                         # even if the exception happened before communicate returned.
                         _kill_process_group(process)
                         return AiOutcome("delivery_unknown", error_category="io_failure")
-        except OSError:
-            # Temporary-directory setup/cleanup failed before a child existed.
-            return AiOutcome("retryable", error_category="launch_failure")
+        except OSError as exc:
+            if process is not None:
+                logger.warning("Claude Code temporary workspace cleanup failed: %s", exc)
+                if child_output is None:
+                    return AiOutcome("delivery_unknown", error_category="cleanup_failure")
+            else:
+                # Temporary-directory setup failed before a child existed.
+                return AiOutcome("retryable", error_category="launch_failure")
 
+        assert child_output is not None
         if child_output.stdout_exceeded:
             return AiOutcome("invalid_output", error_category="output_too_large")
 

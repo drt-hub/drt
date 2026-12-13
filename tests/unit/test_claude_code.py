@@ -769,6 +769,45 @@ def test_claude_code_communicate_and_workspace_failures_are_safe(
     assert outcome == AiOutcome("retryable", error_category="launch_failure")
 
 
+def test_claude_code_cleanup_after_success_is_swallowed_without_retry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import drt.ai.providers.claude_code as provider
+    from drt.engine.sync import _generate_ai_with_policy
+
+    binary, record_path = _binary(tmp_path, monkeypatch)
+    original_tempdir = provider.tempfile.TemporaryDirectory
+
+    class _CleanupFails:
+        def __init__(self, *args: Any, **kwargs: Any) -> None:
+            self._delegate = original_tempdir(*args, **kwargs)
+
+        def __enter__(self) -> str:
+            return self._delegate.__enter__()
+
+        def __exit__(self, *exc_info: Any) -> None:
+            self._delegate.__exit__(*exc_info)
+            raise OSError("workspace cleanup failure")
+
+    monkeypatch.setattr(provider.tempfile, "TemporaryDirectory", _CleanupFails)
+
+    class _Limiter:
+        def acquire(self) -> None:
+            pass
+
+    outcome = _generate_ai_with_policy(
+        ClaudeCodeAdapter(),
+        _request(binary),
+        RetryConfig(max_attempts=3, initial_backoff=0, max_backoff=0),
+        _Limiter(),
+    )
+
+    assert outcome.kind == "success"
+    assert outcome.attempts == 1
+    assert record_path.with_suffix(".calls").read_text(encoding="utf-8") == "1"
+    assert "temporary workspace cleanup failed" in caplog.text
+
+
 def test_claude_code_warning_is_emitted_once_at_run_start(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
