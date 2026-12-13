@@ -147,25 +147,16 @@ def test_hook_sql_config_validation_does_not_parse_sql() -> None:
         assert HookStatement(sql=sql).sql == sql
 
 
-def test_hook_sql_rejects_oversize_and_malformed_refresh_without_echoing_sql() -> None:
+def test_hook_sql_rejects_oversize_without_echoing_sql() -> None:
     with pytest.raises(ValidationError) as raised:
         HookStatement(sql="x" * (64 * 1024 + 1))
     assert "64 KiB" in str(raised.value)
 
-    malformed = "REFRESH MATERIALIZED VIEW hook_view; SELECT secret_hook_value"
-    with pytest.raises(ValidationError) as raised:
-        HookStatement(sql=malformed)
-    assert "secret_hook_value" not in json.dumps(
-        raised.value.errors(include_input=False, include_url=False)
-    )
 
+def test_non_postgres_hook_phases_do_not_apply_destination_refresh_policy() -> None:
+    statement = HookStatement(sql='REFRESH MATERIALIZED VIEW CONCURRENTLY "audit_view"')
 
-def test_hook_sql_rejects_concurrent_refresh_with_a_content_free_reason() -> None:
-    with pytest.raises(ValidationError, match="transaction block") as raised:
-        HookStatement(sql='REFRESH MATERIALIZED VIEW CONCURRENTLY "secret_view"')
-    assert "secret_view" not in json.dumps(
-        raised.value.errors(include_input=False, include_url=False)
-    )
+    assert statement.sql.endswith('"audit_view"')
 
 
 @pytest.mark.parametrize(
@@ -183,23 +174,15 @@ def test_hook_sql_accepts_one_statement_and_safe_semicolons(sql: str) -> None:
     assert HookStatement(sql=sql).sql == sql
 
 
-def test_hook_sql_validation_diagnostic_does_not_echo_authored_sql(tmp_path: Path) -> None:
-    (tmp_path / "syncs").mkdir()
-    (tmp_path / "syncs" / "users.yml").write_text(
-        """name: users
-model: SELECT 1
-destination: {type: rest_api, url: https://example.test}
-sync:
-  hooks:
-    pre_extract:
-      - sql: "REFRESH MATERIALIZED VIEW secret_hook_value; SELECT 1"
-"""
+def test_hook_sql_validation_diagnostic_does_not_echo_authored_sql() -> None:
+    sync = _sync(
+        hooks={"post_load": [{"sql": "REFRESH MATERIALIZED VIEW secret_hook_value; SELECT 1"}]},
+        destination_type="postgres",
     )
 
-    with pytest.raises(HookValidationError) as raised:
-        load_syncs(tmp_path)
+    with pytest.raises(ValueError) as raised:
+        ensure_hook_configuration(ProjectConfig(name="demo"), [sync], source_type="postgres")
 
-    assert "COMMIT secret_hook_value" not in str(raised.value)
     assert "secret_hook_value" not in str(raised.value)
     assert "input_value" not in str(raised.value)
 
@@ -530,6 +513,29 @@ def test_postgres_destination_hook_validation_rejects_semicolons(sql: str) -> No
     errors = hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="postgres")
 
     assert "must not contain ';'" in " ".join(errors["users"])
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "REFRESH MATERIALIZED VIEW CONCURRENTLY audit_view",
+        "REFRESH MATERIALIZED VIEW audit_view; SELECT secret_hook_value",
+    ],
+)
+def test_postgres_destination_refresh_validation_is_scoped_to_post_load(
+    sql: str,
+) -> None:
+    post_load = _sync(
+        hooks={"post_load": [{"sql": sql}]},
+        destination_type="postgres",
+    )
+    errors = hook_validation_errors(ProjectConfig(name="demo"), [post_load], source_type="postgres")
+    assert errors["users"]
+
+    pre_extract = _sync(hooks={"pre_extract": [{"sql": sql}]})
+    assert not hook_validation_errors(
+        ProjectConfig(name="demo"), [pre_extract], source_type="postgres"
+    )
 
 
 def test_postgres_destination_hook_validation_accepts_one_trailing_semicolon() -> None:

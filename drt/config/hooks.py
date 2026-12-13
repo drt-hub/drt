@@ -85,6 +85,16 @@ def validate_hook_sql_shape(sql: str) -> None:
         raise HookSqlValidationError("hook SQL must be non-blank.")
     if len(sql) > MAX_HOOK_SQL_LENGTH:
         raise HookSqlValidationError("hook SQL exceeds the 64 KiB size limit.")
+
+
+def validate_postgres_hook_sql_shape(sql: str) -> None:
+    """Run the checks specific to PostgreSQL destination hooks.
+
+    This is intentionally separate from :func:`validate_hook_sql_shape`:
+    ``REFRESH MATERIALIZED VIEW`` is a PostgreSQL destination policy, not a
+    rule for every hook phase or connector.
+    """
+    validate_hook_sql_shape(sql)
     if sql.lstrip().upper().startswith("REFRESH"):
         if is_postgres_refresh_materialized_view_concurrently(sql):
             raise HookSqlValidationError(POSTGRES_REFRESH_CONCURRENTLY_UNSUPPORTED)
@@ -93,15 +103,8 @@ def validate_hook_sql_shape(sql: str) -> None:
                 "REFRESH MATERIALIZED VIEW hooks must use the supported identifier form."
             )
 
-
-def validate_postgres_hook_sql_shape(sql: str) -> None:
-    """Reject PostgreSQL hook semicolons except for one trailing terminator.
-
-    This is deliberately a textual check, not a SQL tokenizer.  A semicolon in
-    a string, comment, or dollar-quoted body is therefore rejected too.
-    """
-    if is_postgres_refresh_materialized_view_concurrently(sql):
-        raise HookSqlValidationError(POSTGRES_REFRESH_CONCURRENTLY_UNSUPPORTED)
+    # This is deliberately a textual check, not a SQL tokenizer.  A semicolon
+    # in a string, comment, or dollar-quoted body is therefore rejected too.
     stripped = sql.rstrip()
     semicolon = stripped.find(";")
     if semicolon < 0:

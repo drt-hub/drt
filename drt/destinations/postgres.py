@@ -159,13 +159,21 @@ def _postgres_prepare_rejects_statement(exc: BaseException, sql: str) -> bool:
     return statement_type not in _POSTGRES_PREPARE_STATEMENT_TYPES
 
 
-def _validate_postgres_hook_statement(sql: str) -> None:
-    """Apply the local checks needed before sending a hook to PREPARE."""
+def _validate_postgres_hook_statement(sql: str, *, original_sql: str | None = None) -> None:
+    """Apply local checks to the exact SQL sent and its untagged statement.
+
+    PostgreSQL query tags are a leading comment, so statement classification
+    uses the untagged SQL while the semicolon/shape guard also covers the final
+    tagged text passed to the driver.
+    """
+    statement_sql = sql if original_sql is None else original_sql
     try:
-        _postgres_hook_statement_type(sql)
+        _postgres_hook_statement_type(statement_sql)
         validate_postgres_hook_sql_shape(sql)
+        if original_sql is not None:
+            validate_postgres_hook_sql_shape(original_sql)
     except HookSqlValidationError:
-        if sql.lstrip().startswith(("--", "/*")):
+        if statement_sql.lstrip().startswith(("--", "/*")):
             raise _PostgresHookLeadingCommentNotAllowed from None
         raise _PostgresHookStatementNotAllowed from None
 
@@ -453,7 +461,7 @@ class PostgresDestination(BaseSqlDestination):
             statement_counter += 1
             if is_postgres_refresh_materialized_view_concurrently(statement.sql):
                 raise _PostgresRefreshConcurrentlyNotAllowed
-            _validate_postgres_hook_statement(statement.sql)
+            _validate_postgres_hook_statement(tagged_sql, original_sql=statement.sql)
             if is_postgres_refresh_materialized_view(statement.sql):
                 cur.execute(tagged_sql)
                 return

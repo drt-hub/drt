@@ -9,6 +9,7 @@ import pytest
 from drt.config.models import PostgresDestinationConfig
 from drt.destinations import postgres as postgres_module
 from drt.destinations.postgres import PostgresDestination
+from drt.sources import hooks as source_hooks
 from drt.sources.base import HookExecutionStatement, SqlHookExecutionError
 
 
@@ -103,6 +104,56 @@ def test_postgres_hook_prepares_executes_and_deallocates_each_statement(
     assert connection.committed is True
     assert connection.rolled_back is False
     assert connection.closed is True
+
+
+def test_postgres_hook_guards_the_tagged_statement_and_sanitizes_tag_injection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cursor = _Cursor()
+    connection = _Connection(cursor)
+    monkeypatch.setattr(PostgresDestination, "_connect", lambda _self, _config: connection)
+
+    outcomes = PostgresDestination().execute_hook(
+        [HookExecutionStatement("SELECT 1", 3.5)],
+        _config(),
+        {"phase": "post_load"},
+        {"sync": "users*/; DROP TABLE users; --"},
+    )
+
+    assert outcomes[0].status == "success"
+    prepared = cursor.calls[1][0]
+    assert prepared.startswith(
+        "PREPARE drt_hook_1 AS /* drt sync=users DROP TABLE users -- hook_phase=post_load */\n"
+    )
+    assert ";" not in prepared
+
+
+def test_postgres_hook_rejects_unsafe_final_tagged_statement(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cursor = _Cursor()
+    connection = _Connection(cursor)
+    monkeypatch.setattr(PostgresDestination, "_connect", lambda _self, _config: connection)
+    monkeypatch.setattr(
+        source_hooks,
+        "hook_sql",
+        lambda _sql, _phase, _query_tags: "/* drt unsafe; */\nSELECT 1",
+    )
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        PostgresDestination().execute_hook(
+            [HookExecutionStatement("SELECT 1", 3.5)],
+            _config(),
+            {"phase": "post_load"},
+            {"sync": "users"},
+        )
+
+    assert raised.value.outcome.error_code == "hook_statement_not_allowed"
+    assert [call[0] for call in cursor.calls] == [
+        "SET LOCAL statement_timeout = %s",
+        "cursor.close",
+    ]
+    assert connection.rolled_back is True
 
 
 def test_postgres_refresh_hook_uses_the_strict_utility_path(

@@ -44,6 +44,13 @@ def test_render_comment_header_strips_comment_terminator() -> None:
     assert header.endswith("*/")
 
 
+def test_render_comment_header_strips_semicolons() -> None:
+    header = render_comment_header({"sync": "safe; DROP TABLE users"})
+
+    assert ";" not in header[:-2]
+    assert header.endswith("*/")
+
+
 def test_render_comment_header_strips_newlines() -> None:
     header = render_comment_header({"sync": "a\nb\rc"})
     assert "\n" not in header
