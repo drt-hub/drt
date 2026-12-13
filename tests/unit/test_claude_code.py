@@ -875,6 +875,20 @@ def test_claude_code_drops_credentialed_proxy_by_default_and_allows_explicit_opt
     assert "HTTP_PROXY" not in malformed_env
 
     monkeypatch.setenv("HTTP_PROXY", "http://proxy-user:proxy-password@proxy.invalid:8080")
+    assert (
+        ClaudeCodeAdapter()
+        .generate(
+            _request(
+                binary,
+                env_passthrough=["DRT_FAKE_CLAUDE_RECORD", "DRT_FAKE_CLAUDE_MODE", "http_proxy"],
+            )
+        )
+        .kind
+        == "success"
+    )
+    case_mismatched_opt_in_env = json.loads(record_path.read_text(encoding="utf-8"))["env"]
+    assert "HTTP_PROXY" not in case_mismatched_opt_in_env
+
     fake_env = [
         "DRT_FAKE_CLAUDE_RECORD",
         "DRT_FAKE_CLAUDE_MODE",
