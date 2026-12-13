@@ -801,25 +801,39 @@ def test_compute_diff_duckdb_json_scalars_are_unavailable(
     assert "JSON" in (equal.fallback_reason or "")
 
 
-def test_compute_diff_duckdb_decimal_string_is_exact(tmp_path: Path) -> None:
-    """Decimal strings are compared literally; no scale or numeric cast is inferred."""
-    path = tmp_path / "typed-diff.duckdb"
-    _seed(
-        path,
-        "CREATE TABLE users ("
-        "id INTEGER PRIMARY KEY, amount DECIMAL(10, 2), "
-        "event_ts TIMESTAMP, event_tstz TIMESTAMP WITH TIME ZONE, "
-        "event_date DATE, enabled BOOLEAN, external_id UUID"
-        "); INSERT INTO users VALUES ("
-        "1, 12.34, TIMESTAMP '2026-01-02 03:04:05', "
-        "TIMESTAMPTZ '2026-01-02 03:04:05+00', DATE '2026-01-02', "
-        "true, '12345678-1234-5678-1234-567812345678')",
-    )
+def test_compute_diff_duckdb_decimal_value_is_unavailable(tmp_path: Path) -> None:
+    """DECIMAL values are unavailable because scale-preserving equality is not guaranteed."""
+    path = tmp_path / "decimal-rounding-diff.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, value DECIMAL(10, 2))")
     config = _config(path, table="users", mode="merge", key=["id"])
+    destination = DuckDBDestination()
+    try:
+        write_result = destination.load([{"id": 1, "value": Decimal("12.34")}], config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
 
-    result = compute_diff([{"id": 1, "amount": "12.34"}], config, _options())
-    assert result.supported
+    assert write_result.failed == 0
+    result = compute_diff([{"id": 1, "value": Decimal("12.340")}], config, _options())
+    assert not result.supported
+    assert result.added == []
     assert result.updated == []
+    assert "column 'value'" in (result.fallback_reason or "")
+    assert "DECIMAL" in (result.fallback_reason or "")
+
+    plan = build_plan(
+        result,
+        sync_name="users",
+        sync_mode="full",
+        match_policy="upsert",
+        destination="duckdb",
+        config_fingerprint="sha256:config",
+        environment_fingerprint="sha256:environment",
+        plan_key=b"test-key",
+        drt_version="test",
+        key_columns=["id"],
+    )
+    assert not plan.available
+    assert plan.unavailable_reason == result.fallback_reason
 
 
 @pytest.mark.parametrize(
@@ -835,7 +849,6 @@ def test_compute_diff_duckdb_decimal_string_is_exact(tmp_path: Path) -> None:
         ("USMALLINT", 800),
         ("UINTEGER", 80000),
         ("UBIGINT", 8000000000),
-        ("DECIMAL(10, 2)", Decimal("12.34")),
         ("VARCHAR", "round-trip"),
         ("DATE", dt.date(2026, 1, 2)),
         ("TIMESTAMP", dt.datetime(2026, 1, 2, 3, 4, 5, 123456)),
@@ -857,21 +870,6 @@ def test_compute_diff_duckdb_supported_type_round_trip(
     assert result.failed == 0
     diff = compute_diff([{"id": 1, "value": value}], config, _options())
     assert diff.updated == []
-
-
-def test_compute_diff_duckdb_decimal_non_key_uses_exact_string_comparison(tmp_path: Path) -> None:
-    path = tmp_path / "decimal-rounding-diff.duckdb"
-    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, value DECIMAL(10, 2))")
-    config = _config(path, table="users", mode="merge", key=["id"])
-    destination = DuckDBDestination()
-    try:
-        result = destination.load([{"id": 1, "value": Decimal("12.34")}], config, _options())
-    finally:
-        destination.reset_write_state(config, _options())
-
-    assert result.failed == 0
-    assert compute_diff([{"id": 1, "value": Decimal("12.34")}], config, _options()).updated == []
-    assert compute_diff([{"id": 1, "value": Decimal("12.340")}], config, _options()).updated
 
 
 def test_compute_diff_duckdb_decimal_key_is_unavailable_before_keyed_fetch(

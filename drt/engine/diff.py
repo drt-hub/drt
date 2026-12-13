@@ -19,7 +19,6 @@ from __future__ import annotations
 import datetime as dt
 import math
 from dataclasses import dataclass, field
-from decimal import Decimal
 from typing import Any
 
 from drt.config.models import (
@@ -324,14 +323,12 @@ def _duckdb_diff_kind(column_type: str) -> str | None:
         return "date"
     if base == "TIMESTAMP":
         return "timestamp"
-    if base in {"DECIMAL", "NUMERIC"}:
-        return "decimal"
     return None
 
 
 _DUCKDB_EXACT_DIFF_MESSAGE = (
     "DuckDB diff is unavailable for this column: exact round-trip comparison supports "
-    "integer, VARCHAR, BOOLEAN, DATE, naive TIMESTAMP, and DECIMAL values as exact strings; "
+    "integer, VARCHAR, BOOLEAN, DATE, and naive TIMESTAMP values; "
     "type coercion is not attempted"
 )
 
@@ -346,8 +343,6 @@ def _duckdb_type_for(column_types: dict[str, str], column: str) -> str | None:
 
 def _duckdb_compare_value(value: Any, column_type: str) -> Any:
     """Use only stable read-back representations; never emulate a DuckDB cast."""
-    if _duckdb_diff_kind(column_type) == "decimal" and value is not None:
-        return str(value)
     return value
 
 
@@ -369,7 +364,6 @@ def _duckdb_source_value_error(
                 "boolean": type(value) is bool,
                 "date": type(value) is dt.date,
                 "timestamp": isinstance(value, dt.datetime) and value.tzinfo is None,
-                "decimal": isinstance(value, (Decimal, str)),
             }
             exact = exact_by_kind.get(kind, False) if kind is not None else False
             if not exact:
