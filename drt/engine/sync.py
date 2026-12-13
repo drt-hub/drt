@@ -22,6 +22,8 @@ from queue import Empty, Queue
 from threading import Thread
 from typing import Any, Literal
 
+from jsonschema import Draft202012Validator
+
 from drt._identifiers import new_run_id as new_correlation_id
 from drt.ai import (
     AiClient,
@@ -704,7 +706,9 @@ def _ai_cache_get(
         entry = cache.get(sync_name, identity, ttl_seconds=ttl)
     except Exception:  # noqa: BLE001 - cache reads are always misses on error
         return None
-    return entry if entry is not None and entry.fingerprint == fingerprint else None
+    if entry is None or entry.fingerprint != fingerprint:
+        return None
+    return entry if Draft202012Validator(config.output_schema).is_valid(entry.output) else None
 
 
 def _ai_safe_record(record: dict[str, Any], ai_enabled: bool) -> dict[str, Any]:
@@ -2666,7 +2670,7 @@ def _run_sync_body(
         [] if dry_run and compute_diff and sync.sync._capture_plan_payload else None
     )
     ai_config = sync.sync.ai
-    ai_identity_fields = _ai_identity_fields(ai_config, destination) if ai_config else None
+    ai_identity_fields = _ai_identity_fields(ai_config, sync.destination) if ai_config else None
     ai_adapter: AiClient | None = None
     ai_spend_budget: _AiSpendBudget | None = None
     if ai_config is not None:

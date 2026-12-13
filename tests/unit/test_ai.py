@@ -654,6 +654,44 @@ def test_ai_skip_unchanged_reuses_cached_row_output_without_model_spend(tmp_path
     assert second_destination.calls == [[{"id": 1, "name": "Ada", "ai": {"label": "safe"}}]]
 
 
+def test_ai_skip_unchanged_misses_when_cached_output_fails_schema(
+    tmp_path: Path,
+) -> None:
+    sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="classify {{ row.name }}"))
+    profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
+    run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"})),
+        allow_ai_execution=True,
+    )
+
+    cache_path = tmp_path / ".drt/state/ai/enrich.json"
+    payload = json.loads(cache_path.read_text())
+    next(iter(payload.values()))["output"] = {"label": 42}
+    cache_path.write_text(json.dumps(payload))
+
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "fresh"}))
+    destination = _Destination()
+    result = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        destination,
+        profile,
+        tmp_path,
+        ai_client=client,
+        allow_ai_execution=True,
+    )
+
+    assert result.success == 1
+    assert result.ai_rows_skipped_unchanged == 0
+    assert client.generated == 1
+    assert destination.calls == [[{"id": 1, "name": "Ada", "ai": {"label": "fresh"}}]]
+
+
 @pytest.mark.parametrize("change", ["prompt", "model", "output_schema"])
 def test_ai_skip_unchanged_misses_when_model_input_changes(tmp_path: Path, change: str) -> None:
     sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="classify {{ row.name }}"))
@@ -1120,7 +1158,6 @@ def test_ai_skip_unchanged_uses_destination_composite_identity(tmp_path: Path) -
         }
     )
     destination = _Destination()
-    destination.upsert_key = ["a", "b"]  # type: ignore[attr-defined]
     profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
     rows = [{"a": "ab", "b": "c"}, {"a": "a", "b": "bc"}]
     run_sync(
@@ -1134,7 +1171,6 @@ def test_ai_skip_unchanged_uses_destination_composite_identity(tmp_path: Path) -
     )
     client = FakeAiClient(outcome=AiOutcome("refusal"))
     second_destination = _Destination()
-    second_destination.upsert_key = ["a", "b"]  # type: ignore[attr-defined]
     result = run_sync(
         sync,
         _Source(rows),
