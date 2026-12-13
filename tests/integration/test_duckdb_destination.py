@@ -24,6 +24,7 @@ from drt.destinations.duckdb import (  # noqa: E402
     DuckDBFileLockedError,
 )
 from drt.destinations.query import (  # noqa: E402
+    _duckdb_column_definitions,
     execute_test_query,
     fetch_all_keys,
     fetch_rows,
@@ -859,7 +860,7 @@ def test_compute_diff_duckdb_supported_type_round_trip(
     assert diff.updated == []
 
 
-def test_compute_diff_duckdb_decimal_uses_exact_string_comparison(tmp_path: Path) -> None:
+def test_compute_diff_duckdb_decimal_non_key_uses_exact_string_comparison(tmp_path: Path) -> None:
     path = tmp_path / "decimal-rounding-diff.duckdb"
     _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, value DECIMAL(10, 2))")
     config = _config(path, table="users", mode="merge", key=["id"])
@@ -872,6 +873,76 @@ def test_compute_diff_duckdb_decimal_uses_exact_string_comparison(tmp_path: Path
     assert result.failed == 0
     assert compute_diff([{"id": 1, "value": Decimal("12.34")}], config, _options()).updated == []
     assert compute_diff([{"id": 1, "value": Decimal("12.340")}], config, _options()).updated
+
+
+def test_compute_diff_duckdb_decimal_key_is_unavailable_before_keyed_fetch(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "decimal-key-diff.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id DECIMAL(10, 2) UNIQUE, name VARCHAR); "
+        "INSERT INTO users VALUES (12.34, 'Ada')",
+    )
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    with pytest.raises(
+        ValueError,
+        match=r"read-back key column 'id'.*DECIMAL.*not supported.*scale-preserving",
+    ):
+        compute_diff([{"id": Decimal("12.340"), "name": "Ada"}], config, _options())
+
+
+def test_compute_diff_duckdb_non_default_collated_varchar_key_is_unavailable(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "collated-key-diff.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id VARCHAR COLLATE NOCASE UNIQUE, name VARCHAR); "
+        "INSERT INTO users VALUES ('Ada', 'Ada')",
+    )
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    with pytest.raises(
+        ValueError,
+        match=r"read-back key column 'id'.*non-default collation 'nocase'.*not supported",
+    ):
+        compute_diff([{"id": "ada", "name": "Ada"}], config, _options())
+
+
+def test_compute_diff_duckdb_default_collation_varchar_key_remains_supported(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "default-collation-key-diff.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id VARCHAR UNIQUE, name VARCHAR); "
+        "INSERT INTO users VALUES ('Ada', 'Ada')",
+    )
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    diff = compute_diff([{"id": "Ada", "name": "Ada"}], config, _options())
+
+    assert diff.supported
+    assert diff.updated == []
+
+
+def test_duckdb_collation_metadata_parser_handles_quoted_and_nested_definitions() -> None:
+    assert _duckdb_column_definitions(
+        'CREATE TABLE users ("odd""name" VARCHAR COLLATE "en_us", '
+        "amount DECIMAL(10, 2), note VARCHAR DEFAULT ('a,b'))"
+    ) == {'odd"name': "en_us"}
+    assert _duckdb_column_definitions("not a CREATE TABLE statement") == {}
+
+
+def test_compute_diff_duckdb_unsupported_key_type_is_unavailable(tmp_path: Path) -> None:
+    path = tmp_path / "uuid-key-diff.duckdb"
+    _seed(path, "CREATE TABLE users (id UUID UNIQUE, name VARCHAR)")
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    with pytest.raises(ValueError, match="unsupported UUID.*only integer"):
+        compute_diff([{"id": "12345678-1234-5678-1234-567812345678"}], config, _options())
 
 
 @pytest.mark.parametrize(

@@ -57,10 +57,11 @@ read-only DuckDB connection; these commands never create the database file or
 write to it. DuckDB destination planning is available for the supported
 insert/merge write shapes when the sync has an `upsert_key`.
 
-JSON-typed columns are compared as serialized text during diff and plan reads.
-The comparison uses the same serialization as the writer; formatting-only
-differences are therefore reported as changes. JSON-typed columns cannot be
-used in `upsert_key`.
+Diff and plan read-back keys support only integer, default-collation `VARCHAR`,
+`BOOLEAN`, `DATE`, and naive `TIMESTAMP` columns. `DECIMAL` keys and `VARCHAR`
+keys with a non-default collation are reported as unavailable because their
+Python read-back values cannot guarantee the destination's key equality.
+JSON-typed columns cannot be used in `upsert_key`.
 
 Writes use explicit transactions per engine batch. A failed batch is rolled
 back; `on_error: skip` isolates and skips failing rows, while `on_error: fail`
