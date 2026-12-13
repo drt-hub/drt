@@ -188,6 +188,10 @@ credential is intentionally required, list the exact variable in
 `env_passthrough` to opt it in; this passes the parent value unchanged. The
 `env_passthrough` setting passes names, not authored values. Unrelated parent
 secrets are not passed to the child.
+For an explicit boundary, the only names accepted here are
+`MY_CLAUDE_ENDPOINT`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, and their
+lowercase proxy spellings (`http_proxy`, `https_proxy`, `no_proxy`). Credential-
+like names and all other names are rejected during config validation.
 A launch failure before input is sent may retry. Invalid CLI flags are reported
 by Claude Code on stderr before the run starts; drt recognizes the usage/unknown
 option shape as a fatal pre-send configuration error and never retries it. Once

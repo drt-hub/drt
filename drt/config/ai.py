@@ -14,6 +14,21 @@ from drt.templates.renderer import validate_sandboxed_template_syntax
 
 MAX_CLAUDE_CODE_SCHEMA_BYTES = 64 * 1024
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SECRET_ENV_NAME_RE = re.compile(
+    r"(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH)|^(?:AWS|ANTHROPIC|OPENAI|GOOGLE|DRT)_",
+    re.IGNORECASE,
+)
+_ALLOWED_ENV_PASSTHROUGH = frozenset(
+    {
+        "MY_CLAUDE_ENDPOINT",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    }
+)
 
 
 class AiAuthConfig(BaseModel):
@@ -91,6 +106,16 @@ class AiConfig(BaseModel):
             )
         if len(value) != len(set(value)):
             raise ValueError("sync.ai.env_passthrough must not contain duplicate names.")
+        for name in value:
+            if _SECRET_ENV_NAME_RE.search(name):
+                raise ValueError(
+                    "sync.ai.env_passthrough must not contain credential-like environment "
+                    "variable names."
+                )
+            if name not in _ALLOWED_ENV_PASSTHROUGH:
+                raise ValueError(
+                    "sync.ai.env_passthrough contains a name outside the documented safe allowlist."
+                )
         return value
 
     @model_validator(mode="after")

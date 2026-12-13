@@ -29,8 +29,8 @@ import sys
 import time
 from pathlib import Path
 
-record_path = os.environ.get("DRT_FAKE_CLAUDE_RECORD")
-mode = os.environ.get("DRT_FAKE_CLAUDE_MODE", "success")
+record_path = str(Path(os.environ["TMPDIR"]) / "record.json")
+mode = "__FAKE_CLAUDE_MODE__"
 probe_name = None
 if "--version" in sys.argv[1:] or "-v" in sys.argv[1:]:
     probe_name = "version"
@@ -42,7 +42,7 @@ if probe_name is not None:
             json.dumps({"env": dict(os.environ)}), encoding="utf-8"
         )
 if probe_name == "version":
-    print(os.environ.get("DRT_FAKE_CLAUDE_VERSION", "2.1.300"))
+    print("2.1.258" if mode == "old_version" else "2.1.300")
     sys.exit(0)
 if mode == "old_no_session" and "--no-session-persistence" in sys.argv[1:]:
     print("error: unknown option '--no-session-persistence'", file=sys.stderr)
@@ -86,9 +86,9 @@ if mode == "timeout":
         )
     time.sleep(30)
 elif mode == "overlap":
-    active_path = Path(os.environ["DRT_FAKE_CLAUDE_ACTIVE"])
+    active_path = Path(os.environ["TMPDIR"]) / "active"
     if active_path.exists():
-        Path(os.environ["DRT_FAKE_CLAUDE_OVERLAP"]).touch()
+        (Path(os.environ["TMPDIR"]) / "overlap").touch()
     active_path.touch()
     try:
         time.sleep(0.15)
@@ -196,13 +196,13 @@ def _binary(
 ) -> tuple[str, Path]:
     path = tmp_path / "claude"
     fake_claude = FAKE_CLAUDE.replace("#!/usr/bin/env python3", f"#!{sys.executable}")
+    fake_claude = fake_claude.replace("__FAKE_CLAUDE_MODE__", mode)
     path.write_text(fake_claude, encoding="utf-8")
     path.chmod(0o755)
     record = tmp_path / "record.json"
     (tmp_path / "fake-home").mkdir()
     monkeypatch.setenv("HOME", str(tmp_path / "fake-home"))
-    monkeypatch.setenv("DRT_FAKE_CLAUDE_RECORD", str(record))
-    monkeypatch.setenv("DRT_FAKE_CLAUDE_MODE", mode)
+    monkeypatch.setenv("TMPDIR", str(tmp_path))
     return str(path), record
 
 
@@ -222,13 +222,7 @@ def _config(binary: str, **overrides: Any) -> Any:
             "required": ["label"],
         },
         "concurrency": 4,
-        "env_passthrough": [
-            "DRT_FAKE_CLAUDE_RECORD",
-            "DRT_FAKE_CLAUDE_MODE",
-            "DRT_FAKE_CLAUDE_VERSION",
-            "DRT_FAKE_CLAUDE_ACTIVE",
-            "DRT_FAKE_CLAUDE_OVERLAP",
-        ],
+        "env_passthrough": [],
     }
     values.update(overrides)
     return AiConfig.model_validate(values)
@@ -372,8 +366,7 @@ def test_claude_code_binary_without_session_flag_is_rejected_before_request(
 def test_claude_code_old_binary_is_rejected_before_generation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    binary, _ = _binary(tmp_path, monkeypatch)
-    monkeypatch.setenv("DRT_FAKE_CLAUDE_VERSION", "2.1.258")
+    binary, _ = _binary(tmp_path, monkeypatch, "old_version")
     with pytest.raises(RuntimeError, match="binary too old: upgrade"):
         ClaudeCodeAdapter().ensure_available(_config(binary))
 
@@ -542,10 +535,7 @@ def test_claude_code_engine_bound_is_one_process(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     binary, _ = _binary(tmp_path, monkeypatch, "overlap")
-    active = tmp_path / "active"
     overlap = tmp_path / "overlap"
-    monkeypatch.setenv("DRT_FAKE_CLAUDE_ACTIVE", str(active))
-    monkeypatch.setenv("DRT_FAKE_CLAUDE_OVERLAP", str(overlap))
     config = _config(binary)
     from drt.engine.sync import _execute_ai_batch
 
@@ -564,10 +554,7 @@ def test_claude_code_process_bound_is_global_across_syncs(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     binary, _ = _binary(tmp_path, monkeypatch, "overlap")
-    active = tmp_path / "active"
     overlap = tmp_path / "overlap"
-    monkeypatch.setenv("DRT_FAKE_CLAUDE_ACTIVE", str(active))
-    monkeypatch.setenv("DRT_FAKE_CLAUDE_OVERLAP", str(overlap))
     request = _request(binary)
 
     with ThreadPoolExecutor(max_workers=2) as executor:
@@ -656,6 +643,22 @@ def test_claude_code_config_validators_cover_provider_boundaries(
 
     with pytest.raises(ValueError, match="valid environment variable names"):
         _config(str(tmp_path / "claude"), env_passthrough=["NOT-A-NAME"])
+    for name in (
+        "API_KEY",
+        "ACCESS_TOKEN",
+        "DB_PASSWORD",
+        "SERVICE_CREDENTIAL",
+        "AUTH_HEADER",
+        "AWS_REGION",
+        "ANTHROPIC_API_KEY",
+        "OPENAI_API_KEY",
+        "GOOGLE_APPLICATION_CREDENTIALS",
+        "DRT_SECRETS_KEY",
+    ):
+        with pytest.raises(ValueError, match="credential-like"):
+            _config(str(tmp_path / "claude"), env_passthrough=[name])
+    with pytest.raises(ValueError, match="safe allowlist"):
+        _config(str(tmp_path / "claude"), env_passthrough=["UNRELATED_SETTING"])
     with pytest.raises(ValueError, match="must not contain duplicate"):
         _config(str(tmp_path / "claude"), env_passthrough=["DUPLICATE", "DUPLICATE"])
     with pytest.raises(ValueError, match="sync.ai.timeout"):
@@ -858,20 +861,14 @@ def test_claude_code_child_environment_is_allowlisted(
     binary, record_path = _binary(tmp_path, monkeypatch)
     monkeypatch.setenv("HUBSPOT_TOKEN", "unrelated-secret")
     monkeypatch.setenv("DB_PASSWORD", "another-secret")
-    monkeypatch.setenv("DRT_EXPLICIT_VALUE", "explicit-value")
-    fake_env = [
-        "DRT_FAKE_CLAUDE_RECORD",
-        "DRT_FAKE_CLAUDE_MODE",
-        "DRT_FAKE_CLAUDE_ACTIVE",
-        "DRT_FAKE_CLAUDE_OVERLAP",
-        "DRT_EXPLICIT_VALUE",
-    ]
+    monkeypatch.setenv("MY_CLAUDE_ENDPOINT", "explicit-value")
+    fake_env = ["MY_CLAUDE_ENDPOINT"]
     outcome = ClaudeCodeAdapter().generate(_request(binary, env_passthrough=fake_env))
     assert outcome.kind == "success"
     record = json.loads(record_path.read_text(encoding="utf-8"))
     assert "HUBSPOT_TOKEN" not in record["env"]
     assert "DB_PASSWORD" not in record["env"]
-    assert record["env"]["DRT_EXPLICIT_VALUE"] == "explicit-value"
+    assert record["env"]["MY_CLAUDE_ENDPOINT"] == "explicit-value"
     assert "PATH" in record["env"]
     assert "unrelated-secret" not in json.dumps(record["env"])
 
@@ -919,7 +916,7 @@ def test_claude_code_drops_credentialed_proxy_by_default_and_allows_explicit_opt
         .generate(
             _request(
                 binary,
-                env_passthrough=["DRT_FAKE_CLAUDE_RECORD", "DRT_FAKE_CLAUDE_MODE", "http_proxy"],
+                env_passthrough=["http_proxy"],
             )
         )
         .kind
@@ -929,8 +926,6 @@ def test_claude_code_drops_credentialed_proxy_by_default_and_allows_explicit_opt
     assert "HTTP_PROXY" not in case_mismatched_opt_in_env
 
     fake_env = [
-        "DRT_FAKE_CLAUDE_RECORD",
-        "DRT_FAKE_CLAUDE_MODE",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "http_proxy",
