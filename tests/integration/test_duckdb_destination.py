@@ -24,7 +24,6 @@ from drt.destinations.duckdb import (  # noqa: E402
     DuckDBFileLockedError,
 )
 from drt.destinations.query import (  # noqa: E402
-    _duckdb_column_definitions,
     execute_test_query,
     fetch_all_keys,
     fetch_rows,
@@ -893,7 +892,7 @@ def test_compute_diff_duckdb_decimal_key_is_unavailable_before_keyed_fetch(
         compute_diff([{"id": Decimal("12.340"), "name": "Ada"}], config, _options())
 
 
-def test_compute_diff_duckdb_non_default_collated_varchar_key_is_unavailable(
+def test_compute_diff_duckdb_varchar_key_is_unavailable(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "collated-key-diff.duckdb"
@@ -904,52 +903,58 @@ def test_compute_diff_duckdb_non_default_collated_varchar_key_is_unavailable(
     )
     config = _config(path, table="users", mode="merge", key=["id"])
 
-    with pytest.raises(
-        ValueError,
-        match=r"read-back key column 'id'.*non-default collation 'nocase'.*not supported",
-    ):
-        compute_diff([{"id": "ada", "name": "Ada"}], config, _options())
+    result = compute_diff([{"id": "ada", "name": "Ada"}], config, _options())
+
+    assert not result.supported
+    assert result.added == []
+    assert "key column 'id'" in (result.fallback_reason or "")
+    assert "VARCHAR" in (result.fallback_reason or "")
+
+    plan = build_plan(
+        result,
+        sync_name="users",
+        sync_mode="full",
+        match_policy="upsert",
+        destination="duckdb",
+        config_fingerprint="sha256:config",
+        environment_fingerprint="sha256:environment",
+        plan_key=b"test-key",
+        drt_version="test",
+        key_columns=["id"],
+    )
+    assert not plan.available
+    assert plan.unavailable_reason == result.fallback_reason
 
 
-def test_compute_diff_duckdb_default_collation_varchar_key_remains_supported(
-    tmp_path: Path,
+@pytest.mark.parametrize(
+    "record",
+    [{"name": "missing"}, {"id": None, "name": "null"}],
+)
+def test_compute_diff_duckdb_rejects_null_or_missing_merge_key(
+    tmp_path: Path, record: dict[str, Any]
 ) -> None:
-    path = tmp_path / "default-collation-key-diff.duckdb"
+    path = tmp_path / "null-merge-key-diff.duckdb"
     _seed(
         path,
-        "CREATE TABLE users (id VARCHAR UNIQUE, name VARCHAR); "
-        "INSERT INTO users VALUES ('Ada', 'Ada')",
+        "CREATE TABLE users (id INTEGER UNIQUE, name VARCHAR); INSERT INTO users VALUES (1, 'Ada')",
     )
     config = _config(path, table="users", mode="merge", key=["id"])
 
-    diff = compute_diff([{"id": "Ada", "name": "Ada"}], config, _options())
-
-    assert diff.supported
-    assert diff.updated == []
+    with pytest.raises(ValueError, match="DuckDB upsert key column 'id' is NULL or missing"):
+        compute_diff([record], config, _options())
 
 
-def test_compute_diff_duckdb_default_literal_is_not_parsed_as_collation(
-    tmp_path: Path,
-) -> None:
-    path = tmp_path / "default-collation-literal-key-diff.duckdb"
+def test_compute_diff_duckdb_rejects_null_destination_merge_key(tmp_path: Path) -> None:
+    path = tmp_path / "null-destination-key-diff.duckdb"
     _seed(
         path,
-        "CREATE TABLE users (id VARCHAR DEFAULT 'COLLATE NOCASE' UNIQUE, name VARCHAR)",
+        "CREATE TABLE users (id INTEGER UNIQUE, name VARCHAR); "
+        "INSERT INTO users VALUES (NULL, 'unkeyed')",
     )
     config = _config(path, table="users", mode="merge", key=["id"])
 
-    diff = compute_diff([{"id": "Ada", "name": "Ada"}], config, _options())
-
-    assert diff.supported
-    assert diff.updated == []
-
-
-def test_duckdb_collation_metadata_parser_handles_quoted_and_nested_definitions() -> None:
-    assert _duckdb_column_definitions(
-        'CREATE TABLE users ("odd""name" VARCHAR COLLATE "en_us", '
-        "amount DECIMAL(10, 2), note VARCHAR DEFAULT ('a,b'))"
-    ) == {'odd"name': "en_us"}
-    assert _duckdb_column_definitions("not a CREATE TABLE statement") == {}
+    with pytest.raises(ValueError, match="DuckDB upsert key column 'id' is NULL or missing"):
+        compute_diff([{"id": 1, "name": "Ada"}], config, SyncOptions(mode="replace"))
 
 
 def test_compute_diff_duckdb_unsupported_key_type_is_unavailable(tmp_path: Path) -> None:

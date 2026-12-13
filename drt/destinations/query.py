@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import re
 from typing import Any
 
 from drt.config.models import (
@@ -75,65 +74,10 @@ _DUCKDB_DIFF_KEY_TYPES = {
     "USMALLINT",
     "UINTEGER",
     "UBIGINT",
-    "VARCHAR",
-    "CHAR",
-    "BPCHAR",
-    "TEXT",
-    "STRING",
     "BOOLEAN",
     "DATE",
     "TIMESTAMP",
 }
-
-
-def _duckdb_column_definitions(create_sql: str) -> dict[str, str]:
-    """Return explicit collations from DuckDB's canonical CREATE TABLE SQL."""
-    open_paren = create_sql.find("(")
-    close_paren = create_sql.rfind(")")
-    if open_paren < 0 or close_paren <= open_paren:
-        return {}
-
-    definitions: list[str] = []
-    start = open_paren + 1
-    depth = 0
-    in_quotes = False
-    index = start
-    while index < close_paren:
-        char = create_sql[index]
-        if char == '"':
-            if in_quotes and index + 1 < close_paren and create_sql[index + 1] == '"':
-                index += 1
-            else:
-                in_quotes = not in_quotes
-        elif not in_quotes and char == "(":
-            depth += 1
-        elif not in_quotes and char == ")":
-            depth -= 1
-        elif not in_quotes and char == "," and depth == 0:
-            definitions.append(create_sql[start:index])
-            start = index + 1
-        index += 1
-    definitions.append(create_sql[start:close_paren])
-
-    collations: dict[str, str] = {}
-    identifier = re.compile(r'^\s*(?:"((?:[^"]|"")*)"|([^\s,()]+))\s+', re.DOTALL)
-    varchar = re.compile(r"^\s*(?:VARCHAR|CHAR|BPCHAR|TEXT|STRING)\b", re.IGNORECASE)
-    string_literal = re.compile(r"'(?:''|[^'])*'")
-    collate = re.compile(r'\bCOLLATE\s+(?:"((?:[^"]|"")*)"|([^\s,)]+))', re.IGNORECASE)
-    for definition in definitions:
-        match = identifier.match(definition)
-        if match is None:
-            continue
-        name = (match.group(1) or match.group(2) or "").replace('""', '"')
-        remainder = definition[match.end() :]
-        if varchar.match(remainder) is None:
-            continue
-        collation_match = collate.search(string_literal.sub("", remainder))
-        if collation_match is not None:
-            collations[name] = (
-                collation_match.group(1) or collation_match.group(2) or ""
-            ).casefold()
-    return collations
 
 
 def _duckdb_diff_key_type_error(column: str, column_type: str) -> str | None:
@@ -150,10 +94,14 @@ def _duckdb_diff_key_type_error(column: str, column_type: str) -> str | None:
             "DECIMAL key columns are not supported by the diff because scale-preserving "
             "key equality cannot be guaranteed."
         )
+    if base in {"VARCHAR", "CHAR", "BPCHAR", "TEXT", "STRING"}:
+        return (
+            f"DuckDB destination read-back key column {column!r} has unsupported "
+            f"{column_type} type; VARCHAR key columns are not supported by diff or plan."
+        )
     return (
         f"DuckDB destination read-back key column {column!r} has unsupported {column_type} "
-        "type; diff keys support only integer, default-collation VARCHAR, BOOLEAN, DATE, "
-        "and naive TIMESTAMP columns."
+        "type; diff keys support only integer, BOOLEAN, DATE, and naive TIMESTAMP columns."
     )
 
 
@@ -194,7 +142,6 @@ def validate_read_back_keys(config: DestinationConfig, key_cols: list[str]) -> l
         description = result.description
         columns = [str(item[0]) for item in description]
         resolved: list[str] = []
-        resolved_types: dict[str, str] = {}
         for key in key_cols:
             if key in columns:
                 actual = key
@@ -231,40 +178,15 @@ def validate_read_back_keys(config: DestinationConfig, key_cols: list[str]) -> l
                     f"logical column {actual!r}."
                 )
             resolved.append(actual)
-            resolved_types[actual] = column_type
         table_result = conn.execute(
-            """SELECT schema_name, table_name, sql
+            """SELECT schema_name, table_name
             FROM duckdb_tables()
             WHERE lower(schema_name) = lower(?) AND lower(table_name) = lower(?)""",
             [schema, table],
         )
         table_matches = table_result.fetchall()
         if len(table_matches) == 1:
-            actual_schema, actual_table, create_sql = (str(value) for value in table_matches[0])
-            varchar_keys = [
-                column
-                for column, column_type in resolved_types.items()
-                if column_type.split("(", 1)[0].strip() == "VARCHAR"
-            ]
-            if varchar_keys:
-                default_collation = str(
-                    conn.execute("SELECT current_setting('default_collation')").fetchone()[0]
-                ).casefold()
-                explicit_collations = _duckdb_column_definitions(create_sql)
-                for column in varchar_keys:
-                    collation = explicit_collations.get(column)
-                    if collation is not None and collation not in {"", "ucs_basic"}:
-                        raise ValueError(
-                            f"DuckDB destination read-back key column {column!r} uses "
-                            f"non-default collation {collation!r}; collated VARCHAR columns "
-                            "are not supported as diff keys."
-                        )
-                    if collation is None and default_collation not in {"", "ucs_basic"}:
-                        raise ValueError(
-                            f"DuckDB destination read-back key column {column!r} uses "
-                            f"non-default collation {default_collation!r}; collated VARCHAR "
-                            "columns are not supported as diff keys."
-                        )
+            actual_schema, actual_table = (str(value) for value in table_matches[0])
             constraints = conn.execute(
                 """SELECT constraint_type, constraint_column_names
                 FROM duckdb_constraints() WHERE schema_name = ? AND table_name = ?""",

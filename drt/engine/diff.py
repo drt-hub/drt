@@ -776,7 +776,15 @@ def compute_diff(
     try:
         upsert_key = validate_read_back_keys(config, upsert_key)
         resolved_key_columns = list(upsert_key)
-    except ValueError:
+    except ValueError as error:
+        if isinstance(
+            config, DuckDBDestinationConfig
+        ) and "VARCHAR key columns are not supported by diff or plan" in str(error):
+            return DiffResult(
+                total_source_rows=len(records),
+                supported=False,
+                fallback_reason=str(error),
+            )
         raise
     except Exception:
         # The actual read below preserves the existing unsupported-diff
@@ -805,6 +813,12 @@ def compute_diff(
 
     records = _normalize_key_names(records, source_key_columns, upsert_key)
     source_key_columns = [list(upsert_key) for _ in records]
+
+    if isinstance(config, DuckDBDestinationConfig):
+        for record in records:
+            for column in upsert_key:
+                if column not in record or record[column] is None:
+                    raise ValueError(f"DuckDB upsert key column {column!r} is NULL or missing.")
 
     table = get_table_name(config)
 
@@ -917,6 +931,10 @@ def compute_diff(
     dest_key_values: list[tuple[Any, ...]] = []
     for row in dest_rows:
         key_columns = _resolve_key_columns(row, upsert_key, case_insensitive=case_insensitive)
+        if isinstance(config, DuckDBDestinationConfig):
+            for column in key_columns:
+                if column not in row or row[column] is None:
+                    raise ValueError(f"DuckDB upsert key column {column!r} is NULL or missing.")
         key = (
             _duckdb_key(row, key_columns, column_types)
             if isinstance(config, DuckDBDestinationConfig)
