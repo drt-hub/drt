@@ -5,6 +5,8 @@ from __future__ import annotations
 import io
 import json
 import os
+import sys
+import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -15,7 +17,7 @@ import pytest
 
 from drt.ai import AiOutcome, AiProviderError, AiRequest, ClaudeCodeAdapter
 from drt.config.credentials import BigQueryProfile
-from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
+from drt.config.models import DestinationConfig, RetryConfig, SyncConfig, SyncOptions
 from drt.destinations.base import SyncResult
 from drt.engine.sync import run_sync
 
@@ -63,6 +65,11 @@ record = {
 }
 if record_path:
     Path(record_path).write_text(json.dumps(record), encoding="utf-8")
+
+if probe_name is None and record_path:
+    count_path = Path(record_path).with_suffix(".calls")
+    count = int(count_path.read_text(encoding="utf-8")) if count_path.exists() else 0
+    count_path.write_text(str(count + 1), encoding="utf-8")
 
 if mode == "timeout":
     child = subprocess.Popen(
@@ -126,6 +133,17 @@ elif mode == "provider_error":
             }
         )
     )
+elif mode == "provider_error_5xx":
+    print(
+        json.dumps(
+            {
+                "is_error": True,
+                "subtype": "success",
+                "stop_reason": "api_error",
+                "api_error_status": 503,
+            }
+        )
+    )
 elif mode == "fatal_provider_error":
     print(
         json.dumps(
@@ -177,7 +195,8 @@ def _binary(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str = "success"
 ) -> tuple[str, Path]:
     path = tmp_path / "claude"
-    path.write_text(FAKE_CLAUDE, encoding="utf-8")
+    fake_claude = FAKE_CLAUDE.replace("#!/usr/bin/env python3", f"#!{sys.executable}")
+    path.write_text(fake_claude, encoding="utf-8")
     path.chmod(0o755)
     record = tmp_path / "record.json"
     (tmp_path / "fake-home").mkdir()
@@ -305,6 +324,31 @@ def test_claude_code_fake_failures_are_content_free(
     assert outcome.error_category == category
     assert "private" not in repr(outcome)
     assert "stderr-secret" not in repr(outcome)
+
+
+def test_claude_code_post_launch_5xx_is_not_retried(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, record_path = _binary(tmp_path, monkeypatch, "provider_error_5xx")
+    from drt.engine.sync import _generate_ai_with_policy
+
+    retry = RetryConfig(max_attempts=3, initial_backoff=0, max_backoff=0)
+
+    class _Limiter:
+        def acquire(self) -> None:
+            pass
+
+    outcome = _generate_ai_with_policy(
+        ClaudeCodeAdapter(),
+        _request(binary),
+        retry,
+        _Limiter(),
+    )
+
+    assert outcome.kind == "delivery_unknown"
+    assert outcome.error_category == "provider_error"
+    assert outcome.attempts == 1
+    assert record_path.with_suffix(".calls").read_text(encoding="utf-8") == "1"
 
 
 def test_claude_code_unknown_option_is_fatal_pre_send_configuration_error(
@@ -533,6 +577,48 @@ def test_claude_code_process_bound_is_global_across_syncs(
     assert not overlap.exists()
 
 
+@pytest.mark.parametrize("switch", ["environment", "config"])
+def test_claude_code_queued_launch_rechecks_kill_switch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, switch: str
+) -> None:
+    import drt.ai.providers.claude_code as provider
+
+    binary, record_path = _binary(tmp_path, monkeypatch)
+    adapter = ClaudeCodeAdapter()
+    request = _request(binary)
+    entered_preflight = threading.Event()
+    original_version_check = adapter._ensure_binary_version
+
+    def version_check(binary_name: str, extra_names: list[str] | None = None) -> None:
+        original_version_check(binary_name, extra_names)
+        entered_preflight.set()
+
+    monkeypatch.setattr(adapter, "_ensure_binary_version", version_check)
+    provider._CLAUDE_CODE_PROCESS_LIMIT.acquire()
+    released = False
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(adapter.generate, request)
+            assert entered_preflight.wait(5)
+            if switch == "environment":
+                monkeypatch.setenv("DRT_DISABLE_CLAUDE_CODE_PROVIDER", "1")
+                match = "DRT_DISABLE_CLAUDE_CODE_PROVIDER"
+            else:
+                request.provider_options["enabled"] = False
+                match = "sync.ai.enabled"
+            provider._CLAUDE_CODE_PROCESS_LIMIT.release()
+            released = True
+            with pytest.raises(RuntimeError, match=match):
+                future.result()
+    finally:
+        # The test releases the permit before waiting for the worker; this is
+        # only a safety net if a future assertion fails.
+        if not released:
+            provider._CLAUDE_CODE_PROCESS_LIMIT.release()
+
+    assert not record_path.exists()
+
+
 def test_claude_code_config_acknowledgement_and_kill_switches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -554,6 +640,10 @@ def test_claude_code_config_acknowledgement_and_kill_switches(
 
     adapter = ClaudeCodeAdapter()
     adapter.ensure_available(_config(binary))
+    disabled_config = _config(binary)
+    disabled_config.enabled = False
+    with pytest.raises(RuntimeError, match="sync.ai.enabled"):
+        adapter.ensure_available(disabled_config)
     monkeypatch.setenv("DRT_DISABLE_CLAUDE_CODE_PROVIDER", "1")
     with pytest.raises(RuntimeError, match="DRT_DISABLE_CLAUDE_CODE_PROVIDER"):
         adapter.ensure_available(_config(binary))
@@ -747,6 +837,40 @@ def test_claude_code_child_environment_is_allowlisted(
     assert "unrelated-secret" not in json.dumps(record["env"])
 
 
+def test_claude_code_drops_credentialed_proxy_by_default_and_allows_explicit_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, record_path = _binary(tmp_path, monkeypatch)
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy-user:proxy-password@proxy.invalid:8080")
+    monkeypatch.setenv("HTTPS_PROXY", "https://proxy-user:proxy-password@proxy.invalid:8443")
+    monkeypatch.setenv("NO_PROXY", "example.invalid")
+
+    assert ClaudeCodeAdapter().generate(_request(binary)).kind == "success"
+    default_env = json.loads(record_path.read_text(encoding="utf-8"))["env"]
+    assert "HTTP_PROXY" not in default_env
+    assert "HTTPS_PROXY" not in default_env
+    assert default_env["NO_PROXY"] == "example.invalid"
+
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy-user:proxy-password@[::1")
+    assert ClaudeCodeAdapter().generate(_request(binary)).kind == "success"
+    malformed_env = json.loads(record_path.read_text(encoding="utf-8"))["env"]
+    assert "HTTP_PROXY" not in malformed_env
+
+    monkeypatch.setenv("HTTP_PROXY", "http://proxy-user:proxy-password@proxy.invalid:8080")
+    fake_env = [
+        "DRT_FAKE_CLAUDE_RECORD",
+        "DRT_FAKE_CLAUDE_MODE",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+    ]
+    assert (
+        ClaudeCodeAdapter().generate(_request(binary, env_passthrough=fake_env)).kind == "success"
+    )
+    opted_in_env = json.loads(record_path.read_text(encoding="utf-8"))["env"]
+    assert opted_in_env["HTTP_PROXY"].startswith("http://proxy-user:proxy-password@")
+    assert opted_in_env["HTTPS_PROXY"].startswith("https://proxy-user:proxy-password@")
+
+
 def test_claude_code_probes_and_call_do_not_inherit_parent_secrets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -808,7 +932,7 @@ def test_claude_code_request_validation_and_classification_branches(
         adapter.classify_error(
             AiProviderError("server", request_sent=True, status_code=503), request_sent=True
         )
-        == "retryable"
+        == "delivery_unknown"
     )
     assert (
         adapter.classify_error(

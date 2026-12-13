@@ -21,6 +21,7 @@ import time
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator
 
@@ -49,6 +50,21 @@ CLAUDE_CODE_STARTUP_WARNING = (
     "binary with the user's own authentication and does not handle credentials."
 )
 _CLAUDE_CODE_PROCESS_LIMIT = threading.Semaphore(1)
+_PROXY_ENV_NAMES = frozenset(
+    {"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"}
+)
+
+
+def _proxy_has_userinfo(value: str) -> bool:
+    """Return whether a proxy URL contains a username or password."""
+    try:
+        return urlsplit(value).username is not None
+    except ValueError:
+        # Keep malformed proxy values out when their authority still visibly
+        # contains userinfo.  The child should not receive a credential just
+        # because the URL is malformed enough for urlsplit() to reject it.
+        authority = value.split("://", 1)[1].split("/", 1)[0] if "://" in value else ""
+        return "@" in authority
 
 
 def _child_environment(extra_names: list[str]) -> dict[str, str]:
@@ -74,13 +90,15 @@ def _child_environment(extra_names: list[str]) -> dict[str, str]:
     )
     # Keep the common lowercase spellings of proxy variables usable without
     # broadening the allowlist to arbitrary lowercase environment variables.
-    proxy_names = {"http_proxy", "https_proxy", "no_proxy"}
     requested = set(extra_names)
-    return {
-        name: value
-        for name, value in os.environ.items()
-        if name in exact or name in proxy_names or name in requested or name.startswith(prefixes)
-    }
+    child_env: dict[str, str] = {}
+    for name, value in os.environ.items():
+        if name not in exact and name not in requested and not name.startswith(prefixes):
+            continue
+        if name in _PROXY_ENV_NAMES and _proxy_has_userinfo(value) and name not in requested:
+            continue
+        child_env[name] = value
+    return child_env
 
 
 def _schema_text(schema: dict[str, Any]) -> str:
@@ -254,6 +272,7 @@ class ClaudeCodeAdapter(AiClient):
             raise ValueError("sync.ai prompt exceeds Claude Code's 10MB stdin limit.")
         options: dict[str, Any] = {
             "binary": config.binary,
+            "enabled": config.enabled,
             "effort": config.effort,
             "max_budget_usd": config.max_budget_usd,
             "timeout": config.timeout,
@@ -277,8 +296,10 @@ class ClaudeCodeAdapter(AiClient):
     def classify_error(self, error: BaseException, *, request_sent: bool) -> AiErrorKind:
         if isinstance(error, AiProviderError):
             status = error.status_code
-            if status == 429 or status == 408 or (isinstance(status, int) and status >= 500):
+            if status == 429 or status == 408:
                 return "retryable"
+            if isinstance(status, int) and status >= 500:
+                return "delivery_unknown" if error.request_sent or request_sent else "retryable"
             if isinstance(status, int) and 400 <= status < 500:
                 return "fatal"
             return "delivery_unknown" if error.request_sent else "retryable"
@@ -288,6 +309,8 @@ class ClaudeCodeAdapter(AiClient):
         del usage
 
     def ensure_available(self, config: AiConfig) -> None:
+        if config.enabled is not True:
+            raise RuntimeError("AI provider 'claude_code' is disabled by sync.ai.enabled.")
         if CLAUDE_CODE_DISABLE_ENV in os.environ:
             raise RuntimeError(
                 "AI provider 'claude_code' is disabled by DRT_DISABLE_CLAUDE_CODE_PROVIDER."
@@ -397,6 +420,15 @@ class ClaudeCodeAdapter(AiClient):
         )
         return argv
 
+    @staticmethod
+    def _assert_launch_allowed(request: AiRequest) -> None:
+        if request.provider_options.get("enabled", True) is not True:
+            raise RuntimeError("AI provider 'claude_code' is disabled by sync.ai.enabled.")
+        if CLAUDE_CODE_DISABLE_ENV in os.environ:
+            raise RuntimeError(
+                "AI provider 'claude_code' is disabled by DRT_DISABLE_CLAUDE_CODE_PROVIDER."
+            )
+
     def generate(self, request: AiRequest) -> AiOutcome:
         prompt_bytes = request.prompt.encode("utf-8")
         if len(prompt_bytes) > MAX_STDIN_BYTES:
@@ -407,10 +439,7 @@ class ClaudeCodeAdapter(AiClient):
         except RuntimeError:
             raise
 
-        if CLAUDE_CODE_DISABLE_ENV in os.environ:
-            raise RuntimeError(
-                "AI provider 'claude_code' is disabled by DRT_DISABLE_CLAUDE_CODE_PROVIDER."
-            )
+        self._assert_launch_allowed(request)
 
         binary = request.provider_options.get("binary")
         if not isinstance(binary, str) or not binary:
@@ -432,6 +461,10 @@ class ClaudeCodeAdapter(AiClient):
                         # --no-session-persistence.  Set it explicitly so a
                         # parent value cannot weaken the child boundary.
                         child_env[CLAUDE_CODE_SKIP_PROMPT_HISTORY_ENV] = "1"
+                        # A queued request may have passed the first check while
+                        # another Claude process held the semaphore. Re-check
+                        # both kill switches at the final launch boundary.
+                        self._assert_launch_allowed(request)
                         process = subprocess.Popen(
                             argv,
                             stdin=subprocess.PIPE,
@@ -500,8 +533,10 @@ class ClaudeCodeAdapter(AiClient):
                     request_sent=True,
                     status_code=status,
                 )
-            if status == 429 or (isinstance(status, int) and (status == 408 or status >= 500)):
+            if status == 429 or status == 408:
                 return AiOutcome("retryable", usage=usage, error_category="provider_error")
+            if isinstance(status, int) and status >= 500:
+                return AiOutcome("delivery_unknown", usage=usage, error_category="provider_error")
             if subtype in {
                 "error_max_turns",
                 "error_max_budget_usd",

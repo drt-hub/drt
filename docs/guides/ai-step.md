@@ -182,9 +182,12 @@ put credential values, prompts, output, or stderr in logs, the DLQ, or
 `run_results.json`. The child receives only an allowlist of runtime variables:
 standard process variables, locale/terminal/proxy/TLS settings, and `XDG_*`.
 Credential-bearing provider and cloud variables are not inherited from the
-parent. `env_passthrough` may name additional variables explicitly; it passes
-names, not authored values. Unrelated parent secrets are not passed to the
-child.
+parent. Proxy variables containing URL userinfo (for example,
+`http://user:password@proxy.example`) are omitted by default. If that proxy
+credential is intentionally required, list the exact variable in
+`env_passthrough` to opt it in; this passes the parent value unchanged. The
+`env_passthrough` setting passes names, not authored values. Unrelated parent
+secrets are not passed to the child.
 A launch failure before input is sent may retry. Invalid CLI flags are reported
 by Claude Code on stderr before the run starts; drt recognizes the usage/unknown
 option shape as a fatal pre-send configuration error and never retries it. Once
