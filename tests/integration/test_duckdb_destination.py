@@ -928,6 +928,22 @@ def test_compute_diff_duckdb_default_collation_varchar_key_remains_supported(
     assert diff.updated == []
 
 
+def test_compute_diff_duckdb_default_literal_is_not_parsed_as_collation(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "default-collation-literal-key-diff.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id VARCHAR DEFAULT 'COLLATE NOCASE' UNIQUE, name VARCHAR)",
+    )
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    diff = compute_diff([{"id": "Ada", "name": "Ada"}], config, _options())
+
+    assert diff.supported
+    assert diff.updated == []
+
+
 def test_duckdb_collation_metadata_parser_handles_quoted_and_nested_definitions() -> None:
     assert _duckdb_column_definitions(
         'CREATE TABLE users ("odd""name" VARCHAR COLLATE "en_us", '

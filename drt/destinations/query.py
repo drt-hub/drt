@@ -118,6 +118,7 @@ def _duckdb_column_definitions(create_sql: str) -> dict[str, str]:
     collations: dict[str, str] = {}
     identifier = re.compile(r'^\s*(?:"((?:[^"]|"")*)"|([^\s,()]+))\s+', re.DOTALL)
     varchar = re.compile(r"^\s*(?:VARCHAR|CHAR|BPCHAR|TEXT|STRING)\b", re.IGNORECASE)
+    string_literal = re.compile(r"'(?:''|[^'])*'")
     collate = re.compile(r'\bCOLLATE\s+(?:"((?:[^"]|"")*)"|([^\s,)]+))', re.IGNORECASE)
     for definition in definitions:
         match = identifier.match(definition)
@@ -127,7 +128,7 @@ def _duckdb_column_definitions(create_sql: str) -> dict[str, str]:
         remainder = definition[match.end() :]
         if varchar.match(remainder) is None:
             continue
-        collation_match = collate.search(remainder)
+        collation_match = collate.search(string_literal.sub("", remainder))
         if collation_match is not None:
             collations[name] = (
                 collation_match.group(1) or collation_match.group(2) or ""
