@@ -1,0 +1,4 @@
+name: duckdb-to-duckdb-merge
+version: "0.1"
+profile: local
+
