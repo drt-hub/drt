@@ -91,7 +91,7 @@ jobs:
         run: pip install uv
       - name: Install drt-core[dev,duckdb,snowflake]
         if: steps.creds.outputs.has_creds == 'true'
-        run: uv pip install --system -e ".[dev,duckdb,snowflake]"
+        run: uv pip install --system -e ".[dev,duckdb,snowflake]" pytz
       - name: Run Snowflake smoke
         if: steps.creds.outputs.has_creds == 'true'
         env:
@@ -188,7 +188,7 @@ jobs:
         run: pip install uv
       - name: Install drt-core[dev,duckdb,databricks]
         if: steps.creds.outputs.has_creds == 'true'
-        run: uv pip install --system -e ".[dev,duckdb,databricks]"
+        run: uv pip install --system -e ".[dev,duckdb,databricks]" pytz
       # The smoke warehouse auto-stops after idle time, and the databricks-sql-
       # connector's implicit auto-start-on-connect proved unreliable against it
       # (observed 2026-08-27: repeated `BAD_REQUEST: Cannot create the resource,
@@ -382,7 +382,7 @@ jobs:
         run: pip install uv
       - name: Install drt-core[dev,duckdb,bigquery]
         if: steps.creds.outputs.has_creds == 'true'
-        run: uv pip install --system -e ".[dev,duckdb,bigquery]"
+        run: uv pip install --system -e ".[dev,duckdb,bigquery]" pytz
       - name: Write service-account keyfile
         if: steps.creds.outputs.has_creds == 'true'
         run: |

@@ -164,6 +164,10 @@ def redact_prompt_preview(prompt: str, *, max_chars: int = 500) -> str:
 
 def get_ai_client(config: AiConfig) -> AiClient:
     """Return a provider adapter without importing an optional SDK eagerly."""
+    if config.provider == "gemini":
+        from drt.ai.providers.gemini import GeminiAdapter
+
+        return GeminiAdapter()
     if config.provider != "anthropic":  # defensive for callers bypassing Pydantic
         raise ValueError(f"Unsupported AI provider: {config.provider}")
     from drt.ai.providers.anthropic import AnthropicAdapter
