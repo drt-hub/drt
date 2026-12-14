@@ -251,6 +251,16 @@ def _commit_failure_is_delivery_unknown(error: BaseException | SyncResult) -> bo
     return "delivery unknown" in message or "delivery-unknown" in message
 
 
+def _commit_result_has_failure(result: SyncResult) -> bool:
+    """Recognize every failure marker a commit result can report."""
+    return bool(
+        result.failed
+        or result.errors
+        or result.row_errors
+        or _commit_failure_is_delivery_unknown(result)
+    )
+
+
 def _dispatch_commit(
     destination: Destination | StagedDestination,
     config: Any,
@@ -270,9 +280,7 @@ def _dispatch_commit(
             raise
         if result is not None and _commit_failure_is_delivery_unknown(result):
             sync_options._outcome_aware_commit_delivery_unknown = True
-        if result is None or (
-            result.failed == 0 and not _commit_failure_is_delivery_unknown(result)
-        ):
+        if result is None or not _commit_result_has_failure(result):
             sync_options._outcome_aware_commit_succeeded = True
         return result
 
@@ -291,7 +299,7 @@ def _merge_commit_result(total: SyncResult, commit_result: SyncResult) -> None:
     total.kept_values += commit_result.kept_values
     total.errors.extend(commit_result.errors)
     total.row_errors.extend(getattr(commit_result, "row_errors", []))
-    if _commit_failure_is_delivery_unknown(commit_result) and commit_result.failed == 0:
+    if _commit_result_has_failure(commit_result) and commit_result.failed == 0:
         total.failed += 1
 
 
@@ -3970,10 +3978,8 @@ def _run_sync_body(
         source_consumed=getattr(total_result, "_stream_consumed", False),
         unforced_guard_failure=bool(getattr(sync.sync, "_unforced_guard_failure", False)),
     )
-    # Legacy destinations still receive the partial completion event so the
-    # observer can persist the run's partial status/counts, but never give it
-    # a cursor from an incomplete run.  Outcome-aware destinations already
-    # use the stricter commit gate and receive no completion event on abort.
+    # Only outcome-aware destinations use the stricter completion gate. Legacy
+    # destinations retain the origin/main completion event and cursor exactly.
     completion_event_allowed = completion_outcome.complete or not isinstance(
         destination, OutcomeAwareFinalizer
     )
@@ -3983,7 +3989,7 @@ def _run_sync_body(
                 sync.name,
                 total_result,
                 started_at,
-                new_cursor_value if completion_outcome.complete else None,
+                new_cursor_value,
                 cursor_field,
             )
         except BaseException as exc:

@@ -402,6 +402,7 @@ def test_outcome_aware_delivery_unknown_exception_marker_does_not_abort(tmp_path
 
 
 def test_outcome_aware_commit_result_is_merged_before_reset(tmp_path: Path) -> None:
+    sync = _make_sync()
     destination = OutcomeAwareFakeDestination(
         commit_result=SyncResult(
             success=2,
@@ -413,7 +414,7 @@ def test_outcome_aware_commit_result_is_merged_before_reset(tmp_path: Path) -> N
     )
 
     result = run_sync(
-        _make_sync(),
+        sync,
         FakeSource([{"id": 1}]),
         destination,
         _make_profile(),
@@ -421,11 +422,13 @@ def test_outcome_aware_commit_result_is_merged_before_reset(tmp_path: Path) -> N
     )
 
     assert result.success == 3
+    assert result.failed == 1
     assert result.skipped == 1
     assert result.skipped_no_match == 1
     assert result.kept_values == 3
     assert result.errors == ["commit warning"]
-    assert destination.events == ["commit_sync", "reset_write_state"]
+    assert destination.events == ["commit_sync", "abort_sync", "reset_write_state"]
+    assert sync.sync._outcome_aware_commit_succeeded is False
 
 
 def test_outcome_aware_delivery_unknown_result_does_not_abort(tmp_path: Path) -> None:
@@ -891,83 +894,6 @@ def test_incremental_saves_max_cursor(tmp_path: Path) -> None:
     state = state_mgr.get_last_sync("inc_sync")
     assert state is not None
     assert state.last_cursor_value == "2024-01-03"
-
-
-def test_legacy_partial_run_does_not_complete_or_advance_watermark(tmp_path: Path) -> None:
-    from drt.state.watermark import LocalWatermarkStorage
-
-    watermark = LocalWatermarkStorage(tmp_path)
-    watermark.save("inc_sync", "2023-12-31")
-    observer = MagicMock(wraps=StatePersistingObserver(None, watermark))
-    sync = _make_incremental_sync()
-    sync.sync.batch_size = 1
-    sync.sync.on_error = "skip"
-
-    result = run_sync(
-        sync,
-        FakeSource(
-            [
-                {"id": 1, "updated_at": "2024-01-01"},
-                {"id": 2, "updated_at": "2024-01-02"},
-            ]
-        ),
-        FakeDestination(fail_indices={0}),
-        _make_profile(),
-        tmp_path,
-        watermark_storage=watermark,
-        observer=observer,
-    )
-
-    assert result.failed == 1
-    assert result.success == 1
-    assert observer.on_sync_completed.call_count == 1
-    assert observer.on_sync_completed.call_args.args[1].failed == 1
-    assert observer.on_sync_completed.call_args.args[3] is None
-    assert watermark.get("inc_sync") == "2023-12-31"
-
-
-def test_legacy_interrupted_run_does_not_complete_or_advance_watermark(tmp_path: Path) -> None:
-    from drt.state.watermark import LocalWatermarkStorage
-
-    watermark = LocalWatermarkStorage(tmp_path)
-    watermark.save("inc_sync", "2023-12-31")
-    observer = MagicMock(wraps=StatePersistingObserver(None, watermark))
-    stop_event = threading.Event()
-
-    class StopAfterLoad(FakeDestination):
-        def load(
-            self,
-            records: list[dict],
-            config: DestinationConfig,
-            sync_options: SyncOptions,
-        ) -> SyncResult:
-            result = super().load(records, config, sync_options)
-            stop_event.set()
-            return result
-
-    sync = _make_incremental_sync()
-    sync.sync.batch_size = 1
-    result = run_sync(
-        sync,
-        FakeSource(
-            [
-                {"id": 1, "updated_at": "2024-01-01"},
-                {"id": 2, "updated_at": "2024-01-02"},
-            ]
-        ),
-        StopAfterLoad(),
-        _make_profile(),
-        tmp_path,
-        stop_event=stop_event,
-        watermark_storage=watermark,
-        observer=observer,
-    )
-
-    assert result.interrupted is True
-    assert observer.on_sync_completed.call_count == 1
-    assert observer.on_sync_completed.call_args.args[1].interrupted is True
-    assert observer.on_sync_completed.call_args.args[3] is None
-    assert watermark.get("inc_sync") == "2023-12-31"
 
 
 # ---------------------------------------------------------------------------
@@ -1554,8 +1480,8 @@ def test_incremental_staged_finalize_failure_reverts_cursor(tmp_path: Path) -> N
     assert state.last_cursor_value == "2023-12-31"
 
 
-def test_incremental_on_error_skip_does_not_advance_cursor(tmp_path: Path) -> None:
-    """A skip-mode run with row failures is partial and must be retried."""
+def test_incremental_on_error_skip_still_advances_cursor(tmp_path: Path) -> None:
+    """Legacy destinations keep advancing the cursor in skip mode."""
     from drt.state.manager import StateManager
 
     rows = [
@@ -1596,7 +1522,7 @@ def test_incremental_on_error_skip_does_not_advance_cursor(tmp_path: Path) -> No
 
     state = state_mgr.get_last_sync("inc_sync")
     assert state is not None
-    assert state.last_cursor_value is None
+    assert state.last_cursor_value == "2024-01-06"
 
 
 # ---------------------------------------------------------------------------
