@@ -1,6 +1,6 @@
 # ADR 0027 — SQL Server destination
 
-- **Status:** Proposed (DRAFT)
+- **Status:** Accepted 2026-12-14 (owner approved; insert and keyed merge shipped)
 - **Issue:** TBD
 - **Relates to:** [ADR 0007](0007-protocol-stability-policy.md) (frozen
   Protocols and additive capabilities), [ADR 0016](0016-managed-destination-tables.md)
