@@ -588,7 +588,7 @@ def test_get_status_reports_none_when_optional_dlq_count_fails(
     assert result["healthy"]["delivery_unknown_count"] == 4
 
 
-def test_get_status_keeps_state_when_dlq_listing_fails(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_get_status_reports_dlq_listing_failure(monkeypatch: pytest.MonkeyPatch) -> None:
     state = _status_state()
     bundle = SimpleNamespace(
         state=SimpleNamespace(get_all=lambda: {"customers": state}),
@@ -599,8 +599,8 @@ def test_get_status_keeps_state_when_dlq_listing_fails(monkeypatch: pytest.Monke
 
     result = get_status(_status_context(bundle))
 
-    assert result["customers"]["status"] == "success"
-    assert "delivery_unknown_count" not in result["customers"]
+    assert result["error"] == "DLQ unavailable"
+    assert result["error_category"] == "unknown"
 
 
 def test_get_status_reports_unparseable_state_and_dlq_only_syncs(

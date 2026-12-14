@@ -38,6 +38,13 @@ def _chunks(items: list[DeadLetter], size: int) -> list[list[DeadLetter]]:
     return [items[i : i + size] for i in range(0, len(items), size)]
 
 
+def _is_delivery_unknown_dead_letter(message: str) -> bool:
+    """Recognize ambiguous staged-finalize failures on later replays."""
+    return (
+        is_delivery_unknown(message) or "staged destination finalize failed" in message.casefold()
+    )
+
+
 def _hook_source_type(project: ProjectConfig | None, sync: SyncConfig) -> str | None:
     """Resolve only the source type needed for a BigQuery hook rejection."""
     if project is None or not (
@@ -190,9 +197,11 @@ def _replay_dead_letters(
     to_retry = entries if limit is None else entries[:limit]
     untouched = [] if limit is None else entries[limit:]
     delivery_unknown_entries = [
-        entry for entry in to_retry if is_delivery_unknown(entry.error_message)
+        entry for entry in to_retry if _is_delivery_unknown_dead_letter(entry.error_message)
     ]
-    to_retry = [entry for entry in to_retry if not is_delivery_unknown(entry.error_message)]
+    to_retry = [
+        entry for entry in to_retry if not _is_delivery_unknown_dead_letter(entry.error_message)
+    ]
 
     if dry_run:
         return {
@@ -318,7 +327,10 @@ def _replay_dead_letters(
             # stage() only buffers; a raised finalize() means persistence was
             # never confirmed for any record. Keep every retried entry queued
             # and record the job-level failure against each one.
-            error = f"Staged destination finalize failed: {exc}"
+            # A staged upload or job may have been accepted before finalize()
+            # reported the failure. Preserve that ambiguity so the next
+            # automatic retry cannot create another upload/job.
+            error = f"Delivery is unknown: staged destination finalize failed: {exc}"
             finalize_updates: dict[str, DeadLetter] = {}
             for entry in to_retry:
                 finalize_updates[entry.id] = DeadLetter(
@@ -500,6 +512,16 @@ def _replay_dead_letters(
                             else (result.errors[0] if result.errors else "retry failed")
                         )
                     )
+                    if (
+                        isinstance(dest, StagedDestination)
+                        and err is None
+                        and not error_message.startswith("not attempted:")
+                        and not is_delivery_unknown(error_message)
+                    ):
+                        # A batch-level staged failure has no safe row
+                        # attribution. Keep it queued as delivery-unknown;
+                        # replaying it would submit another upload/job.
+                        error_message = f"Delivery is unknown: {error_message}"
                     if is_delivery_unknown(error_message):
                         delivery_unknown_again += 1
                     updates[entry.id] = DeadLetter(

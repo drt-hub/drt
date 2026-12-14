@@ -238,9 +238,15 @@ class _FakeFailAndSkipDestination:
 class _FakeStagedDestination:
     """Stages every chunk, then attributes configured failures globally."""
 
-    def __init__(self, fail_ids: set[int], finalize_error: Exception | None = None) -> None:
+    def __init__(
+        self,
+        fail_ids: set[int],
+        finalize_error: Exception | None = None,
+        finalize_errors: list[str] | None = None,
+    ) -> None:
         self.fail_ids = fail_ids
         self.finalize_error = finalize_error
+        self.finalize_errors = finalize_errors
         self.stage_calls: list[list[dict]] = []
         self.finalize_calls = 0
         self._records: list[dict] = []
@@ -253,6 +259,10 @@ class _FakeStagedDestination:
         self.finalize_calls += 1
         if self.finalize_error is not None:
             raise self.finalize_error
+        if self.finalize_errors is not None:
+            result = SyncResult(failed=len(self._records), errors=self.finalize_errors)
+            self._records.clear()
+            return result
 
         result = SyncResult()
         for i, rec in enumerate(self._records):
@@ -710,6 +720,30 @@ def test_retry_staged_finalize_exception_is_reported_and_keeps_queue(
     remaining = store.read("post_users")
     assert [e.record["id"] for e in remaining] == [1, 2, 3]
     assert [e.attempts for e in remaining] == [2, 2, 2]
+    assert dest.finalize_calls == 1
+
+
+def test_retry_staged_ambiguous_finalize_is_not_replayed_again(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """An upload/job may exist even when staged finalize reports failure."""
+    store = _seed(project, [1])
+    dest = _FakeStagedDestination(fail_ids=set(), finalize_errors=["upload request timed out"])
+    _patch_dest(monkeypatch, dest)
+
+    first = runner.invoke(app, ["retry", "post_users"])
+
+    assert first.exit_code == 0, first.output
+    assert "0 succeeded, 1 still failing" in first.output
+    assert store.read("post_users")[0].error_message.startswith("Delivery is unknown:")
+
+    dest.finalize_errors = None
+    second = runner.invoke(app, ["retry", "post_users"])
+
+    assert second.exit_code == 0, second.output
+    assert "1 delivery-unknown record(s) skipped" in second.output
+    assert store.depth("post_users") == 1
+    assert len(dest.stage_calls) == 1
     assert dest.finalize_calls == 1
 
 

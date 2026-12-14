@@ -45,9 +45,10 @@ def get_status(
         all_depths: dict[str, int] = cast(
             dict[str, int], getattr(bundle.dlq, "all_depths", lambda: {})()
         )
-    except Exception:
-        # A broken DLQ listing must not hide state for otherwise healthy syncs.
-        all_depths = {}
+    except Exception as exc:
+        # An unavailable DLQ is not an empty DLQ. Returning an explicit error
+        # avoids reporting a misleading healthy/empty status.
+        return {"error": "DLQ unavailable", **error_summary(exc)}
 
     def delivery_unknown_payload(name: str) -> int | None:
         try:
