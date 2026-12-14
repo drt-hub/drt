@@ -48,7 +48,19 @@ if mode == "old_no_session" and "--no-session-persistence" in sys.argv[1:]:
     print("error: unknown option '--no-session-persistence'", file=sys.stderr)
     sys.exit(2)
 if probe_name == "help":
-    print("fake claude help")
+    print(
+        "fake claude help "
+        + (
+            ""
+            if mode == "old_no_session"
+            else "--no-session-persistence --output-format --json-schema"
+            if mode == "minimal_help"
+            else "--no-session-persistence --output-format --json-schema "
+            "--model --effort --max-budget-usd --safe-mode --restricted --tools "
+            "--disallowedTools --disable-slash-commands --strict-mcp-config "
+            "--permission-mode --permission-prompts --settings --mcp-config"
+        )
+    )
     sys.exit(0)
 if mode == "close_stdin":
     sys.exit(0)
@@ -61,6 +73,8 @@ record = {
     "cwd": os.getcwd(),
     "cwd_files": sorted(os.listdir(".")),
     "env": dict(os.environ),
+    "config_dir": os.environ["CLAUDE_CONFIG_DIR"],
+    "config_dir_files": sorted(os.listdir(os.environ["CLAUDE_CONFIG_DIR"])),
     "stdin": sys.stdin.read(),
 }
 if record_path:
@@ -105,6 +119,9 @@ elif mode == "overlap":
     )
 elif mode == "nonzero":
     print("stderr-secret", file=sys.stderr)
+    sys.exit(7)
+elif mode == "partial_nonzero":
+    print(json.dumps({"subtype": "success", "structured_output": {"label": "partial"}}))
     sys.exit(7)
 elif mode == "unknown_option":
     print("error: unknown option '--restricted'", file=sys.stderr)
@@ -301,7 +318,8 @@ def test_claude_code_fake_executable_asserts_argv_cwd_and_stdin(
     assert argv[argv.index("--tools") + 1] == ""
     assert argv[argv.index("--disallowedTools") + 1] == "mcp__*"
     assert "--disable-slash-commands" in argv
-    assert argv[argv.index("--setting-sources") + 1] == ""
+    assert "--setting-sources" not in argv
+    assert "--safe-mode" in argv
     assert "--strict-mcp-config" in argv
     assert argv[argv.index("--permission-mode") : argv.index("--permission-mode") + 2] == [
         "--permission-mode",
@@ -319,7 +337,25 @@ def test_claude_code_fake_executable_asserts_argv_cwd_and_stdin(
     assert record["cwd_files"] == []
     assert Path(record["cwd"]).name.startswith("drt-claude-code-")
     assert record["env"]["CLAUDE_CODE_SKIP_PROMPT_HISTORY"] == "1"
+    assert Path(record["config_dir"]).name.startswith("drt-claude-config-")
+    assert record["config_dir_files"] == []
     assert list((tmp_path / "fake-home").rglob("*")) == []
+
+
+def test_claude_code_uses_environment_isolation_when_optional_flags_are_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, record_path = _binary(tmp_path, monkeypatch, "minimal_help")
+
+    outcome = ClaudeCodeAdapter().generate(_request(binary))
+
+    assert outcome.kind == "success"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record["cwd_files"] == []
+    assert record["config_dir_files"] == []
+    assert "--safe-mode" not in record["argv"]
+    assert "--restricted" not in record["argv"]
+    assert "--setting-sources" not in record["argv"]
 
 
 @pytest.mark.parametrize(
@@ -331,6 +367,7 @@ def test_claude_code_fake_executable_asserts_argv_cwd_and_stdin(
         ("refusal", "refusal", "refusal"),
         ("provider_error", "retryable", "provider_error"),
         ("nonzero", "delivery_unknown", "process_exit"),
+        ("partial_nonzero", "delivery_unknown", "process_exit"),
     ],
 )
 def test_claude_code_fake_failures_are_content_free(
@@ -678,7 +715,6 @@ def test_claude_code_config_validators_cover_provider_boundaries(
         "SERVICE_CREDENTIAL",
         "AUTH_HEADER",
         "AWS_REGION",
-        "ANTHROPIC_API_KEY",
         "OPENAI_API_KEY",
         "GOOGLE_APPLICATION_CREDENTIALS",
         "DRT_SECRETS_KEY",
@@ -1004,6 +1040,69 @@ def test_claude_code_probes_and_call_do_not_inherit_parent_secrets(
         environment = json.loads(path.read_text(encoding="utf-8"))["env"]
         assert not secrets.keys() & environment.keys()
         assert not set(secrets.values()) & set(environment.values())
+
+
+def test_claude_code_explicit_api_key_passthrough_works_with_isolated_config(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, record_path = _binary(tmp_path, monkeypatch)
+    monkeypatch.setenv("ANTHROPIC_API_KEY", "operator-api-key")
+
+    outcome = ClaudeCodeAdapter().generate(
+        _request(binary, env_passthrough=["ANTHROPIC_API_KEY"])
+    )
+
+    assert outcome.kind == "success"
+    record = json.loads(record_path.read_text(encoding="utf-8"))
+    assert record["env"]["ANTHROPIC_API_KEY"] == "operator-api-key"
+    assert record["config_dir_files"] == []
+
+
+def test_claude_code_partial_post_launch_failure_is_a_dlq_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, _ = _binary(tmp_path, monkeypatch, "partial_nonzero")
+    sync = SyncConfig.model_validate(
+        {
+            "name": "claude-enrich",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "sync": {
+                "batch_size": 1,
+                "ai": {
+                    "provider": "claude_code",
+                    "enabled": True,
+                    "acknowledge_experimental": True,
+                    "binary": binary,
+                    "prompt": "{{ row.name }}",
+                    "output_schema": {
+                        "type": "object",
+                        "properties": {"label": {"type": "string"}},
+                        "required": ["label"],
+                    },
+                },
+            },
+        }
+    )
+    observer = MagicMock()
+
+    result = run_sync(
+        sync,
+        _Source(),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        observer=observer,
+        ai_client=ClaudeCodeAdapter(),
+        allow_ai_execution=True,
+    )
+
+    assert result.failed == 1
+    dead_letters = observer.on_records_failed.call_args.args[1]
+    assert len(dead_letters) == 1
+    assert dead_letters[0].record == {"id": 1, "name": "Ada"}
+    assert "row_ref=" in dead_letters[0].error_message
+    assert "process_exit" in dead_letters[0].error_message
 
 
 def test_claude_code_prompt_cap_is_enforced(tmp_path: Path) -> None:

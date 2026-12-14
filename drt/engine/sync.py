@@ -19,7 +19,7 @@ from functools import partial
 from itertools import chain, islice
 from pathlib import Path
 from queue import Empty, Queue
-from threading import Thread
+from threading import Lock, Thread
 from typing import Any, Literal
 
 from drt._identifiers import new_run_id as new_correlation_id
@@ -656,14 +656,15 @@ def _ai_safe_optional_record(
     return None if record is None else _ai_safe_record(record, ai_enabled)
 
 
-def _ai_failure_message(config: Any, outcome: AiOutcome) -> str:
+def _ai_failure_message(config: Any, outcome: AiOutcome, *, row_ref: str | None = None) -> str:
     category = outcome.error_category or outcome.kind
     stop_reason = outcome.stop_reason or "none"
-    return (
+    message = (
         "AI enrichment failed: "
         f"provider={config.provider}, model={config.model}, category={category}, "
         f"stop_reason={stop_reason}, attempts={outcome.attempts}"
     )
+    return f"{message}, row_ref={row_ref}" if row_ref is not None else message
 
 
 def _generate_ai_with_policy(
@@ -778,6 +779,8 @@ def _execute_ai_batch(
         index, record, request = item
         if stop_event.is_set():
             return index, record, AiOutcome("delivery_unknown", error_category="cancelled")
+        with started_lock:
+            started_indices.add(index)
         try:
             outcome = _generate_ai_with_policy(
                 adapter, request, sync_options.retry, limiter, stop_event
@@ -785,8 +788,10 @@ def _execute_ai_batch(
         except BaseException:
             stop_event.set()
             raise
-        if stop_event.is_set():
-            return index, record, AiOutcome("delivery_unknown", error_category="cancelled")
+        # Once the provider call has launched, always return its outcome. A
+        # concurrent failure may set stop_event while this row is still in
+        # flight; converting that post-launch result to ``cancelled`` would
+        # drop an ambiguous delivery instead of writing its row-level DLQ.
         if (
             sync_options.on_error == "fail"
             and outcome.kind != "success"
@@ -796,6 +801,9 @@ def _execute_ai_batch(
         return index, record, outcome
 
     completed: list[tuple[int, dict[str, Any], AiOutcome]] = []
+    completed_indices: set[int] = set()
+    started_indices: set[int] = set()
+    started_lock = Lock()
     work_queue: Queue[tuple[int, dict[str, Any], AiRequest]] = Queue()
     result_queue: Queue[tuple[str, Any]] = Queue()
     for item in requests:
@@ -834,6 +842,7 @@ def _execute_ai_batch(
             for worker_thread in workers:
                 worker_thread.join(max(0.0, deadline - time.monotonic()))
             raise payload
+        completed_indices.add(payload[0])
         if payload[2].error_category == "cancelled":
             continue
         completed.append(payload)
@@ -844,9 +853,10 @@ def _execute_ai_batch(
         ):
             stop_event.set()
             # A provider call already in progress cannot be force-cancelled.
-            # Give it a short opportunity to exit, but never let a row failure
-            # make the sync wait for the provider's full HTTP timeout. Results
-            # arriving after this point are deliberately ignored.
+            # Give in-flight calls a short opportunity to exit, but never let
+            # a row failure make the sync wait for the provider's full HTTP
+            # timeout. Their outcomes are drained below so post-launch
+            # delivery-unknown rows reach the DLQ.
             deadline = time.monotonic() + _AI_CANCELLATION_GRACE_SECONDS
             for worker_thread in workers:
                 worker_thread.join(max(0.0, deadline - time.monotonic()))
@@ -856,6 +866,28 @@ def _execute_ai_batch(
     if not stopped_after_failure:
         for worker_thread in workers:
             worker_thread.join()
+    else:
+        for worker_thread in workers:
+            worker_thread.join(max(0.0, deadline - time.monotonic()))
+        while True:
+            try:
+                kind, payload = result_queue.get_nowait()
+            except Empty:
+                break
+            if kind == "result":
+                completed_indices.add(payload[0])
+                if payload[2].error_category != "cancelled":
+                    completed.append(payload)
+        request_by_index = {index: (record, request) for index, record, request in requests}
+        for index in sorted(started_indices - completed_indices):
+            record, _ = request_by_index[index]
+            completed.append(
+                (
+                    index,
+                    record,
+                    AiOutcome("delivery_unknown", error_category="delivery_unknown"),
+                )
+            )
 
     successes: list[dict[str, Any]] = []
     failures: list[tuple[int, dict[str, Any], AiOutcome]] = []
@@ -3043,13 +3075,12 @@ def _run_sync_body(
                     total_result.failed += len(ai_failures)
                     ai_dead_letters: list[DeadLetter] = []
                     for failed_index, failed_record, outcome in ai_failures:
-                        message = _ai_failure_message(ai_config, outcome)
+                        row_ref = _ai_row_ref(failed_record, ai_config.key)
+                        message = _ai_failure_message(ai_config, outcome, row_ref=row_ref)
                         total_result.row_errors.append(
                             RowError(
                                 batch_index=-1,
-                                record_preview=(
-                                    f"row_ref={_ai_row_ref(failed_record, ai_config.key)}"
-                                ),
+                                record_preview=f"row_ref={row_ref}",
                                 http_status=None,
                                 error_message=message,
                             )

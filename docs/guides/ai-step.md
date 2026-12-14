@@ -1,7 +1,7 @@
 # AI enrichment step (`sync.ai`)
 
 Status: **executes for `drt run`**. A realtime run renders the post-mask
-prompt, calls the configured Anthropic model per row, and merges the structured
+prompt, calls the configured Anthropic or Google Gemini model per row, and merges the structured
 result under `row.ai`. `drt plan`/`drt apply`, MCP execution, `drt serve`,
 `drt retry`, `drt test`/`drt build`, and library/orchestrator execution remain
 fail-closed; they never call the model. `skip_unchanged` is reserved for PR 2b
@@ -53,7 +53,7 @@ added by a lookup. The prompt uses the project's strict sandboxed Jinja
 renderer and only receives `row`.
 
 `drt run --dry-run` renders one prompt for each eligible row and reports the
-prompt count and Anthropic `count_tokens` estimate without a generation call.
+prompt count and provider-native token estimate without a generation call.
 `max_rows` and `max_input_tokens` are checked before any model spend. Prompt
 previews are omitted unless `--verbose` is requested, and are bounded and
 redacted. `--dry-run --diff` may still show deterministic source changes, but
@@ -96,35 +96,32 @@ The adapter follows Anthropic's [structured outputs](https://platform.claude.com
 
 The `claude_code` provider is an explicit, experimental opt-in. It runs the
 unmodified `claude` executable installed and signed in by the user, once per
-row, in an empty temporary working directory. It invokes `-p` with structured
-JSON output and passes the documented print-mode session boundary
-`--no-session-persistence`, plus the strongest subscription-compatible
-isolation flags currently documented by Claude Code: `--restricted`, `--tools ""`,
-`--disallowedTools "mcp__*"`, `--disable-slash-commands`,
-`--strict-mcp-config`, `--settings '{}'`, and `--mcp-config '{}'`. It also
-passes `--setting-sources ""`; the CLI reference documents the accepted
-sources, but does not explicitly document the empty value, so that particular
-interpretation is unverified and is not the primary boundary. The provider is
-serialized to one child process at a time.
+row, in an empty temporary working directory and with a separate empty
+`CLAUDE_CONFIG_DIR`. It invokes `-p` with structured JSON output and passes the
+documented print-mode session boundary `--no-session-persistence`, plus the
+isolation flags documented by the installed CLI: `--safe-mode`, `--restricted`,
+`--tools ""`, `--disallowedTools "mcp__*"`, `--disable-slash-commands`,
+`--strict-mcp-config`, `--permission-mode dontAsk`,
+`--permission-prompts none`, `--settings '{}'`, and `--mcp-config '{}'`.
+The provider checks `claude --help` and only sends an optional isolation flag
+when that installed binary documents it; environment isolation remains the
+fallback if an optional flag is absent. The provider is serialized to one
+child process at a time.
 
 `--bare` is intentionally not used: Claude Code's headless documentation says
 that bare mode does not use a claude.ai subscription login. The provider checks
-`claude --version` and then performs a no-op print-mode flag probe for
-`--no-session-persistence` before the first model request. It refuses binaries
-older than v2.1.259, the minimum version explicitly documented for
-`--permission-prompts none`, and refuses a binary that rejects the session
-flag. Both paths fail with `claude binary too old: upgrade` rather than
-weakening the flags or treating the binary as delivery-unknown. The individual
-introduction versions of the other isolation flags are not published in the
-CLI reference, so they remain covered by the real invocation's fail-closed
-unknown-option handling.
+`claude --version` and `claude --help` before the first model request. It
+refuses binaries that do not document the required session/output flags with
+`claude binary too old: upgrade`; optional isolation flags are omitted when
+absent rather than invented. The installed CLI's help output is the source of
+truth for the flags actually sent.
 
-The documented guarantees are narrower than a sandbox: `--restricted` loads
-managed settings and command-line settings, and the CLI reference does not
-promise that managed policy can be suppressed. Organization-managed settings
-and environment-level behavior therefore remain residual risk. The empty
-working directory is useful containment, but it is not an OS-level security
-boundary.
+The documented guarantees are narrower than a sandbox: `--safe-mode` disables
+customizations, while `--restricted` ignores user, project, and local settings
+but still permits managed settings and command-line settings. Organization-
+managed settings and environment-level behavior therefore remain residual
+risk. The empty working/config directories are useful containment, but they
+are not an OS-level security boundary.
 
 The official documentation relied on here is quoted and linked for auditability:
 
@@ -148,12 +145,11 @@ The official documentation relied on here is quoted and linked for auditability:
 
 Sources: [headless mode](https://code.claude.com/docs/en/headless) and the
 [CLI reference](https://code.claude.com/docs/en/cli-reference). These links
-are authoritative for the quoted behavior. The empty `--setting-sources`
-behavior, the no-op probe invocation, and the exact unknown-option exit code are
-unverified because those details are not stated in the referenced pages. Those
-pages also list no documented telemetry-disable environment variable, so drt
-does not claim to disable telemetry. The child explicitly sets
-`CLAUDE_CODE_SKIP_PROMPT_HISTORY=1`; it is not inherited from the parent.
+are authoritative for the quoted behavior. drt does not send the undocumented
+empty `--setting-sources` value. Those pages also list no documented
+telemetry-disable environment variable, so drt does not claim to disable
+telemetry. The child explicitly sets `CLAUDE_CODE_SKIP_PROMPT_HISTORY=1`; it is
+not inherited from the parent.
 
 ```yaml
 sync:
@@ -169,6 +165,8 @@ sync:
     timeout: 120s              # optional; drt's process timeout
     env_passthrough:           # optional; additional named variables to pass
       - MY_CLAUDE_ENDPOINT
+      # Use this only when the isolated child cannot use the operator's login.
+      # - ANTHROPIC_API_KEY
     prompt: 'Classify this customer: {{ row | tojson_safe }}'
     output_schema:
       type: object
@@ -179,19 +177,28 @@ sync:
 This is a compliance boundary: drt never reads, stores, forwards, or asks for
 Claude credentials or session tokens, never offers a login flow, and does not
 put credential values, prompts, output, or stderr in logs, the DLQ, or
-`run_results.json`. The child receives only an allowlist of runtime variables:
-standard process variables, locale/terminal/proxy/TLS settings, and `XDG_*`.
-Credential-bearing provider and cloud variables are not inherited from the
-parent. Proxy variables containing URL userinfo (for example,
+`run_results.json`. `CLAUDE_CONFIG_DIR` points to a new empty temporary
+directory; it is not a copy or symlink of the operator's Claude config, so
+user/project settings, hooks, MCP configuration, memory, and plugins cannot be
+loaded from there. The child otherwise receives only an allowlist of runtime
+variables: standard process variables, locale/terminal/proxy/TLS settings, and
+an explicitly requested API key. Credential-bearing provider and cloud
+variables are not inherited from the parent. Proxy variables containing URL userinfo (for example,
 `http://user:password@proxy.example`) are omitted by default. If that proxy
 credential is intentionally required, list the exact variable in
 `env_passthrough` to opt it in; this passes the parent value unchanged. The
 `env_passthrough` setting passes names, not authored values. Unrelated parent
 secrets are not passed to the child.
 For an explicit boundary, the only names accepted here are
-`MY_CLAUDE_ENDPOINT`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, and their
-lowercase proxy spellings (`http_proxy`, `https_proxy`, `no_proxy`). Credential-
-like names and all other names are rejected during config validation.
+`ANTHROPIC_API_KEY`, `MY_CLAUDE_ENDPOINT`, `HTTP_PROXY`, `HTTPS_PROXY`,
+`NO_PROXY`, and their lowercase proxy spellings (`http_proxy`, `https_proxy`,
+`no_proxy`). Credential-like names and all other names are rejected during
+config validation. A subscription login remains usable when Claude Code finds
+the operator's existing OS-keychain credential; drt does not copy credentials
+into the isolated directory. If an installation stores its login only in the
+normal Claude config directory, use an operator-owned `ANTHROPIC_API_KEY` and
+list that variable explicitly in `env_passthrough`; drt passes the existing
+value unchanged and never reads or persists it.
 A launch failure before input is sent may retry. Invalid CLI flags are reported
 by Claude Code on stderr before the run starts; drt recognizes the usage/unknown
 option shape as a fatal pre-send configuration error and never retries it. Once
@@ -222,3 +229,73 @@ row. Shared or unattended automation should use the `anthropic` provider or an
 API-key/cloud-provider setup. Subscription plan limits assume ordinary
 individual use; drt makes no claim about what any plan permits. Operators are
 responsible for their own sign-in and applicable Anthropic terms and policies.
+## Google Gemini provider
+
+Set `provider: gemini` to use the Gemini Developer API through the native
+`generateContent` REST method. `model` remains required and has no default.
+Gemini uses the `x-goog-api-key` header; the key is read from
+`auth.api_key_env`, which defaults to `GEMINI_API_KEY`, and is never placed in
+the URL or operational output.
+
+```yaml
+sync:
+  ai:
+    provider: gemini
+    mode: realtime
+    model: gemini-2.5-flash
+    prompt: 'Classify this customer: {{ row | tojson_safe }}'
+    output_schema:
+      type: object
+      properties:
+        segment: {type: string}
+      required: [segment]
+    auth:
+      api_key_env: GEMINI_API_KEY
+```
+
+The current Gemini REST reference uses the `responseJsonSchema` generation
+field and says: “Use `responseJsonSchema` rather than this field.” The older or
+client spelling `responseSchema` is **unverified** as interchangeable and is
+not sent by drt. The request also sets `responseMimeType: application/json`.
+Gemini supports only a subset of JSON Schema. Before any generation spend, drt
+rejects the documented unenforced constraints `minLength`, `maxLength`,
+`minProperties`, `maxProperties`, `uniqueItems`, `contains`, `minContains`,
+and `maxContains`, plus the documented ignored `default` annotation, including
+the snake_case variants where applicable. The complete authored schema is
+still validated against JSON Schema after a response is received.
+
+`countTokens` receives the full GenerateContent request shape before the first
+generation call. If Gemini cannot return a non-negative input count, the
+`max_input_tokens` guard fails closed; drt does not invent a local tokenizer
+bound or an undocumented schema/framing margin. Successful usage maps
+`promptTokenCount` and `candidatesTokenCount` to the provider-neutral usage
+fields. `thoughtsTokenCount` is retained only as provider metadata and is not
+added to output tokens.
+
+Gemini prompt or candidate policy blocks such as `SAFETY`, `BLOCKLIST`,
+`PROHIBITED_CONTENT`, and `SPII` are refusals. `MAX_TOKENS` and `CONTINUATION`
+are invalid output; only `STOP` with valid JSON that passes the full schema is
+success. Unknown finish reasons, malformed JSON, missing content, and schema
+failures are invalid output. A documented rate-limit 429 is retryable with a
+valid `Retry-After` honored when present; quota or billing exhaustion is fatal,
+an unrecognized 429 is delivery-unknown, and 5xx responses, timeouts, and
+resets after send remain delivery-unknown. Client-level retries are disabled;
+the shared bounded engine policy owns retry attempts.
+
+### Gemini data handling and verification status
+
+Google documents that free-tier content is used to improve products and
+paid-tier content is not. Retention details beyond that pricing statement and
+a generation idempotency key are **unverified**. These are provider terms, not
+claims made by drt; review Google's current [pricing/data handling
+documentation](https://ai.google.dev/gemini-api/docs/pricing) for the account
+tier being used.
+
+The REST field spelling, supported schema subset, usage fields, token-counting
+request, and 429 guidance above were checked against Google's current
+[structured output](https://ai.google.dev/gemini-api/docs/structured-output),
+[GenerateContent reference](https://ai.google.dev/api/generate-content),
+[token guide](https://ai.google.dev/gemini-api/docs/tokens), and
+[troubleshooting](https://ai.google.dev/gemini-api/docs/troubleshooting)
+pages. Live model compatibility and billing/account behavior are not claimed
+by the fake-client test suite.

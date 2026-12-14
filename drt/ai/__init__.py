@@ -15,6 +15,7 @@ from drt.ai.contract import (
 )
 from drt.ai.providers.anthropic import AnthropicAdapter
 from drt.ai.providers.claude_code import ClaudeCodeAdapter
+from drt.ai.providers.gemini import GeminiAdapter
 
 __all__ = [
     "AiClient",
@@ -26,6 +27,7 @@ __all__ = [
     "AiUsage",
     "AnthropicAdapter",
     "ClaudeCodeAdapter",
+    "GeminiAdapter",
     "FakeAiClient",
     "ensure_ai_execution_allowed",
     "get_ai_client",

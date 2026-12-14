@@ -132,6 +132,15 @@ def test_ai_config_is_strict_and_validates_schema() -> None:
         _sync(**_ai(prompt="{{ row.missing "))
     with pytest.raises(ValueError, match="must describe a JSON object"):
         _sync(**_ai(output_schema={"type": "string"}))
+    with pytest.raises(ValueError, match="format"):
+        _sync(
+            **_ai(
+                output_schema={
+                    "type": "object",
+                    "properties": {"created": {"type": "string", "format": "date-time"}},
+                }
+            )
+        )
 
 
 def test_ai_config_reserves_namespace_and_defers_skip_unchanged_to_runtime(
@@ -998,7 +1007,9 @@ def test_ai_row_failure_stops_waiting_for_blocked_provider(
             allow_ai_execution=True,
         )
         assert time.monotonic() - started < 0.5
-        assert result.failed == 1
+        # The in-flight row is now retained as delivery-unknown instead of
+        # being silently cancelled when the first row fails.
+        assert result.failed == 2
         assert client.blocked_started.is_set()
         assert not client.blocked_finished.is_set()
     finally:

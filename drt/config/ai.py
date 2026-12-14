@@ -21,6 +21,7 @@ _SECRET_ENV_NAME_RE = re.compile(
 _ALLOWED_ENV_PASSTHROUGH = frozenset(
     {
         "MY_CLAUDE_ENDPOINT",
+        "ANTHROPIC_API_KEY",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "NO_PROXY",
@@ -29,6 +30,45 @@ _ALLOWED_ENV_PASSTHROUGH = frozenset(
         "no_proxy",
     }
 )
+
+
+def _format_keyword_path(schema: Any, path: str = "$") -> str | None:
+    if not isinstance(schema, dict):
+        return None
+    if "format" in schema:
+        return f"{path}.format"
+
+    map_keys = {"$defs", "definitions", "properties", "patternProperties", "dependentSchemas"}
+    list_keys = {"allOf", "anyOf", "oneOf", "prefixItems"}
+    single_keys = {
+        "additionalProperties",
+        "contains",
+        "else",
+        "if",
+        "items",
+        "not",
+        "propertyNames",
+        "then",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+    }
+    for key, child in schema.items():
+        child_path = f"{path}.{key}"
+        if key in map_keys and isinstance(child, dict):
+            for name, subschema in child.items():
+                found = _format_keyword_path(subschema, f"{child_path}.{name}")
+                if found is not None:
+                    return found
+        elif key in list_keys and isinstance(child, list):
+            for index, subschema in enumerate(child):
+                found = _format_keyword_path(subschema, f"{child_path}[{index}]")
+                if found is not None:
+                    return found
+        elif key in single_keys:
+            found = _format_keyword_path(child, child_path)
+            if found is not None:
+                return found
+    return None
 
 
 class AiAuthConfig(BaseModel):
@@ -44,7 +84,7 @@ class AiConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal["anthropic", "claude_code"] = "anthropic"
+    provider: Literal["anthropic", "gemini", "claude_code"] = "anthropic"
     mode: Literal["realtime"] = "realtime"
     model: str | None = Field(default=None, min_length=1)
     prompt: str = Field(min_length=1)
@@ -88,6 +128,11 @@ class AiConfig(BaseModel):
             raise ValueError("sync.ai.output_schema must be a valid JSON Schema.") from None
         if value.get("type") != "object":
             raise ValueError("sync.ai.output_schema must describe a JSON object.")
+        format_path = _format_keyword_path(value)
+        if format_path is not None:
+            raise ValueError(
+                f"sync.ai.output_schema does not support 'format' constraints; found {format_path}."
+            )
         return value
 
     @field_validator("timeout")
@@ -107,7 +152,7 @@ class AiConfig(BaseModel):
         if len(value) != len(set(value)):
             raise ValueError("sync.ai.env_passthrough must not contain duplicate names.")
         for name in value:
-            if _SECRET_ENV_NAME_RE.search(name):
+            if _SECRET_ENV_NAME_RE.search(name) and name not in _ALLOWED_ENV_PASSTHROUGH:
                 raise ValueError(
                     "sync.ai.env_passthrough must not contain credential-like environment "
                     "variable names."
@@ -129,13 +174,17 @@ class AiConfig(BaseModel):
             "timeout",
             "env_passthrough",
         }
-        if self.provider == "anthropic":
+        if self.provider in {"anthropic", "gemini"}:
             if self.model is None:
-                raise ValueError("sync.ai.model is required for provider 'anthropic'.")
+                raise ValueError(f"sync.ai.model is required for provider '{self.provider}'.")
             used = claude_fields & self.model_fields_set
             if used:
                 names = ", ".join(sorted(used))
-                raise ValueError(f"sync.ai.{names} is only valid when provider is 'claude_code'.")
+                raise ValueError(
+                    f"sync.ai.{names} is only valid when provider is 'claude_code'."
+                )
+            if self.provider == "gemini" and not self.auth.model_fields_set:
+                self.auth = self.auth.model_copy(update={"api_key_env": "GEMINI_API_KEY"})
             return self
 
         if self.enabled is not True:
