@@ -51,6 +51,7 @@ if TYPE_CHECKING:
     from drt.config.profiles import ProfileConfigLike
     from drt.destinations.base import Destination  # noqa: F401 — _RunContext field
     from drt.sources.base import Source
+    from drt.state.ai import AiCacheStore
     from drt.state.audit_trail import ComplianceAuditTrail
     from drt.state.dlq import DlqBackend
     from drt.state.history import HistoryStore
@@ -156,6 +157,7 @@ class _RunContext:
     # Warehouse-backed idempotency ledger (#1099) — None unless
     # state.backend: warehouse and state.idempotency: true.
     idempotency_ledger: IdempotencyLedger | None = None
+    ai_cache: AiCacheStore | None = None
     # Compliance audit trail (#1100) — None unless state.backend: warehouse
     # and state.audit_trail.enabled: true; fields/retain_days come straight
     # from state.audit_trail, project-wide (not per-sync like the ledger).
@@ -291,6 +293,7 @@ def _run_one(
                 query_tagging=ctx.query_tagging,
                 run_id=ctx.run_id,
                 idempotency_ledger=ctx.idempotency_ledger,
+                ai_cache=ctx.ai_cache,
                 audit_trail=ctx.audit_trail,
                 audit_fields=ctx.audit_fields,
                 audit_retain_days=ctx.audit_retain_days,
@@ -413,6 +416,7 @@ def _run_one(
         if sync.sync.ai is not None:
             entry["ai_rows"] = result.ai_rows
             entry["ai_input_tokens_estimate"] = result.ai_input_tokens_estimate
+            entry["ai_rows_skipped_unchanged"] = result.ai_rows_skipped_unchanged
         if result.watermark_source:
             entry["watermark_source"] = result.watermark_source
         if result.cursor_value_used is not None:
@@ -1417,6 +1421,7 @@ def run(
             query_tagging=project.query_tagging,
             run_id=run_id,
             idempotency_ledger=state_bundle.ledger,
+            ai_cache=state_bundle.ai_cache,
             audit_trail=state_bundle.audit_trail,
             audit_fields=project.state.audit_trail.fields,
             audit_retain_days=project.state.audit_trail.retain_days or 30,
