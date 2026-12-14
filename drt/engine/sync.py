@@ -3832,7 +3832,13 @@ def _run_sync_body(
         source_consumed=stream_consumed,
         unforced_guard_failure=bool(getattr(sync.sync, "_unforced_guard_failure", False)),
     )
-    if not is_staged and not dry_run and run_outcome.complete and not contract_failed:
+    # Outcome-aware destinations commit only a complete run (ADR 0030). Legacy
+    # duck-typed finalize_sync() keeps its pre-ADR trigger (stream fully
+    # consumed) so existing destinations behave exactly as before.
+    finalize_allowed = (
+        run_outcome.complete if isinstance(destination, OutcomeAwareFinalizer) else stream_consumed
+    )
+    if not is_staged and not dry_run and finalize_allowed and not contract_failed:
         with _stage_ctx("destination"):
             commit_result = _dispatch_commit(destination, sync.destination, sync.sync)
         if commit_result is not None:
