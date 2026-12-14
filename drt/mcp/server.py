@@ -398,18 +398,20 @@ def create_server(project_dir: Path | None = None) -> Any:
             Dict with `status` ("passed" | "failed" | "no_tests" | "no_syncs"),
             and `results` — a list of per-sync result objects.
 
-            When `unit` is false, each `tests` entry is
-            {name, passed, value, severity} or
-            {name, passed: false, error, severity} — severity is
-            "warn" | "error" (#779); a "warn" failure is reported here
-            but never flips the top-level `status` to "failed". A sync may
-            also carry `skipped` + `reason` when its destination type isn't
-            queryable.
+            When `unit` is false, each `tests` entry reports
+            {name, passed, severity}; completed checks add
+            `value_category: "runtime"` instead of the runtime value.
+            Execution failures carry an error category and count, not
+            exception text. Severity is "warn" | "error" (#779); a
+            "warn" failure is reported here but never flips the top-level
+            `status` to "failed". A sync may also carry `skipped` + `reason`
+            when its destination type isn't queryable.
 
             When `unit` is true, each `tests` entry is instead
-            {name, passed, mismatches} — `mismatches` is a list of
-            human-readable strings, empty when `passed` is true. There is no
-            `severity` tier and no `skipped` state for unit tests.
+            {name, passed, mismatches} when passed or
+            {name, passed, mismatch_count} when failed. Record values in
+            mismatch text are not returned. There is no `severity` tier and
+            no `skipped` state for unit tests.
         """
         return _run_test(
             ctx,

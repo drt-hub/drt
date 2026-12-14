@@ -584,7 +584,9 @@ async def test_run_test_severity_warn_exception_does_not_flip_status(
     test_entry = result["results"][0]["tests"][0]
     assert test_entry["passed"] is False
     assert test_entry["severity"] == "warn"
-    assert "connection refused" in test_entry["error"]
+    assert "error" not in test_entry
+    assert test_entry["error_category"] == "unknown"
+    assert "connection refused" not in str(test_entry)
     assert result["status"] == "passed"
 
 
@@ -623,7 +625,7 @@ async def test_run_test_error_severity_failure_flips_status(
     assert test_entry == {
         "name": "not_null(email)",
         "passed": False,
-        "value": "3",
+        "value_category": "runtime",
         "severity": "error",
     }
     assert result["status"] == "failed"
@@ -861,7 +863,7 @@ async def test_run_test_unit_pass_and_fail(tmp_path: Path) -> None:
     assert by_name["renames"]["passed"] is True
     assert by_name["renames"]["mismatches"] == []
     assert by_name["wrong"]["passed"] is False
-    assert by_name["wrong"]["mismatches"]
+    assert by_name["wrong"]["mismatch_count"] == 1
 
 
 @pytest.mark.asyncio
@@ -925,7 +927,9 @@ async def test_run_test_unit_lookups_reported_as_failure(tmp_path: Path) -> None
     assert result["status"] == "failed"
     test_entry = result["results"][0]["tests"][0]
     assert test_entry["passed"] is False
-    assert "lookups" in test_entry["error"]
+    assert "error" not in test_entry
+    assert test_entry["error_category"] == "unknown"
+    assert "lookups" not in str(test_entry)
 
 
 @pytest.mark.asyncio
@@ -1973,6 +1977,84 @@ async def test_get_manifest_history_depth_mirrors_cli(server: FastMCP, project_d
     # Without include_state the manifest stays catalog-only, like the CLI.
     result = await call(server, "drt_get_manifest", history_depth=2)
     assert "runs" not in result["syncs"][0]
+
+
+@pytest.mark.asyncio
+async def test_run_test_drops_runtime_record_values(tmp_path: Path) -> None:
+    """Unit-test mismatch text can contain the compared record values."""
+    record_value = "recognisable_record_value_1430"
+    (tmp_path / "drt_project.yml").write_text("name: test\nprofile: default\n")
+    syncs_dir = tmp_path / "syncs"
+    syncs_dir.mkdir()
+    (syncs_dir / "notify.yml").write_text(
+        "name: notify\n"
+        "model: ref('users')\n"
+        "destination:\n"
+        "  type: rest_api\n"
+        "  url: https://example.com/hook\n"
+        "unit_tests:\n"
+        "  - name: mismatch\n"
+        f"    given: [{{ id: 1, email: {record_value} }}]\n"
+        "    expect: [{ id: 999 }]\n"
+    )
+
+    result = await call(create_server(tmp_path), "drt_run_test", unit=True)
+
+    assert record_value not in str(result)
+    test_entry = result["results"][0]["tests"][0]
+    assert test_entry["mismatch_count"] == 1
+    assert "mismatches" not in test_entry
+
+
+@pytest.mark.asyncio
+async def test_get_manifest_drops_runtime_errors_but_full_labels_keeps_them(
+    server: FastMCP, project_dir: Path
+) -> None:
+    exception_text = "recognisable_runtime_exception_1430"
+    import json
+
+    (project_dir / ".drt").mkdir()
+    (project_dir / ".drt" / "state.json").write_text(
+        json.dumps(
+            {
+                "notify": {
+                    "sync_name": "notify",
+                    "last_run_at": "2026-05-14T00:00:00Z",
+                    "records_synced": 0,
+                    "status": "failed",
+                    "error": exception_text,
+                    "last_cursor_value": None,
+                }
+            }
+        )
+    )
+    (project_dir / ".drt" / "history").mkdir()
+    (project_dir / ".drt" / "history" / "notify.jsonl").write_text(
+        json.dumps(
+            {
+                "sync_name": "notify",
+                "started_at": "2026-05-14T00:00:00+00:00",
+                "completed_at": "2026-05-14T00:00:05+00:00",
+                "duration_seconds": 5.0,
+                "status": "failed",
+                "records_synced": 0,
+                "records_failed": 1,
+                "errors": [exception_text],
+                "cursor_value_used": None,
+                "dry_run": False,
+            }
+        )
+        + "\n"
+    )
+
+    safe = await call(server, "drt_get_manifest", include_state=True)
+    assert exception_text not in str(safe)
+    assert safe["syncs"][0]["state"]["last_error"] is None
+    assert safe["syncs"][0]["runs"][0]["errors"] == []
+
+    full = await call(server, "drt_get_manifest", include_state=True, full_labels=True)
+    assert full["syncs"][0]["state"]["last_error"] == exception_text
+    assert full["syncs"][0]["runs"][0]["errors"] == [exception_text]
 
 
 # ---------------------------------------------------------------------------
