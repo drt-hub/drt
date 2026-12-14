@@ -731,7 +731,7 @@ def test_ai_skip_clamps_watermark_across_later_batches(tmp_path: Path) -> None:
     assert [row["id"] for call in destination.calls for row in call] == [1, 3, 4]
     state = state_manager.get_last_sync(sync.name)
     assert state is not None
-    assert state.last_cursor_value == "2026-01-01"
+    assert state.last_cursor_value == "2025-12-31"
 
 
 def test_ai_skip_clamps_to_lowest_failed_cursor_across_batches(tmp_path: Path) -> None:

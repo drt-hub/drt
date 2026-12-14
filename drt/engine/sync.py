@@ -3539,9 +3539,12 @@ def _run_sync_body(
         try:
             with _stage_ctx("destination"):
                 finalize_result = destination.finalize(sync.destination, sync.sync)
-        except BaseException as exc:
-            ambiguous = _commit_failure_is_delivery_unknown(exc)
-            if isinstance(destination, OutcomeAwareFinalizer) and ambiguous:
+        except BaseException:
+            # finalize() may have cut over before an unrelated exception was
+            # raised.  Unless the destination explicitly proves that the
+            # failure happened before commit, the live outcome is unknown and
+            # abort_sync must not destroy data that may already be delivered.
+            if isinstance(destination, OutcomeAwareFinalizer):
                 setattr(sync.sync, "_outcome_aware_commit_delivery_unknown", True)
             raise
         if window_bounds is not None and finalize_result.total != staged_count:
@@ -3775,12 +3778,20 @@ def _run_sync_body(
         source_consumed=getattr(total_result, "_stream_consumed", False),
         unforced_guard_failure=bool(getattr(sync.sync, "_unforced_guard_failure", False)),
     )
-    completion_event_allowed = True
-    if isinstance(destination, OutcomeAwareFinalizer):
-        completion_event_allowed = completion_outcome.complete
+    # Legacy destinations still receive the partial completion event so the
+    # observer can persist the run's partial status/counts, but never give it
+    # a cursor from an incomplete run.  Outcome-aware destinations already
+    # use the stricter commit gate and receive no completion event on abort.
+    completion_event_allowed = completion_outcome.complete or not isinstance(
+        destination, OutcomeAwareFinalizer
+    )
     if notify_completion and completion_event_allowed:
         observer.on_sync_completed(
-            sync.name, total_result, started_at, new_cursor_value, cursor_field
+            sync.name,
+            total_result,
+            started_at,
+            new_cursor_value if completion_outcome.complete else None,
+            cursor_field,
         )
 
     return total_result
