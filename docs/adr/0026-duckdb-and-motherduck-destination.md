@@ -1,6 +1,6 @@
 # ADR 0026 — DuckDB and MotherDuck destination
 
-- **Status:** Proposed (DRAFT)
+- **Status:** Accepted 2026-12-14 (owner approved; implemented through PR 4)
 - **Issue:** TBD
 - **Relates to:** [ADR 0005](0005-state-location-and-write-grants.md) (state
   location and write grants), [ADR 0007](0007-protocol-stability-policy.md)
