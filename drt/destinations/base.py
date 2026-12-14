@@ -132,6 +132,8 @@ class SyncResult:
     ai_rows: int = 0
     ai_input_tokens_estimate: int = 0
     ai_prompt_previews: list[str] = field(default_factory=list)
+    # AI model calls avoided by a matching durable sidecar entry (#1406).
+    ai_rows_skipped_unchanged: int = 0
     # Non-fatal run warnings that must travel with the result. Appended after
     # all pre-existing fields so positional SyncResult construction remains
     # compatible.

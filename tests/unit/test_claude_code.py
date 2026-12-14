@@ -1048,9 +1048,7 @@ def test_claude_code_explicit_api_key_passthrough_works_with_isolated_config(
     binary, record_path = _binary(tmp_path, monkeypatch)
     monkeypatch.setenv("ANTHROPIC_API_KEY", "operator-api-key")
 
-    outcome = ClaudeCodeAdapter().generate(
-        _request(binary, env_passthrough=["ANTHROPIC_API_KEY"])
-    )
+    outcome = ClaudeCodeAdapter().generate(_request(binary, env_passthrough=["ANTHROPIC_API_KEY"]))
 
     assert outcome.kind == "success"
     record = json.loads(record_path.read_text(encoding="utf-8"))

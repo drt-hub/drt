@@ -91,15 +91,15 @@ class AiConfig(BaseModel):
     output_schema: dict[str, Any]
     max_rows: int = Field(default=1000, gt=0)
     max_input_tokens: int = Field(default=200_000, gt=0)
-    # PR 2b will add the durable sidecar.  Keep the shape parseable so
-    # validation/documentation can describe it, but the execution paths reject
-    # it until that state implementation exists.
     skip_unchanged: bool = False
     key: str | None = Field(default=None, min_length=1)
+    cache_ttl: str | None = None
     prompt_cache: bool = False
     concurrency: int = Field(default=4, gt=0, le=32)
     max_output_tokens: int = Field(default=1024, gt=0)
-    auth: AiAuthConfig = Field(default_factory=AiAuthConfig)
+    # Claude Code does not use an API-key auth field. Anthropic and Gemini
+    # receive their provider-specific default in the provider validator below.
+    auth: AiAuthConfig | None = None
     enabled: bool | None = None
     acknowledge_experimental: bool | None = None
     binary: str | None = Field(default=None, min_length=1)
@@ -133,6 +133,13 @@ class AiConfig(BaseModel):
             raise ValueError(
                 f"sync.ai.output_schema does not support 'format' constraints; found {format_path}."
             )
+        return value
+
+    @field_validator("cache_ttl")
+    @classmethod
+    def _validate_cache_ttl(cls, value: str | None) -> str | None:
+        if value is not None:
+            parse_duration(value, field_name="sync.ai.cache_ttl")
         return value
 
     @field_validator("timeout")
@@ -180,11 +187,10 @@ class AiConfig(BaseModel):
             used = claude_fields & self.model_fields_set
             if used:
                 names = ", ".join(sorted(used))
-                raise ValueError(
-                    f"sync.ai.{names} is only valid when provider is 'claude_code'."
-                )
-            if self.provider == "gemini" and not self.auth.model_fields_set:
-                self.auth = self.auth.model_copy(update={"api_key_env": "GEMINI_API_KEY"})
+                raise ValueError(f"sync.ai.{names} is only valid when provider is 'claude_code'.")
+            if self.auth is None:
+                default_env = "GEMINI_API_KEY" if self.provider == "gemini" else "ANTHROPIC_API_KEY"
+                self.auth = AiAuthConfig(api_key_env=default_env)
             return self
 
         if self.enabled is not True:
@@ -216,4 +222,7 @@ class AiConfig(BaseModel):
             raise ValueError(
                 "sync.ai.max_output_tokens is only valid when provider is 'anthropic'."
             )
+        # Keep the experimental provider free of API-key defaults. Its
+        # credentials, if any, are intentionally handled only by Claude Code.
+        self.auth = None
         return self

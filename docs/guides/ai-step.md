@@ -1,11 +1,11 @@
 # AI enrichment step (`sync.ai`)
 
 Status: **executes for `drt run`**. A realtime run renders the post-mask
-prompt, calls the configured Anthropic or Google Gemini model per row, and merges the structured
+prompt, calls the configured Anthropic, Google Gemini, or experimental Claude Code provider per row, and merges the structured
 result under `row.ai`. `drt plan`/`drt apply`, MCP execution, `drt serve`,
 `drt retry`, `drt test`/`drt build`, and library/orchestrator execution remain
-fail-closed; they never call the model. `skip_unchanged` is reserved for PR 2b
-and is rejected at execution time with a clear “not available yet” error.
+fail-closed; they never call the model. `skip_unchanged` requires a stable
+identity and uses the configured state's atomic AI sidecar.
 
 ```yaml
 sync:
@@ -25,6 +25,7 @@ sync:
     max_input_tokens: 200000
     skip_unchanged: false
     key: customer_id
+    cache_ttl: 7d             # optional; default is no expiry
     auth:
       api_key_env: ANTHROPIC_API_KEY
     prompt_cache: false       # cache only drt's stable system prefix
@@ -36,7 +37,7 @@ The block is strict: unknown fields, unsupported providers/modes, malformed
 Jinja, and invalid JSON Schema are rejected by `drt validate`. The reserved
 top-level `ai` row namespace cannot be used by declared columns, mappings, or
 keys. `skip_unchanged: true` requires `sync.ai.key` or a destination
-`upsert_key`; its durable sidecar behavior is part of the later execution PR.
+`upsert_key`; its durable sidecar behavior is described below.
 `sync.ai` cannot be combined with `sync.mode: replace` or `sync.mode: mirror`:
 those modes can change or delete destination rows before a failed AI row is
 known. An incremental sync also cannot use an append-only
@@ -229,6 +230,28 @@ row. Shared or unattended automation should use the `anthropic` provider or an
 API-key/cloud-provider setup. Subscription plan limits assume ordinary
 individual use; drt makes no claim about what any plan permits. Operators are
 responsible for their own sign-in and applicable Anthropic terms and policies.
+
+### `skip_unchanged`
+
+When enabled, drt hashes the post-mask rendered prompt together with the
+provider, model, output schema, and model-relevant AI configuration. The hash
+and the validated `row.ai` result are stored in a sync-scoped `ai` sidecar of
+the configured state backend. Local state uses `.drt/state/ai/<sync>.json`;
+GCS and S3 use an equivalent conditional object. Sidecar writes are atomic.
+Warehouse state backends and any backend without this atomic capability refuse
+the option.
+
+A matching entry reuses its cached `row.ai` values and still sends the row
+through the normal destination pipeline. Cache hits do not consume `max_rows`
+or `max_input_tokens`, and stale, corrupt, or fingerprint-mismatched entries
+are treated as misses. `cache_ttl` defaults to no expiry and accepts values
+such as `7d` or `1 hour`. Entries are written only after validated model output
+and destination acceptance; a complete failure-free run prunes identities no
+longer present in the source. The sidecar is cleared by `drt state reset`.
+
+The sidecar may contain sensitive model output. It is never written to the
+destination, plans, logs, run results, or DLQ.
+
 ## Google Gemini provider
 
 Set `provider: gemini` to use the Gemini Developer API through the native

@@ -347,6 +347,7 @@ sync:                       # optional: all fields have defaults
     max_input_tokens: 200000
     skip_unchanged: false   # true requires ai.key or destination.upsert_key
     key: customer_id        # optional stable row identity
+    cache_ttl: 7d            # optional sidecar expiry; default: no expiry
     auth: {api_key_env: ANTHROPIC_API_KEY} # Gemini defaults to GEMINI_API_KEY
     # unknown fields are rejected; prompt sees the post-mask row only
   metadata_columns:         # optional (#762): opt-in engine-injected bookkeeping columns {synced_at, run_id, sync_name}
