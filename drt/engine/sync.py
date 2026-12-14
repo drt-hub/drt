@@ -3081,9 +3081,7 @@ def _run_sync_body(
                     val = row.get(cursor_field)
                     if val is not None:
                         str_val = _stringify_cursor_value(val)
-                        if ai_watermark_ceiling is not None and not _cursor_gt(
-                            ai_watermark_ceiling, str_val
-                        ):
+                        if ai_watermark_ceiling is not None:
                             continue
                         if new_cursor_value is None or _cursor_gt(str_val, new_cursor_value):
                             new_cursor_value = str_val
@@ -3299,24 +3297,11 @@ def _run_sync_body(
                         elif ai_safe_cursor_value is None:
                             ai_safe_cursor_value = last_cursor_value
 
-                        # The failed cursor is an exclusive ceiling: persisting
-                        # it would skip the failed row for sources whose next
-                        # extraction uses ``cursor > watermark``. Track only
-                        # this batch's greatest successful cursor below the
-                        # lowest failed cursor, then merge that scalar into the
-                        # run-level safe candidate.
-                        assert ai_watermark_ceiling is not None
-                        failed_indices = {failed_index for failed_index, _, _ in ai_failures}
-                        for index, cursor in enumerate(batch_cursor_values):
-                            if index in failed_indices or cursor is None:
-                                continue
-                            candidate = _stringify_cursor_value(cursor)
-                            if not _cursor_gt(ai_watermark_ceiling, candidate):
-                                continue
-                            if ai_safe_cursor_value is None or _cursor_gt(
-                                candidate, ai_safe_cursor_value
-                            ):
-                                ai_safe_cursor_value = candidate
+                        # Once an AI row fails, keep the whole run's cursor at
+                        # its durable starting point. Later successful model
+                        # calls must not advance past a row that never reached
+                        # the destination.
+                        ai_safe_cursor_value = last_cursor_value
                         new_cursor_value = ai_safe_cursor_value
 
                 failed_indices = {failed_index for failed_index, _, _ in ai_failures}
@@ -3333,9 +3318,7 @@ def _run_sync_body(
                         if cursor is None:
                             continue
                         candidate = _stringify_cursor_value(cursor)
-                        if ai_watermark_ceiling is not None and not _cursor_gt(
-                            ai_watermark_ceiling, candidate
-                        ):
+                        if ai_watermark_ceiling is not None:
                             continue
                         if new_cursor_value is None or _cursor_gt(candidate, new_cursor_value):
                             new_cursor_value = candidate
