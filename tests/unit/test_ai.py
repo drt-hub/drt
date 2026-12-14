@@ -200,6 +200,15 @@ def test_ai_config_is_strict_and_validates_schema() -> None:
         _sync(**_ai(prompt="{{ row.missing "))
     with pytest.raises(ValueError, match="must describe a JSON object"):
         _sync(**_ai(output_schema={"type": "string"}))
+    with pytest.raises(ValueError, match="format"):
+        _sync(
+            **_ai(
+                output_schema={
+                    "type": "object",
+                    "properties": {"created": {"type": "string", "format": "date-time"}},
+                }
+            )
+        )
 
 
 def test_ai_config_validates_cache_ttl() -> None:
