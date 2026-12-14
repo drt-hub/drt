@@ -1,0 +1,28 @@
+name: refresh_customers
+description: Refresh a DuckDB staging table before extracting it
+model: ref('refreshed_customers')
+
+destination:
+  type: file
+  path: ./output/refreshed.jsonl
+  format: jsonl
+
+sync:
+  mode: full
+  batch_size: 2
+  on_error: fail
+  hooks:
+    pre_extract:
+      - sql: |
+          CREATE OR REPLACE TABLE refreshed_customers AS
+          SELECT
+            customer_id,
+            name,
+            annual_value,
+            CASE
+              WHEN annual_value >= 1000 THEN 'priority'
+              ELSE 'standard'
+            END AS segment
+          FROM raw_customers
+        timeout: 5m
+
