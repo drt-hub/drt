@@ -386,11 +386,16 @@ def print_error(message: str) -> None:
 
 def _format_row_keys(row: dict[str, object], max_chars: int = 80) -> str:
     """Render a record as ``key=value, ...`` with truncation."""
-    parts = [f"{k}={v}" for k, v in row.items()]
+    parts = [f"{k}={_format_diff_value(v)}" for k, v in row.items()]
     rendered = ", ".join(parts)
     if len(rendered) > max_chars:
         rendered = rendered[: max_chars - 1] + "…"
     return rendered
+
+
+def _format_diff_value(value: object) -> object:
+    """Use SQL's spelling for NULL in the human-readable diff preview."""
+    return "SQL NULL" if value is None else value
 
 
 def print_diff_table(diff: object, sync_name: str) -> None:
@@ -450,9 +455,12 @@ def print_diff_table(diff: object, sync_name: str) -> None:
         for old, new in diff.updated:
             changed = DiffResult.changed_fields(old, new)
             # Use the first column of new as a stable key label
-            key_repr = next((f"{k}={v}" for k, v in new.items() if k in old), "(?)")
+            key_repr = next(
+                (f"{k}={_format_diff_value(v)}" for k, v in new.items() if k in old), "(?)"
+            )
             change_repr = ", ".join(
-                f"{c}: {old_v} → {new_v}" for c, (old_v, new_v) in changed.items()
+                f"{c}: {_format_diff_value(old_v)} → {_format_diff_value(new_v)}"
+                for c, (old_v, new_v) in changed.items()
             )
             console.print(f"    [yellow]~[/yellow] {key_repr} — {change_repr}")
     else:
@@ -464,9 +472,11 @@ def print_diff_table(diff: object, sync_name: str) -> None:
         console.print(f"\n  [yellow]~ REPLACE (full row) ({n_replaced}):[/yellow]")
         for old, new in diff.replaced:
             changed = DiffResult.changed_fields(old, new, include_removed=True)
-            key_repr = next((f"{k}={v}" for k, v in new.items() if k in old), "(?)")
+            key_repr = next(
+                (f"{k}={_format_diff_value(v)}" for k, v in new.items() if k in old), "(?)"
+            )
             change_repr = ", ".join(
-                f"{column}: {old_value} → {new_value}"
+                f"{column}: {_format_diff_value(old_value)} → {_format_diff_value(new_value)}"
                 for column, (old_value, new_value) in changed.items()
             )
             console.print(f"    [yellow]~[/yellow] {key_repr} — {change_repr}")
