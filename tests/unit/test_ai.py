@@ -27,6 +27,7 @@ from drt.ai import (
     redact_prompt_preview,
 )
 from drt.cli.output import print_dry_run_summary
+from drt.config.ai import AiAuthConfig
 from drt.config.credentials import BigQueryProfile
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
 from drt.destinations.base import SyncResult
@@ -1639,6 +1640,17 @@ def test_anthropic_adapter_reads_only_the_configured_env_name(
     with pytest.raises(RuntimeError, match="DRT_TEST_ANTHROPIC_KEY") as error:
         AnthropicAdapter().ensure_available(config)
     assert "secret" not in str(error.value).lower()
+
+
+def test_anthropic_default_auth_does_not_read_openai_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-key")
+    config = _sync(**_ai(auth=AiAuthConfig())).sync.ai
+    assert config is not None
+    with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY"):
+        AnthropicAdapter().ensure_available(config)
 
 
 def test_ai_retry_policy_retries_only_retryable_outcomes() -> None:

@@ -11,6 +11,11 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 
 from drt.templates.renderer import validate_sandboxed_template_syntax
 
+_PROVIDER_DEFAULT_API_KEY_ENVS = {
+    "anthropic": "ANTHROPIC_API_KEY",
+    "openai": "OPENAI_API_KEY",
+}
+
 
 class AiAuthConfig(BaseModel):
     """Secret reference for an AI provider."""
@@ -18,7 +23,7 @@ class AiAuthConfig(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     api_key_env: str = Field(
-        default="OPENAI_API_KEY",
+        default="ANTHROPIC_API_KEY",
         min_length=1,
         pattern=r"^[A-Za-z_][A-Za-z0-9_]*$",
     )
@@ -64,21 +69,23 @@ class AiConfig(BaseModel):
             return value
         provider = value.get("provider", "anthropic")
         auth = value.get("auth")
+        if provider == "openai_compatible" and auth is None:
+            raise ValueError("sync.ai.auth.api_key_env is required for provider openai_compatible.")
+        default_api_key_env = _PROVIDER_DEFAULT_API_KEY_ENVS.get(provider)
         if auth is None:
+            if default_api_key_env is None:
+                return value
             value = dict(value)
-            value["auth"] = {
-                "api_key_env": "OPENAI_API_KEY"
-                if provider in {"openai", "openai_compatible"}
-                else "ANTHROPIC_API_KEY"
-            }
+            value["auth"] = {"api_key_env": default_api_key_env}
         elif isinstance(auth, dict) and "api_key_env" not in auth:
-            value = dict(value)
-            value["auth"] = dict(auth)
-            value["auth"]["api_key_env"] = (
-                "OPENAI_API_KEY"
-                if provider in {"openai", "openai_compatible"}
-                else "ANTHROPIC_API_KEY"
-            )
+            if provider == "openai_compatible":
+                raise ValueError(
+                    "sync.ai.auth.api_key_env is required for provider openai_compatible."
+                )
+            if default_api_key_env is not None:
+                value = dict(value)
+                value["auth"] = dict(auth)
+                value["auth"]["api_key_env"] = default_api_key_env
         return value
 
     @field_validator("prompt")

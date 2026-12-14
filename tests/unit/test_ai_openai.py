@@ -16,6 +16,7 @@ from drt.ai.providers.openai import (
     _response_error_fields,
 )
 from drt.config.ai import (
+    AiAuthConfig,
     AiConfig,
     _validate_ai_base_url,
     _validate_openai_schema,
@@ -43,6 +44,7 @@ def _config(provider: str = "openai", **overrides: Any) -> AiConfig:
         value.update(
             base_url="https://llm.example.test/v1",
             compatible_profile={"strict_json_schema": True},
+            auth={"api_key_env": "OPENAI_COMPATIBLE_API_KEY"},
         )
     value.update(overrides)
     return AiConfig.model_validate(value)
@@ -608,6 +610,34 @@ def test_openai_config_auth_url_and_schema_limits() -> None:
     assert AiConfig._provider_auth_default({"provider": "openai", "auth": {}})["auth"] == {
         "api_key_env": "OPENAI_API_KEY"
     }
+    defaults = {
+        "anthropic": "ANTHROPIC_API_KEY",
+        "openai": "OPENAI_API_KEY",
+    }
+    for provider, expected in defaults.items():
+        config = AiConfig.model_validate(
+            {
+                "provider": provider,
+                "model": "m",
+                "prompt": "x",
+                "output_schema": _schema(),
+            }
+        )
+        assert config.auth.api_key_env == expected
+    assert AiAuthConfig().api_key_env == "ANTHROPIC_API_KEY"
+    with pytest.raises(ValueError, match="api_key_env is required"):
+        AiConfig._provider_auth_default({"provider": "openai_compatible", "auth": {}})
+    with pytest.raises(ValueError, match="api_key_env is required"):
+        AiConfig.model_validate(
+            {
+                "provider": "openai_compatible",
+                "model": "m",
+                "prompt": "x",
+                "output_schema": {"type": "object"},
+                "base_url": "https://example.test",
+                "compatible_profile": {"strict_json_schema": True},
+            }
+        )
     with pytest.raises(ValueError, match="only valid"):
         AiConfig.model_validate(
             {
