@@ -39,10 +39,8 @@ def _chunks(items: list[DeadLetter], size: int) -> list[list[DeadLetter]]:
 
 
 def _is_delivery_unknown_dead_letter(message: str) -> bool:
-    """Recognize ambiguous staged-finalize failures on later replays."""
-    return (
-        is_delivery_unknown(message) or "staged destination finalize failed" in message.casefold()
-    )
+    """Recognize only dead letters carrying the stable ambiguity marker."""
+    return is_delivery_unknown(message)
 
 
 def _hook_source_type(project: ProjectConfig | None, sync: SyncConfig) -> str | None:
@@ -512,16 +510,6 @@ def _replay_dead_letters(
                             else (result.errors[0] if result.errors else "retry failed")
                         )
                     )
-                    if (
-                        isinstance(dest, StagedDestination)
-                        and err is None
-                        and not error_message.startswith("not attempted:")
-                        and not is_delivery_unknown(error_message)
-                    ):
-                        # A batch-level staged failure has no safe row
-                        # attribution. Keep it queued as delivery-unknown;
-                        # replaying it would submit another upload/job.
-                        error_message = f"Delivery is unknown: {error_message}"
                     if is_delivery_unknown(error_message):
                         delivery_unknown_again += 1
                     updates[entry.id] = DeadLetter(

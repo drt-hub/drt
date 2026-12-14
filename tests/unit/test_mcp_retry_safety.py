@@ -285,6 +285,45 @@ def test_run_sync_surfaces_batch_delivery_unknown_count(
     assert result["row_errors"] == []
 
 
+def test_run_sync_surfaces_staged_job_timeout_as_delivery_unknown(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.engine.sync import _mark_staged_finalize_result
+
+    def staged_timeout(*_args: Any, **_kwargs: Any) -> SyncResult:
+        result = SyncResult(
+            rows_extracted=3,
+            failed=3,
+            errors=["Poll timed out after 5s (last status: RUNNING)"],
+        )
+        _mark_staged_finalize_result(result)
+        return result
+
+    result = _run_mcp_sync(tmp_path, monkeypatch, staged_timeout)
+
+    assert result["status"] == "failed"
+    assert result["rows_failed"] == 3
+    assert result["delivery_unknown_count"] == 3
+
+
+def test_run_sync_surfaces_raised_staged_job_timeout_as_delivery_unknown(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.engine.sync import _attach_sync_failure_metadata, _mark_staged_finalize_timeout
+
+    def staged_timeout(*_args: Any, **_kwargs: Any) -> None:
+        error = TimeoutError("Salesforce ingest job did not complete within 5s")
+        _mark_staged_finalize_timeout(error)
+        _attach_sync_failure_metadata(error, SyncResult(rows_extracted=3))
+        raise error
+
+    result = _run_mcp_sync(tmp_path, monkeypatch, staged_timeout)
+
+    assert result["status"] == "failed"
+    assert result["rows_failed"] == 3
+    assert result["delivery_unknown_count"] == 3
+
+
 def test_run_sync_surfaces_batch_delivery_unknown_from_failure_metadata(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:

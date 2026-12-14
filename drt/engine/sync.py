@@ -203,6 +203,53 @@ _BACKFILL_FAILURE_WINDOW_FIELDS = (
 )
 
 
+def _commit_failure_is_delivery_unknown(error: BaseException | SyncResult) -> bool:
+    """Recognize an explicit marker that a destination write is ambiguous."""
+    if bool(getattr(error, "delivery_unknown", False)):
+        return True
+    if isinstance(error, SyncResult):
+        messages = [*error.errors, *(row.error_message for row in error.row_errors)]
+        return any(is_delivery_unknown_message(message) for message in messages)
+    return is_delivery_unknown_message(str(error))
+
+
+def _staged_finalize_failure_is_delivery_unknown(
+    error: BaseException | SyncResult,
+) -> bool:
+    """Recognize staged job timeouts before the destination hides their type."""
+    if _commit_failure_is_delivery_unknown(error):
+        return True
+    if isinstance(error, TimeoutError):
+        return True
+    if isinstance(error, SyncResult):
+        return any(
+            "timeout" in message.casefold() or "timed out" in message.casefold()
+            for message in error.errors
+        )
+    return False
+
+
+def _mark_staged_finalize_timeout(error: BaseException) -> None:
+    """Carry a staged timeout's ambiguity through raised-sync metadata."""
+    if _staged_finalize_failure_is_delivery_unknown(error):
+        try:
+            setattr(error, "delivery_unknown", True)
+        except (AttributeError, TypeError):
+            pass
+
+
+def _mark_staged_finalize_result(result: SyncResult) -> None:
+    """Make a staged timeout's ambiguity explicit in the returned result."""
+    if not _staged_finalize_failure_is_delivery_unknown(result):
+        return
+    result.errors = [
+        message
+        if is_delivery_unknown_message(message)
+        else f"Delivery is unknown: {message}"
+        for message in result.errors
+    ]
+
+
 def _attach_backfill_failure_metadata(exc: BaseException, result: SyncResult) -> None:
     """Carry only bounds, counts, status, and correlation through a raise."""
     if result.backfill is None:
@@ -242,7 +289,7 @@ def _attach_sync_failure_metadata(exc: BaseException, result: SyncResult) -> Non
         # by ``max(rows_failed, delivery_unknown_count)``.
         "delivery_unknown_count": delivery_unknown_count(result),
         "batch_failure": True,
-        "delivery_unknown_batch": is_delivery_unknown_message(str(exc)),
+        "delivery_unknown_batch": _commit_failure_is_delivery_unknown(exc),
     }
     try:
         setattr(exc, "_drt_sync_failure", metadata)
@@ -274,9 +321,9 @@ def delivery_unknown_count(result: SyncResult, *, failure: BaseException | None 
     row_count = sum(is_delivery_unknown_message(error.error_message) for error in result.row_errors)
     if row_count:
         return row_count
-    if any(is_delivery_unknown_message(str(error)) for error in result.errors):
+    if _commit_failure_is_delivery_unknown(result):
         return max(result.failed, 0)
-    if failure is not None and is_delivery_unknown_message(str(failure)):
+    if failure is not None and _commit_failure_is_delivery_unknown(failure):
         accounted = result.success + result.failed + result.skipped
         return max(result.rows_extracted - accounted, 0)
     return 0
@@ -3533,8 +3580,13 @@ def _run_sync_body(
         and (staged_count > 0 or window_bounds is not None)
     ):
         assert isinstance(destination, StagedDestination)
-        with _stage_ctx("destination"):
-            finalize_result = destination.finalize(sync.destination, sync.sync)
+        try:
+            with _stage_ctx("destination"):
+                finalize_result = destination.finalize(sync.destination, sync.sync)
+        except BaseException as exc:
+            _mark_staged_finalize_timeout(exc)
+            raise
+        _mark_staged_finalize_result(finalize_result)
         if window_bounds is not None and finalize_result.total != staged_count:
             raise RuntimeError(
                 f"Destination contract violation for sync '{sync.name}': staged finalize() "
