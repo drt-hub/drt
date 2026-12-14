@@ -91,6 +91,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - **Local DuckDB destination** ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md)): `type: duckdb` writes to pre-created local DuckDB tables with parameterized transactional `insert` or keyed `merge` batches. `drt test`, `drt run --dry-run --diff`, and `drt plan` now use read-only keyed target reads for local files; MotherDuck URIs, managed tables, advanced modes, and backfill remain later slices.
+- **AI enrichment step, PR 2e — Google Gemini provider** ([#1406](https://github.com/drt-hub/drt/issues/1406), [ADR 0028](docs/adr/0028-ai-enrichment-step.md)): adds a plain-HTTP `provider: gemini` adapter using Gemini's `generateContent` JSON output and `responseJsonSchema`, native schema capability checks before spend, full-request `countTokens` preflight with fail-closed token guards, usage mapping, policy/refusal and truncation outcome handling, API-key header authentication, and ADR 0023-safe transport/rate-limit classification. No vendor SDK or new extra is added; CI uses only `httpx.MockTransport` fakes.
 - **PostgreSQL destination hook statement guard:** runtime and configuration
   validation now reject semicolons anywhere except one final terminator, so
   psycopg2 cannot send a multi-statement hook as one simple query. The check is
