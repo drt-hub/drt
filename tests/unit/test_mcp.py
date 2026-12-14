@@ -776,6 +776,52 @@ async def test_run_test_store_failures_writes_sample_and_reports_path(
 
 
 @pytest.mark.asyncio
+async def test_run_test_redacts_store_failure_error(tmp_path: Path, monkeypatch: Any) -> None:
+    """A failing sample fetch is summarized before it crosses the MCP boundary."""
+    (tmp_path / "drt_project.yml").write_text("name: test\nprofile: default\n")
+    syncs_dir = tmp_path / "syncs"
+    syncs_dir.mkdir()
+    (syncs_dir / "orders.yml").write_text(
+        "name: orders\n"
+        "model: ref('orders')\n"
+        "destination:\n"
+        "  type: postgres\n"
+        "  host: localhost\n"
+        "  dbname: test\n"
+        "  table: orders\n"
+        "  upsert_key: [id]\n"
+        "tests:\n"
+        "  - not_null: { columns: [email] }\n"
+    )
+    from drt.destinations import query as query_module
+
+    store_error = "recognisable_sample_storage_error_1430"
+    monkeypatch.setattr(query_module, "is_queryable", lambda d: True)
+    monkeypatch.setattr(query_module, "get_table_name", lambda d: "orders")
+    monkeypatch.setattr(query_module, "execute_test_query", lambda d, q: 3)
+
+    def _raise_fetch(*args: object, **kwargs: object) -> list[dict[str, Any]]:
+        raise ConnectionError(store_error)
+
+    monkeypatch.setattr(query_module, "fetch_failing_rows", _raise_fetch)
+
+    result = await call(
+        create_server(tmp_path),
+        "drt_run_test",
+        store_failures=True,
+        store_failures_limit=5,
+    )
+
+    test_entry = result["results"][0]["tests"][0]
+    assert test_entry["failures_stored"] == {
+        "error_category": "unknown",
+        "error_count": 1,
+        "error_categories": {"unknown": 1},
+    }
+    assert store_error not in str(result)
+
+
+@pytest.mark.asyncio
 async def test_run_test_store_failures_rejects_nonpositive_limit(project_dir: Path) -> None:
     """Unvalidated, a non-positive limit reaches ``fetch_failing_rows`` as a
     SQL ``LIMIT`` — 0 silently returns no sample, negative is invalid SQL on
@@ -2055,6 +2101,27 @@ async def test_get_manifest_drops_runtime_errors_but_full_labels_keeps_them(
     full = await call(server, "drt_get_manifest", include_state=True, full_labels=True)
     assert full["syncs"][0]["state"]["last_error"] == exception_text
     assert full["syncs"][0]["runs"][0]["errors"] == [exception_text]
+
+
+@pytest.mark.asyncio
+async def test_get_manifest_skips_malformed_sync_entries(
+    project_dir: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from types import SimpleNamespace
+
+    from drt.docs import builder
+
+    monkeypatch.setattr(
+        builder,
+        "build_manifest",
+        lambda *args, **kwargs: SimpleNamespace(
+            to_dict=lambda: {"syncs": [None, {"state": {"last_error": "secret"}}]}
+        ),
+    )
+
+    result = await call(create_server(project_dir), "drt_get_manifest")
+
+    assert result["syncs"] == [None, {"state": {"last_error": None}}]
 
 
 # ---------------------------------------------------------------------------
