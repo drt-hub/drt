@@ -21,6 +21,7 @@ import yaml
 from typer.testing import CliRunner
 
 from drt.cli.main import app
+from drt.state.ai import AiCacheEntry, LocalAiCacheStore
 from drt.state.manager import StateManager, SyncState
 
 runner = CliRunner()
@@ -79,6 +80,24 @@ class TestResetRuns:
 
         assert result.exit_code == 0
         assert StateManager(project).get_last_sync("users") is None
+
+    def test_clears_ai_cache_sidecar(self, project: Path) -> None:
+        cache = LocalAiCacheStore(project)
+        cache.put(
+            "users",
+            "identity",
+            AiCacheEntry(
+                fingerprint="fingerprint",
+                output={"label": "safe"},
+                cached_at="2026-01-01T00:00:00+00:00",
+            ),
+        )
+
+        result = runner.invoke(app, ["state", "reset", "users", "--runs", "--yes"])
+
+        assert result.exit_code == 0
+        assert cache.get("users", "identity", ttl_seconds=None) is None
+        assert "AI cache sidecar cleared" in result.output
 
     def test_dry_run_changes_nothing(self, project: Path) -> None:
         result = runner.invoke(app, ["state", "reset", "users", "--runs", "--dry-run", "--yes"])

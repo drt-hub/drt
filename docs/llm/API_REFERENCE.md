@@ -347,11 +347,13 @@ sync:                       # optional: all fields have defaults
     max_input_tokens: 200000
     skip_unchanged: false   # true requires ai.key or destination.upsert_key
     key: customer_id        # optional stable row identity
+    cache_ttl: 7d            # optional sidecar expiry; default: no expiry
     auth: {api_key_env: ANTHROPIC_API_KEY}  # Gemini defaults to GEMINI_API_KEY; OpenAI to OPENAI_API_KEY
     base_url: https://llm.example.test/v1  # required for openai_compatible
     allow_private_hosts: false             # compatible endpoints only; explicit private/local opt-in
     compatible_profile: {strict_json_schema: true}  # required for openai_compatible
     # unknown fields are rejected; prompt sees the post-mask row only
+    # skip_unchanged caches validated row.ai output in the atomic state sidecar
   metadata_columns:         # optional (#762): opt-in engine-injected bookkeeping columns {synced_at, run_id, sync_name}
     synced_at: _drt_synced_at  # UTC run-start timestamp, ISO 8601 — one value per run_sync() call, shared by every row it writes
     run_id: _drt_run_id        # CLI-invocation-level id; null for library callers of run_sync() that pass none
@@ -431,6 +433,10 @@ tests:                      # optional: post-sync validation (DB destinations on
     query: "SELECT * FROM {{ table }} WHERE total < 0"  # arbitrary SQL: returns FAILING rows, 0 = pass
     severity: warn                    # optional on every type: "warn" | "error" (default)
 ```
+
+For a realtime run, `SyncResult.ai_rows_skipped_unchanged` and the matching
+`run_results.json` field count cache hits; those rows still pass through the
+destination load with their cached `row.ai` values.
 
 `sync.backfill` executes sequential `[low, high)` cursor windows and resumes
 from the exclusive boundary checkpoint written after each fully consumed,

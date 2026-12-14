@@ -138,10 +138,6 @@ def ensure_ai_execution_allowed(
     # only a parsed AiConfig can authorize this gate.
     if ai is None or not isinstance(ai, AiConfig):
         return
-    if ai.skip_unchanged:
-        raise ValueError(
-            "sync.ai.skip_unchanged is not available yet; PR 2b must add durable AI state."
-        )
     if entrypoint in {"plan", "apply"}:
         raise ValueError(
             "sync.ai is not executable by drt plan/apply; plan/apply never calls the model."

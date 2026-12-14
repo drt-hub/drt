@@ -1,6 +1,6 @@
 # ADR 0030 — Finalize only after a successful sync
 
-- **Status:** Proposed
+- **Status:** Accepted 2026-12-14 (owner approved; implementation in progress)
 - **Issue:** none yet (follow-up of the closed DuckDB replace PR #1423 and the SQL Server replace rejection)
 - **Relates to:** [ADR 0007](0007-protocol-stability-policy.md) (frozen
   Protocols and additive capabilities), [ADR 0016](0016-managed-destination-tables.md)

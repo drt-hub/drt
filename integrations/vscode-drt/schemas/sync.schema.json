@@ -144,6 +144,18 @@
           "default": null,
           "title": "Key"
         },
+        "cache_ttl": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cache Ttl"
+        },
         "prompt_cache": {
           "default": false,
           "title": "Prompt Cache",
