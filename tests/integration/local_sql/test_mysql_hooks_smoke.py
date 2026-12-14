@@ -1,4 +1,4 @@
-"""Real MySQL hook timeout/cancellation verification for ADR 0022 PR 2."""
+"""Real MySQL source hook timeout/cancellation verification for ADR 0022 PR 2."""
 
 from __future__ import annotations
 
