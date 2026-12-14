@@ -31,6 +31,7 @@ from drt.config.hooks import (
     project_hook_validation_errors,
     render_hook_sql,
     source_hook_type_supported,
+    validate_clickhouse_hook_sql_shape,
     validate_hook_sql_shape,
     validate_postgres_hook_sql_shape,
 )
@@ -68,6 +69,13 @@ def _sync(*, hooks: dict | None = None, destination_type: str = "rest_api") -> S
             "type": "mysql",
             "host": "localhost",
             "dbname": "drt",
+            "table": "users",
+            "upsert_key": ["id"],
+        },
+        "clickhouse": {
+            "type": "clickhouse",
+            "host": "localhost",
+            "database": "drt",
             "table": "users",
             "upsert_key": ["id"],
         },
@@ -399,6 +407,7 @@ def test_source_and_destination_capability_matrices_are_exact() -> None:
         "sqlserver",
     }
     assert DESTINATION_HOOK_TYPES == {
+        "clickhouse",
         "postgres",
     }
 
@@ -525,6 +534,11 @@ def test_destination_validation_names_phase_and_connector() -> None:
         "users": [MYSQL_DESTINATION_HOOKS_UNSUPPORTED]
     }
 
+    clickhouse = _sync(hooks={"post_load": [{"sql": "SELECT 1"}]}, destination_type="clickhouse")
+    assert not hook_validation_errors(
+        ProjectConfig(name="demo"), [clickhouse], source_type="postgres"
+    )
+
 
 @pytest.mark.parametrize(
     "sql",
@@ -579,6 +593,22 @@ def test_postgres_destination_hook_validation_accepts_one_trailing_semicolon() -
     )
 
     assert not hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="postgres")
+
+
+@pytest.mark.parametrize("sql", ["SELECT 1;", "SELECT 1; SELECT 2", "SELECT ';'"])
+def test_clickhouse_destination_hook_validation_rejects_all_semicolons(sql: str) -> None:
+    sync = _sync(
+        hooks={"post_load": [{"sql": sql}]},
+        destination_type="clickhouse",
+    )
+
+    errors = hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="postgres")
+
+    assert "ClickHouse hook statements must be one statement" in " ".join(errors["users"])
+
+
+def test_clickhouse_hook_shape_accepts_one_statement_without_semicolon() -> None:
+    validate_clickhouse_hook_sql_shape("ALTER TABLE audit UPDATE value = 1 WHERE id = 7")
 
 
 def test_direct_engine_call_repeats_capability_validation_before_connectors(

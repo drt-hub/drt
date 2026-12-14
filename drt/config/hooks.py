@@ -39,9 +39,9 @@ MAX_HOOK_SQL_LENGTH = 64 * 1024
 _DURATION_JSON_PATTERN = DURATION_JSON_PATTERN
 
 # Source hooks require a cancellation path in addition to a native statement
-# timeout.  ClickHouse and Snowflake currently have native timeout settings but
-# no safe callback that can interrupt a blocked client execute, so validation
-# rejects them until their adapters provide one.
+# timeout.  ClickHouse source hooks still need a cancellation callback, so they
+# remain rejected; destination hooks can rely on ClickHouse's server-side
+# max_execution_time setting and its bounded timeout error.
 SOURCE_HOOK_TYPES = frozenset(
     {
         "databricks",
@@ -53,7 +53,7 @@ SOURCE_HOOK_TYPES = frozenset(
         "sqlserver",
     }
 )
-DESTINATION_HOOK_TYPES = frozenset({"postgres"})
+DESTINATION_HOOK_TYPES = frozenset({"clickhouse", "postgres"})
 MYSQL_DESTINATION_HOOKS_UNSUPPORTED = (
     "post_load is not supported for mysql yet; MySQL has no server-side statement timeout for DML"
 )
@@ -114,6 +114,15 @@ def validate_postgres_hook_sql_shape(sql: str) -> None:
             "PostgreSQL hook statements must not contain ';' except as one final "
             "terminator; put SQL that needs semicolons in a SQL function or view "
             "called by the hook."
+        )
+
+
+def validate_clickhouse_hook_sql_shape(sql: str) -> None:
+    """Run the single-statement checks specific to ClickHouse hooks."""
+    validate_hook_sql_shape(sql)
+    if ";" in sql:
+        raise HookSqlValidationError(
+            "ClickHouse hook statements must be one statement and must not contain ';'."
         )
 
 
@@ -521,8 +530,11 @@ def hook_validation_errors(
                         sync_name=sync.name,
                         sync_run_id="validation-sync-run-id",
                     )
-                    if phase == "post_load" and sync.destination.type == "postgres":
-                        validate_postgres_hook_sql_shape(rendered_sql)
+                    if phase == "post_load":
+                        if sync.destination.type == "postgres":
+                            validate_postgres_hook_sql_shape(rendered_sql)
+                        elif sync.destination.type == "clickhouse":
+                            validate_clickhouse_hook_sql_shape(rendered_sql)
                 except ValueError as exc:
                     sync_errors.append(f"sync.hooks.{phase}[{index}]: {exc}")
         if sync_errors:

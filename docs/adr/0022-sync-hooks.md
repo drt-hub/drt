@@ -1,5 +1,16 @@
 # ADR 0022 — Pre/post-sync hooks and run-level hooks
 
+## Status amendment — 2026-12-14 (PR 3b scope narrowed)
+
+PR 3 slice 3b extends destination `post_load` hooks to ClickHouse only. Each
+statement is sent with ClickHouse's server-side `max_execution_time` setting;
+error code 159 / `TIMEOUT_EXCEEDED` maps to the stable timeout outcome. The
+ClickHouse HTTP path has no transaction rollback boundary or client watchdog,
+so hook statements are strictly single-statement, semicolon-free commands and
+the final tagged SQL is guarded immediately before execution. MySQL, Snowflake,
+Databricks, BigQuery and project run-level hooks remain rejected by validation;
+the other destination implementations remain follow-ups.
+
 ## Status amendment — 2026-12-11 (PR 3a scope narrowed)
 
 PR 3 slice 3a implements destination `post_load` hooks only for the
@@ -645,7 +656,7 @@ when hooks are absent; no existing artifact ever gains SQL text.
 |---:|---|---|
 | 1 | Config, rendering and validation | **Complete (#1380).** Add strict hook models under `SyncOptions`/`ProjectConfig`, generated schemas, duration bounds, dedicated strict Jinja context, trusted hook vars, project-aware capability validation, fingerprint digests and secret-scanner coverage. No execution. |
 | 2 | Source capability and lifecycle | **Complete (this PR).** Add `SqlHookSource`, implement the seven cancellable SQL sources, query tags, transaction/timeout/cancellation behavior, and place `pre_extract` before either extraction path on the normal CLI `drt run` write path. BigQuery is deferred because its job-based timeout and cancellation semantics need a separate design. `run_sync()` defaults to hooks disabled; unsupported entry points fail closed before extraction. Tests prove no extraction/state/finalizer on failure, validated all-success outcomes, safe errors, and MySQL cancellation. |
-| 3 | Destination capability and partial failure | **Slice 3a:** Add `SqlHookDestination` for PostgreSQL only, with transaction-local server-side `statement_timeout` and SQLSTATE `57014` timeout mapping; execute after all finalizers/guards but before diff/state promotion, carry partial results through exceptions, and cover zero-row, mirror, replace, guard, `on_error` and timeout cases. MySQL is rejected because it has no server-side statement timeout for DML; other destination implementations remain follow-ups. |
+| 3 | Destination capability and partial failure | **Slices 3a/3b:** Add `SqlHookDestination` for PostgreSQL and ClickHouse, with transaction-local PostgreSQL `statement_timeout` / SQLSTATE `57014` and ClickHouse `max_execution_time` / error code 159 timeout mapping; execute after all finalizers/guards but before diff/state promotion, carry partial results through exceptions, and cover zero-row, mirror, replace, guard, `on_error` and timeout cases. ClickHouse commands are single-statement and semicolon-free; MySQL is rejected because it has no server-side statement timeout for DML; other destination implementations remain follow-ups. |
 | 4 | Shared invocation runner | Move once-per-invocation orchestration behind one service used by CLI, MCP, serve, Airflow and Prefect; add run hooks, `--threads` barriers, `--fail-fast`/signal behavior and one-sync invocation semantics. |
 | 5 | Apply and exact replay | Keep plan/replan hook-free; run source hooks only after claim, reverify after them, prevent double execution, skip source hooks for exact replay, run destination `post_load`, and bind hook digests without storing SQL. |
 | 6 | Safe observability and docs | Add safe hook outcomes to results/history/run-results/alerts/spans, optional `HookObserver`, invocation summaries, and structural omission of hook SQL from docs raw YAML, manifest and every full-label path. Add leak-focused tests using secrets in templates, driver errors and block scalars. |

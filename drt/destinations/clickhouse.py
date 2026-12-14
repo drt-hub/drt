@@ -53,13 +53,16 @@ from __future__ import annotations
 import json
 import logging
 import uuid
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Literal
 
 from drt.config.credentials import resolve_env
+from drt.config.hooks import HookSqlValidationError, validate_clickhouse_hook_sql_shape
 from drt.config.models import ClickHouseDestinationConfig, DestinationConfig, SyncOptions
+from drt.config.query_tags import render_comment_header
 from drt.destinations.base import SyncResult, TablePreparation
 from drt.destinations.row_errors import RowError
 from drt.destinations.sql_utils import (
@@ -73,6 +76,27 @@ from drt.engine.guards import (
     judge_delete_guards,
     run_cleanup_preserving_guard,
 )
+from drt.sources.base import HookExecutionStatement, HookStatementOutcome
+from drt.sources.hooks import execute_hook_statements
+
+
+def _is_clickhouse_statement_timeout(exc: BaseException) -> bool:
+    """Recognize ClickHouse's server-side max_execution_time failure."""
+    return getattr(exc, "code", None) == 159 or getattr(exc, "name", None) == "TIMEOUT_EXCEEDED"
+
+
+def _validate_clickhouse_hook_statement(sql: str, *, original_sql: str | None = None) -> None:
+    """Validate both authored SQL and the final tagged SQL sent to ClickHouse."""
+    try:
+        validate_clickhouse_hook_sql_shape(sql)
+        if original_sql is not None:
+            validate_clickhouse_hook_sql_shape(original_sql)
+    except HookSqlValidationError:
+        raise _ClickHouseHookStatementNotAllowed from None
+
+
+class _ClickHouseHookStatementNotAllowed(Exception):
+    """Marker for a ClickHouse hook that is not one safe statement."""
 
 
 @dataclass(frozen=True)
@@ -122,6 +146,48 @@ class ClickHouseDestination:
     def supported_modes(self) -> frozenset[str]:
         """Declare the advanced sync modes implemented by ClickHouse."""
         return frozenset({"replace", "mirror"})
+
+    def execute_hook(
+        self,
+        statements: Sequence[HookExecutionStatement],
+        config: DestinationConfig,
+        context: Mapping[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        """Execute destination hooks with ClickHouse's server-side timeout."""
+        assert isinstance(config, ClickHouseDestinationConfig)
+        statement_index = 0
+
+        def execute(client: Any, tagged_sql: str, timeout: float) -> None:
+            nonlocal statement_index
+            statement = statements[statement_index]
+            _validate_clickhouse_hook_statement(tagged_sql, original_sql=statement.sql)
+            settings: dict[str, Any] = {"max_execution_time": max(1, int(timeout))}
+            if query_tags is not None:
+                tags = dict(query_tags)
+                tags["hook_phase"] = str(context["phase"])
+                settings["log_comment"] = render_comment_header(tags)
+            client.command(tagged_sql, settings=settings)
+            statement_index += 1
+
+        def map_error(exc: BaseException) -> str:
+            if isinstance(exc, _ClickHouseHookStatementNotAllowed):
+                return "hook_statement_not_allowed"
+            from drt.sources.hooks import safe_error_code
+
+            return safe_error_code(exc)
+
+        return execute_hook_statements(
+            statements,
+            context,
+            query_tags,
+            connect=lambda: self._connect(config),
+            execute=execute,
+            close=lambda client: client.close(),
+            client_watchdog=False,
+            is_timeout=_is_clickhouse_statement_timeout,
+            map_error_code=map_error,
+        )
 
     def prepare_table(
         self,

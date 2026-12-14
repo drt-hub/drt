@@ -12,6 +12,7 @@ import pytest
 
 from drt.config.models import ClickHouseDestinationConfig, SyncOptions
 from drt.destinations.clickhouse import ClickHouseDestination
+from drt.sources.base import HookExecutionStatement, SqlHookExecutionError
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -90,6 +91,116 @@ class TestClickHouseDestinationConfig:
     def test_secure_default_false(self) -> None:
         config = _config()
         assert config.secure is False
+
+
+class TestClickHouseDestinationHooks:
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_executes_tagged_statement_with_server_timeout(self, mock_connect: MagicMock) -> None:
+        client = _fake_client()
+        mock_connect.return_value = client
+
+        outcomes = ClickHouseDestination().execute_hook(
+            [HookExecutionStatement("INSERT INTO audit VALUES (1)", 3.5)],
+            _config(),
+            {"phase": "post_load"},
+            {"sync": "users"},
+        )
+
+        assert outcomes[0].status == "success"
+        client.command.assert_called_once_with(
+            "/* drt sync=users hook_phase=post_load */\nINSERT INTO audit VALUES (1)",
+            settings={
+                "max_execution_time": 3,
+                "log_comment": "/* drt sync=users hook_phase=post_load */",
+            },
+        )
+        client.close.assert_called_once_with()
+
+    @pytest.mark.parametrize("sql", ["SELECT 1;", "SELECT 1; SELECT 2", "SELECT ';'"])
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_rejects_semicolons_before_sending_command(
+        self, mock_connect: MagicMock, sql: str
+    ) -> None:
+        client = _fake_client()
+        mock_connect.return_value = client
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            ClickHouseDestination().execute_hook(
+                [HookExecutionStatement(sql, 3.5)],
+                _config(),
+                {"phase": "post_load"},
+                None,
+            )
+
+        assert raised.value.outcome.error_code == "hook_statement_not_allowed"
+        client.command.assert_not_called()
+        client.close.assert_called_once_with()
+
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_rejects_a_semicolon_added_to_the_final_tagged_statement(
+        self, mock_connect: MagicMock, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = _fake_client()
+        mock_connect.return_value = client
+        monkeypatch.setattr(
+            "drt.sources.hooks.hook_sql",
+            lambda _sql, _phase, _query_tags: "/* drt unsafe */\nSELECT 1; SELECT 2",
+        )
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            ClickHouseDestination().execute_hook(
+                [HookExecutionStatement("SELECT 1", 3.5)],
+                _config(),
+                {"phase": "post_load"},
+                {"sync": "users"},
+            )
+
+        assert raised.value.outcome.error_code == "hook_statement_not_allowed"
+        client.command.assert_not_called()
+
+    @pytest.mark.parametrize("timeout_marker", [(159, None), (None, "TIMEOUT_EXCEEDED")])
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_maps_server_timeout_to_stable_timeout_outcome(
+        self, mock_connect: MagicMock, timeout_marker: tuple[int | None, str | None]
+    ) -> None:
+        client = _fake_client()
+        timeout = RuntimeError("query timed out")
+        timeout.code = timeout_marker[0]  # type: ignore[attr-defined]
+        timeout.name = timeout_marker[1]  # type: ignore[attr-defined]
+        client.command.side_effect = timeout
+        mock_connect.return_value = client
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            ClickHouseDestination().execute_hook(
+                [HookExecutionStatement("SELECT sleep(2)", 1.0)],
+                _config(),
+                {"phase": "post_load"},
+                None,
+            )
+
+        assert raised.value.outcome.status == "timeout"
+        assert raised.value.outcome.error_code == "hook_timed_out"
+        client.close.assert_called_once_with()
+
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_reduces_server_error_without_leaking_driver_text(
+        self, mock_connect: MagicMock
+    ) -> None:
+        client = _fake_client()
+        client.command.side_effect = RuntimeError("server rejected secret_hook_value")
+        mock_connect.return_value = client
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            ClickHouseDestination().execute_hook(
+                [HookExecutionStatement("SELECT secret_hook_value", 1.0)],
+                _config(),
+                {"phase": "post_load"},
+                None,
+            )
+
+        assert raised.value.outcome.status == "failed"
+        assert raised.value.outcome.error_code == "RuntimeError"
+        assert "secret_hook_value" not in str(raised.value)
 
 
 # ---------------------------------------------------------------------------

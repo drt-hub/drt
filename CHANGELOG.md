@@ -90,6 +90,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#1426](https://github.com/drt-hub/drt/issues/1426)).
 ### Added
 
+- **ClickHouse destination `post_load` hooks** ([#1431](https://github.com/drt-hub/drt/issues/1431), ADR 0022 PR 3b): ClickHouse hooks execute ordered single statements with no semicolons, query attribution, and per-statement server-side `max_execution_time` limits. The final tagged SQL is guarded before execution; timeout code 159 / `TIMEOUT_EXCEEDED` is reported as the stable `timeout` outcome. MySQL, Snowflake, Databricks, BigQuery, and project run-level hooks remain rejected as not supported yet. No live-warehouse verification is claimed by the unit suite; ClickHouse smoke coverage is Docker-gated.
 - **PostgreSQL destination hook statement guard:** runtime and configuration
   validation now reject semicolons anywhere except one final terminator, so
   psycopg2 cannot send a multi-statement hook as one simple query. The check is
