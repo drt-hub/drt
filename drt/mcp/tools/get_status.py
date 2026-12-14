@@ -38,6 +38,9 @@ def get_status(
         return error_summary(exc)
     sync_configs = {sync.name: sync for sync in loaded.syncs}
     unparseable = set(getattr(loaded, "errors", {}))
+    error_sync_names = getattr(loaded, "error_sync_names", {})
+    unparseable.difference_update(error_sync_names)
+    unparseable.update(error_sync_names.values())
     try:
         all_depths: dict[str, int] = cast(
             dict[str, int], getattr(bundle.dlq, "all_depths", lambda: {})()

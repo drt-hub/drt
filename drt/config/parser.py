@@ -68,6 +68,7 @@ class SyncLoadResult:
     deprecations: dict[str, list[dict[str, str]]] = field(default_factory=dict)
     warnings: dict[str, list[str]] = field(default_factory=dict)
     selection_candidates: list[SyncConfig] = field(default_factory=list)
+    error_sync_names: dict[str, str] = field(default_factory=dict)
 
     def __post_init__(self) -> None:
         # Preserve compatibility for callers/tests that construct the result
@@ -624,6 +625,10 @@ def load_syncs_safe(
             result.errors[path.stem] = [exc.diagnostic]
         except (ValidationError, ValueError) as e:
             error_name = candidate.name if candidate is not None else path.stem
+            if candidate is None and isinstance(data, dict):
+                declared_name = data.get("name")
+                if isinstance(declared_name, str) and declared_name.strip():
+                    result.error_sync_names[path.stem] = declared_name
             if isinstance(e, ValidationError):
                 result.errors[error_name] = _format_validation_errors(e)
             else:

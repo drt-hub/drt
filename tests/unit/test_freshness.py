@@ -306,6 +306,37 @@ def test_mcp_get_status_lists_unparseable_sync_as_failed_check(project: Path) ->
     assert broken["error_category"] == "validation"
 
 
+def test_mcp_get_status_does_not_hide_invalid_declared_sync_behind_state(
+    project: Path,
+) -> None:
+    import asyncio
+
+    from drt.mcp.server import create_server
+    from drt.state.manager import StateManager, SyncState
+
+    StateManager(project).save_sync(
+        SyncState(
+            sync_name="daily",
+            last_run_at="2026-12-01T00:00:00+00:00",
+            records_synced=3,
+            status="success",
+        )
+    )
+    (project / "syncs" / "renamed.yml").write_text(
+        "name: daily\nmodel: SELECT 1\ndestination: {}\n"
+    )
+    server = create_server(project)
+
+    async def call() -> dict[str, Any]:
+        result = await server.call_tool("drt_get_status", {})
+        return result.structured_content  # type: ignore[no-any-return]
+
+    status = asyncio.run(call())
+
+    assert status["daily"]["status"] == "unparseable"
+    assert status["daily"]["unparseable"] is True
+
+
 def test_mcp_check_filters_to_one_sync_and_rejects_an_unknown_name(project: Path) -> None:
     import asyncio
 

@@ -129,6 +129,10 @@ report how many were skipped; they do not blindly replay them. The
 original sync, not this DLQ safety decision. Do not automatically replay a
 delivery-unknown row merely because drt did not receive success.
 
+The explicit clear escape hatch is destructive: `drt retry <sync> --clear` and
+MCP `drt_retry(..., clear=True)` discard the entire queue without replaying it,
+including delivery-unknown rows. Cleared records are unrecoverable.
+
 The optional warehouse idempotency ledger is useful across later runs and DLQ
 replays, but it cannot settle this immediate ambiguity: drt marks the ledger only
 after a positively confirmed destination result. Claiming before send would
