@@ -1,0 +1,21 @@
+name: merge_customers
+description: Merge local DuckDB rows into SQL Server
+model: ref('customers')
+
+destination:
+  type: sqlserver
+  host_env: SQLSERVER_HOST
+  port: 1433
+  database_env: SQLSERVER_DATABASE
+  user_env: SQLSERVER_USER
+  password_env: SQLSERVER_PASSWORD
+  schema: dbo
+  table: customers
+  mode: merge
+  upsert_key: [customer_id]
+
+sync:
+  mode: full
+  batch_size: 2
+  on_error: fail
+

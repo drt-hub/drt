@@ -1,0 +1,16 @@
+name: merge_customers
+description: Merge local DuckDB rows into a pre-created DuckDB table
+model: ref('customers')
+
+destination:
+  type: duckdb
+  database: ./data/target.duckdb
+  table: main.customers
+  mode: merge
+  upsert_key: [customer_id]
+
+sync:
+  mode: full
+  batch_size: 2
+  on_error: fail
+

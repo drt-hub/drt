@@ -1,0 +1,35 @@
+name: enrich_customers
+description: Preview structured AI enrichment without a generation call
+model: ref('customers')
+
+destination:
+  type: file
+  path: ./output/enriched.jsonl
+  format: jsonl
+
+sync:
+  mode: full
+  batch_size: 2
+  on_error: fail
+  ai:
+    provider: anthropic
+    mode: realtime
+    model: claude-sonnet-5-5
+    prompt: >-
+      Classify this customer for a sales team. Return a concise segment and
+      reason: {{ row | tojson_safe }}
+    output_schema:
+      type: object
+      properties:
+        segment:
+          type: string
+        reason:
+          type: string
+      required: [segment, reason]
+    max_rows: 3
+    max_input_tokens: 1000
+    max_output_tokens: 128
+    concurrency: 2
+    auth:
+      api_key_env: ANTHROPIC_API_KEY
+

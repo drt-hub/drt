@@ -299,7 +299,7 @@ sync:                       # optional: all fields have defaults
     window: 1d              # positive duration for timestamp cursors, positive int for numeric
     start: "2025-01-01T00:00:00Z" # required first-run lower bound
     end: "2025-04-01T00:00:00Z"   # optional fixed exclusive ceiling
-  hooks:                    # pre_extract executes; post_load remains deferred (ADR 0022 PR 2)
+  hooks:                    # pre_extract and PostgreSQL post_load execute only in drt run
     pre_extract:            # source hook; ordered, non-empty object list
       - sql: "CALL refresh_stage('{{ sync_name }}', '{{ run_id }}')"
         timeout: 5m         # optional; default 5m, positive, maximum 1h
@@ -445,9 +445,12 @@ and `--watermark` clears both. See `docs/guides/windowed-backfill.md`.
 `sync.hooks` cannot be combined with `sync.backfill`. Hook SQL is preserved for
 strict phase-aware rendering and is not affected by CLI/MCP invocation vars.
 `pre_extract` executes once on a fresh source connection before extraction for
-the ten SQL source connectors listed in `docs/guides/sync-hooks.md`; dry-run,
-plan, exact replay, and backfill skip it. `post_load`, `on_run_start`, and
-`on_run_end` remain validated but unexecuted until later ADR 0022 slices.
+the SQL source connectors listed in `docs/guides/sync-hooks.md`; dry-run, plan,
+exact replay, and backfill skip it. PostgreSQL `post_load` executes once after
+destination finalization and guards, before state promotion. MySQL `post_load`
+is rejected because MySQL has no server-side statement timeout for DML.
+`on_run_start` and `on_run_end` remain validated but unexecuted until later ADR
+0022 slices.
 
 ### Write policy (`sync.write_policy`, #1238)
 
