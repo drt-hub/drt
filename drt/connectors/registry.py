@@ -259,6 +259,20 @@ def registered_source_supports_sql_hooks(type_name: str) -> bool:
     return is_sql_hook_source_class(source_class)
 
 
+def registered_destination_supports_sql_hooks(type_name: str) -> bool:
+    """Return whether a registered plugin destination declares SQL hooks."""
+    _ensure_plugins_loaded()
+    entry = _destination_registry.get(type_name)
+    if entry is None:
+        return False
+    _, destination_class = entry
+    if isinstance(destination_class, _LazyConnector):
+        return False
+    from drt.destinations.base import is_sql_hook_destination_class
+
+    return is_sql_hook_destination_class(destination_class)
+
+
 def get_destination(config: DestinationConfig) -> Destination | StagedDestination:
     """Get a destination instance for the given config.
 

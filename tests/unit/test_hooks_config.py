@@ -17,10 +17,13 @@ from drt.cli.main import app
 from drt.config.hooks import (
     BIGQUERY_SOURCE_HOOKS_UNSUPPORTED,
     DESTINATION_HOOK_TYPES,
+    MYSQL_DESTINATION_HOOKS_UNSUPPORTED,
     SOURCE_HOOK_TYPES,
+    HookSqlValidationError,
     HookStatement,
     SyncHooksConfig,
     configured_hook_phases,
+    destination_hook_type_supported,
     ensure_hook_configuration,
     hook_config_digest,
     hook_template_context,
@@ -28,6 +31,8 @@ from drt.config.hooks import (
     project_hook_validation_errors,
     render_hook_sql,
     source_hook_type_supported,
+    validate_hook_sql_shape,
+    validate_postgres_hook_sql_shape,
 )
 from drt.config.models import ProjectConfig, SyncConfig
 from drt.config.parser import (
@@ -54,6 +59,13 @@ def _sync(*, hooks: dict | None = None, destination_type: str = "rest_api") -> S
         "rest_api": {"type": "rest_api", "url": "https://example.test"},
         "postgres": {
             "type": "postgres",
+            "host": "localhost",
+            "dbname": "drt",
+            "table": "users",
+            "upsert_key": ["id"],
+        },
+        "mysql": {
+            "type": "mysql",
             "host": "localhost",
             "dbname": "drt",
             "table": "users",
@@ -126,6 +138,56 @@ def test_hook_defaults_and_duration_vocabulary() -> None:
     assert long.timeout_seconds == 3600
 
 
+def test_hook_sql_config_validation_does_not_parse_sql() -> None:
+    for sql in (
+        "BEGIN",
+        "SET statement_timeout = 0",
+        "SELECT 1; SELECT 2",
+        "SELECT E'escaped\\\\; semicolon'",
+    ):
+        assert HookStatement(sql=sql).sql == sql
+
+
+def test_hook_sql_rejects_oversize_without_echoing_sql() -> None:
+    with pytest.raises(ValidationError) as raised:
+        HookStatement(sql="x" * (64 * 1024 + 1))
+    assert "64 KiB" in str(raised.value)
+
+
+def test_non_postgres_hook_phases_do_not_apply_destination_refresh_policy() -> None:
+    statement = HookStatement(sql='REFRESH MATERIALIZED VIEW CONCURRENTLY "audit_view"')
+
+    assert statement.sql.endswith('"audit_view"')
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "INSERT INTO hook_audit VALUES (1)",
+        "UPDATE hook_audit SET id = 2",
+        "DELETE FROM hook_audit WHERE id = 2",
+        "REFRESH MATERIALIZED VIEW hook_view",
+        "SELECT fn()",
+        "LOCK TABLE hook_audit IN ACCESS SHARE MODE",
+    ],
+)
+def test_hook_sql_accepts_one_statement_and_safe_semicolons(sql: str) -> None:
+    assert HookStatement(sql=sql).sql == sql
+
+
+def test_hook_sql_validation_diagnostic_does_not_echo_authored_sql() -> None:
+    sync = _sync(
+        hooks={"post_load": [{"sql": "REFRESH MATERIALIZED VIEW secret_hook_value; SELECT 1"}]},
+        destination_type="postgres",
+    )
+
+    with pytest.raises(ValueError) as raised:
+        ensure_hook_configuration(ProjectConfig(name="demo"), [sync], source_type="postgres")
+
+    assert "secret_hook_value" not in str(raised.value)
+    assert "input_value" not in str(raised.value)
+
+
 @pytest.mark.parametrize("phase", ["pre_extract", "post_load"])
 def test_empty_sync_hook_phase_is_rejected(phase: str) -> None:
     with pytest.raises(ValidationError, match="at least 1 item"):
@@ -167,6 +229,23 @@ def test_strict_phase_context_and_trusted_vars() -> None:
             status="running",
         )
     assert "sync_name" not in str(exc_info.value)
+
+
+@pytest.mark.parametrize(
+    ("sql", "message"),
+    [
+        ("   \n", "non-blank"),
+        ("x" * (64 * 1024 + 1), "64 KiB"),
+    ],
+)
+def test_hook_sql_shape_limits_are_content_free(sql: str, message: str) -> None:
+    with pytest.raises(HookSqlValidationError, match=message):
+        validate_hook_sql_shape(sql)
+
+
+def test_postgres_hook_shape_rejects_concurrent_refresh_before_execution() -> None:
+    with pytest.raises(HookSqlValidationError, match="transaction block"):
+        validate_postgres_hook_sql_shape("REFRESH MATERIALIZED VIEW CONCURRENTLY audit_view")
 
 
 def test_hook_vars_use_defaults_and_missing_vars_name_the_phase_and_remedy() -> None:
@@ -321,10 +400,6 @@ def test_source_and_destination_capability_matrices_are_exact() -> None:
     }
     assert DESTINATION_HOOK_TYPES == {
         "postgres",
-        "mysql",
-        "clickhouse",
-        "snowflake",
-        "databricks",
     }
 
 
@@ -386,6 +461,39 @@ def test_registered_plugin_source_can_opt_into_pre_extract_hooks(
     )
 
 
+def test_registered_plugin_destination_can_opt_into_post_load_hooks(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class PluginDestination:
+        def execute_hook(
+            self, statements: Any, config: Any, context: Any, query_tags: Any
+        ) -> list[Any]:
+            return []
+
+    monkeypatch.setitem(
+        registry._destination_registry,
+        "plugin_sql_hooks_test",
+        (object, PluginDestination),
+    )
+    sync = SyncConfig.model_validate(
+        {
+            "name": "plugin_users",
+            "model": "SELECT 1",
+            "destination": {"type": "plugin_sql_hooks_test"},
+            "sync": {"hooks": {"post_load": [{"sql": "SELECT 1"}]}},
+        }
+    )
+
+    assert destination_hook_type_supported("plugin_sql_hooks_test") is True
+    assert not hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="sqlite")
+
+
+def test_destination_hook_support_is_fail_closed_for_unknown_and_builtin_types() -> None:
+    assert destination_hook_type_supported(None) is False
+    assert destination_hook_type_supported("not_registered") is False
+    assert destination_hook_type_supported("mysql") is False
+
+
 def test_run_hook_validation_names_phase_and_source_connector() -> None:
     project = ProjectConfig.model_validate({"name": "demo", "on_run_start": [{"sql": "SELECT 1"}]})
     errors = hook_validation_errors(project, [_sync()], source_type="iceberg")
@@ -405,12 +513,72 @@ def test_run_end_hook_validation_names_phase_and_source_connector() -> None:
 def test_destination_validation_names_phase_and_connector() -> None:
     sync = _sync(hooks={"post_load": [{"sql": "SELECT 1"}]})
     errors = hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="postgres")
-    assert errors["users"] == ["sync.hooks.post_load is not executed yet."]
+    assert errors["users"] == ["post_load is not supported for rest_api yet."]
 
     supported = _sync(hooks={"post_load": [{"sql": "SELECT 1"}]}, destination_type="postgres")
-    assert hook_validation_errors(ProjectConfig(name="demo"), [supported], source_type="postgres")[
-        "users"
-    ] == ["sync.hooks.post_load is not executed yet."]
+    assert not hook_validation_errors(
+        ProjectConfig(name="demo"), [supported], source_type="postgres"
+    )
+
+    mysql = _sync(hooks={"post_load": [{"sql": "SELECT 1"}]}, destination_type="mysql")
+    assert hook_validation_errors(ProjectConfig(name="demo"), [mysql], source_type="postgres") == {
+        "users": [MYSQL_DESTINATION_HOOKS_UNSUPPORTED]
+    }
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT 1; SELECT 2",
+        "SELECT 1; COMMIT",
+        "SELECT ';'",
+        "SELECT 1; -- comment",
+        "DO $$ BEGIN; END $$",
+        ";",
+        ";;",
+    ],
+)
+def test_postgres_destination_hook_validation_rejects_semicolons(sql: str) -> None:
+    sync = _sync(
+        hooks={"post_load": [{"sql": sql}]},
+        destination_type="postgres",
+    )
+
+    errors = hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="postgres")
+
+    assert "must not contain ';'" in " ".join(errors["users"])
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "REFRESH MATERIALIZED VIEW CONCURRENTLY audit_view",
+        "REFRESH MATERIALIZED VIEW audit_view; SELECT secret_hook_value",
+    ],
+)
+def test_postgres_destination_refresh_validation_is_scoped_to_post_load(
+    sql: str,
+) -> None:
+    post_load = _sync(
+        hooks={"post_load": [{"sql": sql}]},
+        destination_type="postgres",
+    )
+    errors = hook_validation_errors(ProjectConfig(name="demo"), [post_load], source_type="postgres")
+    assert errors["users"]
+
+    pre_extract = _sync(hooks={"pre_extract": [{"sql": sql}]})
+    assert not hook_validation_errors(
+        ProjectConfig(name="demo"), [pre_extract], source_type="postgres"
+    )
+
+
+def test_postgres_destination_hook_validation_accepts_one_trailing_semicolon() -> None:
+    sync = _sync(
+        hooks={"post_load": [{"sql": "UPDATE users SET name = 'x';  "}]},
+        destination_type="postgres",
+    )
+
+    assert not hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="postgres")
 
 
 def test_direct_engine_call_repeats_capability_validation_before_connectors(
@@ -427,6 +595,22 @@ def test_direct_engine_call_repeats_capability_validation_before_connectors(
             tmp_path,
             allow_hooks=True,  # the entry-point gate runs first; this test is about capability
         )
+
+
+def test_direct_engine_call_rejects_mysql_post_load_before_connectors(tmp_path: Path) -> None:
+    sync = _sync(hooks={"post_load": [{"sql": "SELECT 1"}]}, destination_type="mysql")
+
+    with pytest.raises(ValueError, match=r"post_load is not supported for mysql yet") as raised:
+        run_sync(
+            sync,
+            object(),  # type: ignore[arg-type]
+            object(),  # type: ignore[arg-type]
+            RestApiProfile(type="rest_api", url="https://example.test"),
+            tmp_path,
+            allow_hooks=True,
+        )
+
+    assert "MySQL has no server-side statement timeout for DML" in str(raised.value)
 
 
 def test_backfill_rejects_sync_and_project_hooks_naming_both_features() -> None:
@@ -652,7 +836,7 @@ def test_ensure_hook_configuration_raises_named_phase_and_connector_errors() -> 
 
     assert str(exc_info.value) == (
         "Invalid hook configuration: drt_project: on_run_start hooks are not executed yet.; "
-        "users: sync.hooks.post_load is not executed yet."
+        "users: post_load is not supported for rest_api yet."
     )
 
 
@@ -1278,8 +1462,8 @@ sync:
     assert cli.exit_code == 1
     assert "post_load" in cli.output
     assert "post_load" in " ".join(mcp["errors"]["users"])
-    assert "not executed yet" in cli.output
-    assert "not executed yet" in " ".join(mcp["errors"]["users"])
+    assert "not supported for rest_api yet" in cli.output
+    assert "not supported for rest_api yet" in " ".join(mcp["errors"]["users"])
 
 
 def test_mcp_validate_strict_promotes_project_hook_secret(

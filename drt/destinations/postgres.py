@@ -22,10 +22,18 @@ from __future__ import annotations
 
 import json
 import logging
+import re
+from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from typing import Any
 
 from drt.config.credentials import resolve_env
+from drt.config.hooks import (
+    HookSqlValidationError,
+    is_postgres_refresh_materialized_view,
+    is_postgres_refresh_materialized_view_concurrently,
+    validate_postgres_hook_sql_shape,
+)
 from drt.config.models import (
     DestinationConfig,
     PostgresDestinationConfig,
@@ -40,6 +48,8 @@ from drt.destinations.sql_base import (
     _sql_type_family,
 )
 from drt.destinations.sql_utils import double_quote_ident_part
+from drt.sources.base import HookExecutionStatement, HookStatementOutcome
+from drt.sources.hooks import dbapi_hook_executor
 
 try:
     from psycopg2.extras import Json as _Psycopg2Json
@@ -51,6 +61,145 @@ try:
     from psycopg2 import sql  # type: ignore
 except Exception:  # pragma: no cover — fires only when drt-core[postgres] is not installed
     sql = None  # type: ignore
+
+
+def _is_postgres_statement_timeout(exc: BaseException) -> bool:
+    """Recognize PostgreSQL's server-side statement timeout error."""
+    return any(getattr(exc, name, None) == "57014" for name in ("pgcode", "sqlstate"))
+
+
+_POSTGRES_PREPARE_STATEMENT_TYPES = frozenset(
+    {"SELECT", "INSERT", "UPDATE", "DELETE", "MERGE", "VALUES"}
+)
+_POSTGRES_SQL_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+
+
+def _postgres_hook_statement_type(sql: str) -> str | None:
+    """Return the top-level statement type needed for PREPARE classification.
+
+    This is intentionally a small scanner, not a SQL parser.  Leading SQL
+    comments are rejected because they could hide the first keyword; strings,
+    quoted identifiers, and nested CTE bodies are skipped only so a ``WITH``
+    statement can be classified by its top-level SELECT/DML/VALUES keyword.
+    """
+    leading = sql.lstrip()
+    if leading.startswith("--") or leading.startswith("/*"):
+        raise HookSqlValidationError(
+            "PostgreSQL hook statements must not start with a SQL comment; "
+            "put the statement keyword first."
+        )
+    match = _POSTGRES_SQL_WORD.match(leading)
+    if match is None:
+        return None
+    keyword = match.group(0).upper()
+    if keyword != "WITH":
+        return keyword
+
+    depth = 0
+    index = match.end()
+    quote: str | None = None
+    while index < len(leading):
+        char = leading[index]
+        if quote is not None:
+            if char == quote:
+                if index + 1 < len(leading) and leading[index + 1] == quote:
+                    index += 2
+                    continue
+                quote = None
+            index += 1
+            continue
+        if char in {"'", '"'}:
+            quote = char
+            index += 1
+            continue
+        if char == "-" and index + 1 < len(leading) and leading[index + 1] == "-":
+            newline = leading.find("\n", index + 2)
+            index = len(leading) if newline < 0 else newline + 1
+            continue
+        if char == "/" and index + 1 < len(leading) and leading[index + 1] == "*":
+            end_comment = leading.find("*/", index + 2)
+            index = len(leading) if end_comment < 0 else end_comment + 2
+            continue
+        if char == "(":
+            depth += 1
+            index += 1
+            continue
+        if char == ")":
+            depth = max(0, depth - 1)
+            index += 1
+            continue
+        if depth == 0:
+            word = _POSTGRES_SQL_WORD.match(leading, index)
+            if word is not None:
+                candidate = word.group(0).upper()
+                if candidate in _POSTGRES_PREPARE_STATEMENT_TYPES:
+                    return candidate
+                index = word.end()
+                continue
+        index += 1
+    return None
+
+
+def _postgres_prepare_rejects_statement(exc: BaseException, sql: str) -> bool:
+    """Recognize only PostgreSQL errors meaning PREPARE cannot accept the SQL."""
+    code = next(
+        (
+            value
+            for name in ("pgcode", "sqlstate")
+            if isinstance(value := getattr(exc, name, None), str)
+        ),
+        None,
+    )
+    if code != "42601":
+        return False
+    try:
+        statement_type = _postgres_hook_statement_type(sql)
+    except HookSqlValidationError:
+        return True
+    return statement_type not in _POSTGRES_PREPARE_STATEMENT_TYPES
+
+
+def _validate_postgres_hook_statement(sql: str, *, original_sql: str | None = None) -> None:
+    """Apply local checks to the exact SQL sent and its untagged statement.
+
+    PostgreSQL query tags are a leading comment, so statement classification
+    uses the untagged SQL while the semicolon/shape guard also covers the final
+    tagged text passed to the driver.
+    """
+    statement_sql = sql if original_sql is None else original_sql
+    try:
+        _postgres_hook_statement_type(statement_sql)
+        validate_postgres_hook_sql_shape(sql)
+        if original_sql is not None:
+            validate_postgres_hook_sql_shape(original_sql)
+    except HookSqlValidationError:
+        if statement_sql.lstrip().startswith(("--", "/*")):
+            raise _PostgresHookLeadingCommentNotAllowed from None
+        raise _PostgresHookStatementNotAllowed from None
+
+
+class _PostgresHookStatementNotAllowed(Exception):
+    """Marker for a PostgreSQL PREPARE rejection of hook SQL."""
+
+
+class _PostgresHookLeadingCommentNotAllowed(Exception):
+    """Marker for a hook whose first keyword is hidden by a SQL comment."""
+
+
+class _PostgresRefreshConcurrentlyNotAllowed(Exception):
+    """Marker for the unsupported transactional concurrent-refresh hook form."""
+
+
+def _postgres_hook_error_code(exc: BaseException) -> str:
+    if isinstance(exc, _PostgresHookLeadingCommentNotAllowed):
+        return "hook_leading_comment_not_allowed"
+    if isinstance(exc, _PostgresRefreshConcurrentlyNotAllowed):
+        return "hook_refresh_concurrently_not_allowed"
+    if isinstance(exc, _PostgresHookStatementNotAllowed):
+        return "hook_statement_not_allowed"
+    from drt.sources.hooks import safe_error_code
+
+    return safe_error_code(exc)
 
 
 def _pg_dict_encoder(value: dict[str, Any]) -> Any:
@@ -284,6 +433,78 @@ class PostgresDestination(BaseSqlDestination):
             return int(result)
         finally:
             conn.close()
+
+    def execute_hook(
+        self,
+        statements: Sequence[HookExecutionStatement],
+        config: DestinationConfig,
+        context: Mapping[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        """Execute one transactional destination hook phase."""
+        assert isinstance(config, PostgresDestinationConfig)
+
+        def configure_timeout(_conn: Any, cur: Any, timeout: float) -> None:
+            cur.execute("SET LOCAL statement_timeout = %s", (int(timeout * 1000),))
+
+        statement_counter = 1
+
+        def execute_statement(
+            _conn: Any,
+            cur: Any,
+            statement: HookExecutionStatement,
+            tagged_sql: str,
+            _timeout: float,
+        ) -> None:
+            nonlocal statement_counter
+            statement_name = f"drt_hook_{statement_counter}"
+            statement_counter += 1
+            if is_postgres_refresh_materialized_view_concurrently(statement.sql):
+                raise _PostgresRefreshConcurrentlyNotAllowed
+            _validate_postgres_hook_statement(tagged_sql, original_sql=statement.sql)
+            if is_postgres_refresh_materialized_view(statement.sql):
+                cur.execute(tagged_sql)
+                return
+            try:
+                cur.execute(f"PREPARE {statement_name} AS {tagged_sql}")
+            except Exception as exc:
+                if _is_postgres_statement_timeout(exc):
+                    raise
+                if _postgres_prepare_rejects_statement(exc, statement.sql):
+                    raise _PostgresHookStatementNotAllowed from None
+                raise
+
+            try:
+                cur.execute(f"EXECUTE {statement_name}")
+            except Exception:
+                # EXECUTE aborts the transaction on PostgreSQL.  Attempt the
+                # cleanup for drivers/backends that still permit it, but keep
+                # the original failure when the aborted transaction rejects it.
+                try:
+                    cur.execute(f"DEALLOCATE {statement_name}")
+                except Exception:
+                    pass
+                raise
+            cur.execute(f"DEALLOCATE {statement_name}")
+
+        def validate_statement(statement: HookExecutionStatement) -> None:
+            if is_postgres_refresh_materialized_view_concurrently(statement.sql):
+                raise _PostgresRefreshConcurrentlyNotAllowed
+            _validate_postgres_hook_statement(statement.sql)
+
+        return dbapi_hook_executor(
+            statements,
+            context,
+            query_tags,
+            connect=lambda: self._connect(config),
+            cursor=lambda conn: conn.cursor(),
+            configure_timeout=configure_timeout,
+            validate_statement=validate_statement,
+            execute_statement=execute_statement,
+            client_watchdog=False,
+            is_timeout=_is_postgres_statement_timeout,
+            map_error_code=_postgres_hook_error_code,
+        )
 
     def _load_replace(
         self,
