@@ -24,7 +24,7 @@ jobs:
         run: pip install uv
 
       - name: Install dependencies
-        run: uv pip install --system -e ".[dev,mcp,ai,duckdb,postgres,mysql,clickhouse,sqlserver]"
+        run: uv pip install --system -e ".[dev,mcp,ai,duckdb,postgres,mysql,clickhouse,sqlserver]" pytz
 
       - name: Lint (ruff)
         run: ruff check drt tests
@@ -58,7 +58,7 @@ jobs:
         # SBOM must reflect what users actually install. Mirror the extras
         # set used by `verify` so optional integrations shipped to PyPI are
         # represented in the bill of materials.
-        run: uv pip install --system -e ".[dev,mcp,ai,duckdb,postgres,mysql,clickhouse,sqlserver]"
+        run: uv pip install --system -e ".[dev,mcp,ai,duckdb,postgres,mysql,clickhouse,sqlserver]" pytz
 
       - name: Generate CycloneDX SBOM
         run: |

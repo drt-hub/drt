@@ -65,6 +65,18 @@ def test_template_does_not_overwrite_existing_drt_project_yml(
     assert (tmp_path / "drt_project.yml").read_text() == "name: existing\nprofile: prod\n"
 
 
+def test_ai_enrich_dry_run_template_is_registered_and_mentions_safe_preview(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    result = runner.invoke(app, ["init", "--template", "ai_enrich_dry_run"])
+
+    assert result.exit_code == 0
+    assert "ANTHROPIC_API_KEY" in result.output
+    assert "drt run --dry-run" in result.output
+    assert "ai:" in (tmp_path / "syncs" / "ai_enrich_dry_run.yml").read_text()
+
+
 def test_template_invalid_name_exits_one_and_directs_to_list(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

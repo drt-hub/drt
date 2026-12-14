@@ -299,7 +299,7 @@ sync:                       # optional: all fields have defaults
     window: 1d              # positive duration for timestamp cursors, positive int for numeric
     start: "2025-01-01T00:00:00Z" # required first-run lower bound
     end: "2025-04-01T00:00:00Z"   # optional fixed exclusive ceiling
-  hooks:                    # pre_extract executes; post_load remains deferred (ADR 0022 PR 2)
+  hooks:                    # pre_extract and PostgreSQL post_load execute only in drt run
     pre_extract:            # source hook; ordered, non-empty object list
       - sql: "CALL refresh_stage('{{ sync_name }}', '{{ run_id }}')"
         timeout: 5m         # optional; default 5m, positive, maximum 1h
@@ -338,7 +338,7 @@ sync:                       # optional: all fields have defaults
     name: { strategy: truncate, length: 2 }  # object form for parameterised strategies (truncate keeps the first N chars)
     # runs as the last SOURCE-DATA transform (after computed_fields and field_mappings); nulls pass through; works on every destination; source SQL untouched
   ai:                       # optional (#1406, ADR 0028): realtime execution for `drt run`; other entry points fail closed
-    provider: anthropic     # only supported provider in phase 1
+    provider: anthropic     # `anthropic` or `gemini`
     mode: realtime           # only supported mode in phase 1
     model: claude-sonnet-5-5  # required; no permanent default
     prompt: "Classify: {{ row | tojson_safe }}"  # required sandboxed Jinja template
@@ -347,7 +347,7 @@ sync:                       # optional: all fields have defaults
     max_input_tokens: 200000
     skip_unchanged: false   # true requires ai.key or destination.upsert_key
     key: customer_id        # optional stable row identity
-    auth: {api_key_env: ANTHROPIC_API_KEY}
+    auth: {api_key_env: ANTHROPIC_API_KEY} # Gemini defaults to GEMINI_API_KEY
     # unknown fields are rejected; prompt sees the post-mask row only
   metadata_columns:         # optional (#762): opt-in engine-injected bookkeeping columns {synced_at, run_id, sync_name}
     synced_at: _drt_synced_at  # UTC run-start timestamp, ISO 8601 — one value per run_sync() call, shared by every row it writes
@@ -445,9 +445,12 @@ and `--watermark` clears both. See `docs/guides/windowed-backfill.md`.
 `sync.hooks` cannot be combined with `sync.backfill`. Hook SQL is preserved for
 strict phase-aware rendering and is not affected by CLI/MCP invocation vars.
 `pre_extract` executes once on a fresh source connection before extraction for
-the ten SQL source connectors listed in `docs/guides/sync-hooks.md`; dry-run,
-plan, exact replay, and backfill skip it. `post_load`, `on_run_start`, and
-`on_run_end` remain validated but unexecuted until later ADR 0022 slices.
+the SQL source connectors listed in `docs/guides/sync-hooks.md`; dry-run, plan,
+exact replay, and backfill skip it. PostgreSQL `post_load` executes once after
+destination finalization and guards, before state promotion. MySQL `post_load`
+is rejected because MySQL has no server-side statement timeout for DML.
+`on_run_start` and `on_run_end` remain validated but unexecuted until later ADR
+0022 slices.
 
 ### Write policy (`sync.write_policy`, #1238)
 
