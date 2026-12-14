@@ -94,7 +94,15 @@ elif mode == "overlap":
         time.sleep(0.15)
     finally:
         active_path.unlink(missing_ok=True)
-    print(json.dumps({"structured_output": {"label": "ok"}}))
+    print(
+        json.dumps(
+            {
+                "subtype": "success",
+                "is_error": False,
+                "structured_output": {"label": "ok"},
+            }
+        )
+    )
 elif mode == "nonzero":
     print("stderr-secret", file=sys.stderr)
     sys.exit(7)
@@ -114,6 +122,16 @@ elif mode == "non_object":
     print("[]")
 elif mode == "structured_non_object":
     print(json.dumps({"structured_output": []}))
+elif mode == "nonterminal":
+    print(
+        json.dumps(
+            {
+                "subtype": "tool_use",
+                "is_error": False,
+                "structured_output": {"label": "ok"},
+            }
+        )
+    )
 elif mode == "schema_invalid":
     print(json.dumps({"structured_output": {"label": 7}, "total_cost_usd": 0.01}))
 elif mode == "refusal":
@@ -160,7 +178,16 @@ elif mode == "provider_error_max_turns":
 elif mode == "provider_error_unknown":
     print(json.dumps({"is_error": True, "subtype": "other"}))
 else:
-    print(json.dumps({"structured_output": {"label": "ok"}, "total_cost_usd": 0.0123}))
+    print(
+        json.dumps(
+            {
+                "subtype": "success",
+                "is_error": False,
+                "structured_output": {"label": "ok"},
+                "total_cost_usd": 0.0123,
+            }
+        )
+    )
 """
 
 
@@ -300,6 +327,7 @@ def test_claude_code_fake_executable_asserts_argv_cwd_and_stdin(
     [
         ("invalid_json", "invalid_output", "invalid_json"),
         ("schema_invalid", "invalid_output", "invalid_output"),
+        ("nonterminal", "invalid_output", "invalid_output"),
         ("refusal", "refusal", "refusal"),
         ("provider_error", "retryable", "provider_error"),
         ("nonzero", "delivery_unknown", "process_exit"),
@@ -862,6 +890,10 @@ def test_claude_code_child_environment_is_allowlisted(
     monkeypatch.setenv("HUBSPOT_TOKEN", "unrelated-secret")
     monkeypatch.setenv("DB_PASSWORD", "another-secret")
     monkeypatch.setenv("MY_CLAUDE_ENDPOINT", "explicit-value")
+    monkeypatch.setenv("LC_ALL", "C")
+    monkeypatch.setenv("LC_TIME", "C")
+    monkeypatch.setenv("LC_SECRET", "locale-secret")
+    monkeypatch.setenv("XDG_CONFIG_HOME", "xdg-secret")
     fake_env = ["MY_CLAUDE_ENDPOINT"]
     outcome = ClaudeCodeAdapter().generate(_request(binary, env_passthrough=fake_env))
     assert outcome.kind == "success"
@@ -869,6 +901,10 @@ def test_claude_code_child_environment_is_allowlisted(
     assert "HUBSPOT_TOKEN" not in record["env"]
     assert "DB_PASSWORD" not in record["env"]
     assert record["env"]["MY_CLAUDE_ENDPOINT"] == "explicit-value"
+    assert record["env"]["LC_ALL"] == "C"
+    assert record["env"]["LC_TIME"] == "C"
+    assert "LC_SECRET" not in record["env"]
+    assert "XDG_CONFIG_HOME" not in record["env"]
     assert "PATH" in record["env"]
     assert "unrelated-secret" not in json.dumps(record["env"])
 
@@ -909,6 +945,11 @@ def test_claude_code_drops_credentialed_proxy_by_default_and_allows_explicit_opt
     assert ClaudeCodeAdapter().generate(_request(binary)).kind == "success"
     malformed_env = json.loads(record_path.read_text(encoding="utf-8"))["env"]
     assert "HTTP_PROXY" not in malformed_env
+
+    monkeypatch.setenv("HTTP_PROXY", "proxy-user:proxy-password@proxy.invalid:8080")
+    assert ClaudeCodeAdapter().generate(_request(binary)).kind == "success"
+    schemeless_credentialed_env = json.loads(record_path.read_text(encoding="utf-8"))["env"]
+    assert "HTTP_PROXY" not in schemeless_credentialed_env
 
     monkeypatch.setenv("HTTP_PROXY", "http://proxy-user:proxy-password@proxy.invalid:8080")
     assert (

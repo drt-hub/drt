@@ -57,6 +57,8 @@ logger = logging.getLogger(__name__)
 
 def _proxy_has_userinfo(value: str) -> bool:
     """Return whether a proxy URL contains a username or password."""
+    if "@" in value:
+        return True
     try:
         return urlsplit(value).username is not None
     except ValueError:
@@ -83,18 +85,21 @@ def _child_environment(extra_names: list[str]) -> dict[str, str]:
         "NO_PROXY",
         "SSL_CERT_FILE",
         "SSL_CERT_DIR",
+        "LC_ALL",
+        "LC_CTYPE",
+        "LC_MESSAGES",
+        "LC_COLLATE",
+        "LC_TIME",
+        "LC_NUMERIC",
+        "LC_MONETARY",
     }
-    prefixes = (
-        "LC_",
-        "XDG_",
-    )
     # Keep proxy variable spellings usable without broadening the allowlist to
     # arbitrary case variants of other environment variables.
     requested = set(extra_names)
     child_env: dict[str, str] = {}
     for name, value in os.environ.items():
         is_proxy_name = name.casefold() in _PROXY_ENV_NAMES
-        if not (name in exact or is_proxy_name or name in requested or name.startswith(prefixes)):
+        if not (name in exact or is_proxy_name or name in requested):
             continue
         if is_proxy_name and _proxy_has_userinfo(value) and name not in requested:
             continue
@@ -552,6 +557,8 @@ class ClaudeCodeAdapter(AiClient):
             }:
                 return AiOutcome("invalid_output", usage=usage, error_category="provider_error")
             return AiOutcome("delivery_unknown", usage=usage, error_category="provider_error")
+        if payload.get("subtype") != "success" or payload.get("is_error") is not False:
+            return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
         output = payload.get("structured_output")
         if not isinstance(output, dict):
             return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
