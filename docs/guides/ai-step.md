@@ -55,6 +55,7 @@ must be explicitly verified for strict structured output:
 ```yaml
     provider: openai_compatible
     base_url: https://llm.example.test/v1
+    allow_private_hosts: false  # set true only for an intentionally private/local endpoint
     compatible_profile:
       strict_json_schema: true
 ```
@@ -62,9 +63,12 @@ must be explicitly verified for strict structured output:
 Compatible endpoints do not claim portable token counting. If
 `max_input_tokens` is configured, preflight fails closed unless a future
 endpoint profile provides a verified exact counter; drt never substitutes a
-character-based estimate. HTTPS is required except for explicit
-`localhost`, `127.0.0.1`, or `::1` endpoints. URL userinfo, query/fragment
-credentials, private/link-local/cloud-metadata targets, and cross-origin
+character-based estimate. HTTPS is required for API-key delivery. Literal
+loopback, private, and link-local targets require the explicit
+`allow_private_hosts: true` opt-in; only an opted-in loopback endpoint may use
+plain HTTP. drt does not resolve hostnames during validation, so use HTTPS and
+an endpoint you trust when a hostname could resolve to a private target. URL
+userinfo, query/fragment credentials, cloud-metadata targets, and cross-origin
 redirects are rejected.
 
 The block is strict: unknown fields, unsupported providers/modes, malformed
@@ -89,8 +93,9 @@ renderer and only receives `row`.
 
 `drt run --dry-run` renders one prompt for each eligible row and reports the
 prompt count and OpenAI `responses/input_tokens` estimate without a generation
-call. Compatible endpoints fail closed for the token guard without a verified
-counter.
+call. The OpenAI estimate includes the system/user messages and structured
+output schema, then adds a conservative safety margin. Compatible endpoints
+fail closed for the token guard without a verified counter.
 `max_rows` and `max_input_tokens` are checked before any model spend. Prompt
 previews are omitted unless `--verbose` is requested, and are bounded and
 redacted. `--dry-run --diff` may still show deterministic source changes, but

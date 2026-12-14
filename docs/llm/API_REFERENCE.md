@@ -349,6 +349,7 @@ sync:                       # optional: all fields have defaults
     key: customer_id        # optional stable row identity
     auth: {api_key_env: ANTHROPIC_API_KEY}  # OpenAI providers default to OPENAI_API_KEY
     base_url: https://llm.example.test/v1  # required for openai_compatible
+    allow_private_hosts: false             # compatible endpoints only; explicit private/local opt-in
     compatible_profile: {strict_json_schema: true}  # required for openai_compatible
     # unknown fields are rejected; prompt sees the post-mask row only
   metadata_columns:         # optional (#762): opt-in engine-injected bookkeeping columns {synced_at, run_id, sync_name}

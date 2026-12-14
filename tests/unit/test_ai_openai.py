@@ -208,23 +208,89 @@ def test_openai_count_tokens_is_exact_and_count_failure_fails_closed(
 ) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "test-key")
     paths: list[str] = []
+    payloads: list[dict[str, Any]] = []
 
     def handler(request: httpx.Request) -> httpx.Response:
         paths.append(request.url.path)
+        payloads.append(json.loads(request.content))
         if request.url.path.endswith("input_tokens"):
             return httpx.Response(200, json={"input_tokens": 23}, request=request)
         return httpx.Response(500, json={}, request=request)
 
     adapter = OpenAIAdapter(client=_client(handler))
     request = adapter.render_request(_config(), "prompt")
-    assert adapter.estimate_tokens(request) == 23
+    assert adapter.estimate_tokens(request) == 55
     assert paths == ["/v1/responses/input_tokens"]
+    assert payloads[0]["input"] == "prompt"
+    assert payloads[0]["text"]["format"]["schema"] == request.output_schema
 
     def failed_count(request: httpx.Request) -> httpx.Response:
         return httpx.Response(500, json={}, request=request)
 
     with pytest.raises(AiProviderError):
         OpenAIAdapter(client=_client(failed_count)).estimate_tokens(request)
+
+
+def test_openai_token_preflight_counts_system_message_and_margin(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    seen: list[dict[str, Any]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(json.loads(request.content))
+        return httpx.Response(200, json={"input_tokens": 100}, request=request)
+
+    request = AiRequest(
+        "gpt-test",
+        "prompt",
+        _schema(label={"type": "string"}),
+        system_prompt="Return JSON.",
+        api_key_env="OPENAI_API_KEY",
+        provider="openai",
+    )
+    assert OpenAIAdapter(client=_client(handler)).estimate_tokens(request) == 132
+    assert seen[0]["input"] == "prompt"
+    assert seen[0]["instructions"] == "Return JSON."
+    assert seen[0]["text"]["format"]["schema"] == request.output_schema
+
+
+def test_openai_429_type_field_controls_retry_classification(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            json={"error": {"type": "insufficient_quota"}},
+            request=request,
+        )
+
+    request = AiRequest(
+        "gpt-test",
+        "prompt",
+        _schema(label={"type": "string"}),
+        api_key_env="OPENAI_API_KEY",
+        provider="openai",
+    )
+    with pytest.raises(AiProviderError):
+        OpenAIAdapter(client=_client(handler)).generate(request)
+
+    def rate_limited(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            429,
+            json={"error": {"type": "rate_limit_exceeded"}},
+            request=request,
+        )
+
+    assert OpenAIAdapter(client=_client(rate_limited)).generate(request).kind == "retryable"
+
+    def billing(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(429, json={"error": {"type": "billing"}}, request=request)
+
+    with pytest.raises(AiProviderError):
+        OpenAIAdapter(client=_client(billing)).generate(request)
 
 
 @pytest.mark.parametrize(
@@ -586,7 +652,43 @@ def test_compatible_base_url_ssrf_validation(url: str) -> None:
     "url", ["http://localhost:11434/v1", "http://127.0.0.1:8000/v1", "http://[::1]:8000/v1"]
 )
 def test_local_compatible_base_url_is_allowed(url: str) -> None:
-    assert _config("openai_compatible", base_url=url).base_url == url
+    with pytest.raises(ValueError, match="allow_private_hosts"):
+        _config("openai_compatible", base_url=url)
+    assert _config("openai_compatible", base_url=url, allow_private_hosts=True).base_url == url
+
+
+def test_private_compatible_base_url_requires_opt_in_and_key_is_not_sent_over_http(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValueError, match="allow_private_hosts"):
+        _config("openai_compatible", base_url="https://10.0.0.2/v1")
+    config = _config(
+        "openai_compatible",
+        base_url="https://10.0.0.2/v1",
+        allow_private_hosts=True,
+    )
+    assert config.allow_private_hosts
+
+    monkeypatch.setenv("OPENAI_API_KEY", "must-not-be-sent")
+    requests = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        return httpx.Response(200, json=_completion(), request=request)
+
+    request = AiRequest(
+        "model",
+        "prompt",
+        config.output_schema,
+        api_key_env="OPENAI_API_KEY",
+        base_url="http://10.0.0.2/v1",
+        provider="openai_compatible",
+        allow_private_hosts=True,
+    )
+    with pytest.raises(RuntimeError, match="unencrypted"):
+        OpenAIAdapter(client=_client(handler)).generate(request)
+    assert requests == 0
 
 
 @pytest.mark.parametrize(

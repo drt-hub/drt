@@ -29,6 +29,7 @@ class AiRequest:
     api_key_env: str = "ANTHROPIC_API_KEY"
     base_url: str | None = None
     provider: str = "anthropic"
+    allow_private_hosts: bool = False
 
 
 class AiProviderError(RuntimeError):

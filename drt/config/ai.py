@@ -41,6 +41,7 @@ class AiConfig(BaseModel):
     mode: Literal["realtime"] = "realtime"
     model: str = Field(min_length=1)
     base_url: str | None = None
+    allow_private_hosts: bool = False
     compatible_profile: AiCompatibleProfileConfig | None = None
     prompt: str = Field(min_length=1)
     output_schema: dict[str, Any]
@@ -105,18 +106,24 @@ class AiConfig(BaseModel):
     @model_validator(mode="after")
     def _validate_provider_config(self) -> AiConfig:
         if self.provider == "anthropic":
-            if self.base_url is not None or self.compatible_profile is not None:
+            if (
+                self.base_url is not None
+                or self.allow_private_hosts
+                or self.compatible_profile is not None
+            ):
                 raise ValueError(
-                    "sync.ai.base_url and sync.ai.compatible_profile are only valid for "
-                    "OpenAI providers."
+                    "sync.ai.base_url, sync.ai.allow_private_hosts, and "
+                    "sync.ai.compatible_profile are only valid for OpenAI providers."
                 )
             return self
 
-        if self.base_url is not None:
-            _validate_ai_base_url(self.base_url)
         if self.provider == "openai" and self.compatible_profile is not None:
             raise ValueError(
                 "sync.ai.compatible_profile is only valid for provider openai_compatible."
+            )
+        if self.provider == "openai" and self.allow_private_hosts:
+            raise ValueError(
+                "sync.ai.allow_private_hosts is only valid for provider openai_compatible."
             )
         if self.provider == "openai_compatible":
             if self.base_url is None:
@@ -127,11 +134,16 @@ class AiConfig(BaseModel):
                     "provider openai_compatible; the endpoint's strict structured-output "
                     "capability is not assumed."
                 )
+        if self.base_url is not None:
+            _validate_ai_base_url(
+                self.base_url,
+                allow_private_hosts=self.allow_private_hosts,
+            )
         _validate_openai_schema(self.output_schema)
         return self
 
 
-def _validate_ai_base_url(value: str) -> None:
+def _validate_ai_base_url(value: str, *, allow_private_hosts: bool = False) -> None:
     """Validate an AI endpoint URL before any network operation."""
     try:
         parsed = urlsplit(value)
@@ -150,9 +162,13 @@ def _validate_ai_base_url(value: str) -> None:
     host = parsed.hostname.rstrip(".").lower()
     local_hosts = {"localhost", "127.0.0.1", "::1"}
     if host in local_hosts:
+        if not allow_private_hosts:
+            raise ValueError(
+                "sync.ai.base_url points to a local host; set allow_private_hosts: true to opt in."
+            )
         return
     if parsed.scheme != "https":
-        raise ValueError("sync.ai.base_url must use https except for explicit localhost URLs.")
+        raise ValueError("sync.ai.base_url must use https except for opted-in local hosts.")
     try:
         address = ipaddress.ip_address(host)
     except ValueError:
@@ -165,7 +181,11 @@ def _validate_ai_base_url(value: str) -> None:
         or address.is_unspecified
         or address.is_multicast
     ):
-        raise ValueError("sync.ai.base_url points to a private, local, or link-local address.")
+        if not allow_private_hosts:
+            raise ValueError(
+                "sync.ai.base_url points to a private, local, or link-local address; "
+                "set allow_private_hosts: true to opt in."
+            )
     if host in {
         "metadata.google.internal",
         "metadata.google.com",

@@ -87,6 +87,11 @@
           "default": null,
           "title": "Base Url"
         },
+        "allow_private_hosts": {
+          "default": false,
+          "title": "Allow Private Hosts",
+          "type": "boolean"
+        },
         "compatible_profile": {
           "anyOf": [
             {

@@ -35,12 +35,15 @@ _OPENAI_BASE_URL = "https://api.openai.com/v1"
 _RATE_LIMIT_CODES = frozenset({"rate_limit_exceeded", "slow_down"})
 _FATAL_QUOTA_CODES = frozenset(
     {
+        "billing",
+        "billing_error",
         "insufficient_quota",
         "credit_balance_exhausted",
         "project_spend_limit_exceeded",
         "organization_spend_limit_exceeded",
     }
 )
+_TOKEN_ESTIMATE_MIN_MARGIN = 32
 
 
 def _pre_send_connection_failure(error: BaseException) -> bool:
@@ -131,10 +134,11 @@ def _redirect_changes_origin(response: httpx.Response, request_url: str) -> bool
 def _http_status_kind(response: httpx.Response) -> AiErrorKind:
     code, error_type = _response_error_fields(response)
     if response.status_code == 429:
-        if code in _RATE_LIMIT_CODES:
-            return "retryable"
-        if code in _FATAL_QUOTA_CODES or error_type in _FATAL_QUOTA_CODES:
+        signals = {code, error_type}
+        if signals & _FATAL_QUOTA_CODES:
             return "fatal"
+        if signals & _RATE_LIMIT_CODES:
+            return "retryable"
         return "delivery_unknown"
     if response.status_code == 408 or response.status_code >= 500:
         return "delivery_unknown"
@@ -162,6 +166,7 @@ class OpenAIAdapter(AiClient):
             api_key_env=config.auth.api_key_env,
             base_url=self._base_url(config),
             provider=config.provider,
+            allow_private_hosts=config.allow_private_hosts,
         )
 
     def output_schema(self, config: AiConfig) -> dict[str, Any]:
@@ -177,7 +182,7 @@ class OpenAIAdapter(AiClient):
         response = self._post(
             request,
             "/responses/input_tokens",
-            {"model": request.model, "input": request.prompt},
+            self._input_token_count_payload(request),
         )
         if response.status_code != 200:
             self._raise_for_http_error(response, operation="input token counting")
@@ -193,7 +198,44 @@ class OpenAIAdapter(AiClient):
                 "OpenAI input token counting returned no safe token estimate; refusing to spend "
                 "model tokens."
             )
-        return count
+        return count + max(_TOKEN_ESTIMATE_MIN_MARGIN, (count + 3) // 4)
+
+    @staticmethod
+    def _response_format(request: AiRequest) -> dict[str, Any]:
+        return {
+            "type": "json_schema",
+            "json_schema": {
+                "name": "drt_ai_output",
+                "strict": True,
+                "schema": request.output_schema,
+            },
+        }
+
+    @staticmethod
+    def _messages(request: AiRequest) -> list[dict[str, str]]:
+        messages: list[dict[str, str]] = []
+        if request.system_prompt:
+            messages.append({"role": "system", "content": request.system_prompt})
+        messages.append({"role": "user", "content": request.prompt})
+        return messages
+
+    @classmethod
+    def _input_token_count_payload(cls, request: AiRequest) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": request.model,
+            "input": request.prompt,
+            "text": {
+                "format": {
+                    "type": "json_schema",
+                    "name": "drt_ai_output",
+                    "strict": True,
+                    "schema": request.output_schema,
+                }
+            },
+        }
+        if request.system_prompt:
+            payload["instructions"] = request.system_prompt
+        return payload
 
     def classify_error(self, error: BaseException, *, request_sent: bool) -> AiErrorKind:
         if not request_sent:
@@ -201,10 +243,10 @@ class OpenAIAdapter(AiClient):
         status = getattr(error, "status_code", None)
         if status == 429:
             code = getattr(error, "error_code", None)
-            if code in _RATE_LIMIT_CODES:
-                return "retryable"
             if code in _FATAL_QUOTA_CODES:
                 return "fatal"
+            if code in _RATE_LIMIT_CODES:
+                return "retryable"
             return "delivery_unknown"
         if isinstance(status, int) and 400 <= status < 500:
             return "fatal"
@@ -216,15 +258,8 @@ class OpenAIAdapter(AiClient):
     def generate(self, request: AiRequest) -> AiOutcome:
         payload = {
             "model": request.model,
-            "messages": [{"role": "user", "content": request.prompt}],
-            "response_format": {
-                "type": "json_schema",
-                "json_schema": {
-                    "name": "drt_ai_output",
-                    "strict": True,
-                    "schema": request.output_schema,
-                },
-            },
+            "messages": self._messages(request),
+            "response_format": self._response_format(request),
             "max_tokens": request.max_output_tokens,
         }
         try:
@@ -266,7 +301,10 @@ class OpenAIAdapter(AiClient):
                     "verified; set compatible_profile.strict_json_schema: true."
                 )
         if config.base_url is not None:
-            _validate_ai_base_url(config.base_url)
+            _validate_ai_base_url(
+                config.base_url,
+                allow_private_hosts=config.allow_private_hosts,
+            )
         _validate_openai_schema(config.output_schema)
 
     @staticmethod
@@ -279,6 +317,11 @@ class OpenAIAdapter(AiClient):
         path: str,
         payload: dict[str, Any],
     ) -> httpx.Response:
+        if request.provider == "openai_compatible" and not self._api_key_allowed(request):
+            raise RuntimeError(
+                "Refusing to send the AI API key to an unencrypted non-loopback "
+                "OpenAI-compatible endpoint."
+            )
         key = os.environ.get(request.api_key_env)
         if not key:
             raise RuntimeError(
@@ -312,13 +355,21 @@ class OpenAIAdapter(AiClient):
         finally:
             del key, headers
 
+    @staticmethod
+    def _api_key_allowed(request: AiRequest) -> bool:
+        parsed = urlsplit(request.base_url or _OPENAI_BASE_URL)
+        if parsed.scheme == "https":
+            return True
+        host = (parsed.hostname or "").rstrip(".").lower()
+        return request.allow_private_hosts and host in {"localhost", "127.0.0.1", "::1"}
+
     def _raise_for_http_error(self, response: httpx.Response, *, operation: str) -> None:
-        code, _ = _response_error_fields(response)
+        code, error_type = _response_error_fields(response)
         raise _safe_provider_error(
             f"OpenAI {operation} was rejected; check provider configuration and quota.",
             request_sent=True,
             response=response,
-            error_code=code,
+            error_code=code or error_type,
         )
 
     def _outcome_for_http_error(self, response: httpx.Response) -> AiOutcome:
