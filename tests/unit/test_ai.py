@@ -850,6 +850,30 @@ def test_ai_cache_writes_once_per_successful_batch(tmp_path: Path) -> None:
     assert write.call_count == 2
 
 
+@pytest.mark.parametrize("skip_unchanged, expect_sidecar", [(True, True), (False, False)])
+def test_ai_sidecar_is_written_only_for_skip_unchanged(
+    tmp_path: Path, skip_unchanged: bool, expect_sidecar: bool
+) -> None:
+    from drt.state.ai import LocalAiCacheStore
+
+    sync = _sync(**_ai(skip_unchanged=skip_unchanged, key="id", prompt="classify {{ row.id }}"))
+    cache_path = tmp_path / ".drt/state/ai/enrich.json"
+
+    result = run_sync(
+        sync,
+        _Source([{"id": 1}]),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_cache=LocalAiCacheStore(tmp_path),
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"})),
+        allow_ai_execution=True,
+    )
+
+    assert result.success == 1
+    assert cache_path.exists() is expect_sidecar
+
+
 def test_ai_skip_unchanged_cache_write_failure_is_nonfatal_and_uncached(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:

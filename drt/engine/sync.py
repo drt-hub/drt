@@ -3370,7 +3370,7 @@ def _run_sync_body(
                             )
                 total_result.row_errors.extend(destination_row_errors)
 
-                if ai_config is not None and ai_cache is not None:
+                if ai_config is not None and ai_config.skip_unchanged and ai_cache is not None:
                     cache_entries = {
                         identity: entry
                         for index in successful_indices(record_batch, result)
@@ -3558,7 +3558,7 @@ def _run_sync_body(
                     )
         total_result.row_errors.extend(finalize_row_errors)
 
-        if ai_config is not None and ai_cache is not None:
+        if ai_config is not None and ai_config.skip_unchanged and ai_cache is not None:
             cache_entries = {
                 identity: entry
                 for index in successful_indices(staged_records, finalize_result)
