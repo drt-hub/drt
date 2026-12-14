@@ -243,9 +243,7 @@ def _mark_staged_finalize_result(result: SyncResult) -> None:
     if not _staged_finalize_failure_is_delivery_unknown(result):
         return
     result.errors = [
-        message
-        if is_delivery_unknown_message(message)
-        else f"Delivery is unknown: {message}"
+        message if is_delivery_unknown_message(message) else f"Delivery is unknown: {message}"
         for message in result.errors
     ]
 
