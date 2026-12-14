@@ -173,6 +173,10 @@ def get_ai_client(config: AiConfig) -> AiClient:
         from drt.ai.providers.openai import OpenAIAdapter
 
         return OpenAIAdapter()
+    if config.provider == "gemini":
+        from drt.ai.providers.gemini import GeminiAdapter
+
+        return GeminiAdapter()
     if config.provider != "anthropic":  # defensive for callers bypassing Pydantic
         raise ValueError(f"Unsupported AI provider: {config.provider}")
     from drt.ai.providers.anthropic import AnthropicAdapter

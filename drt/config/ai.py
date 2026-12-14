@@ -17,6 +17,45 @@ _PROVIDER_DEFAULT_API_KEY_ENVS = {
 }
 
 
+def _format_keyword_path(schema: Any, path: str = "$") -> str | None:
+    if not isinstance(schema, dict):
+        return None
+    if "format" in schema:
+        return f"{path}.format"
+
+    map_keys = {"$defs", "definitions", "properties", "patternProperties", "dependentSchemas"}
+    list_keys = {"allOf", "anyOf", "oneOf", "prefixItems"}
+    single_keys = {
+        "additionalProperties",
+        "contains",
+        "else",
+        "if",
+        "items",
+        "not",
+        "propertyNames",
+        "then",
+        "unevaluatedItems",
+        "unevaluatedProperties",
+    }
+    for key, child in schema.items():
+        child_path = f"{path}.{key}"
+        if key in map_keys and isinstance(child, dict):
+            for name, subschema in child.items():
+                found = _format_keyword_path(subschema, f"{child_path}.{name}")
+                if found is not None:
+                    return found
+        elif key in list_keys and isinstance(child, list):
+            for index, subschema in enumerate(child):
+                found = _format_keyword_path(subschema, f"{child_path}[{index}]")
+                if found is not None:
+                    return found
+        elif key in single_keys:
+            found = _format_keyword_path(child, child_path)
+            if found is not None:
+                return found
+    return None
+
+
 class AiAuthConfig(BaseModel):
     """Secret reference for an AI provider."""
 
@@ -42,7 +81,7 @@ class AiConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal["anthropic", "openai", "openai_compatible"] = "anthropic"
+    provider: Literal["anthropic", "gemini", "openai", "openai_compatible"] = "anthropic"
     mode: Literal["realtime"] = "realtime"
     model: str = Field(min_length=1)
     base_url: str | None = None
@@ -108,11 +147,16 @@ class AiConfig(BaseModel):
             raise ValueError("sync.ai.output_schema must be a valid JSON Schema.") from None
         if value.get("type") != "object":
             raise ValueError("sync.ai.output_schema must describe a JSON object.")
+        format_path = _format_keyword_path(value)
+        if format_path is not None:
+            raise ValueError(
+                f"sync.ai.output_schema does not support 'format' constraints; found {format_path}."
+            )
         return value
 
     @model_validator(mode="after")
     def _validate_provider_config(self) -> AiConfig:
-        if self.provider == "anthropic":
+        if self.provider in {"anthropic", "gemini"}:
             if (
                 self.base_url is not None
                 or self.allow_private_hosts
@@ -147,6 +191,20 @@ class AiConfig(BaseModel):
                 allow_private_hosts=self.allow_private_hosts,
             )
         _validate_openai_schema(self.output_schema)
+        return self
+
+    @model_validator(mode="after")
+    def _provider_default_auth(self) -> AiConfig:
+        """Apply provider defaults and keep compatible credentials explicit."""
+        if self.provider == "openai_compatible" and not self.auth.model_fields_set:
+            raise ValueError("sync.ai.auth.api_key_env is required for provider openai_compatible.")
+        default_api_key_env = {
+            "anthropic": "ANTHROPIC_API_KEY",
+            "gemini": "GEMINI_API_KEY",
+            "openai": "OPENAI_API_KEY",
+        }.get(self.provider)
+        if default_api_key_env is not None and not self.auth.model_fields_set:
+            self.auth = self.auth.model_copy(update={"api_key_env": default_api_key_env})
         return self
 
 

@@ -66,6 +66,16 @@ class SqlHookExecutionError(RuntimeError):
             detail = (
                 "hook_timed_out; statement termination was not confirmed; it may still be running"
             )
+        elif self.outcome.error_code == "hook_refresh_concurrently_not_allowed":
+            detail = (
+                "REFRESH MATERIALIZED VIEW CONCURRENTLY is not supported in hooks because "
+                "hooks run inside a transaction block"
+            )
+        elif self.outcome.error_code == "hook_leading_comment_not_allowed":
+            detail = (
+                "PostgreSQL hook statements must not start with a SQL comment; "
+                "put the statement keyword first"
+            )
         else:
             detail = self.outcome.error_code or self.outcome.status
         super().__init__(

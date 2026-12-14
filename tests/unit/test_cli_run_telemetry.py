@@ -11,6 +11,7 @@ import pytest
 from drt import telemetry
 from drt.cli.main import _run_one, _RunContext
 from drt.destinations.base import SyncResult
+from drt.sources.base import HookStatementOutcome, SqlHookExecutionError
 
 
 @pytest.fixture(autouse=True)
@@ -244,6 +245,54 @@ def test_run_one_entry_includes_watermark_metadata(
     _name, entry, _err = _run_one(_fake_sync(), _ctx(), _fake_profile())
     assert entry["watermark_source"] == "default_value"
     assert entry["cursor_value_used"] == "2026-01-01"
+
+
+def test_run_one_entry_includes_hook_outcomes(
+    monkeypatch: pytest.MonkeyPatch,
+    captured_calls: list[dict[str, Any]],
+) -> None:
+    _wire_run_sync(
+        monkeypatch,
+        lambda *_a, **_k: SyncResult(
+            rows_extracted=1,
+            success=1,
+            hook_outcomes=[{"phase": "post_load", "index": 1, "status": "success"}],
+        ),
+    )
+
+    _name, entry, _err = _run_one(_fake_sync(), _ctx(), _fake_profile())
+
+    assert entry["hook_outcomes"] == [{"phase": "post_load", "index": 1, "status": "success"}]
+
+
+def test_run_one_failed_hook_entry_preserves_partial_metadata(
+    monkeypatch: pytest.MonkeyPatch,
+    captured_calls: list[dict[str, Any]],
+) -> None:
+    error = SqlHookExecutionError(
+        HookStatementOutcome("post_load", 1, "failed", 0.01, "hook_timed_out")
+    )
+    error._drt_hook_failure = {  # type: ignore[attr-defined]
+        "status": "partial",
+        "rows_extracted": 2,
+        "rows_synced": 1,
+        "rows_failed": 1,
+        "rows_skipped": 0,
+        "hook_outcomes": [{"phase": "post_load", "index": 1, "status": "failed"}],
+    }
+
+    def fail(*_args: Any, **_kwargs: Any) -> SyncResult:
+        raise error
+
+    _wire_run_sync(monkeypatch, fail)
+    _name, entry, had_error = _run_one(_fake_sync(), _ctx(), _fake_profile())
+
+    assert had_error is True
+    assert entry["status"] == "partial"
+    assert entry["rows_synced"] == 1
+    assert entry["hook_outcomes"] == [{"phase": "post_load", "index": 1, "status": "failed"}]
+    assert captured_calls[0]["status"] == "partial"
+    assert captured_calls[0]["rows_synced"] == 1
 
 
 def test_run_one_entry_includes_correlation_ids_on_success(

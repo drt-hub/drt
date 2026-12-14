@@ -14,7 +14,14 @@ dlt (load into DWH) → dbt (transform) → drt (activate out of DWH)
 - **Tagline:** "Reverse ETL as code — no UI, no lock-in, no per-row bill."
 - **Install:** `pip install drt-core` or `uv add drt-core`
 - **Package name:** `drt-core` (PyPI) — CLI command is `drt`
-- **Current version:** v1.4.1
+- **Current version:** v1.5
+
+## What shipped in v1.5
+
+- `sync.ai` supports Anthropic realtime enrichment on `drt run`; `drt run --dry-run` renders prompts and estimates input tokens without generating model output, with `max_rows` and `max_input_tokens` guards.
+- `sync.hooks.pre_extract` runs ordered SQL before extraction on the normal `drt run` path for supported SQL sources.
+- DuckDB supports a local, pre-created destination table with keyed `merge`.
+- SQL Server supports a keyed destination `merge` using env-var credentials and a matching PRIMARY KEY or UNIQUE constraint.
 
 ## What drt is NOT
 
@@ -108,6 +115,8 @@ default:
 | Google Sheets | `google_sheets` | Overwrite or append. Requires `drt-core[sheets]` |
 | PostgreSQL (upsert) | `postgres` | INSERT ... ON CONFLICT DO UPDATE. Requires `drt-core[postgres]` |
 | MySQL (upsert) | `mysql` | INSERT ... ON DUPLICATE KEY UPDATE. Requires `drt-core[mysql]` |
+| SQL Server (upsert) | `sqlserver` | Transaction-scoped keyed merge. Requires `drt-core[sqlserver]` and a PRIMARY KEY or UNIQUE constraint on `upsert_key` |
+| DuckDB (local) | `duckdb` | Local pre-created table with `insert` or keyed `merge`. Requires `drt-core[duckdb]` |
 | ClickHouse | `clickhouse` | HTTP client via clickhouse-connect. Requires `drt-core[clickhouse]` |
 | Parquet file | `parquet` | Local Parquet files. Requires `drt-core[parquet]` |
 | CSV/JSON/JSONL file | `file` | Local files, no extra dependencies |

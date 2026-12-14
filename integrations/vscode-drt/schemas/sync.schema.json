@@ -27,7 +27,7 @@
       "description": "Secret reference for an AI provider.",
       "properties": {
         "api_key_env": {
-          "default": "OPENAI_API_KEY",
+          "default": "ANTHROPIC_API_KEY",
           "minLength": 1,
           "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
           "title": "Api Key Env",
@@ -58,6 +58,7 @@
           "default": "anthropic",
           "enum": [
             "anthropic",
+            "gemini",
             "openai",
             "openai_compatible"
           ],
@@ -2292,6 +2293,7 @@
       "description": "One ordered SQL statement in a hook phase.",
       "properties": {
         "sql": {
+          "maxLength": 65536,
           "minLength": 1,
           "pattern": "\\S",
           "title": "Sql",

@@ -135,6 +135,13 @@ See [examples/](examples/) for the full collection (Discord, Google
 Sheets, GitHub Actions, MySQL, ClickHouse, BigQuery, …) and
 [docs/connectors/](docs/connectors/) for per-connector reference.
 
+### What's new in v1.5
+
+- `sync.ai` can preview rendered prompts, eligible-row counts, and input-token estimates with `drt run --dry-run`; a real run uses the user's Anthropic API key.
+- `sync.hooks.pre_extract` can refresh a supported source before extraction on the normal `drt run` path.
+- DuckDB is available as a local keyed-merge destination.
+- SQL Server is available as a keyed-merge destination with env-var credentials.
+
 ### Customizing your sync
 
 For a guided wizard that walks you through profile + project setup:
@@ -410,7 +417,7 @@ Copy the files from `.claude/commands/` into your drt project's `.claude/command
 | Google Sheets           | ✅ v0.4   | `pip install drt-core[sheets]`     | Service Account Keyfile           |
 | PostgreSQL (upsert)     | ✅ v0.4   | `pip install drt-core[postgres]`   | Password (env var)                |
 | MySQL (upsert)          | ✅ v0.4   | `pip install drt-core[mysql]`      | Password (env var)                |
-| [SQL Server (upsert)](docs/connectors/sqlserver.md) | ✅ next | `pip install drt-core[sqlserver]` | SQL username + password (env var) |
+| [SQL Server (upsert)](docs/connectors/sqlserver.md) | ✅ v1.5 | `pip install drt-core[sqlserver]` | SQL username + password (env var) |
 | ClickHouse              | ✅ v0.5   | `pip install drt-core[clickhouse]` | Password (env var)                |
 | Parquet file            | ✅ v0.5   | `pip install drt-core[parquet]`    | File path                         |
 | Amazon S3               | ✅ v0.7.9 | `pip install drt-core[s3]`         | AWS credential chain / env vars   |
@@ -434,7 +441,7 @@ Copy the files from `.claude/commands/` into your drt project's `.claude/command
 | Snowflake               | ✅ v0.7   | `pip install drt-core[snowflake]`  | Password (env var)                |
 | Databricks Delta Lake   | ✅ v0.7.9 | `pip install drt-core[databricks]` | Personal Access Token (env var)   |
 | BigQuery                | ✅ v0.8   | `pip install drt-core[bigquery]`   | ADC / Service Account keyfile     |
-| DuckDB (local destination) | ✅ next | `pip install drt-core[duckdb]` | Local file path; pre-created table |
+| DuckDB (local destination) | ✅ v1.5 | `pip install drt-core[duckdb]` | Local file path; pre-created table |
 
 </details>
 
