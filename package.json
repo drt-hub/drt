@@ -5,8 +5,8 @@
     "test:visual": "playwright test"
   },
   "devDependencies": {
-    "@fontsource-variable/roboto": "5.3.0",
-    "@fontsource-variable/roboto-mono": "5.3.0",
-    "@playwright/test": "1.65.1"
+    "@fontsource-variable/roboto": "5.3.1",
+    "@fontsource-variable/roboto-mono": "5.3.1",
+    "@playwright/test": "1.65.2"
   }
 }
