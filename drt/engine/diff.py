@@ -16,12 +16,15 @@ Out of scope (tracked separately):
 
 from __future__ import annotations
 
+import datetime as dt
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
 from drt.config.models import (
     ClickHouseDestinationConfig,
     DestinationConfig,
+    DuckDBDestinationConfig,
     PostgresDestinationConfig,
     SQLServerDestinationConfig,
     SyncOptions,
@@ -34,6 +37,7 @@ from drt.destinations.query import (
     fetch_tracked_state,
     get_table_name,
     is_queryable,
+    validate_read_back_keys,
 )
 
 
@@ -57,6 +61,14 @@ class _ResetToDestinationDefault:
 
 
 RESET_TO_DESTINATION_DEFAULT = _ResetToDestinationDefault()
+
+
+def _values_equal(left: Any, right: Any) -> bool:
+    """Compare values as DuckDB does for ordinary scalar diff fields."""
+    if isinstance(left, float) and isinstance(right, float):
+        if math.isnan(left) and math.isnan(right):
+            return True
+    return bool(left == right)
 
 
 @dataclass
@@ -140,6 +152,9 @@ class DiffResult:
     # Values a ``write_policy: fill_empty`` run keeps because the destination already holds
     # one (#1238): counted, never written, and left out of ``updated``.
     kept_values: int = 0
+    # Resolved catalog spelling for case-insensitive DuckDB keys. Plan entry
+    # keys must use the same spelling as the destination read-back.
+    resolved_key_columns: list[str] | None = None
 
     @staticmethod
     def changed_fields(
@@ -158,7 +173,11 @@ class DiffResult:
         whole row and an omitted target column resets to its destination
         default.
         """
-        changed = {col: (old.get(col), new[col]) for col in new if old.get(col) != new[col]}
+        changed = {
+            col: (old.get(col), new[col])
+            for col in new
+            if not _values_equal(old.get(col), new[col])
+        }
         if include_removed:
             for col in old:
                 if col not in new:
@@ -184,6 +203,192 @@ def _writes_full_row(config: DestinationConfig, sync_options: SyncOptions) -> bo
     """
     del config
     return sync_options.mode == "replace"
+
+
+def _resolve_key_columns(
+    row: dict[str, Any], key_columns: list[str], *, case_insensitive: bool
+) -> list[str]:
+    """Resolve a row's key names once and reject case-folding collisions."""
+    if not case_insensitive:
+        return key_columns
+    resolved: list[str] = []
+    for key in key_columns:
+        matches = [name for name in row if name.lower() == key.lower()]
+        if len(matches) > 1:
+            raise ValueError(
+                f"destination.upsert_key column {key!r} is ambiguous after "
+                "case-insensitive matching in row columns "
+                f"{matches!r}; use one casing only."
+            )
+        resolved.append(matches[0] if matches else key)
+    return resolved
+
+
+def _normalize_key_names(
+    records: list[dict[str, Any]],
+    source_key_columns: list[list[str]],
+    destination_key_columns: list[str],
+) -> list[dict[str, Any]]:
+    """Use destination key spelling in records emitted by the diff."""
+    normalized: list[dict[str, Any]] = []
+    for record, source_columns in zip(records, source_key_columns):
+        if source_columns == destination_key_columns:
+            normalized.append(record)
+            continue
+        row = dict(record)
+        for source_column, destination_column in zip(source_columns, destination_key_columns):
+            if source_column != destination_column and source_column in row:
+                row[destination_column] = row.pop(source_column)
+        normalized.append(row)
+    return normalized
+
+
+def _dedupe_case_insensitive(columns: list[str]) -> list[str]:
+    """Keep one projection column for each case-insensitive identifier."""
+    seen: set[str] = set()
+    deduped: list[str] = []
+    for column in columns:
+        normalized = column.lower()
+        if normalized not in seen:
+            seen.add(normalized)
+            deduped.append(column)
+    return deduped
+
+
+def _align_case_insensitive(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
+    """Align destination field names with source names for comparison."""
+    aligned: dict[str, Any] = {}
+    used: set[str] = set()
+    for column in new:
+        matches = [name for name in old if name.lower() == column.lower()]
+        if len(matches) > 1:
+            raise ValueError(
+                f"destination columns are ambiguous after case-insensitive matching: {matches}"
+            )
+        if matches:
+            aligned[column] = old[matches[0]]
+            used.add(matches[0])
+    aligned.update({column: value for column, value in old.items() if column not in used})
+    return aligned
+
+
+def _changed_fields_for_config(
+    config: DestinationConfig,
+    old: dict[str, Any],
+    new: dict[str, Any],
+    *,
+    column_types: dict[str, str] | None = None,
+    include_removed: bool = False,
+) -> dict[str, tuple[Any, Any]]:
+    """Compare rows using the destination's exact Python representation."""
+    if isinstance(config, DuckDBDestinationConfig):
+        old = _align_case_insensitive(old, new)
+        column_types = {name.lower(): type_name for name, type_name in (column_types or {}).items()}
+        old = {
+            column: _duckdb_compare_value(value, column_types[column.lower()])
+            if column.lower() in column_types
+            else value
+            for column, value in old.items()
+        }
+        new = {
+            column: _duckdb_compare_value(value, column_types[column.lower()])
+            if column.lower() in column_types
+            else value
+            for column, value in new.items()
+        }
+    return DiffResult.changed_fields(old, new, include_removed=include_removed)
+
+
+def _duckdb_diff_kind(column_type: str) -> str | None:
+    """Return the exact-comparison family for a DuckDB type, if supported."""
+    normalized = " ".join(column_type.upper().split())
+    base = normalized.split("(", 1)[0].strip()
+    if base in {
+        "TINYINT",
+        "SMALLINT",
+        "INTEGER",
+        "BIGINT",
+        "HUGEINT",
+        "UTINYINT",
+        "USMALLINT",
+        "UINTEGER",
+        "UBIGINT",
+    }:
+        return "integer"
+    if base in {"VARCHAR", "CHAR", "BPCHAR", "TEXT", "STRING"}:
+        return "varchar"
+    if base == "BOOLEAN":
+        return "boolean"
+    if base == "DATE":
+        return "date"
+    if base == "TIMESTAMP":
+        return "timestamp"
+    return None
+
+
+_DUCKDB_EXACT_DIFF_MESSAGE = (
+    "DuckDB diff is unavailable for this column: exact round-trip comparison supports "
+    "integer, VARCHAR, BOOLEAN, DATE, and naive TIMESTAMP values; "
+    "type coercion is not attempted"
+)
+
+
+def _duckdb_type_for(column_types: dict[str, str], column: str) -> str | None:
+    """Find a catalog type without changing the destination's column spelling."""
+    return next(
+        (type_name for name, type_name in column_types.items() if name.lower() == column.lower()),
+        None,
+    )
+
+
+def _duckdb_compare_value(value: Any, column_type: str) -> Any:
+    """Use only stable read-back representations; never emulate a DuckDB cast."""
+    return value
+
+
+def _duckdb_source_value_error(
+    records: list[dict[str, Any]], column_types: dict[str, str]
+) -> str | None:
+    """Reject source values that DuckDB would cast instead of round-tripping."""
+    for record in records:
+        for column, value in record.items():
+            if value is None:
+                continue
+            column_type = _duckdb_type_for(column_types, column)
+            if column_type is None:
+                return f"{_DUCKDB_EXACT_DIFF_MESSAGE}; column {column!r} has unknown type"
+            kind = _duckdb_diff_kind(column_type)
+            exact_by_kind = {
+                "integer": type(value) is int,
+                "varchar": isinstance(value, str),
+                "boolean": type(value) is bool,
+                "date": type(value) is dt.date,
+                "timestamp": isinstance(value, dt.datetime) and value.tzinfo is None,
+            }
+            exact = exact_by_kind.get(kind, False) if kind is not None else False
+            if not exact:
+                return (
+                    f"{_DUCKDB_EXACT_DIFF_MESSAGE}; source column {column!r} has value type "
+                    f"{type(value).__name__}, which is not an exact {column_type} round-trip"
+                )
+    return None
+
+
+def _duckdb_unsupported_type_error(column_types: dict[str, str]) -> str | None:
+    """Return a clear unavailable reason for the first non-exact target type."""
+    for column, column_type in column_types.items():
+        if _duckdb_diff_kind(column_type) is None:
+            return f"{_DUCKDB_EXACT_DIFF_MESSAGE}; column {column!r} has type {column_type}"
+    return None
+
+
+def _duckdb_key(
+    record: dict[str, Any], key_columns: list[str], column_types: dict[str, str]
+) -> tuple[Any, ...]:
+    return tuple(
+        _duckdb_compare_value(record.get(column), _duckdb_type_for(column_types, column) or "")
+        for column in key_columns
+    )
 
 
 def _full_scan_relation(config: DestinationConfig, table: str) -> str:
@@ -401,8 +606,26 @@ def _append_only_diff(
     writes additionally need their independent DELETE preview, but that key
     read must not turn the appended source rows into matches.
     """
+    from drt.connectors import get_destination
+
+    case_insensitive = bool(getattr(get_destination(config), "identifiers_case_insensitive", False))
+    source_key_columns = (
+        [
+            _resolve_key_columns(record, upsert_key, case_insensitive=case_insensitive)
+            for record in records
+        ]
+        if upsert_key
+        else []
+    )
+    resolved_key_columns = list(upsert_key) if upsert_key else None
+    if upsert_key:
+        records = _normalize_key_names(records, source_key_columns, upsert_key)
+        source_key_columns = [list(upsert_key) for _ in records]
     source_keys = (
-        {tuple(record.get(column) for column in upsert_key) for record in records}
+        {
+            tuple(record.get(column) for column in key_columns)
+            for record, key_columns in zip(records, source_key_columns)
+        }
         if upsert_key
         else set()
     )
@@ -449,6 +672,7 @@ def _append_only_diff(
         delete_reason=delete_reason if deleted else None,
         delete_preview_unavailable_reason=delete_preview_unavailable_reason,
         delete_baseline=delete_baseline,
+        resolved_key_columns=resolved_key_columns,
     )
 
 
@@ -542,6 +766,28 @@ def compute_diff(
     from drt.connectors import get_destination
 
     case_insensitive = bool(getattr(get_destination(config), "identifiers_case_insensitive", False))
+    resolved_key_columns: list[str] | None = None
+    try:
+        upsert_key = validate_read_back_keys(config, upsert_key)
+        resolved_key_columns = list(upsert_key)
+    except ValueError as error:
+        if isinstance(
+            config, DuckDBDestinationConfig
+        ) and "VARCHAR key columns are not supported by diff or plan" in str(error):
+            return DiffResult(
+                total_source_rows=len(records),
+                supported=False,
+                fallback_reason=str(error),
+            )
+        raise
+    except Exception:
+        # The actual read below preserves the existing unsupported-diff
+        # fallback for unavailable databases/tables.
+        pass
+    source_key_columns = [
+        _resolve_key_columns(record, upsert_key, case_insensitive=case_insensitive)
+        for record in records
+    ]
     unseen = sync_options.unseen_write_policy_overrides(
         {c for r in records for c in r}, case_insensitive=case_insensitive
     )
@@ -559,6 +805,15 @@ def compute_diff(
             ),
         )
 
+    records = _normalize_key_names(records, source_key_columns, upsert_key)
+    source_key_columns = [list(upsert_key) for _ in records]
+
+    if isinstance(config, DuckDBDestinationConfig):
+        for record in records:
+            for column in upsert_key:
+                if column not in record or record[column] is None:
+                    raise ValueError(f"DuckDB upsert key column {column!r} is NULL or missing.")
+
     table = get_table_name(config)
 
     # Pre-compute the source key set. In non-replace modes this lets us fetch
@@ -567,8 +822,8 @@ def compute_diff(
     # whole table (deleted = dest rows whose key is NOT in the source), which a
     # keyed fetch can never see — so that path keeps the full ``SELECT *`` scan.
     source_keys: set[tuple[Any, ...]] = set()
-    for record in records:
-        source_keys.add(tuple(record.get(c) for c in upsert_key))
+    for record, key_columns in zip(records, source_key_columns):
+        source_keys.add(tuple(record.get(column) for column in key_columns))
 
     # keyed fetch is sound only when ``deleted`` is not the source-key
     # complement (mode != "replace") and there are records to key on (we read
@@ -595,7 +850,11 @@ def compute_diff(
             # record's keys for partial updates, avoiding the rejected
             # union-based *comparison* that would report omitted fields as
             # ``value → None``.
-            columns = readable_field_hint
+            columns = (
+                _dedupe_case_insensitive(readable_field_hint)
+                if case_insensitive
+                else readable_field_hint
+            )
             try:
                 dest_rows = fetch_rows_by_keys(
                     config,
@@ -614,6 +873,18 @@ def compute_diff(
             select_query = f"SELECT * FROM {relation}"  # noqa: S608 — trusted config
             dest_rows = fetch_rows(config, select_query, columns=[], field_hint=field_hint)
     except Exception as e:
+        if isinstance(config, DuckDBDestinationConfig):
+            # DuckDB documents that TIMESTAMPTZ fetches need the optional pytz
+            # module; keep this failure content-free and never turn it into
+            # the false claim that the destination has no changes.
+            return DiffResult(
+                total_source_rows=len(records),
+                total_destination_rows=None,
+                supported=False,
+                fallback_reason=(
+                    f"could not read the DuckDB destination for the diff: {type(e).__name__}"
+                ),
+            )
         return DiffResult(
             sample=list(records[:limit]),
             total_source_rows=len(records),
@@ -626,10 +897,44 @@ def compute_diff(
             fallback_reason=f"Could not query destination ({type(e).__name__})",
         )
 
+    column_types = dict(getattr(dest_rows, "column_types", {}))
+    if isinstance(config, DuckDBDestinationConfig):
+        unsupported_type = _duckdb_unsupported_type_error(column_types)
+        if unsupported_type:
+            return DiffResult(
+                total_source_rows=len(records),
+                total_destination_rows=len(dest_rows),
+                supported=False,
+                fallback_reason=unsupported_type,
+            )
+        source_type_error = _duckdb_source_value_error(records, column_types)
+        if source_type_error:
+            return DiffResult(
+                total_source_rows=len(records),
+                total_destination_rows=len(dest_rows),
+                supported=False,
+                fallback_reason=source_type_error,
+            )
+        source_keys = {
+            _duckdb_key(record, key_columns, column_types)
+            for record, key_columns in zip(records, source_key_columns)
+        }
+
     # Build dest lookup keyed on upsert_key tuple
     dest_by_key: dict[tuple[Any, ...], dict[str, Any]] = {}
+    dest_key_values: list[tuple[Any, ...]] = []
     for row in dest_rows:
-        key = tuple(row.get(c) for c in upsert_key)
+        key_columns = _resolve_key_columns(row, upsert_key, case_insensitive=case_insensitive)
+        if isinstance(config, DuckDBDestinationConfig):
+            for column in key_columns:
+                if column not in row or row[column] is None:
+                    raise ValueError(f"DuckDB upsert key column {column!r} is NULL or missing.")
+        key = (
+            _duckdb_key(row, key_columns, column_types)
+            if isinstance(config, DuckDBDestinationConfig)
+            else tuple(row.get(column) for column in key_columns)
+        )
+        dest_key_values.append(key)
         dest_by_key[key] = row
 
     added: list[dict[str, Any]] = []
@@ -642,15 +947,25 @@ def compute_diff(
     # first row fills an empty column and the next row finds it taken. Track the destination
     # as the writes would leave it so the diff (and the plan hashes) match the real run.
     track_writes = sync_options.uses_fill_empty and not writes_full_row
-    for record in records:
-        key = tuple(record.get(c) for c in upsert_key)
+    for record, key_columns in zip(records, source_key_columns):
+        key = (
+            _duckdb_key(record, key_columns, column_types)
+            if isinstance(config, DuckDBDestinationConfig)
+            else tuple(record.get(column) for column in key_columns)
+        )
         existing = dest_by_key.get(key)
         if existing is None:
             added.append(record)
             if track_writes:
                 dest_by_key[key] = record  # a later duplicate sees the inserted row
             continue
-        changed = DiffResult.changed_fields(existing, record, include_removed=writes_full_row)
+        changed = _changed_fields_for_config(
+            config,
+            existing,
+            record,
+            column_types=column_types,
+            include_removed=writes_full_row,
+        )
         if not changed:
             continue  # row matches destination exactly — no entry
         if writes_full_row:
@@ -668,7 +983,12 @@ def compute_diff(
         if kept:
             kept_values += len(kept)
             record = {**record, **{column: existing.get(column) for column in kept}}
-            if not DiffResult.changed_fields(existing, record):
+            if not _changed_fields_for_config(
+                config,
+                existing,
+                record,
+                column_types=column_types,
+            ):
                 continue  # every difference was a kept value: nothing is written
         updated.append((existing, record))
         if track_writes:
@@ -694,9 +1014,7 @@ def compute_diff(
         # Physical rows, not distinct keys: replace removes every destination row
         # whose key the source lacks, including duplicates of one key, and a
         # delete guard must not undercount a table without a unique key.
-        deleted = [
-            row for row in dest_rows if tuple(row.get(c) for c in upsert_key) not in source_keys
-        ]
+        deleted = [row for row, key in zip(dest_rows, dest_key_values) if key not in source_keys]
         delete_reason = "replace"
         delete_baseline = len(dest_rows)
     # ``and records`` on both mirror legs: ``_finalize_mirror`` returns early
@@ -752,4 +1070,5 @@ def compute_diff(
         writes_full_row=writes_full_row,
         delete_baseline=delete_baseline,
         kept_values=kept_values,
+        resolved_key_columns=resolved_key_columns,
     )

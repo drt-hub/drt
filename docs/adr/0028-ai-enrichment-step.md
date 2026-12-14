@@ -1,6 +1,6 @@
 # ADR 0028 — AI enrichment step (`ai:` block)
 
-- **Status:** Proposed (amendment of 2026-12-10 below: experimental `claude_code` provider, also proposed)
+- **Status:** Accepted 2026-12-14 (owner approved). The 2026-12-10 amendment (experimental `claude_code` provider) stays proposed until its implementation lands; the second amendment (OpenAI, OpenAI-compatible, Gemini) is accepted.
 - **Issue:** [#1406](https://github.com/drt-hub/drt/issues/1406)
 - **Relates to:** [ADR 0007](0007-protocol-stability-policy.md) (frozen
   Protocols), [ADR 0023](0023-non-idempotent-create-retries.md) (retry safety),
@@ -313,7 +313,7 @@ model ID and schema behavior it actually verifies.
 
 ## SECOND AMENDMENT (2026-12-12) — major providers next
 
-- **Status:** Proposed amendment (the maintainer accepts it by merging); it does not
+- **Status:** Accepted 2026-12-12 (merged as #1432); it does not
   rewrite the Phase 1 or `claude_code` amendments above.
 - **Decision:** implement providers in this order: **(1) OpenAI API, (2)
   OpenAI-compatible HTTPS endpoints, (3) Google Gemini API**. PR 1 and PR 2a
