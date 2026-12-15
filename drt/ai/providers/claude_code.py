@@ -66,9 +66,7 @@ _PASSTHROUGH_ENV_NAMES = frozenset(
     }
 )
 _NEVER_FORWARD_ENV_NAMES = frozenset({"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"})
-_RELOGIN_MESSAGE = re.compile(
-    r"another Claude Code process is refreshing the login", re.IGNORECASE
-)
+_RELOGIN_MESSAGE = re.compile(r"another Claude Code process is refreshing the login", re.IGNORECASE)
 logger = logging.getLogger(__name__)
 
 

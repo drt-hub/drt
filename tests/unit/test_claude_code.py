@@ -727,9 +727,7 @@ def test_claude_code_config_validators_cover_provider_boundaries(
         _config(str(tmp_path / "claude"), env_passthrough=["UNRELATED_SETTING"])
     with pytest.raises(ValueError, match="must not contain duplicate"):
         _config(str(tmp_path / "claude"), env_passthrough=["DUPLICATE", "DUPLICATE"])
-    oauth_config = _config(
-        str(tmp_path / "claude"), env_passthrough=["CLAUDE_CODE_OAUTH_TOKEN"]
-    )
+    oauth_config = _config(str(tmp_path / "claude"), env_passthrough=["CLAUDE_CODE_OAUTH_TOKEN"])
     assert oauth_config.concurrency == 1
     with pytest.raises(ValueError, match="at most 4"):
         _config(str(tmp_path / "claude"), concurrency=5)
