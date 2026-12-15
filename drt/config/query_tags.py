@@ -67,8 +67,7 @@ def render_comment_header(tags: dict[str, str]) -> str:
     into live SQL, not an injection defense against an adversarial value.
     """
     parts = " ".join(
-        f"{_COMMENT_UNSAFE.sub('', k)}={_COMMENT_UNSAFE.sub('', v)}"
-        for k, v in tags.items()
+        f"{_COMMENT_UNSAFE.sub('', k)}={_COMMENT_UNSAFE.sub('', v)}" for k, v in tags.items()
     )
     return f"/* drt {parts} */"
 

@@ -123,8 +123,8 @@ class TestClickHouseDestinationHooks:
             {"bad*/key": "safe"},
             {"bad\nkey": "safe"},
             {"bad;key": "safe"},
-            {"bad\"key": "safe"},
-            {"safe": "bad*/value\n;\""},
+            {'bad"key': "safe"},
+            {"safe": 'bad*/value\n;"'},
         ],
     )
     @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
