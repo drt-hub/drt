@@ -314,7 +314,26 @@ class OpenAIAdapter(AiClient):
 
     @staticmethod
     def _base_url(config: AiConfig) -> str:
-        return config.base_url or _OPENAI_BASE_URL
+        if config.provider == "openai_compatible":
+            if not config.base_url:
+                raise ValueError("sync.ai.base_url is required for provider openai_compatible.")
+            return config.base_url
+        return _OPENAI_BASE_URL
+
+    @staticmethod
+    def _request_base_url(request: AiRequest) -> str:
+        if request.provider == "openai":
+            if request.base_url not in {None, _OPENAI_BASE_URL}:
+                raise ValueError(
+                    "OpenAI provider requests must use the official OpenAI endpoint; "
+                    "use openai_compatible for a custom endpoint."
+                )
+            return _OPENAI_BASE_URL
+        if request.provider == "openai_compatible":
+            if not request.base_url:
+                raise ValueError("sync.ai.base_url is required for provider openai_compatible.")
+            return request.base_url
+        raise ValueError(f"OpenAI adapter cannot serve provider {request.provider!r}.")
 
     def _post(
         self,
@@ -322,17 +341,15 @@ class OpenAIAdapter(AiClient):
         path: str,
         payload: dict[str, Any],
     ) -> httpx.Response:
-        if request.provider == "openai" and request.base_url not in {None, _OPENAI_BASE_URL}:
-            raise ValueError(
-                "OpenAI provider requests must use the official OpenAI endpoint; "
-                "use openai_compatible for a custom endpoint."
-            )
+        base_url = self._request_base_url(request)
         if request.provider == "openai_compatible" and request.api_key_env == "OPENAI_API_KEY":
             raise ValueError(
                 "OpenAI-compatible provider requests must use an explicit auth environment "
                 "variable other than OPENAI_API_KEY."
             )
-        if request.provider == "openai_compatible" and not self._api_key_allowed(request):
+        if request.provider == "openai_compatible" and not self._api_key_allowed(
+            request, base_url
+        ):
             raise RuntimeError(
                 "Refusing to send the AI API key to an unencrypted non-loopback "
                 "OpenAI-compatible endpoint."
@@ -343,7 +360,7 @@ class OpenAIAdapter(AiClient):
                 f"AI provider '{request.provider}' could not find the API key in "
                 f"{request.api_key_env}; set that environment variable."
             )
-        url = _join_endpoint(request.base_url or _OPENAI_BASE_URL, path)
+        url = _join_endpoint(base_url, path)
         headers = {"Authorization": f"Bearer {key}", "Content-Type": "application/json"}
         try:
             if self.client is not None:
@@ -371,8 +388,8 @@ class OpenAIAdapter(AiClient):
             del key, headers
 
     @staticmethod
-    def _api_key_allowed(request: AiRequest) -> bool:
-        parsed = urlsplit(request.base_url or _OPENAI_BASE_URL)
+    def _api_key_allowed(request: AiRequest, base_url: str) -> bool:
+        parsed = urlsplit(base_url)
         if parsed.scheme == "https":
             return True
         host = (parsed.hostname or "").rstrip(".").lower()

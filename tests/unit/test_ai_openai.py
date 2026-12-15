@@ -84,6 +84,7 @@ def test_openai_request_shape_and_success_without_key_in_url(
     assert outcome.output == {"label": "ok"}
     assert outcome.usage is not None
     assert outcome.usage.input_tokens == 11
+    assert seen[0].url.host == "api.openai.com"
     assert seen[0].url.path == "/v1/chat/completions"
     assert "test-secret-key" not in str(seen[0].url)
     assert seen[0].headers["authorization"] == "Bearer test-secret-key"
@@ -487,6 +488,50 @@ def test_openai_compatible_requires_verified_profile_and_fails_closed_on_count(
     request = adapter.render_request(_config("openai_compatible"), "prompt")
     with pytest.raises(RuntimeError, match="verified exact token counter"):
         adapter.estimate_tokens(request)
+
+
+def test_openai_compatible_runtime_request_requires_base_url_before_transport(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "compatible-secret")
+    requests = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal requests
+        requests += 1
+        return httpx.Response(200, json=_completion(), request=request)
+
+    request = AiRequest(
+        "gpt-test",
+        "prompt",
+        _schema(label={"type": "string"}),
+        api_key_env="OPENAI_COMPATIBLE_API_KEY",
+        provider="openai_compatible",
+    )
+    with pytest.raises(ValueError, match="base_url is required"):
+        OpenAIAdapter(client=_client(handler)).generate(request)
+    assert requests == 0
+
+
+def test_openai_runtime_request_without_base_url_uses_official_endpoint(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-secret")
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(200, json=_completion(), request=request)
+
+    request = AiRequest(
+        "gpt-test",
+        "prompt",
+        _schema(label={"type": "string"}),
+        api_key_env="OPENAI_API_KEY",
+        provider="openai",
+    )
+    assert OpenAIAdapter(client=_client(handler)).generate(request).kind == "success"
+    assert seen[0].url == "https://api.openai.com/v1/chat/completions"
 
 
 def test_openai_config_rejects_missing_compatible_endpoint_and_bad_urls() -> None:
