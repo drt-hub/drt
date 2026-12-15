@@ -9,6 +9,7 @@ import threading
 import time
 import tracemalloc
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -738,6 +739,31 @@ def test_ai_skip_unchanged_misses_when_model_input_changes(tmp_path: Path, chang
         allow_ai_execution=True,
     )
     assert second_client.generated == 1
+
+
+def test_ai_skip_unchanged_fingerprint_binds_provider_endpoint_and_key_name() -> None:
+    from drt.engine.sync import _ai_request_fingerprint
+
+    config = _sync(**_ai(skip_unchanged=True, key="id")).sync.ai
+    assert config is not None
+    base = AiRequest(
+        "model",
+        "prompt",
+        config.output_schema,
+        api_key_env="PROVIDER_KEY_A",
+        base_url="https://llm-a.example/v1",
+        provider="openai_compatible",
+    )
+
+    assert _ai_request_fingerprint(config, base) != _ai_request_fingerprint(
+        config, replace(base, provider="openai")
+    )
+    assert _ai_request_fingerprint(config, base) != _ai_request_fingerprint(
+        config, replace(base, base_url="https://llm-b.example/v1")
+    )
+    assert _ai_request_fingerprint(config, base) != _ai_request_fingerprint(
+        config, replace(base, api_key_env="PROVIDER_KEY_B")
+    )
 
 
 def test_ai_skip_unchanged_corrupt_state_is_a_cache_miss(

@@ -687,9 +687,11 @@ def _ai_identity_fields(config: Any, destination: Any) -> list[str] | None:
 def _ai_request_fingerprint(config: Any, request: AiRequest) -> str:
     """Return a canonical fingerprint for all model-output-relevant inputs."""
     payload = {
-        "provider": config.provider,
+        "provider": request.provider,
         "mode": config.mode,
         "model": request.model,
+        "base_url": request.base_url,
+        "api_key_env": request.api_key_env,
         "prompt": request.prompt,
         "output_schema": request.output_schema,
         "system_prompt": request.system_prompt,

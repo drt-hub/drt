@@ -24,14 +24,9 @@ from drt.ai.contract import (
     AiRequest,
     AiUsage,
 )
-from drt.config.ai import (
-    AiConfig,
-    _validate_ai_base_url,
-    _validate_openai_schema,
-)
+from drt.config.ai import _OPENAI_BASE_URL, AiConfig, _validate_ai_base_url, _validate_openai_schema
 from drt.destinations.retry import parse_retry_after
 
-_OPENAI_BASE_URL = "https://api.openai.com/v1"
 _RATE_LIMIT_CODES = frozenset({"rate_limit_exceeded", "slow_down"})
 _FATAL_QUOTA_CODES = frozenset(
     {
@@ -300,6 +295,16 @@ class OpenAIAdapter(AiClient):
                     "OpenAI-compatible endpoint strict structured-output capability is not "
                     "verified; set compatible_profile.strict_json_schema: true."
                 )
+            if config.auth.api_key_env == "OPENAI_API_KEY":
+                raise ValueError(
+                    "OpenAI-compatible providers must use an explicit auth environment "
+                    "variable other than OPENAI_API_KEY."
+                )
+        elif config.base_url not in {None, _OPENAI_BASE_URL}:
+            raise ValueError(
+                "sync.ai.base_url for provider openai must be exactly "
+                f"{_OPENAI_BASE_URL}; use provider openai_compatible for a custom endpoint."
+            )
         if config.base_url is not None:
             _validate_ai_base_url(
                 config.base_url,
@@ -317,6 +322,16 @@ class OpenAIAdapter(AiClient):
         path: str,
         payload: dict[str, Any],
     ) -> httpx.Response:
+        if request.provider == "openai" and request.base_url not in {None, _OPENAI_BASE_URL}:
+            raise ValueError(
+                "OpenAI provider requests must use the official OpenAI endpoint; "
+                "use openai_compatible for a custom endpoint."
+            )
+        if request.provider == "openai_compatible" and request.api_key_env == "OPENAI_API_KEY":
+            raise ValueError(
+                "OpenAI-compatible provider requests must use an explicit auth environment "
+                "variable other than OPENAI_API_KEY."
+            )
         if request.provider == "openai_compatible" and not self._api_key_allowed(request):
             raise RuntimeError(
                 "Refusing to send the AI API key to an unencrypted non-loopback "

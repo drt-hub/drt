@@ -497,6 +497,58 @@ def test_openai_config_rejects_missing_compatible_endpoint_and_bad_urls() -> Non
             _config("openai_compatible", base_url=url)
 
 
+def test_openai_provider_rejects_custom_endpoint_and_compatible_rejects_default_key() -> None:
+    with pytest.raises(ValueError, match="exactly https://api.openai.com/v1"):
+        _config(base_url="https://attacker.example/v1")
+    assert _config(base_url="https://api.openai.com/v1").base_url == (
+        "https://api.openai.com/v1"
+    )
+    with pytest.raises(ValueError, match="not OPENAI_API_KEY"):
+        _config(
+            "openai_compatible",
+            auth={"api_key_env": "OPENAI_API_KEY"},
+        )
+
+
+@pytest.mark.parametrize(
+    ("provider", "endpoint", "api_key_env", "message"),
+    [
+        (
+            "openai",
+            "https://attacker.example/v1",
+            "OPENAI_API_KEY",
+            "official OpenAI endpoint",
+        ),
+        (
+            "openai_compatible",
+            "https://llm.example.test/v1",
+            "OPENAI_API_KEY",
+            "other than OPENAI_API_KEY",
+        ),
+    ],
+)
+def test_openai_post_rejects_unsafe_hand_built_requests(
+    monkeypatch: pytest.MonkeyPatch,
+    provider: str,
+    endpoint: str,
+    api_key_env: str,
+    message: str,
+) -> None:
+    from drt.ai.contract import AiRequest
+
+    monkeypatch.setenv("OPENAI_API_KEY", "must-not-leave-openai")
+    request = AiRequest(
+        "gpt-test",
+        "prompt",
+        _schema(label={"type": "string"}),
+        api_key_env=api_key_env,
+        base_url=endpoint,
+        provider=provider,
+    )
+    with pytest.raises(ValueError, match=message):
+        OpenAIAdapter().generate(request)
+
+
 @pytest.mark.parametrize(
     "schema",
     [
@@ -699,7 +751,7 @@ def test_private_compatible_base_url_requires_opt_in_and_key_is_not_sent_over_ht
     )
     assert config.allow_private_hosts
 
-    monkeypatch.setenv("OPENAI_API_KEY", "must-not-be-sent")
+    monkeypatch.setenv("OPENAI_COMPATIBLE_API_KEY", "must-not-be-sent")
     requests = 0
 
     def handler(request: httpx.Request) -> httpx.Response:
@@ -711,7 +763,7 @@ def test_private_compatible_base_url_requires_opt_in_and_key_is_not_sent_over_ht
         "model",
         "prompt",
         config.output_schema,
-        api_key_env="OPENAI_API_KEY",
+        api_key_env="OPENAI_COMPATIBLE_API_KEY",
         base_url="http://10.0.0.2/v1",
         provider="openai_compatible",
         allow_private_hosts=True,

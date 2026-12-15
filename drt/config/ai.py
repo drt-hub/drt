@@ -16,6 +16,7 @@ _PROVIDER_DEFAULT_API_KEY_ENVS = {
     "anthropic": "ANTHROPIC_API_KEY",
     "openai": "OPENAI_API_KEY",
 }
+_OPENAI_BASE_URL = "https://api.openai.com/v1"
 
 
 def _format_keyword_path(schema: Any, path: str = "$") -> str | None:
@@ -181,6 +182,16 @@ class AiConfig(BaseModel):
         if self.provider == "openai" and self.allow_private_hosts:
             raise ValueError(
                 "sync.ai.allow_private_hosts is only valid for provider openai_compatible."
+            )
+        if self.provider == "openai" and self.base_url not in {None, _OPENAI_BASE_URL}:
+            raise ValueError(
+                "sync.ai.base_url for provider openai must be exactly "
+                f"{_OPENAI_BASE_URL}; use provider openai_compatible for a custom endpoint."
+            )
+        if self.provider == "openai_compatible" and self.auth.api_key_env == "OPENAI_API_KEY":
+            raise ValueError(
+                "sync.ai.auth.api_key_env for provider openai_compatible must be an explicit "
+                "compatible-provider environment variable, not OPENAI_API_KEY."
             )
         if self.provider == "openai_compatible":
             if self.base_url is None:
