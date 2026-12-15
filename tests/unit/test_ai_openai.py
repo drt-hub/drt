@@ -500,9 +500,7 @@ def test_openai_config_rejects_missing_compatible_endpoint_and_bad_urls() -> Non
 def test_openai_provider_rejects_custom_endpoint_and_compatible_rejects_default_key() -> None:
     with pytest.raises(ValueError, match="exactly https://api.openai.com/v1"):
         _config(base_url="https://attacker.example/v1")
-    assert _config(base_url="https://api.openai.com/v1").base_url == (
-        "https://api.openai.com/v1"
-    )
+    assert _config(base_url="https://api.openai.com/v1").base_url == ("https://api.openai.com/v1")
     with pytest.raises(ValueError, match="not OPENAI_API_KEY"):
         _config(
             "openai_compatible",
