@@ -2057,6 +2057,12 @@ def _run_backfill_body(
 
     for index, bounds in enumerate(windows):
         low, high = bounds
+        if isinstance(destination, OutcomeAwareFinalizer):
+            # Each backfill window has its own commit/abort lifecycle. A
+            # successful earlier window must not make a later incomplete
+            # window look as though it already committed.
+            sync.sync._outcome_aware_commit_attempted = False
+            sync.sync._outcome_aware_commit_succeeded = False
         if stop_event is not None and stop_event.is_set():
             total_result.interrupted = True
             observer.on_interrupted(sync.name, 0)
@@ -2169,19 +2175,20 @@ def _run_backfill_body(
                 if isinstance(destination, PendingFlushCapable):
                     with _stage_ctx("destination"):
                         destination.flush_pending()
-                    delivered_at = datetime.now(timezone.utc).isoformat()
-                    _record_confirmed_delivery(
-                        idempotency_ledger=idempotency_ledger,
-                        audit_trail=audit_trail,
-                        sync_name=sync.name,
-                        run_id=total_result.run_id,
-                        sync_run_id=total_result.sync_run_id,
-                        destination_type=sync.destination.type,
-                        delivered_keys=window_result._deferred_ledger_keys,
-                        audit_entries=window_result._deferred_audit_entries,
-                        delivered_at=delivered_at,
-                        renew_idempotency_marks=operator_replay,
-                    )
+                    if not isinstance(destination, OutcomeAwareFinalizer):
+                        delivered_at = datetime.now(timezone.utc).isoformat()
+                        _record_confirmed_delivery(
+                            idempotency_ledger=idempotency_ledger,
+                            audit_trail=audit_trail,
+                            sync_name=sync.name,
+                            run_id=total_result.run_id,
+                            sync_run_id=total_result.sync_run_id,
+                            destination_type=sync.destination.type,
+                            delivered_keys=window_result._deferred_ledger_keys,
+                            audit_entries=window_result._deferred_audit_entries,
+                            delivered_at=delivered_at,
+                            renew_idempotency_marks=operator_replay,
+                        )
                 checkpoint_writer = getattr(observer, "checkpoint_window", None)
                 if not callable(checkpoint_writer):
                     raise RuntimeError("The designated checkpoint observer is unavailable.")
@@ -3593,10 +3600,11 @@ def _run_sync_body(
                         if _audit_enabled and audit_fields is not None
                         else []
                     )
+                    defer_until_commit = isinstance(destination, OutcomeAwareFinalizer)
                     defer_until_flush = window_bounds is not None and isinstance(
                         destination, PendingFlushCapable
                     )
-                    if defer_until_flush:
+                    if defer_until_commit or defer_until_flush:
                         total_result._deferred_ledger_keys.extend(delivered_keys)
                         total_result._deferred_audit_entries.extend(audit_entries)
                     else:
@@ -3853,6 +3861,7 @@ def _run_sync_body(
         sync.sync._outcome_aware_commit_attempted = True
         with _stage_ctx("destination"):
             commit_result = destination.commit_sync(sync.destination, sync.sync)
+        commit_has_errors = False
         if commit_result is not None:
             total_result.success += commit_result.success
             total_result.failed += commit_result.failed
@@ -3861,10 +3870,31 @@ def _run_sync_body(
             total_result.kept_values += commit_result.kept_values
             total_result.errors.extend(commit_result.errors)
             total_result.row_errors.extend(getattr(commit_result, "row_errors", []))
-            if commit_result.failed > 0:
+            commit_has_errors = bool(commit_result.errors)
+            if commit_result.failed > 0 or commit_has_errors:
+                # A destination can report an error without populating its
+                # row-level failed count. It is still a failed commit: do
+                # not advance state or mark deliveries as confirmed.
+                if commit_result.failed == 0:
+                    total_result.failed += 1
                 total_result._stream_consumed = False
                 stream_consumed = False
-        if stream_consumed and total_result.failed == 0:
+                new_cursor_value = durable_cursor_value
+        if stream_consumed and total_result.failed == 0 and not commit_has_errors:
+            if total_result._deferred_ledger_keys or total_result._deferred_audit_entries:
+                delivered_at = datetime.now(timezone.utc).isoformat()
+                _record_confirmed_delivery(
+                    idempotency_ledger=idempotency_ledger,
+                    audit_trail=audit_trail,
+                    sync_name=sync.name,
+                    run_id=total_result.run_id,
+                    sync_run_id=total_result.sync_run_id,
+                    destination_type=sync.destination.type,
+                    delivered_keys=total_result._deferred_ledger_keys,
+                    audit_entries=total_result._deferred_audit_entries,
+                    delivered_at=delivered_at,
+                    renew_idempotency_marks=renew_idempotency_marks,
+                )
             sync.sync._outcome_aware_commit_succeeded = True
 
     # Legacy destinations intentionally retain the exact finalize_sync()

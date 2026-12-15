@@ -142,9 +142,11 @@ class SyncResult:
     # a fully consumed stream from an on_error=fail/contract/interruption break.
     _stream_consumed: bool = field(default=True, init=False, repr=False, compare=False)
     # PendingFlushCapable destinations have not durably accepted a successful
-    # backfill batch until the window-boundary flush returns.  The engine keeps
-    # ledger/audit mutations here until that acknowledgement succeeds; ordinary
-    # destinations continue writing those records per batch.
+    # backfill batch until the window-boundary flush returns, and
+    # OutcomeAwareFinalizer destinations have not durably accepted one until
+    # commit_sync() succeeds. The engine keeps ledger/audit mutations here
+    # until that acknowledgement succeeds; ordinary destinations continue
+    # writing those records per batch.
     _deferred_ledger_keys: list[str] = field(
         default_factory=list, init=False, repr=False, compare=False
     )

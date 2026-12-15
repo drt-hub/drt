@@ -121,7 +121,6 @@ def test_outcome_aware_destination_merges_commit_result(tmp_path: Path) -> None:
             skipped=1,
             skipped_no_match=1,
             kept_values=1,
-            errors=["commit note"],
         )
     )
 
@@ -131,8 +130,56 @@ def test_outcome_aware_destination_merges_commit_result(tmp_path: Path) -> None:
     assert result.skipped == 1
     assert result.skipped_no_match == 1
     assert result.kept_values == 1
-    assert result.errors == ["commit note"]
+    assert result.errors == []
     assert destination.events == ["commit_sync", "reset_write_state"]
+
+
+def test_outcome_aware_commit_errors_fail_without_marks_or_state_advance(
+    tmp_path: Path,
+) -> None:
+    class Ledger:
+        def __init__(self) -> None:
+            self.marked: list[str] = []
+
+        def already_delivered(self, sync_name: str, keys: set[str]) -> set[str]:
+            del sync_name, keys
+            return set()
+
+        def mark_delivered(self, sync_name: str, keys: list[str], delivered_at: str) -> None:
+            del sync_name, delivered_at
+            self.marked.extend(keys)
+
+        def prune(self, sync_name: str, retention_days: int) -> int:
+            del sync_name, retention_days
+            return 0
+
+    from drt.state.manager import StateManager
+
+    destination = OutcomeAwareFakeDestination(
+        commit_result=SyncResult(success=1, errors=["commit error"])
+    )
+    destination_sync = _make_incremental_sync()
+    destination_sync.sync.idempotency_key = "{{ row.id }}"
+    state = StateManager(tmp_path)
+    ledger = Ledger()
+
+    result = run_sync(
+        destination_sync,
+        FakeSource([{"id": 1, "updated_at": "2026-01-01"}]),
+        destination,
+        _make_profile(),
+        tmp_path,
+        state_manager=state,
+        observer=StatePersistingObserver(state, None),
+        idempotency_ledger=ledger,
+    )
+
+    assert result.failed == 1
+    assert result.errors == ["commit error"]
+    assert ledger.marked == []
+    saved = state.get_last_sync(destination_sync.name)
+    assert saved is not None
+    assert saved.last_cursor_value is None
 
 
 def test_outcome_aware_commit_failure_does_not_abort(tmp_path: Path) -> None:
