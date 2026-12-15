@@ -28,7 +28,7 @@ from drt.config.models import (
 )
 from drt.destinations.base import SyncResult
 from drt.destinations.rate_limiter import RateLimiter, RateLimiterBackend, resolve_rate_limiter
-from drt.destinations.retry import resolve_retry, with_retry
+from drt.destinations.retry import DeliveryUnknownTimeout, resolve_retry, with_retry
 from drt.destinations.row_errors import RowError
 
 _API_VERSION = "v58.0"
@@ -267,33 +267,42 @@ class SalesforceBulkDestination:
         if operation == "upsert":
             job_payload["externalIdFieldName"] = config.external_id_field
 
-        job_response = client.post(
-            f"{instance_url}/services/data/{_API_VERSION}/jobs/ingest",
-            headers={**auth_headers, "Content-Type": "application/json"},
-            json=job_payload,
-        )
+        try:
+            job_response = client.post(
+                f"{instance_url}/services/data/{_API_VERSION}/jobs/ingest",
+                headers={**auth_headers, "Content-Type": "application/json"},
+                json=job_payload,
+            )
+        except (httpx.ReadTimeout, httpx.WriteTimeout) as error:
+            raise DeliveryUnknownTimeout("Salesforce ingest job creation", cause=error) from error
         if job_response.status_code != 200:
             raise RuntimeError(
                 f"Failed to create Salesforce job ({job_response.status_code}): {job_response.text}"
             )
         job_id = _job_id(job_response, "ingest")
 
-        upload_response = client.put(
-            f"{instance_url}/services/data/{_API_VERSION}/jobs/ingest/{job_id}/batches",
-            headers={**auth_headers, "Content-Type": "text/csv"},
-            content=_records_csv([submitted.record for submitted in records]).encode("utf-8"),
-        )
+        try:
+            upload_response = client.put(
+                f"{instance_url}/services/data/{_API_VERSION}/jobs/ingest/{job_id}/batches",
+                headers={**auth_headers, "Content-Type": "text/csv"},
+                content=_records_csv([submitted.record for submitted in records]).encode("utf-8"),
+            )
+        except (httpx.ReadTimeout, httpx.WriteTimeout) as error:
+            raise DeliveryUnknownTimeout("Salesforce ingest upload", cause=error) from error
         if upload_response.status_code != 201:
             raise RuntimeError(
                 f"Failed to upload Salesforce CSV ({upload_response.status_code}): "
                 f"{upload_response.text}"
             )
 
-        close_response = client.patch(
-            f"{instance_url}/services/data/{_API_VERSION}/jobs/ingest/{job_id}",
-            headers={**auth_headers, "Content-Type": "application/json"},
-            json={"state": "UploadComplete"},
-        )
+        try:
+            close_response = client.patch(
+                f"{instance_url}/services/data/{_API_VERSION}/jobs/ingest/{job_id}",
+                headers={**auth_headers, "Content-Type": "application/json"},
+                json={"state": "UploadComplete"},
+            )
+        except (httpx.ReadTimeout, httpx.WriteTimeout) as error:
+            raise DeliveryUnknownTimeout("Salesforce ingest job trigger", cause=error) from error
         if close_response.status_code != 200:
             raise RuntimeError(
                 f"Failed to close Salesforce job ({close_response.status_code}): "
@@ -395,10 +404,15 @@ class SalesforceBulkDestination:
         while True:
             remaining = deadline - time.monotonic()
             if remaining <= 0:
-                raise TimeoutError(
+                timeout = TimeoutError(
                     f"Salesforce {job_kind} job did not complete within "
                     f"{config.poll_timeout_seconds}s"
                 )
+                if job_kind == "ingest":
+                    raise DeliveryUnknownTimeout(
+                        "Salesforce ingest job poll", cause=timeout
+                    ) from timeout
+                raise timeout
 
             def _poll_status() -> httpx.Response:
                 rate_limiter.acquire()
@@ -414,12 +428,24 @@ class SalesforceBulkDestination:
             poll_retry_config = retry_config.model_copy(
                 update={"max_backoff": min(retry_config.max_backoff, remaining)}
             )
-            poll_response = with_retry(_poll_status, poll_retry_config)
+            try:
+                poll_response = with_retry(_poll_status, poll_retry_config)
+            except (httpx.TimeoutException, TimeoutError) as error:
+                if job_kind == "ingest":
+                    raise DeliveryUnknownTimeout(
+                        "Salesforce ingest job poll", cause=error
+                    ) from error
+                raise
             if time.monotonic() > deadline:
-                raise TimeoutError(
+                timeout = TimeoutError(
                     f"Salesforce {job_kind} job did not complete within "
                     f"{config.poll_timeout_seconds}s"
                 )
+                if job_kind == "ingest":
+                    raise DeliveryUnknownTimeout(
+                        "Salesforce ingest job poll", cause=timeout
+                    ) from timeout
+                raise timeout
             raw_state = poll_response.json()
             if not isinstance(raw_state, dict):
                 raise ValueError(f"Salesforce {job_kind} job status is not a JSON object.")

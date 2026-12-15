@@ -71,7 +71,7 @@ from drt.destinations.rate_limiter import (
     RateLimiterBackend,
     resolve_rate_limiter,
 )
-from drt.destinations.retry import resolve_retry, with_retry
+from drt.destinations.retry import DeliveryUnknownTimeout, resolve_retry, with_retry
 from drt.templates.renderer import tojson_safe
 
 
@@ -223,24 +223,29 @@ class StagedUploadDestination:
             headers.update(AuthHandler(phase.auth).get_headers())
 
         with httpx.Client(timeout=120.0) as client:
-            if file_bytes is not None:
-                # Stage phase: upload file
-                response = client.request(
-                    phase.method,
-                    url,
-                    content=file_bytes,
-                    headers=headers,
-                )
-            elif phase.body_template:
-                body = _render(phase.body_template, context)
-                response = client.request(
-                    phase.method,
-                    url,
-                    content=body.encode("utf-8"),
-                    headers={**headers, "Content-Type": "application/json"},
-                )
-            else:
-                response = client.request(phase.method, url, headers=headers)
+            try:
+                if file_bytes is not None:
+                    # Stage phase: upload file
+                    response = client.request(
+                        phase.method,
+                        url,
+                        content=file_bytes,
+                        headers=headers,
+                    )
+                elif phase.body_template:
+                    body = _render(phase.body_template, context)
+                    response = client.request(
+                        phase.method,
+                        url,
+                        content=body.encode("utf-8"),
+                        headers={**headers, "Content-Type": "application/json"},
+                    )
+                else:
+                    response = client.request(phase.method, url, headers=headers)
+            except (httpx.ReadTimeout, httpx.WriteTimeout) as error:
+                raise DeliveryUnknownTimeout(
+                    f"Staged {phase.method.upper()} request", cause=error
+                ) from error
 
             response.raise_for_status()
 
@@ -311,9 +316,15 @@ class StagedUploadDestination:
                     poll_retry_config = retry_config.model_copy(
                         update={"max_backoff": min(retry_config.max_backoff, remaining)}
                     )
-                    response = with_retry(_send, poll_retry_config)
+                    try:
+                        response = with_retry(_send, poll_retry_config)
+                    except (httpx.TimeoutException, TimeoutError) as error:
+                        raise DeliveryUnknownTimeout("Staged job poll", cause=error) from error
                 else:
-                    response = _send()
+                    try:
+                        response = _send()
+                    except httpx.TimeoutException as error:
+                        raise DeliveryUnknownTimeout("Staged job poll", cause=error) from error
                 data = response.json()
 
                 status = str(data.get(poll_config.status_field, ""))

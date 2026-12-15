@@ -294,7 +294,7 @@ def test_run_sync_surfaces_staged_job_timeout_as_delivery_unknown(
         result = SyncResult(
             rows_extracted=3,
             failed=3,
-            errors=["Poll timed out after 5s (last status: RUNNING)"],
+            errors=["Delivery is unknown: Poll timed out after 5s (last status: RUNNING)"],
         )
         _mark_staged_finalize_result(result)
         return result
@@ -309,10 +309,13 @@ def test_run_sync_surfaces_staged_job_timeout_as_delivery_unknown(
 def test_run_sync_surfaces_raised_staged_job_timeout_as_delivery_unknown(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    from drt.destinations.retry import DeliveryUnknownTimeout
     from drt.engine.sync import _attach_sync_failure_metadata, _mark_staged_finalize_timeout
 
     def staged_timeout(*_args: Any, **_kwargs: Any) -> None:
-        error = TimeoutError("Salesforce ingest job did not complete within 5s")
+        error = DeliveryUnknownTimeout(
+            "Salesforce ingest job poll", cause=TimeoutError("timed out")
+        )
         _mark_staged_finalize_timeout(error)
         _attach_sync_failure_metadata(error, SyncResult(rows_extracted=3))
         raise error
@@ -322,6 +325,27 @@ def test_run_sync_surfaces_raised_staged_job_timeout_as_delivery_unknown(
     assert result["status"] == "failed"
     assert result["rows_failed"] == 3
     assert result["delivery_unknown_count"] == 3
+
+
+def test_run_sync_does_not_mark_read_only_staged_timeout_as_delivery_unknown(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.engine.sync import _mark_staged_finalize_result
+
+    def lookup_timeout(*_args: Any, **_kwargs: Any) -> SyncResult:
+        result = SyncResult(
+            rows_extracted=3,
+            failed=3,
+            errors=["Salesforce query job did not complete within 5s"],
+        )
+        _mark_staged_finalize_result(result)
+        return result
+
+    result = _run_mcp_sync(tmp_path, monkeypatch, lookup_timeout)
+
+    assert result["status"] == "failed"
+    assert result["rows_failed"] == 3
+    assert result["delivery_unknown_count"] == 0
 
 
 def test_run_sync_surfaces_batch_delivery_unknown_from_failure_metadata(

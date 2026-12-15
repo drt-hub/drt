@@ -219,17 +219,8 @@ def _commit_failure_is_delivery_unknown(error: BaseException | SyncResult) -> bo
 def _staged_finalize_failure_is_delivery_unknown(
     error: BaseException | SyncResult,
 ) -> bool:
-    """Recognize staged job timeouts before the destination hides their type."""
-    if _commit_failure_is_delivery_unknown(error):
-        return True
-    if isinstance(error, TimeoutError):
-        return True
-    if isinstance(error, SyncResult):
-        return any(
-            "timeout" in message.casefold() or "timed out" in message.casefold()
-            for message in error.errors
-        )
-    return False
+    """Recognize only explicitly marked staged write failures."""
+    return _commit_failure_is_delivery_unknown(error)
 
 
 def _mark_staged_finalize_timeout(error: BaseException) -> None:

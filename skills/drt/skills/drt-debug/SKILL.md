@@ -52,7 +52,7 @@ Debug a failing drt sync.
 
 ### Delivery unknown after a create
 - **Meaning**: a response-read failure or retryable 5xx happened after the request may have reached the destination. The row is not confirmed absent; blind creates are reported as a delivery-unknown `RowError` and are not automatically resent.
-- **Fix**: search the destination first using safe business context or the configured natural key, then decide whether to replay that DLQ row. Do not call `drt retry` blindly. `destination.retry_creates` defaults to `false`; `true` restores the duplicate-risk replay escape hatch. Use the per-destination matrix in `docs/guides/retry-safety.md` to distinguish blind, keyed, and reconcilable writes.
+- **Fix**: search the destination first using safe business context or the configured natural key. `drt retry` skips delivery-unknown DLQ rows and leaves them queued, so do not call it blindly expecting those rows to be resent. `destination.retry_creates` controls retries within the original request; it does not override the DLQ replay safety check. Use the per-destination matrix in `docs/guides/retry-safety.md` to distinguish blind, keyed, and reconcilable writes.
 - **Connector specifics**: Kafka delivery timeouts can still have reached the broker; Zendesk user bulk polling never re-posts an accepted job; Salesforce Bulk `match_policy` requires `operation: upsert` and a non-empty external ID field.
 
 ### Connection errors / timeouts
