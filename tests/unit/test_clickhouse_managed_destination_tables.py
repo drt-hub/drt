@@ -295,6 +295,39 @@ def test_ignore_filters_new_columns_before_clickhouse_validation_and_insert() ->
     client.command.assert_not_called()
 
 
+def test_ignore_rejects_a_record_with_no_writable_columns() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result([("id", "Nullable(Int64)", "", "", "", "")]),
+        _engine_result("MergeTree"),
+    ]
+
+    with patch.object(destination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="every writable column.*empty ClickHouse INSERT"):
+            destination.load(
+                [{"ignored": "value"}],
+                _config(upsert_key=None, on_schema_change="ignore"),
+                SyncOptions(),
+            )
+
+    client.insert.assert_not_called()
+
+
+def test_ignore_rejects_an_upsert_key_removed_by_filtering() -> None:
+    destination = ClickHouseDestination()
+    destination._managed_allowed_columns = {"other"}
+
+    with pytest.raises(ValueError, match="upsert_key.*not writable"):
+        destination.prepare_table(
+            [{"id": 1}],
+            _config(on_schema_change="ignore"),
+            SyncOptions(),
+            dry_run=False,
+        )
+
+
 def test_new_column_validation_rejects_before_any_alter() -> None:
     destination = ClickHouseDestination()
     client = MagicMock()

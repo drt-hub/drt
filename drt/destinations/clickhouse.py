@@ -143,7 +143,9 @@ class ClickHouseDestination:
         if records:
             self._validate_mirror_config(records, config, sync_options)
         if self._managed_allowed_columns is not None:
+            assert isinstance(config, ClickHouseDestinationConfig)
             records = self._managed_filter_managed_columns(records)
+            self._managed_validate_filtered_records(records, config)
         if (
             not records
             or not isinstance(config, ClickHouseDestinationConfig)
@@ -211,6 +213,7 @@ class ClickHouseDestination:
                 if config.on_schema_change == "ignore":
                     self._managed_allowed_columns = set(self._managed_known_columns)
                     records = self._managed_filter_managed_columns(records)
+                    self._managed_validate_filtered_records(records, config)
                     if new_columns:
                         warnings.append(
                             f"Ignoring new source column(s) {sorted(new_columns)} for "
@@ -349,6 +352,7 @@ class ClickHouseDestination:
             if config.on_schema_change == "ignore":
                 self._managed_allowed_columns = set(by_name)
                 records = self._managed_filter_managed_columns(records)
+                self._managed_validate_filtered_records(records, config)
             sparse_columns = dict(self._managed_known_destination_types)
             new_column_types: dict[str, str] = {}
             if config.on_schema_change == "append_new_columns":
@@ -518,6 +522,40 @@ class ClickHouseDestination:
             {column: value for column, value in record.items() if column in allowed}
             for record in records
         ]
+
+    @staticmethod
+    def _managed_validate_filtered_records(
+        records: list[dict[str, Any]], config: ClickHouseDestinationConfig
+    ) -> None:
+        """Reject records that ``on_schema_change: ignore`` made unwritable.
+
+        A filtered empty dict becomes an empty tuple in clickhouse-connect's
+        insert payload. The driver can accept that payload as a successful
+        insert even though no source data was written, so this must fail before
+        the insert path is reached.
+        """
+        missing_keys = sorted(
+            {
+                key
+                for record in records
+                for key in (config.upsert_key or [])
+                if key not in record
+            }
+        )
+        if missing_keys:
+            raise ValueError(
+                f"destination.upsert_key column(s) {missing_keys} are not writable after "
+                "on_schema_change='ignore' filtered the source records; include the key "
+                "columns in the destination table or change the schema-change policy."
+            )
+
+        empty_indices = [index for index, record in enumerate(records) if not record]
+        if empty_indices:
+            raise ValueError(
+                "on_schema_change='ignore' removed every writable column from source record(s) "
+                f"at index {empty_indices} for destination table {config.table!r}; refusing "
+                "an empty ClickHouse INSERT."
+            )
 
     @staticmethod
     def _managed_engine_arguments(engine_full: str) -> list[str]:
@@ -1335,6 +1373,10 @@ class ClickHouseDestination:
 
         preparation = self.prepare_table(records, config, sync_options, dry_run=False)
         records = preparation.records
+        # Managed ``on_schema_change: ignore`` filtering is validated during
+        # preparation. Keep the insert boundary defensive as well: an empty
+        # record must never become an empty tuple in clickhouse-connect.
+        self._managed_validate_record_shape(records)
         for warning in preparation.warnings:
             logging.getLogger(__name__).warning(warning)
 
