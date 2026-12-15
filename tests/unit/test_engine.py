@@ -60,20 +60,29 @@ class FakeDestination:
 class OutcomeAwareFakeDestination(FakeDestination):
     """Fake destination for the additive commit/abort capability."""
 
-    def __init__(self, fail_indices: set[int] | None = None) -> None:
+    def __init__(
+        self,
+        fail_indices: set[int] | None = None,
+        commit_result: SyncResult | None = None,
+        abort_error: Exception | None = None,
+    ) -> None:
         super().__init__(fail_indices)
         self.events: list[str] = []
+        self.commit_result = commit_result
+        self.abort_error = abort_error
 
     def commit_sync(
         self, config: DestinationConfig, sync_options: SyncOptions
     ) -> SyncResult | None:
         del config, sync_options
         self.events.append("commit_sync")
-        return None
+        return self.commit_result
 
     def abort_sync(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
         del config, sync_options
         self.events.append("abort_sync")
+        if self.abort_error is not None:
+            raise self.abort_error
 
     def reset_write_state(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
         del config, sync_options
@@ -84,9 +93,7 @@ def test_outcome_aware_destination_commits_only_complete_runs(tmp_path: Path) ->
     destination = OutcomeAwareFakeDestination()
     assert isinstance(destination, OutcomeAwareFinalizer)
 
-    result = run_sync(
-        _make_sync(), FakeSource([{"id": 1}]), destination, _make_profile(), tmp_path
-    )
+    result = run_sync(_make_sync(), FakeSource([{"id": 1}]), destination, _make_profile(), tmp_path)
 
     assert result.failed == 0
     assert destination.events == ["commit_sync", "reset_write_state"]
@@ -94,6 +101,51 @@ def test_outcome_aware_destination_commits_only_complete_runs(tmp_path: Path) ->
 
 def test_outcome_aware_destination_aborts_incomplete_runs(tmp_path: Path) -> None:
     destination = OutcomeAwareFakeDestination(fail_indices={0})
+
+    result = run_sync(
+        _make_sync(batch_size=1, on_error="skip"),
+        FakeSource([{"id": 1}, {"id": 2}]),
+        destination,
+        _make_profile(),
+        tmp_path,
+    )
+
+    assert result.failed == 1
+    assert destination.events == ["abort_sync", "reset_write_state"]
+
+
+def test_outcome_aware_destination_merges_commit_result(tmp_path: Path) -> None:
+    destination = OutcomeAwareFakeDestination(
+        commit_result=SyncResult(
+            success=1,
+            skipped=1,
+            skipped_no_match=1,
+            kept_values=1,
+            errors=["commit note"],
+        )
+    )
+
+    result = run_sync(_make_sync(), FakeSource([{"id": 1}]), destination, _make_profile(), tmp_path)
+
+    assert result.success == 2
+    assert result.skipped == 1
+    assert result.skipped_no_match == 1
+    assert result.kept_values == 1
+    assert result.errors == ["commit note"]
+    assert destination.events == ["commit_sync", "reset_write_state"]
+
+
+def test_outcome_aware_commit_failure_does_not_abort(tmp_path: Path) -> None:
+    destination = OutcomeAwareFakeDestination(commit_result=SyncResult(failed=1))
+
+    result = run_sync(_make_sync(), FakeSource([{"id": 1}]), destination, _make_profile(), tmp_path)
+
+    assert result.failed == 1
+    assert destination.events == ["commit_sync", "reset_write_state"]
+
+
+def test_outcome_aware_abort_failure_is_best_effort(tmp_path: Path) -> None:
+    destination = OutcomeAwareFakeDestination(fail_indices={0}, abort_error=RuntimeError("boom"))
 
     result = run_sync(
         _make_sync(batch_size=1, on_error="skip"),
