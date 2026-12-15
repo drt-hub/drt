@@ -15,20 +15,13 @@ from __future__ import annotations
 from collections.abc import Collection
 from pathlib import Path
 
-import pytest
-
 from drt.config.credentials import BigQueryProfile
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
 from drt.destinations.base import SyncResult
 from drt.destinations.row_errors import RowError
 from drt.engine.sync import run_sync
 
-from .test_engine import (
-    FakeDestination,
-    FakeSource,
-    FakeStagedDestination,
-    OutcomeAwareFakeDestination,
-)
+from .test_engine import FakeDestination, FakeSource, FakeStagedDestination
 
 
 class FakeLedger:
@@ -291,60 +284,6 @@ def test_mark_delivered_never_called_before_load(tmp_path: Path) -> None:
 
     kinds = [call[0] for call in ledger.calls]
     assert kinds.index("already_delivered") < kinds.index("mark_delivered")
-
-
-def test_outcome_aware_mark_delivered_waits_for_commit(tmp_path: Path) -> None:
-    ledger = FakeLedger()
-
-    class CommitRecordingDestination(OutcomeAwareFakeDestination):
-        def commit_sync(
-            self,
-            config: DestinationConfig,
-            sync_options: SyncOptions,
-        ) -> SyncResult | None:
-            result = super().commit_sync(config, sync_options)
-            ledger.calls.append(("commit_sync",))
-            return result
-
-    destination = CommitRecordingDestination()
-
-    run_sync(
-        _make_sync(idempotency_key="{{ row.id }}"),
-        FakeSource([{"id": 1}]),
-        destination,
-        _make_profile(),
-        tmp_path,
-        idempotency_ledger=ledger,
-    )
-
-    assert destination.events == ["commit_sync", "reset_write_state"]
-    kinds = [call[0] for call in ledger.calls]
-    assert kinds.index("already_delivered") < kinds.index("mark_delivered")
-    assert kinds.index("commit_sync") < kinds.index("mark_delivered")
-
-
-def test_commit_failure_after_partial_apply_does_not_mark_or_abort(tmp_path: Path) -> None:
-    ledger = FakeLedger()
-    sync = _make_sync(idempotency_key="{{ row.id }}")
-    destination = OutcomeAwareFakeDestination(
-        commit_error=RuntimeError("commit failed after applying"),
-        commit_applies_before_error=True,
-    )
-
-    with pytest.raises(RuntimeError, match="commit failed after applying"):
-        run_sync(
-            sync,
-            FakeSource([{"id": 1}]),
-            destination,
-            _make_profile(),
-            tmp_path,
-            idempotency_ledger=ledger,
-        )
-
-    assert destination.events == ["commit_sync", "reset_write_state"]
-    assert destination.destructive_work == 1
-    assert not any(call[0] == "mark_delivered" for call in ledger.calls)
-    assert sync.sync._outcome_aware_commit_delivery_unknown is True
 
 
 def test_mark_delivered_excludes_rows_load_reported_as_failed(tmp_path: Path) -> None:

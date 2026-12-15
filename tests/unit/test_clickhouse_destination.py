@@ -385,6 +385,20 @@ class TestClickHouseReplaceMode:
 
 class TestClickHouseReplaceSwap:
     @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_reset_write_state_keeps_swap_shadow_for_orphan_cleanup(
+        self, mock_connect: MagicMock
+    ) -> None:
+        dest = ClickHouseDestination()
+        dest._swap_shadow_created = True
+        dest._swap_table = "analytics_scores"
+
+        dest.reset_write_state(_config(), _options(mode="replace", replace_strategy="swap"))
+
+        mock_connect.assert_not_called()
+        assert dest._swap_shadow_created is False
+        assert dest._swap_table is None
+
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
     def test_swap_creates_shadow_via_create_table_as(self, mock_connect: MagicMock) -> None:
         client = _fake_client()
         mock_connect.return_value = client
@@ -439,57 +453,6 @@ class TestClickHouseReplaceSwap:
         result = dest.finalize_sync(_config(), _options(mode="full"))
         assert result is None
         mock_connect.assert_not_called()
-
-    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
-    def test_reset_write_state_drops_incomplete_swap_shadow(self, mock_connect: MagicMock) -> None:
-        client = _fake_client()
-        mock_connect.return_value = client
-        dest = ClickHouseDestination()
-        config = _config(table="analytics.scores")
-        dest._swap_shadow_created = True
-        dest._swap_table = config.table
-
-        dest.reset_write_state(config, _options(mode="replace", replace_strategy="swap"))
-
-        commands = [entry.args[0] for entry in client.command.call_args_list]
-        assert any("DROP TABLE IF EXISTS" in command for command in commands)
-        assert any("scores__drt_swap" in command for command in commands)
-        assert dest._swap_shadow_created is False
-        assert dest._swap_table is None
-
-    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
-    def test_reset_write_state_clears_state_when_shadow_cleanup_fails(
-        self, mock_connect: MagicMock
-    ) -> None:
-        client = _fake_client()
-        client.command.side_effect = RuntimeError("drop failed")
-        mock_connect.return_value = client
-        dest = ClickHouseDestination()
-        dest._swap_shadow_created = True
-        dest._swap_table = "analytics.scores"
-
-        with pytest.raises(RuntimeError, match="drop failed"):
-            dest.reset_write_state(_config(), _options(mode="replace", replace_strategy="swap"))
-
-        assert dest._swap_shadow_created is False
-        assert dest._swap_table is None
-
-    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
-    def test_reset_write_state_clears_swap_state_when_close_fails(
-        self, mock_connect: MagicMock
-    ) -> None:
-        client = _fake_client()
-        client.close.side_effect = RuntimeError("close failed")
-        mock_connect.return_value = client
-        dest = ClickHouseDestination()
-        dest._swap_shadow_created = True
-        dest._swap_table = "analytics.scores"
-
-        with pytest.raises(RuntimeError, match="close failed"):
-            dest.reset_write_state(_config(), _options(mode="replace", replace_strategy="swap"))
-
-        assert dest._swap_shadow_created is False
-        assert dest._swap_table is None
 
     @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
     def test_swap_creates_shadow_only_once_across_batches(self, mock_connect: MagicMock) -> None:

@@ -1280,7 +1280,7 @@ def test_retry_staged_destination_excludes_ledger_and_audit(
     assert audit_trail.logged == []
 
 
-def test_retry_swap_mode_replace_is_rejected_before_replay(
+def test_retry_swap_mode_replace_excludes_ledger_and_audit(
     ledger_audit_project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Mirrors run_sync()'s own _swap_mode exclusion: mode: replace with
@@ -1312,9 +1312,8 @@ def test_retry_swap_mode_replace_is_rejected_before_replay(
 
     result = runner.invoke(app, ["retry", "post_users"])
 
-    assert result.exit_code == 1
-    assert "cannot replay a non-dry-run replace or mirror sync" in str(result.exception)
-    assert dest.calls == []
+    assert result.exit_code == 0, result.output
+    assert "2 succeeded, 0 still failing" in result.output
     assert ledger.checked == []
     assert ledger.marked == []
     assert audit_trail.logged == []

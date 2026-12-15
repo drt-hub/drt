@@ -753,6 +753,16 @@ class TestPostgresJsonColumns:
 
 
 class TestPostgresReplaceSwap:
+    def test_reset_write_state_keeps_swap_shadow_for_orphan_cleanup(self) -> None:
+        dest = PostgresDestination()
+        dest._swap_shadow_created = True
+        dest._swap_table = "public.scores"
+
+        dest.reset_write_state(_config(), _options(mode="replace", replace_strategy="swap"))
+
+        assert dest._swap_shadow_created is True
+        assert dest._swap_table == "public.scores"
+
     @patch("drt.destinations.postgres.PostgresDestination._connect")
     def test_swap_creates_shadow_then_inserts(self, mock_connect: MagicMock) -> None:
         conn = _fake_connection()

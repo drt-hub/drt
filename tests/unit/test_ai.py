@@ -1473,7 +1473,8 @@ def test_ai_fail_stops_before_later_batches_and_completion(tmp_path: Path) -> No
     assert state.last_cursor_value == "2025-12-31"
 
 
-def test_ai_skip_clamps_watermark_across_later_batches(tmp_path: Path) -> None:
+def test_legacy_ai_skip_advances_to_best_success_below_failed_row(tmp_path: Path) -> None:
+    """Legacy destinations keep the greatest safe cursor below an AI failure."""
     from drt.engine.observer import StatePersistingObserver
     from drt.state.manager import StateManager, SyncState
 
@@ -1540,7 +1541,7 @@ def test_ai_skip_clamps_watermark_across_later_batches(tmp_path: Path) -> None:
     assert [row["id"] for call in destination.calls for row in call] == [1, 3, 4]
     state = state_manager.get_last_sync(sync.name)
     assert state is not None
-    assert state.last_cursor_value == "2025-12-31"
+    assert state.last_cursor_value == "2026-01-01"
 
 
 def test_ai_skip_clamps_to_lowest_failed_cursor_across_batches(tmp_path: Path) -> None:

@@ -15,13 +15,12 @@ import time
 from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
-from enum import Enum
 from functools import partial
 from itertools import chain, islice
 from pathlib import Path
 from queue import Empty, Queue
 from threading import Thread
-from typing import Any, Literal, cast
+from typing import Any, Literal
 
 from jsonschema import Draft202012Validator
 
@@ -207,126 +206,14 @@ _BACKFILL_FAILURE_WINDOW_FIELDS = (
 )
 
 
-class RunOutcome(str, Enum):
-    """Engine-owned decision for whether destination work may be committed."""
-
-    COMPLETE = "complete"
-    ABORT = "abort"
-
-    @property
-    def complete(self) -> bool:
-        """Whether the run satisfied the destructive-commit gate."""
-        return self is RunOutcome.COMPLETE
-
-
-def calculate_run_outcome(
+def _outcome_aware_run_complete(
     result: SyncResult,
     *,
-    body_returned_normally: bool,
-    source_consumed: bool,
-    unforced_guard_failure: bool = False,
-) -> RunOutcome:
-    """Calculate the engine-owned completion gate from stable run facts.
-
-    A run is complete only when the body returned normally, the source stream
-    was consumed, no rows failed, the run was not interrupted, and no
-    unforced guard failure occurred.  Forced guard trips are explicit operator
-    approval and therefore do not make an otherwise complete run abort.
-    """
-    if not body_returned_normally:
-        return RunOutcome.ABORT
-    if not source_consumed or result.interrupted or result.failed > 0 or unforced_guard_failure:
-        return RunOutcome.ABORT
-    return RunOutcome.COMPLETE
-
-
-def _commit_failure_is_delivery_unknown(error: BaseException | SyncResult) -> bool:
-    """Recognize the destination's content-free ambiguous-commit marker."""
-    if isinstance(error, SyncResult):
-        messages = [*error.errors, *(row.error_message for row in error.row_errors)]
-        return any(
-            re.search(r"delivery[- ]?unknown", message.casefold()) is not None
-            for message in messages
-        )
-    if bool(getattr(error, "delivery_unknown", False)):
-        return True
-    message = str(error).casefold()
-    return "delivery unknown" in message or "delivery-unknown" in message
-
-
-def _commit_result_has_failure(result: SyncResult) -> bool:
-    """Recognize every failure marker a commit result can report."""
-    return bool(
-        result.failed
-        or result.errors
-        or result.row_errors
-        or _commit_failure_is_delivery_unknown(result)
-    )
-
-
-def _dispatch_commit(
-    destination: Destination | StagedDestination,
-    config: Any,
-    sync_options: Any,
-) -> SyncResult | None:
-    """Dispatch one complete-run commit, preferring the additive capability."""
-    if isinstance(destination, OutcomeAwareFinalizer):
-        sync_options._outcome_aware_commit_attempted = True
-        try:
-            result = destination.commit_sync(config, sync_options)
-        except BaseException:
-            # A commit exception leaves the target outcome unknown even when
-            # the destination did not attach its own delivery-unknown marker.
-            # Never run abort_sync after that point: it may destroy a commit
-            # that already reached the live target.
-            sync_options._outcome_aware_commit_delivery_unknown = True
-            raise
-        if result is not None and _commit_failure_is_delivery_unknown(result):
-            sync_options._outcome_aware_commit_delivery_unknown = True
-        if result is None or not _commit_result_has_failure(result):
-            sync_options._outcome_aware_commit_succeeded = True
-        return result
-
-    finalizer = getattr(destination, "finalize_sync", None)
-    if callable(finalizer):
-        return cast(SyncResult | None, finalizer(config, sync_options))
-    return None
-
-
-def _merge_commit_result(total: SyncResult, commit_result: SyncResult) -> None:
-    """Merge an optional commit result into the aggregate run result."""
-    total.success += commit_result.success
-    total.failed += commit_result.failed
-    total.skipped += commit_result.skipped
-    total.skipped_no_match += commit_result.skipped_no_match
-    total.kept_values += commit_result.kept_values
-    total.errors.extend(commit_result.errors)
-    total.row_errors.extend(getattr(commit_result, "row_errors", []))
-    if _commit_result_has_failure(commit_result) and commit_result.failed == 0:
-        total.failed += 1
-
-
-def _abort_incomplete_destination(
-    destination: Destination | StagedDestination,
-    config: Any,
-    sync_options: Any,
-    observer: SyncObserver,
-    sync_name: str,
-) -> None:
-    """Discard incomplete outcome-aware work, preserving ambiguous commits."""
-    if not isinstance(destination, OutcomeAwareFinalizer):
-        return
-    if getattr(sync_options, "_outcome_aware_commit_succeeded", False):
-        return
-    if getattr(sync_options, "_outcome_aware_commit_delivery_unknown", False):
-        return
-    if getattr(sync_options, "_outcome_aware_abort_called", False):
-        return
-    sync_options._outcome_aware_abort_called = True
-    try:
-        destination.abort_sync(config, sync_options)
-    except Exception as exc:  # noqa: BLE001 — abort is best-effort cleanup
-        observer.on_warning(sync_name, f"Destination abort cleanup failed: {exc}")
+    stream_consumed: bool,
+    contract_failed: bool,
+) -> bool:
+    """Return whether an outcome-aware destination may commit this run."""
+    return stream_consumed and not result.interrupted and not result.failed and not contract_failed
 
 
 def _attach_backfill_failure_metadata(exc: BaseException, result: SyncResult) -> None:
@@ -1499,11 +1386,9 @@ def run_sync(
         sync.columns, sync.sync.field_mappings, sync.sync.mask
     )
     sync.sync._source_column_metadata_loaded = False
-    setattr(sync.sync, "_outcome_aware_commit_attempted", False)
-    setattr(sync.sync, "_outcome_aware_commit_delivery_unknown", False)
-    setattr(sync.sync, "_outcome_aware_commit_succeeded", False)
-    setattr(sync.sync, "_outcome_aware_abort_called", False)
-    setattr(sync.sync, "_unforced_guard_failure", False)
+    if isinstance(destination, OutcomeAwareFinalizer):
+        sync.sync._outcome_aware_commit_attempted = False
+        sync.sync._outcome_aware_commit_succeeded = False
     raised: BaseException | None = None
     tracer = get_tracer()
 
@@ -1620,27 +1505,6 @@ def run_sync(
                     raised._drt_guards = forced_guards_outcome  # type: ignore[attr-defined]
                 except Exception:  # noqa: BLE001 — metadata must not mask failure
                     pass
-
-        # Outcome-aware destinations get an explicit, non-destructive abort
-        # for every incomplete real run. This is deliberately before the
-        # unconditional write-state reset and is skipped after an ambiguous
-        # commit because the live target may already have changed.
-        if not dry_run:
-            outcome = calculate_run_outcome(
-                total_result,
-                body_returned_normally=raised is None,
-                source_consumed=getattr(total_result, "_stream_consumed", False),
-                unforced_guard_failure=bool(getattr(sync.sync, "_unforced_guard_failure", False)),
-            )
-            if not outcome.complete:
-                _abort_incomplete_destination(
-                    destination,
-                    sync.destination,
-                    sync.sync,
-                    observer,
-                    sync.name,
-                )
-
         if not dry_run and (
             raised is not None or total_result.failed > 0 or total_result.interrupted
         ):
@@ -1665,32 +1529,11 @@ def run_sync(
         # Skip dry-run so test/preview invocations don't pollute history.
         if not dry_run and history_manager is not None:
             try:
-                incomplete_outcome_aware = (
-                    isinstance(destination, OutcomeAwareFinalizer)
-                    and calculate_run_outcome(
-                        total_result,
-                        body_returned_normally=raised is None,
-                        source_consumed=getattr(total_result, "_stream_consumed", False),
-                        unforced_guard_failure=bool(
-                            getattr(sync.sync, "_unforced_guard_failure", False)
-                        ),
-                    )
-                    is RunOutcome.ABORT
-                )
                 hook_partial_failure = hook_failure_metadata(raised) if raised else None
                 if raised is not None:
                     status = "partial" if hook_partial_failure is not None else "failed"
                 elif total_result.interrupted:
-                    # Preserve the legacy interruption status even when an
-                    # outcome-aware destination correctly aborts the run.
                     status = "partial"
-                elif incomplete_outcome_aware:
-                    # An outcome-aware destination did not commit this run.
-                    # This can happen without an exception (for example, an
-                    # unforced guard), so do not record it as a successful
-                    # history entry merely because no row failure was
-                    # reported.
-                    status = "failed"
                 elif total_result.failed == 0:
                     status = "success"
                 elif total_result.success > 0:
@@ -1775,6 +1618,20 @@ def run_sync(
                 audit_trail.prune(sync.name, audit_retain_days)
             except Exception as exc:  # noqa: BLE001 — best-effort
                 observer.on_warning(sync.name, f"Compliance audit log prune failure: {exc}")
+
+        # Outcome-aware destinations get an explicit non-destructive cleanup
+        # for incomplete runs. Legacy destinations intentionally stay on the
+        # origin/main lifecycle below. Once commit_sync() has been attempted,
+        # the outcome may be ambiguous, so do not guess by calling abort_sync().
+        if (
+            not dry_run
+            and isinstance(destination, OutcomeAwareFinalizer)
+            and not getattr(sync.sync, "_outcome_aware_commit_attempted", False)
+        ):
+            try:
+                destination.abort_sync(sync.destination, sync.sync)
+            except Exception as exc:  # noqa: BLE001 — best-effort cleanup
+                observer.on_warning(sync.name, f"Destination abort cleanup failed: {exc}")
 
         # Guaranteed destination write-state reset (#1145) — fires on every
         # exit path (success, exception, interruption), unlike
@@ -2138,7 +1995,6 @@ def _run_backfill_body(
     )
     total_result.cursor_value_used = _stringify_cursor_value(effective_start)
     total_result.watermark_lag = watermark_lag
-    total_result._stream_consumed = True
 
     if dry_run:
         _run_pre_extract_hook(
@@ -2194,18 +2050,15 @@ def _run_backfill_body(
                 }
             )
         total_result.duration_seconds = round(time.perf_counter() - t0, 3)
-        backfill_complete = total_result.failed == 0 and not total_result.interrupted
-        if not isinstance(destination, OutcomeAwareFinalizer) or backfill_complete:
-            observer.on_sync_completed(
-                sync.name, total_result, started_at, final_checkpoint, cursor_field
-            )
+        observer.on_sync_completed(
+            sync.name, total_result, started_at, final_checkpoint, cursor_field
+        )
         return total_result
 
     for index, bounds in enumerate(windows):
         low, high = bounds
         if stop_event is not None and stop_event.is_set():
             total_result.interrupted = True
-            total_result._stream_consumed = False
             observer.on_interrupted(sync.name, 0)
             _mark_failed_backfill_window(summary, index, low, high)
             _flush_uncheckpointed_window(observer, sync.name, total_result, original_error=None)
@@ -2258,7 +2111,6 @@ def _run_backfill_body(
                     allow_ai_execution=allow_ai_execution,
                 )
             except BaseException as exc:
-                total_result._stream_consumed = False
                 _accumulate_result(total_result, window_result)
                 detail = {
                     "index": index,
@@ -2284,16 +2136,7 @@ def _run_backfill_body(
 
             _accumulate_result(total_result, window_result)
             window_succeeded = window_result._stream_consumed and not window_result.interrupted
-            if isinstance(destination, OutcomeAwareFinalizer):
-                window_succeeded = calculate_run_outcome(
-                    window_result,
-                    body_returned_normally=True,
-                    source_consumed=window_result._stream_consumed,
-                    unforced_guard_failure=bool(
-                        getattr(sync.sync, "_unforced_guard_failure", False)
-                    ),
-                ).complete
-            elif sync.sync.on_error == "fail" and window_result.failed:
+            if sync.sync.on_error == "fail" and window_result.failed:
                 window_succeeded = False
 
             detail = {
@@ -2313,7 +2156,6 @@ def _run_backfill_body(
                 window_span, index=index, low=low, high=high, result=window_result
             )
             if not window_succeeded:
-                total_result._stream_consumed = False
                 _mark_failed_backfill_window(summary, index, low, high)
                 window_span.set_status(build_status(ok=False))
                 _window_event(observer, "window_failed", sync.name, index, low, high, None)
@@ -2347,7 +2189,6 @@ def _run_backfill_body(
                     sync.name, started_at, total_result, cursor_field, high
                 )
             except BaseException as exc:
-                total_result._stream_consumed = False
                 detail["status"] = "failed"
                 detail["checkpoint"] = "failed"
                 _mark_failed_backfill_window(summary, index, low, high)
@@ -2361,13 +2202,7 @@ def _run_backfill_body(
             _window_event(observer, "window_completed", sync.name, index, low, high, window_result)
 
     total_result.duration_seconds = round(time.perf_counter() - t0, 3)
-    backfill_complete = (
-        total_result._stream_consumed and total_result.failed == 0 and not total_result.interrupted
-    )
-    if not isinstance(destination, OutcomeAwareFinalizer) or backfill_complete:
-        observer.on_sync_completed(
-            sync.name, total_result, started_at, final_checkpoint, cursor_field
-        )
+    observer.on_sync_completed(sync.name, total_result, started_at, final_checkpoint, cursor_field)
     return total_result
 
 
@@ -2668,12 +2503,6 @@ def _run_sync_body(
     _check_mode_supported(sync.sync.mode, destination)
     _check_match_policy_supported(sync.sync.match_policy, destination)
     _check_write_policy_supported(sync.sync, destination)
-    # A window is its own commit boundary. Reset these per-window markers so
-    # a successful earlier window cannot suppress abort cleanup for a later
-    # incomplete window.
-    setattr(sync.sync, "_outcome_aware_commit_attempted", False)
-    setattr(sync.sync, "_outcome_aware_commit_delivery_unknown", False)
-    setattr(sync.sync, "_outcome_aware_commit_succeeded", False)
     # SyncOptions can be reused across invocations. Reset the private
     # finalize-time signal before extraction, then flip it only when the
     # cooperative stop path actually truncates the source stream.
@@ -3050,8 +2879,6 @@ def _run_sync_body(
         if idempotency_ledger is not None and not is_staged and not _swap_mode
         else None
     )
-    deferred_commit_ledger_keys: list[str] = []
-    deferred_commit_audit_entries: list[AuditEntry] = []
 
     # Compliance audit trail (#1100) — same exclusions as the ledger above,
     # for the same reason: a batch's reported success under `is_staged` or
@@ -3238,7 +3065,9 @@ def _run_sync_body(
                     val = row.get(cursor_field)
                     if val is not None:
                         str_val = _stringify_cursor_value(val)
-                        if ai_watermark_ceiling is not None:
+                        if ai_watermark_ceiling is not None and not _cursor_gt(
+                            ai_watermark_ceiling, str_val
+                        ):
                             continue
                         if new_cursor_value is None or _cursor_gt(str_val, new_cursor_value):
                             new_cursor_value = str_val
@@ -3470,11 +3299,24 @@ def _run_sync_body(
                         elif ai_safe_cursor_value is None:
                             ai_safe_cursor_value = last_cursor_value
 
-                        # Once an AI row fails, keep the whole run's cursor at
-                        # its durable starting point. Later successful model
-                        # calls must not advance past a row that never reached
-                        # the destination.
-                        ai_safe_cursor_value = last_cursor_value
+                        # The failed cursor is an exclusive ceiling: persisting
+                        # it would skip the failed row for sources whose next
+                        # extraction uses ``cursor > watermark``. Track only
+                        # this batch's greatest successful cursor below the
+                        # lowest failed cursor, then merge that scalar into the
+                        # run-level safe candidate.
+                        assert ai_watermark_ceiling is not None
+                        failed_indices = {failed_index for failed_index, _, _ in ai_failures}
+                        for index, cursor in enumerate(batch_cursor_values):
+                            if index in failed_indices or cursor is None:
+                                continue
+                            candidate = _stringify_cursor_value(cursor)
+                            if not _cursor_gt(ai_watermark_ceiling, candidate):
+                                continue
+                            if ai_safe_cursor_value is None or _cursor_gt(
+                                candidate, ai_safe_cursor_value
+                            ):
+                                ai_safe_cursor_value = candidate
                         new_cursor_value = ai_safe_cursor_value
 
                 failed_indices = {failed_index for failed_index, _, _ in ai_failures}
@@ -3499,7 +3341,9 @@ def _run_sync_body(
                         if cursor is None:
                             continue
                         candidate = _stringify_cursor_value(cursor)
-                        if ai_watermark_ceiling is not None:
+                        if ai_watermark_ceiling is not None and not _cursor_gt(
+                            ai_watermark_ceiling, candidate
+                        ):
                             continue
                         if new_cursor_value is None or _cursor_gt(candidate, new_cursor_value):
                             new_cursor_value = candidate
@@ -3729,10 +3573,10 @@ def _run_sync_body(
                 # (result.row_errors[*].batch_index indexes into the
                 # record_batch just sent). Ordinary destinations write both
                 # records here, keeping the crash-loses-data window scoped to
-                # one batch. Outcome-aware destinations defer both mutations
-                # until commit_sync() succeeds; a PendingFlushCapable
-                # backfill destination defers them until flush_pending()
-                # acknowledges durable target acceptance.
+                # one batch. A PendingFlushCapable backfill destination only
+                # queued these successes, so the window driver defers both
+                # mutations until flush_pending() acknowledges durable target
+                # acceptance.
                 needs_delivered_at = (
                     idempotency_ledger is not None
                     and any(k is not None for k in batch_idempotency_keys)
@@ -3752,13 +3596,7 @@ def _run_sync_body(
                     defer_until_flush = window_bounds is not None and isinstance(
                         destination, PendingFlushCapable
                     )
-                    defer_until_commit = (
-                        isinstance(destination, OutcomeAwareFinalizer) and not defer_until_flush
-                    )
-                    if defer_until_commit:
-                        deferred_commit_ledger_keys.extend(delivered_keys)
-                        deferred_commit_audit_entries.extend(audit_entries)
-                    elif defer_until_flush:
+                    if defer_until_flush:
                         total_result._deferred_ledger_keys.extend(delivered_keys)
                         total_result._deferred_audit_entries.extend(audit_entries)
                     else:
@@ -3864,34 +3702,19 @@ def _run_sync_body(
         sync.sync._interrupted = True
         observer.on_interrupted(sync.name, batches_processed)
 
-    run_outcome = calculate_run_outcome(
-        total_result,
-        body_returned_normally=True,
-        source_consumed=stream_consumed,
-        unforced_guard_failure=bool(getattr(sync.sync, "_unforced_guard_failure", False)),
-    )
-
     # Finalize staged destinations (upload file, trigger job, poll).
     # finalize() is authoritative for staged success/failed counts —
     # stage() only buffers, so records aren't "successful" until finalize.
     if (
         is_staged
         and not dry_run
-        and run_outcome.complete
+        and not isinstance(destination, OutcomeAwareFinalizer)
+        and stream_consumed
         and (staged_count > 0 or window_bounds is not None)
     ):
         assert isinstance(destination, StagedDestination)
-        try:
-            with _stage_ctx("destination"):
-                finalize_result = destination.finalize(sync.destination, sync.sync)
-        except BaseException:
-            # finalize() may have cut over before an unrelated exception was
-            # raised.  Unless the destination explicitly proves that the
-            # failure happened before commit, the live outcome is unknown and
-            # abort_sync must not destroy data that may already be delivered.
-            if isinstance(destination, OutcomeAwareFinalizer):
-                setattr(sync.sync, "_outcome_aware_commit_delivery_unknown", True)
-            raise
+        with _stage_ctx("destination"):
+            finalize_result = destination.finalize(sync.destination, sync.sync)
         if window_bounds is not None and finalize_result.total != staged_count:
             raise RuntimeError(
                 f"Destination contract violation for sync '{sync.name}': staged finalize() "
@@ -3917,18 +3740,6 @@ def _run_sync_body(
                         f"destination_error for AI-enriched row; row_ref={row_ref}"
                     )
         total_result.row_errors.extend(finalize_row_errors)
-        ambiguous_finalize = _commit_failure_is_delivery_unknown(finalize_result)
-        if isinstance(destination, OutcomeAwareFinalizer) and ambiguous_finalize:
-            setattr(sync.sync, "_outcome_aware_commit_delivery_unknown", True)
-        if finalize_result.failed > 0:
-            total_result._stream_consumed = False
-            stream_consumed = False
-        elif ambiguous_finalize:
-            total_result.failed += 1
-            total_result._stream_consumed = False
-            stream_consumed = False
-        elif isinstance(destination, OutcomeAwareFinalizer):
-            setattr(sync.sync, "_outcome_aware_commit_succeeded", True)
 
         if ai_config is not None and ai_config.skip_unchanged and ai_cache is not None:
             cache_entries = {
@@ -4030,53 +3841,52 @@ def _run_sync_body(
     # (e.g. swap-finalize for replace_strategy=swap on Postgres/MySQL/ClickHouse).
     # The hook is intentionally NOT a Protocol — destinations opt in by simply
     # defining a finalize_sync() method.
-    run_outcome = calculate_run_outcome(
-        total_result,
-        body_returned_normally=True,
-        source_consumed=stream_consumed,
-        unforced_guard_failure=bool(getattr(sync.sync, "_unforced_guard_failure", False)),
-    )
-    # Outcome-aware destinations commit only a complete run (ADR 0030). Legacy
-    # duck-typed finalize_sync() keeps its pre-ADR trigger (stream fully
-    # consumed) so existing destinations behave exactly as before.
-    finalize_allowed = (
-        run_outcome.complete if isinstance(destination, OutcomeAwareFinalizer) else stream_consumed
-    )
-    if not is_staged and not dry_run and finalize_allowed and not contract_failed:
+    if (
+        not dry_run
+        and isinstance(destination, OutcomeAwareFinalizer)
+        and _outcome_aware_run_complete(
+            total_result,
+            stream_consumed=stream_consumed,
+            contract_failed=contract_failed,
+        )
+    ):
+        sync.sync._outcome_aware_commit_attempted = True
         with _stage_ctx("destination"):
-            commit_result = _dispatch_commit(destination, sync.destination, sync.sync)
+            commit_result = destination.commit_sync(sync.destination, sync.sync)
         if commit_result is not None:
-            if isinstance(destination, OutcomeAwareFinalizer):
-                _merge_commit_result(total_result, commit_result)
-            else:
-                # Keep the legacy duck-typed hook's aggregate semantics
-                # byte-for-byte compatible; the extended counters belong to
-                # the additive outcome-aware capability only.
-                total_result.success += commit_result.success
-                total_result.failed += commit_result.failed
-                total_result.errors.extend(commit_result.errors)
-                total_result.row_errors.extend(getattr(commit_result, "row_errors", []))
+            total_result.success += commit_result.success
+            total_result.failed += commit_result.failed
+            total_result.skipped += commit_result.skipped
+            total_result.skipped_no_match += commit_result.skipped_no_match
+            total_result.kept_values += commit_result.kept_values
+            total_result.errors.extend(commit_result.errors)
+            total_result.row_errors.extend(getattr(commit_result, "row_errors", []))
             if commit_result.failed > 0:
                 total_result._stream_consumed = False
                 stream_consumed = False
+        if stream_consumed and total_result.failed == 0:
+            sync.sync._outcome_aware_commit_succeeded = True
 
-        if (
-            isinstance(destination, OutcomeAwareFinalizer)
-            and getattr(sync.sync, "_outcome_aware_commit_succeeded", False)
-            and (deferred_commit_ledger_keys or deferred_commit_audit_entries)
-        ):
-            _record_confirmed_delivery(
-                idempotency_ledger=idempotency_ledger,
-                audit_trail=audit_trail,
-                sync_name=sync.name,
-                run_id=total_result.run_id,
-                sync_run_id=total_result.sync_run_id,
-                destination_type=sync.destination.type,
-                delivered_keys=deferred_commit_ledger_keys,
-                audit_entries=deferred_commit_audit_entries,
-                delivered_at=datetime.now(timezone.utc).isoformat(),
-                renew_idempotency_marks=renew_idempotency_marks,
-            )
+    # Legacy destinations intentionally retain the exact finalize_sync()
+    # trigger and result handling that predates OutcomeAwareFinalizer.
+    if (
+        not is_staged
+        and not dry_run
+        and not isinstance(destination, OutcomeAwareFinalizer)
+        and stream_consumed
+        and not contract_failed
+    ):
+        finalizer = getattr(destination, "finalize_sync", None)
+        if callable(finalizer):
+            with _stage_ctx("destination"):
+                finalize_result = finalizer(sync.destination, sync.sync)
+            if finalize_result is not None:
+                total_result.success += finalize_result.success
+                total_result.failed += finalize_result.failed
+                total_result.errors.extend(finalize_result.errors)
+                total_result.row_errors.extend(getattr(finalize_result, "row_errors", []))
+                if finalize_result.failed > 0:
+                    total_result._stream_consumed = False
 
     if sync.sync._forced_guard_trips:
         total_result.guards = {
@@ -4192,25 +4002,10 @@ def _run_sync_body(
     # data that was only previewed, never sent (#978) — new_cursor_value
     # above reflects rows *seen* during extraction regardless of dry_run,
     # since extraction itself is not skipped; only destination.load() is.
-    completion_outcome = calculate_run_outcome(
-        total_result,
-        body_returned_normally=True,
-        source_consumed=getattr(total_result, "_stream_consumed", False),
-        unforced_guard_failure=bool(getattr(sync.sync, "_unforced_guard_failure", False)),
-    )
-    # Only outcome-aware destinations use the stricter completion gate. Legacy
-    # destinations retain the origin/main completion event and cursor exactly.
-    completion_event_allowed = completion_outcome.complete or not isinstance(
-        destination, OutcomeAwareFinalizer
-    )
-    if notify_completion and completion_event_allowed:
+    if notify_completion:
         try:
             observer.on_sync_completed(
-                sync.name,
-                total_result,
-                started_at,
-                new_cursor_value,
-                cursor_field,
+                sync.name, total_result, started_at, new_cursor_value, cursor_field
             )
         except BaseException as exc:
             _mark_post_load_replay_warning(exc, total_result, observer, sync.name)
