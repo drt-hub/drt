@@ -14,7 +14,7 @@ if TYPE_CHECKING:
 
 def _history_entry_to_mcp_dict(entry: Any) -> dict[str, Any]:
     """Keep history metadata while replacing runtime text with categories."""
-    result = entry.to_json_dict()
+    result: dict[str, Any] = entry.to_json_dict()
     errors = result.get("errors", [])
     if isinstance(errors, list):
         result["errors"] = ["runtime" for _ in errors]
