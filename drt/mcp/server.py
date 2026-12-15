@@ -445,7 +445,8 @@ def create_server(project_dir: Path | None = None) -> Any:
 
         Returns:
             Dict of sync_name → last run status (last_run_at, records_synced,
-            status, last_cursor_value); with ``check``, the freshness verdict.
+            status, redacted last_cursor_value, has_cursor, and an error
+            category); with ``check``, the freshness verdict.
         """
         return _get_status(ctx, sync_name, check, allow_empty)
 
@@ -464,7 +465,8 @@ def create_server(project_dir: Path | None = None) -> Any:
             sync_name: Sync to inspect. If omitted, returns all syncs.
 
         Returns:
-            The stored watermark, last run time, status and row count.
+            The last run time, status and row count. The stored watermark is
+            intentionally represented as ``null`` in this untrusted view.
         """
         return _state_show(ctx, sync_name)
 
@@ -521,8 +523,9 @@ def create_server(project_dir: Path | None = None) -> Any:
         Returns:
             Dict with ``entries`` list, each entry containing sync_name,
             started_at, completed_at, duration_seconds, status, records_synced,
-            records_failed, errors (truncated), and cursor_value_used. Runs
-            applied from a reviewed plan also carry ``plan_id`` and
+            records_failed, categorized errors (truncated), and a redacted
+            cursor_value_used. Runs applied from a reviewed plan also carry
+            ``plan_id`` and
             ``approved_by``; runs that tripped or forced a change guard carry
             ``guards``.
         """
@@ -695,12 +698,11 @@ def create_server(project_dir: Path | None = None) -> Any:
                 last-run state (status, records synced, timestamps), recent
                 run history (``runs``), and DLQ depth.
             full_labels: Keep verbatim connection details (endpoints, senders,
-                buckets) in destination labels and embedded error text, and
-                include personal-data fields such as ``owner_email`` and
-                run-history ``approved_by``.
-                Defaults to the same docs-safe output as the CLI (#696/#698);
-                enable only when the manifest stays in a trusted context,
-                mirroring ``drt docs generate --full-labels``.
+                buckets) in destination labels and include personal-data fields
+                such as ``owner_email`` and run-history ``approved_by``. Runtime
+                error and cursor values remain redacted in this MCP view.
+                Defaults to the same docs-safe output as the CLI (#696/#698),
+                mirroring ``drt docs generate --full-labels`` for labels only.
             history_depth: Recent runs per sync to embed when *include_state*
                 (newest first; 0 disables). Mirrors ``--history-depth``.
             manifest_path: dbt manifest used by ``contract.source: dbt``;

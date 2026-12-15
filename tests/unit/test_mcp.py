@@ -1035,6 +1035,80 @@ async def test_get_status_after_state_saved(server, project_dir: Path) -> None:
     assert result["notify"]["status"] == "success"
 
 
+@pytest.mark.asyncio
+async def test_get_status_redacts_runtime_error_and_cursor(
+    server: FastMCP, project_dir: Path
+) -> None:
+    from drt.state.manager import StateManager, SyncState
+
+    secret_error = "recognisable_status_exception_1430"
+    secret_cursor = "recognisable_status_cursor_1430"
+    StateManager(project_dir).save_sync(
+        SyncState(
+            sync_name="notify",
+            last_run_at="2026-03-30T12:00:00",
+            records_synced=0,
+            status="failed",
+            error=secret_error,
+            last_cursor_value=secret_cursor,
+        )
+    )
+
+    result = await call(server, "drt_get_status", sync_name="notify")
+
+    assert secret_error not in str(result)
+    assert secret_cursor not in str(result)
+    assert result["notify"]["status"] == "failed"
+    assert result["notify"]["error"] is None
+    assert result["notify"]["error_category"] == "runtime"
+    assert result["notify"]["last_cursor_value"] is None
+    assert result["notify"]["has_cursor"] is True
+
+
+def test_get_status_rejects_allow_empty_without_check() -> None:
+    from drt.mcp.tools.get_status import get_status
+
+    result = get_status(object(), allow_empty=True)
+
+    assert result == {"error": "allow_empty only applies together with check=True."}
+
+
+def test_get_status_check_keeps_only_freshness_metadata(monkeypatch: pytest.MonkeyPatch) -> None:
+    from types import SimpleNamespace
+
+    from drt.mcp.tools.get_status import get_status
+
+    class _State:
+        @staticmethod
+        def get_all() -> dict[str, object]:
+            return {}
+
+    class _Verdict:
+        sync_name = "daily"
+
+        @staticmethod
+        def to_dict() -> dict[str, object]:
+            return {"sync": "daily", "state": "never_run", "severity": "warn"}
+
+    bundle = SimpleNamespace(history=object(), state=_State())
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", lambda *_args: bundle)
+    monkeypatch.setattr("drt.engine.freshness.evaluate_freshness", lambda *_args: [_Verdict()])
+    monkeypatch.setattr("drt.engine.freshness.has_failure", lambda _verdicts: False)
+
+    ctx = SimpleNamespace(
+        project_dir=None,
+        load_project_for_state=lambda: SimpleNamespace(),
+        load_syncs=lambda: [SimpleNamespace(name="daily"), SimpleNamespace(name="unmonitored")],
+    )
+
+    result = get_status(ctx, check=True)
+
+    assert result["ok"] is True
+    assert result["checked"] == 1
+    assert result["unmonitored"] == ["unmonitored"]
+    assert result["syncs"] == [{"sync": "daily", "state": "never_run", "severity": "warn"}]
+
+
 # ---------------------------------------------------------------------------
 # drt_get_schema
 # ---------------------------------------------------------------------------
@@ -2053,7 +2127,7 @@ async def test_run_test_drops_runtime_record_values(tmp_path: Path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_get_manifest_drops_runtime_errors_but_full_labels_keeps_them(
+async def test_get_manifest_drops_runtime_values_even_with_full_labels(
     server: FastMCP, project_dir: Path
 ) -> None:
     exception_text = "recognisable_runtime_exception_1430"
@@ -2069,7 +2143,7 @@ async def test_get_manifest_drops_runtime_errors_but_full_labels_keeps_them(
                     "records_synced": 0,
                     "status": "failed",
                     "error": exception_text,
-                    "last_cursor_value": None,
+                    "last_cursor_value": "recognisable_manifest_cursor_1430",
                 }
             }
         )
@@ -2086,7 +2160,7 @@ async def test_get_manifest_drops_runtime_errors_but_full_labels_keeps_them(
                 "records_synced": 0,
                 "records_failed": 1,
                 "errors": [exception_text],
-                "cursor_value_used": None,
+                "cursor_value_used": "recognisable_manifest_run_cursor_1430",
                 "dry_run": False,
             }
         )
@@ -2095,12 +2169,59 @@ async def test_get_manifest_drops_runtime_errors_but_full_labels_keeps_them(
 
     safe = await call(server, "drt_get_manifest", include_state=True)
     assert exception_text not in str(safe)
+    assert "recognisable_manifest_cursor_1430" not in str(safe)
+    assert "recognisable_manifest_run_cursor_1430" not in str(safe)
     assert safe["syncs"][0]["state"]["last_error"] is None
+    assert safe["syncs"][0]["state"]["last_cursor_value"] is None
     assert safe["syncs"][0]["runs"][0]["errors"] == []
+    assert safe["syncs"][0]["runs"][0]["cursor_value_used"] is None
 
     full = await call(server, "drt_get_manifest", include_state=True, full_labels=True)
-    assert full["syncs"][0]["state"]["last_error"] == exception_text
-    assert full["syncs"][0]["runs"][0]["errors"] == [exception_text]
+    assert exception_text not in str(full)
+    assert "recognisable_manifest_cursor_1430" not in str(full)
+    assert "recognisable_manifest_run_cursor_1430" not in str(full)
+    assert full["syncs"][0]["state"]["last_error"] is None
+    assert full["syncs"][0]["state"]["last_cursor_value"] is None
+    assert full["syncs"][0]["runs"][0]["errors"] == []
+    assert full["syncs"][0]["runs"][0]["cursor_value_used"] is None
+    assert full["destinations"][0]["label"] == "rest_api (https://example.com/hook)"
+
+
+@pytest.mark.asyncio
+async def test_get_history_categorizes_errors_and_drops_cursor_values(
+    server: FastMCP, project_dir: Path
+) -> None:
+    import json
+
+    secret_error = "recognisable_history_exception_1430"
+    secret_cursor = "recognisable_history_cursor_1430"
+    history_dir = project_dir / ".drt" / "history"
+    history_dir.mkdir(parents=True)
+    (history_dir / "notify.jsonl").write_text(
+        json.dumps(
+            {
+                "sync_name": "notify",
+                "started_at": "2026-05-14T00:00:00+00:00",
+                "completed_at": "2026-05-14T00:00:05+00:00",
+                "duration_seconds": 5.0,
+                "status": "failed",
+                "records_synced": 0,
+                "records_failed": 1,
+                "errors": [secret_error, "second runtime error"],
+                "cursor_value_used": secret_cursor,
+                "dry_run": False,
+            }
+        )
+        + "\n"
+    )
+
+    result = await call(server, "drt_get_history", sync_name="notify")
+    entry = result["entries"][0]
+
+    assert secret_error not in str(result)
+    assert secret_cursor not in str(result)
+    assert entry["errors"] == ["runtime", "runtime"]
+    assert entry["cursor_value_used"] is None
 
 
 @pytest.mark.asyncio
@@ -2304,7 +2425,7 @@ async def test_state_show_reports_no_state(server: FastMCP) -> None:
 
 
 @pytest.mark.asyncio
-async def test_state_show_returns_the_stored_watermark(server: FastMCP, project_dir: Path) -> None:
+async def test_state_show_redacts_the_stored_watermark(server: FastMCP, project_dir: Path) -> None:
     from drt.state.manager import StateManager, SyncState
 
     StateManager(project_dir).save_sync(
@@ -2313,13 +2434,14 @@ async def test_state_show_returns_the_stored_watermark(server: FastMCP, project_
             last_run_at="2026-01-01T00:00:00Z",
             records_synced=7,
             status="success",
-            last_cursor_value="2026-06-01",
+            last_cursor_value="recognisable_state_cursor_1430",
         )
     )
 
     result = await call(server, "drt_state_show", sync_name="users")
 
-    assert result["state"]["last_cursor_value"] == "2026-06-01"
+    assert "recognisable_state_cursor_1430" not in str(result)
+    assert result["state"]["last_cursor_value"] is None
 
 
 @pytest.mark.asyncio

@@ -13,12 +13,13 @@ if TYPE_CHECKING:
     from drt.mcp._context import McpContext
 
 
-def _drop_embedded_runtime_errors(manifest: dict[str, Any]) -> dict[str, Any]:
-    """Drop persisted exception text from the untrusted MCP manifest view.
+def _drop_embedded_runtime_values(manifest: dict[str, Any]) -> dict[str, Any]:
+    """Drop persisted exception and cursor values from the MCP manifest view.
 
     The docs builder still owns the CLI's established best-effort redaction.
     MCP needs a stronger, tool-local boundary because arbitrary record values
     and exception text are not reliably identifiable by a string sanitizer.
+    ``full_labels`` controls labels only; runtime fields stay redacted.
     """
     for sync in manifest.get("syncs", []):
         if not isinstance(sync, dict):
@@ -26,9 +27,13 @@ def _drop_embedded_runtime_errors(manifest: dict[str, Any]) -> dict[str, Any]:
         state = sync.get("state")
         if isinstance(state, dict):
             state["last_error"] = None
+            if "last_cursor_value" in state:
+                state["last_cursor_value"] = None
         for run in sync.get("runs", []):
             if isinstance(run, dict):
                 run["errors"] = []
+                if "cursor_value_used" in run:
+                    run["cursor_value_used"] = None
     return manifest
 
 
@@ -48,4 +53,4 @@ def get_manifest(
         history_depth=history_depth,
         manifest_path=Path(manifest_path) if manifest_path is not None else None,
     ).to_dict()
-    return manifest if full_labels else _drop_embedded_runtime_errors(manifest)
+    return _drop_embedded_runtime_values(manifest)
