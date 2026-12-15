@@ -57,6 +57,15 @@ def test_render_comment_header_strips_newlines() -> None:
     assert "\r" not in header
 
 
+def test_render_comment_header_sanitizes_keys_and_quotes() -> None:
+    header = render_comment_header({"bad*/\"key": "bad'\"value"})
+
+    assert "badkey=badvalue" in header
+    assert "*/" not in header[:-2]
+    assert '"' not in header
+    assert "'" not in header
+
+
 def test_normalize_bigquery_label_lowercases_and_substitutes() -> None:
     assert normalize_bigquery_label("Users -> HubSpot") == "users----hubspot"
 

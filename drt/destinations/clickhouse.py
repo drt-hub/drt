@@ -162,7 +162,14 @@ class ClickHouseDestination:
             nonlocal statement_index
             statement = statements[statement_index]
             _validate_clickhouse_hook_statement(tagged_sql, original_sql=statement.sql)
-            settings: dict[str, Any] = {"max_execution_time": max(1, int(timeout))}
+            # ClickHouse mutations are asynchronous by default.  A post-load
+            # hook must not report success while an ALTER UPDATE/DELETE is
+            # still running, otherwise a later sync can replay its side
+            # effects before the first one has completed.
+            settings: dict[str, Any] = {
+                "max_execution_time": max(1, int(timeout)),
+                "mutations_sync": 1,
+            }
             if query_tags is not None:
                 tags = dict(query_tags)
                 tags["hook_phase"] = str(context["phase"])

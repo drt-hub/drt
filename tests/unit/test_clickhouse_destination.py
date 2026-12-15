@@ -111,10 +111,42 @@ class TestClickHouseDestinationHooks:
             "/* drt sync=users hook_phase=post_load */\nINSERT INTO audit VALUES (1)",
             settings={
                 "max_execution_time": 3,
+                "mutations_sync": 1,
                 "log_comment": "/* drt sync=users hook_phase=post_load */",
             },
         )
         client.close.assert_called_once_with()
+
+    @pytest.mark.parametrize(
+        "tags",
+        [
+            {"bad*/key": "safe"},
+            {"bad\nkey": "safe"},
+            {"bad;key": "safe"},
+            {"bad\"key": "safe"},
+            {"safe": "bad*/value\n;\""},
+        ],
+    )
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_sanitizes_unsafe_tag_keys_and_values_before_comment_guard(
+        self, mock_connect: MagicMock, tags: dict[str, str]
+    ) -> None:
+        client = _fake_client()
+        mock_connect.return_value = client
+
+        ClickHouseDestination().execute_hook(
+            [HookExecutionStatement("SELECT 1", 3.5)],
+            _config(),
+            {"phase": "post_load"},
+            tags,
+        )
+
+        sql = client.command.call_args.args[0]
+        log_comment = client.command.call_args.kwargs["settings"]["log_comment"]
+        for rendered in (sql, log_comment):
+            comment = rendered.split("\n", 1)[0]
+            assert comment.count("*/") == 1
+            assert not any(character in comment for character in (";", "\r", "\n", "'", '"'))
 
     @pytest.mark.parametrize("sql", ["SELECT 1;", "SELECT 1; SELECT 2", "SELECT ';'"])
     @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")

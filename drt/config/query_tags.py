@@ -24,7 +24,7 @@ from __future__ import annotations
 import re
 import uuid
 
-_COMMENT_UNSAFE = re.compile(r"\*/|;|[\r\n]")
+_COMMENT_UNSAFE = re.compile(r"\*/|;|[\r\n'\"]")
 
 
 def new_run_id() -> str:
@@ -60,13 +60,16 @@ def render_comment_header(tags: dict[str, str]) -> str:
     sources register against) accepts a leading block comment ahead of a
     statement, so this needs no per-connector support to be useful.
 
-    Values are stripped of ``*/``, semicolons, and newlines before rendering: they come
-    from project config (sync names, ``query_tagging.extra``) rather than
-    request-time user input, so this is corruption-proofing against a stray
-    character breaking the comment open into live SQL, not an injection
-    defense against an adversarial value.
+    Keys and values are stripped of ``*/``, semicolons, quotes, and newlines
+    before rendering: they come from project config (sync names,
+    ``query_tagging.extra``) rather than request-time user input, so this is
+    corruption-proofing against a stray character breaking the comment open
+    into live SQL, not an injection defense against an adversarial value.
     """
-    parts = " ".join(f"{k}={_COMMENT_UNSAFE.sub('', v)}" for k, v in tags.items())
+    parts = " ".join(
+        f"{_COMMENT_UNSAFE.sub('', k)}={_COMMENT_UNSAFE.sub('', v)}"
+        for k, v in tags.items()
+    )
     return f"/* drt {parts} */"
 
 
