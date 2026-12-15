@@ -995,9 +995,9 @@ def _execute_ai_batch(
                 completed_indices.add(payload[0])
                 if payload[2].error_category != "cancelled":
                     completed.append(payload)
-        request_by_index = {index: (record, request) for index, record, request in requests}
+        record_by_index = {index: record for index, record, _ in requests}
         for index in sorted(started_indices - completed_indices):
-            record, _ = request_by_index[index]
+            record = record_by_index[index]
             completed.append(
                 (
                     index,
