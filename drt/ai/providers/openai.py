@@ -347,9 +347,7 @@ class OpenAIAdapter(AiClient):
                 "OpenAI-compatible provider requests must use an explicit auth environment "
                 "variable other than OPENAI_API_KEY."
             )
-        if request.provider == "openai_compatible" and not self._api_key_allowed(
-            request, base_url
-        ):
+        if request.provider == "openai_compatible" and not self._api_key_allowed(request, base_url):
             raise RuntimeError(
                 "Refusing to send the AI API key to an unencrypted non-loopback "
                 "OpenAI-compatible endpoint."
