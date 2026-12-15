@@ -2225,6 +2225,91 @@ async def test_get_history_categorizes_errors_and_drops_cursor_values(
 
 
 @pytest.mark.asyncio
+async def test_get_history_redacts_backfill_cursor_values(
+    server: FastMCP, project_dir: Path
+) -> None:
+    import json
+
+    secrets = {
+        "requested": "recognisable_backfill_requested_cursor_1430",
+        "effective": "recognisable_backfill_effective_cursor_1430",
+        "ceiling": "recognisable_backfill_ceiling_cursor_1430",
+        "low": "recognisable_backfill_low_cursor_1430",
+        "high": "recognisable_backfill_high_cursor_1430",
+        "last": "recognisable_backfill_last_cursor_1430",
+        "checkpoint": "recognisable_backfill_checkpoint_1430",
+    }
+    history_dir = project_dir / ".drt" / "history"
+    history_dir.mkdir(parents=True)
+    (history_dir / "notify.jsonl").write_text(
+        json.dumps(
+            {
+                "sync_name": "notify",
+                "started_at": "2026-05-14T00:00:00+00:00",
+                "completed_at": "2026-05-14T00:00:05+00:00",
+                "duration_seconds": 5.0,
+                "status": "success",
+                "records_synced": 3,
+                "records_failed": 0,
+                "errors": [],
+                "cursor_value_used": secrets["last"],
+                "dry_run": False,
+                "backfill": {
+                    "requested_start": secrets["requested"],
+                    "effective_start": secrets["effective"],
+                    "ceiling": secrets["ceiling"],
+                    "window": 10,
+                    "windows": [
+                        {
+                            "low": secrets["low"],
+                            "high": secrets["high"],
+                            "last_cursor": secrets["last"],
+                            "rows_synced": 3,
+                        }
+                    ],
+                    "failed_window_bounds": {
+                        "low": secrets["low"],
+                        "high": secrets["high"],
+                    },
+                    "final_checkpoint": secrets["checkpoint"],
+                },
+            }
+        )
+        + "\n"
+    )
+
+    result = await call(server, "drt_get_history", sync_name="notify")
+    entry = result["entries"][0]
+
+    assert not any(secret in str(result) for secret in secrets.values())
+    assert entry["cursor_value_used"] is None
+    assert entry["backfill"]["requested_start"] is None
+    assert entry["backfill"]["effective_start"] is None
+    assert entry["backfill"]["ceiling"] is None
+    assert entry["backfill"]["window"] == 10
+    assert entry["backfill"]["windows"][0] == {
+        "low": None,
+        "high": None,
+        "last_cursor": None,
+        "rows_synced": 3,
+    }
+    assert entry["backfill"]["failed_window_bounds"] == {"low": None, "high": None}
+    assert entry["backfill"]["final_checkpoint"] is None
+
+
+def test_history_projection_handles_unexpected_metadata_shapes() -> None:
+    from types import SimpleNamespace
+
+    from drt.mcp.tools.get_history import _history_entry_to_mcp_dict
+
+    projected = _history_entry_to_mcp_dict(
+        SimpleNamespace(to_json_dict=lambda: {1: "safe", "errors": "unexpected"})
+    )
+
+    assert projected == {1: "safe", "errors": [], "cursor_value_used": None}
+
+
+@pytest.mark.asyncio
 async def test_get_manifest_skips_malformed_sync_entries(
     project_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
