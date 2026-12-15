@@ -41,10 +41,10 @@ MAX_STDIN_BYTES = 10 * 1024 * 1024
 MAX_STDOUT_BYTES = 8 * 1024 * 1024
 MAX_STDERR_BYTES = 64 * 1024
 DEFAULT_TIMEOUT_SECONDS = 120.0
+MAX_TURNS = 1
 CLAUDE_CODE_DISABLE_ENV = "DRT_DISABLE_CLAUDE_CODE_PROVIDER"
 CLAUDE_CODE_SKIP_PROMPT_HISTORY_ENV = "CLAUDE_CODE_SKIP_PROMPT_HISTORY"
 NO_SESSION_PERSISTENCE_FLAG = "--no-session-persistence"
-SAFE_MODE_FLAG = "--safe-mode"
 MIN_CLAUDE_CODE_VERSION = (2, 1, 259)
 MIN_CLAUDE_CODE_VERSION_TEXT = ".".join(str(part) for part in MIN_CLAUDE_CODE_VERSION)
 CLAUDE_CODE_STARTUP_WARNING = (
@@ -53,6 +53,22 @@ CLAUDE_CODE_STARTUP_WARNING = (
 )
 _CLAUDE_CODE_PROCESS_LIMIT = threading.Semaphore(1)
 _PROXY_ENV_NAMES = frozenset({"http_proxy", "https_proxy", "no_proxy"})
+_PASSTHROUGH_ENV_NAMES = frozenset(
+    {
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "MY_CLAUDE_ENDPOINT",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    }
+)
+_NEVER_FORWARD_ENV_NAMES = frozenset({"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"})
+_RELOGIN_MESSAGE = re.compile(
+    r"another Claude Code process is refreshing the login", re.IGNORECASE
+)
 logger = logging.getLogger(__name__)
 
 
@@ -96,9 +112,11 @@ def _child_environment(extra_names: list[str]) -> dict[str, str]:
     }
     # Keep proxy variable spellings usable without broadening the allowlist to
     # arbitrary case variants of other environment variables.
-    requested = set(extra_names)
+    requested = set(extra_names) & _PASSTHROUGH_ENV_NAMES
     child_env: dict[str, str] = {}
     for name, value in os.environ.items():
+        if name in _NEVER_FORWARD_ENV_NAMES:
+            continue
         is_proxy_name = name.casefold() in _PROXY_ENV_NAMES
         if not (name in exact or is_proxy_name or name in requested):
             continue
@@ -264,6 +282,10 @@ def _unknown_option(stderr: bytes) -> bool:
     )
 
 
+def _login_refreshing(stderr: bytes) -> bool:
+    return _RELOGIN_MESSAGE.search(stderr.decode("utf-8", errors="replace")) is not None
+
+
 @dataclass
 class ClaudeCodeAdapter(AiClient):
     """Run one isolated, structured-output Claude Code process per row."""
@@ -391,20 +413,26 @@ class ClaudeCodeAdapter(AiClient):
                     "--effort",
                     "--max-budget-usd",
                     NO_SESSION_PERSISTENCE_FLAG,
-                    SAFE_MODE_FLAG,
-                    "--restricted",
                     "--tools",
-                    "--disallowedTools",
                     "--disable-slash-commands",
                     "--strict-mcp-config",
+                    "--setting-sources",
+                    "--max-turns",
                     "--permission-mode",
-                    "--permission-prompts",
-                    "--settings",
-                    "--mcp-config",
                 }
                 if flag in help_text_decoded
             )
-            required = {"--output-format", "--json-schema", NO_SESSION_PERSISTENCE_FLAG}
+            required = {
+                "--output-format",
+                "--json-schema",
+                NO_SESSION_PERSISTENCE_FLAG,
+                "--setting-sources",
+                "--strict-mcp-config",
+                "--disable-slash-commands",
+                "--tools",
+                "--max-turns",
+                "--permission-mode",
+            }
             if not required <= supported:
                 raise RuntimeError(
                     "claude binary too old: upgrade; it does not document all required "
@@ -431,22 +459,28 @@ class ClaudeCodeAdapter(AiClient):
                 "--effort",
                 "--max-budget-usd",
                 NO_SESSION_PERSISTENCE_FLAG,
-                SAFE_MODE_FLAG,
-                "--restricted",
                 "--tools",
-                "--disallowedTools",
                 "--disable-slash-commands",
                 "--strict-mcp-config",
+                "--setting-sources",
+                "--max-turns",
                 "--permission-mode",
-                "--permission-prompts",
-                "--settings",
-                "--mcp-config",
             }
         )
         argv = [
             binary,
             "-p",
+            "--setting-sources",
+            "project",
+            "--strict-mcp-config",
+            "--disable-slash-commands",
+            "--tools",
+            "",
             NO_SESSION_PERSISTENCE_FLAG,
+            "--max-turns",
+            str(MAX_TURNS),
+            "--permission-mode",
+            "dontAsk",
             "--output-format",
             "json",
             "--json-schema",
@@ -458,26 +492,6 @@ class ClaudeCodeAdapter(AiClient):
             value = options.get(option)
             if value is not None and flag in supported:
                 argv.extend((flag, str(value)))
-        if SAFE_MODE_FLAG in supported:
-            argv.append(SAFE_MODE_FLAG)
-        if "--restricted" in supported:
-            argv.append("--restricted")
-        if "--tools" in supported:
-            argv.extend(("--tools", ""))
-        if "--disallowedTools" in supported:
-            argv.extend(("--disallowedTools", "mcp__*"))
-        if "--disable-slash-commands" in supported:
-            argv.append("--disable-slash-commands")
-        if "--strict-mcp-config" in supported:
-            argv.append("--strict-mcp-config")
-        if "--permission-mode" in supported:
-            argv.extend(("--permission-mode", "dontAsk"))
-        if "--permission-prompts" in supported:
-            argv.extend(("--permission-prompts", "none"))
-        if "--settings" in supported:
-            argv.extend(("--settings", "{}"))
-        if "--mcp-config" in supported:
-            argv.extend(("--mcp-config", "{}"))
         return argv
 
     @staticmethod
@@ -510,46 +524,44 @@ class ClaudeCodeAdapter(AiClient):
         try:
             with _CLAUDE_CODE_PROCESS_LIMIT:
                 with tempfile.TemporaryDirectory(prefix="drt-claude-code-") as workdir:
-                    with tempfile.TemporaryDirectory(prefix="drt-claude-config-") as config_dir:
-                        try:
-                            child_env = _child_environment(
-                                request.provider_options.get("env_passthrough", [])
-                            )
-                            # The CLI documents this variable as equivalent to
-                            # --no-session-persistence.  Set it explicitly so a
-                            # parent value cannot weaken the child boundary.
-                            child_env[CLAUDE_CODE_SKIP_PROMPT_HISTORY_ENV] = "1"
-                            child_env["CLAUDE_CONFIG_DIR"] = config_dir
-                            # A queued request may have passed the first check while
-                            # another Claude process held the semaphore. Re-check
-                            # both kill switches at the final launch boundary.
-                            self._assert_launch_allowed(request)
-                            process = subprocess.Popen(
-                                argv,
-                                stdin=subprocess.PIPE,
-                                stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE,
-                                cwd=Path(workdir),
-                                env=child_env,
-                                start_new_session=True,
-                            )
-                        except OSError:
-                            # No child exists, so no input could have been delivered.
-                            return AiOutcome("retryable", error_category="launch_failure")
-                        try:
-                            child_output = _communicate_bounded(
-                                process,
-                                prompt_bytes,
-                                _timeout_seconds(request.provider_options.get("timeout")),
-                            )
-                        except subprocess.TimeoutExpired:
-                            _kill_process_group(process)
-                            return AiOutcome("delivery_unknown", error_category="timeout")
-                        except (OSError, ValueError):
-                            # Popen succeeded: a write/read/close failure is ambiguous
-                            # even if the exception happened before communicate returned.
-                            _kill_process_group(process)
-                            return AiOutcome("delivery_unknown", error_category="io_failure")
+                    try:
+                        child_env = _child_environment(
+                            request.provider_options.get("env_passthrough", [])
+                        )
+                        # The CLI documents this variable as equivalent to
+                        # --no-session-persistence.  Set it explicitly so a
+                        # parent value cannot weaken the child boundary.
+                        child_env[CLAUDE_CODE_SKIP_PROMPT_HISTORY_ENV] = "1"
+                        # A queued request may have passed the first check while
+                        # another Claude process held the semaphore. Re-check
+                        # both kill switches at the final launch boundary.
+                        self._assert_launch_allowed(request)
+                        process = subprocess.Popen(
+                            argv,
+                            stdin=subprocess.PIPE,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            cwd=Path(workdir),
+                            env=child_env,
+                            start_new_session=True,
+                        )
+                    except OSError:
+                        # No child exists, so no input could have been delivered.
+                        return AiOutcome("retryable", error_category="launch_failure")
+                    try:
+                        child_output = _communicate_bounded(
+                            process,
+                            prompt_bytes,
+                            _timeout_seconds(request.provider_options.get("timeout")),
+                        )
+                    except subprocess.TimeoutExpired:
+                        _kill_process_group(process)
+                        return AiOutcome("delivery_unknown", error_category="timeout")
+                    except (OSError, ValueError):
+                        # Popen succeeded: a write/read/close failure is ambiguous
+                        # even if the exception happened before communicate returned.
+                        _kill_process_group(process)
+                        return AiOutcome("delivery_unknown", error_category="io_failure")
         except OSError as exc:
             if process is not None:
                 logger.warning("Claude Code temporary workspace cleanup failed: %s", exc)
@@ -564,6 +576,8 @@ class ClaudeCodeAdapter(AiClient):
             return AiOutcome("invalid_output", error_category="output_too_large")
 
         if process.returncode != 0:
+            if _login_refreshing(child_output.stderr):
+                return AiOutcome("retryable", error_category="login_refresh")
             if process.returncode == 2 or _unknown_option(child_output.stderr):
                 raise AiProviderError(
                     "claude binary too old: upgrade; it rejected the required isolation flags.",

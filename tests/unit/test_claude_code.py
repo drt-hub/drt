@@ -53,17 +53,23 @@ if probe_name == "help":
         + (
             ""
             if mode == "old_no_session"
-            else "--no-session-persistence --output-format --json-schema"
+            else "--no-session-persistence --output-format --json-schema "
+            "--tools --disable-slash-commands --strict-mcp-config "
+            "--setting-sources --max-turns --permission-mode"
             if mode == "minimal_help"
             else "--no-session-persistence --output-format --json-schema "
             "--model --effort --max-budget-usd --safe-mode --restricted --tools "
             "--disallowedTools --disable-slash-commands --strict-mcp-config "
-            "--permission-mode --permission-prompts --settings --mcp-config"
+            "--setting-sources --max-turns --permission-mode --permission-prompts "
+            "--settings --mcp-config"
         )
     )
     sys.exit(0)
 if mode == "close_stdin":
     sys.exit(0)
+if mode == "login_refreshing":
+    print("another Claude Code process is refreshing the login", file=sys.stderr)
+    sys.exit(1)
 if "--no-session-persistence" not in sys.argv[1:]:
     session_dir = Path(os.environ["HOME"]) / ".claude"
     session_dir.mkdir(parents=True, exist_ok=True)
@@ -73,8 +79,8 @@ record = {
     "cwd": os.getcwd(),
     "cwd_files": sorted(os.listdir(".")),
     "env": dict(os.environ),
-    "config_dir": os.environ["CLAUDE_CONFIG_DIR"],
-    "config_dir_files": sorted(os.listdir(os.environ["CLAUDE_CONFIG_DIR"])),
+    "config_dir": os.environ.get("CLAUDE_CONFIG_DIR"),
+    "config_dir_files": [],
     "stdin": sys.stdin.read(),
 }
 if record_path:
@@ -265,7 +271,6 @@ def _config(binary: str, **overrides: Any) -> Any:
             "properties": {"label": {"type": "string"}},
             "required": ["label"],
         },
-        "concurrency": 4,
         "env_passthrough": [],
     }
     values.update(overrides)
@@ -301,48 +306,44 @@ def test_claude_code_fake_executable_asserts_argv_cwd_and_stdin(
     assert outcome.usage.total_cost_usd == pytest.approx(0.0123)
     record = json.loads(record_path.read_text(encoding="utf-8"))
     argv = record["argv"]
-    assert argv[:6] == [
+    assert argv[:16] == [
         "-p",
+        "--setting-sources",
+        "project",
+        "--strict-mcp-config",
+        "--disable-slash-commands",
+        "--tools",
+        "",
         "--no-session-persistence",
+        "--max-turns",
+        "1",
+        "--permission-mode",
+        "dontAsk",
         "--output-format",
         "json",
         "--json-schema",
-        argv[5],
+        argv[15],
     ]
-    assert "--allowedTools" not in argv
-    assert ["--model", "claude-sonnet"] == argv[6:8]
+    assert ["--model", "claude-sonnet"] == argv[16:18]
     assert "--effort" in argv and "low" in argv
     assert "--max-budget-usd" in argv and "0.05" in argv
     assert "--bare" not in argv
-    assert argv[argv.index("--restricted") :].index("--tools") == 1
-    assert argv[argv.index("--tools") + 1] == ""
-    assert argv[argv.index("--disallowedTools") + 1] == "mcp__*"
-    assert "--disable-slash-commands" in argv
-    assert "--setting-sources" not in argv
-    assert "--safe-mode" in argv
-    assert "--strict-mcp-config" in argv
-    assert argv[argv.index("--permission-mode") : argv.index("--permission-mode") + 2] == [
-        "--permission-mode",
-        "dontAsk",
-    ]
-    assert argv[argv.index("--permission-prompts") :] == [
-        "--permission-prompts",
-        "none",
-        "--settings",
-        "{}",
-        "--mcp-config",
-        "{}",
-    ]
+    assert "--allowedTools" not in argv
+    assert "--restricted" not in argv
+    assert "--safe-mode" not in argv
+    assert "--permission-prompts" not in argv
+    assert "--settings" not in argv
+    assert "--mcp-config" not in argv
     assert record["stdin"] == "masked input"
     assert record["cwd_files"] == []
     assert Path(record["cwd"]).name.startswith("drt-claude-code-")
     assert record["env"]["CLAUDE_CODE_SKIP_PROMPT_HISTORY"] == "1"
-    assert Path(record["config_dir"]).name.startswith("drt-claude-config-")
-    assert record["config_dir_files"] == []
+    assert "CLAUDE_CONFIG_DIR" not in record["env"]
+    assert record["config_dir"] is None
     assert list((tmp_path / "fake-home").rglob("*")) == []
 
 
-def test_claude_code_uses_environment_isolation_when_optional_flags_are_absent(
+def test_claude_code_uses_required_flags_when_optional_flags_are_absent(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     binary, record_path = _binary(tmp_path, monkeypatch, "minimal_help")
@@ -352,10 +353,10 @@ def test_claude_code_uses_environment_isolation_when_optional_flags_are_absent(
     assert outcome.kind == "success"
     record = json.loads(record_path.read_text(encoding="utf-8"))
     assert record["cwd_files"] == []
-    assert record["config_dir_files"] == []
-    assert "--safe-mode" not in record["argv"]
-    assert "--restricted" not in record["argv"]
-    assert "--setting-sources" not in record["argv"]
+    assert "CLAUDE_CONFIG_DIR" not in record["env"]
+    assert "--setting-sources" in record["argv"]
+    assert "--max-turns" in record["argv"]
+    assert "--model" not in record["argv"]
 
 
 @pytest.mark.parametrize(
@@ -714,6 +715,7 @@ def test_claude_code_config_validators_cover_provider_boundaries(
         "DB_PASSWORD",
         "SERVICE_CREDENTIAL",
         "AUTH_HEADER",
+        "ANTHROPIC_AUTH_TOKEN",
         "AWS_REGION",
         "OPENAI_API_KEY",
         "GOOGLE_APPLICATION_CREDENTIALS",
@@ -725,6 +727,14 @@ def test_claude_code_config_validators_cover_provider_boundaries(
         _config(str(tmp_path / "claude"), env_passthrough=["UNRELATED_SETTING"])
     with pytest.raises(ValueError, match="must not contain duplicate"):
         _config(str(tmp_path / "claude"), env_passthrough=["DUPLICATE", "DUPLICATE"])
+    oauth_config = _config(
+        str(tmp_path / "claude"), env_passthrough=["CLAUDE_CODE_OAUTH_TOKEN"]
+    )
+    assert oauth_config.concurrency == 1
+    with pytest.raises(ValueError, match="at most 4"):
+        _config(str(tmp_path / "claude"), concurrency=5)
+    with pytest.raises(ValueError, match="credential-like"):
+        _config(str(tmp_path / "claude"), env_passthrough=["ANTHROPIC_API_KEY"])
     with pytest.raises(ValueError, match="sync.ai.timeout"):
         _config(str(tmp_path / "claude"), timeout="999999999999999999999999999999999s")
     with pytest.raises(ValueError, match="binary is required"):
@@ -930,6 +940,7 @@ def test_claude_code_child_environment_is_allowlisted(
     monkeypatch.setenv("LC_TIME", "C")
     monkeypatch.setenv("LC_SECRET", "locale-secret")
     monkeypatch.setenv("XDG_CONFIG_HOME", "xdg-secret")
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "parent-config"))
     fake_env = ["MY_CLAUDE_ENDPOINT"]
     outcome = ClaudeCodeAdapter().generate(_request(binary, env_passthrough=fake_env))
     assert outcome.kind == "success"
@@ -941,6 +952,7 @@ def test_claude_code_child_environment_is_allowlisted(
     assert record["env"]["LC_TIME"] == "C"
     assert "LC_SECRET" not in record["env"]
     assert "XDG_CONFIG_HOME" not in record["env"]
+    assert "CLAUDE_CONFIG_DIR" not in record["env"]
     assert "PATH" in record["env"]
     assert "unrelated-secret" not in json.dumps(record["env"])
 
@@ -1024,6 +1036,7 @@ def test_claude_code_probes_and_call_do_not_inherit_parent_secrets(
     binary, record_path = _binary(tmp_path, monkeypatch)
     secrets = {
         "ANTHROPIC_API_KEY": "anthropic-secret",
+        "ANTHROPIC_AUTH_TOKEN": "anthropic-auth-secret",
         "AWS_SECRET_ACCESS_KEY": "aws-secret",
         "GOOGLE_APPLICATION_CREDENTIALS": "/tmp/service-account.json",
         "CLAUDE_CODE_OAUTH_TOKEN": "claude-secret",
@@ -1042,18 +1055,30 @@ def test_claude_code_probes_and_call_do_not_inherit_parent_secrets(
         assert not set(secrets.values()) & set(environment.values())
 
 
-def test_claude_code_explicit_api_key_passthrough_works_with_isolated_config(
+def test_claude_code_oauth_token_passthrough_works_without_config_override(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     binary, record_path = _binary(tmp_path, monkeypatch)
-    monkeypatch.setenv("ANTHROPIC_API_KEY", "operator-api-key")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "operator-oauth-token")
 
-    outcome = ClaudeCodeAdapter().generate(_request(binary, env_passthrough=["ANTHROPIC_API_KEY"]))
+    outcome = ClaudeCodeAdapter().generate(
+        _request(binary, env_passthrough=["CLAUDE_CODE_OAUTH_TOKEN"])
+    )
 
     assert outcome.kind == "success"
     record = json.loads(record_path.read_text(encoding="utf-8"))
-    assert record["env"]["ANTHROPIC_API_KEY"] == "operator-api-key"
-    assert record["config_dir_files"] == []
+    assert record["env"]["CLAUDE_CODE_OAUTH_TOKEN"] == "operator-oauth-token"
+    assert "CLAUDE_CONFIG_DIR" not in record["env"]
+
+
+def test_claude_code_login_refresh_message_is_retryable_pre_send(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, _ = _binary(tmp_path, monkeypatch, "login_refreshing")
+
+    outcome = ClaudeCodeAdapter().generate(_request(binary))
+
+    assert outcome == AiOutcome("retryable", error_category="login_refresh")
 
 
 def test_claude_code_partial_post_launch_failure_is_a_dlq_row(

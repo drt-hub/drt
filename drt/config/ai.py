@@ -20,8 +20,8 @@ _SECRET_ENV_NAME_RE = re.compile(
 )
 _ALLOWED_ENV_PASSTHROUGH = frozenset(
     {
+        "CLAUDE_CODE_OAUTH_TOKEN",
         "MY_CLAUDE_ENDPOINT",
-        "ANTHROPIC_API_KEY",
         "HTTP_PROXY",
         "HTTPS_PROXY",
         "NO_PROXY",
@@ -201,6 +201,10 @@ class AiConfig(BaseModel):
             )
         if self.binary is None:
             raise ValueError("sync.ai.binary is required for provider 'claude_code'.")
+        if "concurrency" not in self.model_fields_set:
+            self.concurrency = 1
+        elif self.concurrency > 4:
+            raise ValueError("sync.ai.concurrency must be at most 4 for provider 'claude_code'.")
         schema_bytes = len(
             json.dumps(
                 self.output_schema,

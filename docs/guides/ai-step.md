@@ -4,8 +4,9 @@ Status: **executes for `drt run`**. A realtime run renders the post-mask
 prompt, calls the configured Anthropic, Google Gemini, or experimental Claude Code provider per row, and merges the structured
 result under `row.ai`. `drt plan`/`drt apply`, MCP execution, `drt serve`,
 `drt retry`, `drt test`/`drt build`, and library/orchestrator execution remain
-fail-closed; they never call the model. `skip_unchanged` requires a stable
-identity and uses the configured state's atomic AI sidecar.
+fail-closed; they never call the model. `skip_unchanged` requires `sync.ai.key`
+or the destination's `upsert_key`; drt never hashes the whole row and uses the
+configured state's atomic AI sidecar.
 
 ```yaml
 sync:
@@ -66,8 +67,37 @@ pass. This means preflight and dry-run can observe different source snapshots
 if the source changes between extractions: the AI prompt count and token
 estimate come from the preflight extraction, while the dry-run rows and diff
 come from the second extraction. This is a known phase-one limitation. The
-execution/generation phase in PR 2 will also re-extract the source, and will
-enforce the AI guards again during execution.
+execution/generation phase also re-extracts the source and enforces the AI
+guards again during execution.
+
+### `skip_unchanged`
+
+When enabled, drt hashes the post-mask rendered prompt together with the
+provider, model, output schema, and model-relevant AI configuration. The hash
+and the validated `row.ai` result are stored in a sync-scoped `ai` sidecar of
+the configured state backend. Local state uses `.drt/state/ai/<sync>.json`;
+GCS and S3 use an equivalent conditional object. Sidecar writes are atomic.
+Warehouse state backends and any backend without this atomic capability refuse
+the option.
+
+A matching entry reuses its cached `row.ai` values and still sends the row
+through the normal destination pipeline; it only avoids the model call. Cache
+hits are excluded from `max_rows` and `max_input_tokens`, and the aggregate
+count is reported as `ai_rows_skipped_unchanged` in `SyncResult` and
+`run_results.json`. Missing, corrupt, expired, or fingerprint-mismatched state
+is a cache miss and never fails the sync.
+
+Entries are written only after the model output validates and the destination
+confirms the row. Refused, failed, or destination-rejected rows are not cached.
+After a complete failure-free run, entries for identities no longer present in
+the source are pruned. `cache_ttl` defaults to no expiry and accepts values
+such as `7d` or `1 hour`.
+
+The sidecar contains model output, which may be sensitive. Protect and retain
+it according to the configured state backend's security and retention policy;
+it is never written to the destination, plan payload, logs, run results, or
+DLQ. `drt state reset <sync>` clears the AI sidecar along with the selected
+state reset.
 
 The provider contract is internal and provider-neutral. It covers request
 rendering, output schema, token estimation, error classification, usage
@@ -96,33 +126,32 @@ The adapter follows Anthropic's [structured outputs](https://platform.claude.com
 ## `claude_code` provider (experimental)
 
 The `claude_code` provider is an explicit, experimental opt-in. It runs the
-unmodified `claude` executable installed and signed in by the user, once per
-row, in an empty temporary working directory and with a separate empty
-`CLAUDE_CONFIG_DIR`. It invokes `-p` with structured JSON output and passes the
-documented print-mode session boundary `--no-session-persistence`, plus the
-isolation flags documented by the installed CLI: `--safe-mode`, `--restricted`,
-`--tools ""`, `--disallowedTools "mcp__*"`, `--disable-slash-commands`,
-`--strict-mcp-config`, `--permission-mode dontAsk`,
-`--permission-prompts none`, `--settings '{}'`, and `--mcp-config '{}'`.
-The provider checks `claude --help` and only sends an optional isolation flag
-when that installed binary documents it; environment isolation remains the
-fallback if an optional flag is absent. The provider is serialized to one
-child process at a time.
+unmodified `claude` executable installed and signed in by the operator, once
+per row, from a fresh empty temporary working directory. It deliberately does
+not set `CLAUDE_CONFIG_DIR`: a new config directory has no subscription login,
+because Claude Code login is keyed to the normal config directory (including
+the macOS keychain / `~/.claude/.credentials.json`). `--setting-sources project`
+then limits settings discovery to the empty project directory, so user and
+local customizations are not loaded while the normal subscription login remains
+usable.
+
+The invocation is `-p` with `--output-format json --json-schema <schema>` and
+the required CLI isolation flags `--setting-sources project`,
+`--strict-mcp-config`, `--disable-slash-commands`, `--tools ""`,
+`--no-session-persistence`, `--max-turns 1`, and
+`--permission-mode dontAsk`. drt sets
+`CLAUDE_CODE_SKIP_PROMPT_HISTORY=1` as an additional session-history guard.
+The provider checks `claude --version` and `claude --help` before the first
+model request and refuses a binary that does not document every required flag
+with `claude binary too old: upgrade`. The provider is serialized to one child
+process at a time; `sync.ai.concurrency` defaults to 1 for this provider and
+cannot exceed 4.
 
 `--bare` is intentionally not used: Claude Code's headless documentation says
-that bare mode does not use a claude.ai subscription login. The provider checks
-`claude --version` and `claude --help` before the first model request. It
-refuses binaries that do not document the required session/output flags with
-`claude binary too old: upgrade`; optional isolation flags are omitted when
-absent rather than invented. The installed CLI's help output is the source of
-truth for the flags actually sent.
-
-The documented guarantees are narrower than a sandbox: `--safe-mode` disables
-customizations, while `--restricted` ignores user, project, and local settings
-but still permits managed settings and command-line settings. Organization-
-managed settings and environment-level behavior therefore remain residual
-risk. The empty working/config directories are useful containment, but they
-are not an OS-level security boundary.
+that bare mode does not use a claude.ai subscription login. The empty cwd and
+selected setting source are containment measures, not an OS-level security
+boundary; managed policy and environment-level behavior remain outside drt's
+control.
 
 The official documentation relied on here is quoted and linked for auditability:
 
@@ -146,11 +175,11 @@ The official documentation relied on here is quoted and linked for auditability:
 
 Sources: [headless mode](https://code.claude.com/docs/en/headless) and the
 [CLI reference](https://code.claude.com/docs/en/cli-reference). These links
-are authoritative for the quoted behavior. drt does not send the undocumented
-empty `--setting-sources` value. Those pages also list no documented
-telemetry-disable environment variable, so drt does not claim to disable
-telemetry. The child explicitly sets `CLAUDE_CODE_SKIP_PROMPT_HISTORY=1`; it is
-not inherited from the parent.
+are authoritative for the quoted behavior. drt does not send an empty
+`CLAUDE_CONFIG_DIR`, `--settings`, or `--mcp-config`, and does not claim to
+disable telemetry because no documented telemetry-disable variable was found.
+The child explicitly sets `CLAUDE_CODE_SKIP_PROMPT_HISTORY=1`; it is not
+inherited from the parent.
 
 ```yaml
 sync:
@@ -166,8 +195,8 @@ sync:
     timeout: 120s              # optional; drt's process timeout
     env_passthrough:           # optional; additional named variables to pass
       - MY_CLAUDE_ENDPOINT
-      # Use this only when the isolated child cannot use the operator's login.
-      # - ANTHROPIC_API_KEY
+      # CI only: set this after `claude setup-token`.
+      # - CLAUDE_CODE_OAUTH_TOKEN
     prompt: 'Classify this customer: {{ row | tojson_safe }}'
     output_schema:
       type: object
@@ -178,28 +207,38 @@ sync:
 This is a compliance boundary: drt never reads, stores, forwards, or asks for
 Claude credentials or session tokens, never offers a login flow, and does not
 put credential values, prompts, output, or stderr in logs, the DLQ, or
-`run_results.json`. `CLAUDE_CONFIG_DIR` points to a new empty temporary
-directory; it is not a copy or symlink of the operator's Claude config, so
-user/project settings, hooks, MCP configuration, memory, and plugins cannot be
-loaded from there. The child otherwise receives only an allowlist of runtime
+`run_results.json`. drt never creates, copies, reads, stores, or modifies
+Claude credential files; it simply starts Claude Code with the operator's
+existing login environment. The child receives only an allowlist of runtime
 variables: standard process variables, locale/terminal/proxy/TLS settings, and
-an explicitly requested API key. Credential-bearing provider and cloud
-variables are not inherited from the parent. Proxy variables containing URL userinfo (for example,
+explicitly requested safe names. `ANTHROPIC_API_KEY` and
+`ANTHROPIC_AUTH_TOKEN` are never forwarded, even if a caller tries to name
+them, because they override subscription authentication. Proxy variables
+containing URL userinfo (for example,
 `http://user:password@proxy.example`) are omitted by default. If that proxy
 credential is intentionally required, list the exact variable in
 `env_passthrough` to opt it in; this passes the parent value unchanged. The
 `env_passthrough` setting passes names, not authored values. Unrelated parent
 secrets are not passed to the child.
-For an explicit boundary, the only names accepted here are
-`ANTHROPIC_API_KEY`, `MY_CLAUDE_ENDPOINT`, `HTTP_PROXY`, `HTTPS_PROXY`,
-`NO_PROXY`, and their lowercase proxy spellings (`http_proxy`, `https_proxy`,
-`no_proxy`). Credential-like names and all other names are rejected during
-config validation. A subscription login remains usable when Claude Code finds
-the operator's existing OS-keychain credential; drt does not copy credentials
-into the isolated directory. If an installation stores its login only in the
-normal Claude config directory, use an operator-owned `ANTHROPIC_API_KEY` and
-list that variable explicitly in `env_passthrough`; drt passes the existing
-value unchanged and never reads or persists it.
+
+The only provider-specific credential variable accepted by `env_passthrough`
+is the exact name `CLAUDE_CODE_OAUTH_TOKEN`. For CI, the documented operator
+flow is `claude setup-token`, followed by making that operator-owned token
+available to the job under `CLAUDE_CODE_OAUTH_TOKEN` and listing that name in
+the config. drt only forwards the existing value; it never reads, stores,
+logs, or validates the token. The exact-name exception is intentional despite
+the normal credential-like-name rejection. Other accepted names are
+`MY_CLAUDE_ENDPOINT`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, and their
+lowercase proxy spellings. A subscription login remains usable because the
+normal Claude config directory is not replaced.
+
+The [Anthropic legal and compliance page](https://code.claude.com/docs/en/legal-and-compliance)
+states that OAuth authentication is for ordinary individual use by purchasers
+of Claude subscription plans; Team and Enterprise use is governed by
+Commercial Terms. Before using this provider in CI, the operator must confirm
+with their organisation that the intended use is covered by the applicable
+Commercial Terms and internal policy. Shared or unattended automation should
+otherwise use the `anthropic` provider or an API-key/cloud-provider setup.
 A launch failure before input is sent may retry. Invalid CLI flags are reported
 by Claude Code on stderr before the run starts; drt recognizes the usage/unknown
 option shape as a fatal pre-send configuration error and never retries it. Once
@@ -207,6 +246,9 @@ a child has started and input has begun, another exit or timeout is
 delivery-unknown and is never automatically replayed. Child stdout is capped at
 8 MiB and stderr is retained only in a small bounded buffer for classification;
 exceeding the stdout cap kills the process group and reports `invalid_output`.
+If Claude Code reports `another Claude Code process is refreshing the login`,
+drt treats that specific pre-send condition as retryable so the shared login
+refresh can finish.
 `total_cost_usd`, when reported by Claude Code, is retained only as a
 client-side estimate, not as a billing fact.
 
@@ -226,10 +268,8 @@ Agent SDK result-field reference where available.
 `enabled: false` is rejected, and setting
 `DRT_DISABLE_CLAUDE_CODE_PROVIDER` disables the provider with a clear error.
 Each run emits one experimental-provider startup warning, not one warning per
-row. Shared or unattended automation should use the `anthropic` provider or an
-API-key/cloud-provider setup. Subscription plan limits assume ordinary
-individual use; drt makes no claim about what any plan permits. Operators are
-responsible for their own sign-in and applicable Anthropic terms and policies.
+row. Operators remain responsible for their own sign-in, organisation
+approval, and applicable Anthropic terms and policies.
 
 ### `skip_unchanged`
 
