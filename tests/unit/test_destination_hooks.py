@@ -444,9 +444,7 @@ def test_first_clickhouse_post_load_timeout_warns_about_replay(tmp_path: Path) -
 
     metadata = hook_failure_metadata(raised.value)
     assert metadata is not None
-    assert metadata["hook_outcomes"] == [
-        {"phase": "post_load", "index": 1, "status": "timeout"}
-    ]
+    assert metadata["hook_outcomes"] == [{"phase": "post_load", "index": 1, "status": "timeout"}]
     assert metadata["warnings"] == [
         "post_load hook completed before the sync failed; retry/replay may execute its "
         "side effects again (hooks are at-least-once)."
