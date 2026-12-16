@@ -6,11 +6,59 @@ Public docstring lives on the ``@mcp.tool()`` wrapper in
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from drt.config.models import SyncConfig
     from drt.mcp._context import McpContext
+
+
+def _runtime_error_summary() -> dict[str, Any]:
+    """Describe a delegated test error without carrying its exception text."""
+    return {
+        "error_category": "unknown",
+        "error_count": 1,
+        "error_categories": {"unknown": 1},
+    }
+
+
+def _safe_results(results: Sequence[Mapping[str, Any]]) -> list[dict[str, Any]]:
+    """Project only MCP-safe fields from the shared CLI test results.
+
+    ``execute_tests_for_sync`` is also used by the CLI, where its detailed
+    values and exception text remain useful to an operator. This projection is
+    deliberately field-specific: it removes only runtime result fields and
+    does not sanitize ordinary names, reasons, or configuration text.
+    """
+    safe_results: list[dict[str, Any]] = []
+    for result in results:
+        safe_result = dict(result)
+        safe_tests: list[dict[str, Any]] = []
+        for test in result.get("tests", []):
+            safe_test = dict(test)
+            if "value" in safe_test:
+                safe_test.pop("value")
+                safe_test["value_category"] = "runtime"
+            if "mismatches" in safe_test:
+                mismatches = safe_test.pop("mismatches")
+                if mismatches:
+                    safe_test["mismatch_count"] = len(mismatches)
+                else:
+                    safe_test["mismatches"] = []
+            if "error" in safe_test:
+                safe_test.pop("error")
+                safe_test.update(_runtime_error_summary())
+            stored = safe_test.get("failures_stored")
+            if isinstance(stored, dict) and "error" in stored:
+                safe_stored = dict(stored)
+                safe_stored.pop("error")
+                safe_stored.update(_runtime_error_summary())
+                safe_test["failures_stored"] = safe_stored
+            safe_tests.append(safe_test)
+        safe_result["tests"] = safe_tests
+        safe_results.append(safe_result)
+    return safe_results
 
 
 def _run_unit_tests(
@@ -36,7 +84,10 @@ def _run_unit_tests(
         quiet=True,
         project=project,
     )
-    return {"status": "failed" if had_failures else "passed", "results": results}
+    return {
+        "status": "failed" if had_failures else "passed",
+        "results": _safe_results(results),
+    }
 
 
 def run_test(
@@ -110,7 +161,7 @@ def run_test(
 
     response: dict[str, Any] = {
         "status": "failed" if had_failures else "passed",
-        "results": results,
+        "results": _safe_results(results),
     }
     if dry_run:
         response["dry_run"] = True
