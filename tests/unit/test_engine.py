@@ -64,11 +64,13 @@ class OutcomeAwareFakeDestination(FakeDestination):
         self,
         fail_indices: set[int] | None = None,
         commit_result: SyncResult | None = None,
+        commit_error: Exception | None = None,
         abort_error: Exception | None = None,
     ) -> None:
         super().__init__(fail_indices)
         self.events: list[str] = []
         self.commit_result = commit_result
+        self.commit_error = commit_error
         self.abort_error = abort_error
 
     def commit_sync(
@@ -76,6 +78,8 @@ class OutcomeAwareFakeDestination(FakeDestination):
     ) -> SyncResult | None:
         del config, sync_options
         self.events.append("commit_sync")
+        if self.commit_error is not None:
+            raise self.commit_error
         return self.commit_result
 
     def abort_sync(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
@@ -176,10 +180,79 @@ def test_outcome_aware_commit_errors_fail_without_marks_or_state_advance(
 
     assert result.failed == 1
     assert result.errors == ["commit error"]
+    assert result.success == 0
     assert ledger.marked == []
     saved = state.get_last_sync(destination_sync.name)
     assert saved is not None
     assert saved.last_cursor_value is None
+
+
+def test_outcome_aware_commit_row_errors_reach_dlq_without_cursor_advance(
+    tmp_path: Path,
+) -> None:
+    from drt.destinations.row_errors import RowError
+    from drt.engine.observer import CompositeObserver, DlqObserver
+    from drt.state.dlq import DlqStore
+    from drt.state.manager import StateManager
+
+    sync = _make_incremental_sync()
+    sync.sync.batch_size = 1
+    state = StateManager(tmp_path)
+    dlq_store = DlqStore(tmp_path)
+    destination = OutcomeAwareFakeDestination(
+        commit_result=SyncResult(
+            failed=1,
+            row_errors=[RowError(1, "{id: 2}", None, "commit rejected")],
+        )
+    )
+    observer = CompositeObserver(
+        [StatePersistingObserver(state, None), DlqObserver(dlq_store, max_records=100)]
+    )
+
+    result = run_sync(
+        sync,
+        FakeSource(
+            [
+                {"id": 1, "updated_at": "2026-01-01"},
+                {"id": 2, "updated_at": "2026-01-02"},
+            ]
+        ),
+        destination,
+        _make_profile(),
+        tmp_path,
+        observer=observer,
+        state_manager=state,
+    )
+
+    assert result.success == 0
+    assert result.failed == 1
+    assert [entry.record["id"] for entry in dlq_store.read(sync.name)] == [2]
+    saved = state.get_last_sync(sync.name)
+    assert saved is not None
+    assert saved.last_cursor_value is None
+
+
+def test_outcome_aware_commit_raise_discards_staged_successes(
+    tmp_path: Path,
+) -> None:
+    from drt.state.history import HistoryManager
+
+    destination = OutcomeAwareFakeDestination(commit_error=RuntimeError("commit unavailable"))
+    history = HistoryManager(tmp_path)
+
+    with pytest.raises(RuntimeError, match="commit unavailable"):
+        run_sync(
+            _make_sync(),
+            FakeSource([{"id": 1}, {"id": 2}]),
+            destination,
+            _make_profile(),
+            tmp_path,
+            history_manager=history,
+        )
+
+    entry = history.read(sync_name="test_sync")[0]
+    assert entry.records_synced == 0
+    assert destination.events == ["commit_sync", "reset_write_state"]
 
 
 def test_outcome_aware_commit_failure_does_not_abort(tmp_path: Path) -> None:

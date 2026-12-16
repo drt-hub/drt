@@ -2846,6 +2846,13 @@ def _run_sync_body(
     staged_window_cursors: list[BackfillBound | None] = []
     staged_ai_cache_entries: list[AiCacheEntry | None] = []
     staged_ai_cache_identities: list[str | None] = []
+    # Outcome-aware commit results use the same batch_index contract as load()
+    # results. Keep the complete destination-facing record sequence so a
+    # commit-time RowError can be routed to the DLQ after the load calls have
+    # already returned.
+    commit_records: list[dict[str, Any]] = []
+    commit_pre_metadata_records: list[dict[str, Any] | None] = []
+    commit_window_cursors: list[BackfillBound | None] = []
     batches_processed = 0
     # 0-based index of each batch handed to ``destination.load()`` — used as
     # the ``batch_index`` attribute on the per-batch ``drt.sync.load`` span.
@@ -3504,6 +3511,11 @@ def _run_sync_body(
                 if not record_batch:
                     continue
 
+            if isinstance(destination, OutcomeAwareFinalizer):
+                commit_records.extend(record_batch)
+                commit_pre_metadata_records.extend(batch_pre_metadata_records)
+                commit_window_cursors.extend(batch_window_cursors)
+
             if is_staged:
                 assert isinstance(destination, StagedDestination)
                 with _stage_ctx("destination"):
@@ -3859,9 +3871,25 @@ def _run_sync_body(
         )
     ):
         sync.sync._outcome_aware_commit_attempted = True
-        with _stage_ctx("destination"):
-            commit_result = destination.commit_sync(sync.destination, sync.sync)
+        pre_commit_success = total_result.success
+        try:
+            with _stage_ctx("destination"):
+                commit_result = destination.commit_sync(sync.destination, sync.sync)
+        except BaseException:
+            # load() successes on this capability are only staging outcomes;
+            # an exception at the destructive boundary must not be reported as
+            # delivered. Deferred ledger/audit entries are deliberately kept
+            # out of the ledger until this boundary succeeds, but clear them
+            # explicitly so a reused result cannot leak them to a later hook.
+            total_result.success -= pre_commit_success
+            total_result._deferred_ledger_keys.clear()
+            total_result._deferred_audit_entries.clear()
+            total_result._stream_consumed = False
+            stream_consumed = False
+            new_cursor_value = durable_cursor_value
+            raise
         commit_has_errors = False
+        commit_row_errors: list[RowError] = []
         if commit_result is not None:
             total_result.success += commit_result.success
             total_result.failed += commit_result.failed
@@ -3869,17 +3897,55 @@ def _run_sync_body(
             total_result.skipped_no_match += commit_result.skipped_no_match
             total_result.kept_values += commit_result.kept_values
             total_result.errors.extend(commit_result.errors)
-            total_result.row_errors.extend(getattr(commit_result, "row_errors", []))
+            commit_row_errors = list(getattr(commit_result, "row_errors", []))
+            total_result.row_errors.extend(commit_row_errors)
             commit_has_errors = bool(commit_result.errors)
-            if commit_result.failed > 0 or commit_has_errors:
+            if commit_result.failed > 0 or commit_has_errors or commit_row_errors:
                 # A destination can report an error without populating its
                 # row-level failed count. It is still a failed commit: do
                 # not advance state or mark deliveries as confirmed.
                 if commit_result.failed == 0:
                     total_result.failed += 1
+                # Any successes accumulated from load() were staging
+                # acknowledgements, not delivery acknowledgements. A failed
+                # commit is not an acknowledgement for any staged row, even
+                # if a destination populated ``success`` alongside its
+                # failure details.
+                total_result.success = 0
+                total_result._deferred_ledger_keys.clear()
+                total_result._deferred_audit_entries.clear()
                 total_result._stream_consumed = False
                 stream_consumed = False
                 new_cursor_value = durable_cursor_value
+
+                if commit_row_errors:
+                    dead_letters = [
+                        _dead_letter_for_record(
+                            sync_name=sync.name,
+                            record=_ai_safe_record(
+                                commit_records[error.batch_index], ai_config is not None
+                            ),
+                            error_message=(
+                                "destination_error for AI-enriched row"
+                                if ai_config is not None
+                                else error.error_message
+                            ),
+                            http_status=error.http_status,
+                            timestamp=error.timestamp,
+                            sync_run_id=total_result.sync_run_id,
+                            window_bounds=window_bounds,
+                            row_cursor=commit_window_cursors[error.batch_index],
+                            validated_upsert_key=window_upsert_key,
+                            pre_metadata_record=_ai_safe_optional_record(
+                                commit_pre_metadata_records[error.batch_index],
+                                ai_config is not None,
+                            ),
+                        )
+                        for error in commit_row_errors
+                        if 0 <= error.batch_index < len(commit_records)
+                    ]
+                    if dead_letters:
+                        observer.on_records_failed(sync.name, dead_letters)
         if stream_consumed and total_result.failed == 0 and not commit_has_errors:
             if total_result._deferred_ledger_keys or total_result._deferred_audit_entries:
                 delivered_at = datetime.now(timezone.utc).isoformat()
