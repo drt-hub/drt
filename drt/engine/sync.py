@@ -720,7 +720,25 @@ def _ai_cache_get(
         return None
     if entry is None or entry.fingerprint != fingerprint:
         return None
-    return entry if Draft202012Validator(config.output_schema).is_valid(entry.output) else None
+    return entry if _ai_output_is_valid(entry.output, config.output_schema) else None
+
+
+def _ai_output_is_valid(output: Any, schema: dict[str, Any]) -> bool:
+    """Apply the provider output contract to a cached Python value.
+
+    Model responses are parsed as standard JSON before their schema is
+    checked.  Legacy cache sidecars are loaded by Python's permissive JSON
+    parser, however, which accepts ``NaN`` and ``Infinity``.  Serializing with
+    ``allow_nan=False`` restores the same finite-number boundary before the
+    schema validation is repeated.
+    """
+    if not isinstance(output, dict):
+        return False
+    try:
+        json.dumps(output, allow_nan=False)
+    except (TypeError, ValueError):
+        return False
+    return Draft202012Validator(schema).is_valid(output)
 
 
 def _ai_safe_record(record: dict[str, Any], ai_enabled: bool) -> dict[str, Any]:

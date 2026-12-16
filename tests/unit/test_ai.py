@@ -665,8 +665,9 @@ def test_ai_skip_unchanged_reuses_cached_row_output_without_model_spend(tmp_path
     assert second_destination.calls == [[{"id": 1, "name": "Ada", "ai": {"label": "safe"}}]]
 
 
-def test_ai_skip_unchanged_misses_when_cached_output_fails_schema(
-    tmp_path: Path,
+@pytest.mark.parametrize("cached_label", [42, float("nan")], ids=["schema", "nan"])
+def test_ai_skip_unchanged_misses_when_cached_output_fails_validation(
+    tmp_path: Path, cached_label: Any
 ) -> None:
     sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="classify {{ row.name }}"))
     profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
@@ -682,7 +683,7 @@ def test_ai_skip_unchanged_misses_when_cached_output_fails_schema(
 
     cache_path = tmp_path / ".drt/state/ai/enrich.json"
     payload = json.loads(cache_path.read_text())
-    next(iter(payload.values()))["output"] = {"label": 42}
+    next(iter(payload.values()))["output"] = {"label": cached_label}
     cache_path.write_text(json.dumps(payload))
 
     client = FakeAiClient(outcome=AiOutcome("success", output={"label": "fresh"}))
