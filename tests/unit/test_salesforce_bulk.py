@@ -429,7 +429,7 @@ def test_status_poll_retry_acquires_rate_limiter_per_attempt(
     assert limiter.acquire.call_count == 2
 
 
-def test_status_poll_retry_success_after_deadline_raises_timeout(
+def test_status_poll_retry_after_deadline_is_delivery_unknown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _set_sf_env(monkeypatch)
@@ -475,11 +475,14 @@ def test_status_poll_retry_success_after_deadline_raises_timeout(
         ),
     ):
         mock_client_cls.return_value.__enter__.return_value = mock_client
-        with pytest.raises(TimeoutError, match="did not complete within 1s"):
-            dest.finalize(config, options)
+        result = dest.finalize(config, options)
 
     assert sleeps == [1.0]
     assert mock_client.get.call_count == 2
+    assert (result.success, result.failed) == (0, 1)
+    assert result.row_errors[0].batch_index == 0
+    assert "delivery is unknown" in result.row_errors[0].error_message.lower()
+    assert result.watermark_advance_allowed is False
 
 
 def test_status_poll_clamps_retry_backoff_to_remaining_timeout(

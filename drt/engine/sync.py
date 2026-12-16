@@ -3712,6 +3712,15 @@ def _run_sync_body(
                     )
         total_result.row_errors.extend(finalize_row_errors)
 
+        if not finalize_result.watermark_advance_allowed:
+            # A staged destination may have sent the batch successfully but
+            # lost the only evidence of its outcome while polling. Preserve
+            # every source row for the next operator-directed recovery path;
+            # ``on_error: skip`` must not turn an ambiguous delivery into a
+            # permanently skipped watermark range.
+            total_result._stream_consumed = False
+            new_cursor_value = durable_cursor_value
+
         if ai_config is not None and ai_config.skip_unchanged and ai_cache is not None:
             cache_entries = {
                 identity: entry

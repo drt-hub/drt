@@ -138,6 +138,11 @@ class SyncResult:
     # all pre-existing fields so positional SyncResult construction remains
     # compatible.
     warnings: list[str] = field(default_factory=list)
+    # A staged destination can set this false when a remote write was accepted
+    # but its outcome cannot be observed. The engine must retain the source
+    # cursor at the beginning of the run even under ``on_error: skip`` so a
+    # delivery-unknown row is never silently passed by the watermark.
+    watermark_advance_allowed: bool = True
     # Internal signal used by the sequential window driver.  It distinguishes
     # a fully consumed stream from an on_error=fail/contract/interruption break.
     _stream_consumed: bool = field(default=True, init=False, repr=False, compare=False)

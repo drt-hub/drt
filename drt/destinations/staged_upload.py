@@ -72,6 +72,7 @@ from drt.destinations.rate_limiter import (
     resolve_rate_limiter,
 )
 from drt.destinations.retry import resolve_retry, with_retry
+from drt.destinations.row_errors import RowError
 from drt.templates.renderer import tojson_safe
 
 
@@ -162,12 +163,35 @@ class StagedUploadDestination:
                     limiter_factory=RateLimiter,
                     key_override=limiter_key,
                 )
-                self._poll(config.poll, context, retry_config, rate_limiter, url=poll_url)
+                try:
+                    self._poll(config.poll, context, retry_config, rate_limiter, url=poll_url)
+                except (TimeoutError, httpx.TransportError, httpx.HTTPStatusError) as error:
+                    # Stage and trigger may already have committed an async
+                    # job. A status read that cannot establish a terminal
+                    # outcome is therefore delivery unknown, even when the
+                    # read itself exhausted its safe retries.
+                    raise TimeoutError("Staged upload job outcome is delivery unknown") from error
 
             result.success = record_count
         except Exception as e:
             result.failed = record_count
             result.errors.append(str(e))
+            if isinstance(e, TimeoutError):
+                message = (
+                    "Staged upload delivery is unknown after the job poll timed out; "
+                    "assume the remote job may have completed and do not auto-resend."
+                )
+                result.errors[-1] = message
+                result.row_errors = [
+                    RowError(
+                        batch_index=index,
+                        record_preview=str(record)[:200],
+                        http_status=None,
+                        error_message=message,
+                    )
+                    for index, record in enumerate(self._records)
+                ]
+                result.watermark_advance_allowed = False
         finally:
             self._records.clear()
 

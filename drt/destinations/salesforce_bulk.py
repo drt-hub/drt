@@ -300,15 +300,38 @@ class SalesforceBulkDestination:
                 f"{close_response.text}"
             )
 
-        final_state = self._wait_for_job(
-            client,
-            f"{instance_url}/services/data/{_API_VERSION}/jobs/ingest/{job_id}",
-            auth_headers,
-            config,
-            retry_config,
-            rate_limiter,
-            "ingest",
-        )
+        try:
+            final_state = self._wait_for_job(
+                client,
+                f"{instance_url}/services/data/{_API_VERSION}/jobs/ingest/{job_id}",
+                auth_headers,
+                config,
+                retry_config,
+                rate_limiter,
+                "ingest",
+            )
+        except (TimeoutError, httpx.TransportError, httpx.HTTPStatusError):
+            message = (
+                "Salesforce ingest job delivery is unknown after the status poll could not "
+                "establish a completed outcome; assume the job may have processed and do not "
+                "auto-resend."
+            )
+            return SyncResult(
+                rows_extracted=len(records),
+                failed=len(records),
+                errors=[message],
+                row_errors=[
+                    RowError(
+                        batch_index=submitted.batch_index,
+                        record_preview=str(submitted.record)[:200],
+                        http_status=None,
+                        error_message=message,
+                    )
+                    for submitted in records
+                ],
+                row_error_indices_trustworthy=True,
+                watermark_advance_allowed=False,
+            )
         records_processed = int(final_state.get("numberRecordsProcessed", 0))
         records_failed = int(final_state.get("numberRecordsFailed", 0))
 
