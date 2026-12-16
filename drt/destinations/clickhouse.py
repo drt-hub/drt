@@ -535,12 +535,7 @@ class ClickHouseDestination:
         the insert path is reached.
         """
         missing_keys = sorted(
-            {
-                key
-                for record in records
-                for key in (config.upsert_key or [])
-                if key not in record
-            }
+            {key for record in records for key in (config.upsert_key or []) if key not in record}
         )
         if missing_keys:
             raise ValueError(
