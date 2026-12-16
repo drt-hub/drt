@@ -68,6 +68,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.2] - 2026-12-16
+
+Patch release cut from v1.4.1 with a single fix; nothing else on `main` since v1.4.1 is included. Drop-in upgrade from v1.4.1.
+
+### Fixed
+
+- **Salesforce Bulk and staged-upload poll timeouts now fail closed** ([#1451](https://github.com/drt-hub/drt/issues/1451), [ADR 0023](docs/adr/0023-non-idempotent-create-retries.md)): an accepted ingest or staged job whose completion poll times out is reported as delivery-unknown for every affected row, sent to the DLQ, and the incremental watermark advances past those rows so the next scheduled run does not submit a duplicate job. The poll path does not submit a second job or upload; replay remains an explicit operator action via `drt retry` after reviewing the possible remote delivery.
+
 ## [1.4.1] - 2026-12-07
 
 Patch release cut from v1.4.0 with a single fix; nothing else on `main` since v1.4.0 is included. Drop-in upgrade from v1.4.0.
