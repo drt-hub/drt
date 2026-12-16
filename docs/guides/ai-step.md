@@ -65,12 +65,14 @@ Compatible endpoints do not claim portable token counting. If
 `max_input_tokens` is configured, preflight fails closed unless a future
 endpoint profile provides a verified exact counter; drt never substitutes a
 character-based estimate. HTTPS is required for API-key delivery. Literal
-loopback, private, and link-local targets require the explicit
+localhost, loopback, private, and link-local addresses require the explicit
 `allow_private_hosts: true` opt-in; only an opted-in loopback endpoint may use
-plain HTTP. drt does not resolve hostnames during validation, so use HTTPS and
-an endpoint you trust when a hostname could resolve to a private target. URL
-userinfo, query/fragment credentials, cloud-metadata targets, and cross-origin
-redirects are rejected.
+plain HTTP. Validation checks the literal host in `base_url` only: drt does not
+resolve hostnames. The API key is sent to whatever endpoint the operator
+configures, so a hostname that resolves to a private range is the operator's
+responsibility; DNS-time checks would also be inherently racy. URL userinfo,
+query/fragment credentials, cloud-metadata targets, and cross-origin redirects
+are rejected.
 
 The block is strict: unknown fields, unsupported providers/modes, malformed
 Jinja, and invalid JSON Schema are rejected by `drt validate`. The reserved

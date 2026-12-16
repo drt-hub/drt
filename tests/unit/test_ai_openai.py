@@ -138,6 +138,31 @@ def test_openai_response_outcomes(
     assert "not shared" not in repr(outcome)
 
 
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_openai_nonstandard_json_constants_are_invalid_output(
+    monkeypatch: pytest.MonkeyPatch, constant: str
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    request = AiRequest(
+        "gpt-test",
+        "prompt",
+        _schema(value={"type": "number"}),
+        api_key_env="OPENAI_API_KEY",
+        provider="openai",
+    )
+
+    def handler(http_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json=_completion(content=f'{{"value": {constant}}}'),
+            request=http_request,
+        )
+
+    outcome = OpenAIAdapter(client=_client(handler)).generate(request)
+    assert outcome.kind == "invalid_output"
+    assert outcome.error_category == "invalid_output"
+
+
 @pytest.mark.parametrize(
     ("code", "expected"),
     [

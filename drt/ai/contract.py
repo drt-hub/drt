@@ -7,8 +7,9 @@ without installing the optional ``ai`` extra.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, NoReturn, Protocol
 
 from drt._redaction import redact_error_text
 from drt.config.ai import AiConfig
@@ -16,6 +17,16 @@ from drt.config.models import SyncConfig
 
 AiOutcomeKind = Literal["success", "refusal", "invalid_output", "retryable", "delivery_unknown"]
 AiErrorKind = Literal["retryable", "delivery_unknown", "invalid_output", "refusal", "fatal"]
+
+
+def _reject_nonstandard_json_constant(value: str) -> NoReturn:
+    """Reject Python's non-standard NaN and Infinity JSON extensions."""
+    raise ValueError(f"non-standard JSON constant: {value}")
+
+
+def parse_ai_output(text: str) -> Any:
+    """Parse model output as standard JSON, not Python's permissive superset."""
+    return json.loads(text, parse_constant=_reject_nonstandard_json_constant)
 
 
 @dataclass(frozen=True)

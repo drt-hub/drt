@@ -392,6 +392,29 @@ def test_gemini_missing_malformed_and_schema_invalid_output_is_not_success(
     assert adapter.generate(_request()).kind == "invalid_output"
 
 
+@pytest.mark.parametrize("constant", ["NaN", "Infinity", "-Infinity"])
+def test_gemini_nonstandard_json_constants_are_invalid_output(constant: str) -> None:
+    config = _config(output_schema={"type": "object", "properties": {"value": {"type": "number"}}})
+    adapter = GeminiAdapter(
+        transport=httpx.MockTransport(
+            lambda request: _response(
+                {
+                    "candidates": [
+                        {
+                            "finishReason": "STOP",
+                            "content": {"parts": [{"text": f'{{"value": {constant}}}'}]},
+                        }
+                    ]
+                }
+            )
+        )
+    )
+
+    outcome = adapter.generate(_request(config))
+    assert outcome.kind == "invalid_output"
+    assert outcome.error_category == "malformed_json"
+
+
 def test_gemini_ignores_thought_parts_when_extracting_output() -> None:
     adapter = GeminiAdapter(
         transport=httpx.MockTransport(

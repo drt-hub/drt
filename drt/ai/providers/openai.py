@@ -23,6 +23,7 @@ from drt.ai.contract import (
     AiProviderError,
     AiRequest,
     AiUsage,
+    parse_ai_output,
 )
 from drt.config.ai import _OPENAI_BASE_URL, AiConfig, _validate_ai_base_url, _validate_openai_schema
 from drt.destinations.retry import parse_retry_after
@@ -463,7 +464,7 @@ class OpenAIAdapter(AiClient):
         if not isinstance(content, str):
             return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
         try:
-            output = json.loads(content)
+            output = parse_ai_output(content)
         except (TypeError, ValueError, json.JSONDecodeError):
             return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
         if not isinstance(output, dict) or not Draft202012Validator(output_schema).is_valid(output):

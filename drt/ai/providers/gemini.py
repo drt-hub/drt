@@ -33,6 +33,7 @@ from drt.ai.contract import (
     AiProviderError,
     AiRequest,
     AiUsage,
+    parse_ai_output,
 )
 from drt.config.ai import AiConfig
 from drt.destinations.retry import parse_retry_after
@@ -559,7 +560,7 @@ class GeminiAdapter(AiClient):
         if text is None:
             return AiOutcome("invalid_output", usage=usage, error_category="missing_content")
         try:
-            output = json.loads(text)
+            output = parse_ai_output(text)
         except (TypeError, ValueError, json.JSONDecodeError):
             return AiOutcome("invalid_output", usage=usage, error_category="malformed_json")
         if not isinstance(output, dict) or not Draft202012Validator(request.output_schema).is_valid(
