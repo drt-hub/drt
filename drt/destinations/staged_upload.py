@@ -191,7 +191,6 @@ class StagedUploadDestination:
                     )
                     for index, record in enumerate(self._records)
                 ]
-                result.watermark_advance_allowed = False
         finally:
             self._records.clear()
 

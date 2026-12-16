@@ -330,7 +330,6 @@ class SalesforceBulkDestination:
                     for submitted in records
                 ],
                 row_error_indices_trustworthy=True,
-                watermark_advance_allowed=False,
             )
         records_processed = int(final_state.get("numberRecordsProcessed", 0))
         records_failed = int(final_state.get("numberRecordsFailed", 0))

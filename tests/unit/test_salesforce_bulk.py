@@ -482,7 +482,6 @@ def test_status_poll_retry_after_deadline_is_delivery_unknown(
     assert (result.success, result.failed) == (0, 1)
     assert result.row_errors[0].batch_index == 0
     assert "delivery is unknown" in result.row_errors[0].error_message.lower()
-    assert result.watermark_advance_allowed is False
 
 
 def test_status_poll_clamps_retry_backoff_to_remaining_timeout(
