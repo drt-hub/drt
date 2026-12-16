@@ -738,7 +738,7 @@ def _ai_output_is_valid(output: Any, schema: dict[str, Any]) -> bool:
         json.dumps(output, allow_nan=False)
     except (TypeError, ValueError):
         return False
-    return Draft202012Validator(schema).is_valid(output)
+    return bool(Draft202012Validator(schema).is_valid(output))
 
 
 def _ai_safe_record(record: dict[str, Any], ai_enabled: bool) -> dict[str, Any]:
