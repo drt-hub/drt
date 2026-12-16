@@ -68,6 +68,9 @@ if probe_name == "help":
 if mode == "close_stdin":
     sys.exit(0)
 if mode == "login_refreshing":
+    count_path = Path(record_path).with_suffix(".calls")
+    count = int(count_path.read_text(encoding="utf-8")) if count_path.exists() else 0
+    count_path.write_text(str(count + 1), encoding="utf-8")
     print("another Claude Code process is refreshing the login", file=sys.stderr)
     sys.exit(1)
 if "--no-session-persistence" not in sys.argv[1:]:
@@ -1069,20 +1072,58 @@ def test_claude_code_oauth_token_passthrough_works_without_config_override(
     assert "CLAUDE_CONFIG_DIR" not in record["env"]
 
 
-def test_claude_code_login_refresh_message_is_retryable_pre_send(
+def test_claude_code_login_refresh_message_is_a_dlq_row_and_not_retried(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    binary, _ = _binary(tmp_path, monkeypatch, "login_refreshing")
+    binary, record_path = _binary(tmp_path, monkeypatch, "login_refreshing")
+    from drt.engine.sync import _generate_ai_with_policy
 
-    outcome = ClaudeCodeAdapter().generate(_request(binary))
+    retry = RetryConfig(max_attempts=3, initial_backoff=0, max_backoff=0)
 
-    assert outcome == AiOutcome("retryable", error_category="login_refresh")
+    class _Limiter:
+        def acquire(self) -> None:
+            pass
+
+    outcome = _generate_ai_with_policy(
+        ClaudeCodeAdapter(),
+        _request(binary),
+        retry,
+        _Limiter(),
+    )
+
+    assert outcome == AiOutcome(
+        "delivery_unknown",
+        error_category="login_refresh_conflict",
+        attempts=1,
+    )
+    assert record_path.with_suffix(".calls").read_text(encoding="utf-8") == "1"
 
 
-def test_claude_code_partial_post_launch_failure_is_a_dlq_row(
+def test_claude_code_cache_fingerprint_excludes_forwarded_env_values(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    binary, _ = _binary(tmp_path, monkeypatch, "partial_nonzero")
+    from drt.engine.sync import _ai_request_fingerprint
+
+    binary, _ = _binary(tmp_path, monkeypatch)
+    config = _config(binary, env_passthrough=["CLAUDE_CODE_OAUTH_TOKEN"])
+    adapter = ClaudeCodeAdapter()
+
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "first-secret")
+    first = _ai_request_fingerprint(config, adapter.render_request(config, "masked input"))
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "second-secret")
+    second = _ai_request_fingerprint(config, adapter.render_request(config, "masked input"))
+
+    assert first == second
+
+
+@pytest.mark.parametrize(
+    ("mode", "category"),
+    [("partial_nonzero", "process_exit"), ("login_refreshing", "login_refresh_conflict")],
+)
+def test_claude_code_post_launch_failure_is_a_dlq_row(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, category: str
+) -> None:
+    binary, _ = _binary(tmp_path, monkeypatch, mode)
     sync = SyncConfig.model_validate(
         {
             "name": "claude-enrich",
@@ -1123,7 +1164,7 @@ def test_claude_code_partial_post_launch_failure_is_a_dlq_row(
     assert len(dead_letters) == 1
     assert dead_letters[0].record == {"id": 1, "name": "Ada"}
     assert "row_ref=" in dead_letters[0].error_message
-    assert "process_exit" in dead_letters[0].error_message
+    assert category in dead_letters[0].error_message
 
 
 def test_claude_code_prompt_cap_is_enforced(tmp_path: Path) -> None:

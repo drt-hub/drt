@@ -575,7 +575,10 @@ class ClaudeCodeAdapter(AiClient):
 
         if process.returncode != 0:
             if _login_refreshing(child_output.stderr):
-                return AiOutcome("retryable", error_category="login_refresh")
+                # The child was launched, so this diagnostic does not prove
+                # that the request was never sent. Keep it as a row-level DLQ
+                # outcome rather than replaying an ambiguous invocation.
+                return AiOutcome("delivery_unknown", error_category="login_refresh_conflict")
             if process.returncode == 2 or _unknown_option(child_output.stderr):
                 raise AiProviderError(
                     "claude binary too old: upgrade; it rejected the required isolation flags.",

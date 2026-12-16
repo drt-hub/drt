@@ -239,16 +239,18 @@ Commercial Terms. Before using this provider in CI, the operator must confirm
 with their organisation that the intended use is covered by the applicable
 Commercial Terms and internal policy. Shared or unattended automation should
 otherwise use the `anthropic` provider or an API-key/cloud-provider setup.
-A launch failure before input is sent may retry. Invalid CLI flags are reported
-by Claude Code on stderr before the run starts; drt recognizes the usage/unknown
-option shape as a fatal pre-send configuration error and never retries it. Once
-a child has started and input has begun, another exit or timeout is
+A launch failure proven to happen before the child process starts may retry.
+Invalid CLI flags are reported by Claude Code on stderr before the run starts;
+drt recognizes the usage/unknown option shape as a fatal pre-send configuration
+error and never retries it. Once a child has started, another exit or timeout is
 delivery-unknown and is never automatically replayed. Child stdout is capped at
 8 MiB and stderr is retained only in a small bounded buffer for classification;
 exceeding the stdout cap kills the process group and reports `invalid_output`.
 If Claude Code reports `another Claude Code process is refreshing the login`,
-drt treats that specific pre-send condition as retryable so the shared login
-refresh can finish.
+the child has already launched, so drt records a row-level DLQ outcome with
+category `login_refresh_conflict` and does not retry it automatically. Keep the
+provider's default `sync.ai.concurrency: 1`, resolve the competing login refresh,
+and only then start a new run if the failed row should be attempted again.
 `total_cost_usd`, when reported by Claude Code, is retained only as a
 client-side estimate, not as a billing fact.
 
