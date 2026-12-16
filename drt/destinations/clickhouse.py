@@ -213,7 +213,11 @@ class ClickHouseDestination:
                 if config.on_schema_change == "ignore":
                     self._managed_allowed_columns = set(self._managed_known_columns)
                     records = self._managed_filter_managed_columns(records)
-                    self._managed_validate_filtered_records(records, config)
+                    self._managed_validate_filtered_records(
+                        records,
+                        config,
+                        sync_options.mirror.scope if sync_options.mirror is not None else None,
+                    )
                     if new_columns:
                         warnings.append(
                             f"Ignoring new source column(s) {sorted(new_columns)} for "
@@ -352,7 +356,11 @@ class ClickHouseDestination:
             if config.on_schema_change == "ignore":
                 self._managed_allowed_columns = set(by_name)
                 records = self._managed_filter_managed_columns(records)
-                self._managed_validate_filtered_records(records, config)
+                self._managed_validate_filtered_records(
+                    records,
+                    config,
+                    sync_options.mirror.scope if sync_options.mirror is not None else None,
+                )
             sparse_columns = dict(self._managed_known_destination_types)
             new_column_types: dict[str, str] = {}
             if config.on_schema_change == "append_new_columns":
@@ -525,7 +533,9 @@ class ClickHouseDestination:
 
     @staticmethod
     def _managed_validate_filtered_records(
-        records: list[dict[str, Any]], config: ClickHouseDestinationConfig
+        records: list[dict[str, Any]],
+        config: ClickHouseDestinationConfig,
+        mirror_scope: list[str] | None = None,
     ) -> None:
         """Reject records that ``on_schema_change: ignore`` made unwritable.
 
@@ -541,6 +551,21 @@ class ClickHouseDestination:
             raise ValueError(
                 f"destination.upsert_key column(s) {missing_keys} are not writable after "
                 "on_schema_change='ignore' filtered the source records; include the key "
+                "columns in the destination table or change the schema-change policy."
+            )
+
+        missing_scope = sorted(
+            {
+                column
+                for record in records
+                for column in (mirror_scope or [])
+                if column not in record
+            }
+        )
+        if missing_scope:
+            raise ValueError(
+                f"mirror.scope column(s) {missing_scope} are not writable after "
+                "on_schema_change='ignore' filtered the source records; include the scope "
                 "columns in the destination table or change the schema-change policy."
             )
 

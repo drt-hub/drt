@@ -328,6 +328,26 @@ def test_ignore_rejects_an_upsert_key_removed_by_filtering() -> None:
         )
 
 
+def test_ignore_rejects_a_mirror_scope_removed_by_filtering_before_insert() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result([("id", "Int64", "", "", "", "")]),
+    ]
+    options = SyncOptions(mode="mirror", mirror={"scope": ["parent_id"]})
+
+    with patch.object(destination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="mirror.scope.*not writable"):
+            destination.load(
+                [{"id": 1, "parent_id": 10}],
+                _config(on_schema_change="ignore"),
+                options,
+            )
+
+    client.insert.assert_not_called()
+
+
 def test_new_column_validation_rejects_before_any_alter() -> None:
     destination = ClickHouseDestination()
     client = MagicMock()
