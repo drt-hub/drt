@@ -109,6 +109,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **MCP test and manifest responses no longer expose runtime record values or exception text** ([#1430](https://github.com/drt-hub/drt/issues/1430)): `drt_run_test` drops test values and categorises execution errors, while `drt_get_manifest` omits embedded state errors by default and continues to honour the explicit `full_labels` opt-in for trusted contexts.
 
+## [1.4.2] - 2026-12-16
+
+Patch release cut from v1.4.1 with a single fix; nothing else on `main` since v1.4.1 is included. Drop-in upgrade from v1.4.1.
+
+### Fixed
+
+- **Salesforce Bulk and staged-upload poll timeouts now fail closed** ([#1451](https://github.com/drt-hub/drt/issues/1451), [ADR 0023](docs/adr/0023-non-idempotent-create-retries.md)): an accepted ingest or staged job whose completion poll times out is reported as delivery-unknown for every affected row, sent to the DLQ, and the incremental watermark advances past those rows so the next scheduled run does not submit a duplicate job. The poll path does not submit a second job or upload; replay remains an explicit operator action via `drt retry` after reviewing the possible remote delivery.
+
 ## [1.4.1] - 2026-12-07
 
 Patch release cut from the v1.4.0 tag with a single fix (tag `v1.4.1`, branch `release/v1.4.1`); `main` carries later, unreleased work that is not in it.
