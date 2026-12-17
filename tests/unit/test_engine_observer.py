@@ -967,6 +967,82 @@ def test_engine_emits_records_failed_with_full_records(tmp_path: Path) -> None:
     assert dead_letters[0].http_status == 503
 
 
+def test_failing_dlq_does_not_advance_incremental_watermark(tmp_path: Path) -> None:
+    """A failed DLQ flush must veto completion and retain its buffered row."""
+    from drt.config.models import SyncConfig
+    from drt.engine.sync import run_sync
+    from drt.state.manager import StateManager
+    from drt.state.watermark import LocalWatermarkStorage
+    from tests.unit.test_engine import FakeSource, _make_profile
+
+    class FailingDlqBackend:
+        def __init__(self) -> None:
+            self.fail = True
+            self.entries: list[DeadLetter] = []
+
+        def append(
+            self, sync_name: str, entries: list[DeadLetter], *, max_records: int = 10_000
+        ) -> int:
+            if self.fail:
+                return len(self.entries)
+            self.entries.extend(entries)
+            return len(self.entries)
+
+        def _append_strict(
+            self,
+            sync_name: str,
+            entries: list[DeadLetter],
+            *,
+            max_records: int = 10_000,
+            incoming_ids: set[str] | None = None,
+        ) -> int:
+            if self.fail:
+                raise OSError("DLQ unavailable")
+            return self.append(sync_name, entries, max_records=max_records)
+
+    sync = SyncConfig.model_validate(
+        {
+            "name": "inc_sync",
+            "model": "ref('events')",
+            "destination": {"type": "rest_api", "url": "https://example.com"},
+            "sync": {
+                "mode": "incremental",
+                "cursor_field": "updated_at",
+                "batch_size": 1,
+                "on_error": "skip",
+                "dlq": {"enabled": True},
+            },
+        }
+    )
+    state_mgr = StateManager(tmp_path)
+    watermark = LocalWatermarkStorage(tmp_path)
+    backend = FailingDlqBackend()
+    dlq = DlqObserver(backend)
+    observer = CompositeObserver([StatePersistingObserver(state_mgr, watermark), dlq])
+
+    with pytest.raises(RuntimeError, match="DLQ persist failure"):
+        run_sync(
+            sync,
+            FakeSource([{"id": 1, "updated_at": "2026-01-01"}]),
+            _RowErrorDestination(fail_indices={0}),
+            _make_profile(),
+            tmp_path,
+            state_manager=state_mgr,
+            watermark_storage=watermark,
+            observer=observer,
+        )
+
+    assert state_mgr.get_last_sync("inc_sync") is None
+    assert watermark.get("inc_sync") is None
+    assert backend.entries == []
+    assert [entry.record["id"] for entry in dlq._buffer["inc_sync"]] == [1]
+
+    backend.fail = False
+    dlq.on_sync_started("inc_sync", "retry")
+    dlq.on_sync_ended("inc_sync")
+    assert [entry.record["id"] for entry in backend.entries] == [1]
+
+
 def test_engine_does_not_emit_when_no_row_errors(tmp_path: Path) -> None:
     """A clean batch (or a destination that reports no per-record errors) is silent."""
     from drt.engine.sync import run_sync
