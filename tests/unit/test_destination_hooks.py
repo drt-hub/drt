@@ -203,6 +203,9 @@ class _Destination:
         self.fail_load = fail_load
         self.hook_mode = hook_mode
 
+    def supported_modes(self) -> frozenset[str]:
+        return frozenset({"replace"})
+
     def load(self, records: list[dict[str, Any]], config: Any, sync_options: Any) -> SyncResult:
         del config, sync_options
         self.events.append("load")
@@ -401,6 +404,7 @@ def test_partial_clickhouse_post_load_hook_warns_about_replay(tmp_path: Path) ->
     observer = _CompletionFailureObserver()
     sync = _sync(
         destination_type="clickhouse",
+        mode="replace",
         hooks={
             "post_load": [
                 {"sql": "SELECT 1"},
@@ -436,7 +440,7 @@ def test_first_clickhouse_post_load_timeout_warns_about_replay(tmp_path: Path) -
 
     with pytest.raises(SqlHookExecutionError) as raised:
         run_sync(
-            _sync(destination_type="clickhouse"),
+            _sync(destination_type="clickhouse", mode="replace"),
             _Source([{"id": 1, "updated_at": "2026-12-10T00:00:00+00:00"}]),  # type: ignore[arg-type]
             _Destination(hook_mode="timeout"),  # type: ignore[arg-type]
             SQLiteProfile(type="sqlite", database=":memory:"),
@@ -461,7 +465,7 @@ def test_clickhouse_post_load_rejection_warns_about_committed_load(tmp_path: Pat
 
     with pytest.raises(SqlHookExecutionError) as raised:
         run_sync(
-            _sync(destination_type="clickhouse"),
+            _sync(destination_type="clickhouse", mode="replace"),
             _Source([{"id": 1, "updated_at": "2026-12-10T00:00:00+00:00"}]),  # type: ignore[arg-type]
             _Destination(hook_mode="rejected"),  # type: ignore[arg-type]
             SQLiteProfile(type="sqlite", database=":memory:"),

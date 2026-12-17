@@ -23,6 +23,8 @@ Hooks are at-least-once. If a `post_load` hook completes and a later step in
 the sync fails, the result carries a warning that retry or replay may execute
 the hook's committed side effects again, and the observer surfaces the same
 warning. Make hook SQL idempotent when a retry could repeat its side effects.
+The warning is also retained when a ClickHouse post-load statement fails after
+the destination load has committed.
 Source hook capability is available for Databricks, DuckDB, MySQL, PostgreSQL,
 Redshift, SQLite, and SQL Server.
 Registered plugin source types may opt in by implementing the optional
@@ -44,13 +46,18 @@ entry points report `sync.hooks are not supported through <entry point> yet
 in PR 4 will widen execution beyond `drt run`.
 
 `on_run_start` and `on_run_end` remain rejected as not executed yet. `post_load`
-is supported for PostgreSQL and for registered plugin destinations that declare
-the `SqlHookDestination.execute_hook` capability in this slice; MySQL is explicitly rejected
-because it has no server-side statement timeout for DML. Destinations without
-the SQL-hook capability are rejected during validation and again before a direct engine run
+is supported for PostgreSQL, ClickHouse `sync.mode: replace`, and registered
+plugin destinations that declare the `SqlHookDestination.execute_hook`
+capability in this slice; MySQL is explicitly rejected because it has no
+server-side statement timeout for DML. Destinations without the SQL-hook
+capability are rejected during validation and again before a direct engine run
 with `post_load is not supported for <type> yet.` MySQL uses the more specific
 message `post_load is not supported for mysql yet; MySQL has no server-side
-statement timeout for DML`.
+statement timeout for DML`. ClickHouse `post_load` is rejected for its
+append-based full, incremental, and upsert paths, and for `sync.mode: mirror`:
+those paths insert rows before a hook or later state step can fail. A
+`ReplacingMergeTree` target only deduplicates during a later merge and is not
+treated as an idempotent retry guarantee.
 
 Sync hooks use ordered object lists under `sync.hooks`:
 
@@ -122,12 +129,14 @@ The accepted connector matrix is deliberately narrow:
 
 - `pre_extract`, `on_run_start`, and `on_run_end`: Databricks, DuckDB, MySQL,
   PostgreSQL, Redshift, SQLite, SQL Server.
-- `post_load`: PostgreSQL and registered plugin destinations that declare the
-  `SqlHookDestination.execute_hook` capability.
+- `post_load`: PostgreSQL, ClickHouse `sync.mode: replace`, and registered
+  plugin destinations that declare the `SqlHookDestination.execute_hook`
+  capability.
 
 BigQuery, REST API, Delta Lake, and Iceberg sources are rejected for source/run
 hooks. MySQL and destinations without the SQL-hook capability are rejected for
-`post_load` in this slice; warehouse destinations are follow-ups. Hook
+`post_load` in this slice; ClickHouse is limited to `sync.mode: replace` as
+described above; warehouse destinations are follow-ups. Hook
 configuration cannot be combined with `sync.backfill` in v1.
 
 When `post_load` runs, its template receives `status: success` for a clean load

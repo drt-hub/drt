@@ -57,6 +57,11 @@ DESTINATION_HOOK_TYPES = frozenset({"clickhouse", "postgres"})
 MYSQL_DESTINATION_HOOKS_UNSUPPORTED = (
     "post_load is not supported for mysql yet; MySQL has no server-side statement timeout for DML"
 )
+CLICKHOUSE_POST_LOAD_REPLAY_UNSAFE = (
+    "ClickHouse post_load requires sync.mode: replace; ClickHouse's other write paths "
+    "append rows, so a failed post_load retry can create duplicates. ReplacingMergeTree "
+    "deduplication is eventual, not an idempotent write guarantee."
+)
 BIGQUERY_SOURCE_HOOKS_UNSUPPORTED = "BigQuery source hooks are not supported yet"
 
 _HOOK_IDENTIFIER = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"\\;]|"")*")'
@@ -167,6 +172,13 @@ def destination_hook_type_supported(destination_type: str | None) -> bool:
     from drt.connectors.registry import registered_destination_supports_sql_hooks
 
     return registered_destination_supports_sql_hooks(destination_type)
+
+
+def clickhouse_post_load_is_replay_safe(sync_mode: str) -> bool:
+    """Return whether ClickHouse can safely replay a failed post-load run."""
+    # ClickHouse's replace path rebuilds the target, while all other paths can
+    # leave committed INSERT rows behind when a later hook/state step fails.
+    return sync_mode == "replace"
 
 
 class HookStatement(BaseModel):
@@ -588,6 +600,10 @@ def sync_hook_capability_errors(
                 if actual_destination_type == "mysql"
                 else f"post_load is not supported for {actual_destination_type} yet."
             )
+        elif actual_destination_type == "clickhouse" and not clickhouse_post_load_is_replay_safe(
+            sync.sync.mode
+        ):
+            errors.append(CLICKHOUSE_POST_LOAD_REPLAY_UNSAFE)
     if (
         hooks.pre_extract
         and source_type is not None

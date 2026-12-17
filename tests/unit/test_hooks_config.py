@@ -16,6 +16,7 @@ from drt.cli._plan_runner import environment_fingerprint
 from drt.cli.main import app
 from drt.config.hooks import (
     BIGQUERY_SOURCE_HOOKS_UNSUPPORTED,
+    CLICKHOUSE_POST_LOAD_REPLAY_UNSAFE,
     DESTINATION_HOOK_TYPES,
     MYSQL_DESTINATION_HOOKS_UNSUPPORTED,
     SOURCE_HOOK_TYPES,
@@ -55,7 +56,12 @@ from drt.mcp.tools.list_syncs import list_syncs as mcp_list_syncs
 from drt.mcp.tools.validate import validate as mcp_validate
 
 
-def _sync(*, hooks: dict | None = None, destination_type: str = "rest_api") -> SyncConfig:
+def _sync(
+    *,
+    hooks: dict | None = None,
+    destination_type: str = "rest_api",
+    mode: str = "full",
+) -> SyncConfig:
     destinations = {
         "rest_api": {"type": "rest_api", "url": "https://example.test"},
         "postgres": {
@@ -86,7 +92,10 @@ def _sync(*, hooks: dict | None = None, destination_type: str = "rest_api") -> S
         "destination": destinations[destination_type],
     }
     if hooks is not None:
-        data["sync"] = {"hooks": hooks}
+        sync_data: dict[str, object] = {"hooks": hooks, "mode": mode}
+        if mode == "incremental":
+            sync_data["cursor_field"] = "id"
+        data["sync"] = sync_data
     return SyncConfig.model_validate(data)
 
 
@@ -535,9 +544,31 @@ def test_destination_validation_names_phase_and_connector() -> None:
     }
 
     clickhouse = _sync(hooks={"post_load": [{"sql": "SELECT 1"}]}, destination_type="clickhouse")
-    assert not hook_validation_errors(
+    assert hook_validation_errors(
         ProjectConfig(name="demo"), [clickhouse], source_type="postgres"
+    ) == {"users": [CLICKHOUSE_POST_LOAD_REPLAY_UNSAFE]}
+
+    clickhouse_replace = _sync(
+        hooks={"post_load": [{"sql": "SELECT 1"}]},
+        destination_type="clickhouse",
+        mode="replace",
     )
+    assert not hook_validation_errors(
+        ProjectConfig(name="demo"), [clickhouse_replace], source_type="postgres"
+    )
+
+
+@pytest.mark.parametrize("mode", ["full", "incremental", "upsert", "mirror"])
+def test_clickhouse_post_load_rejects_non_replace_modes(mode: str) -> None:
+    sync = _sync(
+        hooks={"post_load": [{"sql": "SELECT 1"}]},
+        destination_type="clickhouse",
+        mode=mode,
+    )
+
+    errors = hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="postgres")
+
+    assert errors == {"users": [CLICKHOUSE_POST_LOAD_REPLAY_UNSAFE]}
 
 
 @pytest.mark.parametrize(
@@ -641,6 +672,25 @@ def test_direct_engine_call_rejects_mysql_post_load_before_connectors(tmp_path: 
         )
 
     assert "MySQL has no server-side statement timeout for DML" in str(raised.value)
+
+
+def test_direct_engine_call_rejects_clickhouse_append_post_load_before_connectors(
+    tmp_path: Path,
+) -> None:
+    sync = _sync(
+        hooks={"post_load": [{"sql": "SELECT 1"}]},
+        destination_type="clickhouse",
+    )
+
+    with pytest.raises(ValueError, match=r"ClickHouse post_load requires sync\.mode: replace"):
+        run_sync(
+            sync,
+            object(),  # type: ignore[arg-type]
+            object(),  # type: ignore[arg-type]
+            RestApiProfile(type="rest_api", url="https://example.test"),
+            tmp_path,
+            allow_hooks=True,
+        )
 
 
 def test_backfill_rejects_sync_and_project_hooks_naming_both_features() -> None:
