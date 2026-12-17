@@ -3371,6 +3371,10 @@ def _run_sync_body(
                             ai_safe_cursor_value = candidate
                     if ai_watermark_ceiling is not None:
                         new_cursor_value = ai_safe_cursor_value
+                if isinstance(destination, OutcomeAwareFinalizer):
+                    batch_cursor_values = [
+                        batch_cursor_values[index] for index in successful_original_indices
+                    ]
                 if not record_batch:
                     continue
 
@@ -3484,10 +3488,6 @@ def _run_sync_body(
             # like an IncrementalSource capability, not routed through an
             # observer.
             batch_idempotency_keys: list[str | None] = []
-            batch_cursor_by_record = {
-                id(record): cursor
-                for record, cursor in zip(record_batch, batch_cursor_values, strict=True)
-            }
             if idempotency_key_template is not None and idempotency_ledger is not None:
                 batch_len_before = len(record_batch)
                 keyed_batch = [
@@ -3519,6 +3519,10 @@ def _run_sync_body(
                     continue
 
             if isinstance(destination, OutcomeAwareFinalizer):
+                batch_cursor_by_record = {
+                    id(record): cursor
+                    for record, cursor in zip(record_batch, batch_cursor_values, strict=True)
+                }
                 commit_records.extend(record_batch)
                 commit_pre_metadata_records.extend(batch_pre_metadata_records)
                 commit_window_cursors.extend(batch_window_cursors)
