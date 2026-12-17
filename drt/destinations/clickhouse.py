@@ -136,6 +136,7 @@ class ClickHouseDestination:
         self._managed_known_columns: dict[str, str] = {}
         self._managed_known_destination_types: dict[str, str] = {}
         self._managed_required_columns: set[str] = set()
+        self._managed_allowed_columns: set[str] | None = None
         self._managed_dry_run_created = False
         self._managed_is_replacing_merge_tree: bool | None = None
         self._managed_engine_name: str | None = None
@@ -214,6 +215,10 @@ class ClickHouseDestination:
         self._managed_validate_record_shape(records)
         if records:
             self._validate_mirror_config(records, config, sync_options)
+        if self._managed_allowed_columns is not None:
+            assert isinstance(config, ClickHouseDestinationConfig)
+            records = self._managed_filter_managed_columns(records)
+            self._managed_validate_filtered_records(records, config)
         if (
             not records
             or not isinstance(config, ClickHouseDestinationConfig)
@@ -278,10 +283,24 @@ class ClickHouseDestination:
                 sync_options._managed_new_columns.update(new_columns)
                 if config.on_schema_change == "fail" and new_columns:
                     raise self._managed_new_columns_error(config.table, new_columns)
+                if config.on_schema_change == "ignore":
+                    self._managed_allowed_columns = set(self._managed_known_columns)
+                    records = self._managed_filter_managed_columns(records)
+                    self._managed_validate_filtered_records(
+                        records,
+                        config,
+                        sync_options.mirror.scope if sync_options.mirror is not None else None,
+                    )
+                    if new_columns:
+                        warnings.append(
+                            f"Ignoring new source column(s) {sorted(new_columns)} for "
+                            f"destination table {config.table!r}; only columns in the planned "
+                            "table will be loaded."
+                        )
                 self._managed_validate_declared_string_values(
                     records, sync_options._source_column_types
                 )
-                if new_columns:
+                if new_columns and config.on_schema_change != "ignore":
                     for column in new_columns:
                         ddl.append(
                             self._managed_build_add_column(
@@ -292,12 +311,16 @@ class ClickHouseDestination:
                             )
                         )
                 self._managed_known_columns.update(normalized_batch)
-                new_types = {
-                    column: self._managed_clickhouse_type(
-                        column, sync_options._source_column_types.get(column), records
-                    )
-                    for column in unseen
-                }
+                new_types = (
+                    {
+                        column: self._managed_clickhouse_type(
+                            column, sync_options._source_column_types.get(column), records
+                        )
+                        for column in unseen
+                    }
+                    if config.on_schema_change != "ignore"
+                    else {}
+                )
                 if self._managed_is_replacing_merge_tree:
                     self._managed_validate_replacing_merge_records(
                         records,
@@ -403,6 +426,14 @@ class ClickHouseDestination:
                     f"Destination table {config.table!r} is missing upsert_key column(s) "
                     f"{missing_upsert_columns}; drt never adds or changes key constraints."
                 )
+            if config.on_schema_change == "ignore":
+                self._managed_allowed_columns = set(by_name)
+                records = self._managed_filter_managed_columns(records)
+                self._managed_validate_filtered_records(
+                    records,
+                    config,
+                    sync_options.mirror.scope if sync_options.mirror is not None else None,
+                )
             sparse_columns = dict(self._managed_known_destination_types)
             new_column_types: dict[str, str] = {}
             if config.on_schema_change == "append_new_columns":
@@ -469,7 +500,9 @@ class ClickHouseDestination:
                 config.table,
             )
             incompatible = self._managed_incompatible_columns(
-                source_columns,
+                [column for column in source_columns if column in by_name]
+                if config.on_schema_change == "ignore"
+                else source_columns,
                 by_name,
                 sync_options._source_column_types,
                 records,
@@ -488,7 +521,7 @@ class ClickHouseDestination:
             sync_options._managed_new_columns.update(new_columns)
             if new_columns and config.on_schema_change == "fail":
                 raise self._managed_new_columns_error(config.table, new_columns)
-            elif new_columns:
+            elif new_columns and config.on_schema_change != "ignore":
                 statements = [
                     self._managed_build_add_column(
                         config,
@@ -506,6 +539,12 @@ class ClickHouseDestination:
                         self._execute_managed_ddl(client, statement, "ALTER", config.table)
                         ddl.append(statement)
                         sync_options._executed_ddl.append(statement)
+            elif new_columns:
+                warnings.append(
+                    f"Ignoring new source column(s) {sorted(new_columns)} for destination "
+                    f"table {config.table!r}; only columns already shared with the table will "
+                    "be loaded."
+                )
 
             self._managed_known_columns.update(normalized_batch)
             self._managed_known_destination_types.update(new_column_types)
@@ -548,9 +587,68 @@ class ClickHouseDestination:
     def _managed_new_columns_error(table: str, columns: list[str]) -> ValueError:
         return ValueError(
             f"Source has new column(s) {sorted(columns)} not present in destination table "
-            f"{table!r}. Set destination.on_schema_change to fail or append_new_columns, "
+            f"{table!r}. Set destination.on_schema_change to fail, ignore, or "
+            "append_new_columns, "
             "or migrate the table manually. drt never drops, renames, or retypes columns."
         )
+
+    def _managed_filter_managed_columns(
+        self, records: list[dict[str, Any]]
+    ) -> list[dict[str, Any]]:
+        """Keep only destination columns for ``on_schema_change: ignore``."""
+        if self._managed_allowed_columns is None:
+            return records
+        allowed = self._managed_allowed_columns
+        return [
+            {column: value for column, value in record.items() if column in allowed}
+            for record in records
+        ]
+
+    @staticmethod
+    def _managed_validate_filtered_records(
+        records: list[dict[str, Any]],
+        config: ClickHouseDestinationConfig,
+        mirror_scope: list[str] | None = None,
+    ) -> None:
+        """Reject records that ``on_schema_change: ignore`` made unwritable.
+
+        A filtered empty dict becomes an empty tuple in clickhouse-connect's
+        insert payload. The driver can accept that payload as a successful
+        insert even though no source data was written, so this must fail before
+        the insert path is reached.
+        """
+        missing_keys = sorted(
+            {key for record in records for key in (config.upsert_key or []) if key not in record}
+        )
+        if missing_keys:
+            raise ValueError(
+                f"destination.upsert_key column(s) {missing_keys} are not writable after "
+                "on_schema_change='ignore' filtered the source records; include the key "
+                "columns in the destination table or change the schema-change policy."
+            )
+
+        missing_scope = sorted(
+            {
+                column
+                for record in records
+                for column in (mirror_scope or [])
+                if column not in record
+            }
+        )
+        if missing_scope:
+            raise ValueError(
+                f"mirror.scope column(s) {missing_scope} are not writable after "
+                "on_schema_change='ignore' filtered the source records; include the scope "
+                "columns in the destination table or change the schema-change policy."
+            )
+
+        empty_indices = [index for index, record in enumerate(records) if not record]
+        if empty_indices:
+            raise ValueError(
+                "on_schema_change='ignore' removed every writable column from source record(s) "
+                f"at index {empty_indices} for destination table {config.table!r}; refusing "
+                "an empty ClickHouse INSERT."
+            )
 
     @staticmethod
     def _managed_engine_arguments(engine_full: str) -> list[str]:
@@ -1348,6 +1446,7 @@ class ClickHouseDestination:
         self._managed_known_columns = {}
         self._managed_known_destination_types = {}
         self._managed_required_columns = set()
+        self._managed_allowed_columns = None
         self._managed_dry_run_created = False
         self._managed_is_replacing_merge_tree = None
         self._managed_engine_name = None
@@ -1367,6 +1466,10 @@ class ClickHouseDestination:
 
         preparation = self.prepare_table(records, config, sync_options, dry_run=False)
         records = preparation.records
+        # Managed ``on_schema_change: ignore`` filtering is validated during
+        # preparation. Keep the insert boundary defensive as well: an empty
+        # record must never become an empty tuple in clickhouse-connect.
+        self._managed_validate_record_shape(records)
         for warning in preparation.warnings:
             logging.getLogger(__name__).warning(warning)
 
