@@ -16,6 +16,7 @@ from drt.cli._plan_runner import environment_fingerprint
 from drt.cli.main import app
 from drt.config.hooks import (
     BIGQUERY_SOURCE_HOOKS_UNSUPPORTED,
+    CLICKHOUSE_POST_LOAD_REPLAY_UNSAFE,
     DESTINATION_HOOK_TYPES,
     MYSQL_DESTINATION_HOOKS_UNSUPPORTED,
     SOURCE_HOOK_TYPES,
@@ -31,6 +32,7 @@ from drt.config.hooks import (
     project_hook_validation_errors,
     render_hook_sql,
     source_hook_type_supported,
+    validate_clickhouse_hook_sql_shape,
     validate_hook_sql_shape,
     validate_postgres_hook_sql_shape,
 )
@@ -54,7 +56,12 @@ from drt.mcp.tools.list_syncs import list_syncs as mcp_list_syncs
 from drt.mcp.tools.validate import validate as mcp_validate
 
 
-def _sync(*, hooks: dict | None = None, destination_type: str = "rest_api") -> SyncConfig:
+def _sync(
+    *,
+    hooks: dict | None = None,
+    destination_type: str = "rest_api",
+    mode: str = "full",
+) -> SyncConfig:
     destinations = {
         "rest_api": {"type": "rest_api", "url": "https://example.test"},
         "postgres": {
@@ -71,6 +78,13 @@ def _sync(*, hooks: dict | None = None, destination_type: str = "rest_api") -> S
             "table": "users",
             "upsert_key": ["id"],
         },
+        "clickhouse": {
+            "type": "clickhouse",
+            "host": "localhost",
+            "database": "drt",
+            "table": "users",
+            "upsert_key": ["id"],
+        },
     }
     data: dict = {
         "name": "users",
@@ -78,7 +92,10 @@ def _sync(*, hooks: dict | None = None, destination_type: str = "rest_api") -> S
         "destination": destinations[destination_type],
     }
     if hooks is not None:
-        data["sync"] = {"hooks": hooks}
+        sync_data: dict[str, object] = {"hooks": hooks, "mode": mode}
+        if mode == "incremental":
+            sync_data["cursor_field"] = "id"
+        data["sync"] = sync_data
     return SyncConfig.model_validate(data)
 
 
@@ -399,6 +416,7 @@ def test_source_and_destination_capability_matrices_are_exact() -> None:
         "sqlserver",
     }
     assert DESTINATION_HOOK_TYPES == {
+        "clickhouse",
         "postgres",
     }
 
@@ -525,6 +543,33 @@ def test_destination_validation_names_phase_and_connector() -> None:
         "users": [MYSQL_DESTINATION_HOOKS_UNSUPPORTED]
     }
 
+    clickhouse = _sync(hooks={"post_load": [{"sql": "SELECT 1"}]}, destination_type="clickhouse")
+    assert hook_validation_errors(
+        ProjectConfig(name="demo"), [clickhouse], source_type="postgres"
+    ) == {"users": [CLICKHOUSE_POST_LOAD_REPLAY_UNSAFE]}
+
+    clickhouse_replace = _sync(
+        hooks={"post_load": [{"sql": "SELECT 1"}]},
+        destination_type="clickhouse",
+        mode="replace",
+    )
+    assert not hook_validation_errors(
+        ProjectConfig(name="demo"), [clickhouse_replace], source_type="postgres"
+    )
+
+
+@pytest.mark.parametrize("mode", ["full", "incremental", "upsert", "mirror"])
+def test_clickhouse_post_load_rejects_non_replace_modes(mode: str) -> None:
+    sync = _sync(
+        hooks={"post_load": [{"sql": "SELECT 1"}]},
+        destination_type="clickhouse",
+        mode=mode,
+    )
+
+    errors = hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="postgres")
+
+    assert errors == {"users": [CLICKHOUSE_POST_LOAD_REPLAY_UNSAFE]}
+
 
 @pytest.mark.parametrize(
     "sql",
@@ -581,6 +626,22 @@ def test_postgres_destination_hook_validation_accepts_one_trailing_semicolon() -
     assert not hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="postgres")
 
 
+@pytest.mark.parametrize("sql", ["SELECT 1;", "SELECT 1; SELECT 2", "SELECT ';'"])
+def test_clickhouse_destination_hook_validation_rejects_all_semicolons(sql: str) -> None:
+    sync = _sync(
+        hooks={"post_load": [{"sql": sql}]},
+        destination_type="clickhouse",
+    )
+
+    errors = hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="postgres")
+
+    assert "ClickHouse hook statements must be one statement" in " ".join(errors["users"])
+
+
+def test_clickhouse_hook_shape_accepts_one_statement_without_semicolon() -> None:
+    validate_clickhouse_hook_sql_shape("ALTER TABLE audit UPDATE value = 1 WHERE id = 7")
+
+
 def test_direct_engine_call_repeats_capability_validation_before_connectors(
     tmp_path: Path,
 ) -> None:
@@ -611,6 +672,25 @@ def test_direct_engine_call_rejects_mysql_post_load_before_connectors(tmp_path: 
         )
 
     assert "MySQL has no server-side statement timeout for DML" in str(raised.value)
+
+
+def test_direct_engine_call_rejects_clickhouse_append_post_load_before_connectors(
+    tmp_path: Path,
+) -> None:
+    sync = _sync(
+        hooks={"post_load": [{"sql": "SELECT 1"}]},
+        destination_type="clickhouse",
+    )
+
+    with pytest.raises(ValueError, match=r"ClickHouse post_load requires sync\.mode: replace"):
+        run_sync(
+            sync,
+            object(),  # type: ignore[arg-type]
+            object(),  # type: ignore[arg-type]
+            RestApiProfile(type="rest_api", url="https://example.test"),
+            tmp_path,
+            allow_hooks=True,
+        )
 
 
 def test_backfill_rejects_sync_and_project_hooks_naming_both_features() -> None:

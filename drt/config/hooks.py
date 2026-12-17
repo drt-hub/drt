@@ -39,9 +39,9 @@ MAX_HOOK_SQL_LENGTH = 64 * 1024
 _DURATION_JSON_PATTERN = DURATION_JSON_PATTERN
 
 # Source hooks require a cancellation path in addition to a native statement
-# timeout.  ClickHouse and Snowflake currently have native timeout settings but
-# no safe callback that can interrupt a blocked client execute, so validation
-# rejects them until their adapters provide one.
+# timeout.  ClickHouse source hooks still need a cancellation callback, so they
+# remain rejected; destination hooks can rely on ClickHouse's server-side
+# max_execution_time setting and its bounded timeout error.
 SOURCE_HOOK_TYPES = frozenset(
     {
         "databricks",
@@ -53,9 +53,14 @@ SOURCE_HOOK_TYPES = frozenset(
         "sqlserver",
     }
 )
-DESTINATION_HOOK_TYPES = frozenset({"postgres"})
+DESTINATION_HOOK_TYPES = frozenset({"clickhouse", "postgres"})
 MYSQL_DESTINATION_HOOKS_UNSUPPORTED = (
     "post_load is not supported for mysql yet; MySQL has no server-side statement timeout for DML"
+)
+CLICKHOUSE_POST_LOAD_REPLAY_UNSAFE = (
+    "ClickHouse post_load requires sync.mode: replace; ClickHouse's other write paths "
+    "append rows, so a failed post_load retry can create duplicates. ReplacingMergeTree "
+    "deduplication is eventual, not an idempotent write guarantee."
 )
 BIGQUERY_SOURCE_HOOKS_UNSUPPORTED = "BigQuery source hooks are not supported yet"
 
@@ -117,6 +122,15 @@ def validate_postgres_hook_sql_shape(sql: str) -> None:
         )
 
 
+def validate_clickhouse_hook_sql_shape(sql: str) -> None:
+    """Run the single-statement checks specific to ClickHouse hooks."""
+    validate_hook_sql_shape(sql)
+    if ";" in sql:
+        raise HookSqlValidationError(
+            "ClickHouse hook statements must be one statement and must not contain ';'."
+        )
+
+
 def is_postgres_refresh_materialized_view(sql: str) -> bool:
     """Return whether *sql* is the one supported PostgreSQL utility hook."""
     return POSTGRES_REFRESH_MATERIALIZED_VIEW.fullmatch(sql) is not None
@@ -158,6 +172,13 @@ def destination_hook_type_supported(destination_type: str | None) -> bool:
     from drt.connectors.registry import registered_destination_supports_sql_hooks
 
     return registered_destination_supports_sql_hooks(destination_type)
+
+
+def clickhouse_post_load_is_replay_safe(sync_mode: str) -> bool:
+    """Return whether ClickHouse can safely replay a failed post-load run."""
+    # ClickHouse's replace path rebuilds the target, while all other paths can
+    # leave committed INSERT rows behind when a later hook/state step fails.
+    return sync_mode == "replace"
 
 
 class HookStatement(BaseModel):
@@ -521,8 +542,11 @@ def hook_validation_errors(
                         sync_name=sync.name,
                         sync_run_id="validation-sync-run-id",
                     )
-                    if phase == "post_load" and sync.destination.type == "postgres":
-                        validate_postgres_hook_sql_shape(rendered_sql)
+                    if phase == "post_load":
+                        if sync.destination.type == "postgres":
+                            validate_postgres_hook_sql_shape(rendered_sql)
+                        elif sync.destination.type == "clickhouse":
+                            validate_clickhouse_hook_sql_shape(rendered_sql)
                 except ValueError as exc:
                     sync_errors.append(f"sync.hooks.{phase}[{index}]: {exc}")
         if sync_errors:
@@ -576,6 +600,10 @@ def sync_hook_capability_errors(
                 if actual_destination_type == "mysql"
                 else f"post_load is not supported for {actual_destination_type} yet."
             )
+        elif actual_destination_type == "clickhouse" and not clickhouse_post_load_is_replay_safe(
+            sync.sync.mode
+        ):
+            errors.append(CLICKHOUSE_POST_LOAD_REPLAY_UNSAFE)
     if (
         hooks.pre_extract
         and source_type is not None

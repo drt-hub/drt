@@ -203,6 +203,9 @@ class _Destination:
         self.fail_load = fail_load
         self.hook_mode = hook_mode
 
+    def supported_modes(self) -> frozenset[str]:
+        return frozenset({"replace"})
+
     def load(self, records: list[dict[str, Any]], config: Any, sync_options: Any) -> SyncResult:
         del config, sync_options
         self.events.append("load")
@@ -237,6 +240,18 @@ class _Destination:
             return []
         if self.hook_mode == "interrupt":
             raise KeyboardInterrupt
+        if self.hook_mode == "partial":
+            raise SqlHookExecutionError(
+                HookStatementOutcome("post_load", 2, "failed", 0.01, "RuntimeError")
+            )
+        if self.hook_mode == "timeout":
+            raise SqlHookExecutionError(
+                HookStatementOutcome("post_load", 1, "timeout", 0.01, "hook_timed_out")
+            )
+        if self.hook_mode == "rejected":
+            raise SqlHookExecutionError(
+                HookStatementOutcome("post_load", 1, "failed", 0.01, "hook_statement_not_allowed")
+            )
         if self.fail_hook:
             raise SqlHookExecutionError(
                 HookStatementOutcome("post_load", 1, "failed", 0.01, "hook_timed_out")
@@ -272,18 +287,29 @@ def _sync(
     mode: str = "full",
     on_error: str = "fail",
     hooks: dict[str, Any] | None = None,
+    destination_type: str = "postgres",
 ) -> SyncConfig:
+    destination = (
+        {
+            "type": "clickhouse",
+            "host": "localhost",
+            "database": "drt",
+            "table": "users",
+        }
+        if destination_type == "clickhouse"
+        else {
+            "type": "postgres",
+            "host": "localhost",
+            "dbname": "drt",
+            "table": "users",
+            "upsert_key": ["id"],
+        }
+    )
     return SyncConfig.model_validate(
         {
             "name": "destination_hook",
             "model": "SELECT id, updated_at FROM source_rows",
-            "destination": {
-                "type": "postgres",
-                "host": "localhost",
-                "dbname": "drt",
-                "table": "users",
-                "upsert_key": ["id"],
-            },
+            "destination": destination,
             "sync": {
                 "mode": mode,
                 "on_error": on_error,
@@ -367,6 +393,93 @@ def test_completed_post_load_hook_warns_when_a_later_step_fails(tmp_path: Path) 
     metadata = hook_failure_metadata(raised.value)
     assert metadata is not None
     assert metadata["hook_outcomes"] == [{"phase": "post_load", "index": 1, "status": "success"}]
+    assert metadata["warnings"] == [
+        "post_load hook completed before the sync failed; retry/replay may execute its "
+        "side effects again (hooks are at-least-once)."
+    ]
+    assert observer.warnings == [("destination_hook", metadata["warnings"][0])]
+
+
+def test_partial_clickhouse_post_load_hook_warns_about_replay(tmp_path: Path) -> None:
+    observer = _CompletionFailureObserver()
+    sync = _sync(
+        destination_type="clickhouse",
+        mode="replace",
+        hooks={
+            "post_load": [
+                {"sql": "SELECT 1"},
+                {"sql": "SELECT 2"},
+            ]
+        },
+    )
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        run_sync(
+            sync,
+            _Source([{"id": 1, "updated_at": "2026-12-10T00:00:00+00:00"}]),  # type: ignore[arg-type]
+            _Destination(hook_mode="partial"),  # type: ignore[arg-type]
+            SQLiteProfile(type="sqlite", database=":memory:"),
+            tmp_path,
+            observer=observer,
+            allow_hooks=True,
+            hook_entry_point="test",
+        )
+
+    metadata = hook_failure_metadata(raised.value)
+    assert metadata is not None
+    assert metadata["hook_outcomes"] == [{"phase": "post_load", "index": 2, "status": "failed"}]
+    assert metadata["warnings"] == [
+        "post_load hook completed before the sync failed; retry/replay may execute its "
+        "side effects again (hooks are at-least-once)."
+    ]
+    assert observer.warnings == [("destination_hook", metadata["warnings"][0])]
+
+
+def test_first_clickhouse_post_load_timeout_warns_about_replay(tmp_path: Path) -> None:
+    observer = _CompletionFailureObserver()
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        run_sync(
+            _sync(destination_type="clickhouse", mode="replace"),
+            _Source([{"id": 1, "updated_at": "2026-12-10T00:00:00+00:00"}]),  # type: ignore[arg-type]
+            _Destination(hook_mode="timeout"),  # type: ignore[arg-type]
+            SQLiteProfile(type="sqlite", database=":memory:"),
+            tmp_path,
+            observer=observer,
+            allow_hooks=True,
+            hook_entry_point="test",
+        )
+
+    metadata = hook_failure_metadata(raised.value)
+    assert metadata is not None
+    assert metadata["hook_outcomes"] == [{"phase": "post_load", "index": 1, "status": "timeout"}]
+    assert metadata["warnings"] == [
+        "post_load hook completed before the sync failed; retry/replay may execute its "
+        "side effects again (hooks are at-least-once)."
+    ]
+    assert observer.warnings == [("destination_hook", metadata["warnings"][0])]
+
+
+def test_clickhouse_post_load_rejection_warns_about_committed_load(tmp_path: Path) -> None:
+    observer = _CompletionFailureObserver()
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        run_sync(
+            _sync(destination_type="clickhouse", mode="replace"),
+            _Source([{"id": 1, "updated_at": "2026-12-10T00:00:00+00:00"}]),  # type: ignore[arg-type]
+            _Destination(hook_mode="rejected"),  # type: ignore[arg-type]
+            SQLiteProfile(type="sqlite", database=":memory:"),
+            tmp_path,
+            observer=observer,
+            allow_hooks=True,
+            hook_entry_point="test",
+        )
+
+    metadata = hook_failure_metadata(raised.value)
+    assert metadata is not None
+    assert metadata["status"] == "partial"
+    assert metadata["rows_synced"] == 1
+    assert metadata["hook_outcomes"] == [{"phase": "post_load", "index": 1, "status": "failed"}]
     assert metadata["warnings"] == [
         "post_load hook completed before the sync failed; retry/replay may execute its "
         "side effects again (hooks are at-least-once)."

@@ -2382,6 +2382,16 @@ def _run_post_load_hook(
     except SqlHookExecutionError as exc:
         safe_outcome = _sanitize_hook_exception_outcome(exc, phase=phase, index=1)
         _record_hook_outcome(result, observer, sync.name, safe_outcome)
+        # ClickHouse executes each hook statement independently, after the
+        # destination load has already committed. A failed hook can therefore
+        # leave either its own side effect or the destination rows behind,
+        # including a validation failure that was known before the hook was
+        # sent. Mark every ClickHouse failure replay-unsafe so a rerun carries
+        # the same warning and partial-result metadata as the PostgreSQL path.
+        # PostgreSQL hooks run in one transaction, so its failed phase does not
+        # use this inference.
+        if sync.destination.type == "clickhouse":
+            result._post_load_hook_completed = True  # type: ignore[attr-defined]
         raise SqlHookExecutionError(safe_outcome) from None
     except Exception as exc:
         outcome = HookStatementOutcome(phase, 1, "failed", 0.0, type(exc).__name__)
