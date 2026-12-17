@@ -44,7 +44,6 @@ from pydantic import ValidationError
 
 from drt.config.credentials import secrets_project_dir
 from drt.mcp._context import _load_ctx
-from drt.mcp.tools._retry_safety import error_summary
 from drt.mcp.tools.apply import apply as _apply
 from drt.mcp.tools.dlq import dlq as _dlq
 from drt.mcp.tools.doctor import doctor as _doctor
@@ -218,10 +217,9 @@ def create_server(project_dir: Path | None = None) -> Any:
                 exclusions as ``backfill_start``.
 
         Returns:
-            Result summary with row counts, retry policy, delivery-unknown
-            count, and content-free error categories. Partial failures retain
-            aggregate progress; when ``compute_diff=True`` a structured diff
-            is included only for an error-free result.
+            Result summary with success count, failed count, errors, and
+            (when ``compute_diff=True``) a ``diff`` field with the
+            structured preview.
         """
         return _run_sync(
             ctx,
@@ -400,18 +398,20 @@ def create_server(project_dir: Path | None = None) -> Any:
             Dict with `status` ("passed" | "failed" | "no_tests" | "no_syncs"),
             and `results` — a list of per-sync result objects.
 
-            When `unit` is false, each `tests` entry is
-            {name, passed, value, severity} or
-            {name, passed: false, error, severity} — severity is
-            "warn" | "error" (#779); a "warn" failure is reported here
-            but never flips the top-level `status` to "failed". A sync may
-            also carry `skipped` + `reason` when its destination type isn't
-            queryable.
+            When `unit` is false, each `tests` entry reports
+            {name, passed, severity}; completed checks add
+            `value_category: "runtime"` instead of the runtime value.
+            Execution failures carry an error category and count, not
+            exception text. Severity is "warn" | "error" (#779); a
+            "warn" failure is reported here but never flips the top-level
+            `status` to "failed". A sync may also carry `skipped` + `reason`
+            when its destination type isn't queryable.
 
             When `unit` is true, each `tests` entry is instead
-            {name, passed, mismatches} — `mismatches` is a list of
-            human-readable strings, empty when `passed` is true. There is no
-            `severity` tier and no `skipped` state for unit tests.
+            {name, passed, mismatches} when passed or
+            {name, passed, mismatch_count} when failed. Record values in
+            mismatch text are not returned. There is no `severity` tier and
+            no `skipped` state for unit tests.
         """
         return _run_test(
             ctx,
@@ -445,14 +445,10 @@ def create_server(project_dir: Path | None = None) -> Any:
 
         Returns:
             Dict of sync_name → last run status (last_run_at, records_synced,
-            status, last_cursor_value, retry_creates). For enabled DLQs,
-            delivery_unknown_count counts queued delivery-unknown rows. With
-            ``check``, returns the freshness verdict.
+            status, redacted last_cursor_value, has_cursor, and an error
+            category); with ``check``, the freshness verdict.
         """
-        try:
-            return _get_status(ctx, sync_name, check, allow_empty)
-        except Exception as exc:
-            return error_summary(exc)
+        return _get_status(ctx, sync_name, check, allow_empty)
 
     # -----------------------------------------------------------------------
     # drt_state_show / drt_state_reset (#776)
@@ -469,7 +465,8 @@ def create_server(project_dir: Path | None = None) -> Any:
             sync_name: Sync to inspect. If omitted, returns all syncs.
 
         Returns:
-            The stored watermark, last run time, status and row count.
+            The last run time, status and row count. The stored watermark is
+            intentionally represented as ``null`` in this untrusted view.
         """
         return _state_show(ctx, sync_name)
 
@@ -526,8 +523,9 @@ def create_server(project_dir: Path | None = None) -> Any:
         Returns:
             Dict with ``entries`` list, each entry containing sync_name,
             started_at, completed_at, duration_seconds, status, records_synced,
-            records_failed, errors (truncated), and cursor_value_used. Runs
-            applied from a reviewed plan also carry ``plan_id`` and
+            records_failed, categorized errors (truncated), and a redacted
+            cursor_value_used. Runs applied from a reviewed plan also carry
+            ``plan_id`` and
             ``approved_by``; runs that tripped or forced a change guard carry
             ``guards``.
         """
@@ -657,11 +655,10 @@ def create_server(project_dir: Path | None = None) -> Any:
         dry_run: bool = False,
         clear: bool = False,
     ) -> dict[str, Any]:
-        """Replay retryable records from a sync's Dead Letter Queue (mirrors ``drt retry``).
+        """Replay records from a sync's Dead Letter Queue (mirrors ``drt retry``).
 
         Re-sends queued records (stored post-mapping, so they replay verbatim),
-        leaves delivery-unknown rows queued for destination inspection, drops
-        records that now succeed, and writes other failures back with a bumped
+        drops the ones that now succeed, and writes the rest back with a bumped
         attempt count.
 
         Args:
@@ -674,14 +671,9 @@ def create_server(project_dir: Path | None = None) -> Any:
             A summary with ``status``
             ("empty" | "cleared" | "dry_run" | "ok" | "failed") and, for a
             real run, ``succeeded`` / ``still_failing`` / ``remaining_depth``
-            counts including skipped delivery-unknown rows and the configured
-            retry policy. A failed staged finalize includes only error
-            categories and counts.
+            counts. A failed staged finalize also includes ``error``.
         """
-        try:
-            return _retry(ctx, sync_name, limit=limit, dry_run=dry_run, clear=clear)
-        except Exception as exc:
-            return error_summary(exc)
+        return _retry(ctx, sync_name, limit=limit, dry_run=dry_run, clear=clear)
 
     # -----------------------------------------------------------------------
     # drt_get_manifest
@@ -706,12 +698,11 @@ def create_server(project_dir: Path | None = None) -> Any:
                 last-run state (status, records synced, timestamps), recent
                 run history (``runs``), and DLQ depth.
             full_labels: Keep verbatim connection details (endpoints, senders,
-                buckets) in destination labels and embedded error text, and
-                include personal-data fields such as ``owner_email`` and
-                run-history ``approved_by``.
-                Defaults to the same docs-safe output as the CLI (#696/#698);
-                enable only when the manifest stays in a trusted context,
-                mirroring ``drt docs generate --full-labels``.
+                buckets) in destination labels and include personal-data fields
+                such as ``owner_email`` and run-history ``approved_by``. Runtime
+                error and cursor values remain redacted in this MCP view.
+                Defaults to the same docs-safe output as the CLI (#696/#698),
+                mirroring ``drt docs generate --full-labels`` for labels only.
             history_depth: Recent runs per sync to embed when *include_state*
                 (newest first; 0 disables). Mirrors ``--history-depth``.
             manifest_path: dbt manifest used by ``contract.source: dbt``;

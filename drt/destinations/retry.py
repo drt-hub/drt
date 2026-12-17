@@ -59,16 +59,6 @@ class DeliveryUnknownError(RuntimeError):
         return None
 
 
-class DeliveryUnknownTimeout(TimeoutError):
-    """A write-side timeout whose remote outcome cannot be confirmed."""
-
-    delivery_unknown = True
-
-    def __init__(self, operation: str, *, cause: BaseException) -> None:
-        super().__init__(f"{operation} timed out; delivery is unknown: {cause}")
-        self.cause = cause
-
-
 class RetryDeadlineExceeded(TimeoutError):
     """A retry loop could not start its next attempt before its deadline."""
 

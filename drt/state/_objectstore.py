@@ -21,12 +21,7 @@ from typing import Any, Protocol, runtime_checkable
 
 from drt.state._integrity import report_unreadable
 from drt.state.ai import AiCacheEntry, _decode_entries, _entry_expired
-from drt.state.dlq import (
-    DeadLetter,
-    count_delivery_unknown_lines,
-    decode_dead_letter_lines,
-    prepare_strict_dlq_append,
-)
+from drt.state.dlq import DeadLetter, decode_dead_letter_lines, prepare_strict_dlq_append
 from drt.state.errors import StateContentionError
 from drt.state.history import HistoryEntry, _history_order_key
 from drt.state.manager import SyncState
@@ -564,13 +559,6 @@ class ObjectStoreDlqBackend(_ObjectStoreBase):
         with self._lock:
             body, _ = self._client.read_for_update(self._dlq_key(sync_name))
             return self._decode(body)
-
-    def count_delivery_unknown(self, sync_name: str) -> int:
-        with self._lock:
-            body, _ = self._client.read_for_update(self._dlq_key(sync_name))
-            if body is None:
-                return 0
-            return count_delivery_unknown_lines(body.decode(errors="replace").splitlines())
 
     def depth(self, sync_name: str) -> int:
         with self._lock:

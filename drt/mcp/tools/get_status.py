@@ -6,12 +6,26 @@ Public docstring lives on the ``@mcp.tool()`` wrapper in
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, cast
-
-from drt.mcp.tools._retry_safety import error_summary, is_delivery_unknown
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from drt.mcp._context import McpContext
+
+
+def _state_to_mcp_dict(state: Any) -> dict[str, Any]:
+    """Project stored state without exposing runtime error/cursor values."""
+    return {
+        "last_run_at": state.last_run_at,
+        "records_synced": state.records_synced,
+        "status": state.status,
+        # Keep the old field for clients that know the status shape, but never
+        # return its value.  ``has_cursor`` preserves the useful fact that an
+        # incremental checkpoint exists without disclosing the checkpoint.
+        "last_cursor_value": None,
+        "has_cursor": state.last_cursor_value is not None,
+        "error": None,
+        "error_category": "runtime" if state.error else None,
+    }
 
 
 def get_status(
@@ -25,63 +39,7 @@ def get_status(
     if allow_empty and not check:
         return {"error": "allow_empty only applies together with check=True."}
 
-    try:
-        bundle = build_state_bundle(ctx.load_project_for_state(), ctx.project_dir)
-    except Exception as exc:
-        return error_summary(exc)
-    # Status is still useful when one unrelated sync is malformed. The safe
-    # loader keeps valid configs available and lets us omit only the details
-    # that require parsing the invalid sync.
-    try:
-        loaded = ctx.load_syncs_safe()
-    except Exception as exc:
-        return error_summary(exc)
-    sync_configs = {sync.name: sync for sync in loaded.syncs}
-    unparseable = set(getattr(loaded, "errors", {}))
-    error_sync_names = getattr(loaded, "error_sync_names", {})
-    unparseable.difference_update(error_sync_names)
-    unparseable.update(error_sync_names.values())
-    try:
-        all_depths: dict[str, int] = cast(
-            dict[str, int], getattr(bundle.dlq, "all_depths", lambda: {})()
-        )
-    except Exception as exc:
-        # An unavailable DLQ is not an empty DLQ. Returning an explicit error
-        # avoids reporting a misleading healthy/empty status.
-        return {"error": "DLQ unavailable", **error_summary(exc)}
-
-    def delivery_unknown_payload(name: str) -> int | None:
-        try:
-            count_delivery_unknown = getattr(bundle.dlq, "count_delivery_unknown", None)
-            if callable(count_delivery_unknown):
-                return int(count_delivery_unknown(name))
-            return int(
-                sum(is_delivery_unknown(entry.error_message) for entry in bundle.dlq.read(name))
-            )
-        except Exception:
-            # One broken backend read must not hide status for other syncs.
-            return None
-
-    def state_payload(name: str, state: Any) -> dict[str, Any]:
-        sync = sync_configs.get(name)
-        payload: dict[str, Any] = {
-            "last_run_at": state.last_run_at,
-            "records_synced": state.records_synced,
-            "status": state.status,
-            "last_cursor_value": state.last_cursor_value,
-        }
-        if state.error:
-            payload.update(error_summary(state.error))
-        if name in unparseable:
-            payload["status"] = "unparseable"
-            payload["unparseable"] = True
-        if sync is not None:
-            payload["retry_creates"] = bool(getattr(sync.destination, "retry_creates", False))
-        if name in all_depths or (
-            sync is not None and sync.sync.dlq is not None and sync.sync.dlq.enabled
-        ):
-            payload["delivery_unknown_count"] = delivery_unknown_payload(name)
-        return payload
+    bundle = build_state_bundle(ctx.load_project_for_state(), ctx.project_dir)
 
     if check:
         # Same verdict as `drt status --check` (#1224): freshness against
@@ -89,79 +47,28 @@ def get_status(
         from drt.engine.freshness import evaluate_freshness, has_failure
         from drt.state._integrity import collect_unreadable as collect_unreadable_evidence
 
-        syncs = loaded.syncs
+        syncs = ctx.load_syncs()
         if sync_name:
-            if sync_name in unparseable:
-                syncs = []
-            else:
-                syncs = [s for s in syncs if s.name == sync_name]
-            if not syncs and sync_name not in unparseable:
+            syncs = [s for s in syncs if s.name == sync_name]
+            if not syncs:
                 return {"error": f"No sync named '{sync_name}'."}
         with collect_unreadable_evidence() as unreadable:
-            try:
-                states = bundle.state.get_all()
-            except Exception as exc:
-                return error_summary(exc)
-            verdicts = evaluate_freshness(syncs, bundle.history, states)
+            verdicts = evaluate_freshness(syncs, bundle.history, bundle.state.get_all())
         monitored = {v.sync_name for v in verdicts}
-        unparseable_syncs = [
-            {
-                "sync": name,
-                "state": "unparseable",
-                "severity": "error",
-                "unparseable": True,
-                **error_summary(ValueError()),
-            }
-            for name in sorted(unparseable)
-            if sync_name is None or name == sync_name
-        ]
-        verdict_dicts = [v.to_dict() for v in verdicts] + unparseable_syncs
         return {
             # Fails closed: a check that monitored nothing is not "ok".
-            "ok": (
-                (bool(verdict_dicts) or allow_empty)
-                and not has_failure(verdicts)
-                and not unparseable_syncs
-                and not unreadable
-            ),
+            "ok": (bool(verdicts) or allow_empty) and not has_failure(verdicts) and not unreadable,
             "unreadable_evidence": len(unreadable),
-            "checked": len(verdict_dicts),
+            "checked": len(verdicts),
             "unmonitored": sorted(s.name for s in syncs if s.name not in monitored),
-            "syncs": verdict_dicts,
+            "syncs": [v.to_dict() for v in verdicts],
         }
 
-    try:
-        states = bundle.state.get_all()
-    except Exception as exc:
-        return error_summary(exc)
+    states = bundle.state.get_all()
 
     if sync_name:
         if sync_name not in states:
-            if sync_name in unparseable:
-                return {
-                    sync_name: {
-                        "status": "unparseable",
-                        "unparseable": True,
-                        **error_summary(ValueError()),
-                    }
-                }
-            if sync_name in all_depths:
-                return {
-                    sync_name: {
-                        "status": "unknown",
-                        "delivery_unknown_count": delivery_unknown_payload(sync_name),
-                    }
-                }
             return {"error": f"No state found for sync '{sync_name}'."}
-        s = states[sync_name]
-        return {sync_name: state_payload(sync_name, s)}
+        return {sync_name: _state_to_mcp_dict(states[sync_name])}
 
-    result = {name: state_payload(name, s) for name, s in states.items()}
-    for name in sorted(set(all_depths) - states.keys()):
-        result[name] = {
-            "status": "unknown",
-            "delivery_unknown_count": delivery_unknown_payload(name),
-        }
-    for name in sorted(unparseable - states.keys()):
-        result[name] = {"status": "unparseable", "unparseable": True, **error_summary(ValueError())}
-    return result
+    return {name: _state_to_mcp_dict(s) for name, s in states.items()}

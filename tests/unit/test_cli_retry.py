@@ -112,28 +112,6 @@ class _FakeDestination:
         return result
 
 
-class _FakeDeliveryUnknownDestination:
-    def load(
-        self,
-        records: list[dict[str, Any]],
-        config: DestinationConfig,
-        sync_options: SyncOptions,
-    ) -> SyncResult:
-        del config, sync_options
-        return SyncResult(
-            failed=len(records),
-            row_errors=[
-                RowError(
-                    batch_index=index,
-                    record_preview="must not be returned",
-                    http_status=504,
-                    error_message="delivery is unknown after the request timed out",
-                )
-                for index in range(len(records))
-            ],
-        )
-
-
 class _FakeRaisingDestination:
     """Succeeds for the first ``succeed_calls`` chunks, then raises — the
     documented, uncaught ``Destination.load()`` contract (an unrecoverable
@@ -238,15 +216,9 @@ class _FakeFailAndSkipDestination:
 class _FakeStagedDestination:
     """Stages every chunk, then attributes configured failures globally."""
 
-    def __init__(
-        self,
-        fail_ids: set[int],
-        finalize_error: Exception | None = None,
-        finalize_errors: list[str] | None = None,
-    ) -> None:
+    def __init__(self, fail_ids: set[int], finalize_error: Exception | None = None) -> None:
         self.fail_ids = fail_ids
         self.finalize_error = finalize_error
-        self.finalize_errors = finalize_errors
         self.stage_calls: list[list[dict]] = []
         self.finalize_calls = 0
         self._records: list[dict] = []
@@ -259,10 +231,6 @@ class _FakeStagedDestination:
         self.finalize_calls += 1
         if self.finalize_error is not None:
             raise self.finalize_error
-        if self.finalize_errors is not None:
-            result = SyncResult(failed=len(self._records), errors=self.finalize_errors)
-            self._records.clear()
-            return result
 
         result = SyncResult()
         for i, rec in enumerate(self._records):
@@ -534,96 +502,6 @@ def test_retry_all_success_drains_queue(project: Path, monkeypatch: pytest.Monke
     assert [len(c) for c in dest.calls] == [2, 1]
 
 
-def test_retry_skips_delivery_unknown_even_when_retry_creates_is_enabled(
-    project: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    sync_path = project / "syncs" / "post_users.yml"
-    config = yaml.safe_load(sync_path.read_text())
-    config["destination"]["retry_creates"] = True
-    sync_path.write_text(yaml.safe_dump(config))
-
-    store = DlqStore(project)
-    store.append(
-        "post_users",
-        [
-            DeadLetter(record={"id": 1}, error_message="delivery is unknown after timeout"),
-            DeadLetter(record={"id": 2}, error_message="ordinary failure"),
-        ],
-    )
-    dest = _FakeDestination(fail_ids=set())
-    _patch_dest(monkeypatch, dest)
-
-    result = runner.invoke(app, ["retry", "post_users"])
-
-    assert result.exit_code == 0, result.output
-    assert "1 delivery-unknown record(s) skipped" in result.output
-    assert [rec["id"] for call in dest.calls for rec in call] == [2]
-    remaining = store.read("post_users")
-    assert [entry.record["id"] for entry in remaining] == [1]
-
-
-def test_retry_all_delivery_unknown_rows_stays_queued_without_loading_destination(
-    project: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = DlqStore(project)
-    store.append(
-        "post_users",
-        [DeadLetter(record={"id": 1}, error_message="delivery-unknown")],
-    )
-    monkeypatch.setattr(
-        helpers,
-        "get_destination",
-        lambda _sync: (_ for _ in ()).throw(AssertionError("no retryable rows")),
-    )
-
-    result = runner.invoke(app, ["retry", "post_users"])
-
-    assert result.exit_code == 0, result.output
-    assert "1 delivery-unknown record(s) skipped" in result.output
-    assert store.depth("post_users") == 1
-
-
-def test_retry_dry_run_reports_delivery_unknown_rows_left_queued(
-    project: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = DlqStore(project)
-    store.append(
-        "post_users",
-        [DeadLetter(record={"id": 1}, error_message="delivery unknown")],
-    )
-    _patch_dest(monkeypatch, _FakeDestination(fail_ids=set()))
-
-    result = runner.invoke(app, ["retry", "post_users", "--dry-run"])
-
-    assert result.exit_code == 0, result.output
-    assert "Would retry 0 of 1 queued" in result.output
-    assert "1 delivery-unknown record(s) left queued" in result.output
-    assert store.depth("post_users") == 1
-
-
-def test_retry_reports_delivery_unknown_again_and_keeps_record_queued(
-    project: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = DlqStore(project)
-    store.append(
-        "post_users",
-        [
-            DeadLetter(record={"id": 1}, error_message="delivery unknown"),
-            DeadLetter(record={"id": 2}, error_message="ordinary failure"),
-        ],
-    )
-    _patch_dest(monkeypatch, _FakeDeliveryUnknownDestination())
-
-    result = runner.invoke(app, ["retry", "post_users"])
-
-    assert result.exit_code == 0, result.output
-    assert "0 succeeded, 1 still failing" in result.output
-    assert "1 delivery-unknown record(s) skipped" in result.output
-    remaining = store.read("post_users")
-    assert [entry.record["id"] for entry in remaining] == [1, 2]
-    assert remaining[1].error_message == "delivery is unknown after the request timed out"
-
-
 def test_retry_staged_success_drains_queue(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     store = _seed(project, [1, 2, 3])
     dest = _FakeStagedDestination(fail_ids=set())
@@ -721,57 +599,6 @@ def test_retry_staged_finalize_exception_is_reported_and_keeps_queue(
     assert [e.record["id"] for e in remaining] == [1, 2, 3]
     assert [e.attempts for e in remaining] == [2, 2, 2]
     assert dest.finalize_calls == 1
-
-
-def test_retry_staged_ambiguous_finalize_is_not_replayed_again(
-    project: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """An upload/job may exist even when staged finalize reports failure."""
-    store = _seed(project, [1])
-    dest = _FakeStagedDestination(
-        fail_ids=set(), finalize_errors=["Delivery is unknown: upload request timed out"]
-    )
-    _patch_dest(monkeypatch, dest)
-
-    first = runner.invoke(app, ["retry", "post_users"])
-
-    assert first.exit_code == 0, first.output
-    assert "0 succeeded, 1 still failing" in first.output
-    assert store.read("post_users")[0].error_message.startswith("Delivery is unknown:")
-
-    dest.finalize_errors = None
-    second = runner.invoke(app, ["retry", "post_users"])
-
-    assert second.exit_code == 0, second.output
-    assert "1 delivery-unknown record(s) skipped" in second.output
-    assert store.depth("post_users") == 1
-    assert len(dest.stage_calls) == 1
-    assert dest.finalize_calls == 1
-
-
-def test_retry_staged_ordinary_finalize_failure_remains_retryable(
-    project: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """A known staged finalize failure must not be permanently quarantined."""
-    store = _seed(project, [1])
-    dest = _FakeStagedDestination(fail_ids=set(), finalize_errors=["job rejected before delivery"])
-    _patch_dest(monkeypatch, dest)
-
-    first = runner.invoke(app, ["retry", "post_users"])
-
-    assert first.exit_code == 0, first.output
-    assert "0 succeeded, 1 still failing" in first.output
-    assert store.read("post_users")[0].error_message == "job rejected before delivery"
-    assert "delivery-unknown" not in first.output
-
-    dest.finalize_errors = None
-    second = runner.invoke(app, ["retry", "post_users"])
-
-    assert second.exit_code == 0, second.output
-    assert "1 succeeded, 0 still failing" in second.output
-    assert store.depth("post_users") == 0
-    assert len(dest.stage_calls) == 2
-    assert dest.finalize_calls == 2
 
 
 def test_retry_salesforce_default_upsert_keeps_ambiguous_attribution_queued(

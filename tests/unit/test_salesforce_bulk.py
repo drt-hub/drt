@@ -15,7 +15,6 @@ from drt.config.models import (
     SyncOptions,
 )
 from drt.destinations.base import MatchPolicyCapable
-from drt.destinations.retry import DeliveryUnknownTimeout
 from drt.destinations.salesforce_bulk import (
     SalesforceBulkDestination,
     _authenticate,
@@ -430,7 +429,7 @@ def test_status_poll_retry_acquires_rate_limiter_per_attempt(
     assert limiter.acquire.call_count == 2
 
 
-def test_status_poll_retry_success_after_deadline_raises_timeout(
+def test_status_poll_retry_after_deadline_is_delivery_unknown(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     _set_sf_env(monkeypatch)
@@ -476,11 +475,13 @@ def test_status_poll_retry_success_after_deadline_raises_timeout(
         ),
     ):
         mock_client_cls.return_value.__enter__.return_value = mock_client
-        with pytest.raises(TimeoutError, match="did not complete within 1s"):
-            dest.finalize(config, options)
+        result = dest.finalize(config, options)
 
     assert sleeps == [1.0]
     assert mock_client.get.call_count == 2
+    assert (result.success, result.failed) == (0, 1)
+    assert result.row_errors[0].batch_index == 0
+    assert "delivery is unknown" in result.row_errors[0].error_message.lower()
 
 
 def test_status_poll_clamps_retry_backoff_to_remaining_timeout(
@@ -630,52 +631,6 @@ def test_status_poll_acquires_rate_limiter_per_check(
     assert result.success == 1
     resolve_limiter.assert_called_once()
     assert limiter.acquire.call_count == 2
-
-
-def test_ingest_upload_timeout_is_delivery_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
-    _set_sf_env(monkeypatch)
-    dest = SalesforceBulkDestination()
-    config = _config()
-    dest.stage([{"id": "1", "name": "Alice"}], config, _sync_options())
-
-    client = MagicMock()
-    client.post.side_effect = [
-        _make_response(200, {"access_token": "tok123"}),
-        _make_response(200, {"id": "job001"}),
-    ]
-    client.put.side_effect = httpx.ReadTimeout("response timed out")
-
-    with patch("httpx.Client") as client_cls:
-        client_cls.return_value.__enter__.return_value = client
-        with pytest.raises(DeliveryUnknownTimeout):
-            dest.finalize(config, _sync_options())
-
-
-def test_match_lookup_timeout_is_not_delivery_unknown(monkeypatch: pytest.MonkeyPatch) -> None:
-    _set_sf_env(monkeypatch)
-    dest = SalesforceBulkDestination()
-    config = _config()
-    options = _match_options("update_only").model_copy(
-        update={"retry": RetryConfig(max_attempts=1, initial_backoff=0.0)}
-    )
-    dest.stage([{"External_Id__c": "existing", "Name": "Alice"}], config, options)
-
-    client = MagicMock()
-    client.post.side_effect = [
-        _make_response(200, {"access_token": "tok123"}),
-        _make_response(200, {"id": "query001"}),
-    ]
-    client.get.side_effect = httpx.ReadTimeout("response timed out")
-
-    with patch("httpx.Client") as client_cls:
-        client_cls.return_value.__enter__.return_value = client
-        with pytest.raises(httpx.ReadTimeout) as raised:
-            dest.finalize(config, options)
-
-    from drt.engine.sync import _commit_failure_is_delivery_unknown
-
-    assert not isinstance(raised.value, DeliveryUnknownTimeout)
-    assert not _commit_failure_is_delivery_unknown(raised.value)
 
 
 # ---------------------------------------------------------------------------

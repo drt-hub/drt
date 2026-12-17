@@ -70,20 +70,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Agent skills and MCP recovery surfaces**: retry safety now documents
-  delivery-unknown recovery, `destination.retry_creates`, keyed/reconcilable
-  creates, supported windowed backfill limits, Kafka, Zendesk bulk polling, and
-  Salesforce Bulk match policies. MCP run/retry/status responses now expose
-  structured retry-safety outcomes without row previews.
-- **Known follow-up:** broader MCP output hardening for `drt_test` results and
-  manifest state errors remains intentionally out of this PR; the existing
-  `drt_get_manifest(full_labels=...)` contract is unchanged.
+- **Agent skills and docs**: retry safety now documents delivery-unknown
+  recovery, `destination.retry_creates`, keyed/reconcilable creates, supported
+  windowed backfill limits, Kafka, Zendesk bulk polling, and Salesforce Bulk
+  match policies. MCP tool descriptions are kept aligned with the runtime
+  behavior.
 - **Tests run in parallel with `pytest-xdist`** (dev extra; `make test` and the CI test job use `-n auto`). Measured on a 10-core machine: the unit suite 100s to 41s and the integration suite 146s to 67s with identical test counts. Use `pytest -p no:xdist` or `-n 0` to run serially when debugging.
-- **ClickHouse managed-table schema policy narrowed** (PR #1396 follow-up): ClickHouse managed
-  destination tables now support only `on_schema_change: fail` and `append_new_columns`.
-  `on_schema_change: ignore` is rejected during configuration validation with an actionable
-  message. The ClickHouse destination no longer filters columns or carries empty-row alignment
-  state; PostgreSQL and MySQL retain their existing `ignore` behavior.
+- **ClickHouse managed-table `on_schema_change: ignore`** (follow-up in [#1404](https://github.com/drt-hub/drt/issues/1404)): ClickHouse now matches PostgreSQL and MySQL: new source columns are warned about, omitted from every write in the run, and excluded from type/value validation. Existing/shared columns remain checked, and ClickHouse configuration accepts all three managed-table policies.
 - **ClickHouse managed destination tables** ([#760](https://github.com/drt-hub/drt/issues/760), [ADR 0016](docs/adr/0016-managed-destination-tables.md)): `manage_table: true` can create a missing target as `ReplacingMergeTree` ordered by `upsert_key`, or as `MergeTree ORDER BY tuple()` without one. `on_schema_change` supports `fail` and nullable `ADD COLUMN IF NOT EXISTS` via `append_new_columns`; `ignore` is rejected for ClickHouse managed tables. Columns are never dropped or retyped. CREATE/ALTER DDL is previewed by `drt plan` and `--dry-run` for append/upsert-family syncs. Managed `mirror` and `replace` configurations are rejected at validation; existing versioned tables must use `ReplacingMergeTree` with the configured version column, and sparse-row protection also covers batches that add columns. ClickHouse's merge-time deduplication, retry tokens, and backfill exclusion are unchanged.
 - **MySQL source hooks: the server-side `MAX_EXECUTION_TIME` backstop now fires after the hook watchdog** (follow-up to ADR 0022 PR 2): both used the statement timeout, so when the server ended a `SELECT` (for example `SLEEP`) first it returned quietly and the hook was reported as succeeded. The server-side cap is now the timeout plus a 2 second grace.
 
@@ -120,6 +113,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Local DuckDB destination** ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md)): `type: duckdb` writes to pre-created local DuckDB tables with parameterized transactional `insert` or keyed `merge` batches. MotherDuck URIs, managed tables, advanced modes and destination planning remain later slices.
 
 ### Fixed
+
+- **MCP test and manifest responses no longer expose runtime record values or exception text** ([#1430](https://github.com/drt-hub/drt/issues/1430)): `drt_run_test` drops test values and categorises execution errors, while `drt_get_manifest` omits embedded state errors by default and continues to honour the explicit `full_labels` opt-in for trusted contexts.
+
+## [1.4.2] - 2026-12-16
+
+Patch release cut from v1.4.1 with a single fix; nothing else on `main` since v1.4.1 is included. Drop-in upgrade from v1.4.1.
+
+### Fixed
+
+- **Salesforce Bulk and staged-upload poll timeouts now fail closed** ([#1451](https://github.com/drt-hub/drt/issues/1451), [ADR 0023](docs/adr/0023-non-idempotent-create-retries.md)): an accepted ingest or staged job whose completion poll times out is reported as delivery-unknown for every affected row, sent to the DLQ, and the incremental watermark advances past those rows so the next scheduled run does not submit a duplicate job. The poll path does not submit a second job or upload; replay remains an explicit operator action via `drt retry` after reviewing the possible remote delivery.
 
 ## [1.4.1] - 2026-12-07
 

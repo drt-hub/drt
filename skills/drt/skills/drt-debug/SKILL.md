@@ -52,7 +52,7 @@ Debug a failing drt sync.
 
 ### Delivery unknown after a create
 - **Meaning**: a response-read failure or retryable 5xx happened after the request may have reached the destination. The row is not confirmed absent; blind creates are reported as a delivery-unknown `RowError` and are not automatically resent.
-- **Fix**: search the destination first using safe business context or the configured natural key. `drt retry` skips delivery-unknown DLQ rows and leaves them queued, so do not call it blindly expecting those rows to be resent. `destination.retry_creates` controls retries within the original request; it does not override the DLQ replay safety check. Use the per-destination matrix in `docs/guides/retry-safety.md` to distinguish blind, keyed, and reconcilable writes.
+- **Fix**: search the destination first using safe business context or the configured natural key. Do not call `drt retry` blindly: it is an explicit replay action that may duplicate an accepted remote job. `destination.retry_creates` controls retries within the original request, not the operator's DLQ replay decision. Use the per-destination matrix in `docs/guides/retry-safety.md` to distinguish blind, keyed, and reconcilable writes.
 - **Connector specifics**: Kafka delivery timeouts can still have reached the broker; Zendesk user bulk polling never re-posts an accepted job; Salesforce Bulk `match_policy` requires `operation: upsert` and a non-empty external ID field.
 
 ### Connection errors / timeouts
@@ -144,7 +144,7 @@ drt ships anonymous opt-in telemetry (PostHog Cloud EU, off by default, v0.7.2+)
 ## v1.3 errors and checks
 
 - **`Column contract violation: ...`**: the model's output no longer matches the sync's `columns:` (missing, extra or retyped column). Fix the model or the declaration; with `contract.source: dbt` the manifest may be stale (`dbt build`), or the dbt model has no *enforced* contract.
-- **`on_schema_change` / managed-table errors**: with `on_schema_change: fail` a new source column is refused before any write; use `append_new_columns` to add it (nullable), or add the column yourself. A missing `CREATE`/`ALTER` privilege is named in the message. drt never drops or retypes a column.
+- **`on_schema_change` / managed-table errors**: with `on_schema_change: fail` a new source column is refused before any write; use `ignore` to warn and omit it, `append_new_columns` to add it (nullable), or add the column yourself. `ignore` applies to PostgreSQL, MySQL, and ClickHouse, and does not type-check omitted columns. A missing `CREATE`/`ALTER` privilege is named in the message. drt never drops or retypes a column.
 - **`drt status --check`**: exit 1 means a sync is stale (older than `alerts.on_stale.max_age`) or has never run; read the per-sync lines before re-running anything. An unreadable state or history store is reported, not hidden.
 
 ## Windowed backfill rollout

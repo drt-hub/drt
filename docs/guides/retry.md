@@ -89,9 +89,10 @@ fallback can resend a confirmed success on a later retry, but it will not
 silently delete a row that was never sent. Zendesk users and organizations
 provide per-record unattempted attribution.
 
-Both `drt retry` and MCP `drt_retry` skip DLQ rows marked delivery-unknown and
-leave them queued for destination inspection. `destination.retry_creates` does
-not override this DLQ replay safety rule.
+DLQ rows marked delivery-unknown are not automatically replayed. Inspect the
+destination first; `drt retry` and MCP `drt_retry` are explicit operator actions
+that may duplicate an already accepted remote job. `destination.retry_creates`
+controls ambiguous retries during the original sync, not this operator decision.
 
 ## Backoff timing
 

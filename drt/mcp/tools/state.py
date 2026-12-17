@@ -32,7 +32,7 @@ def state_show(ctx: McpContext, sync_name: str | None = None) -> dict[str, Any]:
                 "last_run_at": s.last_run_at,
                 "status": s.status,
                 "records_synced": s.records_synced,
-                "last_cursor_value": s.last_cursor_value,
+                "last_cursor_value": None,
             },
         }
 
@@ -41,7 +41,7 @@ def state_show(ctx: McpContext, sync_name: str | None = None) -> dict[str, Any]:
             name: {
                 "last_run_at": s.last_run_at,
                 "status": s.status,
-                "last_cursor_value": s.last_cursor_value,
+                "last_cursor_value": None,
             }
             for name, s in sorted(states.items())
         }

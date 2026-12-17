@@ -665,27 +665,6 @@ def test_finalize_stage_error(httpserver: HTTPServer) -> None:
     assert len(result.errors) == 1
 
 
-def test_finalize_http_timeout_marks_delivery_unknown() -> None:
-    config = StagedUploadDestinationConfig(
-        type="staged_upload",
-        stage=StagedUploadPhaseConfig(url="https://upload.example.com"),
-        trigger=StagedUploadPhaseConfig(url="https://jobs.example.com"),
-    )
-    dest = StagedUploadDestination()
-    dest._records = [{"x": 1}]
-    client = MagicMock()
-    client.request.side_effect = httpx.ReadTimeout("response timed out")
-
-    with patch("drt.destinations.staged_upload.httpx.Client") as client_class:
-        client_class.return_value.__enter__.return_value = client
-        result = dest.finalize(config, _options())
-
-    assert result.failed == 1
-    assert result.errors == [
-        "Staged POST request timed out; delivery is unknown: response timed out"
-    ]
-
-
 def test_records_cleared_after_finalize(httpserver: HTTPServer) -> None:
     """Records are cleared even on failure."""
     httpserver.expect_request("/upload").respond_with_data("error", status=500)
