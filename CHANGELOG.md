@@ -111,6 +111,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **MCP test and manifest responses no longer expose runtime record values or exception text** ([#1430](https://github.com/drt-hub/drt/issues/1430)): `drt_run_test` drops test values and categorises execution errors, while `drt_get_manifest` omits embedded state errors by default and continues to honour the explicit `full_labels` opt-in for trusted contexts.
+
 ## [1.4.1] - 2026-12-07
 
 Patch release cut from the v1.4.0 tag with a single fix (tag `v1.4.1`, branch `release/v1.4.1`); `main` carries later, unreleased work that is not in it.
