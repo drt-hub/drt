@@ -324,7 +324,7 @@ Released as **v1.3.0** on 2026-11-06. See [CHANGELOG.md](CHANGELOG.md#130---2026
 |---|---|
 | ai | `ai:` step phase 1 ([#1406](https://github.com/drt-hub/drt/issues/1406)): `anthropic` provider, realtime, structured outputs, cost guards, `skip_unchanged`, dry-run prompt rendering |
 | destinations | DuckDB destination, local file, insert and keyed merge ([#1400](https://github.com/drt-hub/drt/issues/1400)); MotherDuck URIs stay rejected |
-| destinations | ClickHouse `manage_table` / `on_schema_change` ([#760](https://github.com/drt-hub/drt/issues/760)) |
+| destinations | ClickHouse `manage_table` / `on_schema_change` ([#760](https://github.com/drt-hub/drt/issues/760)), including the v1.5.x `ignore` follow-up tracked in [#1404](https://github.com/drt-hub/drt/issues/1404) |
 | destinations | SQL Server destination, narrowed to insert, keyed merge and first-batch replace ([#1401](https://github.com/drt-hub/drt/issues/1401)) |
 | engine | SQL hooks, [ADR 0022](docs/adr/0022-sync-hooks.md) PRs 2-4: source `pre_extract`, destination `post_load`, shared invocation runner and run-level hooks ([#764](https://github.com/drt-hub/drt/issues/764)) |
 

@@ -1459,6 +1459,7 @@ class DatabricksDestination(BaseSqlDestination):
                     # Scoped runs record the scope alongside the key; unscoped
                     # ones (or a state table without the columns) leave them
                     # NULL, which the predicate above always lets through.
+                    state_rows: list[list[Any]]
                     if scope_sql and scope_positions is not None:
                         cols, width = "sync_name, key_hash, key_json, scope_spec, scope_key", 5
                         state_rows = [
