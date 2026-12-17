@@ -99,6 +99,7 @@ def test_outcome_aware_destination_commits_only_complete_runs(tmp_path: Path) ->
 
     result = run_sync(_make_sync(), FakeSource([{"id": 1}]), destination, _make_profile(), tmp_path)
 
+    assert result.success == 1
     assert result.failed == 0
     assert destination.events == ["commit_sync", "reset_write_state"]
 
@@ -130,7 +131,7 @@ def test_outcome_aware_destination_merges_commit_result(tmp_path: Path) -> None:
 
     result = run_sync(_make_sync(), FakeSource([{"id": 1}]), destination, _make_profile(), tmp_path)
 
-    assert result.success == 2
+    assert result.success == 1
     assert result.skipped == 1
     assert result.skipped_no_match == 1
     assert result.kept_values == 1
@@ -201,6 +202,7 @@ def test_outcome_aware_commit_row_errors_reach_dlq_without_cursor_advance(
     dlq_store = DlqStore(tmp_path)
     destination = OutcomeAwareFakeDestination(
         commit_result=SyncResult(
+            success=1,
             failed=1,
             row_errors=[RowError(1, "{id: 2}", None, "commit rejected")],
         )
@@ -224,12 +226,14 @@ def test_outcome_aware_commit_row_errors_reach_dlq_without_cursor_advance(
         state_manager=state,
     )
 
-    assert result.success == 0
+    assert result.success == 1
     assert result.failed == 1
     assert [entry.record["id"] for entry in dlq_store.read(sync.name)] == [2]
     saved = state.get_last_sync(sync.name)
     assert saved is not None
-    assert saved.last_cursor_value is None
+    # The committed first row is delivered and the failed second row remains
+    # eligible for retry; replaying from this cursor does not resend row 1.
+    assert saved.last_cursor_value == "2026-01-01"
 
 
 def test_outcome_aware_commit_raise_discards_staged_successes(
