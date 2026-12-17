@@ -112,5 +112,6 @@ Confirmed by the maintainer on 2026-10-28, all as proposed:
 1. `on_schema_change` defaults to `fail`.
 2. A missing table with `manage_table: false` is a clear pre-load error.
 3. Initial release: Postgres + MySQL; ClickHouse follows as a dialect-specific implementation
-   with value inference, family checks, and nullable-only additions.
+   with value inference, family checks, nullable-only additions, and the same shared-column
+   filtering semantics for `on_schema_change: ignore`.
 4. Executed DDL is recorded in run history (additive).
