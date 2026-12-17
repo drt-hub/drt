@@ -357,6 +357,7 @@ class GeminiAdapter(AiClient):
             output_schema=self.output_schema(config),
             max_output_tokens=config.max_output_tokens,
             api_key_env=config.auth.api_key_env,
+            provider=config.provider,
         )
 
     def output_schema(self, config: AiConfig) -> dict[str, Any]:
@@ -577,5 +578,6 @@ class GeminiAdapter(AiClient):
             output_schema=config.output_schema,
             max_output_tokens=config.max_output_tokens,
             api_key_env=config.auth.api_key_env,
+            provider=config.provider,
         )
         self._key(request)

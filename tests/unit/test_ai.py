@@ -31,7 +31,7 @@ from drt.ai import (
     redact_prompt_preview,
 )
 from drt.cli.output import print_dry_run_summary
-from drt.config.ai import AiAuthConfig
+from drt.config.ai import AiAuthConfig, AiConfig
 from drt.config.credentials import BigQueryProfile
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
 from drt.destinations.base import SyncResult
@@ -765,6 +765,68 @@ def test_ai_skip_unchanged_fingerprint_binds_provider_endpoint_and_key_name() ->
     assert _ai_request_fingerprint(config, base) != _ai_request_fingerprint(
         config, replace(base, api_key_env="PROVIDER_KEY_B")
     )
+
+
+def test_ai_skip_unchanged_fingerprint_is_unique_per_provider() -> None:
+    from drt.ai import GeminiAdapter, OpenAIAdapter
+    from drt.engine.sync import _ai_request_fingerprint
+
+    schema = {
+        "type": "object",
+        "properties": {"label": {"type": "string"}},
+        "required": ["label"],
+        "additionalProperties": False,
+    }
+
+    def provider_config(provider: str) -> AiConfig:
+        config = _sync(
+            **_ai(
+                provider=provider,
+                model="same-model",
+                prompt="same prompt",
+                output_schema=schema,
+                **(
+                    {
+                        "base_url": "https://llm.example.test/v1",
+                        "compatible_profile": {"strict_json_schema": True},
+                        "auth": {"api_key_env": "COMPATIBLE_API_KEY"},
+                    }
+                    if provider == "openai_compatible"
+                    else {}
+                ),
+            )
+        ).sync.ai
+        assert config is not None
+        return config
+
+    configs = {
+        provider: provider_config(provider)
+        for provider in ("anthropic", "gemini", "openai", "openai_compatible")
+    }
+
+    requests = {
+        "anthropic": AnthropicAdapter().render_request(configs["anthropic"], "same prompt"),
+        "gemini": GeminiAdapter().render_request(configs["gemini"], "same prompt"),
+        "openai": OpenAIAdapter().render_request(configs["openai"], "same prompt"),
+        "openai_compatible": OpenAIAdapter().render_request(
+            configs["openai_compatible"], "same prompt"
+        ),
+        # The provider is not implemented on this branch, but it must still
+        # remain isolated if its adapter creates the provider-neutral request.
+        "claude_code": AiRequest(
+            "same-model",
+            "same prompt",
+            schema,
+            provider="claude_code",
+        ),
+    }
+    fingerprints = {
+        provider: _ai_request_fingerprint(configs.get(provider, configs["anthropic"]), request)
+        for provider, request in requests.items()
+    }
+
+    assert {request.provider for request in requests.values()} == set(requests)
+    assert len(set(fingerprints.values())) == len(requests)
 
 
 def test_ai_skip_unchanged_corrupt_state_is_a_cache_miss(

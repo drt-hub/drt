@@ -159,6 +159,7 @@ class AnthropicAdapter(AiClient):
             max_output_tokens=config.max_output_tokens,
             prompt_cache=config.prompt_cache,
             api_key_env=config.auth.api_key_env,
+            provider=config.provider,
         )
 
     def output_schema(self, config: AiConfig) -> dict[str, Any]:

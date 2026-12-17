@@ -106,7 +106,12 @@ class FakeAiClient:
     reported_usage: list[AiUsage] = field(default_factory=list)
 
     def render_request(self, config: AiConfig, prompt: str) -> AiRequest:
-        request = AiRequest(config.model, prompt, self.output_schema(config))
+        request = AiRequest(
+            config.model,
+            prompt,
+            self.output_schema(config),
+            provider=config.provider,
+        )
         self.requests.append(request)
         return request
 
