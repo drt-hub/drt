@@ -135,6 +135,30 @@ def test_managed_clickhouse_create_append_drift_and_dedup() -> None:
             for row in client.query(f"DESCRIBE TABLE `{table}`").result_rows
         )
 
+        # Ignore keeps the shared columns, but neither infers nor validates a
+        # new source column and never writes it to ClickHouse.
+        ignore_options = SyncOptions()
+        ignore_options._source_column_types = {"ignored": "integer"}
+        ignored = ClickHouseDestination().load(
+            [
+                {
+                    "id": 7,
+                    "score": 7.0,
+                    "active": True,
+                    "seen_at": datetime(2026, 1, 7),
+                    "note": "ignored column test",
+                    "ignored": "not an integer",
+                }
+            ],
+            _config(table, host, port, manage_table=False, on_schema_change="ignore"),
+            ignore_options,
+        )
+        assert ignored.success == 1
+        assert "ignored" not in {
+            row[0] for row in client.query(f"DESCRIBE TABLE `{table}`").result_rows
+        }
+        assert client.query(f"SELECT count() FROM `{table}` WHERE id = 7").result_rows[0][0] == 1
+
         before_declared_rejection = client.query(f"DESCRIBE TABLE `{table}`").result_rows
         declared_rejection_options = SyncOptions()
         declared_rejection_options._source_column_types = {"rejected": "integer"}
