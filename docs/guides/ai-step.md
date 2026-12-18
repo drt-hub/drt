@@ -145,7 +145,9 @@ The provider checks `claude --version` and `claude --help` before the first
 model request and refuses a binary that does not document every required flag
 with `claude binary too old: upgrade`. The provider is serialized to one child
 process at a time; `sync.ai.concurrency` defaults to 1 for this provider and
-cannot exceed 4.
+cannot exceed 4. This limit is local to one drt process; it does not coordinate
+separate drt processes that share the same Claude login. Those processes can
+collide while refreshing the login. Schedule runs so they do not overlap.
 
 `--bare` is intentionally not used: Claude Code's headless documentation says
 that bare mode does not use a claude.ai subscription login. The empty cwd and
@@ -249,8 +251,9 @@ exceeding the stdout cap kills the process group and reports `invalid_output`.
 If Claude Code reports `another Claude Code process is refreshing the login`,
 the child has already launched, so drt records a row-level DLQ outcome with
 category `login_refresh_conflict` and does not retry it automatically. Keep the
-provider's default `sync.ai.concurrency: 1`, resolve the competing login refresh,
-and only then start a new run if the failed row should be attempted again.
+provider's default `sync.ai.concurrency: 1`; this protects only concurrent
+children within the current drt process. Resolve any competing process and
+only then start a new run if the failed row should be attempted again.
 `total_cost_usd`, when reported by Claude Code, is retained only as a
 client-side estimate, not as a billing fact.
 
@@ -290,6 +293,15 @@ are treated as misses. `cache_ttl` defaults to no expiry and accepts values
 such as `7d` or `1 hour`. Entries are written only after validated model output
 and destination acceptance; a complete failure-free run prunes identities no
 longer present in the source. The sidecar is cleared by `drt state reset`.
+
+The Claude Code fingerprint deliberately excludes forwarded environment values,
+credentials, and the Claude login account. Secrets must never enter a
+fingerprint, and this provider has no endpoint setting to fingerprint. Therefore,
+switching the Claude account or organisation, or changing a forwarded token, can
+still reuse cached output produced under the previous account. To force fresh
+calls, clear that sync's AI sidecar with `drt state reset <sync>` (local state is
+`.drt/state/ai/<sync>.json`), or change a fingerprinted field such as the prompt
+or model.
 
 The sidecar may contain sensitive model output. It is never written to the
 destination, plans, logs, run results, or DLQ.

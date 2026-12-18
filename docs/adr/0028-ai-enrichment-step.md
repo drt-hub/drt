@@ -291,7 +291,18 @@ model ID and schema behavior it actually verifies.
   `--permission-mode dontAsk`. The provider verifies every required flag in
   `claude --help` before launch. `--bare` cannot be used with a subscription
   login. Claude Code concurrency defaults to one and is capped at four; the
-  shared-login-refresh diagnostic is retryable before model input is sent.
+  pre-send launch-failure path may retry, but a launched child reporting the
+  shared-login-refresh diagnostic is not auto-retried.
+
+- **Accepted limitations:** The `skip_unchanged` fingerprint excludes
+  forwarded environment values, credentials, and the Claude login account;
+  secrets must never enter fingerprints, and Claude Code has no endpoint setting
+  to fingerprint. Changing the account, organisation, or forwarded token can
+  therefore reuse the prior account's cache until the sync's AI sidecar is
+  cleared with `drt state reset <sync>` or a fingerprinted field changes. The
+  concurrency limit is per drt process, so separate processes sharing one login
+  can still collide; such a refresh collision is a `login_refresh_conflict`
+  DLQ row and is never auto-retried. Schedule runs without overlap.
 
 - **Input/output and cost:** Invoke `claude -p` with
   `--output-format json --json-schema <schema>`, and accept only
