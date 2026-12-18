@@ -11,15 +11,14 @@ destination:
   table: public.users_enriched
   upsert_key: [id]
   manage_table: true             # strict boolean; default false
-  on_schema_change: fail         # fail | ignore | append_new_columns (ClickHouse: fail | append_new_columns)
+  on_schema_change: fail         # fail | ignore | append_new_columns
 ```
 
 The first check runs after drt has a destination-facing batch and has applied field mappings,
 masking, computed fields, and metadata columns, but before that batch is written. drt remembers
 the observed column set for the run. If a later batch introduces a key, drt re-introspects and
 applies the same `fail`, `ignore`, or `append_new_columns` policy before writing that batch for
-PostgreSQL and MySQL. ClickHouse accepts only `fail` and `append_new_columns`; it rejects
-`ignore` during configuration validation.
+PostgreSQL, MySQL, and ClickHouse.
 Existing configs that declare neither key keep the previous path byte-for-byte: no new schema
 probe or DDL. Set `on_schema_change` explicitly when you want drift checking on a pre-provisioned
 table without granting CREATE permission.
@@ -64,10 +63,9 @@ character length, decimal precision/scale, or timestamp timezone semantics. Pre-
 types carefully: the database remains responsible for rejecting overflow, rounding, truncation, or
 timezone-loss cases that pass the family check.
 
-`append_new_columns` always adds nullable columns. PostgreSQL and MySQL `ignore` removes unshared
-columns from every batch in the run and emits a warning. ClickHouse rejects
-`on_schema_change: ignore` during configuration validation; use `fail` or
-`append_new_columns`. A non-null destination column with no default must still be
+`append_new_columns` always adds nullable columns. PostgreSQL, MySQL, and ClickHouse `ignore`
+removes unshared columns from every batch in the run, emits a warning, and does not type-check
+those ignored columns. A non-null destination column with no default must still be
 present in the source under every policy.
 
 ClickHouse is conservative about values when it must infer a DDL type without a declaration or
@@ -127,7 +125,7 @@ reproducible.
 
 Grant only the operation selected by the config. A role without DDL privileges can keep using a
 pre-provisioned table with neither key, or enable drift checking with `manage_table: false` and
-`on_schema_change: fail` / `ignore` for PostgreSQL and MySQL, or `fail` for ClickHouse, while retaining only metadata-read and data-write grants. DDL
+`on_schema_change: fail` / `ignore` for PostgreSQL, MySQL, and ClickHouse, while retaining only metadata-read and data-write grants. DDL
 permission failures stop before the affected batch is written and name the missing `CREATE` or
 `ALTER` privilege. Other DDL failures retain the database error after best-effort credential
 redaction.

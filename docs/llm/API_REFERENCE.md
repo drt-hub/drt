@@ -338,7 +338,7 @@ sync:                       # optional: all fields have defaults
     name: { strategy: truncate, length: 2 }  # object form for parameterised strategies (truncate keeps the first N chars)
     # runs as the last SOURCE-DATA transform (after computed_fields and field_mappings); nulls pass through; works on every destination; source SQL untouched
   ai:                       # optional (#1406, ADR 0028): realtime execution for `drt run`; other entry points fail closed
-    provider: anthropic     # `anthropic`, `gemini`, or claude_code (experimental, explicit opt-in)
+    provider: anthropic     # anthropic | gemini | openai | openai_compatible | claude_code
     mode: realtime           # only supported mode in phase 1
     model: claude-sonnet-5-5  # required; no permanent default
     prompt: "Classify: {{ row | tojson_safe }}"  # required sandboxed Jinja template
@@ -348,7 +348,10 @@ sync:                       # optional: all fields have defaults
     skip_unchanged: false   # true requires ai.key or destination.upsert_key
     key: customer_id        # optional stable row identity
     cache_ttl: 7d            # optional sidecar expiry; default: no expiry
-    auth: {api_key_env: ANTHROPIC_API_KEY} # Gemini defaults to GEMINI_API_KEY
+    auth: {api_key_env: ANTHROPIC_API_KEY}  # Gemini defaults to GEMINI_API_KEY; OpenAI to OPENAI_API_KEY
+    base_url: https://llm.example.test/v1  # required for openai_compatible
+    allow_private_hosts: false             # compatible endpoints only; explicit private/local opt-in
+    compatible_profile: {strict_json_schema: true}  # required for openai_compatible
     # unknown fields are rejected; prompt sees the post-mask row only
     # skip_unchanged caches validated row.ai output in the atomic state sidecar
   metadata_columns:         # optional (#762): opt-in engine-injected bookkeeping columns {synced_at, run_id, sync_name}
@@ -541,9 +544,8 @@ the declared `columns:` (else `TEXT`); added columns are nullable; drt never dro
 retypes. `drt plan` and `--dry-run` report the DDL without running it; executed DDL is recorded in
 run history. Guide: `docs/guides/managed-destination-tables.md`.
 
-PostgreSQL and MySQL support all three schema-change policies. ClickHouse managed tables support
-only `fail` and `append_new_columns`; `on_schema_change: ignore` is rejected during configuration
-validation with a message directing operators to one of those policies.
+PostgreSQL, MySQL, and ClickHouse managed tables support all three schema-change policies.
+With `ignore`, new source columns are warned about, omitted from the write, and not type-checked.
 
 ### Catalog metadata (`meta:`, v1.3, #1226)
 

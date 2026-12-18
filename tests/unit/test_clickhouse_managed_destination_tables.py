@@ -142,12 +142,7 @@ def test_managed_engine_parses_version_from_top_level_replacing_arguments(
 def test_clickhouse_managed_config_is_opt_in_and_strict() -> None:
     assert _config().manage_table is False
     assert _config().on_schema_change == "fail"
-    with pytest.raises(
-        ValueError,
-        match="on_schema_change: ignore is not supported for ClickHouse managed tables yet; "
-        "use fail or append_new_columns",
-    ):
-        _config(manage_table=True, on_schema_change="ignore")
+    assert _config(manage_table=True, on_schema_change="ignore").on_schema_change == "ignore"
 
 
 def test_version_column_requires_an_upsert_key() -> None:
@@ -266,6 +261,91 @@ def test_append_new_columns_is_nullable_and_uses_existing_qualification() -> Non
         "ALTER TABLE `analytics`.`scores` ADD COLUMN IF NOT EXISTS `note` Nullable(String)"
     ]
     client.command.assert_not_called()
+
+
+def test_ignore_filters_new_columns_before_clickhouse_validation_and_insert() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result([("id", "Int64", "", "", "", "")]),
+        _engine_result("ReplacingMergeTree"),
+    ]
+    options = SyncOptions()
+    options._source_column_types = {"ignored": "integer"}
+
+    with patch.object(destination, "_connect", return_value=client):
+        preparation = destination.prepare_table(
+            [{"id": 1, "ignored": object()}],
+            _config(manage_table=False, on_schema_change="ignore"),
+            options,
+            dry_run=False,
+        )
+        cached = destination.prepare_table(
+            [{"id": 2, "ignored_again": object()}],
+            _config(manage_table=False, on_schema_change="ignore"),
+            options,
+            dry_run=False,
+        )
+
+    assert preparation.records == [{"id": 1}]
+    assert cached.records == [{"id": 2}]
+    assert options._managed_new_columns == {"ignored"}
+    assert any("Ignoring new source column(s)" in warning for warning in preparation.warnings)
+    client.command.assert_not_called()
+
+
+def test_ignore_rejects_a_record_with_no_writable_columns() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result([("id", "Nullable(Int64)", "", "", "", "")]),
+        _engine_result("MergeTree"),
+    ]
+
+    with patch.object(destination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="every writable column.*empty ClickHouse INSERT"):
+            destination.load(
+                [{"ignored": "value"}],
+                _config(upsert_key=None, on_schema_change="ignore"),
+                SyncOptions(),
+            )
+
+    client.insert.assert_not_called()
+
+
+def test_ignore_rejects_an_upsert_key_removed_by_filtering() -> None:
+    destination = ClickHouseDestination()
+    destination._managed_allowed_columns = {"other"}
+
+    with pytest.raises(ValueError, match="upsert_key.*not writable"):
+        destination.prepare_table(
+            [{"id": 1}],
+            _config(on_schema_change="ignore"),
+            SyncOptions(),
+            dry_run=False,
+        )
+
+
+def test_ignore_rejects_a_mirror_scope_removed_by_filtering_before_insert() -> None:
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    client.query.side_effect = [
+        _result([(1,)]),
+        _result([("id", "Int64", "", "", "", "")]),
+    ]
+    options = SyncOptions(mode="mirror", mirror={"scope": ["parent_id"]})
+
+    with patch.object(destination, "_connect", return_value=client):
+        with pytest.raises(ValueError, match="mirror.scope.*not writable"):
+            destination.load(
+                [{"id": 1, "parent_id": 10}],
+                _config(on_schema_change="ignore"),
+                options,
+            )
+
+    client.insert.assert_not_called()
 
 
 def test_new_column_validation_rejects_before_any_alter() -> None:
@@ -1071,6 +1151,7 @@ def test_swap_guard_quotes_embedded_backticks_in_key() -> None:
     ("change", "expected_ddl", "expected_warning"),
     [
         ("fail", [], "new column"),
+        ("ignore", [], "Ignoring new source"),
         (
             "append_new_columns",
             ["ALTER TABLE `analytics`.`scores` ADD COLUMN IF NOT EXISTS `note` Nullable(String)"],
@@ -1103,11 +1184,14 @@ def test_dry_run_missing_table_reconciles_later_columns(
         assert options._managed_new_columns == {"note"}
     else:
         assert preparation.ddl == expected_ddl
-        if expected_warning:
+        if expected_warning and change == "ignore":
+            assert expected_warning in preparation.warnings[0]
+            assert preparation.records == [{"id": 1}]
+        elif expected_warning:
             assert expected_warning in preparation.warnings[0]
         else:
             assert preparation.warnings == []
-        assert preparation.records == [{"id": 1, "note": "x"}]
+            assert preparation.records == [{"id": 1, "note": "x"}]
 
 
 def test_managed_reconciliation_reuses_checked_schema_and_rejects_missing_key() -> None:

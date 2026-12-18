@@ -33,6 +33,7 @@ from drt.ai.contract import (
     AiProviderError,
     AiRequest,
     AiUsage,
+    parse_ai_output,
 )
 from drt.config.ai import MAX_CLAUDE_CODE_SCHEMA_BYTES, AiConfig
 from drt.config.duration import parse_duration
@@ -303,15 +304,24 @@ class ClaudeCodeAdapter(AiClient):
         options: dict[str, Any] = {
             "binary": config.binary,
             "enabled": config.enabled,
+            "acknowledge_experimental": config.acknowledge_experimental,
+            "concurrency": config.concurrency,
             "effort": config.effort,
             "max_budget_usd": config.max_budget_usd,
             "timeout": config.timeout,
+            # Store only the names.  The child environment is resolved at
+            # launch time, and forwarded values—including OAuth tokens—must
+            # never enter a cache fingerprint.
             "env_passthrough": config.env_passthrough,
         }
         return AiRequest(
             model=config.model or "",
             prompt=prompt,
             output_schema=self.output_schema(config),
+            # Claude Code uses the operator's existing login or an explicitly
+            # forwarded OAuth token, never an AI API-key environment default.
+            api_key_env="",
+            provider=config.provider,
             provider_options=options,
         )
 
@@ -593,8 +603,8 @@ class ClaudeCodeAdapter(AiClient):
             return AiOutcome("delivery_unknown", error_category="io_failure")
 
         try:
-            payload = json.loads(child_output.stdout.decode("utf-8"))
-        except (UnicodeDecodeError, json.JSONDecodeError):
+            payload = parse_ai_output(child_output.stdout.decode("utf-8"))
+        except (UnicodeDecodeError, ValueError):
             return AiOutcome("invalid_output", error_category="invalid_json")
         if not isinstance(payload, dict):
             return AiOutcome("invalid_output", error_category="invalid_json")
