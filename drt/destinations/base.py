@@ -142,9 +142,11 @@ class SyncResult:
     # a fully consumed stream from an on_error=fail/contract/interruption break.
     _stream_consumed: bool = field(default=True, init=False, repr=False, compare=False)
     # PendingFlushCapable destinations have not durably accepted a successful
-    # backfill batch until the window-boundary flush returns.  The engine keeps
-    # ledger/audit mutations here until that acknowledgement succeeds; ordinary
-    # destinations continue writing those records per batch.
+    # backfill batch until the window-boundary flush returns, and
+    # OutcomeAwareFinalizer destinations have not durably accepted one until
+    # commit_sync() succeeds. The engine keeps ledger/audit mutations here
+    # until that acknowledgement succeeds; ordinary destinations continue
+    # writing those records per batch.
     _deferred_ledger_keys: list[str] = field(
         default_factory=list, init=False, repr=False, compare=False
     )
@@ -205,6 +207,36 @@ class PendingFlushCapable(Protocol):
 
     def flush_pending(self) -> None:
         """Wait for pending target acknowledgements, raising on any failure."""
+        ...
+
+
+@runtime_checkable
+class OutcomeAwareFinalizer(Protocol):
+    """Optional, outcome-aware destination finalization capability.
+
+    This is deliberately separate from the frozen :class:`Destination`
+    Protocol and from the legacy duck-typed ``finalize_sync`` hook (ADR 0007,
+    ADR 0030).  The engine calls ``commit_sync`` only after it has established
+    that extraction completed and the aggregate run has no failures.  It calls
+    ``abort_sync`` for an incomplete run so a destination can discard staging
+    without changing the live target.
+
+    A commit failure whose outcome is ambiguous must be surfaced by the
+    implementation as delivery-unknown.  The engine will not call
+    ``abort_sync`` after such a failure because the destination may already
+    have cut over.
+    """
+
+    def commit_sync(
+        self,
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult | None:
+        """Commit complete staged/destructive work, if any."""
+        ...
+
+    def abort_sync(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
+        """Discard incomplete work without modifying the live target."""
         ...
 
 

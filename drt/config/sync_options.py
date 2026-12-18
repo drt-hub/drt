@@ -691,6 +691,10 @@ class SyncOptions(BaseModel):
     _executed_ddl: list[str] = PrivateAttr(default_factory=list)
     _source_column_types: dict[str, str] = PrivateAttr(default_factory=dict)
     _source_column_metadata_loaded: bool = PrivateAttr(default=False)
+    # Outcome-aware destinations use these per-run signals to distinguish an
+    # incomplete run from a commit whose delivery outcome may be ambiguous.
+    _outcome_aware_commit_attempted: bool = PrivateAttr(default=False)
+    _outcome_aware_commit_succeeded: bool = PrivateAttr(default=False)
 
     @model_validator(mode="before")
     @classmethod

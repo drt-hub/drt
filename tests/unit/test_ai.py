@@ -1563,7 +1563,8 @@ def test_ai_fail_stops_before_later_batches_and_completion(tmp_path: Path) -> No
     assert state.last_cursor_value == "2025-12-31"
 
 
-def test_ai_skip_clamps_watermark_across_later_batches(tmp_path: Path) -> None:
+def test_legacy_ai_skip_advances_to_best_success_below_failed_row(tmp_path: Path) -> None:
+    """Legacy destinations keep the greatest safe cursor below an AI failure."""
     from drt.engine.observer import StatePersistingObserver
     from drt.state.manager import StateManager, SyncState
 

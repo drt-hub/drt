@@ -244,6 +244,34 @@ capability separate from the frozen `Destination` Protocol, following the
 same extension pattern as `ConnectionTestable`, `MatchPolicyCapable`, `StagedDestination`,
 `OrphanCleanup`, and `QueryableDestination`.
 
+For a destination that owns destructive multi-batch staging, implement the
+additive `OutcomeAwareFinalizer` capability from [ADR 0030](../adr/0030-finalize-only-after-success.md):
+
+```python
+from drt.destinations.base import OutcomeAwareFinalizer
+
+
+class MyDatabaseDestination:
+    def commit_sync(self, config, sync_options):
+        """Cut over/delete only after the engine proves the run is complete."""
+        ...
+
+    def abort_sync(self, config, sync_options):
+        """Drop incomplete staging without touching the live target."""
+        ...
+
+
+assert isinstance(MyDatabaseDestination(), OutcomeAwareFinalizer)
+```
+
+The engine calls `commit_sync()` only after normal, fully consumed,
+zero-failure extraction; incomplete runs call `abort_sync()` and always retain
+the existing unconditional `reset_write_state()` cleanup. Ambiguous commit
+failures must be reported as delivery-unknown, so the engine will not blindly
+abort afterward. Existing destinations may continue using legacy
+`finalize_sync()` until they are audited. SQL Server and DuckDB `replace` are
+follow-up users of this capability, not part of the first implementation.
+
 ---
 
 ## Step 3: Registry Wiring

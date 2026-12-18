@@ -181,6 +181,36 @@ class FinalizingDestination(RecordingDestination):
         return SyncResult()
 
 
+class OutcomeAwareBackfillDestination(RecordingDestination):
+    def __init__(self) -> None:
+        super().__init__()
+        self.events: list[str] = []
+
+    def load(
+        self,
+        records: list[dict[str, Any]],
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult:
+        self.calls.append([dict(row) for row in records])
+        if len(self.calls) == 2:
+            return SyncResult(failed=len(records), errors=["incomplete window"])
+        return SyncResult(success=len(records))
+
+    def commit_sync(self, config: DestinationConfig, sync_options: SyncOptions) -> SyncResult:
+        del config, sync_options
+        self.events.append("commit_sync")
+        return SyncResult()
+
+    def abort_sync(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
+        del config, sync_options
+        self.events.append("abort_sync")
+
+    def reset_write_state(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
+        del config, sync_options
+        self.events.append("reset_write_state")
+
+
 class RecordingHistory:
     def __init__(self) -> None:
         self.entries: list[HistoryEntry] = []
@@ -224,6 +254,25 @@ def _profile() -> RestApiProfile:
 
 def _observer(state: MemoryState, watermark: MemoryWatermark | None = None) -> CompositeObserver:
     return CompositeObserver([StatePersistingObserver(state, watermark)])
+
+
+def test_outcome_aware_backfill_aborts_later_incomplete_window(tmp_path: Path) -> None:
+    destination = OutcomeAwareBackfillDestination()
+    state = MemoryState()
+
+    result = run_sync(
+        _sync(end=6, on_error="fail"),
+        WindowSource([{"cursor": 0}, {"cursor": 3}]),
+        destination,
+        _profile(),
+        tmp_path,
+        observer=_observer(state),
+    )
+
+    assert result.failed == 1
+    assert destination.events == ["commit_sync", "abort_sync", "reset_write_state"]
+    assert result.backfill is not None
+    assert result.backfill["failed_window"] == 1
 
 
 def _capable_destination_config(destination_type: str) -> Any:

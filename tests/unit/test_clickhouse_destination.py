@@ -385,6 +385,20 @@ class TestClickHouseReplaceMode:
 
 class TestClickHouseReplaceSwap:
     @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
+    def test_reset_write_state_keeps_swap_shadow_for_orphan_cleanup(
+        self, mock_connect: MagicMock
+    ) -> None:
+        dest = ClickHouseDestination()
+        dest._swap_shadow_created = True
+        dest._swap_table = "analytics_scores"
+
+        dest.reset_write_state(_config(), _options(mode="replace", replace_strategy="swap"))
+
+        mock_connect.assert_not_called()
+        assert dest._swap_shadow_created is False
+        assert dest._swap_table is None
+
+    @patch("drt.destinations.clickhouse.ClickHouseDestination._connect")
     def test_swap_creates_shadow_via_create_table_as(self, mock_connect: MagicMock) -> None:
         client = _fake_client()
         mock_connect.return_value = client

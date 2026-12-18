@@ -11,7 +11,7 @@ import pytest
 
 from drt.config.credentials import BigQueryProfile, ProfileConfig
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
-from drt.destinations.base import SyncResult
+from drt.destinations.base import OutcomeAwareFinalizer, SyncResult
 from drt.destinations.salesforce_bulk import SalesforceBulkDestination
 from drt.engine.observer import StatePersistingObserver
 from drt.engine.sync import batch, run_sync
@@ -55,6 +55,232 @@ class FakeDestination:
             else:
                 result.success += 1
         return result
+
+
+class OutcomeAwareFakeDestination(FakeDestination):
+    """Fake destination for the additive commit/abort capability."""
+
+    def __init__(
+        self,
+        fail_indices: set[int] | None = None,
+        commit_result: SyncResult | None = None,
+        commit_error: Exception | None = None,
+        abort_error: Exception | None = None,
+    ) -> None:
+        super().__init__(fail_indices)
+        self.events: list[str] = []
+        self.commit_result = commit_result
+        self.commit_error = commit_error
+        self.abort_error = abort_error
+
+    def commit_sync(
+        self, config: DestinationConfig, sync_options: SyncOptions
+    ) -> SyncResult | None:
+        del config, sync_options
+        self.events.append("commit_sync")
+        if self.commit_error is not None:
+            raise self.commit_error
+        return self.commit_result
+
+    def abort_sync(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
+        del config, sync_options
+        self.events.append("abort_sync")
+        if self.abort_error is not None:
+            raise self.abort_error
+
+    def reset_write_state(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
+        del config, sync_options
+        self.events.append("reset_write_state")
+
+
+def test_outcome_aware_destination_commits_only_complete_runs(tmp_path: Path) -> None:
+    destination = OutcomeAwareFakeDestination()
+    assert isinstance(destination, OutcomeAwareFinalizer)
+
+    result = run_sync(_make_sync(), FakeSource([{"id": 1}]), destination, _make_profile(), tmp_path)
+
+    assert result.success == 1
+    assert result.failed == 0
+    assert destination.events == ["commit_sync", "reset_write_state"]
+
+
+def test_outcome_aware_destination_aborts_incomplete_runs(tmp_path: Path) -> None:
+    destination = OutcomeAwareFakeDestination(fail_indices={0})
+
+    result = run_sync(
+        _make_sync(batch_size=1, on_error="skip"),
+        FakeSource([{"id": 1}, {"id": 2}]),
+        destination,
+        _make_profile(),
+        tmp_path,
+    )
+
+    assert result.failed == 1
+    assert destination.events == ["abort_sync", "reset_write_state"]
+
+
+def test_outcome_aware_destination_merges_commit_result(tmp_path: Path) -> None:
+    destination = OutcomeAwareFakeDestination(
+        commit_result=SyncResult(
+            success=1,
+            skipped=1,
+            skipped_no_match=1,
+            kept_values=1,
+        )
+    )
+
+    result = run_sync(_make_sync(), FakeSource([{"id": 1}]), destination, _make_profile(), tmp_path)
+
+    assert result.success == 1
+    assert result.skipped == 1
+    assert result.skipped_no_match == 1
+    assert result.kept_values == 1
+    assert result.errors == []
+    assert destination.events == ["commit_sync", "reset_write_state"]
+
+
+def test_outcome_aware_commit_errors_fail_without_marks_or_state_advance(
+    tmp_path: Path,
+) -> None:
+    class Ledger:
+        def __init__(self) -> None:
+            self.marked: list[str] = []
+
+        def already_delivered(self, sync_name: str, keys: set[str]) -> set[str]:
+            del sync_name, keys
+            return set()
+
+        def mark_delivered(self, sync_name: str, keys: list[str], delivered_at: str) -> None:
+            del sync_name, delivered_at
+            self.marked.extend(keys)
+
+        def prune(self, sync_name: str, retention_days: int) -> int:
+            del sync_name, retention_days
+            return 0
+
+    from drt.state.manager import StateManager
+
+    destination = OutcomeAwareFakeDestination(
+        commit_result=SyncResult(success=1, errors=["commit error"])
+    )
+    destination_sync = _make_incremental_sync()
+    destination_sync.sync.idempotency_key = "{{ row.id }}"
+    state = StateManager(tmp_path)
+    ledger = Ledger()
+
+    result = run_sync(
+        destination_sync,
+        FakeSource([{"id": 1, "updated_at": "2026-01-01"}]),
+        destination,
+        _make_profile(),
+        tmp_path,
+        state_manager=state,
+        observer=StatePersistingObserver(state, None),
+        idempotency_ledger=ledger,
+    )
+
+    assert result.failed == 1
+    assert result.errors == ["commit error"]
+    assert result.success == 0
+    assert ledger.marked == []
+    saved = state.get_last_sync(destination_sync.name)
+    assert saved is not None
+    assert saved.last_cursor_value is None
+
+
+def test_outcome_aware_commit_row_errors_reach_dlq_without_cursor_advance(
+    tmp_path: Path,
+) -> None:
+    from drt.destinations.row_errors import RowError
+    from drt.engine.observer import CompositeObserver, DlqObserver
+    from drt.state.dlq import DlqStore
+    from drt.state.manager import StateManager
+
+    sync = _make_incremental_sync()
+    sync.sync.batch_size = 1
+    state = StateManager(tmp_path)
+    dlq_store = DlqStore(tmp_path)
+    destination = OutcomeAwareFakeDestination(
+        commit_result=SyncResult(
+            success=1,
+            failed=1,
+            row_errors=[RowError(1, "{id: 2}", None, "commit rejected")],
+        )
+    )
+    observer = CompositeObserver(
+        [StatePersistingObserver(state, None), DlqObserver(dlq_store, max_records=100)]
+    )
+
+    result = run_sync(
+        sync,
+        FakeSource(
+            [
+                {"id": 1, "updated_at": "2026-01-01"},
+                {"id": 2, "updated_at": "2026-01-02"},
+            ]
+        ),
+        destination,
+        _make_profile(),
+        tmp_path,
+        observer=observer,
+        state_manager=state,
+    )
+
+    assert result.success == 1
+    assert result.failed == 1
+    assert [entry.record["id"] for entry in dlq_store.read(sync.name)] == [2]
+    saved = state.get_last_sync(sync.name)
+    assert saved is not None
+    # The committed first row is delivered and the failed second row remains
+    # eligible for retry; replaying from this cursor does not resend row 1.
+    assert saved.last_cursor_value == "2026-01-01"
+
+
+def test_outcome_aware_commit_raise_discards_staged_successes(
+    tmp_path: Path,
+) -> None:
+    from drt.state.history import HistoryManager
+
+    destination = OutcomeAwareFakeDestination(commit_error=RuntimeError("commit unavailable"))
+    history = HistoryManager(tmp_path)
+
+    with pytest.raises(RuntimeError, match="commit unavailable"):
+        run_sync(
+            _make_sync(),
+            FakeSource([{"id": 1}, {"id": 2}]),
+            destination,
+            _make_profile(),
+            tmp_path,
+            history_manager=history,
+        )
+
+    entry = history.read(sync_name="test_sync")[0]
+    assert entry.records_synced == 0
+    assert destination.events == ["commit_sync", "reset_write_state"]
+
+
+def test_outcome_aware_commit_failure_does_not_abort(tmp_path: Path) -> None:
+    destination = OutcomeAwareFakeDestination(commit_result=SyncResult(failed=1))
+
+    result = run_sync(_make_sync(), FakeSource([{"id": 1}]), destination, _make_profile(), tmp_path)
+
+    assert result.failed == 1
+    assert destination.events == ["commit_sync", "reset_write_state"]
+
+
+def test_outcome_aware_abort_failure_is_best_effort(tmp_path: Path) -> None:
+    destination = OutcomeAwareFakeDestination(fail_indices={0}, abort_error=RuntimeError("boom"))
+
+    result = run_sync(
+        _make_sync(batch_size=1, on_error="skip"),
+        FakeSource([{"id": 1}, {"id": 2}]),
+        destination,
+        _make_profile(),
+        tmp_path,
+    )
+
+    assert result.failed == 1
+    assert destination.events == ["abort_sync", "reset_write_state"]
 
 
 def _make_profile() -> BigQueryProfile:
