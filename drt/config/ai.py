@@ -2,13 +2,21 @@
 
 from __future__ import annotations
 
+import ipaddress
 from typing import Any, Literal
+from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from drt.config.duration import parse_duration
 from drt.templates.renderer import validate_sandboxed_template_syntax
+
+_PROVIDER_DEFAULT_API_KEY_ENVS = {
+    "anthropic": "ANTHROPIC_API_KEY",
+    "openai": "OPENAI_API_KEY",
+}
+_OPENAI_BASE_URL = "https://api.openai.com/v1"
 
 
 def _format_keyword_path(schema: Any, path: str = "$") -> str | None:
@@ -55,7 +63,19 @@ class AiAuthConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    api_key_env: str = Field(default="ANTHROPIC_API_KEY", min_length=1)
+    api_key_env: str = Field(
+        default="ANTHROPIC_API_KEY",
+        min_length=1,
+        pattern=r"^[A-Za-z_][A-Za-z0-9_]*$",
+    )
+
+
+class AiCompatibleProfileConfig(BaseModel):
+    """Verified capabilities for one OpenAI-compatible endpoint."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    strict_json_schema: bool = False
 
 
 class AiConfig(BaseModel):
@@ -63,9 +83,12 @@ class AiConfig(BaseModel):
 
     model_config = ConfigDict(extra="forbid")
 
-    provider: Literal["anthropic", "gemini"] = "anthropic"
+    provider: Literal["anthropic", "gemini", "openai", "openai_compatible"] = "anthropic"
     mode: Literal["realtime"] = "realtime"
     model: str = Field(min_length=1)
+    base_url: str | None = None
+    allow_private_hosts: bool = False
+    compatible_profile: AiCompatibleProfileConfig | None = None
     prompt: str = Field(min_length=1)
     output_schema: dict[str, Any]
     max_rows: int = Field(default=1000, gt=0)
@@ -77,6 +100,32 @@ class AiConfig(BaseModel):
     concurrency: int = Field(default=4, gt=0, le=32)
     max_output_tokens: int = Field(default=1024, gt=0)
     auth: AiAuthConfig = Field(default_factory=AiAuthConfig)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _provider_auth_default(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        provider = value.get("provider", "anthropic")
+        auth = value.get("auth")
+        if provider == "openai_compatible" and auth is None:
+            raise ValueError("sync.ai.auth.api_key_env is required for provider openai_compatible.")
+        default_api_key_env = _PROVIDER_DEFAULT_API_KEY_ENVS.get(provider)
+        if auth is None:
+            if default_api_key_env is None:
+                return value
+            value = dict(value)
+            value["auth"] = {"api_key_env": default_api_key_env}
+        elif isinstance(auth, dict) and "api_key_env" not in auth:
+            if provider == "openai_compatible":
+                raise ValueError(
+                    "sync.ai.auth.api_key_env is required for provider openai_compatible."
+                )
+            if default_api_key_env is not None:
+                value = dict(value)
+                value["auth"] = dict(auth)
+                value["auth"]["api_key_env"] = default_api_key_env
+        return value
 
     @field_validator("prompt")
     @classmethod
@@ -113,8 +162,249 @@ class AiConfig(BaseModel):
         return value
 
     @model_validator(mode="after")
-    def _provider_default_auth(self) -> AiConfig:
-        """Give Gemini its provider-specific key default without changing auth shape."""
-        if self.provider == "gemini" and not self.auth.model_fields_set:
-            self.auth = self.auth.model_copy(update={"api_key_env": "GEMINI_API_KEY"})
+    def _validate_provider_config(self) -> AiConfig:
+        if self.provider in {"anthropic", "gemini"}:
+            if (
+                self.base_url is not None
+                or self.allow_private_hosts
+                or self.compatible_profile is not None
+            ):
+                raise ValueError(
+                    "sync.ai.base_url, sync.ai.allow_private_hosts, and "
+                    "sync.ai.compatible_profile are only valid for OpenAI providers."
+                )
+            return self
+
+        if self.provider == "openai" and self.compatible_profile is not None:
+            raise ValueError(
+                "sync.ai.compatible_profile is only valid for provider openai_compatible."
+            )
+        if self.provider == "openai" and self.allow_private_hosts:
+            raise ValueError(
+                "sync.ai.allow_private_hosts is only valid for provider openai_compatible."
+            )
+        if self.provider == "openai" and self.base_url not in {None, _OPENAI_BASE_URL}:
+            raise ValueError(
+                "sync.ai.base_url for provider openai must be exactly "
+                f"{_OPENAI_BASE_URL}; use provider openai_compatible for a custom endpoint."
+            )
+        if self.provider == "openai_compatible" and self.auth.api_key_env == "OPENAI_API_KEY":
+            raise ValueError(
+                "sync.ai.auth.api_key_env for provider openai_compatible must be an explicit "
+                "compatible-provider environment variable, not OPENAI_API_KEY."
+            )
+        if self.provider == "openai_compatible":
+            if self.base_url is None:
+                raise ValueError("sync.ai.base_url is required for provider openai_compatible.")
+            if self.compatible_profile is None or not self.compatible_profile.strict_json_schema:
+                raise ValueError(
+                    "sync.ai.compatible_profile.strict_json_schema must be true for "
+                    "provider openai_compatible; the endpoint's strict structured-output "
+                    "capability is not assumed."
+                )
+        if self.base_url is not None:
+            _validate_ai_base_url(
+                self.base_url,
+                allow_private_hosts=self.allow_private_hosts,
+            )
+        _validate_openai_schema(self.output_schema)
         return self
+
+    @model_validator(mode="after")
+    def _provider_default_auth(self) -> AiConfig:
+        """Apply provider defaults and keep compatible credentials explicit."""
+        if self.provider == "openai_compatible" and not self.auth.model_fields_set:
+            raise ValueError("sync.ai.auth.api_key_env is required for provider openai_compatible.")
+        default_api_key_env = {
+            "anthropic": "ANTHROPIC_API_KEY",
+            "gemini": "GEMINI_API_KEY",
+            "openai": "OPENAI_API_KEY",
+        }.get(self.provider)
+        if default_api_key_env is not None and not self.auth.model_fields_set:
+            self.auth = self.auth.model_copy(update={"api_key_env": default_api_key_env})
+        return self
+
+
+def _validate_ai_base_url(value: str, *, allow_private_hosts: bool = False) -> None:
+    """Validate an AI endpoint URL before any network operation."""
+    try:
+        parsed = urlsplit(value)
+    except ValueError:
+        raise ValueError("sync.ai.base_url must be a valid URL.") from None
+    if parsed.scheme not in {"http", "https"} or not parsed.hostname:
+        raise ValueError("sync.ai.base_url must use http(s) and include a hostname.")
+    if parsed.username is not None or parsed.password is not None:
+        raise ValueError("sync.ai.base_url must not contain URL userinfo.")
+    if parsed.query or parsed.fragment:
+        raise ValueError("sync.ai.base_url must not contain a query or fragment.")
+    try:
+        parsed.port
+    except ValueError:
+        raise ValueError("sync.ai.base_url must contain a valid port.") from None
+    host = parsed.hostname.rstrip(".").lower()
+    local_hosts = {"localhost", "127.0.0.1", "::1"}
+    if host in local_hosts:
+        if not allow_private_hosts:
+            raise ValueError(
+                "sync.ai.base_url points to a local host; set allow_private_hosts: true to opt in."
+            )
+        return
+    if parsed.scheme != "https":
+        raise ValueError("sync.ai.base_url must use https except for opted-in local hosts.")
+    try:
+        address = ipaddress.ip_address(host)
+    except ValueError:
+        address = None
+    if address is not None and (
+        address.is_private
+        or address.is_link_local
+        or address.is_loopback
+        or address.is_reserved
+        or address.is_unspecified
+        or address.is_multicast
+    ):
+        if not allow_private_hosts:
+            raise ValueError(
+                "sync.ai.base_url points to a private, local, or link-local address; "
+                "set allow_private_hosts: true to opt in."
+            )
+    if host in {
+        "metadata.google.internal",
+        "metadata.google.com",
+        "metadata",
+        "instance-data.ec2.internal",
+    }:
+        raise ValueError("sync.ai.base_url points to a cloud-metadata address.")
+
+
+_OPENAI_ALLOWED_SCHEMA_KEYS = {
+    "$defs",
+    "$ref",
+    "additionalProperties",
+    "anyOf",
+    "description",
+    "enum",
+    "items",
+    "properties",
+    "required",
+    "title",
+    "type",
+}
+_OPENAI_FORBIDDEN_SCHEMA_KEYS = {
+    "allOf",
+    "not",
+    "dependentRequired",
+    "dependentSchemas",
+    "if",
+    "then",
+    "else",
+    "minLength",
+    "maxLength",
+    "pattern",
+    "format",
+    "minimum",
+    "maximum",
+    "multipleOf",
+    "patternProperties",
+    "minItems",
+    "maxItems",
+}
+
+
+def _validate_openai_schema(schema: dict[str, Any]) -> None:
+    """Reject schemas OpenAI strict structured outputs cannot honor."""
+    enum_count = 0
+    string_limit = 0
+    property_count = 0
+    type_names = {"array", "boolean", "integer", "null", "number", "object", "string"}
+
+    def visit(node: Any, path: str, *, root: bool = False, depth: int = 1) -> None:
+        nonlocal enum_count, property_count, string_limit
+        if not isinstance(node, dict):
+            raise ValueError(f"sync.ai.output_schema has an invalid schema node at {path}.")
+        keys = set(node)
+        forbidden = sorted(keys & _OPENAI_FORBIDDEN_SCHEMA_KEYS)
+        unknown = sorted(keys - _OPENAI_ALLOWED_SCHEMA_KEYS)
+        if forbidden or unknown:
+            key = forbidden[0] if forbidden else unknown[0]
+            raise ValueError(
+                f"sync.ai.output_schema uses unsupported OpenAI strict-schema keyword {key!r}."
+            )
+        if root and node.get("type") != "object":
+            raise ValueError("sync.ai.output_schema must have an object root for OpenAI.")
+        if root and "anyOf" in node:
+            raise ValueError("sync.ai.output_schema cannot use anyOf at the root for OpenAI.")
+        if "enum" in node:
+            enum = node["enum"]
+            if not isinstance(enum, list) or not enum:
+                raise ValueError("sync.ai.output_schema enum values must be a non-empty list.")
+            enum_count += len(enum)
+            string_limit += sum(len(item) for item in enum if isinstance(item, str))
+            if enum_count > 1000:
+                raise ValueError("sync.ai.output_schema has too many enum values for OpenAI.")
+            if len(enum) > 250 and all(isinstance(item, str) for item in enum):
+                if sum(len(item) for item in enum) > 15_000:
+                    raise ValueError("sync.ai.output_schema string enum is too large for OpenAI.")
+        types = node.get("type")
+        if types is not None and not (
+            isinstance(types, str)
+            or (isinstance(types, list) and all(isinstance(item, str) for item in types) and types)
+        ):
+            raise ValueError(f"sync.ai.output_schema has an invalid type at {path}.")
+        if isinstance(types, str) and types not in type_names:
+            raise ValueError(f"sync.ai.output_schema has an invalid type at {path}.")
+        if isinstance(types, list) and any(item not in type_names for item in types):
+            raise ValueError(f"sync.ai.output_schema has an invalid type at {path}.")
+        if types == "object" or (isinstance(types, list) and "object" in types):
+            if depth > 10:
+                raise ValueError("sync.ai.output_schema exceeds OpenAI's nesting limit.")
+            properties = node.get("properties", {})
+            required = node.get("required")
+            if not isinstance(properties, dict):
+                raise ValueError(f"sync.ai.output_schema properties must be an object at {path}.")
+            if node.get("additionalProperties") is not False:
+                raise ValueError(
+                    "sync.ai.output_schema must set additionalProperties: false on every object."
+                )
+            if not isinstance(required, list) or set(required) != set(properties):
+                raise ValueError(
+                    "sync.ai.output_schema must mark every object property as required."
+                )
+            for name, child in properties.items():
+                if not isinstance(name, str):
+                    raise ValueError(
+                        f"sync.ai.output_schema property names must be strings at {path}."
+                    )
+                property_count += 1
+                string_limit += len(name)
+                if property_count > 5_000:
+                    raise ValueError(
+                        "sync.ai.output_schema has too many object properties for OpenAI."
+                    )
+                visit(child, f"{path}.properties.{name}", depth=depth + 1)
+        elif "properties" in node or "required" in node or "additionalProperties" in node:
+            raise ValueError(
+                f"sync.ai.output_schema has object keywords on a non-object at {path}."
+            )
+        if "items" in node:
+            visit(node["items"], f"{path}.items")
+        if "anyOf" in node:
+            branches = node["anyOf"]
+            if not isinstance(branches, list) or not branches:
+                raise ValueError(f"sync.ai.output_schema anyOf must be a non-empty list at {path}.")
+            for index, child in enumerate(branches):
+                visit(child, f"{path}.anyOf[{index}]", depth=depth)
+        definitions = node.get("$defs", {})
+        if not isinstance(definitions, dict):
+            raise ValueError(f"sync.ai.output_schema $defs must be an object at {path}.")
+        for name, child in definitions.items():
+            if not isinstance(name, str):
+                raise ValueError(
+                    f"sync.ai.output_schema definition names must be strings at {path}."
+                )
+            string_limit += len(name)
+            visit(child, f"{path}.$defs.{name}", depth=depth)
+
+    visit(schema, "$", root=True)
+    if string_limit > 120_000:
+        raise ValueError("sync.ai.output_schema string content is too large for OpenAI.")

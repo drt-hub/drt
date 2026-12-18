@@ -9,6 +9,7 @@ import threading
 import time
 import tracemalloc
 from collections.abc import Iterator
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -30,6 +31,7 @@ from drt.ai import (
     redact_prompt_preview,
 )
 from drt.cli.output import print_dry_run_summary
+from drt.config.ai import AiAuthConfig, AiConfig
 from drt.config.credentials import BigQueryProfile
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
 from drt.destinations.base import SyncResult
@@ -663,8 +665,9 @@ def test_ai_skip_unchanged_reuses_cached_row_output_without_model_spend(tmp_path
     assert second_destination.calls == [[{"id": 1, "name": "Ada", "ai": {"label": "safe"}}]]
 
 
-def test_ai_skip_unchanged_misses_when_cached_output_fails_schema(
-    tmp_path: Path,
+@pytest.mark.parametrize("cached_label", [42, float("nan")], ids=["schema", "nan"])
+def test_ai_skip_unchanged_misses_when_cached_output_fails_validation(
+    tmp_path: Path, cached_label: Any
 ) -> None:
     sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="classify {{ row.name }}"))
     profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
@@ -680,7 +683,7 @@ def test_ai_skip_unchanged_misses_when_cached_output_fails_schema(
 
     cache_path = tmp_path / ".drt/state/ai/enrich.json"
     payload = json.loads(cache_path.read_text())
-    next(iter(payload.values()))["output"] = {"label": 42}
+    next(iter(payload.values()))["output"] = {"label": cached_label}
     cache_path.write_text(json.dumps(payload))
 
     client = FakeAiClient(outcome=AiOutcome("success", output={"label": "fresh"}))
@@ -737,6 +740,93 @@ def test_ai_skip_unchanged_misses_when_model_input_changes(tmp_path: Path, chang
         allow_ai_execution=True,
     )
     assert second_client.generated == 1
+
+
+def test_ai_skip_unchanged_fingerprint_binds_provider_endpoint_and_key_name() -> None:
+    from drt.engine.sync import _ai_request_fingerprint
+
+    config = _sync(**_ai(skip_unchanged=True, key="id")).sync.ai
+    assert config is not None
+    base = AiRequest(
+        "model",
+        "prompt",
+        config.output_schema,
+        api_key_env="PROVIDER_KEY_A",
+        base_url="https://llm-a.example/v1",
+        provider="openai_compatible",
+    )
+
+    assert _ai_request_fingerprint(config, base) != _ai_request_fingerprint(
+        config, replace(base, provider="openai")
+    )
+    assert _ai_request_fingerprint(config, base) != _ai_request_fingerprint(
+        config, replace(base, base_url="https://llm-b.example/v1")
+    )
+    assert _ai_request_fingerprint(config, base) != _ai_request_fingerprint(
+        config, replace(base, api_key_env="PROVIDER_KEY_B")
+    )
+
+
+def test_ai_skip_unchanged_fingerprint_is_unique_per_provider() -> None:
+    from drt.ai import GeminiAdapter, OpenAIAdapter
+    from drt.engine.sync import _ai_request_fingerprint
+
+    schema = {
+        "type": "object",
+        "properties": {"label": {"type": "string"}},
+        "required": ["label"],
+        "additionalProperties": False,
+    }
+
+    def provider_config(provider: str) -> AiConfig:
+        config = _sync(
+            **_ai(
+                provider=provider,
+                model="same-model",
+                prompt="same prompt",
+                output_schema=schema,
+                **(
+                    {
+                        "base_url": "https://llm.example.test/v1",
+                        "compatible_profile": {"strict_json_schema": True},
+                        "auth": {"api_key_env": "COMPATIBLE_API_KEY"},
+                    }
+                    if provider == "openai_compatible"
+                    else {}
+                ),
+            )
+        ).sync.ai
+        assert config is not None
+        return config
+
+    configs = {
+        provider: provider_config(provider)
+        for provider in ("anthropic", "gemini", "openai", "openai_compatible")
+    }
+
+    requests = {
+        "anthropic": AnthropicAdapter().render_request(configs["anthropic"], "same prompt"),
+        "gemini": GeminiAdapter().render_request(configs["gemini"], "same prompt"),
+        "openai": OpenAIAdapter().render_request(configs["openai"], "same prompt"),
+        "openai_compatible": OpenAIAdapter().render_request(
+            configs["openai_compatible"], "same prompt"
+        ),
+        # The provider is not implemented on this branch, but it must still
+        # remain isolated if its adapter creates the provider-neutral request.
+        "claude_code": AiRequest(
+            "same-model",
+            "same prompt",
+            schema,
+            provider="claude_code",
+        ),
+    }
+    fingerprints = {
+        provider: _ai_request_fingerprint(configs.get(provider, configs["anthropic"]), request)
+        for provider, request in requests.items()
+    }
+
+    assert {request.provider for request in requests.values()} == set(requests)
+    assert len(set(fingerprints.values())) == len(requests)
 
 
 def test_ai_skip_unchanged_corrupt_state_is_a_cache_miss(
@@ -2450,6 +2540,17 @@ def test_anthropic_adapter_reads_only_the_configured_env_name(
     assert "secret" not in str(error.value).lower()
 
 
+def test_anthropic_default_auth_does_not_read_openai_key(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("ANTHROPIC_API_KEY", raising=False)
+    monkeypatch.setenv("OPENAI_API_KEY", "openai-only-key")
+    config = _sync(**_ai(auth=AiAuthConfig())).sync.ai
+    assert config is not None
+    with pytest.raises(RuntimeError, match="ANTHROPIC_API_KEY"):
+        AnthropicAdapter().ensure_available(config)
+
+
 def test_ai_retry_policy_retries_only_retryable_outcomes() -> None:
     from drt.engine.sync import _generate_ai_with_policy
 
@@ -2625,8 +2726,7 @@ def test_ai_execution_gate_allows_non_ai_sync_and_rejects_unknown_provider() -> 
     config = _sync(**_ai()).sync.ai
     assert config is not None
     invalid = config.model_copy(update={"provider": "openai"})
-    with pytest.raises(ValueError, match="Unsupported AI provider"):
-        get_ai_client(invalid)
+    assert get_ai_client(invalid).__class__.__name__ == "OpenAIAdapter"
 
 
 @pytest.mark.parametrize("entrypoint", ["mcp", "serve", "plan", "apply", "retry"])
