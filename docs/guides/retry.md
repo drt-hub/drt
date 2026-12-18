@@ -91,8 +91,11 @@ provide per-record unattempted attribution.
 
 DLQ rows marked delivery-unknown are not automatically replayed. Inspect the
 destination first; `drt retry` and MCP `drt_retry` are explicit operator actions
-that may duplicate an already accepted remote job. `destination.retry_creates`
-controls ambiguous retries during the original sync, not this operator decision.
+that may duplicate an already accepted remote job. When that replay calls a
+destination whose load path uses the setting, `destination.retry_creates` is
+applied just as it is during the original sync, so it can authorize another
+ambiguous create attempt. The setting does not itself start the operator's DLQ
+replay.
 
 ## Backoff timing
 
