@@ -464,3 +464,485 @@ same fault matrix. CI uses only fake clients—no keys and no live calls. Live
 smoke is owner-approved, non-production, pinned to model/API versions, and
 bounded by explicit row, token, request, and spend limits. Vendor behavior
 listed as **unverified** must not be promoted by a fake-client test.
+
+## FOURTH AMENDMENT (2026-12-19) — prompt files, static context and tracing
+
+- **Status:** Proposed amendment
+- **Issue:** [#1455](https://github.com/drt-hub/drt/issues/1455)
+- **Decision owner/date:** Proposed for owner review on 2026-12-19. This
+  amendment is additive. It does not change the ordering/masking contract in
+  section 3, the privacy defaults in section 5, the experimental
+  `claude_code` amendment, the major-provider decisions in the second
+  amendment, or the Anthropic batch lifecycle in the third amendment.
+- **Scope:** define repository-owned prompt files, optional static context
+  blocks, the output boundary, and metadata-only OpenTelemetry tracing for AI
+  calls. No provider, destination, state, or frozen Protocol is changed by
+  this document alone.
+
+The implementation references below were checked on 2026-12-19. The current
+OpenTelemetry GenAI conventions are in a separate repository and are marked
+Development rather than Stable; the main semantic-conventions page now points
+there. See the [GenAI conventions repository](https://github.com/open-telemetry/semantic-conventions-genai),
+the [current client-inference span document](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/client-inference.md),
+the [current events document](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-events.md),
+and the [current metrics document](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-metrics.md).
+Langfuse's current [OTLP/OpenTelemetry ingestion documentation](https://langfuse.com/integrations/native/opentelemetry)
+verifies an OTLP/HTTP endpoint at `/api/public/otel`, HTTP/JSON and
+HTTP/protobuf support, no gRPC support, authenticated headers (the current
+examples use a Bearer secret key and project ID), and the
+`x-langfuse-ingestion-version: 4` header for real-time v4 ingestion. Those
+facts do not make Langfuse a required backend or prove that every GenAI
+attribute is mapped identically in every Langfuse deployment.
+
+### 1. `prompt_file`
+
+#### Configuration
+
+Add one additive field beside the existing inline `prompt`:
+
+```yaml
+sync:
+  ai:
+    provider: openai
+    mode: realtime
+    model: gpt-4.1-mini
+    prompt_file: prompts/classify-customer.md
+    output_schema:
+      type: object
+      properties:
+        segment: {type: string}
+        explanation: {type: string}
+      required: [segment, explanation]
+      additionalProperties: false
+```
+
+Exactly one of `prompt` and `prompt_file` is required. They are mutually
+exclusive; there is no precedence rule that could make a refactor silently
+switch the prompt source. `prompt_file` is a scalar project-relative path,
+not a URI, environment-variable expression, secret reference, or Jinja
+expression. The existing inline `prompt` behavior remains byte-for-byte
+compatible.
+
+The file is read as bounded UTF-8 text and parsed with the same strict,
+sandboxed Jinja environment as inline prompts. The only Jinja variable is
+`row`, after the existing pipeline has completed:
+
+```text
+computed_fields → destination lookups → field_mappings → sync.mask
+                 → prompt_file rendering → AI call
+```
+
+No filesystem, environment, project, provider, secret, destination, or
+unmasked-row object is added to the template context. A file cannot include
+another file. A template may use the existing safe filters, including
+`tojson_safe`, but it cannot read arbitrary files or execute code.
+
+#### Path and symlink rules
+
+- Resolve the path relative to the project root, never the process working
+  directory or the directory containing the sync YAML.
+- Reject absolute paths, empty paths, URL schemes, `..` components, and any
+  normalized path outside the project root. The root itself is not a file.
+- Reject a symlink file or a symlinked directory component. Do not follow a
+  symlink merely because its resolved target happens to remain inside the
+  project. This prevents a later repository change from turning a reviewed
+  path into an unreviewed path.
+- Require a regular file, a bounded size, and valid UTF-8. Devices, sockets,
+  FIFOs, binary content, and remote fetches are rejected.
+- `drt validate` must perform the same path checks and read/hash the file; a
+  missing, unreadable, changed-during-read, oversized, non-UTF-8, or
+  symlinked file is a configuration error, not a row-level AI failure.
+  Runtime preflight must re-check the path and hash. If the file changes
+  between validation and preflight, fail closed before provider spend.
+
+The implementation should use a no-follow read or an equivalent directory-
+descriptor-safe operation where the platform provides one, and must re-check
+the resolved path immediately before reading. If it cannot guarantee the
+no-symlink rule on a platform, it must reject `prompt_file` there rather than
+silently weakening the boundary.
+
+#### Fingerprints and dry-run output
+
+The existing `_ai_request_fingerprint` already hashes the rendered request,
+provider, model, schema and model-relevant request settings. For
+`prompt_file`, extend the canonical fingerprint with a prompt-source object:
+
+```json
+{
+  "kind": "file",
+  "path": "prompts/classify-customer.md",
+  "sha256": "<full-content-hash>"
+}
+```
+
+The rendered post-mask prompt remains in the fingerprint as it does for an
+inline prompt. Including both the normalized project-relative path and the
+full file-content hash makes a file rename, file-content change, or a change
+to an otherwise currently-unused template section an explicit cache miss.
+The hash is metadata only; raw file content is never written to the sidecar,
+logs, plans, run results, alerts, or DLQ.
+
+`skip_unchanged` therefore reuses a result only when the identity, rendered
+prompt, prompt-file descriptor/hash, provider, model, output schema and other
+request-relevant settings all match. The same descriptor/hash is recorded in
+the prepared batch manifest and config fingerprint when the third amendment's
+`mode: batch` is used; it never permits a changed file to reinterpret an old
+batch result.
+
+`drt run --dry-run` and `--dry-run --diff` report, in the existing bounded
+metadata output:
+
+- `prompt_source: inline` or `prompt_source: file`;
+- the normalized project-relative path for a file prompt;
+- file byte size and content SHA-256 (or a clearly labelled shortened display
+  form); and
+- the usual prompt count, token guard result, and cache hit/miss counts.
+
+They do not print the file contents. The existing explicit verbose prompt
+preview remains bounded and redacted. A diff may show that the prompt-source
+hash changed and that rows are cache misses, but it must not claim a future
+AI output.
+
+#### Validation and documentation surfaces
+
+Prompt-file existence, path safety, UTF-8 decoding, size, and Jinja syntax
+are checked during config loading, so `drt validate` fails before source
+extraction. Runtime preflight repeats the content hash check because a
+validated working tree can change before a run. A missing row field remains a
+row/template error under the existing execution policy; it is not made a
+configuration error merely because the template lives in a file.
+
+`drt docs` and lineage must not treat a prompt file as a warehouse source,
+destination, or data-lineage edge. The catalog may expose only safe metadata
+such as `prompt_source: file`, the project-relative path, and the content
+hash, subject to the catalog's existing label/privacy rules. It must not
+embed prompt text, rendered rows, output values, or provider credentials.
+The prompt file is a repository dependency for review, not a data dependency
+that changes the lineage graph.
+
+**Recommendation:** accept `prompt_file` with the shape and fail-closed path,
+symlink, validation, fingerprint, dry-run, and docs behavior above. It solves
+reviewability and prompt length without introducing remote prompt management
+or a second rendering language.
+
+### 2. Optional named static context blocks
+
+Accept a deliberately narrow context surface beside the row:
+
+```yaml
+sync:
+  ai:
+    prompt_file: prompts/classify-customer.md
+    context:
+      - name: classification-rubric
+        file: prompts/classification-rubric.md
+      - name: product-taxonomy
+        text: |
+          Use only the product categories listed below.
+          Categories: core, premium, enterprise.
+```
+
+`context` is an ordered list of uniquely named blocks. Each block has exactly
+one of `text` or `file`; both are literal static content and are not Jinja
+templates. The adapter receives the blocks in order as a stable preamble or
+provider-native system content, followed by the rendered row prompt. The
+names are for deterministic framing, diagnostics, and fingerprinting; they
+are not variables in the prompt template. This avoids making context files a
+second arbitrary template context and prevents a row from using context to
+escape masking or read the filesystem.
+
+Context files use the same project-relative, no-traversal, no-symlink,
+regular-file, bounded-UTF-8 rules as `prompt_file`. Static context is not row
+data, so `sync.mask` cannot transform it. A context file containing personal
+or confidential information is therefore an operator-owned reviewed input;
+drt must say so and must never imply that row masking protects it. Context
+blocks are still excluded from normal logs, plans, run results, alerts, DLQ
+entries, and default traces.
+
+Every uncached row's provider-faithful token count includes the complete
+effective request: all static context blocks, the rendered post-mask prompt,
+provider framing, and the output schema. Static content is counted for every
+row even when a provider may offer prompt caching; this is the conservative
+`max_input_tokens` guard and does not depend on a best-effort cache hit. Cache
+hits retain the existing exclusion from spend guards. If token counting or a
+safe serialized request cannot be established, preflight fails closed.
+
+The request fingerprint includes an ordered canonical list of
+`{name, kind, path, sha256}` for file blocks and `{name, kind, sha256}` for
+text blocks, as well as the effective rendered request. Names, order, text
+changes, file renames, and file-content changes therefore invalidate
+`skip_unchanged` and an in-flight batch config fingerprint. Only hashes and
+bounded metadata are exposed in dry-run output.
+
+**Recommendation:** accept only these static blocks. Reject row-templated
+blocks, remote URLs, environment interpolation, arbitrary file inclusion,
+and per-row context fetched from a service. They would create a second data
+pipeline with unclear masking order, unbounded token/cost behavior, more
+privacy obligations, and a new delivery/retry boundary. If a future feature
+needs retrieval or dynamic context, it should be a separate provider-neutral
+capability and ADR rather than an expansion of `context`.
+
+### 3. Output: per-row text versus a run-level narrative
+
+Per-row free text is already supported by the structured-output contract. A
+sync can place categorical and explanatory fields together under `row.ai`:
+
+```yaml
+output_schema:
+  type: object
+  properties:
+    segment:
+      type: string
+      enum: [low, medium, high]
+    explanation:
+      type: string
+      description: One short explanation for the assigned segment.
+  required: [segment, explanation]
+  additionalProperties: false
+```
+
+The provider adapter still validates the complete object against the schema;
+the description is guidance, not a substitute for a provider-enforced
+constraint. The destination receives the existing nested `row.ai` output and
+the existing privacy rules continue to apply. The guide should add this
+example and a second example showing a nullable/optional narrative field
+where the selected provider's schema subset permits it.
+
+A run-level narrative or aggregate mode is different. It would need a
+defined aggregation phase over many post-mask rows or many validated
+`row.ai` outputs; an ordering/snapshot contract; a second token and output
+budget; a maximum number of rows or a chunk-and-reduce algorithm; a
+deterministic identity and cache policy; and a delivery target. The target
+could be a destination record, a run artifact, history, an alert, or a new
+file, each with different privacy, retry, and exactly-once semantics. A single
+unbounded prompt would also defeat the current `max_rows`/`max_input_tokens`
+preflight model.
+
+**Recommendation:** document and support per-row free text through
+`output_schema`; defer run-level narrative/aggregate mode. It is not a field
+shape extension but a new run lifecycle and delivery product. Revisit only
+with an owner-approved design for bounded aggregation, token guards,
+redaction, persistence, replay, and a concrete delivery surface.
+
+### 4. OpenTelemetry tracing
+
+#### Default per-call span
+
+For `mode: realtime`, create one child span around each provider generation
+call, beneath the existing `drt.sync.run` span. The span represents the
+logical model call, not each internal HTTP retry attempt. A proven retryable
+rate-limit retry may add a bounded event or counter, but must not emit a new
+logical row span for every attempt. A cache hit makes no provider call and
+does not emit a fake generation span; it may be counted by the existing
+result counters.
+
+Use low-cardinality names aligned with the current GenAI conventions:
+
+- `chat <model>` for Anthropic/OpenAI-shaped chat calls;
+- `generate_content <model>` for Gemini GenerateContent calls; and
+- a documented custom operation name only where the provider cannot use one
+  of those well-known values.
+
+The default attribute allowlist is:
+
+| Attribute | Use |
+| --- | --- |
+| `gen_ai.operation.name` | `chat` or `generate_content` |
+| `gen_ai.provider.name` | Verified provider identity only; do not infer the actual backend from an API-compatible shape |
+| `gen_ai.request.model` | Configured model ID |
+| `gen_ai.response.model` | Provider-reported model, when available |
+| `server.address` / `server.port` | Provider host and port only; never a URL with credentials, query, or row data |
+| `gen_ai.output.type` | `json` for the structured-output request |
+| `gen_ai.request.max_tokens` | Configured output-token ceiling, when applicable |
+| `gen_ai.response.finish_reasons` | Bounded provider finish/stop reasons |
+| `gen_ai.response.id` | Provider response identifier, when available and safe |
+| `gen_ai.usage.input_tokens` / `gen_ai.usage.output_tokens` | Provider-reported usage when available |
+| `gen_ai.usage.cache_write.input_tokens` / `gen_ai.usage.cache_read.input_tokens` | Only when the provider reports these values |
+| `error.type` | Bounded error category only, on an error |
+| `drt.ai.outcome` | `success`, `refusal`, `invalid_output`, `retryable_exhausted`, `delivery_unknown`, or `fatal` |
+
+The `gen_ai.*` conventions are currently Development, not a stable contract;
+the implementation must pin the convention/schema version it targets and
+keep provider-specific mappings in one small observability module. Do not
+assume that a Langfuse version, collector, or other backend will preserve an
+attribute merely because it accepts OTLP. `gen_ai.input.messages` and
+`gen_ai.output.messages` are explicitly opt-in content-bearing attributes in
+the current conventions and are not part of the default allowlist.
+
+Anthropic batch mode follows the third amendment's lifecycle rather than
+pretending that one HTTP submit is one generation per row. It may emit
+bounded `drt.ai.batch.submit`, `drt.ai.batch.poll`, and `drt.ai.batch.results`
+spans with request count, status, and usage aggregates. It must not attach
+custom IDs, row identities, prompts, outputs, or the batch manifest. Per-row
+terminal outcomes remain in the existing bounded result/DLQ surfaces.
+
+#### What is never attached by default
+
+The default AI span must never contain the rendered prompt, prompt-file or
+context contents, model output, `row.ai` values, raw or hashed customer keys,
+API keys, authorization headers, full provider URLs, raw provider response
+bodies, raw exception text, or arbitrary row attributes. It must not use
+`record_exception` with a provider exception whose message could contain
+request content. Errors are represented by a bounded category and span
+status. The implementation must also ensure that an AI provider exception
+propagated to the existing `drt.sync.run` span is sanitized so the existing
+generic exception-recording behavior does not reintroduce raw provider text.
+
+This is an observability extension of the existing `drt.observability.otel`
+tracer, not a second exporter or a Langfuse client. Callers use
+`drt.observability.get_tracer()` and the existing provider initialization,
+OTLP/gRPC configuration, no-op fallback, batch processor, and shutdown
+flush. Instrumentation is best effort: every span creation, attribute write,
+status update, and exporter-related operation is isolated behind a safe
+wrapper. A tracer/exporter failure is logged only through the existing bounded
+observability warning path and can never fail, cancel, retry, or change the
+outcome of a sync. The current tracer already falls back to no-op when the
+extra/configuration is unavailable and catches exporter initialization and
+shutdown errors; the AI code must preserve that property.
+
+The current drt exporter is OTLP/gRPC, while Langfuse's current ingestion
+documentation says gRPC is not supported. Therefore direct drt-to-Langfuse
+export is **not verified by this amendment** and should not be advertised as
+working: it needs an OTLP/HTTP exporter or an operator-managed collector
+bridge, which is a separate implementation choice. Langfuse documentation
+also shows different authentication examples across its endpoint and
+migration pages (Basic auth in the endpoint guide; Bearer plus project-id in
+the migration example), so the exact headers must be verified for the
+operator's Langfuse deployment rather than inferred by drt.
+
+#### Explicit content tracing is a separate decision
+
+Do not add content capture to the default tracing flag. If an owner later
+approves it, use two independent gates: a project-level
+`observability.otel.capture_ai_content: true` and a per-sync
+`sync.ai.capture_trace_content: true`, plus an explicit acknowledgement in
+configuration or the CLI that masked prompts and model outputs will leave the
+process. Both gates must be present; either absent means metadata-only.
+
+The opt-in design would attach only the post-mask effective input and
+validated output, bounded by an explicit byte limit and serialized using the
+current GenAI input/output message shape or a documented Langfuse mapping.
+It would still never attach unmasked rows, keys, credentials, raw errors, or
+context that was not explicitly included in the effective request. The
+operator must also configure an exporter and retention/access policy that
+they control. Disabling content capture must be a hard boundary, not a
+best-effort redaction pass after a full payload has already been attached.
+
+This needs owner sign-off against ADR 0028 section 5 because the existing
+privacy decision excludes prompts and model output from normal operational
+artifacts, and OTLP exporters can forward them to a third-party collector.
+Langfuse's v4 ingestion guidance describes observation input/output fields
+and explicitly requires additional propagation for some trace-level filters;
+that is useful interoperability evidence, not authorization to turn on
+content capture. No implementation should accept a Langfuse-specific content
+flag before that owner decision.
+
+Langfuse prompt management is out of scope. `prompt_file` means a
+version-controlled local file whose content is read, hashed, and reviewed by
+drt. drt will not fetch Langfuse-managed prompts, resolve prompt labels or
+versions, add a Langfuse SDK, or make prompt-management availability part of
+sync validation. Remote prompt management would introduce another auth,
+network, retention, cache-fingerprint, and failure boundary and needs its own
+ADR.
+
+#### Verification status
+
+**Verified from current documentation:**
+
+- OpenTelemetry GenAI conventions have moved to the dedicated repository;
+  the current documents identify `gen_ai.operation.name`, provider/model,
+  request/response, finish-reason, and usage attributes, and mark the GenAI
+  conventions Development. Input/output message attributes are opt-in and
+  content-bearing. The [repository README](https://github.com/open-telemetry/semantic-conventions-genai)
+  also documents the development schema URL pattern.
+- Langfuse accepts traces through OTLP/HTTP at
+  `/api/public/otel` (or its `/v1/traces` trace endpoint), supports JSON and
+  protobuf over HTTP, does not support gRPC, uses authenticated headers, and
+  documents `x-langfuse-ingestion-version: 4` for real-time v4 ingestion. See
+  the [Langfuse OTLP guide](https://langfuse.com/integrations/native/opentelemetry)
+  and [v4 migration guide](https://langfuse.com/integrations/native/opentelemetry/migration-to-v4).
+
+**Not verified and not promised by this amendment:**
+
+- that the GenAI conventions will keep these names, requirement levels, or
+  schema URL across a future release;
+- that Langfuse will map every provider-specific or custom `drt.*` attribute,
+  preserve attributes on every span, deduplicate retries, or retain data for
+  any particular period;
+- that a configured collector forwards, samples, redacts, or encrypts AI
+  spans as the operator expects; or
+- that Langfuse prompt management is compatible with drt's local prompt
+  fingerprint, masking, or dry-run contract.
+
+### 5. Implementation PR breakdown
+
+| PR | Slice | Main acceptance criteria |
+|---:|---|---|
+| 1 | Prompt-source config and safe loader | Add mutually exclusive `prompt`/`prompt_file`, bounded UTF-8 reads, project-root/no-traversal/no-symlink checks, syntax validation, and clear fail-closed errors. |
+| 2 | Fingerprints and dry-run/docs surfaces | Include prompt-file metadata/hash in realtime and batch fingerprints; show only safe source metadata in dry-run/diff; keep `drt docs`/lineage content-free and free of false source edges. |
+| 3 | Static context blocks | Add ordered named `text`/`file` blocks, literal-only semantics, masking/token-guard accounting, fingerprinting, size limits, and provider-neutral request framing. Reject dynamic/remote context. |
+| 4 | OTel metadata spans | Add the per-call allowlist, provider mappings, bounded outcome/error categories, batch lifecycle spans, and safe wrappers around `drt.observability.get_tracer()`. Prove tracing cannot alter sync outcomes. |
+| 5 | Guide and output examples | Document per-row categorical plus free-text schemas, prompt-file/context examples, privacy/path rules, and the deferred run-level narrative decision. |
+| 6 | Owner-gated content tracing, if approved | Only after explicit privacy approval: implement the two-key opt-in, post-mask/content limits, message-shape mapping, exporter warnings, and a separate review of ADR 0028 section 5. |
+
+### 6. Test tiers
+
+All automated tests use fake providers, fake state backends where needed, and
+fake/in-memory OpenTelemetry exporters. No test sends a prompt, output, key,
+or trace to OpenAI, Anthropic, Gemini, Langfuse, or any other live endpoint.
+
+- **Config unit tests:** inline/file mutual exclusion; project-relative paths;
+  absolute and traversal rejection; symlink file and parent rejection;
+  regular-file/UTF-8/size checks; Jinja syntax and strict `row`-only context;
+  changed-during-read/hash mismatch; and validation before source extraction.
+- **Engine/fingerprint tests:** post-mask ordering; static context ordering;
+  exact token accounting for prompt plus context; cache hit exclusions;
+  fingerprint invalidation for file content/name/context order/name/content;
+  realtime and batch manifest fingerprints; and safe dry-run/diff metadata
+  with no content leakage.
+- **Privacy tests:** prompt, context, output, key, authorization header, raw
+  response body, and raw exception text are absent from sidecars, plans, run
+  results, alerts, DLQs, logs, and default spans. AI exceptions reaching the
+  parent run span are bounded.
+- **Tracing unit tests:** an in-memory exporter asserts span names, parentage,
+  allowlisted GenAI attributes, usage/outcome mapping, bounded error types,
+  absence of content attributes, cache-hit behavior, and batch submit/poll
+  metadata. An exporter that raises is injected to prove the sync still
+  succeeds or fails for its own real reason.
+- **Failure-isolation tests:** missing OTel extras, invalid exporter setup,
+  exporter backpressure/exception, and shutdown failure all remain no-op or
+  warnings and never change provider retry, DLQ, watermark, destination, or
+  cache behavior.
+
+Live provider, live collector, and live Langfuse smoke are not CI gates. Any
+future manual smoke must be owner-approved, use masked non-production data,
+bounded spend, and verify the pinned OTel/exporter/Langfuse versions without
+promoting unverified backend mapping to a drt contract.
+### 7. Open questions and recommendations
+
+1. **Should the prompt file live beside the sync YAML or at project root?**
+   **Recommendation:** project root is the only base. It is unambiguous across
+   CLI, orchestrator, and docs execution; users can still organize files under
+   `prompts/` or beside a sync with an explicit path.
+2. **Should symlinks be followed when they remain inside the project?**
+   **Recommendation:** no. Reject symlink components and fail closed on
+   platforms without a safe no-follow read.
+3. **Should context blocks be Jinja templates or expose `context.<name>` to
+   the prompt?** **Recommendation:** no. Keep blocks literal and ordered;
+   dynamic context belongs to a future retrieval capability with its own
+   masking and spend contract.
+4. **Should static context be masked?** **Recommendation:** no automatic
+   masking is possible without inventing semantics for reviewed static prose;
+   document it as operator-owned sensitive input and keep it out of default
+   artifacts/traces.
+5. **Should free-text output be a new output mode?** **Recommendation:** no;
+   add examples for ordinary `type: string` fields in `output_schema`.
+6. **Should a run produce an aggregate narrative?** **Recommendation:** defer
+   until aggregation, token limits, caching, persistence, delivery, replay,
+   and privacy are designed and owner-approved as a separate lifecycle.
+7. **Should content tracing be enabled when an OTLP endpoint is configured?**
+   **Recommendation:** never by default. Require the two-key opt-in and owner
+   sign-off against section 5 before implementing it.
+8. **Should drt integrate with Langfuse prompt management now?**
+   **Recommendation:** no. Keep repository-owned `prompt_file` local and
+   content-hashed; treat remote prompt management as a separate ADR.
