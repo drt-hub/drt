@@ -1,8 +1,8 @@
 # AI enrichment step (`sync.ai`)
 
 Status: **executes for `drt run`**. A realtime run renders the post-mask
-prompt, calls the configured Anthropic or Google Gemini model per row, and merges the structured
-result under `row.ai`. `drt plan`/`drt apply`, MCP execution, `drt serve`,
+prompt, calls the configured provider per row, and merges the structured result
+under `row.ai`. `drt plan`/`drt apply`, MCP execution, `drt serve`,
 `drt retry`, `drt test`/`drt build`, and library/orchestrator execution remain
 fail-closed; they never call the model. `skip_unchanged` requires `sync.ai.key`
 or the destination's `upsert_key`; drt never hashes the whole row.
@@ -33,6 +33,47 @@ sync:
     max_output_tokens: 1024
 ```
 
+OpenAI API and verified OpenAI-compatible endpoints use the same shape:
+
+```yaml
+sync:
+  ai:
+    provider: openai
+    mode: realtime
+    model: gpt-4.1-mini
+    prompt: 'Classify this customer: {{ row | tojson_safe }}'
+    output_schema:
+      type: object
+      properties: {segment: {type: string}}
+      required: [segment]
+      additionalProperties: false
+    auth: {api_key_env: OPENAI_API_KEY}
+```
+
+For `provider: openai_compatible`, `base_url` is required and the endpoint
+must be explicitly verified for strict structured output:
+
+```yaml
+    provider: openai_compatible
+    base_url: https://llm.example.test/v1
+    allow_private_hosts: false  # set true only for an intentionally private/local endpoint
+    compatible_profile:
+      strict_json_schema: true
+```
+
+Compatible endpoints do not claim portable token counting. If
+`max_input_tokens` is configured, preflight fails closed unless a future
+endpoint profile provides a verified exact counter; drt never substitutes a
+character-based estimate. HTTPS is required for API-key delivery. Literal
+localhost, loopback, private, and link-local addresses require the explicit
+`allow_private_hosts: true` opt-in; only an opted-in loopback endpoint may use
+plain HTTP. Validation checks the literal host in `base_url` only: drt does not
+resolve hostnames. The API key is sent to whatever endpoint the operator
+configures, so a hostname that resolves to a private range is the operator's
+responsibility; DNS-time checks would also be inherently racy. URL userinfo,
+query/fragment credentials, cloud-metadata targets, and cross-origin redirects
+are rejected.
+
 The block is strict: unknown fields, unsupported providers/modes, malformed
 Jinja, and invalid JSON Schema are rejected by `drt validate`. The reserved
 top-level `ai` row namespace cannot be used by declared columns, mappings, or
@@ -54,7 +95,11 @@ added by a lookup. The prompt uses the project's strict sandboxed Jinja
 renderer and only receives `row`.
 
 `drt run --dry-run` renders one prompt for each eligible row and reports the
-prompt count and provider-native token estimate without a generation call.
+prompt count and provider-native token estimate without a generation call. For
+OpenAI, the `responses/input_tokens` estimate includes the system/user messages
+and structured output schema, then adds a conservative safety margin. Gemini
+uses its native count; compatible endpoints fail closed for the token guard
+without a verified counter.
 `max_rows` and `max_input_tokens` are checked before any model spend. Prompt
 previews are omitted unless `--verbose` is requested, and are bounded and
 redacted. `--dry-run --diff` may still show deterministic source changes, but
@@ -101,11 +146,14 @@ state reset.
 The provider contract is internal and provider-neutral. It covers request
 rendering, output schema, token estimation, error classification, usage
 reporting, and the outcomes `success`, `refusal`, `invalid_output`,
-`retryable`, and `delivery_unknown`. Install the optional SDK with
-`pip install 'drt-core[ai]'`; it is imported lazily. The SDK's built-in retries
-are disabled so drt's rate limiter and commit-aware retry policy remain the
-only retry layer. A proven pre-send transport failure may retry; ambiguous
-post-send failures become row-level DLQ entries and are not replayed.
+`retryable`, and `delivery_unknown`. The OpenAI adapters use base-dependency
+`httpx`; no vendor SDK or new extra is needed. The optional
+`pip install 'drt-core[ai]'` extra remains for Anthropic and is imported
+lazily. A documented rate-limit 429 (`rate_limit_exceeded` or `slow_down`) may
+retry with bounded backoff and a valid `Retry-After`; quota and billing 429s
+are fatal. A proven pre-send transport failure may retry; timeouts, resets,
+5xx responses and dropped responses after send become delivery-unknown and are
+not replayed. Unknown 429 bodies are delivery-unknown.
 
 Provider HTTP configuration/authentication failures (400, 401, 403 and 404)
 are run-level fatal errors, not row-level DLQs. Under `on_error: fail`, the
@@ -119,6 +167,17 @@ provider calls after the flag is set. HTTP calls already in flight cannot be
 force-cancelled, so drt ignores their results and waits for at most one second
 for them to exit before returning the fatal error. Calls already sent may still
 be billed by the provider.
+
+The OpenAI API adapter follows [structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs), [input token counting](https://developers.openai.com/api/docs/guides/token-counting), and [rate-limit](https://developers.openai.com/api/docs/guides/rate-limits) documentation. It sends Chat Completions `response_format` with `json_schema` and `strict: true`, validates the complete response against the configured schema, and rejects unsupported schema keywords before spend.
+
+OpenAI data handling: API data is not used to train OpenAI models unless the
+customer opts in. Abuse-monitoring logs may contain prompts and responses and
+are retained for up to 30 days by default; endpoint application-state
+exceptions and retention controls still apply. For OpenAI-compatible endpoints,
+retention and training behavior is **unverified** and remains the operator's
+server/gateway policy. drt never logs, stores, or places API keys in URLs, and
+does not put prompts, outputs, raw provider errors, or key material in
+run-results, alerts, or DLQ entries.
 
 The adapter follows Anthropic's [structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs), [token counting](https://platform.claude.com/docs/en/api/beta/messages/count_tokens), [prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching), and [stop-reason](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons) documentation. The SDK's [retry configuration](https://platform.claude.com/docs/en/cli-sdks-libraries/sdks/python) is set to `max_retries=0`.
 

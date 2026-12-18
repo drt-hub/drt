@@ -17,7 +17,6 @@ against the official Claude Platform documentation on 2026-12-08:
 
 from __future__ import annotations
 
-import json
 import os
 import re
 from dataclasses import dataclass
@@ -34,6 +33,7 @@ from drt.ai.contract import (
     AiProviderError,
     AiRequest,
     AiUsage,
+    parse_ai_output,
 )
 from drt.config.ai import AiConfig
 from drt.destinations.retry import parse_retry_after
@@ -159,6 +159,7 @@ class AnthropicAdapter(AiClient):
             max_output_tokens=config.max_output_tokens,
             prompt_cache=config.prompt_cache,
             api_key_env=config.auth.api_key_env,
+            provider=config.provider,
         )
 
     def output_schema(self, config: AiConfig) -> dict[str, Any]:
@@ -306,7 +307,7 @@ class AnthropicAdapter(AiClient):
         if text is None:
             return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
         try:
-            output = json.loads(text)
+            output = parse_ai_output(text)
         except (TypeError, ValueError):
             return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
         if not isinstance(output, dict) or not Draft202012Validator(request.output_schema).is_valid(

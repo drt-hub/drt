@@ -7,8 +7,9 @@ without installing the optional ``ai`` extra.
 
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, NoReturn, Protocol
 
 from drt._redaction import redact_error_text
 from drt.config.ai import AiConfig
@@ -16,6 +17,16 @@ from drt.config.models import SyncConfig
 
 AiOutcomeKind = Literal["success", "refusal", "invalid_output", "retryable", "delivery_unknown"]
 AiErrorKind = Literal["retryable", "delivery_unknown", "invalid_output", "refusal", "fatal"]
+
+
+def _reject_nonstandard_json_constant(value: str) -> NoReturn:
+    """Reject Python's non-standard NaN and Infinity JSON extensions."""
+    raise ValueError(f"non-standard JSON constant: {value}")
+
+
+def parse_ai_output(text: str) -> Any:
+    """Parse model output as standard JSON, not Python's permissive superset."""
+    return json.loads(text, parse_constant=_reject_nonstandard_json_constant)
 
 
 @dataclass(frozen=True)
@@ -27,6 +38,9 @@ class AiRequest:
     max_output_tokens: int = 1024
     prompt_cache: bool = False
     api_key_env: str = "ANTHROPIC_API_KEY"
+    base_url: str | None = None
+    provider: str = "anthropic"
+    allow_private_hosts: bool = False
 
 
 class AiProviderError(RuntimeError):
@@ -39,11 +53,13 @@ class AiProviderError(RuntimeError):
         request_sent: bool,
         status_code: int | None = None,
         retry_after_seconds: float | None = None,
+        error_code: str | None = None,
     ) -> None:
         super().__init__(message)
         self.request_sent = request_sent
         self.status_code = status_code
         self.retry_after_seconds = retry_after_seconds
+        self.error_code = error_code
 
 
 @dataclass(frozen=True)
@@ -90,7 +106,12 @@ class FakeAiClient:
     reported_usage: list[AiUsage] = field(default_factory=list)
 
     def render_request(self, config: AiConfig, prompt: str) -> AiRequest:
-        request = AiRequest(config.model, prompt, self.output_schema(config))
+        request = AiRequest(
+            config.model,
+            prompt,
+            self.output_schema(config),
+            provider=config.provider,
+        )
         self.requests.append(request)
         return request
 
@@ -160,6 +181,10 @@ def redact_prompt_preview(prompt: str, *, max_chars: int = 500) -> str:
 
 def get_ai_client(config: AiConfig) -> AiClient:
     """Return a provider adapter without importing an optional SDK eagerly."""
+    if config.provider in {"openai", "openai_compatible"}:
+        from drt.ai.providers.openai import OpenAIAdapter
+
+        return OpenAIAdapter()
     if config.provider == "gemini":
         from drt.ai.providers.gemini import GeminiAdapter
 
