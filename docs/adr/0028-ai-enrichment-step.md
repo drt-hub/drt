@@ -464,3 +464,880 @@ same fault matrix. CI uses only fake clients—no keys and no live calls. Live
 smoke is owner-approved, non-production, pinned to model/API versions, and
 bounded by explicit row, token, request, and spend limits. Vendor behavior
 listed as **unverified** must not be promoted by a fake-client test.
+
+## THIRD AMENDMENT (2026-12-15) — Anthropic `mode: batch`
+
+- **Status:** Accepted 2026-12-19 (owner approved the design; implementation is not started — see the PR breakdown in section 10)
+- **Decision owner/date:** The repository owner confirmed on 2026-12-15 that
+  Anthropic Message Batches support is a MUST for issue #1406. This amendment
+  decides the design and implementation boundary; it does not claim that the
+  feature is implemented.
+- **Scope:** Add `mode: batch` for `provider: anthropic`. `mode: realtime`
+  remains the existing per-row path. Gemini, OpenAI, OpenAI-compatible and
+  other providers do not inherit batch support from this amendment; each needs
+  its own verified capability decision.
+- **Safety:** Batch creation is a non-idempotent external operation under ADR
+  0023. A proven pre-send failure may be retried by the bounded retry policy.
+  A timeout, reset, ambiguous 5xx or process loss after bytes may have been
+  sent is `delivery_unknown`: drt must never submit the same logical batch
+  again. A known batch ID is persisted before polling so a later process can
+  resume reads instead of creating a replacement batch.
+
+### 1. Anthropic facts verified on 2026-12-15
+
+The current Anthropic documentation verifies the following facts used by this
+design:
+
+- The Message Batches API accepts multiple ordinary Messages API requests in
+  `POST /v1/messages/batches`, begins processing asynchronously, and may take
+  up to 24 hours. Anthropic says most batches finish in less than an hour, but
+  that is an observation, not an SLA. The API reference exposes a batch ID,
+  `processing_status`, `request_counts`, `expires_at` and `results_url`.
+- Anthropic documents a **50% discount** versus standard API pricing for batch
+  input, output and special-token usage. This is a provider price statement,
+  not a drt spend guarantee; `max_rows` and `max_input_tokens` remain the
+  fail-closed controls.
+- One batch is limited to **100,000 requests or 256 MB**, whichever is reached
+  first. Each request has a unique `custom_id`, 1–64 characters, matching
+  `[a-zA-Z0-9_-]{1,64}`. Results are JSONL and are **not guaranteed to be in
+  request order**; consumers must map them by `custom_id`.
+- A completed batch has one result per request. The documented per-request
+  result types are `succeeded`, `errored`, `canceled` and `expired`. A request
+  error does not stop the other requests. A canceled batch may contain partial
+  results for requests processed before cancellation; rows not processed are
+  represented by terminal canceled/expired results rather than being silently
+  treated as successes.
+- `GET /v1/messages/batches/{message_batch_id}` is documented as idempotent and
+  is the status-polling operation. Results are retrieved from the batch's
+  `results_url` / results endpoint as a streamed JSONL response. Results remain
+  available for 29 days after batch creation, while an in-progress batch can
+  expire after 24 hours.
+- Batch processing stores request and response data server-side during that
+  lifecycle, with Workspace isolation and the documented 29-day result
+  availability. The operator must therefore treat batch mode as a deliberate
+  data-retention decision, not merely a cheaper transport.
+- Prompt caching is documented as available for batches, but cache hits are
+  best-effort because requests may process concurrently and out of order. drt
+  must not use a presumed cache hit to satisfy a cost guard or correctness
+  requirement.
+
+The source references are the current [batch processing guide](https://platform.claude.com/docs/en/build-with-claude/batch-processing),
+[Message Batches API reference](https://platform.claude.com/docs/en/api/messages/batches),
+[batch creation reference](https://platform.claude.com/docs/en/api/cli/beta/messages/batches/create),
+[results reference](https://platform.claude.com/docs/en/api/beta/messages/batches/results),
+and [batch rate limits](https://platform.claude.com/docs/en/api/rate-limits).
+The documentation currently identifies API version `2026-10-21` on the
+reference pages; implementation must pin and test the SDK/API version it uses.
+
+The following are **not verified** by those pages and must not be assumed:
+
+- An idempotency key or an idempotent contract for the batch-creation POST.
+  The documentation explicitly calls the retrieve operation idempotent; it
+  does not give drt a safe replay contract for creation after an ambiguous
+  response.
+- That every SDK release exposes the same beta/current Python namespace or
+  response classes, or that every model accepted by realtime Messages is
+  accepted by batches. The adapter must pin its SDK/API surface and reject an
+  unsupported model or request shape before submission.
+- That a batch result download can be resumed safely from an arbitrary byte
+  offset, that polling has a server push/callback alternative, or that a
+  provider-side batch can be atomically coupled to a drt destination write.
+- That the documented 50% price applies to any future model, cloud-hosted
+  Anthropic endpoint or account-specific surcharge. Live smoke must verify the
+  account and model actually used.
+
+### 2. Configuration and capability boundary
+
+The additive configuration shape is:
+
+```yaml
+sync:
+  ai:
+    provider: anthropic
+    mode: batch
+    model: claude-sonnet-5-5
+    prompt: "Classify this customer: {{ row | tojson }}"
+    output_schema:
+      type: object
+      properties: {segment: {type: string}}
+      required: [segment]
+    max_rows: 10000
+    max_input_tokens: 200000
+    skip_unchanged: true
+    key: customer_id
+    batch:
+      max_requests: 10000
+      poll_interval: 60s
+    auth:
+      api_key_env: ANTHROPIC_API_KEY
+```
+
+`batch.max_requests` is an operator bound, not permission to exceed
+Anthropic's 100,000-request or 256 MB limits. The engine additionally splits
+on the serialized request-body byte limit with a safety margin and rejects a
+single request that cannot fit. The default should remain conservative and
+bounded by the existing `max_rows`; there is no default that silently turns a
+normal sync into a 100,000-request submission. `poll_interval` controls status
+polling only and is not a provider processing-time promise. The exact Pydantic
+names and duration type may follow the repository's existing config helpers.
+
+Batch-only fields stay inside `sync.ai.batch`. Provider-neutral engine code
+must depend on an additive optional capability, such as a
+`BatchCapableAiClient` protocol, with operations equivalent to:
+
+1. submit a list of `(custom_id, AiRequest)` values and return a batch handle;
+2. retrieve status by batch ID; and
+3. stream terminal results by batch ID.
+
+The frozen `Source`, `Destination` and `StateManager` Protocols do not change.
+The Anthropic SDK remains lazy and optional. `mode: batch` with a provider that
+does not implement the capability fails validation or setup before source
+generation spend; it does not fall back to realtime one-row calls.
+
+### 3. Per-row engine execution
+
+Batch mode fits the existing engine as a transport substitution, not as a
+destination batch and not as a new source abstraction:
+
+```text
+extract → lookups → computed_fields → field_mappings → mask
+        → render/count/guard eligible rows
+        → create one or more Anthropic batches
+        → poll each known batch ID
+        → stream results and map by custom_id
+        → validate/merge row.ai
+        → existing destination load and observer/DLQ paths
+```
+
+The implementation must not use result position as a row identity. It creates
+opaque, non-sensitive `custom_id` values (for example, a bounded hash of the
+sync run, batch ordinal and row identity) and keeps the exact mapping in the
+durable batch sidecar. A custom ID never contains a raw customer key, prompt or
+row value. Duplicate source identities still receive distinct IDs within one
+batch.
+
+The first implementation should keep one logical batch per sync in flight at a
+time. It may split a sync into multiple provider batches when the configured
+request bound or the 100,000/256 MB provider limits require it, but it must
+persist each handle and manifest before moving to the next. This keeps restart
+and destination attribution tractable. Parallel batch submission is deferred
+until measured throughput evidence and a multi-batch recovery protocol exist.
+
+After a terminal result is mapped, `succeeded` follows the realtime adapter's
+normal text-content, stop-reason, JSON parsing and full-schema validation. A
+valid object is merged only under `row.ai`; no provider response or prompt is
+placed in the ordinary result payload. `report_usage` records provider usage
+only through the existing bounded usage surface.
+
+`on_error: skip` loads successful rows from a partially successful batch and
+sends each terminal non-success row through the existing row-error/DLQ path;
+the watermark remains capped at the lowest failed row as it is for realtime
+AI. `on_error: fail` does not load successful rows from the current logical
+batch once a row-level AI failure is known, preserving the current engine
+semantics; earlier completed destination batches retain their existing result.
+No batch completion is credited as a successful sync until destination loading,
+observer notification and eligible state persistence have completed.
+
+### 4. Submission, polling and crash recovery
+
+The batch sidecar is an additive capability beside the existing
+`AiCacheStore`; it is not a change to the frozen state Protocol. It must offer
+atomic create/update/claim semantics for a sync-scoped record. A pending record
+contains only what is needed to recover safely: sync/run identifiers, config
+fingerprint, batch ID when known, creation/expiry metadata, the custom-ID
+manifest, and the **post-mask row snapshot** plus cursor/identity metadata needed
+to finish the normal destination path. It must not contain the unmasked source
+row, API key, raw exception text or a prompt preview.
+
+Submission is a one-way state machine:
+
+```text
+prepared → submitting → accepted(batch_id) → in_progress → ended → applied
+                 └────→ submission_unknown (operator reconciliation only)
+```
+
+The required ordering is:
+
+1. Complete the full source preflight and guard checks. Persist the prepared
+   manifest before the create call so a crash cannot make a fresh process
+   believe that no submission was attempted.
+2. Send `POST /v1/messages/batches` once. Retry only a transport failure that
+   the client proves occurred before request bytes were sent. Do not let the
+   Anthropic SDK add a second retry layer.
+3. When a response supplies a batch ID, atomically persist that ID and the
+   accepted state before the first poll. A process crash after this point
+   resumes with `GET`/results reads by that ID and never calls create again.
+4. If the create response is lost or otherwise delivery-unknown, persist
+   `submission_unknown` and stop. Do not submit the manifest again. Because the
+   current documentation does not verify create idempotency or a client-supplied
+   idempotency key, automatic discovery through list results is not authoritative
+   enough to guess which batch belongs to the run. Operator reconciliation is a
+   separate recovery command/design; until then the sync stays blocked rather
+   than risking a duplicate batch and duplicate billing.
+5. Poll until the provider reports `ended`, using bounded backoff, the configured
+   interval and the existing rate-limit policy. A process crash, SIGTERM or
+   worker restart during polling leaves the provider batch running and resumes
+   from the persisted ID. It never creates a replacement batch.
+6. Stream results, map every `custom_id`, reject duplicate/unknown/missing IDs,
+   and persist terminal row outcomes before clearing the pending record. A
+   malformed or incomplete results stream is a recovery error, not permission
+   to resubmit; retry the read or leave the batch pending.
+
+The sidecar must reject a second process claiming the same pending batch unless
+the first lease has expired. A changed prompt/model/schema/config fingerprint
+must not cause a new submission or reinterpret an old batch. The safe first
+implementation is to refuse the changed run and require the original config
+fingerprint to resume. This is intentionally stricter than pretending that a
+new configuration can consume an old asynchronous result.
+
+The batch API is not an exactly-once destination transaction. A crash after a
+successful destination write but before sidecar completion can still repeat a
+destination write on recovery. Batch mode therefore retains the existing AI
+restriction against append-only destinations and destructive replace/mirror
+modes, and requires the same keyed/replay-safe destination posture as realtime
+AI. The sidecar prevents duplicate model submissions; it cannot manufacture
+exactly-once delivery across Anthropic and an arbitrary destination.
+
+### 5. Guards, `skip_unchanged`, dry-run, plan and apply
+
+`max_rows` counts uncached, eligible AI rows across all provider batches in the
+run. `max_input_tokens` is the sum of provider-faithful input-token counts for
+those rows, including the exact request shape that will be placed in each
+batch. Cache hits are excluded from both guards, as they are today. The guards
+are checked before the first batch submission; the engine also verifies its
+reserved budget while constructing each bounded batch. If exact counting or
+serialized-size accounting cannot be established, drt fails closed before any
+batch create.
+
+`skip_unchanged` has these batch-specific rules:
+
+- A matching identity/fingerprint reuses its validated `row.ai` result and is
+  not included in a batch or either spend guard.
+- A cache miss is included once, with one custom ID. The cache entry is written
+  only after the batch result validates and the existing destination confirms
+  the row, exactly as in realtime mode.
+- The pending batch manifest records the identity and fingerprint for every
+  submitted row. It does not become a cache entry merely because Anthropic
+  returned `succeeded`; a crash before destination confirmation must not claim
+  delivery.
+- `errored`, `expired` and `canceled` rows are never cached. A missing,
+  corrupt, stale or mismatched sidecar is a cache miss, but a known pending
+  batch is not a cache miss that may be resubmitted; it must be resumed or
+  surfaced as unresolved.
+- After terminal application, the ordinary complete-run pruning rules apply.
+  Pending rows and unresolved submission records are retained until resolved.
+
+`drt run --dry-run` renders and counts prompts, reports the planned request and
+byte partitioning, and checks both guards without creating or polling a batch.
+`drt plan` has the same no-side-effect behavior and reports batch output as
+unavailable/non-deterministic; it may show the deterministic row/custom-ID
+planning metadata only when that metadata is safe to expose. `drt apply` remains
+fail-closed for AI. In particular, `drt apply --exact` is **not allowed** for
+`mode: batch`: a plan cannot contain a future batch ID, asynchronous result set
+or approved model output artifact, and exact replay must never create a new
+batch as a side effect.
+
+### 6. Per-row DLQ mapping
+
+Terminal non-success results are attributed by `custom_id`, never by result
+order:
+
+| Anthropic result | drt outcome | First-release action |
+|---|---|---|
+| `succeeded` with valid structured output | success | Merge `row.ai`, then use the normal destination path. |
+| `succeeded` with refusal, truncation, missing text, malformed JSON or schema failure | refusal/invalid output | Row-level DLQ with bounded category and stop reason; never blind-resubmit. |
+| `errored` | `batch_errored` | Row-level DLQ with only the bounded provider error category/request ID metadata; no automatic new batch. |
+| `expired` | `batch_expired` | Row-level DLQ; do not assume the request was processed and do not resubmit automatically. |
+| `canceled` | `batch_canceled` | Row-level DLQ; successful rows processed before cancellation remain eligible for destination loading. |
+
+Anthropic documents that `errored` can include invalid requests and internal
+server errors, and that cancellation/expiration are not billed for requests
+that were not sent. Those facts make the row outcome observable, but they do
+not provide a drt-wide replay contract. The conservative first release sends
+all three terminal categories to DLQ and does not create a replacement batch
+automatically. A future amendment may permit a bounded retry of a specifically
+verified `errored` subtype or an operator-approved expired/canceled replay.
+
+### 7. Privacy and retention
+
+Anthropic's documented batch retention means masked prompts and model outputs
+are held by Anthropic for up to 29 days after batch creation unless the
+operator deletes the batch under the provider's documented lifecycle. drt must
+document this alongside the existing `sync.mask` requirement and must not imply
+that masking is optional because the API is discounted.
+
+The drt batch sidecar can contain masked row snapshots and validated model
+outputs. It inherits the configured state backend's encryption, access control,
+retention and object-store conditional-write policy. The implementation must:
+
+- exclude prompts, outputs, row snapshots, API keys and raw provider errors from
+  logs, alerts, plans, `run_results.json` and generic DLQ records;
+- expose only bounded batch ID/status/count metadata in normal logs, with batch
+  IDs treated as operationally sensitive identifiers;
+- delete the post-mask recovery manifest after terminal destination/observer
+  completion, retaining only the existing cache entries needed by
+  `skip_unchanged`; and
+- provide an explicit operator cleanup path for provider-side batches after
+  results are safely consumed, without deleting an in-progress batch silently.
+
+The 29-day provider retention and Workspace isolation are verified
+documentation claims. The exact account-level deletion, training, zero-data-
+retention and cloud-hosted terms for a deployment are **not verified by this
+ADR** and remain the operator's Anthropic contract/compliance responsibility.
+
+### 8. Open questions and recommendations
+
+1. **Can a lost create response be reconciled automatically?** The current
+   docs do not verify create idempotency or a request idempotency key.
+   **Recommendation:** no automatic retry or guessed list match; persist
+   `submission_unknown`, block the sync, and design an owner-approved
+   reconciliation command separately.
+2. **Should drt retry terminal `errored` rows?** Anthropic documents that some
+   server errors have no created Message and can be retried, but the stable
+   error taxonomy and SDK exposure for the pinned implementation are not yet
+   verified here. **Recommendation:** DLQ all `errored` rows first; add subtype
+   retries only with a provider-contract test and a separate safety decision.
+3. **Should one `drt run` wait for the full 24-hour provider window?** The API
+   is asynchronous, but the existing engine returns a completed destination
+   result only after it has enrichment output. **Recommendation:** wait and
+   poll by default, with the sidecar making a crash/restart safe; add a
+   non-blocking submit/resume CLI only as a separate lifecycle design.
+4. **What state backends can safely resume a batch?** The current AI cache
+   capability covers atomic local, GCS and S3 sidecars; warehouse support is
+   not established by the existing code. **Recommendation:** enable batch mode
+   only for a backend with atomic sidecar compare-and-swap and secure retention;
+   reject unsupported backends rather than falling back to process memory.
+5. **Can results be atomically coupled to destination delivery?** No generic
+   cross-system transaction is verified. **Recommendation:** preserve the
+   existing keyed/replay-safe destination restrictions and state plainly that
+   batch prevents duplicate model submissions, not exactly-once destination
+   delivery.
+6. **Should prompt caching be disabled for batch?** Anthropic documents batch
+   prompt caching as best effort, not deterministic. **Recommendation:** allow
+   the existing stable-prefix setting, but never count a cache hit as a guard or
+   billing assumption and report no cache guarantee.
+
+### 9. Test tiers and live-smoke gate
+
+All PR and CI tests use a fake batch client; no Anthropic key, SDK network call
+or live batch is permitted. The fake must cover:
+
+- request construction, JSON Schema/output parsing, masking, custom-ID syntax,
+  out-of-order results, duplicate/unknown/missing IDs and 100,000/256 MB
+  partitioning;
+- preflight `max_rows`, `max_input_tokens`, byte guards and
+  `skip_unchanged` exclusions before the first submit;
+- proven pre-send retry versus commit-then-drop/ambiguous create, asserting
+  that the latter produces no second submit;
+- persistence of a returned batch ID before polling, process crash/restart
+  during status polling, result-stream retry, stale leases and config-fingerprint
+  mismatch;
+- partial cancellation, per-row `errored`/`expired`/`canceled`, refusal,
+  truncation, malformed output, schema failure, `on_error: fail` and
+  `on_error: skip` watermark/DLQ behavior;
+- destination success followed by a crash, proving the sidecar does not claim
+  an unconfirmed cache entry and documenting the destination replay boundary;
+- dry-run/plan/apply rejection, including the explicit `apply --exact` batch
+  prohibition; and
+- redaction of prompts, outputs, row snapshots, credentials and provider error
+  text from all operational artifacts.
+
+Live smoke is a manual, owner-approved test only, using a non-production
+workspace/key, explicit request/token/spend bounds, a pinned SDK/API version and
+an approved model. It must verify one small out-of-order batch, status polling,
+streamed results, expiry/cancellation handling where safely reproducible, actual
+usage/price treatment and provider-side cleanup. A green fake-client suite does
+not claim live Message Batches compatibility.
+
+### 10. Implementation PR breakdown
+
+| PR | Slice | Main acceptance criteria |
+|---:|---|---|
+| 1 | Config and capability seam | Add `mode: batch`, bounded `batch` settings and an additive batch-capability protocol; reject unsupported providers/backends before spend; preserve frozen Protocols and lazy imports. |
+| 2 | Durable batch sidecar | Add atomic prepared/submitting/accepted/in-progress/ended state, custom-ID manifests, leases, config fingerprints, crash-resume reads and `submission_unknown` blocking; cover local/GCS/S3 only where their conditional-write guarantees are proven. |
+| 3 | Anthropic adapter | Implement pinned Message Batches create/retrieve/results operations, request-size partitioning, streamed JSONL parsing, status/result types and SDK retry disablement behind a fakeable client. Record verified versus unverified API assumptions in adapter tests/docs. |
+| 4 | Engine integration | Implement preflight guards, skip/cache interaction, submit → poll → custom-ID mapping, sequential multi-batch execution, existing row merge, destination path, watermark rules and `on_error` behavior. |
+| 5 | Recovery, privacy and CLI surfaces | Add bounded status/cleanup diagnostics, pending/submission-unknown messaging, redaction, DLQ categories and explicit dry-run/plan/apply/`--exact` behavior without exposing payloads. |
+| 6 | Owner-approved live smoke and release docs | Run the pinned non-production smoke with explicit limits, document provider retention/cleanup and operational recovery, and only then decide whether the proposed amendment can be accepted. |
+
+## FOURTH AMENDMENT (2026-12-19) — prompt files, static context and tracing
+
+- **Status:** Accepted 2026-12-19 (owner approved sections 1-3, 5 and metadata-only tracing; per-run narrative stays deferred; content tracing is NOT approved and needs a separate owner decision)
+- **Issue:** [#1455](https://github.com/drt-hub/drt/issues/1455)
+- **Decision owner/date:** Proposed for owner review on 2026-12-19. This
+  amendment is additive. It does not change the ordering/masking contract in
+  section 3, the privacy defaults in section 5, the experimental
+  `claude_code` amendment, the major-provider decisions in the second
+  amendment, or the Anthropic batch lifecycle in the third amendment.
+- **Scope:** define repository-owned prompt files, optional static context
+  blocks, the output boundary, and metadata-only OpenTelemetry tracing for AI
+  calls. No provider, destination, state, or frozen Protocol is changed by
+  this document alone.
+
+The implementation references below were checked on 2026-12-19. The current
+OpenTelemetry GenAI conventions are in a separate repository and are marked
+Development rather than Stable; the main semantic-conventions page now points
+there. See the [GenAI conventions repository](https://github.com/open-telemetry/semantic-conventions-genai),
+the [current client-inference span document](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/client-inference.md),
+the [current events document](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-events.md),
+and the [current metrics document](https://github.com/open-telemetry/semantic-conventions-genai/blob/main/docs/gen-ai/gen-ai-metrics.md).
+Langfuse's current [OTLP/OpenTelemetry ingestion documentation](https://langfuse.com/integrations/native/opentelemetry)
+verifies an OTLP/HTTP endpoint at `/api/public/otel`, HTTP/JSON and
+HTTP/protobuf support, no gRPC support, authenticated headers (the current
+examples use a Bearer secret key and project ID), and the
+`x-langfuse-ingestion-version: 4` header for real-time v4 ingestion. Those
+facts do not make Langfuse a required backend or prove that every GenAI
+attribute is mapped identically in every Langfuse deployment.
+
+### 1. `prompt_file`
+
+#### Configuration
+
+Add one additive field beside the existing inline `prompt`:
+
+```yaml
+sync:
+  ai:
+    provider: openai
+    mode: realtime
+    model: gpt-4.1-mini
+    prompt_file: prompts/classify-customer.md
+    output_schema:
+      type: object
+      properties:
+        segment: {type: string}
+        explanation: {type: string}
+      required: [segment, explanation]
+      additionalProperties: false
+```
+
+Exactly one of `prompt` and `prompt_file` is required. They are mutually
+exclusive; there is no precedence rule that could make a refactor silently
+switch the prompt source. `prompt_file` is a scalar project-relative path,
+not a URI, environment-variable expression, secret reference, or Jinja
+expression. The existing inline `prompt` behavior remains byte-for-byte
+compatible.
+
+The file is read as bounded UTF-8 text and parsed with the same strict,
+sandboxed Jinja environment as inline prompts. The only Jinja variable is
+`row`, after the existing pipeline has completed:
+
+```text
+computed_fields → destination lookups → field_mappings → sync.mask
+                 → prompt_file rendering → AI call
+```
+
+No filesystem, environment, project, provider, secret, destination, or
+unmasked-row object is added to the template context. A file cannot include
+another file. A template may use the existing safe filters, including
+`tojson_safe`, but it cannot read arbitrary files or execute code.
+
+#### Path and symlink rules
+
+- Resolve the path relative to the project root, never the process working
+  directory or the directory containing the sync YAML.
+- Reject absolute paths, empty paths, URL schemes, `..` components, and any
+  normalized path outside the project root. The root itself is not a file.
+- Reject a symlink file or a symlinked directory component. Do not follow a
+  symlink merely because its resolved target happens to remain inside the
+  project. This prevents a later repository change from turning a reviewed
+  path into an unreviewed path.
+- Require a regular file, a bounded size, and valid UTF-8. Devices, sockets,
+  FIFOs, binary content, and remote fetches are rejected.
+- `drt validate` must perform the same path checks and read/hash the file; a
+  missing, unreadable, changed-during-read, oversized, non-UTF-8, or
+  symlinked file is a configuration error, not a row-level AI failure.
+  Runtime preflight must re-check the path and hash. If the file changes
+  between validation and preflight, fail closed before provider spend.
+
+The implementation should use a no-follow read or an equivalent directory-
+descriptor-safe operation where the platform provides one, and must re-check
+the resolved path immediately before reading. If it cannot guarantee the
+no-symlink rule on a platform, it must reject `prompt_file` there rather than
+silently weakening the boundary.
+
+#### Fingerprints and dry-run output
+
+The existing `_ai_request_fingerprint` already hashes the rendered request,
+provider, model, schema and model-relevant request settings. For
+`prompt_file`, extend the canonical fingerprint with a prompt-source object:
+
+```json
+{
+  "kind": "file",
+  "path": "prompts/classify-customer.md",
+  "sha256": "<full-content-hash>"
+}
+```
+
+The rendered post-mask prompt remains in the fingerprint as it does for an
+inline prompt. Including both the normalized project-relative path and the
+full file-content hash makes a file rename, file-content change, or a change
+to an otherwise currently-unused template section an explicit cache miss.
+The hash is metadata only; raw file content is never written to the sidecar,
+logs, plans, run results, alerts, or DLQ.
+
+`skip_unchanged` therefore reuses a result only when the identity, rendered
+prompt, prompt-file descriptor/hash, provider, model, output schema and other
+request-relevant settings all match. The same descriptor/hash is recorded in
+the prepared batch manifest and config fingerprint when the third amendment's
+`mode: batch` is used; it never permits a changed file to reinterpret an old
+batch result.
+
+`drt run --dry-run` and `--dry-run --diff` report, in the existing bounded
+metadata output:
+
+- `prompt_source: inline` or `prompt_source: file`;
+- the normalized project-relative path for a file prompt;
+- file byte size and content SHA-256 (or a clearly labelled shortened display
+  form); and
+- the usual prompt count, token guard result, and cache hit/miss counts.
+
+They do not print the file contents. The existing explicit verbose prompt
+preview remains bounded and redacted. A diff may show that the prompt-source
+hash changed and that rows are cache misses, but it must not claim a future
+AI output.
+
+#### Validation and documentation surfaces
+
+Prompt-file existence, path safety, UTF-8 decoding, size, and Jinja syntax
+are checked during config loading, so `drt validate` fails before source
+extraction. Runtime preflight repeats the content hash check because a
+validated working tree can change before a run. A missing row field remains a
+row/template error under the existing execution policy; it is not made a
+configuration error merely because the template lives in a file.
+
+`drt docs` and lineage must not treat a prompt file as a warehouse source,
+destination, or data-lineage edge. The catalog may expose only safe metadata
+such as `prompt_source: file`, the project-relative path, and the content
+hash, subject to the catalog's existing label/privacy rules. It must not
+embed prompt text, rendered rows, output values, or provider credentials.
+The prompt file is a repository dependency for review, not a data dependency
+that changes the lineage graph.
+
+**Recommendation:** accept `prompt_file` with the shape and fail-closed path,
+symlink, validation, fingerprint, dry-run, and docs behavior above. It solves
+reviewability and prompt length without introducing remote prompt management
+or a second rendering language.
+
+### 2. Optional named static context blocks
+
+Accept a deliberately narrow context surface beside the row:
+
+```yaml
+sync:
+  ai:
+    prompt_file: prompts/classify-customer.md
+    context:
+      - name: classification-rubric
+        file: prompts/classification-rubric.md
+      - name: product-taxonomy
+        text: |
+          Use only the product categories listed below.
+          Categories: core, premium, enterprise.
+```
+
+`context` is an ordered list of uniquely named blocks. Each block has exactly
+one of `text` or `file`; both are literal static content and are not Jinja
+templates. The adapter receives the blocks in order as a stable preamble or
+provider-native system content, followed by the rendered row prompt. The
+names are for deterministic framing, diagnostics, and fingerprinting; they
+are not variables in the prompt template. This avoids making context files a
+second arbitrary template context and prevents a row from using context to
+escape masking or read the filesystem.
+
+Context files use the same project-relative, no-traversal, no-symlink,
+regular-file, bounded-UTF-8 rules as `prompt_file`. Static context is not row
+data, so `sync.mask` cannot transform it. A context file containing personal
+or confidential information is therefore an operator-owned reviewed input;
+drt must say so and must never imply that row masking protects it. Context
+blocks are still excluded from normal logs, plans, run results, alerts, DLQ
+entries, and default traces.
+
+Every uncached row's provider-faithful token count includes the complete
+effective request: all static context blocks, the rendered post-mask prompt,
+provider framing, and the output schema. Static content is counted for every
+row even when a provider may offer prompt caching; this is the conservative
+`max_input_tokens` guard and does not depend on a best-effort cache hit. Cache
+hits retain the existing exclusion from spend guards. If token counting or a
+safe serialized request cannot be established, preflight fails closed.
+
+The request fingerprint includes an ordered canonical list of
+`{name, kind, path, sha256}` for file blocks and `{name, kind, sha256}` for
+text blocks, as well as the effective rendered request. Names, order, text
+changes, file renames, and file-content changes therefore invalidate
+`skip_unchanged` and an in-flight batch config fingerprint. Only hashes and
+bounded metadata are exposed in dry-run output.
+
+**Recommendation:** accept only these static blocks. Reject row-templated
+blocks, remote URLs, environment interpolation, arbitrary file inclusion,
+and per-row context fetched from a service. They would create a second data
+pipeline with unclear masking order, unbounded token/cost behavior, more
+privacy obligations, and a new delivery/retry boundary. If a future feature
+needs retrieval or dynamic context, it should be a separate provider-neutral
+capability and ADR rather than an expansion of `context`.
+
+### 3. Output: per-row text versus a run-level narrative
+
+Per-row free text is already supported by the structured-output contract. A
+sync can place categorical and explanatory fields together under `row.ai`:
+
+```yaml
+output_schema:
+  type: object
+  properties:
+    segment:
+      type: string
+      enum: [low, medium, high]
+    explanation:
+      type: string
+      description: One short explanation for the assigned segment.
+  required: [segment, explanation]
+  additionalProperties: false
+```
+
+The provider adapter still validates the complete object against the schema;
+the description is guidance, not a substitute for a provider-enforced
+constraint. The destination receives the existing nested `row.ai` output and
+the existing privacy rules continue to apply. The guide should add this
+example and a second example showing a nullable/optional narrative field
+where the selected provider's schema subset permits it.
+
+A run-level narrative or aggregate mode is different. It would need a
+defined aggregation phase over many post-mask rows or many validated
+`row.ai` outputs; an ordering/snapshot contract; a second token and output
+budget; a maximum number of rows or a chunk-and-reduce algorithm; a
+deterministic identity and cache policy; and a delivery target. The target
+could be a destination record, a run artifact, history, an alert, or a new
+file, each with different privacy, retry, and exactly-once semantics. A single
+unbounded prompt would also defeat the current `max_rows`/`max_input_tokens`
+preflight model.
+
+**Recommendation:** document and support per-row free text through
+`output_schema`; defer run-level narrative/aggregate mode. It is not a field
+shape extension but a new run lifecycle and delivery product. Revisit only
+with an owner-approved design for bounded aggregation, token guards,
+redaction, persistence, replay, and a concrete delivery surface.
+
+### 4. OpenTelemetry tracing
+
+#### Default per-call span
+
+For `mode: realtime`, create one child span around each provider generation
+call, beneath the existing `drt.sync.run` span. The span represents the
+logical model call, not each internal HTTP retry attempt. A proven retryable
+rate-limit retry may add a bounded event or counter, but must not emit a new
+logical row span for every attempt. A cache hit makes no provider call and
+does not emit a fake generation span; it may be counted by the existing
+result counters.
+
+Use low-cardinality names aligned with the current GenAI conventions:
+
+- `chat <model>` for Anthropic/OpenAI-shaped chat calls;
+- `generate_content <model>` for Gemini GenerateContent calls; and
+- a documented custom operation name only where the provider cannot use one
+  of those well-known values.
+
+The default attribute allowlist is:
+
+| Attribute | Use |
+| --- | --- |
+| `gen_ai.operation.name` | `chat` or `generate_content` |
+| `gen_ai.provider.name` | Verified provider identity only; do not infer the actual backend from an API-compatible shape |
+| `gen_ai.request.model` | Configured model ID |
+| `gen_ai.response.model` | Provider-reported model, when available |
+| `server.address` / `server.port` | Provider host and port only; never a URL with credentials, query, or row data |
+| `gen_ai.output.type` | `json` for the structured-output request |
+| `gen_ai.request.max_tokens` | Configured output-token ceiling, when applicable |
+| `gen_ai.response.finish_reasons` | Bounded provider finish/stop reasons |
+| `gen_ai.response.id` | Provider response identifier, when available and safe |
+| `gen_ai.usage.input_tokens` / `gen_ai.usage.output_tokens` | Provider-reported usage when available |
+| `gen_ai.usage.cache_write.input_tokens` / `gen_ai.usage.cache_read.input_tokens` | Only when the provider reports these values |
+| `error.type` | Bounded error category only, on an error |
+| `drt.ai.outcome` | `success`, `refusal`, `invalid_output`, `retryable_exhausted`, `delivery_unknown`, or `fatal` |
+
+The `gen_ai.*` conventions are currently Development, not a stable contract;
+the implementation must pin the convention/schema version it targets and
+keep provider-specific mappings in one small observability module. Do not
+assume that a Langfuse version, collector, or other backend will preserve an
+attribute merely because it accepts OTLP. `gen_ai.input.messages` and
+`gen_ai.output.messages` are explicitly opt-in content-bearing attributes in
+the current conventions and are not part of the default allowlist.
+
+Anthropic batch mode follows the third amendment's lifecycle rather than
+pretending that one HTTP submit is one generation per row. It may emit
+bounded `drt.ai.batch.submit`, `drt.ai.batch.poll`, and `drt.ai.batch.results`
+spans with request count, status, and usage aggregates. It must not attach
+custom IDs, row identities, prompts, outputs, or the batch manifest. Per-row
+terminal outcomes remain in the existing bounded result/DLQ surfaces.
+
+#### What is never attached by default
+
+The default AI span must never contain the rendered prompt, prompt-file or
+context contents, model output, `row.ai` values, raw or hashed customer keys,
+API keys, authorization headers, full provider URLs, raw provider response
+bodies, raw exception text, or arbitrary row attributes. It must not use
+`record_exception` with a provider exception whose message could contain
+request content. Errors are represented by a bounded category and span
+status. The implementation must also ensure that an AI provider exception
+propagated to the existing `drt.sync.run` span is sanitized so the existing
+generic exception-recording behavior does not reintroduce raw provider text.
+
+This is an observability extension of the existing `drt.observability.otel`
+tracer, not a second exporter or a Langfuse client. Callers use
+`drt.observability.get_tracer()` and the existing provider initialization,
+OTLP/gRPC configuration, no-op fallback, batch processor, and shutdown
+flush. Instrumentation is best effort: every span creation, attribute write,
+status update, and exporter-related operation is isolated behind a safe
+wrapper. A tracer/exporter failure is logged only through the existing bounded
+observability warning path and can never fail, cancel, retry, or change the
+outcome of a sync. The current tracer already falls back to no-op when the
+extra/configuration is unavailable and catches exporter initialization and
+shutdown errors; the AI code must preserve that property.
+
+The current drt exporter is OTLP/gRPC, while Langfuse's current ingestion
+documentation says gRPC is not supported. Therefore direct drt-to-Langfuse
+export is **not verified by this amendment** and should not be advertised as
+working: it needs an OTLP/HTTP exporter or an operator-managed collector
+bridge, which is a separate implementation choice. Langfuse documentation
+also shows different authentication examples across its endpoint and
+migration pages (Basic auth in the endpoint guide; Bearer plus project-id in
+the migration example), so the exact headers must be verified for the
+operator's Langfuse deployment rather than inferred by drt.
+
+#### Explicit content tracing is a separate decision
+
+Do not add content capture to the default tracing flag. If an owner later
+approves it, use two independent gates: a project-level
+`observability.otel.capture_ai_content: true` and a per-sync
+`sync.ai.capture_trace_content: true`, plus an explicit acknowledgement in
+configuration or the CLI that masked prompts and model outputs will leave the
+process. Both gates must be present; either absent means metadata-only.
+
+The opt-in design would attach only the post-mask effective input and
+validated output, bounded by an explicit byte limit and serialized using the
+current GenAI input/output message shape or a documented Langfuse mapping.
+It would still never attach unmasked rows, keys, credentials, raw errors, or
+context that was not explicitly included in the effective request. The
+operator must also configure an exporter and retention/access policy that
+they control. Disabling content capture must be a hard boundary, not a
+best-effort redaction pass after a full payload has already been attached.
+
+This needs owner sign-off against ADR 0028 section 5 because the existing
+privacy decision excludes prompts and model output from normal operational
+artifacts, and OTLP exporters can forward them to a third-party collector.
+Langfuse's v4 ingestion guidance describes observation input/output fields
+and explicitly requires additional propagation for some trace-level filters;
+that is useful interoperability evidence, not authorization to turn on
+content capture. No implementation should accept a Langfuse-specific content
+flag before that owner decision.
+
+Langfuse prompt management is out of scope. `prompt_file` means a
+version-controlled local file whose content is read, hashed, and reviewed by
+drt. drt will not fetch Langfuse-managed prompts, resolve prompt labels or
+versions, add a Langfuse SDK, or make prompt-management availability part of
+sync validation. Remote prompt management would introduce another auth,
+network, retention, cache-fingerprint, and failure boundary and needs its own
+ADR.
+
+#### Verification status
+
+**Verified from current documentation:**
+
+- OpenTelemetry GenAI conventions have moved to the dedicated repository;
+  the current documents identify `gen_ai.operation.name`, provider/model,
+  request/response, finish-reason, and usage attributes, and mark the GenAI
+  conventions Development. Input/output message attributes are opt-in and
+  content-bearing. The [repository README](https://github.com/open-telemetry/semantic-conventions-genai)
+  also documents the development schema URL pattern.
+- Langfuse accepts traces through OTLP/HTTP at
+  `/api/public/otel` (or its `/v1/traces` trace endpoint), supports JSON and
+  protobuf over HTTP, does not support gRPC, uses authenticated headers, and
+  documents `x-langfuse-ingestion-version: 4` for real-time v4 ingestion. See
+  the [Langfuse OTLP guide](https://langfuse.com/integrations/native/opentelemetry)
+  and [v4 migration guide](https://langfuse.com/integrations/native/opentelemetry/migration-to-v4).
+
+**Not verified and not promised by this amendment:**
+
+- that the GenAI conventions will keep these names, requirement levels, or
+  schema URL across a future release;
+- that Langfuse will map every provider-specific or custom `drt.*` attribute,
+  preserve attributes on every span, deduplicate retries, or retain data for
+  any particular period;
+- that a configured collector forwards, samples, redacts, or encrypts AI
+  spans as the operator expects; or
+- that Langfuse prompt management is compatible with drt's local prompt
+  fingerprint, masking, or dry-run contract.
+
+### 5. Implementation PR breakdown
+
+| PR | Slice | Main acceptance criteria |
+|---:|---|---|
+| 1 | Prompt-source config and safe loader | Add mutually exclusive `prompt`/`prompt_file`, bounded UTF-8 reads, project-root/no-traversal/no-symlink checks, syntax validation, and clear fail-closed errors. |
+| 2 | Fingerprints and dry-run/docs surfaces | Include prompt-file metadata/hash in realtime and batch fingerprints; show only safe source metadata in dry-run/diff; keep `drt docs`/lineage content-free and free of false source edges. |
+| 3 | Static context blocks | Add ordered named `text`/`file` blocks, literal-only semantics, masking/token-guard accounting, fingerprinting, size limits, and provider-neutral request framing. Reject dynamic/remote context. |
+| 4 | OTel metadata spans | Add the per-call allowlist, provider mappings, bounded outcome/error categories, batch lifecycle spans, and safe wrappers around `drt.observability.get_tracer()`. Prove tracing cannot alter sync outcomes. |
+| 5 | Guide and output examples | Document per-row categorical plus free-text schemas, prompt-file/context examples, privacy/path rules, and the deferred run-level narrative decision. |
+| 6 | Owner-gated content tracing, if approved | Only after explicit privacy approval: implement the two-key opt-in, post-mask/content limits, message-shape mapping, exporter warnings, and a separate review of ADR 0028 section 5. |
+
+### 6. Test tiers
+
+All automated tests use fake providers, fake state backends where needed, and
+fake/in-memory OpenTelemetry exporters. No test sends a prompt, output, key,
+or trace to OpenAI, Anthropic, Gemini, Langfuse, or any other live endpoint.
+
+- **Config unit tests:** inline/file mutual exclusion; project-relative paths;
+  absolute and traversal rejection; symlink file and parent rejection;
+  regular-file/UTF-8/size checks; Jinja syntax and strict `row`-only context;
+  changed-during-read/hash mismatch; and validation before source extraction.
+- **Engine/fingerprint tests:** post-mask ordering; static context ordering;
+  exact token accounting for prompt plus context; cache hit exclusions;
+  fingerprint invalidation for file content/name/context order/name/content;
+  realtime and batch manifest fingerprints; and safe dry-run/diff metadata
+  with no content leakage.
+- **Privacy tests:** prompt, context, output, key, authorization header, raw
+  response body, and raw exception text are absent from sidecars, plans, run
+  results, alerts, DLQs, logs, and default spans. AI exceptions reaching the
+  parent run span are bounded.
+- **Tracing unit tests:** an in-memory exporter asserts span names, parentage,
+  allowlisted GenAI attributes, usage/outcome mapping, bounded error types,
+  absence of content attributes, cache-hit behavior, and batch submit/poll
+  metadata. An exporter that raises is injected to prove the sync still
+  succeeds or fails for its own real reason.
+- **Failure-isolation tests:** missing OTel extras, invalid exporter setup,
+  exporter backpressure/exception, and shutdown failure all remain no-op or
+  warnings and never change provider retry, DLQ, watermark, destination, or
+  cache behavior.
+
+Live provider, live collector, and live Langfuse smoke are not CI gates. Any
+future manual smoke must be owner-approved, use masked non-production data,
+bounded spend, and verify the pinned OTel/exporter/Langfuse versions without
+promoting unverified backend mapping to a drt contract.
+### 7. Open questions and recommendations
+
+1. **Should the prompt file live beside the sync YAML or at project root?**
+   **Recommendation:** project root is the only base. It is unambiguous across
+   CLI, orchestrator, and docs execution; users can still organize files under
+   `prompts/` or beside a sync with an explicit path.
+2. **Should symlinks be followed when they remain inside the project?**
+   **Recommendation:** no. Reject symlink components and fail closed on
+   platforms without a safe no-follow read.
+3. **Should context blocks be Jinja templates or expose `context.<name>` to
+   the prompt?** **Recommendation:** no. Keep blocks literal and ordered;
+   dynamic context belongs to a future retrieval capability with its own
+   masking and spend contract.
+4. **Should static context be masked?** **Recommendation:** no automatic
+   masking is possible without inventing semantics for reviewed static prose;
+   document it as operator-owned sensitive input and keep it out of default
+   artifacts/traces.
+5. **Should free-text output be a new output mode?** **Recommendation:** no;
+   add examples for ordinary `type: string` fields in `output_schema`.
+6. **Should a run produce an aggregate narrative?** **Recommendation:** defer
+   until aggregation, token limits, caching, persistence, delivery, replay,
+   and privacy are designed and owner-approved as a separate lifecycle.
+7. **Should content tracing be enabled when an OTLP endpoint is configured?**
+   **Recommendation:** never by default. Require the two-key opt-in and owner
+   sign-off against section 5 before implementing it.
+8. **Should drt integrate with Langfuse prompt management now?**
+   **Recommendation:** no. Keep repository-owned `prompt_file` local and
+   content-hashed; treat remote prompt management as a separate ADR.
