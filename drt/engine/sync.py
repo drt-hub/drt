@@ -34,6 +34,7 @@ from drt.ai import (
     get_ai_client,
     redact_prompt_preview,
 )
+from drt.ai.providers.claude_code import claude_code_runtime_fingerprint
 from drt.config.base import QueryTaggingConfig
 from drt.config.duration import parse_duration
 from drt.config.hooks import (
@@ -737,6 +738,12 @@ def _ai_forwarded_endpoint_environment(request: AiRequest) -> dict[str, Any]:
 
 def _ai_request_fingerprint(config: Any, request: AiRequest) -> str:
     """Return a canonical fingerprint for all model-output-relevant inputs."""
+    claude_runtime = None
+    if request.provider == "claude_code":
+        binary = request.provider_options.get("binary")
+        env_passthrough = request.provider_options.get("env_passthrough", [])
+        if isinstance(binary, str) and isinstance(env_passthrough, list):
+            claude_runtime = claude_code_runtime_fingerprint(binary, env_passthrough)
     payload = {
         "provider": request.provider,
         "mode": config.mode,
@@ -753,6 +760,7 @@ def _ai_request_fingerprint(config: Any, request: AiRequest) -> str:
         # Claude Code has no API-key default and carries its executable,
         # isolation, budget, timeout, and passthrough settings here.
         "provider_options": request.provider_options,
+        "claude_code_runtime": claude_runtime,
         "forwarded_endpoint_environment": _ai_forwarded_endpoint_environment(request),
         "acknowledge_experimental": (
             config.acknowledge_experimental if config.provider == "claude_code" else None

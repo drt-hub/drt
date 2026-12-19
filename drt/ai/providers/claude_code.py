@@ -14,6 +14,7 @@ import logging
 import math
 import os
 import re
+import shutil
 import signal
 import subprocess
 import tempfile
@@ -67,8 +68,12 @@ _PASSTHROUGH_ENV_NAMES = frozenset(
     }
 )
 _NEVER_FORWARD_ENV_NAMES = frozenset({"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"})
+_SECRET_ENV_NAME_RE = re.compile(r"(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH)", re.IGNORECASE)
 _RELOGIN_MESSAGE = re.compile(r"another Claude Code process is refreshing the login", re.IGNORECASE)
 logger = logging.getLogger(__name__)
+
+_CLAUDE_CODE_VERSION_CACHE: dict[str, str] = {}
+_CLAUDE_CODE_VERSION_CACHE_LOCK = threading.Lock()
 
 
 def _proxy_has_userinfo(value: str) -> bool:
@@ -123,6 +128,59 @@ def _child_environment(extra_names: list[str]) -> dict[str, str]:
             continue
         child_env[name] = value
     return child_env
+
+
+def _resolved_binary(binary: str, child_env: dict[str, str]) -> str | None:
+    resolved = shutil.which(binary, path=child_env.get("PATH"))
+    if resolved is None:
+        return None
+    return str(Path(resolved).resolve())
+
+
+def _reported_version(resolved_binary: str, extra_names: list[str]) -> str | None:
+    """Return one binary's version, probing with the same minimal child env.
+
+    The cache is keyed only by the resolved executable path.  In particular,
+    forwarded token values are never cache keys or returned to the caller.
+    """
+    with _CLAUDE_CODE_VERSION_CACHE_LOCK:
+        cached = _CLAUDE_CODE_VERSION_CACHE.get(resolved_binary)
+        if cached is not None:
+            return cached
+        child_env = _child_environment(extra_names)
+        try:
+            version_probe = subprocess.run(
+                [resolved_binary, "--version"],
+                stdin=subprocess.DEVNULL,
+                capture_output=True,
+                check=False,
+                timeout=5,
+                env=child_env,
+            )
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+        if version_probe.returncode != 0:
+            return None
+        version_text = version_probe.stdout.decode("utf-8", errors="replace").strip()
+        if not version_text:
+            return None
+        # A malicious or broken binary must not be able to echo a forwarded
+        # credential into the cache identity through its version output.
+        for name, value in child_env.items():
+            if value and _SECRET_ENV_NAME_RE.search(name):
+                version_text = version_text.replace(value, "<redacted>")
+        _CLAUDE_CODE_VERSION_CACHE[resolved_binary] = version_text
+        return version_text
+
+
+def claude_code_runtime_fingerprint(binary: str, extra_names: list[str]) -> dict[str, str | None]:
+    """Return the safe executable identity used by the Claude Code cache."""
+    child_env = _child_environment(extra_names)
+    resolved = _resolved_binary(binary, child_env)
+    return {
+        "path": resolved,
+        "version": _reported_version(resolved, extra_names) if resolved is not None else None,
+    }
 
 
 def _schema_text(schema: dict[str, Any]) -> str:
@@ -263,7 +321,9 @@ def _communicate_bounded(
     )
 
 
-def _version_tuple(text: str) -> tuple[int, int, int] | None:
+def _version_tuple(text: str | None) -> tuple[int, int, int] | None:
+    if text is None:
+        return None
     match = re.search(r"\b(\d+)\.(\d+)\.(\d+)\b", text)
     if match is None:
         return None
@@ -364,24 +424,12 @@ class ClaudeCodeAdapter(AiClient):
         with self._version_lock:
             if binary in self._verified_binaries:
                 return
-            child_env = _child_environment(extra_names or [])
-            try:
-                version_probe = subprocess.run(
-                    [binary, "--version"],
-                    stdin=subprocess.DEVNULL,
-                    capture_output=True,
-                    check=False,
-                    timeout=5,
-                    env=child_env,
-                )
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                raise RuntimeError(
-                    "Unable to verify Claude Code version with `claude --version`; "
-                    "refusing to run the claude_code provider."
-                ) from exc
-            version_text = version_probe.stdout.decode("utf-8", errors="replace")
+            names = extra_names or []
+            child_env = _child_environment(names)
+            resolved = _resolved_binary(binary, child_env)
+            version_text = _reported_version(resolved, names) if resolved is not None else None
             version = _version_tuple(version_text)
-            if version_probe.returncode != 0 or version is None:
+            if version is None:
                 raise RuntimeError(
                     "Unable to verify Claude Code version with `claude --version`; "
                     "refusing to run the claude_code provider."

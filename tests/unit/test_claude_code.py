@@ -1128,6 +1128,35 @@ def test_claude_code_cache_fingerprint_excludes_forwarded_env_values(
     assert first == second
 
 
+def test_claude_code_cache_fingerprint_binds_resolved_binary_and_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.ai.providers.claude_code import claude_code_runtime_fingerprint
+    from drt.engine.sync import _ai_request_fingerprint
+
+    first_dir = tmp_path / "first"
+    second_dir = tmp_path / "second"
+    first_dir.mkdir()
+    second_dir.mkdir()
+    first_binary, _ = _binary(first_dir, monkeypatch, "success")
+    second_binary, _ = _binary(second_dir, monkeypatch, "old_version")
+    adapter = ClaudeCodeAdapter()
+    config = _config("claude")
+    request = adapter.render_request(config, "masked input")
+
+    monkeypatch.setenv("PATH", f"{first_dir}{os.pathsep}{os.environ['PATH']}")
+    first_runtime = claude_code_runtime_fingerprint("claude", [])
+    first = _ai_request_fingerprint(config, request)
+    monkeypatch.setenv("PATH", f"{second_dir}{os.pathsep}{os.environ['PATH']}")
+    second_runtime = claude_code_runtime_fingerprint("claude", [])
+    second = _ai_request_fingerprint(config, request)
+
+    assert first_binary != second_binary
+    assert first_runtime == {"path": str(Path(first_binary).resolve()), "version": "2.1.300"}
+    assert second_runtime == {"path": str(Path(second_binary).resolve()), "version": "2.1.258"}
+    assert first != second
+
+
 def test_claude_code_cache_fingerprint_binds_forwarded_endpoint_values_but_not_secrets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
