@@ -16,6 +16,7 @@ from drt.ai import AiOutcome, FakeAiClient
 from drt.cli.output import print_dry_run_summary
 from drt.config.ai_prompt import MAX_PROMPT_FILE_BYTES, load_prompt_file
 from drt.config.credentials import BigQueryProfile
+from drt.config.fingerprint import resolved_sync_fingerprint
 from drt.config.parser import load_syncs, load_syncs_safe
 from drt.engine.plan import config_hash
 from drt.engine.sync import run_sync
@@ -94,6 +95,107 @@ def test_ai_prompt_file_loads_and_reports_safe_metadata(
     assert "AI prompt_file: prompts/classify.md" in output
     assert "AI prompt_file_sha256:" in output
     assert "Classify {{ row.name }}" not in output
+
+
+def test_ai_prompt_file_verbose_preview_is_rendered_and_not_raw_template(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "prompts").mkdir()
+    (tmp_path / "prompts" / "classify.md").write_text("Classify {{ row.name }}")
+    _write_prompt_file_sync(tmp_path)
+    sync = load_syncs(tmp_path)[0]
+
+    result = run_sync(
+        sync,
+        _Source([{"name": "Ada"}]),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        dry_run=True,
+        ai_client=FakeAiClient(estimated_tokens=1),
+        ai_preview=True,
+    )
+    print_dry_run_summary(
+        sync,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        result.success,
+        ai_prompt_source=result.ai_prompt_source,
+        ai_prompt_previews=result.ai_prompt_previews,
+    )
+
+    output = capsys.readouterr().out
+    assert "AI prompt preview: Classify Ada" in output
+    assert "Classify {{ row.name }}" not in output
+
+
+def test_ai_prompt_file_static_verbose_preview_does_not_dump_file_contents(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    (tmp_path / "prompts").mkdir()
+    (tmp_path / "prompts" / "classify.md").write_text("private static prompt")
+    _write_prompt_file_sync(tmp_path)
+    sync = load_syncs(tmp_path)[0]
+
+    result = run_sync(
+        sync,
+        _Source([{"name": "Ada"}]),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        dry_run=True,
+        ai_client=FakeAiClient(estimated_tokens=1),
+        ai_preview=True,
+    )
+    print_dry_run_summary(
+        sync,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        result.success,
+        ai_prompt_source=result.ai_prompt_source,
+        ai_prompt_previews=result.ai_prompt_previews,
+    )
+
+    assert result.ai_prompt_previews == []
+    assert "private static prompt" not in capsys.readouterr().out
+
+
+def test_ai_prompt_file_direct_sync_execution_validates_before_source_or_model(
+    tmp_path: Path,
+) -> None:
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("Classify {{ row.name }}")
+    sync = _sync(**_prompt_file_ai("prompt.md"))
+    source = _Source([{"name": "Ada"}])
+    client = FakeAiClient(estimated_tokens=1)
+    prompt.unlink()
+
+    with pytest.raises(ValueError, match="file does not exist"):
+        run_sync(
+            sync,
+            source,
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            dry_run=True,
+            ai_client=client,
+        )
+
+    assert source.extract_calls == 0
+    assert client.requests == []
+
+
+def test_ai_prompt_file_content_change_changes_resolved_plan_fingerprint(tmp_path: Path) -> None:
+    (tmp_path / "prompts").mkdir()
+    prompt = tmp_path / "prompts" / "classify.md"
+    prompt.write_text("Classify {{ row.name }}")
+    _write_prompt_file_sync(tmp_path)
+    first = load_syncs(tmp_path)[0]
+    before = resolved_sync_fingerprint(first, tmp_path)
+
+    prompt.write_text("Reclassify {{ row.name }}")
+    second = load_syncs(tmp_path)[0]
+
+    assert before is not None
+    assert resolved_sync_fingerprint(second, tmp_path) != before
 
 
 @pytest.mark.parametrize(

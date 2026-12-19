@@ -545,7 +545,12 @@ def _preflight_ai(
                     f"max_input_tokens={ai_config.max_input_tokens}."
                 )
             if ai_preview:
-                previews.append(redact_prompt_preview(prompt))
+                # Only the bounded, redacted rendered request is eligible for
+                # an explicit local preview.  A static prompt file renders to
+                # its raw template unchanged, so do not turn --verbose into a
+                # path-less file-content dump in that case.
+                if prompt_source is None or prompt != effective_prompt:
+                    previews.append(redact_prompt_preview(prompt))
 
     # This iterator is intentionally empty because preflight must never itself
     # write or generate; the caller re-extracts after the guards pass.
@@ -1266,13 +1271,23 @@ def run_sync(
         Aggregated SyncResult across all batches, with ``run_id`` and
         ``sync_run_id`` stamped on it.
     """
+    # ``load_syncs`` validates and records this metadata, but run_sync is also
+    # a public library/orchestrator entry point.  Re-validate there before any
+    # source extraction or model setup so an unvalidated or changed prompt file
+    # always fails closed before provider spend.
+    ai_config = sync.sync.ai
+    if ai_config is not None and ai_config.prompt_file is not None:
+        load_prompt_file(
+            project_dir,
+            ai_config.prompt_file,
+            expected=ai_config._prompt_file_info,
+        )
     ensure_ai_execution_allowed(
         sync,
         dry_run=dry_run,
         entrypoint="run" if allow_ai_execution else "library",
         execution_enabled=allow_ai_execution,
     )
-    ai_config = sync.sync.ai
     if ai_config is not None and ai_config.skip_unchanged:
         if ai_cache is None and (
             state_manager is None or isinstance(state_manager, LocalStateManager)
