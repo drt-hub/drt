@@ -17,8 +17,15 @@ drt uses three write classifications:
   fails closed because a new write may not be visible in search yet.
 
 HTTP 429 and connection-establishment failures proven to happen before request
-bytes were sent remain retryable in every class. Read, write, and response
-transport failures are delivery-unknown for blind and reconciled creates.
+bytes were sent remain retryable in every class. For the HTTP destinations and
+operations classified in the matrix below, read, write, and response transport
+failures plus retryable 5xx responses are delivery-unknown for blind and
+reconciled creates. Other destinations retain their connector-specific retry
+behavior. Accepted asynchronous jobs add a separate delivery-unknown boundary:
+Zendesk user bulk, Salesforce Bulk, and `staged_upload` report it when polling
+cannot establish completion; SQL Server reports it for ambiguous transaction
+commit or connection failures, and DuckDB reports it when transaction
+begin/commit/rollback state cannot be proven.
 
 ## Destinations covered so far
 
@@ -68,7 +75,7 @@ duplicate the object or message; the planned ADR step is noted.
 | `clickhouse` | Warehouse insert | One retry with the same `insert_deduplication_token`; best effort, only effective when the table's deduplication window is enabled | Documented (ADR 0023 item 5) |
 | `databricks` | Warehouse write | Nothing: as for `bigquery` | Documented only |
 | `discord` | Webhook message | Blind (see above) | Classified |
-| `duckdb` | Local DuckDB table insert / keyed merge | No HTTP retry; each synchronous batch uses an explicit transaction and driver errors surface for operator inspection/replay | Documented only; local-file support only in this slice |
+| `duckdb` | Local DuckDB table insert / keyed merge | No HTTP retry; each synchronous batch uses an explicit transaction. Driver errors surface for operator inspection/replay, while fail-closed transaction begin/commit/rollback failures are delivery-unknown | Documented only; local-file support only in this slice |
 | `elasticsearch` | Document index | A bulk request is keyed only when every item has an explicit `_id`; otherwise the whole request is blind (see above) | Classified |
 | `email_smtp` | Email send | Nothing: drt does not retry SMTP sends | Documented only (ADR 0023 item 4) |
 | `file` | Local file write | Nothing | Not applicable: no remote side effect |
@@ -95,7 +102,7 @@ duplicate the object or message; the planned ADR step is noted.
 | `sendgrid` | Email send | Blind (see above) | Classified |
 | `slack` | Webhook message | Blind (see above) | Classified |
 | `snowflake` | Warehouse write | Nothing: as for `bigquery` | Documented only |
-| `sqlserver` | Warehouse write | Nothing: as for `bigquery` | Documented only |
+| `sqlserver` | Warehouse write | No automatic drt retry; ambiguous transaction commit or connection failures are delivery-unknown and require destination verification before replay | Documented only |
 | `sqs` | Queue message | Only transiently failed batch entries are resent; FIFO/standard identity is not yet verified here | Not yet classified (ADR 0023 item 3) |
 | `staged_upload` | Stage + trigger + poll | Only the optional status **poll** (a read) is retried; staging and trigger are not. A poll timeout makes every staged row delivery unknown, sends those rows to the DLQ, and advances the source watermark past them. A later replay requires explicit operator action via `drt retry`. | Classified (ADR 0023 item 4; #1451) |
 | `teams` | Webhook message | Blind (see above) | Classified |
@@ -114,8 +121,10 @@ destination:
 Set `retry_creates: true` only when availability is worth the duplicate-message
 or duplicate-side-effect risk. It restores the legacy second attempt after an
 ambiguous write and logs a warning when that escape hatch is actually used. It
-does not change 429, proven pre-send connection, safe read, addressed update, or
-keyed-write retries.
+is passed through on both normal sync loads and `drt retry` destination loads
+where that destination's load path uses it; it does not itself start a DLQ
+replay. It does not change 429, proven pre-send connection, safe read, addressed
+update, or keyed-write retries.
 
 ## Recovering a delivery-unknown row
 
@@ -126,6 +135,10 @@ not automatically call `drt retry` merely because drt did not receive success. F
 Salesforce Bulk and staged-upload poll timeouts, the per-row delivery-unknown DLQ
 entries are retained while a normal incremental run advances past them; replay is
 an explicit operator action and may duplicate the accepted remote job.
+
+The explicit clear escape hatch is destructive: `drt retry <sync> --clear` and
+MCP `drt_retry(..., clear=True)` discard the entire queue without replaying it,
+including delivery-unknown rows. Cleared records are unrecoverable.
 
 The optional warehouse idempotency ledger is useful across later runs and DLQ
 replays, but it cannot settle this immediate ambiguity: drt marks the ledger only
