@@ -63,6 +63,8 @@ def print_dry_run_summary(
     *,
     ai_rows: int = 0,
     ai_input_tokens_estimate: int = 0,
+    ai_rows_skipped_unchanged: int = 0,
+    ai_prompt_source: dict[str, object] | None = None,
     ai_prompt_previews: list[str] | None = None,
 ) -> None:
     """Print a summary of what would be synced during a dry run.
@@ -89,6 +91,15 @@ def print_dry_run_summary(
     if sync.sync.ai is not None:
         console.print(f"  AI prompts rendered: {ai_rows}")
         console.print(f"  AI input token estimate: {ai_input_tokens_estimate}")
+        if sync.sync.ai.skip_unchanged:
+            console.print(f"  AI cache: {ai_rows_skipped_unchanged} hits, {ai_rows} misses")
+        if ai_prompt_source is not None:
+            kind = "file" if ai_prompt_source.get("kind") == "file" else "inline"
+            console.print(f"  AI prompt_source: {kind}")
+            if kind == "file":
+                console.print(f"  AI prompt_file: {ai_prompt_source.get('path')}")
+                console.print(f"  AI prompt_file_bytes: {ai_prompt_source.get('byte_size')}")
+                console.print(f"  AI prompt_file_sha256: {ai_prompt_source.get('sha256')}")
         console.print(
             "  AI dry-run note: sync results are computed from a second source extraction; "
             "guards are enforced again at execution."
