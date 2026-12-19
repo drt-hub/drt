@@ -156,8 +156,10 @@ burning quota — skipped syncs report `status: "skipped"` in `--output json`.
 - **Delivery unknown:** a row error that says delivery is unknown means the
   destination may already have accepted the create. Search the destination
   before replaying that DLQ row; do not blindly run `drt retry`. The default
-  `destination.retry_creates: false` prevents ambiguous create replay; `true`
-  is an explicit duplicate-risk opt-in. Use the per-destination table in
+  `destination.retry_creates: false` prevents an automatic second attempt after
+  an ambiguous create; it does not prevent an explicit `drt retry` DLQ replay.
+  Set it to `true` only as an explicit duplicate-risk opt-in. Use the
+  per-destination table in
   `docs/guides/retry-safety.md` to classify the write as blind, keyed, or
   reconcilable.
 - **Re-running whole syncs that failed:** `drt retry` replays *records* from
