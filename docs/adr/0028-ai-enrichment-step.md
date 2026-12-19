@@ -463,7 +463,7 @@ listed as **unverified** must not be promoted by a fake-client test.
 
 ## THIRD AMENDMENT (2026-12-15) — Anthropic `mode: batch`
 
-- **Status:** Proposed amendment
+- **Status:** Accepted 2026-12-19 (owner approved the design; implementation is not started — see the PR breakdown in section 10)
 - **Decision owner/date:** The repository owner confirmed on 2026-12-15 that
   Anthropic Message Batches support is a MUST for issue #1406. This amendment
   decides the design and implementation boundary; it does not claim that the
