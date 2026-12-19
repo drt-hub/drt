@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -19,7 +20,7 @@ from functools import partial
 from itertools import chain, islice
 from pathlib import Path
 from queue import Empty, Queue
-from threading import Thread
+from threading import Lock, Thread
 from typing import Any, Literal
 
 from jsonschema import Draft202012Validator
@@ -33,6 +34,7 @@ from drt.ai import (
     get_ai_client,
     redact_prompt_preview,
 )
+from drt.ai.providers.claude_code import claude_code_runtime_fingerprint
 from drt.config.base import QueryTaggingConfig
 from drt.config.duration import parse_duration
 from drt.config.hooks import (
@@ -684,19 +686,85 @@ def _ai_identity_fields(config: Any, destination: Any) -> list[str] | None:
     return list(key) if key else None
 
 
+_AI_ENDPOINT_ENV_NAME_RE = re.compile(r"(?:ENDPOINT|URL|HOST|PROXY|NO_PROXY)", re.IGNORECASE)
+_AI_SECRET_ENV_NAME_RE = re.compile(r"(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH)", re.IGNORECASE)
+_AI_SECRET_ENDPOINT_VALUE_RE = re.compile(
+    r"(?:token|secret|password|api[_-]?key|authorization)\s*=", re.IGNORECASE
+)
+_AI_DEFAULT_ENDPOINT_ENV_NAMES = frozenset(
+    {"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"}
+)
+
+
+def _ai_forwarded_endpoint_environment(request: AiRequest) -> dict[str, Any]:
+    """Return safe endpoint passthrough names and values for cache identity.
+
+    ``env_passthrough`` contains names only so credentials never enter the
+    request or its fingerprint.  Endpoint values are the one intentional
+    exception needed for cache invalidation, but values that visibly contain
+    credentials are excluded rather than copied into the fingerprint.
+    """
+    configured = request.provider_options.get("env_passthrough", [])
+    if not isinstance(configured, list):
+        return {"names": [], "values": {}}
+
+    configured_names = {name for name in configured if isinstance(name, str)}
+    candidate_names = configured_names | {
+        name for name in _AI_DEFAULT_ENDPOINT_ENV_NAMES if name in os.environ
+    }
+    names: list[str] = []
+    for name in sorted(candidate_names):
+        if not _AI_ENDPOINT_ENV_NAME_RE.search(name) or _AI_SECRET_ENV_NAME_RE.search(name):
+            continue
+        value = os.environ.get(name)
+        if (
+            value is not None
+            and name not in configured_names
+            and name.casefold() in {"http_proxy", "https_proxy"}
+            and "@" in value
+        ):
+            # Claude Code omits credential-bearing proxy values unless the
+            # exact variable was explicitly opted into.
+            continue
+        names.append(name)
+    values: dict[str, str] = {}
+    for name in names:
+        value = os.environ.get(name)
+        if value is None or "@" in value or _AI_SECRET_ENDPOINT_VALUE_RE.search(value):
+            continue
+        values[name] = value
+    return {"names": names, "values": values}
+
+
 def _ai_request_fingerprint(config: Any, request: AiRequest) -> str:
     """Return a canonical fingerprint for all model-output-relevant inputs."""
+    claude_runtime = None
+    if request.provider == "claude_code":
+        binary = request.provider_options.get("binary")
+        env_passthrough = request.provider_options.get("env_passthrough", [])
+        if isinstance(binary, str) and isinstance(env_passthrough, list):
+            claude_runtime = claude_code_runtime_fingerprint(binary, env_passthrough)
     payload = {
         "provider": request.provider,
         "mode": config.mode,
         "model": request.model,
         "base_url": request.base_url,
         "api_key_env": request.api_key_env,
+        "allow_private_hosts": request.allow_private_hosts,
         "prompt": request.prompt,
         "output_schema": request.output_schema,
         "system_prompt": request.system_prompt,
         "max_output_tokens": request.max_output_tokens,
         "prompt_cache": request.prompt_cache,
+        # Keep provider-specific request configuration in the cache identity.
+        # Claude Code has no API-key default and carries its executable,
+        # isolation, budget, timeout, and passthrough settings here.
+        "provider_options": request.provider_options,
+        "claude_code_runtime": claude_runtime,
+        "forwarded_endpoint_environment": _ai_forwarded_endpoint_environment(request),
+        "acknowledge_experimental": (
+            config.acknowledge_experimental if config.provider == "claude_code" else None
+        ),
     }
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode()
     return hashlib.sha256(encoded).hexdigest()
@@ -756,14 +824,15 @@ def _ai_safe_optional_record(
     return None if record is None else _ai_safe_record(record, ai_enabled)
 
 
-def _ai_failure_message(config: Any, outcome: AiOutcome) -> str:
+def _ai_failure_message(config: Any, outcome: AiOutcome, *, row_ref: str | None = None) -> str:
     category = outcome.error_category or outcome.kind
     stop_reason = outcome.stop_reason or "none"
-    return (
+    message = (
         "AI enrichment failed: "
         f"provider={config.provider}, model={config.model}, category={category}, "
         f"stop_reason={stop_reason}, attempts={outcome.attempts}"
     )
+    return f"{message}, row_ref={row_ref}" if row_ref is not None else message
 
 
 def _generate_ai_with_policy(
@@ -907,6 +976,8 @@ def _execute_ai_batch(
         index, record, request = item
         if stop_event.is_set():
             return index, record, AiOutcome("delivery_unknown", error_category="cancelled")
+        with started_lock:
+            started_indices.add(index)
         try:
             outcome = _generate_ai_with_policy(
                 adapter, request, sync_options.retry, limiter, stop_event
@@ -914,8 +985,10 @@ def _execute_ai_batch(
         except BaseException:
             stop_event.set()
             raise
-        if stop_event.is_set():
-            return index, record, AiOutcome("delivery_unknown", error_category="cancelled")
+        # Once the provider call has launched, always return its outcome. A
+        # concurrent failure may set stop_event while this row is still in
+        # flight; converting that post-launch result to ``cancelled`` would
+        # drop an ambiguous delivery instead of writing its row-level DLQ.
         if (
             sync_options.on_error == "fail"
             and outcome.kind != "success"
@@ -925,6 +998,9 @@ def _execute_ai_batch(
         return index, record, outcome
 
     completed: list[tuple[int, dict[str, Any], AiOutcome]] = []
+    completed_indices: set[int] = set()
+    started_indices: set[int] = set()
+    started_lock = Lock()
     work_queue: Queue[tuple[int, dict[str, Any], AiRequest]] = Queue()
     result_queue: Queue[tuple[str, Any]] = Queue()
     for item in requests:
@@ -943,9 +1019,10 @@ def _execute_ai_batch(
             finally:
                 work_queue.task_done()
 
+    concurrency_limit = getattr(adapter, "max_concurrency", config.concurrency)
     workers = [
         Thread(target=worker, name=f"drt-ai-{index}", daemon=True)
-        for index in range(min(config.concurrency, len(requests)))
+        for index in range(min(config.concurrency, concurrency_limit, len(requests)))
     ]
     for worker_thread in workers:
         worker_thread.start()
@@ -962,6 +1039,7 @@ def _execute_ai_batch(
             for worker_thread in workers:
                 worker_thread.join(max(0.0, deadline - time.monotonic()))
             raise payload
+        completed_indices.add(payload[0])
         if payload[2].error_category == "cancelled":
             continue
         completed.append(payload)
@@ -972,9 +1050,10 @@ def _execute_ai_batch(
         ):
             stop_event.set()
             # A provider call already in progress cannot be force-cancelled.
-            # Give it a short opportunity to exit, but never let a row failure
-            # make the sync wait for the provider's full HTTP timeout. Results
-            # arriving after this point are deliberately ignored.
+            # Give in-flight calls a short opportunity to exit, but never let
+            # a row failure make the sync wait for the provider's full HTTP
+            # timeout. Their outcomes are drained below so post-launch
+            # delivery-unknown rows reach the DLQ.
             deadline = time.monotonic() + _AI_CANCELLATION_GRACE_SECONDS
             for worker_thread in workers:
                 worker_thread.join(max(0.0, deadline - time.monotonic()))
@@ -984,6 +1063,28 @@ def _execute_ai_batch(
     if not stopped_after_failure:
         for worker_thread in workers:
             worker_thread.join()
+    else:
+        for worker_thread in workers:
+            worker_thread.join(max(0.0, deadline - time.monotonic()))
+        while True:
+            try:
+                kind, payload = result_queue.get_nowait()
+            except Empty:
+                break
+            if kind == "result":
+                completed_indices.add(payload[0])
+                if payload[2].error_category != "cancelled":
+                    completed.append(payload)
+        record_by_index = {index: record for index, record, _ in requests}
+        for index in sorted(started_indices - completed_indices):
+            record = record_by_index[index]
+            completed.append(
+                (
+                    index,
+                    record,
+                    AiOutcome("delivery_unknown", error_category="delivery_unknown"),
+                )
+            )
 
     successes_by_index: dict[int, dict[str, Any]] = {
         index: record for index, record in cached_successes
@@ -1399,6 +1500,11 @@ def run_sync(
     tracer = get_tracer()
 
     observer.on_sync_started(sync.name, started_at)
+    # Provider startup warnings belong to the run boundary, not the row loop.
+    # Resolve the adapter once here so a windowed run also emits one warning.
+    run_ai_client = ai_client
+    if sync.sync.ai is not None and allow_ai_execution and not dry_run:
+        run_ai_client = ai_client or get_ai_client(sync.sync.ai)
     if backfill is not None:
         begin_backfill = getattr(observer, "begin_backfill", None)
         if callable(begin_backfill):
@@ -1440,12 +1546,20 @@ def run_sync(
             if run_id is not None:
                 run_span.set_attribute("run.id", run_id)
             try:
+                if sync.sync.ai is not None and allow_ai_execution and not dry_run:
+                    assert run_ai_client is not None
+                    ensure_available = getattr(run_ai_client, "ensure_available", None)
+                    if callable(ensure_available):
+                        ensure_available(sync.sync.ai)
+                    startup_warning = getattr(run_ai_client, "startup_warning", None)
+                    if isinstance(startup_warning, str):
+                        observer.on_warning(sync.name, startup_warning)
                 body: Callable[..., SyncResult] = (
                     partial(
                         _run_backfill_body,
                         backfill_start=backfill_start,
                         backfill_end=backfill_end,
-                        ai_client=ai_client,
+                        ai_client=run_ai_client,
                         ai_cache=ai_cache,
                         ai_preview=ai_preview,
                         allow_ai_execution=allow_ai_execution,
@@ -1479,7 +1593,7 @@ def run_sync(
                     audit_trail=audit_trail,
                     audit_fields=audit_fields,
                     exact=bool(exact),
-                    ai_client=ai_client,
+                    ai_client=run_ai_client,
                     ai_cache=ai_cache,
                     ai_preview=ai_preview,
                     allow_ai_execution=allow_ai_execution,
@@ -3222,13 +3336,12 @@ def _run_sync_body(
                     total_result.failed += len(ai_failures)
                     ai_dead_letters: list[DeadLetter] = []
                     for failed_index, failed_record, outcome in ai_failures:
-                        message = _ai_failure_message(ai_config, outcome)
+                        row_ref = _ai_row_ref(failed_record, ai_config.key)
+                        message = _ai_failure_message(ai_config, outcome, row_ref=row_ref)
                         total_result.row_errors.append(
                             RowError(
                                 batch_index=-1,
-                                record_preview=(
-                                    f"row_ref={_ai_row_ref(failed_record, ai_config.key)}"
-                                ),
+                                record_preview=f"row_ref={row_ref}",
                                 http_status=None,
                                 error_message=message,
                             )

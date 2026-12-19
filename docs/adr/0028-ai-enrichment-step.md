@@ -262,8 +262,9 @@ model ID and schema behavior it actually verifies.
   user installed and signed in to. drt never reads, stores, forwards, or asks
   for Claude credentials or session tokens, never offers a login flow, and
   passes no credential value in its config, arguments, logs, or outputs. The
-  child may use whatever authentication it is configured for: API key,
-  Bedrock/Vertex/Foundry environment, or the user's own Claude sign-in. The
+  child may use its local Claude sign-in, or variables explicitly named in
+  `env_passthrough`; credential-bearing parent environment variables are not
+  inherited. The
   [Anthropic legal/compliance page](https://code.claude.com/docs/en/legal-and-compliance)
   says “OAuth authentication is intended exclusively for purchasers of Claude
   Free, Pro, Max, Ultra, Team, and Enterprise subscription plans” and that
@@ -272,25 +273,37 @@ model ID and schema behavior it actually verifies.
   intermediate Claude.ai credentials or session tokens.”
 
   Shared or unattended automation must use `provider: anthropic` or an API-key
-  / cloud-provider setup. Advertised subscription limits assume ordinary,
-  individual use; drt makes no claim about what any plan permits and points
-  operators to Anthropic's applicable [Terms](https://www.anthropic.com/legal/consumer-terms)
-  and Usage Policy. A user's own sign-in to the unmodified binary remains the
-  user's responsibility and agreement with Anthropic.
+  / cloud-provider setup. OAuth is for ordinary individual use; Team and
+  Enterprise use is governed by Commercial Terms. Operators must confirm with
+  their organisation that CI use is covered. drt never reads, stores, or
+  modifies credentials. For CI, the operator may run `claude setup-token` and
+  explicitly list `CLAUDE_CODE_OAUTH_TOKEN`; drt forwards that existing value
+  without inspecting or storing it. `ANTHROPIC_API_KEY` and
+  `ANTHROPIC_AUTH_TOKEN` are never forwarded.
 
 - **Isolation and invocation:** Create an empty temporary working directory;
-  never run in the project or source checkout. Start one process per row, with
-  an implementation-wide concurrency bound of one, no batch mode, and no
-  prompt-caching control. drt enables no tools by default; do not pass
-  `--allowedTools`; use
-  `--permission-mode dontAsk` and `--permission-prompts none`. `--bare` cannot
-  be used with a subscription login, so the subscription path has a residual
-  risk from non-bare user-level hooks/MCP discovery. Mitigate with the empty
-  cwd and documented empty `--settings '{}'` and `--mcp-config '{}'` flags;
-  document that this does not make non-bare execution a security boundary.
-  The [headless docs](https://code.claude.com/docs/en/headless) say
-  “--bare will become the default for -p in a future release”; this future
-  change must be reviewed before relying on it.
+  never run in the project or source checkout. Do not set `CLAUDE_CONFIG_DIR`:
+  replacing it with an empty directory would discard the operator's
+  subscription login. Use `--setting-sources project` from the empty cwd so
+  project settings are the only selected source, and pass
+  `--strict-mcp-config`, `--disable-slash-commands`, `--tools ""`,
+  `--no-session-persistence`, `--max-turns 1`, and
+  `--permission-mode dontAsk`. The provider verifies every required flag in
+  `claude --help` before launch. `--bare` cannot be used with a subscription
+  login. Claude Code concurrency defaults to one and is capped at four; the
+  pre-send launch-failure path may retry, but a launched child reporting the
+  shared-login-refresh diagnostic is not auto-retried.
+
+- **Accepted limitations:** The `skip_unchanged` fingerprint includes forwarded
+  environment names and non-secret endpoint-like values, such as
+  `MY_CLAUDE_ENDPOINT` and proxy settings. Credentials, tokens,
+  credential-bearing endpoint values, and the Claude login account never enter
+  fingerprints. Changing the account, organisation, or forwarded token can
+  therefore reuse the prior account's cache until the sync's AI sidecar is
+  cleared with `drt state reset <sync>` or a fingerprinted field changes. The
+  concurrency limit is per drt process, so separate processes sharing one login
+  can still collide; such a refresh collision is a `login_refresh_conflict`
+  DLQ row and is never auto-retried. Schedule runs without overlap.
 
 - **Input/output and cost:** Invoke `claude -p` with
   `--output-format json --json-schema <schema>`, and accept only

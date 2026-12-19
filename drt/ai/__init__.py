@@ -14,6 +14,7 @@ from drt.ai.contract import (
     redact_prompt_preview,
 )
 from drt.ai.providers.anthropic import AnthropicAdapter
+from drt.ai.providers.claude_code import ClaudeCodeAdapter
 from drt.ai.providers.gemini import GeminiAdapter
 from drt.ai.providers.openai import OpenAIAdapter
 
@@ -26,6 +27,7 @@ __all__ = [
     "AiRequest",
     "AiUsage",
     "AnthropicAdapter",
+    "ClaudeCodeAdapter",
     "GeminiAdapter",
     "OpenAIAdapter",
     "FakeAiClient",

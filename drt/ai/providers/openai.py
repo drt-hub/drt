@@ -154,12 +154,15 @@ class OpenAIAdapter(AiClient):
 
     def render_request(self, config: AiConfig, prompt: str) -> AiRequest:
         self._validate_config(config)
+        if config.model is None or config.auth is None:  # validated above; narrow for mypy
+            raise ValueError("sync.ai.model and sync.ai.auth are required for OpenAI providers.")
+        auth = config.auth
         return AiRequest(
             model=config.model,
             prompt=prompt,
             output_schema=self.output_schema(config),
             max_output_tokens=config.max_output_tokens,
-            api_key_env=config.auth.api_key_env,
+            api_key_env=auth.api_key_env,
             base_url=self._base_url(config),
             provider=config.provider,
             allow_private_hosts=config.allow_private_hosts,
@@ -277,15 +280,23 @@ class OpenAIAdapter(AiClient):
     def ensure_available(self, config: AiConfig) -> None:
         """Validate capability, endpoint and just-in-time credential presence."""
         self._validate_config(config)
-        if not os.environ.get(config.auth.api_key_env):
+        if config.auth is None:  # validated above; narrow for mypy
+            raise ValueError("sync.ai.auth is required for OpenAI providers.")
+        auth = config.auth
+        if not os.environ.get(auth.api_key_env):
             raise RuntimeError(
                 f"AI provider '{config.provider}' could not find the API key in "
-                f"{config.auth.api_key_env}; set that environment variable."
+                f"{auth.api_key_env}; set that environment variable."
             )
 
     def _validate_config(self, config: AiConfig) -> None:
         if config.provider not in {"openai", "openai_compatible"}:
             raise ValueError(f"OpenAI adapter cannot serve provider {config.provider!r}.")
+        if config.model is None:
+            raise ValueError("sync.ai.model is required for OpenAI providers.")
+        auth = config.auth
+        if auth is None:
+            raise ValueError("sync.ai.auth is required for OpenAI providers.")
         if config.provider == "openai_compatible":
             if not config.base_url:
                 raise ValueError("sync.ai.base_url is required for provider openai_compatible.")
@@ -296,7 +307,7 @@ class OpenAIAdapter(AiClient):
                     "OpenAI-compatible endpoint strict structured-output capability is not "
                     "verified; set compatible_profile.strict_json_schema: true."
                 )
-            if config.auth.api_key_env == "OPENAI_API_KEY":
+            if auth.api_key_env == "OPENAI_API_KEY":
                 raise ValueError(
                     "OpenAI-compatible providers must use an explicit auth environment "
                     "variable other than OPENAI_API_KEY."

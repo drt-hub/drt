@@ -146,6 +146,11 @@ class AnthropicAdapter(AiClient):
     client: Any | None = None
 
     def render_request(self, config: AiConfig, prompt: str) -> AiRequest:
+        if config.model is None:
+            raise ValueError("sync.ai.model is required for provider 'anthropic'.")
+        auth = config.auth
+        if auth is None:
+            raise ValueError("sync.ai.auth is required for provider 'anthropic'.")
         system_prompt = (
             "Return exactly one JSON object that conforms to the configured output schema."
             if config.prompt_cache
@@ -158,7 +163,7 @@ class AnthropicAdapter(AiClient):
             system_prompt=system_prompt,
             max_output_tokens=config.max_output_tokens,
             prompt_cache=config.prompt_cache,
-            api_key_env=config.auth.api_key_env,
+            api_key_env=auth.api_key_env,
             provider=config.provider,
         )
 
@@ -168,14 +173,17 @@ class AnthropicAdapter(AiClient):
     def _client_for(self, config: AiConfig) -> Any:
         if self.client is not None:
             return self.client
-        key = os.environ.get(config.auth.api_key_env)
+        auth = config.auth
+        if auth is None:
+            raise ValueError("sync.ai.auth is required for provider 'anthropic'.")
+        key = os.environ.get(auth.api_key_env)
         if not key:
             raise RuntimeError(
                 f"AI provider 'anthropic' could not find the API key in "
-                f"{config.auth.api_key_env}; set that environment variable."
+                f"{auth.api_key_env}; set that environment variable."
             )
         sdk = _load_sdk()
-        return _build_sdk_client(sdk, key, config.auth.api_key_env)
+        return _build_sdk_client(sdk, key, auth.api_key_env)
 
     @staticmethod
     def _request_kwargs(request: AiRequest) -> dict[str, Any]:
