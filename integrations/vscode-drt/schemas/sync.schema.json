@@ -29,6 +29,7 @@
         "api_key_env": {
           "default": "ANTHROPIC_API_KEY",
           "minLength": 1,
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
           "title": "Api Key Env",
           "type": "string"
         }
@@ -56,6 +57,19 @@
       "title": "AiBatchConfig",
       "type": "object"
     },
+    "AiCompatibleProfileConfig": {
+      "additionalProperties": false,
+      "description": "Verified capabilities for one OpenAI-compatible endpoint.",
+      "properties": {
+        "strict_json_schema": {
+          "default": false,
+          "title": "Strict Json Schema",
+          "type": "boolean"
+        }
+      },
+      "title": "AiCompatibleProfileConfig",
+      "type": "object"
+    },
     "AiConfig": {
       "additionalProperties": false,
       "description": "The provider-neutral, phase-one ``sync.ai`` configuration boundary.",
@@ -64,7 +78,9 @@
           "default": "anthropic",
           "enum": [
             "anthropic",
-            "gemini"
+            "gemini",
+            "openai",
+            "openai_compatible"
           ],
           "title": "Provider",
           "type": "string"
@@ -82,6 +98,34 @@
           "minLength": 1,
           "title": "Model",
           "type": "string"
+        },
+        "base_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Base Url"
+        },
+        "allow_private_hosts": {
+          "default": false,
+          "title": "Allow Private Hosts",
+          "type": "boolean"
+        },
+        "compatible_profile": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiCompatibleProfileConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "prompt": {
           "minLength": 1,
@@ -1026,6 +1070,7 @@
           "default": "fail",
           "enum": [
             "fail",
+            "ignore",
             "append_new_columns"
           ],
           "title": "On Schema Change",

@@ -124,8 +124,11 @@ records what it receives) can't dedupe a replay — there, treat a re-send as
   Discord, Teams, HubSpot, Notion, Intercom, Linear, Jira, the SQL
   destinations, …). A whole-batch failure with no per-record attribution
   (e.g. a connection drop) is a re-run-the-sync situation, not a DLQ one.
-- **Staged destinations and lookup-filtered rows are not captured** in this
-  version — their original records aren't available at the point of failure.
+- Staged destinations that report per-row delivery-unknown outcomes (including
+  Salesforce Bulk and staged-upload poll timeouts) are captured in the DLQ;
+  their source watermark may advance because replay is an explicit operator
+  action. Whole-batch failures without per-record attribution still require a
+  re-run of the sync rather than a DLQ replay.
 - **`max_records` is a FIFO cap.** Past the cap, the oldest entries are
   dropped so the newest failures are always retained.
 

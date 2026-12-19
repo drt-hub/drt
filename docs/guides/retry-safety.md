@@ -91,13 +91,13 @@ duplicate the object or message; the planned ADR step is noted.
 | `postgres` | Warehouse write | Nothing: as for `bigquery` | Documented only |
 | `rest_api` | Generic HTTP write | Blind, or keyed with a configured native key (see above) | Classified |
 | `s3` | Object upload | Nothing: no drt retry; the SDK's own retries are not verified here | Documented only (ADR 0023 item 4) |
-| `salesforce_bulk` | Bulk job create / upload | Only the job-status **poll** (a read) is retried; job creation and upload are not | Documented (ADR 0023 item 4) |
+| `salesforce_bulk` | Bulk job create / upload | Only the job-status **poll** (a read) is retried; job creation and upload are not. If the accepted ingest job cannot be observed to completion, every submitted row is delivery unknown, goes to the DLQ, and the source watermark advances past it. A later replay requires explicit operator action via `drt retry`. | Classified (ADR 0023 item 4; #1451) |
 | `sendgrid` | Email send | Blind (see above) | Classified |
 | `slack` | Webhook message | Blind (see above) | Classified |
 | `snowflake` | Warehouse write | Nothing: as for `bigquery` | Documented only |
 | `sqlserver` | Warehouse write | Nothing: as for `bigquery` | Documented only |
 | `sqs` | Queue message | Only transiently failed batch entries are resent; FIFO/standard identity is not yet verified here | Not yet classified (ADR 0023 item 3) |
-| `staged_upload` | Stage + trigger + poll | Only the optional status **poll** (a read) is retried; staging and trigger are not | Documented (ADR 0023 item 4) |
+| `staged_upload` | Stage + trigger + poll | Only the optional status **poll** (a read) is retried; staging and trigger are not. A poll timeout makes every staged row delivery unknown, sends those rows to the DLQ, and advances the source watermark past them. A later replay requires explicit operator action via `drt retry`. | Classified (ADR 0023 item 4; #1451) |
 | `teams` | Webhook message | Blind (see above) | Classified |
 | `twilio` | SMS / message | Blind (see above) | Classified |
 | `zendesk` | User / organization create-or-update (not tickets) | Users are keyed only by a non-blank string `email` or `external_id` (not `id`); organizations by a positive numeric `id` or non-blank string `external_id` (not `name`). Invalid types and missing keys are blind; one blind user row makes its 100-row batch blind. An accepted user POST is polled by job ID with idempotent GETs and succeeds only when every result is proven successful; because Zendesk documents no row mapping, any failed/unverifiable result fails the whole chunk. Poll timeout/transport exhaustion is delivery unknown and never re-posts the accepted chunk. | Classified |
@@ -122,7 +122,10 @@ keyed-write retries.
 Assume the first request may have succeeded. Inspect the destination using safe
 business context, timestamps, recipients, or the configured natural key. Remove
 or merge duplicates if necessary, then decide whether to replay the DLQ row. Do
-not automatically call `drt retry` merely because drt did not receive success.
+not automatically call `drt retry` merely because drt did not receive success. For
+Salesforce Bulk and staged-upload poll timeouts, the per-row delivery-unknown DLQ
+entries are retained while a normal incremental run advances past them; replay is
+an explicit operator action and may duplicate the accepted remote job.
 
 The optional warehouse idempotency ledger is useful across later runs and DLQ
 replays, but it cannot settle this immediate ambiguity: drt marks the ledger only

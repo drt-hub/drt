@@ -19,6 +19,7 @@ from drt.ai.contract import (
 )
 from drt.ai.providers.anthropic import AnthropicAdapter
 from drt.ai.providers.gemini import GeminiAdapter
+from drt.ai.providers.openai import OpenAIAdapter
 
 __all__ = [
     "AiBatchHandle",
@@ -34,6 +35,7 @@ __all__ = [
     "BatchCapableAiClient",
     "AnthropicAdapter",
     "GeminiAdapter",
+    "OpenAIAdapter",
     "FakeAiClient",
     "ensure_ai_execution_allowed",
     "get_ai_client",

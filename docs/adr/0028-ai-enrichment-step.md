@@ -371,10 +371,14 @@ vendor SDK would retry more broadly.
 ### 2. OpenAI-compatible endpoints (`provider: openai_compatible`)
 
 - **Endpoint/auth:** require `base_url` and `model`; require `https` except
-  an explicitly local `localhost` endpoint. Reject URL userinfo, query/fragment
-  credentials, and redirects that change origin; apply an allowlist or block
-  private/link-local/cloud-metadata targets to limit SSRF. Use `auth.api_key_env`
-  (default `OPENAI_API_KEY`) even when a local server accepts a dummy key.
+  an explicitly local `localhost` endpoint. Validation checks the literal host
+  only: reject literal private/link-local addresses and named cloud-metadata
+  targets, but do not resolve hostnames. The API key is sent to whatever
+  endpoint the operator configures; a hostname that resolves to a private range
+  is the operator's responsibility, and DNS-time checks would be inherently
+  racy. Reject URL userinfo, query/fragment credentials, and redirects that
+  change origin. Use `auth.api_key_env` (default `OPENAI_API_KEY`) even when a
+  local server accepts a dummy key.
 - **No false portability:** share the OpenAI adapter only for an endpoint
   profile verified to honor `response_format.type=json_schema` with strict
   semantics. vLLM says its `guided_json` output follows a JSON schema, while
