@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
 import threading
 import time
@@ -684,6 +685,56 @@ def _ai_identity_fields(config: Any, destination: Any) -> list[str] | None:
     return list(key) if key else None
 
 
+_AI_ENDPOINT_ENV_NAME_RE = re.compile(r"(?:ENDPOINT|URL|HOST|PROXY|NO_PROXY)", re.IGNORECASE)
+_AI_SECRET_ENV_NAME_RE = re.compile(r"(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH)", re.IGNORECASE)
+_AI_SECRET_ENDPOINT_VALUE_RE = re.compile(
+    r"(?:token|secret|password|api[_-]?key|authorization)\s*=", re.IGNORECASE
+)
+_AI_DEFAULT_ENDPOINT_ENV_NAMES = frozenset(
+    {"HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"}
+)
+
+
+def _ai_forwarded_endpoint_environment(request: AiRequest) -> dict[str, Any]:
+    """Return safe endpoint passthrough names and values for cache identity.
+
+    ``env_passthrough`` contains names only so credentials never enter the
+    request or its fingerprint.  Endpoint values are the one intentional
+    exception needed for cache invalidation, but values that visibly contain
+    credentials are excluded rather than copied into the fingerprint.
+    """
+    configured = request.provider_options.get("env_passthrough", [])
+    if not isinstance(configured, list):
+        return {"names": [], "values": {}}
+
+    configured_names = {name for name in configured if isinstance(name, str)}
+    candidate_names = configured_names | {
+        name for name in _AI_DEFAULT_ENDPOINT_ENV_NAMES if name in os.environ
+    }
+    names: list[str] = []
+    for name in sorted(candidate_names):
+        if not _AI_ENDPOINT_ENV_NAME_RE.search(name) or _AI_SECRET_ENV_NAME_RE.search(name):
+            continue
+        value = os.environ.get(name)
+        if (
+            value is not None
+            and name not in configured_names
+            and name.casefold() in {"http_proxy", "https_proxy"}
+            and "@" in value
+        ):
+            # Claude Code omits credential-bearing proxy values unless the
+            # exact variable was explicitly opted into.
+            continue
+        names.append(name)
+    values: dict[str, str] = {}
+    for name in names:
+        value = os.environ.get(name)
+        if value is None or "@" in value or _AI_SECRET_ENDPOINT_VALUE_RE.search(value):
+            continue
+        values[name] = value
+    return {"names": names, "values": values}
+
+
 def _ai_request_fingerprint(config: Any, request: AiRequest) -> str:
     """Return a canonical fingerprint for all model-output-relevant inputs."""
     payload = {
@@ -702,6 +753,7 @@ def _ai_request_fingerprint(config: Any, request: AiRequest) -> str:
         # Claude Code has no API-key default and carries its executable,
         # isolation, budget, timeout, and passthrough settings here.
         "provider_options": request.provider_options,
+        "forwarded_endpoint_environment": _ai_forwarded_endpoint_environment(request),
         "acknowledge_experimental": (
             config.acknowledge_experimental if config.provider == "claude_code" else None
         ),

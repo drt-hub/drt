@@ -294,10 +294,11 @@ model ID and schema behavior it actually verifies.
   pre-send launch-failure path may retry, but a launched child reporting the
   shared-login-refresh diagnostic is not auto-retried.
 
-- **Accepted limitations:** The `skip_unchanged` fingerprint excludes
-  forwarded environment values, credentials, and the Claude login account;
-  secrets must never enter fingerprints, and Claude Code has no endpoint setting
-  to fingerprint. Changing the account, organisation, or forwarded token can
+- **Accepted limitations:** The `skip_unchanged` fingerprint includes forwarded
+  environment names and non-secret endpoint-like values, such as
+  `MY_CLAUDE_ENDPOINT` and proxy settings. Credentials, tokens,
+  credential-bearing endpoint values, and the Claude login account never enter
+  fingerprints. Changing the account, organisation, or forwarded token can
   therefore reuse the prior account's cache until the sync's AI sidecar is
   cleared with `drt state reset <sync>` or a fingerprinted field changes. The
   concurrency limit is per drt process, so separate processes sharing one login

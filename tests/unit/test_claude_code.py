@@ -362,6 +362,17 @@ def test_claude_code_uses_required_flags_when_optional_flags_are_absent(
     assert "--model" not in record["argv"]
 
 
+def test_claude_code_rejects_configured_model_when_model_flag_is_absent(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, record_path = _binary(tmp_path, monkeypatch, "minimal_help")
+
+    with pytest.raises(RuntimeError, match="does not support --model"):
+        ClaudeCodeAdapter().generate(_request(binary, model="claude-sonnet"))
+
+    assert not record_path.exists()
+
+
 @pytest.mark.parametrize(
     ("mode", "kind", "category"),
     [
@@ -414,12 +425,13 @@ def test_claude_code_post_launch_5xx_is_not_retried(
     assert record_path.with_suffix(".calls").read_text(encoding="utf-8") == "1"
 
 
-def test_claude_code_unknown_option_is_fatal_pre_send_configuration_error(
+def test_claude_code_post_launch_unknown_option_is_delivery_unknown(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     binary, _ = _binary(tmp_path, monkeypatch, "unknown_option")
-    with pytest.raises(AiProviderError, match="binary too old: upgrade"):
-        ClaudeCodeAdapter().generate(_request(binary))
+    outcome = ClaudeCodeAdapter().generate(_request(binary))
+
+    assert outcome == AiOutcome("delivery_unknown", error_category="process_exit")
 
 
 def test_claude_code_binary_without_session_flag_is_rejected_before_request(
@@ -1116,9 +1128,76 @@ def test_claude_code_cache_fingerprint_excludes_forwarded_env_values(
     assert first == second
 
 
+def test_claude_code_cache_fingerprint_binds_forwarded_endpoint_values_but_not_secrets(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.engine.sync import _ai_request_fingerprint
+
+    binary, _ = _binary(tmp_path, monkeypatch)
+    config = _config(
+        binary,
+        env_passthrough=["MY_CLAUDE_ENDPOINT", "CLAUDE_CODE_OAUTH_TOKEN"],
+    )
+    adapter = ClaudeCodeAdapter()
+
+    monkeypatch.setenv("MY_CLAUDE_ENDPOINT", "https://claude-a.example/v1")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "first-secret")
+    first = _ai_request_fingerprint(config, adapter.render_request(config, "masked input"))
+    monkeypatch.setenv("MY_CLAUDE_ENDPOINT", "https://claude-b.example/v1")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "second-secret")
+    second = _ai_request_fingerprint(config, adapter.render_request(config, "masked input"))
+
+    assert first != second
+
+    monkeypatch.setenv("MY_CLAUDE_ENDPOINT", "https://claude-b.example/v1")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "third-secret")
+    third = _ai_request_fingerprint(config, adapter.render_request(config, "masked input"))
+    assert second == third
+
+
+def test_claude_code_cache_fingerprint_excludes_credential_bearing_endpoint_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.engine.sync import _ai_request_fingerprint
+
+    binary, _ = _binary(tmp_path, monkeypatch)
+    config = _config(binary, env_passthrough=["MY_CLAUDE_ENDPOINT"])
+    adapter = ClaudeCodeAdapter()
+
+    monkeypatch.setenv("MY_CLAUDE_ENDPOINT", "https://user:first-secret@claude.example/v1")
+    first = _ai_request_fingerprint(config, adapter.render_request(config, "masked input"))
+    monkeypatch.setenv("MY_CLAUDE_ENDPOINT", "https://user:second-secret@claude.example/v1")
+    second = _ai_request_fingerprint(config, adapter.render_request(config, "masked input"))
+
+    assert first == second
+
+
+def test_claude_code_cache_fingerprint_binds_default_forwarded_proxy_values(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.engine.sync import _ai_request_fingerprint
+
+    binary, _ = _binary(tmp_path, monkeypatch)
+    config = _config(binary)
+    adapter = ClaudeCodeAdapter()
+    for name in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "no_proxy"):
+        monkeypatch.delenv(name, raising=False)
+
+    monkeypatch.setenv("HTTPS_PROXY", "https://proxy-a.example:8443")
+    first = _ai_request_fingerprint(config, adapter.render_request(config, "masked input"))
+    monkeypatch.setenv("HTTPS_PROXY", "https://proxy-b.example:8443")
+    second = _ai_request_fingerprint(config, adapter.render_request(config, "masked input"))
+
+    assert first != second
+
+
 @pytest.mark.parametrize(
     ("mode", "category"),
-    [("partial_nonzero", "process_exit"), ("login_refreshing", "login_refresh_conflict")],
+    [
+        ("partial_nonzero", "process_exit"),
+        ("unknown_option", "process_exit"),
+        ("login_refreshing", "login_refresh_conflict"),
+    ],
 )
 def test_claude_code_post_launch_failure_is_a_dlq_row(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, category: str

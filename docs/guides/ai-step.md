@@ -354,12 +354,13 @@ such as `7d` or `1 hour`. Entries are written only after validated model output
 and destination acceptance; a complete failure-free run prunes identities no
 longer present in the source. The sidecar is cleared by `drt state reset`.
 
-The Claude Code fingerprint deliberately excludes forwarded environment values,
-credentials, and the Claude login account. Secrets must never enter a
-fingerprint, and this provider has no endpoint setting to fingerprint. Therefore,
-switching the Claude account or organisation, or changing a forwarded token, can
-still reuse cached output produced under the previous account. To force fresh
-calls, clear that sync's AI sidecar with `drt state reset <sync>` (local state is
+The Claude Code fingerprint includes forwarded environment names and the values
+of non-secret endpoint-like variables such as `MY_CLAUDE_ENDPOINT` and proxy
+settings. Credentials, tokens, credential-bearing endpoint values, and the
+Claude login account are excluded. Therefore, switching the Claude account or
+organisation, or changing a forwarded token, can still reuse cached output
+produced under the previous account. To force fresh calls, clear that sync's AI
+sidecar with `drt state reset <sync>` (local state is
 `.drt/state/ai/<sync>.json`), or change a fingerprinted field such as the prompt
 or model.
 

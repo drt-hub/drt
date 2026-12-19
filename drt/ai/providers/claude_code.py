@@ -358,6 +358,7 @@ class ClaudeCodeAdapter(AiClient):
         if config.binary is None:  # pragma: no cover - config validation owns this invariant
             raise RuntimeError("sync.ai.binary is required for provider 'claude_code'.")
         self._ensure_binary_version(config.binary, config.env_passthrough)
+        self._require_model_support(config.model, config.binary)
 
     def _ensure_binary_version(self, binary: str, extra_names: list[str] | None = None) -> None:
         with self._version_lock:
@@ -453,6 +454,13 @@ class ClaudeCodeAdapter(AiClient):
     def startup_warning(self) -> str:
         return CLAUDE_CODE_STARTUP_WARNING
 
+    def _require_model_support(self, model: str | None, binary: str) -> None:
+        if model and "--model" not in self._supported_flags.get(binary, frozenset()):
+            raise RuntimeError(
+                "sync.ai.model is configured, but the installed Claude Code binary does not "
+                "support --model; refusing to run with a different model."
+            )
+
     @staticmethod
     def _argv(request: AiRequest, supported_flags: frozenset[str] | None = None) -> list[str]:
         options = request.provider_options
@@ -494,7 +502,12 @@ class ClaudeCodeAdapter(AiClient):
             "--json-schema",
             _schema_text(request.output_schema),
         ]
-        if request.model and "--model" in supported:
+        if request.model:
+            if "--model" not in supported:
+                raise RuntimeError(
+                    "sync.ai.model is configured, but the installed Claude Code binary does "
+                    "not support --model; refusing to run with a different model."
+                )
             argv.extend(("--model", request.model))
         for option, flag in (("effort", "--effort"), ("max_budget_usd", "--max-budget-usd")):
             value = options.get(option)
@@ -525,6 +538,7 @@ class ClaudeCodeAdapter(AiClient):
             binary,
             request.provider_options.get("env_passthrough", []),
         )
+        self._require_model_support(request.model, binary)
         argv = self._argv(request, self._supported_flags.get(binary))
 
         process: subprocess.Popen[bytes] | None = None
@@ -589,12 +603,6 @@ class ClaudeCodeAdapter(AiClient):
                 # that the request was never sent. Keep it as a row-level DLQ
                 # outcome rather than replaying an ambiguous invocation.
                 return AiOutcome("delivery_unknown", error_category="login_refresh_conflict")
-            if process.returncode == 2 or _unknown_option(child_output.stderr):
-                raise AiProviderError(
-                    "claude binary too old: upgrade; it rejected the required isolation flags.",
-                    request_sent=False,
-                    status_code=400,
-                )
             # Once Popen succeeded, communicate may have sent input even when
             # the child exits non-zero.  This is therefore never replayed.
             return AiOutcome("delivery_unknown", error_category="process_exit")
