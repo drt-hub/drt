@@ -1,8 +1,11 @@
 # AI enrichment step (`sync.ai`)
 
-Status: **executes for `drt run`**. A realtime run renders the post-mask
+Status: **realtime executes for `drt run`; batch configuration is accepted but
+batch execution is not implemented yet**. A realtime run renders the post-mask
 prompt, calls the configured Anthropic or Google Gemini model per row, and merges the structured
-result under `row.ai`. `drt plan`/`drt apply`, MCP execution, `drt serve`,
+result under `row.ai`. `mode: batch` is currently a fail-closed seam for the
+future Anthropic Message Batches implementation: `drt run` rejects it before
+source extraction or any provider call. `drt plan`/`drt apply`, MCP execution, `drt serve`,
 `drt retry`, `drt test`/`drt build`, and library/orchestrator execution remain
 fail-closed; they never call the model. `skip_unchanged` requires `sync.ai.key`
 or the destination's `upsert_key`; drt never hashes the whole row.
@@ -31,10 +34,20 @@ sync:
     prompt_cache: false       # cache only drt's stable system prefix
     concurrency: 4            # bounded per-sync worker count (1–32)
     max_output_tokens: 1024
+    # Anthropic Message Batches configuration seam (accepted, not executable yet)
+    # mode: batch
+    # batch:
+    #   max_requests: 10000
+    #   poll_interval: 60s
 ```
 
 The block is strict: unknown fields, unsupported providers/modes, malformed
 Jinja, and invalid JSON Schema are rejected by `drt validate`. The reserved
+`mode: batch` is accepted only with `provider: anthropic`; its bounded
+`batch.max_requests` and positive `batch.poll_interval` settings are validated,
+but execution is not implemented yet. Batch mode also requires an atomic AI
+sidecar-capable state backend (local, GCS, or S3), rejects replace/mirror and
+append-only destinations, and is never allowed with `drt apply --exact`.
 top-level `ai` row namespace cannot be used by declared columns, mappings, or
 keys. `skip_unchanged: true` requires `sync.ai.key` or a destination
 `upsert_key`; its durable sidecar is described below.

@@ -7,8 +7,9 @@ without installing the optional ``ai`` extra.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
 from dataclasses import dataclass, field
-from typing import Any, Literal, Protocol
+from typing import Any, Literal, Protocol, runtime_checkable
 
 from drt._redaction import redact_error_text
 from drt.config.ai import AiConfig
@@ -63,6 +64,29 @@ class AiOutcome:
     attempts: int = 1
 
 
+@dataclass(frozen=True)
+class AiBatchHandle:
+    """Provider-neutral handle returned after a batch is accepted."""
+
+    batch_id: str
+
+
+@dataclass(frozen=True)
+class AiBatchStatus:
+    """Provider-neutral status observed while polling a batch."""
+
+    batch_id: str
+    status: str
+
+
+@dataclass(frozen=True)
+class AiBatchResult:
+    """One terminal result associated with its opaque custom ID."""
+
+    custom_id: str
+    outcome: AiOutcome
+
+
 class AiClient(Protocol):
     """Provider-neutral adapter surface consumed by the engine."""
 
@@ -77,6 +101,23 @@ class AiClient(Protocol):
     def report_usage(self, usage: AiUsage) -> None: ...
 
     def generate(self, request: AiRequest) -> AiOutcome: ...
+
+
+@runtime_checkable
+class BatchCapableAiClient(AiClient, Protocol):
+    """Optional capability for asynchronous provider batch execution.
+
+    This is deliberately additive: the frozen ``AiClient`` surface and the
+    frozen source/destination/state protocols do not change. PR 1 defines the
+    seam only; the engine must still fail closed until a later PR implements
+    the submission, polling, and result-application lifecycle.
+    """
+
+    def submit_batch(self, requests: list[tuple[str, AiRequest]]) -> AiBatchHandle: ...
+
+    def retrieve_batch_status(self, batch_id: str) -> AiBatchStatus: ...
+
+    def stream_batch_results(self, batch_id: str) -> Iterator[AiBatchResult]: ...
 
 
 @dataclass

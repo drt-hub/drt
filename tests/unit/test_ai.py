@@ -19,11 +19,15 @@ import httpx
 import pytest
 
 from drt.ai import (
+    AiBatchHandle,
+    AiBatchResult,
+    AiBatchStatus,
     AiOutcome,
     AiProviderError,
     AiRequest,
     AiUsage,
     AnthropicAdapter,
+    BatchCapableAiClient,
     FakeAiClient,
     ensure_ai_execution_allowed,
     get_ai_client,
@@ -31,6 +35,7 @@ from drt.ai import (
 )
 from drt.cli.output import print_dry_run_summary
 from drt.config.credentials import BigQueryProfile
+from drt.config.duration import parse_duration
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
 from drt.destinations.base import SyncResult
 from drt.engine.sync import run_sync
@@ -167,6 +172,19 @@ class _SequenceAiClient(FakeAiClient):
         return next(self._outcomes)
 
 
+class _BatchCapableFakeAiClient(FakeAiClient):
+    def submit_batch(self, requests: list[tuple[str, AiRequest]]) -> AiBatchHandle:
+        del requests
+        return AiBatchHandle("batch-1")
+
+    def retrieve_batch_status(self, batch_id: str) -> AiBatchStatus:
+        return AiBatchStatus(batch_id, "ended")
+
+    def stream_batch_results(self, batch_id: str) -> Iterator[AiBatchResult]:
+        del batch_id
+        return iter(())
+
+
 def _sync(**ai: Any) -> SyncConfig:
     batch_size = ai.pop("batch_size", 10)
     return SyncConfig.model_validate(
@@ -214,6 +232,41 @@ def test_ai_config_is_strict_and_validates_schema() -> None:
 def test_ai_config_validates_cache_ttl() -> None:
     with pytest.raises(ValueError, match="sync.ai.cache_ttl"):
         _sync(**_ai(cache_ttl="not-a-duration"))
+
+
+def test_ai_batch_config_accepts_bounded_settings_and_duration() -> None:
+    sync = _sync(
+        **_ai(
+            mode="batch",
+            batch={"max_requests": 10_000, "poll_interval": "1 minute"},
+        )
+    )
+    config = sync.sync.ai
+    assert config is not None
+    assert config.batch is not None
+    assert config.batch.max_requests == 10_000
+    assert parse_duration(config.batch.poll_interval) == timedelta(minutes=1)
+    default_config = _sync(**_ai(mode="batch")).sync.ai
+    assert default_config is not None and default_config.batch is not None
+    assert default_config.batch.max_requests == 1000
+    assert default_config.batch.poll_interval == "60s"
+
+    with pytest.raises(ValueError, match="max_requests"):
+        _sync(**_ai(mode="batch", batch={"max_requests": 100_001}))
+    with pytest.raises(ValueError, match="poll_interval"):
+        _sync(**_ai(mode="batch", batch={"poll_interval": "0s"}))
+
+
+def test_ai_batch_config_is_anthropic_only_and_batch_fields_are_scoped() -> None:
+    with pytest.raises(ValueError, match="batch.*provider: anthropic"):
+        _sync(**_ai(provider="gemini", mode="batch"))
+    with pytest.raises(ValueError, match="valid only.*mode.*batch"):
+        _sync(**_ai(batch={"max_requests": 10}))
+
+
+def test_batch_capability_is_additive_to_the_ai_client_protocol() -> None:
+    assert isinstance(_BatchCapableFakeAiClient(), BatchCapableAiClient)
+    assert not isinstance(FakeAiClient(), BatchCapableAiClient)
 
 
 def test_ai_config_requires_identity_for_skip_unchanged() -> None:
@@ -1956,6 +2009,90 @@ def test_ai_rejects_incremental_append_only_destination() -> None:
                     "ai": _ai(),
                 },
             }
+        )
+
+
+def test_ai_batch_rejects_append_only_destination() -> None:
+    with pytest.raises(ValueError, match=r"mode: batch.*destination\.mode: insert"):
+        SyncConfig.model_validate(
+            {
+                "name": "enrich",
+                "model": "SELECT 1",
+                "destination": {
+                    "type": "bigquery",
+                    "project": "p",
+                    "dataset": "d",
+                    "table": "target",
+                    "mode": "insert",
+                },
+                "sync": {"ai": _ai(mode="batch")},
+            }
+        )
+
+
+def test_ai_batch_fails_closed_before_extraction_or_provider_call(tmp_path: Path) -> None:
+    source = _Source([{"id": 1}])
+    client = FakeAiClient()
+    with pytest.raises(ValueError, match="batch execution not implemented yet"):
+        run_sync(
+            _sync(**_ai(mode="batch")),
+            source,
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            False,
+            ai_client=client,
+            allow_ai_execution=True,
+        )
+    assert source.extract_calls == 0
+    assert client.generated == 0
+
+
+def test_ai_batch_capability_still_fails_closed_before_provider_call(tmp_path: Path) -> None:
+    from drt.state.ai import LocalAiCacheStore
+
+    with pytest.raises(ValueError, match="batch execution not implemented yet"):
+        run_sync(
+            _sync(**_ai(mode="batch")),
+            _Source([{"id": 1}]),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            False,
+            ai_cache=LocalAiCacheStore(tmp_path),
+            ai_client=_BatchCapableFakeAiClient(),
+            allow_ai_execution=True,
+        )
+
+
+def test_ai_batch_rejects_state_without_atomic_sidecar_before_provider_call(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ValueError, match="atomic AI sidecar"):
+        run_sync(
+            _sync(**_ai(mode="batch")),
+            _Source([{"id": 1}]),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            False,
+            state_manager=object(),
+            ai_client=_BatchCapableFakeAiClient(),
+            allow_ai_execution=True,
+        )
+
+
+def test_ai_batch_rejects_exact_replay_before_setup(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="batch cannot be used with apply --exact"):
+        run_sync(
+            _sync(**_ai(mode="batch")),
+            _Source([{"id": 1}]),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            False,
+            exact=True,
+            allow_ai_execution=True,
         )
 
 

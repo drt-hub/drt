@@ -337,9 +337,9 @@ sync:                       # optional: all fields have defaults
     email: hash             # "hash" (SHA-256 hex) | "redact" ("[REDACTED]"); keys reference the DESTINATION-facing name (post field_mappings)
     name: { strategy: truncate, length: 2 }  # object form for parameterised strategies (truncate keeps the first N chars)
     # runs as the last SOURCE-DATA transform (after computed_fields and field_mappings); nulls pass through; works on every destination; source SQL untouched
-  ai:                       # optional (#1406, ADR 0028): realtime execution for `drt run`; other entry points fail closed
-    provider: anthropic     # `anthropic` or `gemini`
-    mode: realtime           # only supported mode in phase 1
+  ai:                       # optional (#1406, ADR 0028): realtime execution for `drt run`; batch config is accepted but not executable yet
+    provider: anthropic     # `anthropic` or `gemini`; `batch` requires `anthropic`
+    mode: realtime           # `realtime` or `batch` (batch is a fail-closed PR 1 seam)
     model: claude-sonnet-5-5  # required; no permanent default
     prompt: "Classify: {{ row | tojson_safe }}"  # required sandboxed Jinja template
     output_schema: {type: object, properties: {segment: {type: string}}, required: [segment]}
@@ -348,6 +348,9 @@ sync:                       # optional: all fields have defaults
     skip_unchanged: false   # true requires ai.key or destination.upsert_key
     key: customer_id        # optional stable row identity
     cache_ttl: 7d            # optional sidecar expiry; default: no expiry
+    batch:                    # only with mode: batch; execution is not implemented yet
+      max_requests: 10000     # positive, <= 100000; operator bound
+      poll_interval: 60s      # positive duration; status-poll interval
     auth: {api_key_env: ANTHROPIC_API_KEY} # Gemini defaults to GEMINI_API_KEY
     # unknown fields are rejected; prompt sees the post-mask row only
     # skip_unchanged caches validated row.ai output in the atomic state sidecar

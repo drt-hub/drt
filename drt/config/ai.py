@@ -58,13 +58,31 @@ class AiAuthConfig(BaseModel):
     api_key_env: str = Field(default="ANTHROPIC_API_KEY", min_length=1)
 
 
+class AiBatchConfig(BaseModel):
+    """Bounded operator controls for Anthropic Message Batches."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Anthropic's hard limit is 100,000 requests. This is only drt's
+    # per-batch operator bound; a later engine slice also enforces the
+    # provider's serialized-byte limit.
+    max_requests: int = Field(default=1000, gt=0, le=100_000)
+    poll_interval: str = "60s"
+
+    @field_validator("poll_interval")
+    @classmethod
+    def _validate_poll_interval(cls, value: str) -> str:
+        parse_duration(value, field_name="sync.ai.batch.poll_interval")
+        return value
+
+
 class AiConfig(BaseModel):
     """The provider-neutral, phase-one ``sync.ai`` configuration boundary."""
 
     model_config = ConfigDict(extra="forbid")
 
     provider: Literal["anthropic", "gemini"] = "anthropic"
-    mode: Literal["realtime"] = "realtime"
+    mode: Literal["realtime", "batch"] = "realtime"
     model: str = Field(min_length=1)
     prompt: str = Field(min_length=1)
     output_schema: dict[str, Any]
@@ -77,6 +95,7 @@ class AiConfig(BaseModel):
     concurrency: int = Field(default=4, gt=0, le=32)
     max_output_tokens: int = Field(default=1024, gt=0)
     auth: AiAuthConfig = Field(default_factory=AiAuthConfig)
+    batch: AiBatchConfig | None = None
 
     @field_validator("prompt")
     @classmethod
@@ -117,4 +136,11 @@ class AiConfig(BaseModel):
         """Give Gemini its provider-specific key default without changing auth shape."""
         if self.provider == "gemini" and not self.auth.model_fields_set:
             self.auth = self.auth.model_copy(update={"api_key_env": "GEMINI_API_KEY"})
+        if self.mode == "batch":
+            if self.provider != "anthropic":
+                raise ValueError("sync.ai.mode: batch is supported only with provider: anthropic.")
+            if self.batch is None:
+                self.batch = AiBatchConfig()
+        elif self.batch is not None:
+            raise ValueError("sync.ai.batch is valid only when sync.ai.mode is 'batch'.")
         return self

@@ -29,6 +29,7 @@ from drt.ai import (
     AiClient,
     AiOutcome,
     AiRequest,
+    BatchCapableAiClient,
     ensure_ai_execution_allowed,
     get_ai_client,
     redact_prompt_preview,
@@ -1224,13 +1225,37 @@ def run_sync(
         Aggregated SyncResult across all batches, with ``run_id`` and
         ``sync_run_id`` stamped on it.
     """
+    ai_config = sync.sync.ai
+    if ai_config is not None and ai_config.mode == "batch" and exact:
+        raise ValueError(
+            "sync.ai mode: batch cannot be used with apply --exact; "
+            "exact replay cannot create or consume an asynchronous batch."
+        )
     ensure_ai_execution_allowed(
         sync,
         dry_run=dry_run,
         entrypoint="run" if allow_ai_execution else "library",
         execution_enabled=allow_ai_execution,
     )
-    ai_config = sync.sync.ai
+    if ai_config is not None and ai_config.mode == "batch":
+        if ai_cache is None and (
+            state_manager is None or isinstance(state_manager, LocalStateManager)
+        ):
+            ai_cache = LocalAiCacheStore(project_dir)
+        if ai_cache is None or not isinstance(ai_cache, AiCacheStore):
+            raise ValueError(
+                "sync.ai mode: batch requires a state backend with atomic AI sidecar "
+                "support; use local, gcs, or s3 state."
+            )
+        batch_client = ai_client or get_ai_client(ai_config)
+        if not isinstance(batch_client, BatchCapableAiClient):
+            raise ValueError(
+                "sync.ai mode: batch execution not implemented yet; the configured AI "
+                "client does not provide BatchCapableAiClient, and no provider call was made."
+            )
+        raise ValueError(
+            "sync.ai mode: batch execution not implemented yet; no provider call was made."
+        )
     if ai_config is not None and ai_config.skip_unchanged:
         if ai_cache is None and (
             state_manager is None or isinstance(state_manager, LocalStateManager)
