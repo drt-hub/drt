@@ -342,7 +342,20 @@ Released as **v1.3.0** on 2026-11-06. See [CHANGELOG.md](CHANGELOG.md#130---2026
 
 **Warehouse-tier completeness (scheduled after v1.5.4, no date):** destination `manage_table` for Snowflake / Databricks / BigQuery (today only source-side managed-table primitives exist); warehouse idempotency ledger and audit trail for Snowflake / Databricks / BigQuery ([#1106](https://github.com/drt-hub/drt/issues/1106), [#1107](https://github.com/drt-hub/drt/issues/1107), [#1108](https://github.com/drt-hub/drt/issues/1108)); BigQuery plan read-back for merge/mirror/replace; native query tags for DuckDB / SQL Server / PostgreSQL / MySQL / ClickHouse; wider `match_policy` / `fill_empty` coverage ([#757](https://github.com/drt-hub/drt/issues/757)).
 
-**Owner-gated or evidence-gated (not scheduled):** Redshift ([#1402](https://github.com/drt-hub/drt/issues/1402), ADR 0029; needs an owner-approved live account); Athena and Delta/Iceberg writers (feasibility decision, [#1403](https://github.com/drt-hub/drt/issues/1403)); MotherDuck live verification (no account); HubSpot API-based plan reads and human-edit preservation ([#472](https://github.com/drt-hub/drt/issues/472), [#1237](https://github.com/drt-hub/drt/issues/1237); live account); `--diff-fields` ([#471](https://github.com/drt-hub/drt/issues/471); feedback-gated); content tracing of prompts/outputs (needs a separate owner decision against ADR 0028 section 5); run-level AI narrative (deferred, ADR 0028 fourth amendment); upstream API change detection ([#649](https://github.com/drt-hub/drt/issues/649), research); `claude_code` use in CI (organisation terms to be confirmed by the operator).
+**v1.6 track (ordered by what needs no account first; ordering may shift as evidence arrives, agreed 2026-12-20):**
+
+| Item | Plan | Needs from the owner |
+|---|---|---|
+| Run-level AI narrative (a table-wide explanation) | ADR first (bounded chunk-and-reduce aggregation, token budget, delivery target), implementation in v1.6 | design review only |
+| `--diff-fields` ([#471](https://github.com/drt-hub/drt/issues/471)) | small CLI addition, pulled into v1.5.1 | nothing |
+| Delta Lake / Iceberg writers ([#1403](https://github.com/drt-hub/drt/issues/1403)) | feasibility ADR, then implementation; verified locally (local files and a local catalog, no cloud) | ADR approval |
+| Athena | decided in the same feasibility ADR; writes through Iceberg/Athena | a small AWS account (per-query scan cost) |
+| Redshift ([#1402](https://github.com/drt-hub/drt/issues/1402), ADR 0029) | code on the PostgreSQL base, mocks plus PostgreSQL-compatible tests first | an AWS account and a spend cap for a live smoke; otherwise ships as "not verified live" |
+| MotherDuck | after DuckDB reaches the warehouse tier (v1.5.3); lifts the `md:` rejection | a free-tier account and token; approval for a short live check |
+| HubSpot ([#472](https://github.com/drt-hub/drt/issues/472), [#1237](https://github.com/drt-hub/drt/issues/1237)) | continue the bounded API-read plan work (#1305) | a free developer test account |
+| Upstream API change detection ([#649](https://github.com/drt-hub/drt/issues/649)) | research note: weekly comparison of vendor OpenAPI specs for the few APIs drt calls, opening an issue; may be closed instead | keep or close |
+
+**Held back on purpose:** content tracing of prompts and model output (conflicts with ADR 0028 section 5; if ever approved, only behind two explicit opt-ins and a self-hosted collector); `claude_code` in CI (the operator confirms with their organisation or Anthropic that scripted use of subscription credentials is covered; docs carry a warning until then).
 
 **Cost rule:** a connector that is not a priority adds no new cloud spend. Each connector declares an evidence tier (local, cheap live, expensive live) up front; local tiers run on every PR, live tiers need explicit owner approval ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md#test-tiers-and-cost-policy)).
 
