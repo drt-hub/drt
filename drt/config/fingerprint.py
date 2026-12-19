@@ -50,6 +50,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from drt.config.ai_prompt import load_prompt_file
 from drt.config.parser import expand_env_vars, expand_sync_vars, project_vars
 from drt.engine.resolver import parse_ref
 
@@ -63,6 +64,7 @@ _DIGEST_CHARS = 16
 # Keeps the two inputs from running together — without it, a yaml file ending in
 # "x" plus SQL "y" would hash identically to one ending "xy" with empty SQL.
 _SEPARATOR = b"\x00drt-model\x00"
+_PROMPT_FILE_SEPARATOR = b"\x00drt-prompt-file\x00"
 
 
 def sync_fingerprints(project_dir: Path | str = Path(".")) -> dict[str, str]:
@@ -97,7 +99,11 @@ def sync_fingerprints(project_dir: Path | str = Path(".")) -> dict[str, str]:
         name = _resolved_name(data, variables)
         if name is None:
             continue
-        fingerprints[name] = _digest(raw, _model_bytes(data, root))
+        fingerprints[name] = _digest(
+            raw,
+            _model_bytes(data, root),
+            _prompt_file_digest(data, root),
+        )
 
     return fingerprints
 
@@ -188,5 +194,29 @@ def _model_bytes(data: dict[str, Any], project_dir: Path) -> bytes:
     return sql_file.read_bytes() if sql_file.exists() else b""
 
 
-def _digest(yaml_bytes: bytes, model_bytes: bytes) -> str:
-    return hashlib.sha256(yaml_bytes + _SEPARATOR + model_bytes).hexdigest()[:_DIGEST_CHARS]
+def _prompt_file_digest(data: dict[str, Any], project_dir: Path) -> str | None:
+    """Return the full content hash of a declared prompt file, if any.
+
+    Fingerprinting is also used by ``state:modified`` before a fully validated
+    config is necessarily available.  An unreadable prompt therefore gets a
+    stable unavailable marker rather than being silently treated as an empty
+    file; normal config loading still reports the actionable validation error.
+    """
+    sync = data.get("sync")
+    ai = sync.get("ai") if isinstance(sync, dict) else None
+    prompt_file = ai.get("prompt_file") if isinstance(ai, dict) else None
+    if prompt_file is None:
+        return None
+    if not isinstance(prompt_file, str):
+        return "unavailable"
+    try:
+        return load_prompt_file(project_dir, prompt_file).sha256
+    except ValueError:
+        return "unavailable"
+
+
+def _digest(yaml_bytes: bytes, model_bytes: bytes, prompt_file_hash: str | None = None) -> str:
+    payload = yaml_bytes + _SEPARATOR + model_bytes
+    if prompt_file_hash is not None:
+        payload += _PROMPT_FILE_SEPARATOR + prompt_file_hash.encode("ascii")
+    return hashlib.sha256(payload).hexdigest()[:_DIGEST_CHARS]

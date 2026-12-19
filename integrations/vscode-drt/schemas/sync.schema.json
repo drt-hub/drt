@@ -53,6 +53,38 @@
     "AiConfig": {
       "additionalProperties": false,
       "description": "The provider-neutral, phase-one ``sync.ai`` configuration boundary.",
+      "oneOf": [
+        {
+          "not": {
+            "required": [
+              "prompt_file"
+            ]
+          },
+          "properties": {
+            "prompt": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "prompt"
+          ]
+        },
+        {
+          "not": {
+            "required": [
+              "prompt"
+            ]
+          },
+          "properties": {
+            "prompt_file": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "prompt_file"
+          ]
+        }
+      ],
       "properties": {
         "provider": {
           "default": "anthropic",
@@ -105,9 +137,30 @@
           "default": null
         },
         "prompt": {
-          "minLength": 1,
-          "title": "Prompt",
-          "type": "string"
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prompt"
+        },
+        "prompt_file": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prompt File"
         },
         "output_schema": {
           "additionalProperties": true,
@@ -180,7 +233,6 @@
       },
       "required": [
         "model",
-        "prompt",
         "output_schema"
       ],
       "title": "AiConfig",
