@@ -72,7 +72,7 @@ _SECRET_ENV_NAME_RE = re.compile(r"(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH)
 _RELOGIN_MESSAGE = re.compile(r"another Claude Code process is refreshing the login", re.IGNORECASE)
 logger = logging.getLogger(__name__)
 
-_CLAUDE_CODE_VERSION_CACHE: dict[str, str] = {}
+_CLAUDE_CODE_VERSION_CACHE: dict[tuple[str, int, int], str] = {}
 _CLAUDE_CODE_VERSION_CACHE_LOCK = threading.Lock()
 
 
@@ -137,17 +137,23 @@ def _resolved_binary(binary: str, child_env: dict[str, str]) -> str | None:
     return str(Path(resolved).resolve())
 
 
-def _reported_version(resolved_binary: str, extra_names: list[str]) -> str | None:
+def _reported_version(resolved_binary: str) -> str | None:
     """Return one binary's version, probing with the same minimal child env.
 
-    The cache is keyed only by the resolved executable path.  In particular,
-    forwarded token values are never cache keys or returned to the caller.
+    The cache identity includes executable metadata so an in-place replacement
+    is re-probed. Forwarded token values are never cache keys or returned to the
+    caller.
     """
+    try:
+        stat = Path(resolved_binary).stat()
+    except OSError:
+        return None
+    cache_key = (resolved_binary, stat.st_mtime_ns, stat.st_size)
     with _CLAUDE_CODE_VERSION_CACHE_LOCK:
-        cached = _CLAUDE_CODE_VERSION_CACHE.get(resolved_binary)
+        cached = _CLAUDE_CODE_VERSION_CACHE.get(cache_key)
         if cached is not None:
             return cached
-        child_env = _child_environment(extra_names)
+        child_env = _child_environment([])
         try:
             version_probe = subprocess.run(
                 [resolved_binary, "--version"],
@@ -169,7 +175,7 @@ def _reported_version(resolved_binary: str, extra_names: list[str]) -> str | Non
         for name, value in child_env.items():
             if value and _SECRET_ENV_NAME_RE.search(name):
                 version_text = version_text.replace(value, "<redacted>")
-        _CLAUDE_CODE_VERSION_CACHE[resolved_binary] = version_text
+        _CLAUDE_CODE_VERSION_CACHE[cache_key] = version_text
         return version_text
 
 
@@ -179,7 +185,7 @@ def claude_code_runtime_fingerprint(binary: str, extra_names: list[str]) -> dict
     resolved = _resolved_binary(binary, child_env)
     return {
         "path": resolved,
-        "version": _reported_version(resolved, extra_names) if resolved is not None else None,
+        "version": _reported_version(resolved) if resolved is not None else None,
     }
 
 
@@ -427,7 +433,7 @@ class ClaudeCodeAdapter(AiClient):
             names = extra_names or []
             child_env = _child_environment(names)
             resolved = _resolved_binary(binary, child_env)
-            version_text = _reported_version(resolved, names) if resolved is not None else None
+            version_text = _reported_version(resolved) if resolved is not None else None
             version = _version_tuple(version_text)
             if version is None:
                 raise RuntimeError(

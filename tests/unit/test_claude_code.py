@@ -1157,6 +1157,38 @@ def test_claude_code_cache_fingerprint_binds_resolved_binary_and_version(
     assert first != second
 
 
+def test_claude_code_version_probe_reprobes_rewritten_binary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.ai.providers.claude_code import claude_code_runtime_fingerprint
+
+    binary, record_path = _binary(tmp_path, monkeypatch, "old_version")
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("CLAUDE_CODE_OAUTH_TOKEN", "operator-secret")
+    first = claude_code_runtime_fingerprint("claude", ["CLAUDE_CODE_OAUTH_TOKEN"])
+    first_stat = Path(binary).stat()
+
+    rewritten = FAKE_CLAUDE.replace("#!/usr/bin/env python3", f"#!{sys.executable}")
+    rewritten = rewritten.replace("__FAKE_CLAUDE_MODE__", "success")
+    Path(binary).write_text(rewritten, encoding="utf-8")
+    Path(binary).chmod(0o755)
+    rewritten_stat = Path(binary).stat()
+    if rewritten_stat.st_mtime_ns <= first_stat.st_mtime_ns:
+        os.utime(
+            binary,
+            ns=(rewritten_stat.st_atime_ns, first_stat.st_mtime_ns + 1),
+        )
+
+    second = claude_code_runtime_fingerprint("claude", ["CLAUDE_CODE_OAUTH_TOKEN"])
+
+    assert first["version"] == "2.1.258"
+    assert second["version"] == "2.1.300"
+    version_env = json.loads(record_path.with_suffix(".version.json").read_text(encoding="utf-8"))[
+        "env"
+    ]
+    assert "CLAUDE_CODE_OAUTH_TOKEN" not in version_env
+
+
 def test_claude_code_cache_fingerprint_binds_forwarded_endpoint_values_but_not_secrets(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
