@@ -467,7 +467,7 @@ listed as **unverified** must not be promoted by a fake-client test.
 
 ## FOURTH AMENDMENT (2026-12-19) — prompt files, static context and tracing
 
-- **Status:** Proposed amendment
+- **Status:** Accepted 2026-12-19 (owner approved sections 1-3, 5 and metadata-only tracing; per-run narrative stays deferred; content tracing is NOT approved and needs a separate owner decision)
 - **Issue:** [#1455](https://github.com/drt-hub/drt/issues/1455)
 - **Decision owner/date:** Proposed for owner review on 2026-12-19. This
   amendment is additive. It does not change the ordering/masking contract in
