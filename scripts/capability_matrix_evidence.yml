@@ -1,0 +1,98 @@
+destinations:
+  duckdb:
+    evidence_tier: real local engine
+    tests:
+      - tests/unit/test_mode_capability.py
+      - tests/unit/test_plan_coverage.py
+      - tests/integration/test_duckdb_destination.py
+      - tests/integration/test_duckdb_e2e.py
+    notes:
+      - Destination tables are pre-created; destination-managed DDL is not implemented.
+  sqlserver:
+    evidence_tier: real local container
+    tests:
+      - tests/unit/test_sqlserver_destination.py
+      - tests/unit/test_plan_coverage.py
+      - tests/integration/local_sql/test_sqlserver_destination_smoke.py
+    notes:
+      - The config validator rejects destination-managed DDL and advanced replace/mirror modes.
+  clickhouse:
+    evidence_tier: real local container
+    tests:
+      - tests/unit/test_clickhouse_destination.py
+      - tests/unit/test_clickhouse_managed_destination_tables.py
+      - tests/unit/test_plan_coverage.py
+      - tests/integration/local_sql/test_clickhouse_managed_destination_tables_smoke.py
+      - tests/integration/local_sql/test_clickhouse_runtime_guards_smoke.py
+      - tests/integration/local_sql/test_mirror_diff_strategy_smoke.py
+    notes:
+      - Managed-table schema evolution is dialect-specific; mirror and replace are not managed-table modes.
+  postgres:
+    evidence_tier: real local container
+    tests:
+      - tests/unit/test_postgres_destination_hooks.py
+      - tests/unit/test_postgres_mirror_mode.py
+      - tests/unit/test_runtime_guards_sql.py
+      - tests/unit/test_plan_coverage.py
+      - tests/integration/local_sql/test_postgres_destination_hooks_smoke.py
+      - tests/integration/local_sql/test_managed_destination_tables_smoke.py
+      - tests/integration/local_sql/test_write_policy_smoke.py
+      - tests/integration/local_sql/test_plan_apply_smoke.py
+      - tests/integration/local_sql/test_warehouse_state_backend_smoke.py
+    notes:
+      - PostgreSQL is the only destination with the post_load SQL-hook capability.
+  mysql:
+    evidence_tier: real local container
+    tests:
+      - tests/unit/test_plan_coverage.py
+      - tests/unit/test_runtime_guards_sql.py
+      - tests/integration/local_sql/test_mysql_hooks_smoke.py
+      - tests/integration/local_sql/test_managed_destination_tables_smoke.py
+      - tests/integration/local_sql/test_write_policy_smoke.py
+      - tests/integration/local_sql/test_mysql_match_policy_smoke.py
+      - tests/integration/local_sql/test_plan_apply_smoke.py
+      - tests/integration/local_sql/test_warehouse_state_backend_smoke.py
+  snowflake:
+    evidence_tier: live cloud smoke
+    tests:
+      - tests/unit/test_snowflake.py
+      - tests/unit/test_runtime_guards_snowflake.py
+      - tests/unit/test_state_warehouse_snowflake.py
+      - tests/unit/test_plan_coverage.py
+      - tests/integration/dwh/test_snowflake_smoke.py
+      - tests/integration/dwh/test_snowflake_diff_incremental_smoke.py
+      - tests/integration/dwh/test_snowflake_plan_apply_fidelity_smoke.py
+      - tests/integration/dwh/test_snowflake_runtime_guards_smoke.py
+      - tests/integration/dwh/test_snowflake_warehouse_state_smoke.py
+      - tests/integration/dwh/test_snowflake_write_policy_smoke.py
+    notes:
+      - No destination manage_table field; managed-table primitives are source-side only.
+  databricks:
+    evidence_tier: live cloud smoke
+    tests:
+      - tests/unit/test_databricks_destination.py
+      - tests/unit/test_runtime_guards_databricks.py
+      - tests/unit/test_state_warehouse_databricks.py
+      - tests/unit/test_plan_coverage.py
+      - tests/integration/dwh/test_databricks_smoke.py
+      - tests/integration/dwh/test_databricks_diff_incremental_smoke.py
+      - tests/integration/dwh/test_databricks_plan_apply_fidelity_smoke.py
+      - tests/integration/dwh/test_databricks_runtime_guards_smoke.py
+      - tests/integration/dwh/test_databricks_warehouse_state_smoke.py
+      - tests/integration/dwh/test_databricks_write_policy_smoke.py
+    notes:
+      - No destination manage_table field; managed-table primitives are source-side only.
+  bigquery:
+    evidence_tier: live cloud smoke
+    tests:
+      - tests/unit/test_bigquery_destination.py
+      - tests/unit/test_runtime_guards_bigquery.py
+      - tests/unit/test_state_warehouse_bigquery.py
+      - tests/unit/test_plan_coverage.py
+      - tests/integration/dwh/test_bigquery_smoke.py
+      - tests/integration/dwh/test_bigquery_diff_incremental_smoke.py
+      - tests/integration/dwh/test_bigquery_runtime_guards_smoke.py
+      - tests/integration/dwh/test_bigquery_warehouse_state_smoke.py
+      - tests/integration/dwh/test_bigquery_write_policy_smoke.py
+    notes:
+      - No destination manage_table field; managed-table primitives are source-side only.
