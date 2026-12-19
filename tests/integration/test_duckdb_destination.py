@@ -3,9 +3,12 @@
 from __future__ import annotations
 
 import datetime as dt
+import json
+import math
 import os
 import subprocess
 import sys
+import uuid
 from collections.abc import Callable
 from decimal import Decimal
 from pathlib import Path
@@ -260,6 +263,178 @@ def test_scalar_binding_uses_destination_type_and_decimal_json_is_stable(
     }
     diff = compute_diff([diff_record], config, _options())
     assert diff.updated == []
+
+
+def test_real_duckdb_round_trips_destination_type_families(tmp_path: Path) -> None:
+    """The destination's write contract is pinned against a real DuckDB file."""
+    path = tmp_path / "type-fidelity.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE fidelity_values ("
+        "decimal_value DECIMAL(12, 2), decimal_scale DECIMAL(12, 3), "
+        "double_value DOUBLE, real_value REAL, double_nan DOUBLE, real_inf REAL, "
+        "timestamp_value TIMESTAMP, "
+        "date_value DATE, time_value TIME, uuid_value UUID, json_value JSON, "
+        "list_value INTEGER[], struct_value STRUCT(label VARCHAR, count INTEGER), "
+        "map_value MAP(VARCHAR, INTEGER), blob_value BLOB, bool_value BOOLEAN, "
+        "huge_value HUGEINT, text_value VARCHAR)",
+    )
+    record = {
+        "decimal_value": Decimal("12.340"),
+        "decimal_scale": Decimal("12.340"),
+        "double_value": float("inf"),
+        "real_value": float("nan"),
+        "double_nan": float("nan"),
+        "real_inf": float("inf"),
+        "timestamp_value": dt.datetime(2026, 3, 29, 1, 30, 0, 123456),
+        "date_value": dt.date(2026, 3, 29),
+        "time_value": dt.time(1, 30, 0, 123456),
+        "uuid_value": uuid.UUID("12345678-1234-5678-1234-567812345678"),
+        "json_value": {"name": "東京", "items": [1, None, True]},
+        "list_value": [1, 2, 3],
+        "struct_value": {"label": "nested", "count": 3},
+        "map_value": {"a": 1, "b": 2},
+        "blob_value": b"\x00\xffbinary",
+        "bool_value": True,
+        "huge_value": 10**30,
+        "text_value": "東京\x00" + "x" * 20_000,
+    }
+    config = _config(path, table="fidelity_values")
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([record], config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+
+    assert result.success == 1
+    row = _rows(path, "SELECT * FROM fidelity_values")[0]
+    assert row[0:2] == (Decimal("12.34"), Decimal("12.340"))
+    assert math.isinf(row[2]) and row[2] > 0
+    assert math.isnan(row[3])
+    assert math.isnan(row[4])
+    assert math.isinf(row[5]) and row[5] > 0
+    assert row[6:10] == (
+        record["timestamp_value"],
+        record["date_value"],
+        record["time_value"],
+        record["uuid_value"],
+    )
+    assert json.loads(row[10]) == record["json_value"]
+    assert row[11:15] == (
+        record["list_value"],
+        record["struct_value"],
+        record["map_value"],
+        record["blob_value"],
+    )
+    assert row[15:] == (True, 10**30, record["text_value"])
+
+
+def test_real_duckdb_float32_requires_an_exact_python_float(tmp_path: Path) -> None:
+    path = tmp_path / "real-float32.duckdb"
+    _seed(path, "CREATE TABLE fidelity_values (id INTEGER PRIMARY KEY, value REAL)")
+    config = _config(path, table="fidelity_values", mode="merge", key=["id"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [
+                {"id": 1, "value": 0.5},
+                {"id": 2, "value": 0.1},
+                {"id": 3, "value": float("nan")},
+                {"id": 4, "value": float("inf")},
+            ],
+            config,
+            _options(),
+        )
+    finally:
+        destination.reset_write_state(config, _options())
+    assert result.success == 4
+
+    exact = compute_diff([{"id": 1, "value": 0.5}], config, _options())
+    assert exact.supported and exact.updated == []
+    special = compute_diff(
+        [{"id": 3, "value": float("nan")}, {"id": 4, "value": float("inf")}],
+        config,
+        _options(),
+    )
+    assert special.supported and special.updated == []
+    rounded = compute_diff([{"id": 2, "value": 0.1}], config, _options())
+    assert not rounded.supported
+    assert "exact REAL" in (rounded.fallback_reason or "")
+
+
+def test_real_duckdb_timestamptz_compares_instants_across_session_timezones(
+    tmp_path: Path,
+) -> None:
+    pytz = pytest.importorskip("pytz")
+    path = tmp_path / "timestamptz-fidelity.duckdb"
+    _seed(path, "CREATE TABLE fidelity_values (id INTEGER PRIMARY KEY, event_ts TIMESTAMPTZ)")
+    berlin = pytz.timezone("Europe/Berlin")
+    records = [
+        {"id": 1, "event_ts": berlin.localize(dt.datetime(2026, 3, 29, 1, 30))},
+        {"id": 2, "event_ts": berlin.localize(dt.datetime(2026, 10, 25, 2, 30), is_dst=True)},
+        {"id": 3, "event_ts": berlin.localize(dt.datetime(2026, 10, 25, 2, 30), is_dst=False)},
+    ]
+    config = _config(path, table="fidelity_values", mode="merge", key=["id"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(records, config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+    assert result.success == len(records)
+
+    for timezone in ("UTC", "Europe/Berlin", "America/New_York"):
+        conn = duckdb.connect(str(path))
+        try:
+            conn.execute(f"SET TimeZone = '{timezone}'")
+            rows = conn.execute("SELECT id, event_ts FROM fidelity_values ORDER BY id").fetchall()
+        finally:
+            conn.close()
+        for (_id, fetched), expected in zip(rows, records):
+            assert fetched.astimezone(dt.timezone.utc) == expected["event_ts"].astimezone(
+                dt.timezone.utc
+            )
+
+    diff = compute_diff(records, config, _options())
+    assert diff.supported and diff.updated == []
+
+
+def test_real_duckdb_timestamptz_diff_is_unavailable_without_pytz(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "timestamptz-no-pytz.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE fidelity_values (id INTEGER PRIMARY KEY, event_ts TIMESTAMPTZ); "
+        "INSERT INTO fidelity_values VALUES (1, TIMESTAMPTZ '2026-03-29 01:30:00+00')",
+    )
+    script = """
+import sys
+sys.modules['pytz'] = None
+from drt.config.models import DuckDBDestinationConfig, SyncOptions
+from drt.engine.diff import compute_diff
+config = DuckDBDestinationConfig(
+    type='duckdb', database=sys.argv[1], table='fidelity_values',
+    mode='merge', upsert_key=['id'])
+result = compute_diff(
+    [{'id': 1, 'event_ts': __import__('datetime').datetime(
+        2026, 3, 29, 1, 30, tzinfo=__import__('datetime').timezone.utc)}],
+    config, SyncOptions(mode='full', on_error='fail', batch_size=100))
+print(result.supported)
+print(result.fallback_reason or '')
+"""
+    completed = subprocess.run(
+        [sys.executable, "-c", script, str(path)],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    assert completed.stdout.splitlines() == [
+        "False",
+        (
+            "DuckDB TIMESTAMPTZ read-back is unavailable without optional pytz; "
+            "install drt-core[duckdb]."
+        ),
+    ]
 
 
 def test_merge_updates_and_inserts_composite_keys_and_nulls(tmp_path: Path) -> None:
@@ -801,8 +976,10 @@ def test_compute_diff_duckdb_json_scalars_are_unavailable(
     assert "JSON" in (equal.fallback_reason or "")
 
 
-def test_compute_diff_duckdb_decimal_value_is_unavailable(tmp_path: Path) -> None:
-    """DECIMAL values are unavailable because scale-preserving equality is not guaranteed."""
+def test_compute_diff_duckdb_decimal_value_is_exact_across_source_scale(
+    tmp_path: Path,
+) -> None:
+    """Trailing source zeroes do not change an exactly representable DECIMAL value."""
     path = tmp_path / "decimal-rounding-diff.duckdb"
     _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, value DECIMAL(10, 2))")
     config = _config(path, table="users", mode="merge", key=["id"])
@@ -814,11 +991,10 @@ def test_compute_diff_duckdb_decimal_value_is_unavailable(tmp_path: Path) -> Non
 
     assert write_result.failed == 0
     result = compute_diff([{"id": 1, "value": Decimal("12.340")}], config, _options())
-    assert not result.supported
+    assert result.supported
     assert result.added == []
     assert result.updated == []
-    assert "column 'value'" in (result.fallback_reason or "")
-    assert "DECIMAL" in (result.fallback_reason or "")
+    assert result.fallback_reason is None
 
     plan = build_plan(
         result,
@@ -832,8 +1008,12 @@ def test_compute_diff_duckdb_decimal_value_is_unavailable(tmp_path: Path) -> Non
         drt_version="test",
         key_columns=["id"],
     )
-    assert not plan.available
-    assert plan.unavailable_reason == result.fallback_reason
+    assert plan.available
+    assert plan.unavailable_reason is None
+
+    rounded = compute_diff([{"id": 1, "value": Decimal("12.345")}], config, _options())
+    assert not rounded.supported
+    assert "round-trip" in (rounded.fallback_reason or "")
 
 
 @pytest.mark.parametrize(
@@ -850,6 +1030,11 @@ def test_compute_diff_duckdb_decimal_value_is_unavailable(tmp_path: Path) -> Non
         ("UINTEGER", 80000),
         ("UBIGINT", 8000000000),
         ("VARCHAR", "round-trip"),
+        ("DOUBLE", 1.5),
+        ("FLOAT", 0.5),
+        ("TIME", dt.time(3, 4, 5, 123456)),
+        ("UUID", uuid.UUID("12345678-1234-5678-1234-567812345678")),
+        ("BLOB", b"\x00\xff"),
         ("DATE", dt.date(2026, 1, 2)),
         ("TIMESTAMP", dt.datetime(2026, 1, 2, 3, 4, 5, 123456)),
     ],
@@ -872,7 +1057,7 @@ def test_compute_diff_duckdb_supported_type_round_trip(
     assert diff.updated == []
 
 
-def test_compute_diff_duckdb_decimal_key_is_unavailable_before_keyed_fetch(
+def test_compute_diff_duckdb_decimal_key_compares_exact_decimal_value(
     tmp_path: Path,
 ) -> None:
     path = tmp_path / "decimal-key-diff.duckdb"
@@ -883,11 +1068,9 @@ def test_compute_diff_duckdb_decimal_key_is_unavailable_before_keyed_fetch(
     )
     config = _config(path, table="users", mode="merge", key=["id"])
 
-    with pytest.raises(
-        ValueError,
-        match=r"read-back key column 'id'.*DECIMAL.*not supported.*scale-preserving",
-    ):
-        compute_diff([{"id": Decimal("12.340"), "name": "Ada"}], config, _options())
+    result = compute_diff([{"id": Decimal("12.340"), "name": "Ada"}], config, _options())
+    assert result.supported
+    assert result.updated == []
 
 
 def test_compute_diff_duckdb_varchar_key_is_unavailable(
@@ -955,27 +1138,29 @@ def test_compute_diff_duckdb_rejects_null_destination_merge_key(tmp_path: Path) 
         compute_diff([{"id": 1, "name": "Ada"}], config, SyncOptions(mode="replace"))
 
 
-def test_compute_diff_duckdb_unsupported_key_type_is_unavailable(tmp_path: Path) -> None:
+def test_compute_diff_duckdb_uuid_key_compares_uuid_values(tmp_path: Path) -> None:
     path = tmp_path / "uuid-key-diff.duckdb"
     _seed(path, "CREATE TABLE users (id UUID UNIQUE, name VARCHAR)")
     config = _config(path, table="users", mode="merge", key=["id"])
 
-    with pytest.raises(ValueError, match="unsupported UUID.*only integer"):
-        compute_diff([{"id": "12345678-1234-5678-1234-567812345678"}], config, _options())
+    value = uuid.UUID("12345678-1234-5678-1234-567812345678")
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([{"id": value, "name": "Ada"}], config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+    assert result.failed == 0
+    diff = compute_diff([{"id": value, "name": "Ada"}], config, _options())
+    assert diff.supported
+    assert diff.updated == []
 
 
 @pytest.mark.parametrize(
     ("column_type", "sql_value", "source_value"),
     [
-        (
-            "TIMESTAMPTZ",
-            "TIMESTAMPTZ '2026-03-29 01:30:00+00'",
-            dt.datetime(2026, 3, 29, 1, 30, tzinfo=dt.timezone.utc),
-        ),
         ("INTERVAL", "INTERVAL '1 day'", dt.timedelta(days=1)),
         ("INTEGER[]", "[1, 2]", [1, 2]),
         ("STRUCT(a INTEGER)", "{'a': 1}", {"a": 1}),
-        ("DOUBLE", "1.0", float("nan")),
         ("JSON", "'1'", 1),
     ],
 )
@@ -1096,7 +1281,7 @@ def test_compute_diff_duckdb_boolean_binding_matches_writer(tmp_path: Path) -> N
     assert "BOOLEAN" in (unsupported.fallback_reason or "")
 
 
-def test_compute_diff_duckdb_float_nan_is_unavailable(tmp_path: Path) -> None:
+def test_compute_diff_duckdb_float_nan_and_infinity_are_exact(tmp_path: Path) -> None:
     path = tmp_path / "nan-diff.duckdb"
     _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, value DOUBLE)")
     config = _config(path, table="users", mode="merge", key=["id"])
@@ -1112,9 +1297,9 @@ def test_compute_diff_duckdb_float_nan_is_unavailable(tmp_path: Path) -> None:
         destination.reset_write_state(config, _options())
 
     assert result.failed == 0
-    unsupported = compute_diff(records, config, _options())
-    assert not unsupported.supported
-    assert "DOUBLE" in (unsupported.fallback_reason or "")
+    result = compute_diff(records, config, _options())
+    assert result.supported
+    assert result.updated == []
 
 
 def test_compute_diff_duckdb_read_failure_is_unavailable_not_empty(tmp_path: Path) -> None:

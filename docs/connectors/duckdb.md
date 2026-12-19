@@ -24,7 +24,8 @@ warehouse:
   destination.
 - `TIMESTAMPTZ` / `TIMESTAMP WITH TIME ZONE` destination columns require the
   `pytz` package for DuckDB's Python client to read them back. It is included by
-  `drt-core[duckdb]`; without it, a diff or plan cannot read the destination.
+  `drt-core[duckdb]`; without it, a diff or plan reports the read-back as
+  unavailable rather than guessing a timezone.
 - Each sync's `model` SQL is executed against this database; reference any table
   or view it contains.
 - `drt init --template duckdb_to_rest` scaffolds a runnable DuckDB → REST project.
@@ -57,11 +58,50 @@ read-only DuckDB connection; these commands never create the database file or
 write to it. DuckDB destination planning is available for the supported
 insert/merge write shapes when the sync has an `upsert_key`.
 
-Diff and plan read-back keys support only integer, `BOOLEAN`, `DATE`, and naive
-`TIMESTAMP` columns. `VARCHAR` and `DECIMAL` keys are reported as unavailable
-because their Python read-back values cannot guarantee the destination's key
-equality.
-JSON-typed columns cannot be used in `upsert_key`.
+## Type-fidelity contract
+
+This table is the local-file destination contract. Every mapping below is
+covered by a real DuckDB integration test; it does not describe a conversion
+that is merely plausible from the DuckDB documentation. The target table is
+pre-created, so DuckDB's declared column type is authoritative.
+
+| Python/source value | DuckDB target column | Read-back value used by the destination | Diff/plan status |
+|---|---|---|---|
+| `None` | Any nullable target type | `None` | Exact for otherwise-supported types |
+| `bool` | `BOOLEAN` | `bool` | Exact |
+| `int` | Signed/unsigned integer types, including `HUGEINT` | `int` | Exact when the value is in the declared range |
+| `Decimal` | `DECIMAL(p,s)` / `NUMERIC(p,s)` | `Decimal` at the declared scale | Exact if the value fits `p,s`; trailing source zeroes are ignored, but rounding is not treated as equal |
+| `float` | `DOUBLE` | `float` | Exact, including `NaN`, `+inf`, and `-inf`; `NaN` compares equal to `NaN` for diff purposes |
+| `float` | `REAL` / `FLOAT` | Python `float` after DuckDB float32 conversion | Exact only when the float32 round-trip returns the same value; otherwise unavailable |
+| naive `datetime.datetime` | `TIMESTAMP` | naive `datetime.datetime` | Exact |
+| timezone-aware `datetime.datetime` | `TIMESTAMPTZ` / `TIMESTAMP WITH TIME ZONE` | aware `datetime.datetime` in the connection session timezone | Compared as UTC instants, independent of session timezone; requires `pytz` for the DuckDB Python read-back adapter |
+| `datetime.date` | `DATE` | `datetime.date` | Exact |
+| naive `datetime.time` | `TIME` | `datetime.time` | Exact |
+| `uuid.UUID` | `UUID` | `uuid.UUID` | Exact |
+| `bytes` | `BLOB` | `bytes` | Exact |
+| `str` | `VARCHAR` / `TEXT` / `CHAR` | `str` | Exact, including Unicode, NUL bytes, and long values; `VARCHAR` remains unavailable as an `upsert_key` because collation/key equality is not part of this contract |
+| `dict`, `list`, `bool`, `int`, `float`, `Decimal`, or an already-serialized `str` | `JSON` | JSON text (`str`) | Write-supported; unavailable for diff/plan because source Python shape and DuckDB JSON text are not the same exact representation |
+| `list` | DuckDB `LIST` / `ARRAY` | Python `list` | Write-supported when the declared element type accepts the values; unavailable for diff/plan |
+| `dict` | DuckDB `STRUCT` or `MAP` | Python `dict` | Write-supported when the declared fields/key/value types accept the values; unavailable for diff/plan |
+
+The writer only custom-serializes `JSON`: Python JSON-shaped values are encoded
+as JSON text (with `Decimal` rendered without converting through binary float).
+All other rows use DuckDB's parameter binding directly. That means a write can
+still be rejected by DuckDB for a target schema mismatch; drt does not invent a
+second serializer for nested values.
+
+Diff and plan are deliberately narrower than writes. `INTERVAL`, JSON, LIST,
+STRUCT, MAP, and other unlisted DuckDB logical types return an unavailable
+result with a reason naming the column and type. A source value whose Python
+type would require DuckDB to coerce it—such as a string into `BOOLEAN`, an
+aware datetime into `TIMESTAMP`, a non-exact float into `REAL`, or a DECIMAL
+that needs rounding—is also unavailable. No plan/dry-run diff silently casts
+source values to make them match.
+
+`upsert_key` read-back accepts exact integer, DECIMAL, BOOLEAN, DATE, TIME,
+UUID, BLOB, naive TIMESTAMP, and TIMESTAMPTZ columns. JSON and VARCHAR keys,
+and keys whose equality depends on an unverified or unsupported coercion, fail
+closed before a keyed read.
 
 Writes use explicit transactions per engine batch. A failed batch is rolled
 back; `on_error: skip` isolates and skips failing rows, while `on_error: fail`

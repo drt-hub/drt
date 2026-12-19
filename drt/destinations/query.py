@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import Any
+from typing import Any, cast
 
 from drt.config.models import (
     ClickHouseDestinationConfig,
@@ -17,6 +17,10 @@ from drt.config.models import (
 from drt.connectors.registry import get_destination
 from drt.destinations.base import QueryableDestination
 from drt.destinations.sql_utils import double_quote_ident, double_quote_ident_part
+
+
+class DuckDBReadBackUnavailable(ValueError):
+    """A DuckDB result needs an optional conversion dependency that is absent."""
 
 
 def _queryable_destination(config: DestinationConfig) -> QueryableDestination | None:
@@ -75,8 +79,15 @@ _DUCKDB_DIFF_KEY_TYPES = {
     "UINTEGER",
     "UBIGINT",
     "BOOLEAN",
+    "DECIMAL",
+    "NUMERIC",
     "DATE",
+    "TIME",
     "TIMESTAMP",
+    "TIMESTAMP WITH TIME ZONE",
+    "TIMESTAMPTZ",
+    "UUID",
+    "BLOB",
 }
 
 
@@ -88,12 +99,6 @@ def _duckdb_diff_key_type_error(column: str, column_type: str) -> str | None:
         return None
     if base in _DUCKDB_DIFF_KEY_TYPES:
         return None
-    if base in {"DECIMAL", "NUMERIC"}:
-        return (
-            f"DuckDB destination read-back key column {column!r} has {column_type} type; "
-            "DECIMAL key columns are not supported by the diff because scale-preserving "
-            "key equality cannot be guaranteed."
-        )
     if base in {"VARCHAR", "CHAR", "BPCHAR", "TEXT", "STRING"}:
         return (
             f"DuckDB destination read-back key column {column!r} has unsupported "
@@ -101,7 +106,8 @@ def _duckdb_diff_key_type_error(column: str, column_type: str) -> str | None:
         )
     return (
         f"DuckDB destination read-back key column {column!r} has unsupported {column_type} "
-        "type; diff keys support only integer, BOOLEAN, DATE, and naive TIMESTAMP columns."
+        "type; diff keys support only exact integer, DECIMAL, BOOLEAN, DATE, TIME, UUID, "
+        "BLOB, and timestamp columns."
     )
 
 
@@ -519,10 +525,22 @@ def _fetch_rows_duckdb(
         result = conn.execute(query)
         metadata_columns = [str(description[0]) for description in result.description]
         cols = columns or _reconcile_column_case(metadata_columns, field_hint)
-        rows = _normalize_duckdb_rows(result.fetchall(), cols, result.description)
+        rows = _normalize_duckdb_rows(_duckdb_fetchall(result), cols, result.description)
         return rows
     finally:
         conn.close()
+
+
+def _duckdb_fetchall(result: Any) -> list[tuple[Any, ...]]:
+    try:
+        return cast(list[tuple[Any, ...]], result.fetchall())
+    except Exception as exc:
+        if "pytz" in str(exc).casefold():
+            raise DuckDBReadBackUnavailable(
+                "DuckDB TIMESTAMPTZ read-back is unavailable without optional pytz; "
+                "install drt-core[duckdb]."
+            ) from None
+        raise
 
 
 def _fetch_rows_sqlserver(
@@ -800,7 +818,7 @@ def _fetch_rows_by_keys_duckdb(
             stmt = f"SELECT {col_list} FROM {table_q} WHERE {key_expr} IN ({placeholders})"
             query_result = conn.execute(stmt, _flatten_key_params(batch))
             rows = _normalize_duckdb_rows(
-                query_result.fetchall(), columns, query_result.description
+                _duckdb_fetchall(query_result), columns, query_result.description
             )
             result.extend(rows)
             column_types.update(rows.column_types)

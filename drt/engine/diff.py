@@ -18,7 +18,10 @@ from __future__ import annotations
 
 import datetime as dt
 import math
+import struct
+import uuid
 from dataclasses import dataclass, field
+from decimal import Decimal, localcontext
 from typing import Any
 
 from drt.config.models import (
@@ -31,6 +34,7 @@ from drt.config.models import (
 )
 from drt.destinations._mirror_state import decode_key, diff_keys
 from drt.destinations.query import (
+    DuckDBReadBackUnavailable,
     fetch_all_keys,
     fetch_rows,
     fetch_rows_by_keys,
@@ -319,16 +323,31 @@ def _duckdb_diff_kind(column_type: str) -> str | None:
         return "varchar"
     if base == "BOOLEAN":
         return "boolean"
+    if base in {"DECIMAL", "NUMERIC"}:
+        return "decimal"
+    if base in {"DOUBLE", "DOUBLE PRECISION"}:
+        return "double"
+    if base in {"FLOAT", "REAL"}:
+        return "real"
     if base == "DATE":
         return "date"
+    if base == "TIME":
+        return "time"
     if base == "TIMESTAMP":
         return "timestamp"
+    if base in {"TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ"}:
+        return "timestamptz"
+    if base == "UUID":
+        return "uuid"
+    if base == "BLOB":
+        return "blob"
     return None
 
 
 _DUCKDB_EXACT_DIFF_MESSAGE = (
     "DuckDB diff is unavailable for this column: exact round-trip comparison supports "
-    "integer, VARCHAR, BOOLEAN, DATE, and naive TIMESTAMP values; "
+    "integer, DECIMAL, DOUBLE, exact REAL, VARCHAR, BOOLEAN, DATE, TIME, UUID, BLOB, "
+    "naive TIMESTAMP, and TIMESTAMPTZ instants; "
     "type coercion is not attempted"
 )
 
@@ -341,8 +360,63 @@ def _duckdb_type_for(column_types: dict[str, str], column: str) -> str | None:
     )
 
 
+def _duckdb_decimal_scale(column_type: str) -> int | None:
+    normalized = " ".join(column_type.upper().split())
+    try:
+        precision_scale = normalized.split("(", 1)[1].rstrip(")")
+        _precision, scale = (int(part.strip()) for part in precision_scale.split(",", 1))
+    except (IndexError, TypeError, ValueError):
+        return None
+    return scale
+
+
+def _duckdb_decimal_is_exact(value: Any, column_type: str) -> bool:
+    if type(value) is not Decimal or not value.is_finite():
+        return False
+    exponent = value.as_tuple().exponent
+    if not isinstance(exponent, int):
+        return False
+    normalized = " ".join(column_type.upper().split())
+    try:
+        precision_scale = normalized.split("(", 1)[1].rstrip(")")
+        precision, scale = (int(part.strip()) for part in precision_scale.split(",", 1))
+        with localcontext() as context:
+            context.prec = max(
+                28,
+                precision + 2,
+                len(value.as_tuple().digits) + abs(exponent) + 2,
+            )
+            quantized = value.quantize(Decimal(1).scaleb(-scale))
+    except (IndexError, TypeError, ValueError, ArithmeticError):
+        return False
+    return quantized == value and abs(quantized) < Decimal(10) ** (precision - scale)
+
+
+def _duckdb_real_is_exact(value: Any) -> bool:
+    if type(value) is not float:
+        return False
+    if math.isnan(value) or math.isinf(value):
+        return True
+    try:
+        return bool(struct.unpack("!f", struct.pack("!f", value))[0] == value)
+    except OverflowError:
+        return False
+
+
 def _duckdb_compare_value(value: Any, column_type: str) -> Any:
-    """Use only stable read-back representations; never emulate a DuckDB cast."""
+    """Normalize only representations proven by the real DuckDB round-trip tests."""
+    kind = _duckdb_diff_kind(column_type)
+    if kind == "decimal":
+        scale = _duckdb_decimal_scale(column_type)
+        if scale is not None:
+            with localcontext() as context:
+                context.prec = max(
+                    28,
+                    len(value.as_tuple().digits) + abs(value.as_tuple().exponent) + scale + 2,
+                )
+                return value.quantize(Decimal(1).scaleb(-scale))
+    if kind == "timestamptz" and isinstance(value, dt.datetime) and value.tzinfo is not None:
+        return value.astimezone(dt.timezone.utc)
     return value
 
 
@@ -363,9 +437,17 @@ def _duckdb_source_value_error(
                 "varchar": isinstance(value, str),
                 "boolean": type(value) is bool,
                 "date": type(value) is dt.date,
-                "timestamp": isinstance(value, dt.datetime) and value.tzinfo is None,
+                "time": isinstance(value, dt.time) and value.utcoffset() is None,
+                "timestamp": isinstance(value, dt.datetime) and value.utcoffset() is None,
+                "timestamptz": isinstance(value, dt.datetime) and value.utcoffset() is not None,
+                "uuid": type(value) is uuid.UUID,
+                "blob": type(value) is bytes,
+                "double": type(value) is float,
+                "real": _duckdb_real_is_exact(value),
             }
             exact = exact_by_kind.get(kind, False) if kind is not None else False
+            if kind == "decimal":
+                exact = _duckdb_decimal_is_exact(value, column_type)
             if not exact:
                 return (
                     f"{_DUCKDB_EXACT_DIFF_MESSAGE}; source column {column!r} has value type "
@@ -872,6 +954,13 @@ def compute_diff(
             relation = _full_scan_relation(config, table)
             select_query = f"SELECT * FROM {relation}"  # noqa: S608 — trusted config
             dest_rows = fetch_rows(config, select_query, columns=[], field_hint=field_hint)
+    except DuckDBReadBackUnavailable as e:
+        return DiffResult(
+            total_source_rows=len(records),
+            total_destination_rows=None,
+            supported=False,
+            fallback_reason=str(e),
+        )
     except Exception as e:
         if isinstance(config, DuckDBDestinationConfig):
             # DuckDB documents that TIMESTAMPTZ fetches need the optional pytz
