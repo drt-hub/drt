@@ -253,6 +253,8 @@ def run_sync(
     if sync.sync.ai is not None:
         response["ai_rows"] = result.ai_rows
         response["ai_input_tokens_estimate"] = result.ai_input_tokens_estimate
+        if result.ai_prompt_source is not None:
+            response["ai_prompt_source"] = dict(result.ai_prompt_source)
     if getattr(result, "limit_applied", None) is not None:
         response["limit_applied"] = result.limit_applied
     guards_outcome = getattr(result, "guards", None)
