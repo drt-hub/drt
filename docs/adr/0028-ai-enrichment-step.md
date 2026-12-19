@@ -465,6 +465,401 @@ smoke is owner-approved, non-production, pinned to model/API versions, and
 bounded by explicit row, token, request, and spend limits. Vendor behavior
 listed as **unverified** must not be promoted by a fake-client test.
 
+## THIRD AMENDMENT (2026-12-15) — Anthropic `mode: batch`
+
+- **Status:** Accepted 2026-12-19 (owner approved the design; implementation is not started — see the PR breakdown in section 10)
+- **Decision owner/date:** The repository owner confirmed on 2026-12-15 that
+  Anthropic Message Batches support is a MUST for issue #1406. This amendment
+  decides the design and implementation boundary; it does not claim that the
+  feature is implemented.
+- **Scope:** Add `mode: batch` for `provider: anthropic`. `mode: realtime`
+  remains the existing per-row path. Gemini, OpenAI, OpenAI-compatible and
+  other providers do not inherit batch support from this amendment; each needs
+  its own verified capability decision.
+- **Safety:** Batch creation is a non-idempotent external operation under ADR
+  0023. A proven pre-send failure may be retried by the bounded retry policy.
+  A timeout, reset, ambiguous 5xx or process loss after bytes may have been
+  sent is `delivery_unknown`: drt must never submit the same logical batch
+  again. A known batch ID is persisted before polling so a later process can
+  resume reads instead of creating a replacement batch.
+
+### 1. Anthropic facts verified on 2026-12-15
+
+The current Anthropic documentation verifies the following facts used by this
+design:
+
+- The Message Batches API accepts multiple ordinary Messages API requests in
+  `POST /v1/messages/batches`, begins processing asynchronously, and may take
+  up to 24 hours. Anthropic says most batches finish in less than an hour, but
+  that is an observation, not an SLA. The API reference exposes a batch ID,
+  `processing_status`, `request_counts`, `expires_at` and `results_url`.
+- Anthropic documents a **50% discount** versus standard API pricing for batch
+  input, output and special-token usage. This is a provider price statement,
+  not a drt spend guarantee; `max_rows` and `max_input_tokens` remain the
+  fail-closed controls.
+- One batch is limited to **100,000 requests or 256 MB**, whichever is reached
+  first. Each request has a unique `custom_id`, 1–64 characters, matching
+  `[a-zA-Z0-9_-]{1,64}`. Results are JSONL and are **not guaranteed to be in
+  request order**; consumers must map them by `custom_id`.
+- A completed batch has one result per request. The documented per-request
+  result types are `succeeded`, `errored`, `canceled` and `expired`. A request
+  error does not stop the other requests. A canceled batch may contain partial
+  results for requests processed before cancellation; rows not processed are
+  represented by terminal canceled/expired results rather than being silently
+  treated as successes.
+- `GET /v1/messages/batches/{message_batch_id}` is documented as idempotent and
+  is the status-polling operation. Results are retrieved from the batch's
+  `results_url` / results endpoint as a streamed JSONL response. Results remain
+  available for 29 days after batch creation, while an in-progress batch can
+  expire after 24 hours.
+- Batch processing stores request and response data server-side during that
+  lifecycle, with Workspace isolation and the documented 29-day result
+  availability. The operator must therefore treat batch mode as a deliberate
+  data-retention decision, not merely a cheaper transport.
+- Prompt caching is documented as available for batches, but cache hits are
+  best-effort because requests may process concurrently and out of order. drt
+  must not use a presumed cache hit to satisfy a cost guard or correctness
+  requirement.
+
+The source references are the current [batch processing guide](https://platform.claude.com/docs/en/build-with-claude/batch-processing),
+[Message Batches API reference](https://platform.claude.com/docs/en/api/messages/batches),
+[batch creation reference](https://platform.claude.com/docs/en/api/cli/beta/messages/batches/create),
+[results reference](https://platform.claude.com/docs/en/api/beta/messages/batches/results),
+and [batch rate limits](https://platform.claude.com/docs/en/api/rate-limits).
+The documentation currently identifies API version `2026-10-21` on the
+reference pages; implementation must pin and test the SDK/API version it uses.
+
+The following are **not verified** by those pages and must not be assumed:
+
+- An idempotency key or an idempotent contract for the batch-creation POST.
+  The documentation explicitly calls the retrieve operation idempotent; it
+  does not give drt a safe replay contract for creation after an ambiguous
+  response.
+- That every SDK release exposes the same beta/current Python namespace or
+  response classes, or that every model accepted by realtime Messages is
+  accepted by batches. The adapter must pin its SDK/API surface and reject an
+  unsupported model or request shape before submission.
+- That a batch result download can be resumed safely from an arbitrary byte
+  offset, that polling has a server push/callback alternative, or that a
+  provider-side batch can be atomically coupled to a drt destination write.
+- That the documented 50% price applies to any future model, cloud-hosted
+  Anthropic endpoint or account-specific surcharge. Live smoke must verify the
+  account and model actually used.
+
+### 2. Configuration and capability boundary
+
+The additive configuration shape is:
+
+```yaml
+sync:
+  ai:
+    provider: anthropic
+    mode: batch
+    model: claude-sonnet-5-5
+    prompt: "Classify this customer: {{ row | tojson }}"
+    output_schema:
+      type: object
+      properties: {segment: {type: string}}
+      required: [segment]
+    max_rows: 10000
+    max_input_tokens: 200000
+    skip_unchanged: true
+    key: customer_id
+    batch:
+      max_requests: 10000
+      poll_interval: 60s
+    auth:
+      api_key_env: ANTHROPIC_API_KEY
+```
+
+`batch.max_requests` is an operator bound, not permission to exceed
+Anthropic's 100,000-request or 256 MB limits. The engine additionally splits
+on the serialized request-body byte limit with a safety margin and rejects a
+single request that cannot fit. The default should remain conservative and
+bounded by the existing `max_rows`; there is no default that silently turns a
+normal sync into a 100,000-request submission. `poll_interval` controls status
+polling only and is not a provider processing-time promise. The exact Pydantic
+names and duration type may follow the repository's existing config helpers.
+
+Batch-only fields stay inside `sync.ai.batch`. Provider-neutral engine code
+must depend on an additive optional capability, such as a
+`BatchCapableAiClient` protocol, with operations equivalent to:
+
+1. submit a list of `(custom_id, AiRequest)` values and return a batch handle;
+2. retrieve status by batch ID; and
+3. stream terminal results by batch ID.
+
+The frozen `Source`, `Destination` and `StateManager` Protocols do not change.
+The Anthropic SDK remains lazy and optional. `mode: batch` with a provider that
+does not implement the capability fails validation or setup before source
+generation spend; it does not fall back to realtime one-row calls.
+
+### 3. Per-row engine execution
+
+Batch mode fits the existing engine as a transport substitution, not as a
+destination batch and not as a new source abstraction:
+
+```text
+extract → lookups → computed_fields → field_mappings → mask
+        → render/count/guard eligible rows
+        → create one or more Anthropic batches
+        → poll each known batch ID
+        → stream results and map by custom_id
+        → validate/merge row.ai
+        → existing destination load and observer/DLQ paths
+```
+
+The implementation must not use result position as a row identity. It creates
+opaque, non-sensitive `custom_id` values (for example, a bounded hash of the
+sync run, batch ordinal and row identity) and keeps the exact mapping in the
+durable batch sidecar. A custom ID never contains a raw customer key, prompt or
+row value. Duplicate source identities still receive distinct IDs within one
+batch.
+
+The first implementation should keep one logical batch per sync in flight at a
+time. It may split a sync into multiple provider batches when the configured
+request bound or the 100,000/256 MB provider limits require it, but it must
+persist each handle and manifest before moving to the next. This keeps restart
+and destination attribution tractable. Parallel batch submission is deferred
+until measured throughput evidence and a multi-batch recovery protocol exist.
+
+After a terminal result is mapped, `succeeded` follows the realtime adapter's
+normal text-content, stop-reason, JSON parsing and full-schema validation. A
+valid object is merged only under `row.ai`; no provider response or prompt is
+placed in the ordinary result payload. `report_usage` records provider usage
+only through the existing bounded usage surface.
+
+`on_error: skip` loads successful rows from a partially successful batch and
+sends each terminal non-success row through the existing row-error/DLQ path;
+the watermark remains capped at the lowest failed row as it is for realtime
+AI. `on_error: fail` does not load successful rows from the current logical
+batch once a row-level AI failure is known, preserving the current engine
+semantics; earlier completed destination batches retain their existing result.
+No batch completion is credited as a successful sync until destination loading,
+observer notification and eligible state persistence have completed.
+
+### 4. Submission, polling and crash recovery
+
+The batch sidecar is an additive capability beside the existing
+`AiCacheStore`; it is not a change to the frozen state Protocol. It must offer
+atomic create/update/claim semantics for a sync-scoped record. A pending record
+contains only what is needed to recover safely: sync/run identifiers, config
+fingerprint, batch ID when known, creation/expiry metadata, the custom-ID
+manifest, and the **post-mask row snapshot** plus cursor/identity metadata needed
+to finish the normal destination path. It must not contain the unmasked source
+row, API key, raw exception text or a prompt preview.
+
+Submission is a one-way state machine:
+
+```text
+prepared → submitting → accepted(batch_id) → in_progress → ended → applied
+                 └────→ submission_unknown (operator reconciliation only)
+```
+
+The required ordering is:
+
+1. Complete the full source preflight and guard checks. Persist the prepared
+   manifest before the create call so a crash cannot make a fresh process
+   believe that no submission was attempted.
+2. Send `POST /v1/messages/batches` once. Retry only a transport failure that
+   the client proves occurred before request bytes were sent. Do not let the
+   Anthropic SDK add a second retry layer.
+3. When a response supplies a batch ID, atomically persist that ID and the
+   accepted state before the first poll. A process crash after this point
+   resumes with `GET`/results reads by that ID and never calls create again.
+4. If the create response is lost or otherwise delivery-unknown, persist
+   `submission_unknown` and stop. Do not submit the manifest again. Because the
+   current documentation does not verify create idempotency or a client-supplied
+   idempotency key, automatic discovery through list results is not authoritative
+   enough to guess which batch belongs to the run. Operator reconciliation is a
+   separate recovery command/design; until then the sync stays blocked rather
+   than risking a duplicate batch and duplicate billing.
+5. Poll until the provider reports `ended`, using bounded backoff, the configured
+   interval and the existing rate-limit policy. A process crash, SIGTERM or
+   worker restart during polling leaves the provider batch running and resumes
+   from the persisted ID. It never creates a replacement batch.
+6. Stream results, map every `custom_id`, reject duplicate/unknown/missing IDs,
+   and persist terminal row outcomes before clearing the pending record. A
+   malformed or incomplete results stream is a recovery error, not permission
+   to resubmit; retry the read or leave the batch pending.
+
+The sidecar must reject a second process claiming the same pending batch unless
+the first lease has expired. A changed prompt/model/schema/config fingerprint
+must not cause a new submission or reinterpret an old batch. The safe first
+implementation is to refuse the changed run and require the original config
+fingerprint to resume. This is intentionally stricter than pretending that a
+new configuration can consume an old asynchronous result.
+
+The batch API is not an exactly-once destination transaction. A crash after a
+successful destination write but before sidecar completion can still repeat a
+destination write on recovery. Batch mode therefore retains the existing AI
+restriction against append-only destinations and destructive replace/mirror
+modes, and requires the same keyed/replay-safe destination posture as realtime
+AI. The sidecar prevents duplicate model submissions; it cannot manufacture
+exactly-once delivery across Anthropic and an arbitrary destination.
+
+### 5. Guards, `skip_unchanged`, dry-run, plan and apply
+
+`max_rows` counts uncached, eligible AI rows across all provider batches in the
+run. `max_input_tokens` is the sum of provider-faithful input-token counts for
+those rows, including the exact request shape that will be placed in each
+batch. Cache hits are excluded from both guards, as they are today. The guards
+are checked before the first batch submission; the engine also verifies its
+reserved budget while constructing each bounded batch. If exact counting or
+serialized-size accounting cannot be established, drt fails closed before any
+batch create.
+
+`skip_unchanged` has these batch-specific rules:
+
+- A matching identity/fingerprint reuses its validated `row.ai` result and is
+  not included in a batch or either spend guard.
+- A cache miss is included once, with one custom ID. The cache entry is written
+  only after the batch result validates and the existing destination confirms
+  the row, exactly as in realtime mode.
+- The pending batch manifest records the identity and fingerprint for every
+  submitted row. It does not become a cache entry merely because Anthropic
+  returned `succeeded`; a crash before destination confirmation must not claim
+  delivery.
+- `errored`, `expired` and `canceled` rows are never cached. A missing,
+  corrupt, stale or mismatched sidecar is a cache miss, but a known pending
+  batch is not a cache miss that may be resubmitted; it must be resumed or
+  surfaced as unresolved.
+- After terminal application, the ordinary complete-run pruning rules apply.
+  Pending rows and unresolved submission records are retained until resolved.
+
+`drt run --dry-run` renders and counts prompts, reports the planned request and
+byte partitioning, and checks both guards without creating or polling a batch.
+`drt plan` has the same no-side-effect behavior and reports batch output as
+unavailable/non-deterministic; it may show the deterministic row/custom-ID
+planning metadata only when that metadata is safe to expose. `drt apply` remains
+fail-closed for AI. In particular, `drt apply --exact` is **not allowed** for
+`mode: batch`: a plan cannot contain a future batch ID, asynchronous result set
+or approved model output artifact, and exact replay must never create a new
+batch as a side effect.
+
+### 6. Per-row DLQ mapping
+
+Terminal non-success results are attributed by `custom_id`, never by result
+order:
+
+| Anthropic result | drt outcome | First-release action |
+|---|---|---|
+| `succeeded` with valid structured output | success | Merge `row.ai`, then use the normal destination path. |
+| `succeeded` with refusal, truncation, missing text, malformed JSON or schema failure | refusal/invalid output | Row-level DLQ with bounded category and stop reason; never blind-resubmit. |
+| `errored` | `batch_errored` | Row-level DLQ with only the bounded provider error category/request ID metadata; no automatic new batch. |
+| `expired` | `batch_expired` | Row-level DLQ; do not assume the request was processed and do not resubmit automatically. |
+| `canceled` | `batch_canceled` | Row-level DLQ; successful rows processed before cancellation remain eligible for destination loading. |
+
+Anthropic documents that `errored` can include invalid requests and internal
+server errors, and that cancellation/expiration are not billed for requests
+that were not sent. Those facts make the row outcome observable, but they do
+not provide a drt-wide replay contract. The conservative first release sends
+all three terminal categories to DLQ and does not create a replacement batch
+automatically. A future amendment may permit a bounded retry of a specifically
+verified `errored` subtype or an operator-approved expired/canceled replay.
+
+### 7. Privacy and retention
+
+Anthropic's documented batch retention means masked prompts and model outputs
+are held by Anthropic for up to 29 days after batch creation unless the
+operator deletes the batch under the provider's documented lifecycle. drt must
+document this alongside the existing `sync.mask` requirement and must not imply
+that masking is optional because the API is discounted.
+
+The drt batch sidecar can contain masked row snapshots and validated model
+outputs. It inherits the configured state backend's encryption, access control,
+retention and object-store conditional-write policy. The implementation must:
+
+- exclude prompts, outputs, row snapshots, API keys and raw provider errors from
+  logs, alerts, plans, `run_results.json` and generic DLQ records;
+- expose only bounded batch ID/status/count metadata in normal logs, with batch
+  IDs treated as operationally sensitive identifiers;
+- delete the post-mask recovery manifest after terminal destination/observer
+  completion, retaining only the existing cache entries needed by
+  `skip_unchanged`; and
+- provide an explicit operator cleanup path for provider-side batches after
+  results are safely consumed, without deleting an in-progress batch silently.
+
+The 29-day provider retention and Workspace isolation are verified
+documentation claims. The exact account-level deletion, training, zero-data-
+retention and cloud-hosted terms for a deployment are **not verified by this
+ADR** and remain the operator's Anthropic contract/compliance responsibility.
+
+### 8. Open questions and recommendations
+
+1. **Can a lost create response be reconciled automatically?** The current
+   docs do not verify create idempotency or a request idempotency key.
+   **Recommendation:** no automatic retry or guessed list match; persist
+   `submission_unknown`, block the sync, and design an owner-approved
+   reconciliation command separately.
+2. **Should drt retry terminal `errored` rows?** Anthropic documents that some
+   server errors have no created Message and can be retried, but the stable
+   error taxonomy and SDK exposure for the pinned implementation are not yet
+   verified here. **Recommendation:** DLQ all `errored` rows first; add subtype
+   retries only with a provider-contract test and a separate safety decision.
+3. **Should one `drt run` wait for the full 24-hour provider window?** The API
+   is asynchronous, but the existing engine returns a completed destination
+   result only after it has enrichment output. **Recommendation:** wait and
+   poll by default, with the sidecar making a crash/restart safe; add a
+   non-blocking submit/resume CLI only as a separate lifecycle design.
+4. **What state backends can safely resume a batch?** The current AI cache
+   capability covers atomic local, GCS and S3 sidecars; warehouse support is
+   not established by the existing code. **Recommendation:** enable batch mode
+   only for a backend with atomic sidecar compare-and-swap and secure retention;
+   reject unsupported backends rather than falling back to process memory.
+5. **Can results be atomically coupled to destination delivery?** No generic
+   cross-system transaction is verified. **Recommendation:** preserve the
+   existing keyed/replay-safe destination restrictions and state plainly that
+   batch prevents duplicate model submissions, not exactly-once destination
+   delivery.
+6. **Should prompt caching be disabled for batch?** Anthropic documents batch
+   prompt caching as best effort, not deterministic. **Recommendation:** allow
+   the existing stable-prefix setting, but never count a cache hit as a guard or
+   billing assumption and report no cache guarantee.
+
+### 9. Test tiers and live-smoke gate
+
+All PR and CI tests use a fake batch client; no Anthropic key, SDK network call
+or live batch is permitted. The fake must cover:
+
+- request construction, JSON Schema/output parsing, masking, custom-ID syntax,
+  out-of-order results, duplicate/unknown/missing IDs and 100,000/256 MB
+  partitioning;
+- preflight `max_rows`, `max_input_tokens`, byte guards and
+  `skip_unchanged` exclusions before the first submit;
+- proven pre-send retry versus commit-then-drop/ambiguous create, asserting
+  that the latter produces no second submit;
+- persistence of a returned batch ID before polling, process crash/restart
+  during status polling, result-stream retry, stale leases and config-fingerprint
+  mismatch;
+- partial cancellation, per-row `errored`/`expired`/`canceled`, refusal,
+  truncation, malformed output, schema failure, `on_error: fail` and
+  `on_error: skip` watermark/DLQ behavior;
+- destination success followed by a crash, proving the sidecar does not claim
+  an unconfirmed cache entry and documenting the destination replay boundary;
+- dry-run/plan/apply rejection, including the explicit `apply --exact` batch
+  prohibition; and
+- redaction of prompts, outputs, row snapshots, credentials and provider error
+  text from all operational artifacts.
+
+Live smoke is a manual, owner-approved test only, using a non-production
+workspace/key, explicit request/token/spend bounds, a pinned SDK/API version and
+an approved model. It must verify one small out-of-order batch, status polling,
+streamed results, expiry/cancellation handling where safely reproducible, actual
+usage/price treatment and provider-side cleanup. A green fake-client suite does
+not claim live Message Batches compatibility.
+
+### 10. Implementation PR breakdown
+
+| PR | Slice | Main acceptance criteria |
+|---:|---|---|
+| 1 | Config and capability seam | Add `mode: batch`, bounded `batch` settings and an additive batch-capability protocol; reject unsupported providers/backends before spend; preserve frozen Protocols and lazy imports. |
+| 2 | Durable batch sidecar | Add atomic prepared/submitting/accepted/in-progress/ended state, custom-ID manifests, leases, config fingerprints, crash-resume reads and `submission_unknown` blocking; cover local/GCS/S3 only where their conditional-write guarantees are proven. |
+| 3 | Anthropic adapter | Implement pinned Message Batches create/retrieve/results operations, request-size partitioning, streamed JSONL parsing, status/result types and SDK retry disablement behind a fakeable client. Record verified versus unverified API assumptions in adapter tests/docs. |
+| 4 | Engine integration | Implement preflight guards, skip/cache interaction, submit → poll → custom-ID mapping, sequential multi-batch execution, existing row merge, destination path, watermark rules and `on_error` behavior. |
+| 5 | Recovery, privacy and CLI surfaces | Add bounded status/cleanup diagnostics, pending/submission-unknown messaging, redaction, DLQ categories and explicit dry-run/plan/apply/`--exact` behavior without exposing payloads. |
+| 6 | Owner-approved live smoke and release docs | Run the pinned non-production smoke with explicit limits, document provider retention/cleanup and operational recovery, and only then decide whether the proposed amendment can be accepted. |
+
 ## FOURTH AMENDMENT (2026-12-19) — prompt files, static context and tracing
 
 - **Status:** Accepted 2026-12-19 (owner approved sections 1-3, 5 and metadata-only tracing; per-run narrative stays deferred; content tracing is NOT approved and needs a separate owner decision)
