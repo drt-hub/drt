@@ -141,6 +141,33 @@ class _ConnectionProxy:
         self._connection.close()
 
 
+class _FetchallFailureResult:
+    """Keep real DuckDB metadata while making read-back fail at fetch time."""
+
+    def __init__(self, result: Any, message: str) -> None:
+        self._result = result
+        self._message = message
+        self.description = result.description
+
+    def fetchall(self) -> Any:
+        raise RuntimeError(self._message)
+
+
+class _ReadBackFailureConnection:
+    """Run the query on DuckDB, then fail only at the result conversion edge."""
+
+    def __init__(self, connection: Any, message: str) -> None:
+        self._connection = connection
+        self._message = message
+
+    def execute(self, query: str, *params: Any) -> Any:
+        result = self._connection.execute(query, *params)
+        return _FetchallFailureResult(result, self._message)
+
+    def close(self) -> None:
+        self._connection.close()
+
+
 def _destination_with_proxy(
     destination: DuckDBDestination,
     path: Path,
@@ -360,6 +387,53 @@ def test_real_duckdb_float32_requires_an_exact_python_float(tmp_path: Path) -> N
     rounded = compute_diff([{"id": 2, "value": 0.1}], config, _options())
     assert not rounded.supported
     assert "exact REAL" in (rounded.fallback_reason or "")
+
+    overflowing = compute_diff([{"id": 5, "value": 1e40}], config, _options())
+    assert not overflowing.supported
+    assert "exact REAL" in (overflowing.fallback_reason or "")
+
+
+@pytest.mark.parametrize(
+    ("message", "fallback_reason"),
+    [
+        (
+            "pytz is required to convert TIMESTAMPTZ values",
+            "DuckDB TIMESTAMPTZ read-back is unavailable without optional pytz; "
+            "install drt-core[duckdb].",
+        ),
+        (
+            "ordinary DuckDB read failure",
+            "could not read the DuckDB destination for the diff: RuntimeError",
+        ),
+    ],
+)
+def test_real_duckdb_read_back_failures_are_reported_without_empty_diff(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    message: str,
+    fallback_reason: str,
+) -> None:
+    path = tmp_path / "read-back-failure.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, value INTEGER)")
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    def connect_with_failure(_config: DuckDBDestinationConfig) -> _ReadBackFailureConnection:
+        return _ReadBackFailureConnection(duckdb.connect(str(path), read_only=True), message)
+
+    monkeypatch.setattr(
+        DuckDBDestination,
+        "_connect_read_only",
+        staticmethod(connect_with_failure),
+    )
+
+    result = compute_diff([{"id": 1, "value": 7}], config, _options())
+
+    assert not result.supported
+    assert result.total_destination_rows is None
+    assert result.added == []
+    assert result.updated == []
+    assert result.deleted == []
+    assert result.fallback_reason == fallback_reason
 
 
 def test_real_duckdb_timestamptz_compares_instants_across_session_timezones(
@@ -1014,6 +1088,10 @@ def test_compute_diff_duckdb_decimal_value_is_exact_across_source_scale(
     rounded = compute_diff([{"id": 1, "value": Decimal("12.345")}], config, _options())
     assert not rounded.supported
     assert "round-trip" in (rounded.fallback_reason or "")
+
+    non_finite = compute_diff([{"id": 1, "value": Decimal("NaN")}], config, _options())
+    assert not non_finite.supported
+    assert "not an exact DECIMAL(10,2) round-trip" in (non_finite.fallback_reason or "")
 
 
 @pytest.mark.parametrize(
