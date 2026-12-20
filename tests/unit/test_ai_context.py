@@ -6,6 +6,7 @@ import hashlib
 import json
 from collections.abc import Iterator
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 import pytest
@@ -15,7 +16,7 @@ from drt.ai.providers.anthropic import AnthropicAdapter
 from drt.ai.providers.gemini import GeminiAdapter
 from drt.ai.providers.openai import OpenAIAdapter
 from drt.cli.output import print_dry_run_summary
-from drt.config.ai import AiConfig
+from drt.config.ai import AiConfig, AiContextBlock
 from drt.config.ai_prompt import (
     context_preamble,
     context_text_info,
@@ -23,9 +24,9 @@ from drt.config.ai_prompt import (
     load_context_file,
 )
 from drt.config.credentials import BigQueryProfile
-from drt.config.fingerprint import sync_fingerprints
+from drt.config.fingerprint import _prompt_file_digest, sync_fingerprints
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
-from drt.config.parser import load_syncs_safe
+from drt.config.parser import _expand_sync_env_vars, expand_sync_vars, load_syncs, load_syncs_safe
 from drt.destinations.base import SyncResult
 from drt.engine.plan import canonical_sync_dump
 from drt.engine.sync import _ai_request_fingerprint, run_sync
@@ -115,6 +116,36 @@ def test_context_names_are_unique_and_literal() -> None:
         context_text_info("rules", "x" * (1024 * 1024 + 1))
 
 
+def test_context_validator_handles_non_mapping_and_optional_sources() -> None:
+    with pytest.raises(ValueError):
+        AiContextBlock.model_validate("not a mapping")
+    assert AiContextBlock._validate_literal_text(None) is None
+    assert AiContextBlock._validate_file_shape(None) is None
+    with pytest.raises(ValueError, match="text exceeds"):
+        AiContextBlock._validate_literal_text("x" * (1024 * 1024 + 1))
+
+
+def test_load_context_blocks_rejects_malformed_runtime_blocks(tmp_path: Path) -> None:
+    cases = (
+        (SimpleNamespace(text="rules"), "name must be a non-empty string"),
+        (SimpleNamespace(name="rules"), "exactly one of text or file"),
+        (SimpleNamespace(name="rules", text=42), "text must be a string"),
+        (SimpleNamespace(name="rules", file=42), "file must be a string"),
+    )
+    for block, message in cases:
+        with pytest.raises(ValueError, match=message):
+            load_context_blocks(tmp_path, [block])
+
+
+def test_load_context_blocks_rejects_stale_block_metadata_and_shape(tmp_path: Path) -> None:
+    block = SimpleNamespace(name="rules", text="A", file=None)
+    info = context_text_info("rules", "B")
+    with pytest.raises(ValueError, match="block changed"):
+        load_context_blocks(tmp_path, [block], expected=(info,))
+    with pytest.raises(ValueError, match="block list changed"):
+        load_context_blocks(tmp_path, [], expected=(info,))
+
+
 def test_context_file_validation_rejects_traversal_and_symlinks(tmp_path: Path) -> None:
     (tmp_path / "syncs").mkdir()
     sync_path = tmp_path / "syncs" / "enrich.yml"
@@ -200,6 +231,95 @@ def test_context_file_content_changes_state_modified_fingerprint(tmp_path: Path)
     before = sync_fingerprints(tmp_path)["enrich"]
     (tmp_path / "rules.md").write_text("B")
     assert sync_fingerprints(tmp_path)["enrich"] != before
+
+
+def test_context_expansion_preserves_literal_blocks_in_both_parser_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("DRT_CONTEXT_ENV", "expanded")
+    context = [{"name": "rules", "text": "literal context"}]
+    with_hooks = {
+        "name": "enrich",
+        "model": "SELECT 1",
+        "sync": {
+            "ai": {"model": "{{ var('model_name') }}", "context": context},
+            "hooks": {"on_run_start": ["SELECT '${DRT_CONTEXT_ENV}'"]},
+        },
+    }
+    expanded = _expand_sync_env_vars(with_hooks)
+    assert expanded["sync"]["ai"]["context"] == context
+    assert expanded["sync"]["hooks"] == {"on_run_start": ["SELECT 'expanded'"]}
+
+    rendered = expand_sync_vars(with_hooks, {"model_name": "claude-test"})
+    assert rendered["sync"]["ai"]["context"] == context
+    assert rendered["sync"]["ai"]["model"] == "claude-test"
+    assert rendered["sync"]["hooks"] == with_hooks["sync"]["hooks"]
+
+    without_hooks = {
+        "name": "enrich",
+        "model": "SELECT 1",
+        "sync": {"ai": {"model": "{{ var('model_name') }}", "context": context}},
+    }
+    rendered_without_hooks = expand_sync_vars(without_hooks, {"model_name": "claude-test"})
+    assert rendered_without_hooks["sync"]["ai"]["context"] == context
+    assert rendered_without_hooks["sync"]["ai"]["model"] == "claude-test"
+
+
+def test_context_file_is_loaded_by_normal_load_syncs(tmp_path: Path) -> None:
+    (tmp_path / "syncs").mkdir()
+    (tmp_path / "rules.md").write_text("RULES", encoding="utf-8")
+    (tmp_path / "syncs" / "enrich.yml").write_text(
+        "name: enrich\nmodel: SELECT 1\ndestination:\n"
+        "  type: rest_api\n  url: https://example.invalid\nsync:\n"
+        "  ai:\n    model: claude-test\n    prompt: classify\n"
+        "    context:\n      - name: rules\n        file: rules.md\n"
+        "    output_schema: {type: object}\n"
+    )
+    sync = load_syncs(tmp_path)[0]
+    assert sync.sync.ai is not None
+    assert sync.sync.ai._context_info[0].text == "RULES"
+
+
+def test_context_fingerprint_returns_unavailable_for_malformed_dependencies(tmp_path: Path) -> None:
+    base = {"sync": {"ai": {"context": [{"name": "rules", "text": "RULES"}]}}}
+    assert _prompt_file_digest({"sync": {"ai": {"prompt_file": 42}}}, tmp_path) == "unavailable"
+    assert (
+        _prompt_file_digest({"sync": {"ai": {"prompt_file": "missing.md"}}}, tmp_path)
+        == "unavailable"
+    )
+    assert (
+        _prompt_file_digest({"sync": {"ai": {"context": "not-a-list"}}}, tmp_path) == "unavailable"
+    )
+    assert (
+        _prompt_file_digest({"sync": {"ai": {"context": ["not-a-block"]}}}, tmp_path)
+        == "unavailable"
+    )
+    assert _prompt_file_digest({"sync": {"ai": {"context": [{"text": "RULES"}]}}}, tmp_path) == (
+        "unavailable"
+    )
+    assert (
+        _prompt_file_digest(
+            {"sync": {"ai": {"context": [{"name": "rules", "file": "missing.md"}]}}}, tmp_path
+        )
+        == "unavailable"
+    )
+    assert (
+        _prompt_file_digest(
+            {"sync": {"ai": {"context": [{"name": "rules", "value": "RULES"}]}}}, tmp_path
+        )
+        == "unavailable"
+    )
+    assert _prompt_file_digest(base, tmp_path)
+
+
+def test_anthropic_context_and_prompt_cache_share_system_prompt() -> None:
+    config = _config(
+        prompt_cache=True,
+        context=[{"name": "rules", "text": "RULES"}],
+    )
+    request = AnthropicAdapter(client=object()).render_request(config, "ROW")
+    assert "[context:rules]" in request.system_prompt
+    assert "Return exactly one JSON object" in request.system_prompt
 
 
 def test_context_is_counted_in_uncached_token_guard(tmp_path: Path) -> None:
