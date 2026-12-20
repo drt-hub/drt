@@ -39,16 +39,32 @@ ROOT = Path(__file__).resolve().parent.parent
 DOC = ROOT / "docs" / "guides" / "destination-capability-matrix.md"
 EVIDENCE = Path(__file__).resolve().with_name("capability_matrix_evidence.yml")
 
-DESTINATIONS = (
-    "duckdb",
-    "sqlserver",
-    "clickhouse",
-    "postgres",
-    "mysql",
-    "snowflake",
-    "databricks",
-    "bigquery",
-)
+# Elasticsearch is configured in ``destinations_sql.py`` but writes documents
+# through an API rather than rows to a SQL/warehouse table. Keep that decision
+# explicit so a new SQL/warehouse registration cannot silently disappear from
+# this matrix.
+EXCLUDED_DESTINATIONS = {
+    "elasticsearch": (
+        "Document API destination; it has no comparable SQL/warehouse table-write semantics."
+    ),
+}
+SQL_CONFIG_MODULE = "drt.config.destinations_sql"
+
+
+def registered_matrix_destinations() -> tuple[str, ...]:
+    """Return registered SQL/warehouse destinations covered by this matrix."""
+    registered = {
+        name
+        for name, (config_class, _) in registry._destination_registry.items()
+        if config_class.__module__ == SQL_CONFIG_MODULE
+    }
+    excluded = set(EXCLUDED_DESTINATIONS)
+    unknown_exclusions = excluded - set(registry._destination_registry)
+    if unknown_exclusions:
+        raise ValueError(
+            "destination exclusions are not registered: " + ", ".join(sorted(unknown_exclusions))
+        )
+    return tuple(sorted(registered - excluded))
 
 
 @dataclass(frozen=True)
@@ -117,7 +133,12 @@ def _replace_strategies(implementation: type[Any], modes: set[str]) -> str:
         or ("_swap_shadow_created" in source and "copy_table(" in source)
     )
     if swap_supported:
-        strategies.append("swap")
+        # BigQuery rejects swap for partition decorators (``table$YYYYMMDD``)
+        # in _validate_sync_options; only base-table targets support it.
+        partition_swap_rejected = (
+            "replace_strategy: swap" in source and "partition-decorated target" in source
+        )
+        strategies.append("swap (base tables only)" if partition_swap_rejected else "swap")
     return " / ".join(strategies) or "replace (strategy not classified)"
 
 
@@ -210,7 +231,7 @@ def _guards(implementation: object, modes: set[str], implementation_class: type[
 
 def build_capabilities() -> tuple[Capabilities, ...]:
     rows: list[Capabilities] = []
-    for name in DESTINATIONS:
+    for name in registered_matrix_destinations():
         config_class, implementation_ref = registry._destination_registry[name]
         implementation_class = (
             implementation_ref.resolve()
@@ -280,8 +301,9 @@ def load_evidence(path: Path = EVIDENCE) -> dict[str, Evidence]:
     if not isinstance(raw, Mapping) or not isinstance(raw.get("destinations"), Mapping):
         raise ValueError(f"{path} must contain a destinations mapping")
     entries = raw["destinations"]
-    unknown = sorted(set(entries) - set(DESTINATIONS))
-    missing = sorted(set(DESTINATIONS) - set(entries))
+    destinations = registered_matrix_destinations()
+    unknown = sorted(set(entries) - set(destinations))
+    missing = sorted(set(destinations) - set(entries))
     if unknown or missing:
         detail = []
         if unknown:
@@ -290,7 +312,8 @@ def load_evidence(path: Path = EVIDENCE) -> dict[str, Evidence]:
             detail.append("missing destinations: " + ", ".join(missing))
         raise ValueError("; ".join(detail))
     result: dict[str, Evidence] = {}
-    for name in DESTINATIONS:
+    referenced_tests: set[str] = set()
+    for name in destinations:
         entry = entries[name]
         if not isinstance(entry, Mapping) or not isinstance(entry.get("evidence_tier"), str):
             raise ValueError(f"{path}: {name} needs a string evidence_tier")
@@ -303,7 +326,38 @@ def load_evidence(path: Path = EVIDENCE) -> dict[str, Evidence]:
             raise ValueError(f"{path}: {name}.tests has missing files: {', '.join(missing_tests)}")
         if not isinstance(notes, list) or not all(isinstance(item, str) for item in notes):
             raise ValueError(f"{path}: {name}.notes must be a list of strings")
+        referenced_tests.update(tests)
         result[name] = Evidence(entry["evidence_tier"], tuple(tests), tuple(notes))
+
+    exclusions = raw.get("excluded_tests", {})
+    if not isinstance(exclusions, Mapping) or not all(
+        isinstance(item, str) for item in exclusions.values()
+    ):
+        raise ValueError(f"{path}: excluded_tests must map paths to reasons")
+    missing_excluded = [item for item in exclusions if not (ROOT / item).is_file()]
+    if missing_excluded:
+        raise ValueError(f"{path}: excluded_tests has missing files: {', '.join(missing_excluded)}")
+
+    required_tests = {
+        str(item.relative_to(ROOT))
+        for directory, pattern in (
+            (ROOT / "tests" / "integration" / "local_sql", "test_*.py"),
+            (ROOT / "tests" / "integration" / "dwh", "test_*_smoke.py"),
+        )
+        for item in directory.glob(pattern)
+        if item.is_file()
+    }
+    uncovered = sorted(required_tests - referenced_tests - set(exclusions))
+    if uncovered:
+        raise ValueError(
+            f"{path}: real-engine test files are not referenced or excluded: {', '.join(uncovered)}"
+        )
+    stale_exclusions = sorted(set(exclusions) - required_tests)
+    if stale_exclusions:
+        raise ValueError(
+            f"{path}: excluded_tests contains files outside the real-engine test set: "
+            + ", ".join(stale_exclusions)
+        )
     return result
 
 
@@ -387,8 +441,9 @@ def render(evidence: Mapping[str, Evidence] | None = None) -> str:
         "When a capability or connector implementation changes, run "
         "`python scripts/gen_capability_matrix.py`. "
         "CI runs the same command with `--check`; a stale committed page fails the drift check. "
-        "Only test evidence and explanatory notes belong in the YAML input, and its destination "
-        "keys are validated against this matrix's eight destinations.",
+        "Only test evidence and explanatory notes belong in the YAML input. Its destination "
+        "keys are validated against the registered SQL/warehouse destinations; intentionally "
+        "excluded destinations and excluded real-engine tests must carry a reason.",
         "",
     ]
     return "\n".join(lines)

@@ -39,8 +39,9 @@ def test_audit_asymmetries_are_reflected_in_runtime_matrix() -> None:
         assert rows[name].warehouse_state == "yes (state / history / DLQ)"
     for name in ("duckdb", "sqlserver", "clickhouse", "mysql"):
         assert rows[name].warehouse_state == "no"
-    for name in ("clickhouse", "postgres", "mysql", "snowflake", "databricks", "bigquery"):
+    for name in ("clickhouse", "postgres", "mysql", "snowflake", "databricks"):
         assert rows[name].replace == "truncate / swap"
+    assert rows["bigquery"].replace == "truncate / swap (base tables only)"
     assert rows["clickhouse"].plan_readback == "full plan + dry-run read-back (full scan)"
     assert "keyed dry-run read-back" not in rows["clickhouse"].plan_readback
 
@@ -65,3 +66,49 @@ def test_evidence_rejects_missing_destination(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="missing destinations: duckdb"):
         module.load_evidence(path)
+
+
+def test_registered_sql_destination_must_have_evidence(tmp_path: Path, monkeypatch) -> None:
+    module = _generator()
+    config_class = type("NewSqlDestinationConfig", (), {})
+    config_class.__module__ = module.SQL_CONFIG_MODULE
+    monkeypatch.setitem(
+        module.registry._destination_registry,
+        "new_sql",
+        (config_class, object),
+    )
+    path = tmp_path / "evidence.yml"
+    path.write_text(module.EVIDENCE.read_text())
+
+    with pytest.raises(ValueError, match="missing destinations: new_sql"):
+        module.load_evidence(path)
+
+
+def test_evidence_rejects_unreferenced_real_engine_test(tmp_path: Path) -> None:
+    module = _generator()
+    data = yaml.safe_load(module.EVIDENCE.read_text())
+    data["destinations"]["bigquery"]["tests"].remove(
+        "tests/integration/dwh/test_bigquery_sparse_merge_smoke.py"
+    )
+    path = tmp_path / "evidence.yml"
+    path.write_text(yaml.safe_dump(data, sort_keys=False))
+
+    with pytest.raises(ValueError, match="test_bigquery_sparse_merge_smoke.py"):
+        module.load_evidence(path)
+
+
+def test_evidence_can_explicitly_exclude_real_engine_test(tmp_path: Path) -> None:
+    module = _generator()
+    data = yaml.safe_load(module.EVIDENCE.read_text())
+    data["destinations"]["bigquery"]["tests"].remove(
+        "tests/integration/dwh/test_bigquery_sparse_merge_smoke.py"
+    )
+    data["excluded_tests"] = {
+        "tests/integration/dwh/test_bigquery_sparse_merge_smoke.py": (
+            "covered by a separate provider contract"
+        )
+    }
+    path = tmp_path / "evidence.yml"
+    path.write_text(yaml.safe_dump(data, sort_keys=False))
+
+    assert module.load_evidence(path)["bigquery"].tier == "live cloud smoke"

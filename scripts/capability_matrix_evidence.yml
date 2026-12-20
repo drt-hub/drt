@@ -23,6 +23,7 @@ destinations:
       - tests/unit/test_clickhouse_managed_destination_tables.py
       - tests/unit/test_plan_coverage.py
       - tests/integration/local_sql/test_clickhouse_managed_destination_tables_smoke.py
+      - tests/integration/local_sql/test_clickhouse_managed_schema_ignore_smoke.py
       - tests/integration/local_sql/test_clickhouse_runtime_guards_smoke.py
       - tests/integration/local_sql/test_mirror_diff_strategy_smoke.py
     notes:
@@ -35,9 +36,20 @@ destinations:
       - tests/unit/test_runtime_guards_sql.py
       - tests/unit/test_plan_coverage.py
       - tests/integration/local_sql/test_postgres_destination_hooks_smoke.py
+      - tests/integration/local_sql/test_audit_trail_smoke.py
+      - tests/integration/local_sql/test_diff_incremental_smoke.py
+      - tests/integration/local_sql/test_heterogeneous_batch_smoke.py
+      - tests/integration/local_sql/test_idempotency_ledger_smoke.py
       - tests/integration/local_sql/test_managed_destination_tables_smoke.py
+      - tests/integration/local_sql/test_managed_table_primitive_smoke.py
+      - tests/integration/local_sql/test_mirror_diff_strategy_smoke.py
       - tests/integration/local_sql/test_write_policy_smoke.py
       - tests/integration/local_sql/test_plan_apply_smoke.py
+      - tests/integration/local_sql/test_postgres_scope_probe_smoke.py
+      - tests/integration/local_sql/test_review_demo_smoke.py
+      - tests/integration/local_sql/test_runtime_guards_smoke.py
+      - tests/integration/local_sql/test_skip_rollback_dataloss_smoke.py
+      - tests/integration/local_sql/test_tracked_mirror_no_ddl_smoke.py
       - tests/integration/local_sql/test_warehouse_state_backend_smoke.py
     notes:
       - PostgreSQL is the only destination with the post_load SQL-hook capability.
@@ -46,11 +58,15 @@ destinations:
     tests:
       - tests/unit/test_plan_coverage.py
       - tests/unit/test_runtime_guards_sql.py
+      - tests/integration/local_sql/test_mysql_column_case_smoke.py
       - tests/integration/local_sql/test_mysql_hooks_smoke.py
       - tests/integration/local_sql/test_managed_destination_tables_smoke.py
       - tests/integration/local_sql/test_write_policy_smoke.py
       - tests/integration/local_sql/test_mysql_match_policy_smoke.py
       - tests/integration/local_sql/test_plan_apply_smoke.py
+      - tests/integration/local_sql/test_runtime_guards_smoke.py
+      - tests/integration/local_sql/test_skip_rollback_dataloss_smoke.py
+      - tests/integration/local_sql/test_tracked_mirror_no_ddl_smoke.py
       - tests/integration/local_sql/test_warehouse_state_backend_smoke.py
   snowflake:
     evidence_tier: live cloud smoke
@@ -60,7 +76,9 @@ destinations:
       - tests/unit/test_state_warehouse_snowflake.py
       - tests/unit/test_plan_coverage.py
       - tests/integration/dwh/test_snowflake_smoke.py
+      - tests/integration/dwh/test_snowflake_backfill_smoke.py
       - tests/integration/dwh/test_snowflake_diff_incremental_smoke.py
+      - tests/integration/dwh/test_snowflake_managed_table_smoke.py
       - tests/integration/dwh/test_snowflake_plan_apply_fidelity_smoke.py
       - tests/integration/dwh/test_snowflake_runtime_guards_smoke.py
       - tests/integration/dwh/test_snowflake_warehouse_state_smoke.py
@@ -75,7 +93,10 @@ destinations:
       - tests/unit/test_state_warehouse_databricks.py
       - tests/unit/test_plan_coverage.py
       - tests/integration/dwh/test_databricks_smoke.py
+      - tests/integration/dwh/test_databricks_backfill_smoke.py
       - tests/integration/dwh/test_databricks_diff_incremental_smoke.py
+      - tests/integration/dwh/test_databricks_managed_table_smoke.py
+      - tests/integration/dwh/test_databricks_mirror_diff_smoke.py
       - tests/integration/dwh/test_databricks_plan_apply_fidelity_smoke.py
       - tests/integration/dwh/test_databricks_runtime_guards_smoke.py
       - tests/integration/dwh/test_databricks_warehouse_state_smoke.py
@@ -90,9 +111,15 @@ destinations:
       - tests/unit/test_state_warehouse_bigquery.py
       - tests/unit/test_plan_coverage.py
       - tests/integration/dwh/test_bigquery_smoke.py
+      - tests/integration/dwh/test_bigquery_backfill_smoke.py
       - tests/integration/dwh/test_bigquery_diff_incremental_smoke.py
+      - tests/integration/dwh/test_bigquery_managed_table_smoke.py
+      - tests/integration/dwh/test_bigquery_mirror_diff_smoke.py
+      - tests/integration/dwh/test_bigquery_replace_mirror_smoke.py
       - tests/integration/dwh/test_bigquery_runtime_guards_smoke.py
+      - tests/integration/dwh/test_bigquery_sparse_merge_smoke.py
       - tests/integration/dwh/test_bigquery_warehouse_state_smoke.py
       - tests/integration/dwh/test_bigquery_write_policy_smoke.py
     notes:
       - No destination manage_table field; managed-table primitives are source-side only.
+      - Replace swap is supported only for base tables; partition-decorated targets such as `table$20261005` must use truncate.
