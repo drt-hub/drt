@@ -70,6 +70,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Static AI context blocks** (ADR 0028, fourth amendment PR 3): `sync.ai.context`
+  accepts an ordered list of uniquely named literal `text` or project-relative
+  `file` blocks. Blocks are framed as provider system content for every AI
+  provider, included in uncached token guards and request fingerprints, and
+  exposed in dry-run output only as names, sizes, paths and SHA-256 hashes.
+  Traversal, symlink, remote, environment-interpolated and Jinja context is
+  rejected; context content is excluded from logs, plans, run results, alerts
+  and DLQ entries.
 - **Agent skills and docs**: retry safety now documents delivery-unknown
   recovery, `destination.retry_creates`, keyed/reconcilable creates, supported
   windowed backfill limits, Kafka, Zendesk bulk polling, and Salesforce Bulk

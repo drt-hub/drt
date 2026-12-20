@@ -17,7 +17,13 @@ from pydantic import (
     model_validator,
 )
 
-from drt.config.ai_prompt import PromptFileInfo, _normalise_relative_path
+from drt.config.ai_prompt import (
+    MAX_CONTEXT_BLOCKS,
+    ContextBlockInfo,
+    PromptFileInfo,
+    _normalise_relative_path,
+    context_text_info,
+)
 from drt.config.duration import parse_duration
 from drt.templates.renderer import validate_sandboxed_template_syntax
 
@@ -105,6 +111,61 @@ class AiBatchConfig(BaseModel):
         return value
 
 
+class AiContextBlock(BaseModel):
+    """One literal, repository-owned static context block."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "oneOf": [
+                {"required": ["text"], "not": {"required": ["file"]}},
+                {"required": ["file"], "not": {"required": ["text"]}},
+            ]
+        },
+    )
+
+    name: StrictStr = Field(min_length=1, max_length=256)
+    text: StrictStr | None = Field(default=None, min_length=1)
+    file: StrictStr | None = Field(default=None, min_length=1)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _require_one_content_source(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        has_text = value.get("text") is not None
+        has_file = value.get("file") is not None
+        if has_text == has_file:
+            raise ValueError("sync.ai.context blocks require exactly one of text or file.")
+        return value
+
+    @field_validator("text")
+    @classmethod
+    def _validate_literal_text(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if any(marker in value for marker in ("${", "{{", "{%", "{#")):
+            raise ValueError(
+                "sync.ai.context text must be literal static content, not an environment "
+                "expression or Jinja template."
+            )
+        if value.lstrip().lower().startswith(("http://", "https://", "file://")):
+            raise ValueError("sync.ai.context text must not be a remote resource reference.")
+        try:
+            context_text_info("context", value)
+        except ValueError as exc:
+            raise ValueError(str(exc).replace("name", "text", 1)) from None
+        return value
+
+    @field_validator("file")
+    @classmethod
+    def _validate_file_shape(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        _, normalized = _normalise_relative_path(value, field_name="context")
+        return normalized
+
+
 class AiConfig(BaseModel):
     """The provider-neutral, phase-one ``sync.ai`` configuration boundary."""
 
@@ -134,6 +195,7 @@ class AiConfig(BaseModel):
     compatible_profile: AiCompatibleProfileConfig | None = None
     prompt: str | None = Field(default=None, min_length=1)
     prompt_file: StrictStr | None = Field(default=None, min_length=1)
+    context: list[AiContextBlock] = Field(default_factory=list, max_length=MAX_CONTEXT_BLOCKS)
     output_schema: dict[str, Any]
     max_rows: int = Field(default=1000, gt=0)
     max_input_tokens: int = Field(default=200_000, gt=0)
@@ -146,6 +208,15 @@ class AiConfig(BaseModel):
     auth: AiAuthConfig = Field(default_factory=AiAuthConfig)
     batch: AiBatchConfig | None = None
     _prompt_file_info: PromptFileInfo | None = PrivateAttr(default=None)
+    _context_info: tuple[ContextBlockInfo, ...] = PrivateAttr(default=())
+
+    @field_validator("context")
+    @classmethod
+    def _validate_context_names(cls, value: list[AiContextBlock]) -> list[AiContextBlock]:
+        names = [block.name for block in value]
+        if len(names) != len(set(names)):
+            raise ValueError("sync.ai.context block names must be unique.")
+        return value
 
     @model_validator(mode="before")
     @classmethod
