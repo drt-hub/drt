@@ -12,7 +12,11 @@ import pytest
 
 pytest.importorskip("fastmcp", reason="requires drt-core[mcp]")
 
-from drt.mcp._context import ManifestPathError, resolve_manifest_path  # noqa: E402
+from drt.mcp._context import (  # noqa: E402
+    ManifestPathError,
+    McpContext,
+    resolve_manifest_path,
+)
 from drt.mcp.server import create_server  # noqa: E402
 
 
@@ -105,6 +109,184 @@ def test_resolve_manifest_path_accepts_nested_project_file(tmp_path: Path) -> No
     manifest.write_text("{}")
 
     assert resolve_manifest_path(tmp_path, "artifacts/manifest.json") == manifest.resolve()
+
+
+def test_resolve_manifest_path_rejects_symlink_swap_before_descriptor_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text('{"safe": true}')
+    outside = tmp_path.parent / "outside-after-validation.json"
+    outside.write_text('{"secret": "must not be read"}')
+    real_open = os.open
+    swapped = False
+
+    def open_with_swap(
+        path: object,
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        nonlocal swapped
+        if path == "manifest.json" and dir_fd is not None and not swapped:
+            manifest.unlink()
+            manifest.symlink_to(outside)
+            swapped = True
+        return real_open(path, flags, mode, dir_fd=dir_fd)
+
+    monkeypatch.setattr(os, "open", open_with_swap)
+
+    with pytest.raises(ManifestPathError, match="manifest_path"):
+        resolve_manifest_path(tmp_path, "manifest.json")
+    assert swapped
+
+
+def test_resolve_manifest_path_reads_open_inode_after_path_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text('{"safe": true}')
+    outside = tmp_path.parent / "outside-after-open.json"
+    outside.write_text('{"secret": "must not be read"}')
+    real_open = os.open
+    swapped = False
+
+    def open_then_swap(
+        path: object,
+        flags: int,
+        mode: int = 0o777,
+        *,
+        dir_fd: int | None = None,
+    ) -> int:
+        nonlocal swapped
+        fd = real_open(path, flags, mode, dir_fd=dir_fd)
+        if path == "manifest.json" and dir_fd is not None and not swapped:
+            manifest.unlink()
+            manifest.symlink_to(outside)
+            swapped = True
+        return fd
+
+    monkeypatch.setattr(os, "open", open_then_swap)
+
+    safe_manifest_path = resolve_manifest_path(tmp_path, "manifest.json")
+    try:
+        assert safe_manifest_path.read_bytes() == b'{"safe": true}'
+    finally:
+        safe_manifest_path.close()
+    assert swapped
+
+
+def test_descriptor_safe_manifest_path_lifecycle(tmp_path: Path) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text('{"safe": true}')
+
+    safe_manifest_path = resolve_manifest_path(tmp_path, "manifest.json")
+    assert safe_manifest_path.read_text() == '{"safe": true}'
+    assert safe_manifest_path.exists()
+    assert safe_manifest_path.is_file()
+    assert safe_manifest_path.resolve() is safe_manifest_path
+    safe_manifest_path.close()
+
+    with pytest.raises(FileNotFoundError):
+        safe_manifest_path.read_bytes()
+    assert not safe_manifest_path.exists()
+    assert not safe_manifest_path.is_file()
+
+
+def test_resolve_manifest_path_rejects_unsupported_descriptor_platform(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("{}")
+    monkeypatch.setattr("drt.mcp._context._OPEN_SUPPORTS_DIR_FD", False)
+
+    with pytest.raises(ManifestPathError, match="unsupported"):
+        resolve_manifest_path(tmp_path, "manifest.json")
+
+
+def test_resolve_manifest_path_rejects_directory_and_empty_paths(tmp_path: Path) -> None:
+    (tmp_path / "directory").mkdir()
+
+    with pytest.raises(ManifestPathError, match="regular file"):
+        resolve_manifest_path(tmp_path, "directory")
+    with pytest.raises(ManifestPathError, match="file inside"):
+        resolve_manifest_path(tmp_path, ".")
+
+
+def test_resolve_manifest_path_normalizes_safe_parent_component(tmp_path: Path) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("{}")
+
+    safe_manifest_path = resolve_manifest_path(tmp_path, "nested/../manifest.json")
+    safe_manifest_path.close()
+    assert safe_manifest_path == manifest.resolve()
+
+
+def test_descriptor_safe_manifest_path_handles_fstat_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("{}")
+    safe_manifest_path = resolve_manifest_path(tmp_path, "manifest.json")
+
+    def fail_fstat(_fd: int) -> os.stat_result:
+        raise OSError("gone")
+
+    monkeypatch.setattr(os, "fstat", fail_fstat)
+    try:
+        assert not safe_manifest_path.exists()
+        assert not safe_manifest_path.is_file()
+    finally:
+        safe_manifest_path.close()
+
+
+def test_resolve_manifest_path_maps_open_value_error_to_safe_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_open(*args: Any, **kwargs: Any) -> int:
+        raise ValueError("unsupported")
+
+    monkeypatch.setattr(os, "open", fail_open)
+
+    with pytest.raises(ManifestPathError, match="could not be resolved safely"):
+        resolve_manifest_path(tmp_path, "manifest.json")
+
+
+def test_resolve_manifest_path_maps_project_resolution_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def fail_resolve(_self: Path) -> Path:
+        raise OSError("unavailable")
+
+    monkeypatch.setattr(Path, "resolve", fail_resolve)
+
+    with pytest.raises(ManifestPathError, match="could not be resolved safely"):
+        resolve_manifest_path(tmp_path, "manifest.json")
+
+
+def test_resolve_manifest_path_handles_close_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("{}")
+
+    def fail_close(_fd: int) -> None:
+        raise OSError("already closed")
+
+    monkeypatch.setattr(os, "close", fail_close)
+    safe_manifest_path = resolve_manifest_path(tmp_path, "manifest.json")
+    safe_manifest_path.close()
+
+
+def test_context_closes_explicit_manifest_handles(tmp_path: Path) -> None:
+    _write_project(tmp_path)
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("{}")
+    ctx = McpContext(tmp_path)
+
+    assert [sync.name for sync in ctx.load_syncs(manifest_path="manifest.json")] == ["notify"]
+    assert ctx.load_syncs_safe(manifest_path="manifest.json").errors == {}
 
 
 @pytest.mark.asyncio

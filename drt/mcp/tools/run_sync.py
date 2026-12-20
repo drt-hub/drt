@@ -88,7 +88,10 @@ def run_sync(
         # (an MCP caller passes an already-structured dict, not `'k: v, k2: v2'`).
         resolved_vars = resolve_project_vars(ctx.project_dir, cli_vars=vars)
         safe_manifest_path = resolve_manifest_path(ctx.project_dir, manifest_path)
-        sync = ctx.find_sync(sync_name, vars=resolved_vars, manifest_path=safe_manifest_path)
+        try:
+            sync = ctx.find_sync(sync_name, vars=resolved_vars, manifest_path=safe_manifest_path)
+        finally:
+            safe_manifest_path.close()
     except ValidationError as exc:
         return {"error": format_validation_error(exc)}
     except ManifestPathError as exc:

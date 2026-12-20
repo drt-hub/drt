@@ -51,11 +51,14 @@ def get_manifest(
     except ManifestPathError as exc:
         return {"error": str(exc), "code": "invalid_manifest_path"}
 
-    manifest = build_manifest(
-        ctx.project_dir,
-        include_state=include_state,
-        full_labels=full_labels,
-        history_depth=history_depth,
-        manifest_path=safe_manifest_path,
-    ).to_dict()
+    try:
+        manifest = build_manifest(
+            ctx.project_dir,
+            include_state=include_state,
+            full_labels=full_labels,
+            history_depth=history_depth,
+            manifest_path=safe_manifest_path,
+        ).to_dict()
+    finally:
+        safe_manifest_path.close()
     return _drop_embedded_runtime_values(manifest)

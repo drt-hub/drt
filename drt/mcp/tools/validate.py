@@ -49,7 +49,10 @@ def validate(
     except ManifestPathError as exc:
         return {"valid": [], "errors": {"manifest_path": [str(exc)]}}
 
-    result = ctx.load_syncs_safe(manifest_path=safe_manifest_path)
+    try:
+        result = ctx.load_syncs_safe(manifest_path=safe_manifest_path)
+    finally:
+        safe_manifest_path.close()
     candidates = result.selection_candidates
     parseable_syncs = list(candidates if isinstance(candidates, list) else result.syncs)
     candidate_names = {sync.name for sync in parseable_syncs}

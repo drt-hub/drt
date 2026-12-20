@@ -83,15 +83,18 @@ def plan(
 
     try:
         safe_manifest_path = resolve_manifest_path(ctx.project_dir, manifest_path)
-        planned = compute_plan(
-            sync_name,
-            redact_keys=redact_keys,
-            cursor_value=cursor_value,
-            cli_vars=vars,
-            profile_name=profile_name,
-            manifest_path=safe_manifest_path,
-            project_dir=ctx.project_dir,
-        ).plan
+        try:
+            planned = compute_plan(
+                sync_name,
+                redact_keys=redact_keys,
+                cursor_value=cursor_value,
+                cli_vars=vars,
+                profile_name=profile_name,
+                manifest_path=safe_manifest_path,
+                project_dir=ctx.project_dir,
+            ).plan
+        finally:
+            safe_manifest_path.close()
     except ManifestPathError as e:
         return {"error": str(e), "code": "invalid_manifest_path"}
     except PlanCliError as e:
