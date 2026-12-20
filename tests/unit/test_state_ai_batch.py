@@ -147,6 +147,77 @@ def test_custom_ids_are_random_salted_and_bounded() -> None:
     assert "customer-1" not in first
 
 
+@pytest.mark.parametrize(
+    ("sync_run_id", "batch_ordinal"),
+    [(None, 0), ("", 0), ("run-1", True), ("run-1", -1)],
+)
+def test_custom_id_rejects_invalid_inputs(sync_run_id: object, batch_ordinal: object) -> None:
+    with pytest.raises(ValueError):
+        make_custom_id(sync_run_id, batch_ordinal)  # type: ignore[arg-type]
+
+
+def _record_with_entry(
+    post_mask_row: object,
+    *,
+    cursor: object = None,
+    identity_hash: str = "sha256:" + "c" * 64,
+    custom_id: str | None = None,
+    mask_contract: dict[str, object] | None = None,
+) -> AiBatchRecord:
+    entry_id = custom_id or make_custom_id("edge", 0)
+    row = post_mask_row if isinstance(post_mask_row, dict) else post_mask_row
+    return replace(
+        _record(),
+        custom_id_manifest={
+            entry_id: AiBatchManifestEntry(entry_id, row, cursor, identity_hash)  # type: ignore[arg-type]
+        },
+        manifest_allowlist=tuple(row) if isinstance(row, dict) else (),
+        mask_contract=mask_contract or {},
+    )
+
+
+def test_manifest_validation_rejects_nested_sensitive_data_and_bad_shapes(
+    tmp_path: Path,
+) -> None:
+    store = LocalAiBatchStore(tmp_path)
+    invalid_records = [
+        _record_with_entry("not-an-object"),
+        _record_with_entry({"nested": [{"password": "secret"}]}),
+        _record_with_entry({}, identity_hash="not-a-hash"),
+        _record_with_entry({}, cursor=[]),
+        _record_with_entry({"value": {1, 2}}),
+        _record_with_entry({"email": "raw"}, mask_contract={"email": []}),
+    ]
+    for invalid in invalid_records:
+        with pytest.raises(AiBatchCorruptError):
+            store.create_prepared(invalid)
+
+
+def test_manifest_validation_collects_nested_strings_and_accepts_truncation(
+    tmp_path: Path,
+) -> None:
+    store = LocalAiBatchStore(tmp_path)
+    safe = _record_with_entry({"nested": ["safe"]})
+    assert store.create_prepared(safe).custom_id_manifest
+
+    truncated = _record_with_entry(
+        {"email": "abc"},
+        mask_contract={"email": {"strategy": "truncate", "length": 3}},
+    )
+    assert LocalAiBatchStore(tmp_path / "second").create_prepared(truncated).custom_id_manifest
+
+
+def test_manifest_validation_rejects_identity_embedded_in_custom_id(tmp_path: Path) -> None:
+    identity = "a" * 16
+    record = _record_with_entry(
+        {},
+        identity_hash=identity,
+        custom_id="x" + identity,
+    )
+    with pytest.raises(AiBatchCorruptError, match="row identity"):
+        LocalAiBatchStore(tmp_path).create_prepared(record)
+
+
 def test_stale_lease_can_be_reclaimed_but_active_lease_refuses_second_owner(
     tmp_path: Path,
 ) -> None:
@@ -531,6 +602,66 @@ def test_get_rejects_a_record_under_the_wrong_sync_path(tmp_path: Path) -> None:
     saved["sync_name"] = "other-sync"
     path.write_text(json.dumps(saved))
     with pytest.raises(AiBatchCorruptError, match="does not match"):
+        store.get("enrich")
+
+
+def test_local_store_returns_none_for_a_missing_record_and_guards_cleanup(
+    tmp_path: Path,
+) -> None:
+    store = LocalAiBatchStore(tmp_path)
+    assert store.get("missing") is None
+    with pytest.raises(AiBatchNotFoundError):
+        store.cleanup("missing", config_fingerprint="fp-1")
+
+    store.create_prepared(_record())
+    with pytest.raises(AiBatchInvalidTransitionError, match="only an applied"):
+        store.cleanup("enrich", config_fingerprint="fp-1")
+
+
+def test_local_store_rejects_invalid_initial_state_and_record_shapes(tmp_path: Path) -> None:
+    store = LocalAiBatchStore(tmp_path)
+    with pytest.raises(AiBatchInvalidTransitionError, match="start in prepared"):
+        store.create_prepared(replace(_record(), state="submitting"))
+    with pytest.raises(AiBatchCorruptError, match="missing batch_id"):
+        store.create_prepared(replace(_record(), state="accepted"))
+    with pytest.raises(AiBatchCorruptError, match="lease owner epoch"):
+        store.create_prepared(
+            replace(
+                _record(),
+                lease=AiBatchLease(
+                    "worker|epoch=2|token=" + "a" * 32,
+                    "2026-12-21T00:00:00+00:00",
+                ),
+            )
+        )
+
+
+def test_local_store_rejects_malformed_json_during_read_and_update(tmp_path: Path) -> None:
+    store = LocalAiBatchStore(tmp_path)
+    path = tmp_path / ".drt/state/ai-batch/enrich.json"
+    path.parent.mkdir(parents=True)
+    path.write_text("{")
+    with pytest.raises(AiBatchCorruptError, match="is corrupt"):
+        store.get("enrich")
+    with pytest.raises(AiBatchCorruptError, match="is corrupt"):
+        store.create_prepared(_record())
+
+
+def test_record_json_rejects_non_list_allowlist_and_audit(tmp_path: Path) -> None:
+    store = LocalAiBatchStore(tmp_path)
+    store.create_prepared(_record())
+    path = tmp_path / ".drt/state/ai-batch/enrich.json"
+    saved = json.loads(path.read_text())
+
+    saved["manifest_allowlist"] = "email"
+    path.write_text(json.dumps(saved))
+    with pytest.raises(AiBatchCorruptError, match="manifest_allowlist"):
+        store.get("enrich")
+
+    saved["manifest_allowlist"] = ["customer_id", "email"]
+    saved["last_applied_identity_hashes"] = "not-a-list"
+    path.write_text(json.dumps(saved))
+    with pytest.raises(AiBatchCorruptError, match="identity audit"):
         store.get("enrich")
 
 
