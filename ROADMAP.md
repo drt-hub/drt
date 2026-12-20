@@ -348,8 +348,8 @@ Released as **v1.3.0** on 2026-11-06. See [CHANGELOG.md](CHANGELOG.md#130---2026
 |---|---|---|
 | Run-level AI narrative (a table-wide explanation) | ADR first (bounded chunk-and-reduce aggregation, token budget, delivery target), implementation in v1.6 | design review only |
 | `--diff-fields` ([#471](https://github.com/drt-hub/drt/issues/471)) | small CLI addition, pulled into v1.5.1 | nothing |
-| Delta Lake / Iceberg writers ([#1403](https://github.com/drt-hub/drt/issues/1403)) | feasibility ADR, then implementation; verified locally (local files and a local catalog, no cloud) | ADR approval |
-| Athena | decided in the same feasibility ADR; writes through Iceberg/Athena | a small AWS account (per-query scan cost) |
+| Delta Lake / Iceberg writers ([#1403](https://github.com/drt-hub/drt/issues/1403)) | [ADR 0031](docs/adr/0031-delta-iceberg-athena-writers.md) proposed; direct writers first, verified locally (local files and a local catalog, no cloud) | ADR approval |
+| Athena | [ADR 0031](docs/adr/0031-delta-iceberg-athena-writers.md) proposes an optional Iceberg/Athena backend after direct writers | a small AWS account (per-query scan cost) |
 | Redshift ([#1402](https://github.com/drt-hub/drt/issues/1402), ADR 0029) | code on the PostgreSQL base, mocks plus PostgreSQL-compatible tests first | an AWS account and a spend cap for a live smoke; otherwise ships as "not verified live" |
 | MotherDuck | after DuckDB reaches the warehouse tier (v1.5.3); lifts the `md:` rejection | a free-tier account and token; approval for a short live check |
 | HubSpot ([#472](https://github.com/drt-hub/drt/issues/472), [#1237](https://github.com/drt-hub/drt/issues/1237)) | continue the bounded API-read plan work (#1305) | a free developer test account |
