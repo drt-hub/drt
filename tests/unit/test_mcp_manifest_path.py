@@ -296,8 +296,15 @@ def test_descriptor_safe_manifest_path_handles_fstat_failure(
     manifest.write_text("{}")
     safe_manifest_path = resolve_manifest_path(tmp_path, "manifest.json")
 
-    def fail_fstat(_fd: int) -> os.stat_result:
-        raise OSError("gone")
+    real_fstat = os.fstat
+    manifest_fd = safe_manifest_path._manifest_fd
+
+    def fail_fstat(fd: int) -> os.stat_result:
+        # Only the manifest descriptor fails: a global os.fstat failure also
+        # breaks pytest's own capture/teardown on some Python versions (3.11).
+        if fd == manifest_fd:
+            raise OSError("gone")
+        return real_fstat(fd)
 
     monkeypatch.setattr(os, "fstat", fail_fstat)
     try:
