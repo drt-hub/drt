@@ -48,6 +48,13 @@ drt reads the matching model node from project-relative
 `drt validate`, `run`, `plan`, `apply`, or `docs generate` when the artifact
 lives elsewhere. drt never invokes dbt; build the manifest before running drt.
 
+The MCP equivalents accept the same `manifest_path` option, but it is a
+server-boundary safety rule that the value must be relative to the MCP
+project. The resolved file and every directory component must remain inside
+the server's canonical `project_dir`; absolute paths, `..` escapes, and
+symlink escapes are rejected with a structured, content-free error. This MCP
+restriction does not change the CLI's `--manifest-path` behavior.
+
 Resolution happens once while the sync config is loaded. The normalized result
 is stored in the same internal `columns` list as a hand-written declaration,
 so the engine and docs paths are identical and a manifest changed during a run
