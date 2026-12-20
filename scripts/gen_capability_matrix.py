@@ -13,6 +13,7 @@ import inspect
 import sys
 from collections.abc import Mapping
 from dataclasses import dataclass
+from fnmatch import fnmatchcase
 from importlib import import_module
 from pathlib import Path
 from typing import Any, get_args
@@ -38,33 +39,18 @@ from drt.sources.base import ManagedTableCapable, SnapshotDiffSource, SqlHookSou
 ROOT = Path(__file__).resolve().parent.parent
 DOC = ROOT / "docs" / "guides" / "destination-capability-matrix.md"
 EVIDENCE = Path(__file__).resolve().with_name("capability_matrix_evidence.yml")
-
-# Elasticsearch is configured in ``destinations_sql.py`` but writes documents
-# through an API rather than rows to a SQL/warehouse table. Keep that decision
-# explicit so a new SQL/warehouse registration cannot silently disappear from
-# this matrix.
-EXCLUDED_DESTINATIONS = {
-    "elasticsearch": (
-        "Document API destination; it has no comparable SQL/warehouse table-write semantics."
-    ),
-}
 SQL_CONFIG_MODULE = "drt.config.destinations_sql"
 
 
-def registered_matrix_destinations() -> tuple[str, ...]:
-    """Return registered SQL/warehouse destinations covered by this matrix."""
-    registered = {
-        name
-        for name, (config_class, _) in registry._destination_registry.items()
-        if config_class.__module__ == SQL_CONFIG_MODULE
-    }
-    excluded = set(EXCLUDED_DESTINATIONS)
-    unknown_exclusions = excluded - set(registry._destination_registry)
-    if unknown_exclusions:
-        raise ValueError(
-            "destination exclusions are not registered: " + ", ".join(sorted(unknown_exclusions))
-        )
-    return tuple(sorted(registered - excluded))
+def registered_destinations() -> tuple[str, ...]:
+    """Return every destination currently registered by drt."""
+    return tuple(sorted(registry._destination_registry))
+
+
+def registered_matrix_destinations(excluded: set[str] | None = None) -> tuple[str, ...]:
+    """Return registered destinations that have matrix rows."""
+    excluded = excluded or set()
+    return tuple(sorted(set(registered_destinations()) - excluded))
 
 
 @dataclass(frozen=True)
@@ -72,6 +58,15 @@ class Evidence:
     tier: str
     tests: tuple[str, ...]
     notes: tuple[str, ...]
+    cells: Mapping[str, str]
+    symbol_checks: tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True)
+class DestinationExclusion:
+    name: str
+    reason: str
+    patterns: tuple[str, ...]
 
 
 @dataclass(frozen=True)
@@ -127,18 +122,11 @@ def _replace_strategies(implementation: type[Any], modes: set[str]) -> str:
     strategies = ["truncate"] if "TRUNCATE" in source or "WRITE_TRUNCATE" in source else []
     own_swap = implementation.__dict__.get("_complete_swap")
     swap_source = inspect.getsource(own_swap) if own_swap is not None else ""
-    swap_supported = (
-        "EXCHANGE TABLES" in source
-        or (own_swap is not None and "not support" not in swap_source.casefold())
-        or ("_swap_shadow_created" in source and "copy_table(" in source)
+    swap_supported = "EXCHANGE TABLES" in source or (
+        own_swap is not None and "not support" not in swap_source.casefold()
     )
     if swap_supported:
-        # BigQuery rejects swap for partition decorators (``table$YYYYMMDD``)
-        # in _validate_sync_options; only base-table targets support it.
-        partition_swap_rejected = (
-            "replace_strategy: swap" in source and "partition-decorated target" in source
-        )
-        strategies.append("swap (base tables only)" if partition_swap_rejected else "swap")
+        strategies.append("swap")
     return " / ".join(strategies) or "replace (strategy not classified)"
 
 
@@ -229,9 +217,10 @@ def _guards(implementation: object, modes: set[str], implementation_class: type[
     return "yes (engine create/update/delete guards)"
 
 
-def build_capabilities() -> tuple[Capabilities, ...]:
+def build_capabilities(evidence: Mapping[str, Evidence] | None = None) -> tuple[Capabilities, ...]:
+    evidence = evidence or load_evidence()
     rows: list[Capabilities] = []
-    for name in registered_matrix_destinations():
+    for name in evidence:
         config_class, implementation_ref = registry._destination_registry[name]
         implementation_class = (
             implementation_ref.resolve()
@@ -268,7 +257,9 @@ def build_capabilities() -> tuple[Capabilities, ...]:
             Capabilities(
                 name=name,
                 write_modes=_write_modes(config_class, implementation_class),
-                replace=_replace_strategies(implementation_class, modes),
+                replace=evidence[name].cells.get(
+                    "replace", _replace_strategies(implementation_class, modes)
+                ),
                 mirror=_mirror_capabilities(implementation_class, modes),
                 managed_tables=_managed_tables(config_class, implementation),
                 plan_readback=_plan_readback(
@@ -296,14 +287,93 @@ def build_capabilities() -> tuple[Capabilities, ...]:
     return tuple(rows)
 
 
+def _destination_exclusions(raw: Mapping[str, Any], path: Path) -> tuple[DestinationExclusion, ...]:
+    entries = raw.get("destination_exclusions", {})
+    if not isinstance(entries, Mapping):
+        raise ValueError(f"{path}: destination_exclusions must be a mapping")
+
+    registered = set(registered_destinations())
+    exclusions: list[DestinationExclusion] = []
+    covered: set[str] = set()
+    for name, entry in entries.items():
+        if not isinstance(name, str) or not isinstance(entry, Mapping):
+            raise ValueError(f"{path}: destination exclusions must map names to mappings")
+        reason = entry.get("reason")
+        patterns = entry.get("patterns")
+        if not isinstance(reason, str) or not reason:
+            raise ValueError(f"{path}: {name} needs a non-empty exclusion reason")
+        if (
+            not isinstance(patterns, list)
+            or not patterns
+            or not all(isinstance(item, str) and item for item in patterns)
+        ):
+            raise ValueError(f"{path}: {name}.patterns must be a non-empty list of strings")
+        matched = {item for item in registered if any(item == pattern for pattern in patterns)}
+        unknown_patterns = sorted(set(patterns) - matched)
+        if unknown_patterns:
+            raise ValueError(
+                f"{path}: {name}.patterns are not registered destinations: "
+                + ", ".join(unknown_patterns)
+            )
+        overlap = sorted(covered & matched)
+        if overlap:
+            raise ValueError(f"{path}: destination exclusions overlap: " + ", ".join(overlap))
+        covered.update(matched)
+        exclusions.append(DestinationExclusion(name, reason, tuple(patterns)))
+
+    return tuple(exclusions)
+
+
+def _required_evidence_files() -> set[str]:
+    """Return test files whose evidence must be accounted for.
+
+    ``__pycache__`` is ignored because it is an interpreter artifact, not a test
+    file that can be reviewed or listed in the YAML.
+    """
+    required = {
+        str(item.relative_to(ROOT))
+        for item in (ROOT / "tests" / "integration" / "local_sql").rglob("*")
+        if item.is_file() and "__pycache__" not in item.parts
+    }
+    required.update(
+        str(item.relative_to(ROOT))
+        for item in (ROOT / "tests" / "integration").rglob("*smoke*.py")
+        if item.is_file()
+    )
+    for directory in (ROOT / "tests" / "unit", ROOT / "tests" / "integration"):
+        required.update(
+            str(item.relative_to(ROOT))
+            for item in directory.rglob("*.py")
+            if item.is_file() and "destination" in item.name.lower()
+        )
+    return required
+
+
+def _matching_patterns(patterns: Mapping[str, str], required: set[str]) -> set[str]:
+    matched: set[str] = set()
+    for pattern in patterns:
+        matches = {item for item in required if fnmatchcase(item, pattern)}
+        if not matches:
+            raise ValueError(f"excluded_tests pattern matches no required test files: {pattern}")
+        matched.update(matches)
+    return matched
+
+
 def load_evidence(path: Path = EVIDENCE) -> dict[str, Evidence]:
     raw = yaml.safe_load(path.read_text())
     if not isinstance(raw, Mapping) or not isinstance(raw.get("destinations"), Mapping):
         raise ValueError(f"{path} must contain a destinations mapping")
     entries = raw["destinations"]
-    destinations = registered_matrix_destinations()
-    unknown = sorted(set(entries) - set(destinations))
+    destination_exclusions = _destination_exclusions(raw, path)
+    excluded_destinations = {
+        pattern for exclusion in destination_exclusions for pattern in exclusion.patterns
+    }
+    destinations = registered_matrix_destinations(excluded_destinations)
+    unknown = sorted(set(entries) - set(registered_destinations()))
     missing = sorted(set(destinations) - set(entries))
+    overlaps = sorted(set(entries) & excluded_destinations)
+    if overlaps:
+        raise ValueError("destinations are both rows and exclusions: " + ", ".join(overlaps))
     if unknown or missing:
         detail = []
         if unknown:
@@ -319,6 +389,8 @@ def load_evidence(path: Path = EVIDENCE) -> dict[str, Evidence]:
             raise ValueError(f"{path}: {name} needs a string evidence_tier")
         tests = entry.get("tests", [])
         notes = entry.get("notes", [])
+        cells = entry.get("cells", {})
+        symbol_checks = entry.get("symbol_checks", [])
         if not isinstance(tests, list) or not all(isinstance(item, str) for item in tests):
             raise ValueError(f"{path}: {name}.tests must be a list of strings")
         missing_tests = [item for item in tests if not (ROOT / item).is_file()]
@@ -326,37 +398,37 @@ def load_evidence(path: Path = EVIDENCE) -> dict[str, Evidence]:
             raise ValueError(f"{path}: {name}.tests has missing files: {', '.join(missing_tests)}")
         if not isinstance(notes, list) or not all(isinstance(item, str) for item in notes):
             raise ValueError(f"{path}: {name}.notes must be a list of strings")
+        if not isinstance(cells, Mapping) or not all(
+            isinstance(key, str) and isinstance(value, str) for key, value in cells.items()
+        ):
+            raise ValueError(f"{path}: {name}.cells must map cell names to strings")
+        if not isinstance(symbol_checks, list) or not all(
+            isinstance(item, Mapping)
+            and isinstance(item.get("module"), str)
+            and isinstance(item.get("symbol"), str)
+            for item in symbol_checks
+        ):
+            raise ValueError(f"{path}: {name}.symbol_checks must contain module/symbol mappings")
         referenced_tests.update(tests)
-        result[name] = Evidence(entry["evidence_tier"], tuple(tests), tuple(notes))
+        result[name] = Evidence(
+            entry["evidence_tier"],
+            tuple(tests),
+            tuple(notes),
+            dict(cells),
+            tuple((item["module"], item["symbol"]) for item in symbol_checks),
+        )
 
     exclusions = raw.get("excluded_tests", {})
     if not isinstance(exclusions, Mapping) or not all(
         isinstance(item, str) for item in exclusions.values()
     ):
         raise ValueError(f"{path}: excluded_tests must map paths to reasons")
-    missing_excluded = [item for item in exclusions if not (ROOT / item).is_file()]
-    if missing_excluded:
-        raise ValueError(f"{path}: excluded_tests has missing files: {', '.join(missing_excluded)}")
-
-    required_tests = {
-        str(item.relative_to(ROOT))
-        for directory, pattern in (
-            (ROOT / "tests" / "integration" / "local_sql", "test_*.py"),
-            (ROOT / "tests" / "integration" / "dwh", "test_*_smoke.py"),
-        )
-        for item in directory.glob(pattern)
-        if item.is_file()
-    }
-    uncovered = sorted(required_tests - referenced_tests - set(exclusions))
+    required_tests = _required_evidence_files()
+    matched_exclusions = _matching_patterns(exclusions, required_tests)
+    uncovered = sorted(required_tests - referenced_tests - matched_exclusions)
     if uncovered:
         raise ValueError(
             f"{path}: real-engine test files are not referenced or excluded: {', '.join(uncovered)}"
-        )
-    stale_exclusions = sorted(set(exclusions) - required_tests)
-    if stale_exclusions:
-        raise ValueError(
-            f"{path}: excluded_tests contains files outside the real-engine test set: "
-            + ", ".join(stale_exclusions)
         )
     return result
 
@@ -367,7 +439,8 @@ def _cell(value: str) -> str:
 
 def render(evidence: Mapping[str, Evidence] | None = None) -> str:
     evidence = dict(evidence or load_evidence())
-    rows = build_capabilities()
+    exclusions = _destination_exclusions(yaml.safe_load(EVIDENCE.read_text()), EVIDENCE)
+    rows = build_capabilities(evidence)
     lines = [
         "# Destination capability matrix",
         "",
@@ -375,8 +448,9 @@ def render(evidence: Mapping[str, Evidence] | None = None) -> str:
         "the connector registry, drt/engine/plan_coverage.py, and "
         "scripts/capability_matrix_evidence.yml. Do not edit by hand. -->",
         "",
-        "This matrix covers the SQL and warehouse destinations with comparable table-write "
-        "semantics. Capability cells are generated from the registered implementation and "
+        "This matrix covers registered SQL and warehouse destinations with comparable "
+        "table-write semantics. Capability cells are generated from the registered "
+        "implementation and "
         "runtime-checkable Protocols; plan status comes from `drt.engine.plan_coverage`. "
         "The evidence tier, test file list, and caveats are the small hand-maintained input "
         "in `scripts/capability_matrix_evidence.yml`.",
@@ -436,14 +510,29 @@ def render(evidence: Mapping[str, Evidence] | None = None) -> str:
         lines.append(f"| `{row.name}` | {_cell(item.tier)} | {tests} | {_cell(notes)} |")
     lines += [
         "",
+        "## Registered destinations outside this matrix",
+        "",
+        "These registered connectors are intentionally excluded because they do not write "
+        "warehouse tables. Exclusion patterns are exact registry names, so a newly registered "
+        "destination must be added here or receive a matrix row before `--check` can pass.",
+        "",
+        "| Exclusion | Registered destinations | Reason |",
+        "|---|---|---|",
+    ]
+    for exclusion in exclusions:
+        destinations = ", ".join(f"`{pattern}`" for pattern in exclusion.patterns)
+        lines.append(f"| `{exclusion.name}` | {destinations} | {_cell(exclusion.reason)} |")
+    lines += [
+        "",
         "## How to keep this page current",
         "",
         "When a capability or connector implementation changes, run "
         "`python scripts/gen_capability_matrix.py`. "
         "CI runs the same command with `--check`; a stale committed page fails the drift check. "
-        "Only test evidence and explanatory notes belong in the YAML input. Its destination "
-        "keys are validated against the registered SQL/warehouse destinations; intentionally "
-        "excluded destinations and excluded real-engine tests must carry a reason.",
+        "Only test evidence, hand-maintained cell overrides, symbol checks, and explanatory "
+        "notes belong in the YAML input. Every registered destination must have a row or an "
+        "exact-name exclusion with a reason. Every required test file must be listed or matched "
+        "by an excluded-test glob with a reason.",
         "",
     ]
     return "\n".join(lines)

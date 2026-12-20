@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import importlib
 import importlib.util
 import sys
 from pathlib import Path
@@ -68,7 +69,7 @@ def test_evidence_rejects_missing_destination(tmp_path: Path) -> None:
         module.load_evidence(path)
 
 
-def test_registered_sql_destination_must_have_evidence(tmp_path: Path, monkeypatch) -> None:
+def test_registered_destination_must_have_evidence(tmp_path: Path, monkeypatch) -> None:
     module = _generator()
     config_class = type("NewSqlDestinationConfig", (), {})
     config_class.__module__ = module.SQL_CONFIG_MODULE
@@ -81,6 +82,30 @@ def test_registered_sql_destination_must_have_evidence(tmp_path: Path, monkeypat
     path.write_text(module.EVIDENCE.read_text())
 
     with pytest.raises(ValueError, match="missing destinations: new_sql"):
+        module.load_evidence(path)
+
+
+def test_new_registered_destination_must_have_row_or_exclusion(tmp_path: Path, monkeypatch) -> None:
+    module = _generator()
+    config_class = type("NewSaaSDestinationConfig", (), {})
+    monkeypatch.setitem(module.registry._destination_registry, "new_saas", (config_class, object))
+    path = tmp_path / "evidence.yml"
+    path.write_text(module.EVIDENCE.read_text())
+
+    with pytest.raises(ValueError, match="missing destinations: new_saas"):
+        module.load_evidence(path)
+
+
+def test_destination_exclusion_must_match_registered_name(tmp_path: Path) -> None:
+    module = _generator()
+    data = yaml.safe_load(module.EVIDENCE.read_text())
+    data["destination_exclusions"]["not_a_warehouse_destination"]["patterns"].append(
+        "not_registered"
+    )
+    path = tmp_path / "evidence.yml"
+    path.write_text(yaml.safe_dump(data, sort_keys=False))
+
+    with pytest.raises(ValueError, match="not_registered"):
         module.load_evidence(path)
 
 
@@ -103,12 +128,47 @@ def test_evidence_can_explicitly_exclude_real_engine_test(tmp_path: Path) -> Non
     data["destinations"]["bigquery"]["tests"].remove(
         "tests/integration/dwh/test_bigquery_sparse_merge_smoke.py"
     )
-    data["excluded_tests"] = {
-        "tests/integration/dwh/test_bigquery_sparse_merge_smoke.py": (
-            "covered by a separate provider contract"
-        )
-    }
+    data.setdefault("excluded_tests", {})[
+        "tests/integration/dwh/test_bigquery_sparse_merge_smoke.py"
+    ] = "covered by a separate provider contract"
     path = tmp_path / "evidence.yml"
     path.write_text(yaml.safe_dump(data, sort_keys=False))
 
     assert module.load_evidence(path)["bigquery"].tier == "live cloud smoke"
+
+
+def test_evidence_can_exclude_required_tests_with_a_glob(tmp_path: Path) -> None:
+    module = _generator()
+    data = yaml.safe_load(module.EVIDENCE.read_text())
+    data["destinations"]["bigquery"]["tests"].remove(
+        "tests/integration/dwh/test_bigquery_sparse_merge_smoke.py"
+    )
+    data.setdefault("excluded_tests", {})["tests/integration/dwh/test_bigquery_*_smoke.py"] = (
+        "covered by a separate provider contract"
+    )
+    path = tmp_path / "evidence.yml"
+    path.write_text(yaml.safe_dump(data, sort_keys=False))
+
+    assert module.load_evidence(path)["bigquery"].tier == "live cloud smoke"
+
+
+def test_evidence_rejects_stale_exclusion_glob(tmp_path: Path) -> None:
+    module = _generator()
+    data = yaml.safe_load(module.EVIDENCE.read_text())
+    data["excluded_tests"] = {"tests/integration/no_longer_exists/*.py": "stale"}
+    path = tmp_path / "evidence.yml"
+    path.write_text(yaml.safe_dump(data, sort_keys=False))
+
+    with pytest.raises(ValueError, match="matches no required test files"):
+        module.load_evidence(path)
+
+
+def test_hand_maintained_symbol_checks_resolve() -> None:
+    module = _generator()
+
+    for evidence in module.load_evidence().values():
+        for module_name, symbol in evidence.symbol_checks:
+            target = importlib.import_module(module_name)
+            for part in symbol.split("."):
+                assert hasattr(target, part), f"{module_name}.{symbol} no longer exists"
+                target = getattr(target, part)
