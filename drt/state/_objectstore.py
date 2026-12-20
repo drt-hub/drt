@@ -302,6 +302,8 @@ class ObjectStoreAiBatchStore(_BatchStoreMixin, _ObjectStoreBase):
                 try:
                     body, token = self._client.read_for_update(key)
                     current = self._decode(body)
+                    if current is not None and current.sync_name != sync_name:
+                        raise AiBatchCorruptError("batch sidecar sync name does not match its path")
                     record, result = update(current)
                     self._client.write_if(key, self._encode(record), token)
                     return result

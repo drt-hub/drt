@@ -22,6 +22,7 @@ from drt.state.ai_batch import (
     AiBatchNotFoundError,
     AiBatchRecord,
     LocalAiBatchStore,
+    make_custom_id,
 )
 
 
@@ -45,6 +46,7 @@ class MemoryObjectClient:
 
 
 def _record() -> AiBatchRecord:
+    custom_id = make_custom_id("run-1", 0, "customer-1")
     return AiBatchRecord(
         sync_name="enrich",
         run_id="run-1",
@@ -53,13 +55,15 @@ def _record() -> AiBatchRecord:
         created_at="2026-12-20T00:00:00+00:00",
         expires_at="2026-12-21T00:00:00+00:00",
         custom_id_manifest={
-            "run-1_0_abc": AiBatchManifestEntry(
-                custom_id="run-1_0_abc",
-                post_mask_row={"customer_id": "hashed-id", "email": "masked@example.test"},
+            custom_id: AiBatchManifestEntry(
+                custom_id=custom_id,
+                post_mask_row={"customer_id": "a" * 64, "email": "[REDACTED]"},
                 cursor="2026-12-20T00:00:00+00:00",
-                identity_hash="sha256:identity",
+                identity_hash="sha256:" + "b" * 64,
             )
         },
+        manifest_allowlist=("customer_id", "email"),
+        mask_contract={"customer_id": "hash", "email": "redact"},
     )
 
 
@@ -79,11 +83,14 @@ def test_full_state_machine_scrubs_manifest_on_application(
     )
     store.create_prepared(_record())
 
+    prepared = store.get("enrich", config_fingerprint="fp-1")
+    assert prepared is not None
     claimed = store.claim(
         "enrich",
         owner="worker-a",
         lease_seconds=60,
         config_fingerprint="fp-1",
+        fencing_token=prepared.fencing_token,
         now=datetime(2026, 12, 20, tzinfo=timezone.utc),
     )
     assert claimed.state == "prepared"
@@ -93,6 +100,7 @@ def test_full_state_machine_scrubs_manifest_on_application(
             to_state=state,  # type: ignore[arg-type]
             owner="worker-a",
             config_fingerprint="fp-1",
+            fencing_token=claimed.fencing_token,
             batch_id="msgbatch_123" if state == "accepted" else None,
             now=datetime(2026, 12, 20, 0, 0, 1, tzinfo=timezone.utc),
         )
@@ -107,7 +115,7 @@ def test_full_state_machine_scrubs_manifest_on_application(
     recovered = store.get("enrich", config_fingerprint="fp-1")
     assert recovered is not None
     assert recovered.custom_id_manifest == {}
-    assert "masked@example.test" not in json.dumps(recovered.__dict__)
+    assert "[REDACTED]" not in json.dumps(recovered.__dict__)
     assert "prompt" not in json.dumps(recovered.__dict__)
     assert "api_key" not in json.dumps(recovered.__dict__)
     assert store.cleanup("enrich", config_fingerprint="fp-1").custom_id_manifest == {}
@@ -119,7 +127,7 @@ def test_local_record_survives_a_new_store_instance_and_rejects_duplicate_create
     LocalAiBatchStore(tmp_path).create_prepared(_record())
     resumed = LocalAiBatchStore(tmp_path).get("enrich", config_fingerprint="fp-1")
     assert resumed is not None
-    assert resumed.custom_id_manifest["run-1_0_abc"].post_mask_row["email"] == "masked@example.test"
+    assert next(iter(resumed.custom_id_manifest.values())).post_mask_row["email"] == "[REDACTED]"
     with pytest.raises(AiBatchAlreadyExistsError):
         LocalAiBatchStore(tmp_path).create_prepared(_record())
 
@@ -130,13 +138,23 @@ def test_stale_lease_can_be_reclaimed_but_active_lease_refuses_second_owner(
     store = LocalAiBatchStore(tmp_path)
     store.create_prepared(_record())
     first = datetime(2026, 12, 20, tzinfo=timezone.utc)
-    store.claim("enrich", owner="first", lease_seconds=10, config_fingerprint="fp-1", now=first)
+    prepared = store.get("enrich", config_fingerprint="fp-1")
+    assert prepared is not None
+    first_claim = store.claim(
+        "enrich",
+        owner="first",
+        lease_seconds=10,
+        config_fingerprint="fp-1",
+        fencing_token=prepared.fencing_token,
+        now=first,
+    )
     with pytest.raises(AiBatchLeaseError):
         store.claim(
             "enrich",
             owner="second",
             lease_seconds=10,
             config_fingerprint="fp-1",
+            fencing_token=first_claim.fencing_token,
             now=first + timedelta(seconds=5),
         )
     reclaimed = store.claim(
@@ -144,9 +162,132 @@ def test_stale_lease_can_be_reclaimed_but_active_lease_refuses_second_owner(
         owner="second",
         lease_seconds=10,
         config_fingerprint="fp-1",
+        fencing_token=first_claim.fencing_token,
         now=first + timedelta(seconds=11),
     )
     assert reclaimed.lease == AiBatchLease("second", "2026-12-20T00:00:21+00:00")
+
+
+def test_expired_holder_cannot_accept_after_fencing_takeover(tmp_path: Path) -> None:
+    store = LocalAiBatchStore(tmp_path)
+    store.create_prepared(_record())
+    start = datetime(2026, 12, 20, tzinfo=timezone.utc)
+    prepared = store.get("enrich", config_fingerprint="fp-1")
+    assert prepared is not None
+    first = store.claim(
+        "enrich",
+        owner="first",
+        lease_seconds=1,
+        config_fingerprint="fp-1",
+        fencing_token=prepared.fencing_token,
+        now=start,
+    )
+    submitting = store.transition(
+        "enrich",
+        to_state="submitting",
+        owner="first",
+        config_fingerprint="fp-1",
+        fencing_token=first.fencing_token,
+        now=start,
+    )
+    takeover = store.claim(
+        "enrich",
+        owner="second",
+        lease_seconds=30,
+        config_fingerprint="fp-1",
+        fencing_token=submitting.fencing_token,
+        now=start + timedelta(seconds=2),
+    )
+    with pytest.raises(AiBatchLeaseError):
+        store.transition(
+            "enrich",
+            to_state="accepted",
+            owner="first",
+            config_fingerprint="fp-1",
+            fencing_token=submitting.fencing_token,
+            batch_id="must-not-be-created",
+            now=start + timedelta(seconds=2),
+        )
+    accepted = store.transition(
+        "enrich",
+        to_state="accepted",
+        owner="second",
+        config_fingerprint="fp-1",
+        fencing_token=takeover.fencing_token,
+        batch_id="batch-2",
+        now=start + timedelta(seconds=2),
+    )
+    assert accepted.batch_id == "batch-2"
+
+
+def test_applied_record_is_reusable_and_retains_pruning_audit(tmp_path: Path) -> None:
+    store = LocalAiBatchStore(tmp_path)
+    store.create_prepared(_record())
+    prepared = store.get("enrich", config_fingerprint="fp-1")
+    assert prepared is not None
+    claimed = store.claim(
+        "enrich",
+        owner="worker",
+        lease_seconds=60,
+        config_fingerprint="fp-1",
+        fencing_token=prepared.fencing_token,
+    )
+    for state in ("submitting", "accepted", "in_progress", "ended", "applied"):
+        claimed = store.transition(
+            "enrich",
+            to_state=state,  # type: ignore[arg-type]
+            owner="worker",
+            config_fingerprint="fp-1",
+            fencing_token=claimed.fencing_token,
+            batch_id="batch-1" if state == "accepted" else None,
+        )
+    assert claimed.last_applied_run_id == "run-1"
+    assert claimed.last_applied_batch_id == "batch-1"
+    assert claimed.last_applied_identity_hashes == ("sha256:" + "b" * 64,)
+
+    next_run = replace(
+        _record(),
+        run_id="run-2",
+        created_at="2026-12-22T00:00:00+00:00",
+        expires_at="2026-12-23T00:00:00+00:00",
+    )
+    reusable = store.create_prepared(next_run)
+    assert reusable.state == "prepared"
+    assert reusable.run_id == "run-2"
+    assert reusable.fencing_token == claimed.fencing_token + 1
+    assert reusable.last_applied_run_id == "run-1"
+    assert reusable.custom_id_manifest
+
+
+def test_submission_unknown_cannot_be_reused_by_create_prepared(tmp_path: Path) -> None:
+    store = LocalAiBatchStore(tmp_path)
+    store.create_prepared(_record())
+    prepared = store.get("enrich", config_fingerprint="fp-1")
+    assert prepared is not None
+    claimed = store.claim(
+        "enrich",
+        owner="worker",
+        lease_seconds=60,
+        config_fingerprint="fp-1",
+        fencing_token=prepared.fencing_token,
+    )
+    submitting = store.transition(
+        "enrich",
+        to_state="submitting",
+        owner="worker",
+        config_fingerprint="fp-1",
+        fencing_token=claimed.fencing_token,
+    )
+    unknown = store.transition(
+        "enrich",
+        to_state="submission_unknown",
+        owner="worker",
+        config_fingerprint="fp-1",
+        fencing_token=submitting.fencing_token,
+    )
+    with pytest.raises(AiBatchAlreadyExistsError):
+        store.create_prepared(replace(_record(), run_id="run-2"))
+    assert unknown.state == "submission_unknown"
 
 
 def test_fingerprint_mismatch_is_a_hard_recovery_failure(tmp_path: Path) -> None:
@@ -155,18 +296,33 @@ def test_fingerprint_mismatch_is_a_hard_recovery_failure(tmp_path: Path) -> None
     with pytest.raises(AiBatchFingerprintMismatchError):
         store.get("enrich", config_fingerprint="changed")
     with pytest.raises(AiBatchFingerprintMismatchError):
-        store.claim("enrich", owner="worker", lease_seconds=30, config_fingerprint="changed")
+        store.claim(
+            "enrich",
+            owner="worker",
+            lease_seconds=30,
+            config_fingerprint="changed",
+            fencing_token=0,
+        )
 
 
 def test_submission_unknown_is_blocking_and_never_reinterpreted(tmp_path: Path) -> None:
     store = LocalAiBatchStore(tmp_path)
     store.create_prepared(_record())
-    store.claim("enrich", owner="worker", lease_seconds=60, config_fingerprint="fp-1")
+    prepared = store.get("enrich", config_fingerprint="fp-1")
+    assert prepared is not None
+    claimed = store.claim(
+        "enrich",
+        owner="worker",
+        lease_seconds=60,
+        config_fingerprint="fp-1",
+        fencing_token=prepared.fencing_token,
+    )
     unknown = store.transition(
         "enrich",
         to_state="submitting",
         owner="worker",
         config_fingerprint="fp-1",
+        fencing_token=claimed.fencing_token,
     )
     assert unknown.state == "submitting"
     unknown = store.transition(
@@ -174,16 +330,24 @@ def test_submission_unknown_is_blocking_and_never_reinterpreted(tmp_path: Path) 
         to_state="submission_unknown",
         owner="worker",
         config_fingerprint="fp-1",
+        fencing_token=unknown.fencing_token,
     )
     assert unknown.state == "submission_unknown"
     with pytest.raises(AiBatchInvalidTransitionError):
-        store.claim("enrich", owner="recovery", lease_seconds=60, config_fingerprint="fp-1")
+        store.claim(
+            "enrich",
+            owner="recovery",
+            lease_seconds=60,
+            config_fingerprint="fp-1",
+            fencing_token=unknown.fencing_token,
+        )
     with pytest.raises(AiBatchInvalidTransitionError):
         store.transition(
             "enrich",
             to_state="accepted",
             owner="worker",
             config_fingerprint="fp-1",
+            fencing_token=unknown.fencing_token,
             batch_id="must-not-be-created",
         )
 
@@ -206,11 +370,11 @@ def test_sensitive_manifest_fields_and_invalid_custom_ids_are_rejected(tmp_path:
         **{
             **sensitive.__dict__,
             "custom_id_manifest": {
-                "run-1_0_abc": AiBatchManifestEntry(
-                    "run-1_0_abc",
+                make_custom_id("sensitive"): AiBatchManifestEntry(
+                    make_custom_id("sensitive"),
                     {"api_key": "secret", "name": "masked"},
                     None,
-                    "hash",
+                    "sha256:" + "a" * 64,
                 )
             },
         }
@@ -223,12 +387,66 @@ def test_sensitive_manifest_fields_and_invalid_custom_ids_are_rejected(tmp_path:
         **{
             **invalid.__dict__,
             "custom_id_manifest": {
-                "not valid": AiBatchManifestEntry("not valid", {}, None, "hash")
+                "not valid": AiBatchManifestEntry("not valid", {}, None, "sha256:" + "a" * 64)
             },
         }
     )
     with pytest.raises(AiBatchCorruptError):
         store.create_prepared(invalid)
+
+
+def test_raw_custom_id_and_unmasked_snapshot_value_are_rejected(tmp_path: Path) -> None:
+    store = LocalAiBatchStore(tmp_path)
+    raw_id = replace(
+        _record(),
+        custom_id_manifest={
+            "customer-123": AiBatchManifestEntry(
+                "customer-123",
+                {"customer_id": "a" * 64, "email": "[REDACTED]"},
+                None,
+                "sha256:" + "a" * 64,
+            )
+        },
+    )
+    with pytest.raises(AiBatchCorruptError, match="custom_id"):
+        store.create_prepared(raw_id)
+
+    unmasked = replace(
+        _record(),
+        custom_id_manifest={
+            next(iter(_record().custom_id_manifest)): AiBatchManifestEntry(
+                next(iter(_record().custom_id_manifest)),
+                {"customer_id": "a" * 64, "email": "raw@example.test"},
+                None,
+                "sha256:" + "a" * 64,
+            )
+        },
+    )
+    with pytest.raises(AiBatchCorruptError, match="not masked"):
+        store.create_prepared(unmasked)
+
+
+def test_get_rejects_a_record_under_the_wrong_sync_path(tmp_path: Path) -> None:
+    store = LocalAiBatchStore(tmp_path)
+    store.create_prepared(_record())
+    path = tmp_path / ".drt/state/ai-batch/enrich.json"
+    saved = json.loads(path.read_text())
+    saved["sync_name"] = "other-sync"
+    path.write_text(json.dumps(saved))
+    with pytest.raises(AiBatchCorruptError, match="does not match"):
+        store.get("enrich")
+
+
+def test_object_store_get_rejects_a_record_under_the_wrong_sync_path() -> None:
+    client = MemoryObjectClient()
+    store = ObjectStoreAiBatchStore(client, prefix="team")
+    store.create_prepared(_record())
+    key = "team/state/ai-batch/enrich.json"
+    saved = json.loads(client.objects[key].decode())
+    saved["sync_name"] = "other-sync"
+    client.objects[key] = json.dumps(saved).encode()
+    with pytest.raises(AiBatchCorruptError, match="does not match"):
+        store.get("enrich")
 
 
 def test_concurrent_claim_has_one_winner(tmp_path: Path) -> None:
@@ -237,7 +455,13 @@ def test_concurrent_claim_has_one_winner(tmp_path: Path) -> None:
 
     def claim(owner: str) -> str:
         try:
-            store.claim("enrich", owner=owner, lease_seconds=60, config_fingerprint="fp-1")
+            store.claim(
+                "enrich",
+                owner=owner,
+                lease_seconds=60,
+                config_fingerprint="fp-1",
+                fencing_token=0,
+            )
         except AiBatchLeaseError:
             return "refused"
         return "claimed"
@@ -258,15 +482,25 @@ def test_record_validation_rejects_unsafe_or_inconsistent_shapes(tmp_path: Path)
         replace(_record(), batch_id="unexpected"),
         replace(
             _record(),
-            custom_id_manifest={"different": AiBatchManifestEntry("run-1_0_abc", {}, None, "hash")},
+            custom_id_manifest={
+                "different": AiBatchManifestEntry(
+                    make_custom_id("different"), {}, None, "sha256:" + "a" * 64
+                )
+            },
         ),
         replace(
             _record(),
-            custom_id_manifest={"run-1_0_abc": AiBatchManifestEntry("run-1_0_abc", {}, [], "hash")},
+            custom_id_manifest={
+                make_custom_id("list"): AiBatchManifestEntry(
+                    make_custom_id("list"), {}, [], "sha256:" + "a" * 64
+                )
+            },
         ),
         replace(
             _record(),
-            custom_id_manifest={"run-1_0_abc": AiBatchManifestEntry("run-1_0_abc", {}, None, "")},
+            custom_id_manifest={
+                make_custom_id("empty"): AiBatchManifestEntry(make_custom_id("empty"), {}, None, "")
+            },
         ),
         replace(_record(), lease=AiBatchLease("", "2026-12-21T00:00:00+00:00")),
     ]
@@ -275,30 +509,130 @@ def test_record_validation_rejects_unsafe_or_inconsistent_shapes(tmp_path: Path)
             store.create_prepared(invalid)
 
 
+def test_record_validation_rejects_fencing_contract_and_audit_shapes(tmp_path: Path) -> None:
+    store = LocalAiBatchStore(tmp_path)
+    invalid_records = [
+        replace(_record(), fencing_token=-1),
+        replace(_record(), fencing_token=True),  # type: ignore[arg-type]
+        replace(_record(), manifest_allowlist="email"),  # type: ignore[arg-type]
+        replace(_record(), manifest_allowlist=("email", "email")),
+        replace(_record(), manifest_allowlist=(1,)),  # type: ignore[arg-type]
+        replace(_record(), mask_contract=[]),  # type: ignore[arg-type]
+        replace(_record(), mask_contract={"raw": "hash"}),
+        replace(_record(), mask_contract={"email": "unknown"}),
+        replace(_record(), mask_contract={"email": {"extra": True}}),
+        replace(_record(), mask_contract={"email": {"strategy": "truncate"}}),
+        replace(_record(), last_applied_run_id=""),
+        replace(_record(), last_applied_at="not-a-time"),
+        replace(_record(), last_applied_identity_hashes=("raw-id",)),
+        replace(
+            _record(),
+            custom_id_manifest={
+                make_custom_id("json"): AiBatchManifestEntry(
+                    make_custom_id("json"), {"email": {1, 2}}, None, "sha256:" + "a" * 64
+                )
+            },
+        ),
+    ]
+    for invalid in invalid_records:
+        with pytest.raises(AiBatchCorruptError):
+            store.create_prepared(invalid)
+
+
+def test_epoch_alias_and_naive_timestamps_are_normalized(tmp_path: Path) -> None:
+    store = LocalAiBatchStore(tmp_path)
+    record = replace(
+        _record(),
+        created_at="2026-12-20T00:00:00",
+        expires_at="2026-12-21T00:00:00",
+    )
+    store.create_prepared(record)
+    prepared = store.get("enrich", config_fingerprint="fp-1")
+    assert prepared is not None
+    assert prepared.epoch == prepared.fencing_token
+    store.claim(
+        "enrich",
+        owner="worker",
+        lease_seconds=60,
+        config_fingerprint="fp-1",
+        fencing_token=prepared.fencing_token,
+        now=datetime(2026, 12, 20),
+    )
+
+
 def test_missing_records_and_transition_guards_fail_closed(tmp_path: Path) -> None:
     store = LocalAiBatchStore(tmp_path)
     with pytest.raises(AiBatchNotFoundError):
-        store.claim("missing", owner="worker", lease_seconds=1, config_fingerprint="fp-1")
+        store.claim(
+            "missing",
+            owner="worker",
+            lease_seconds=1,
+            config_fingerprint="fp-1",
+            fencing_token=0,
+        )
     with pytest.raises(AiBatchNotFoundError):
-        store.update("missing", to_state="submitting", owner="worker", config_fingerprint="fp-1")
+        store.update(
+            "missing",
+            to_state="submitting",
+            owner="worker",
+            config_fingerprint="fp-1",
+            fencing_token=0,
+        )
     store.create_prepared(_record())
     with pytest.raises(AiBatchLeaseError):
-        store.claim("enrich", owner="", lease_seconds=1, config_fingerprint="fp-1")
+        store.claim(
+            "enrich",
+            owner="",
+            lease_seconds=1,
+            config_fingerprint="fp-1",
+            fencing_token=0,
+        )
     with pytest.raises(AiBatchLeaseError):
-        store.claim("enrich", owner="worker", lease_seconds=0, config_fingerprint="fp-1")
+        store.claim(
+            "enrich",
+            owner="worker",
+            lease_seconds=0,
+            config_fingerprint="fp-1",
+            fencing_token=0,
+        )
     with pytest.raises(AiBatchLeaseError):
-        store.claim("enrich", owner="worker", lease_seconds=float("nan"), config_fingerprint="fp-1")
+        store.claim(
+            "enrich",
+            owner="worker",
+            lease_seconds=float("nan"),
+            config_fingerprint="fp-1",
+            fencing_token=0,
+        )
     with pytest.raises(AiBatchLeaseError):
-        store.update("enrich", to_state="submitting", owner="worker", config_fingerprint="fp-1")
-    store.claim("enrich", owner="worker", lease_seconds=1, config_fingerprint="fp-1")
+        store.update(
+            "enrich",
+            to_state="submitting",
+            owner="worker",
+            config_fingerprint="fp-1",
+            fencing_token=0,
+        )
+    claimed = store.claim(
+        "enrich",
+        owner="worker",
+        lease_seconds=1,
+        config_fingerprint="fp-1",
+        fencing_token=0,
+    )
     with pytest.raises(AiBatchInvalidTransitionError):
-        store.update("enrich", to_state="accepted", owner="worker", config_fingerprint="fp-1")
+        store.update(
+            "enrich",
+            to_state="accepted",
+            owner="worker",
+            config_fingerprint="fp-1",
+            fencing_token=claimed.fencing_token,
+        )
     with pytest.raises(AiBatchInvalidTransitionError):
         store.update(
             "enrich",
             to_state="submitting",
             owner="worker",
             config_fingerprint="fp-1",
+            fencing_token=claimed.fencing_token,
             batch_id="wrong-state",
         )
     with pytest.raises(AiBatchLeaseError):
@@ -307,6 +641,7 @@ def test_missing_records_and_transition_guards_fail_closed(tmp_path: Path) -> No
             to_state="submitting",
             owner="worker",
             config_fingerprint="fp-1",
+            fencing_token=claimed.fencing_token,
             now=datetime.now(timezone.utc) + timedelta(seconds=2),
         )
 
@@ -321,10 +656,17 @@ def test_json_shapes_and_path_identity_are_strict(tmp_path: Path) -> None:
         "state": "prepared",
         "created_at": "2026-12-20T00:00:00+00:00",
         "expires_at": "2026-12-21T00:00:00+00:00",
+        "fencing_token": 0,
+        "manifest_allowlist": [],
+        "mask_contract": {},
         "updated_at": None,
         "batch_id": None,
         "lease": None,
         "custom_id_manifest": {},
+        "last_applied_run_id": None,
+        "last_applied_at": None,
+        "last_applied_batch_id": None,
+        "last_applied_identity_hashes": [],
     }
     for value in ([], {**base, "custom_id_manifest": []}):
         path.write_text(json.dumps(value))
@@ -348,5 +690,9 @@ def test_json_shapes_and_path_identity_are_strict(tmp_path: Path) -> None:
     path.write_text(json.dumps(saved))
     with pytest.raises(AiBatchCorruptError):
         LocalAiBatchStore(tmp_path).claim(
-            "enrich", owner="worker", lease_seconds=60, config_fingerprint="fp-1"
+            "enrich",
+            owner="worker",
+            lease_seconds=60,
+            config_fingerprint="fp-1",
+            fencing_token=0,
         )

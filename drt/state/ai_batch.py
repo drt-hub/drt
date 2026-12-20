@@ -10,12 +10,13 @@ compare-and-swap semantics.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import re
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Literal, Protocol, TypeVar, runtime_checkable
@@ -52,7 +53,8 @@ _TRANSITIONS: dict[BatchState, set[BatchState]] = {
     "applied": set(),
     "submission_unknown": set(),
 }
-_CUSTOM_ID = re.compile(r"^[A-Za-z0-9_-]{1,64}$")
+_CUSTOM_ID = re.compile(r"^[a-f0-9]{16,64}$")
+_IDENTITY_HASH = re.compile(r"^(?:sha256:)?[a-f0-9]{16,64}$")
 _SENSITIVE_FIELD = re.compile(
     r"(?:api[_-]?key|access[_-]?token|authorization|password|secret|prompt|raw[_-]?error|exception)",
     re.IGNORECASE,
@@ -103,6 +105,16 @@ class AiBatchManifestEntry:
     identity_hash: str
 
 
+_MANIFEST_ENTRY_FIELDS = frozenset({"custom_id", "post_mask_row", "cursor", "identity_hash"})
+_MASK_STRATEGIES = {"hash", "redact", "truncate"}
+
+
+def make_custom_id(*parts: Any) -> str:
+    """Create the opaque bounded identifier used by a provider batch."""
+    payload = json.dumps(parts, sort_keys=True, separators=(",", ":"), default=str)
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+
+
 @dataclass(frozen=True)
 class AiBatchLease:
     """A short-lived exclusive claim on a pending record."""
@@ -122,9 +134,25 @@ class AiBatchRecord:
     created_at: str
     expires_at: str
     custom_id_manifest: dict[str, AiBatchManifestEntry]
+    fencing_token: int = 0
+    # These two fields make the post-mask contract part of the record rather
+    # than an unenforced promise made by the caller.  The allowlist is for
+    # snapshot keys; the contract describes fields which must already have
+    # their configured masked shape.
+    manifest_allowlist: tuple[str, ...] = ()
+    mask_contract: dict[str, Any] = field(default_factory=dict)
     batch_id: str | None = None
     updated_at: str | None = None
     lease: AiBatchLease | None = None
+    last_applied_run_id: str | None = None
+    last_applied_at: str | None = None
+    last_applied_batch_id: str | None = None
+    last_applied_identity_hashes: tuple[str, ...] = ()
+
+    @property
+    def epoch(self) -> int:
+        """Compatibility name for the fencing token used by lease holders."""
+        return self.fencing_token
 
 
 _Update = Callable[[AiBatchRecord | None], tuple[AiBatchRecord, _ResultT]]
@@ -147,6 +175,7 @@ class AiBatchStore(Protocol):
         owner: str,
         lease_seconds: float,
         config_fingerprint: str,
+        fencing_token: int,
         now: datetime | None = None,
     ) -> AiBatchRecord: ...
 
@@ -157,6 +186,7 @@ class AiBatchStore(Protocol):
         to_state: BatchState,
         owner: str,
         config_fingerprint: str,
+        fencing_token: int,
         batch_id: str | None = None,
         now: datetime | None = None,
     ) -> AiBatchRecord: ...
@@ -168,6 +198,7 @@ class AiBatchStore(Protocol):
         to_state: BatchState,
         owner: str,
         config_fingerprint: str,
+        fencing_token: int,
         batch_id: str | None = None,
         now: datetime | None = None,
     ) -> AiBatchRecord: ...
@@ -224,7 +255,9 @@ def _validate_manifest_entry(entry: AiBatchManifestEntry) -> AiBatchManifestEntr
 
     if contains_sensitive_field(entry.post_mask_row):
         raise AiBatchCorruptError("batch post_mask_row contains a prohibited sensitive field")
-    if not isinstance(entry.identity_hash, str) or not entry.identity_hash:
+    if not isinstance(entry.identity_hash, str) or not _IDENTITY_HASH.fullmatch(
+        entry.identity_hash
+    ):
         raise AiBatchCorruptError("batch identity_hash is invalid")
     if isinstance(entry.cursor, (dict, list)):
         raise AiBatchCorruptError("batch cursor metadata must be a scalar")
@@ -234,19 +267,79 @@ def _validate_manifest_entry(entry: AiBatchManifestEntry) -> AiBatchManifestEntr
 
 
 def _validate_record(record: AiBatchRecord) -> AiBatchRecord:
-    if not record.sync_name or not record.run_id or not record.config_fingerprint:
+    if (
+        not isinstance(record.sync_name, str)
+        or not isinstance(record.run_id, str)
+        or not isinstance(record.config_fingerprint, str)
+        or not record.sync_name
+        or not record.run_id
+        or not record.config_fingerprint
+    ):
         raise AiBatchCorruptError("batch identity or config fingerprint is missing")
-    if record.state not in _BATCH_STATES:
+    if not isinstance(record.state, str) or record.state not in _BATCH_STATES:
         raise AiBatchCorruptError("batch state is invalid")
+    if not isinstance(record.fencing_token, int) or isinstance(record.fencing_token, bool):
+        raise AiBatchCorruptError("batch fencing_token is invalid")
+    if record.fencing_token < 0:
+        raise AiBatchCorruptError("batch fencing_token cannot be negative")
+    if not isinstance(record.manifest_allowlist, (tuple, list)):
+        raise AiBatchCorruptError("batch manifest_allowlist is invalid")
+    allowlist = tuple(record.manifest_allowlist)
+    if any(not isinstance(key, str) or not key for key in allowlist):
+        raise AiBatchCorruptError("batch manifest_allowlist is invalid")
+    if len(set(allowlist)) != len(allowlist):
+        raise AiBatchCorruptError("batch manifest_allowlist is invalid")
+    if not isinstance(record.mask_contract, dict):
+        raise AiBatchCorruptError("batch mask_contract is invalid")
+    if not set(record.mask_contract).issubset(allowlist):
+        raise AiBatchCorruptError("batch mask_contract contains a field outside the allowlist")
+    for key, rule in record.mask_contract.items():
+        if not isinstance(key, str) or not isinstance(rule, (str, dict)):
+            raise AiBatchCorruptError("batch mask_contract is invalid")
+        if isinstance(rule, str) and rule not in _MASK_STRATEGIES - {"truncate"}:
+            raise AiBatchCorruptError("batch mask_contract strategy is invalid")
+        if isinstance(rule, dict):
+            if set(rule) - {"strategy", "length"} or rule.get("strategy") not in _MASK_STRATEGIES:
+                raise AiBatchCorruptError("batch mask_contract strategy is invalid")
+            if rule["strategy"] == "truncate" and (
+                not isinstance(rule.get("length"), int) or rule["length"] < 0
+            ):
+                raise AiBatchCorruptError("batch mask_contract truncate length is invalid")
+    for value in (record.last_applied_run_id, record.last_applied_batch_id):
+        if value is not None and (not isinstance(value, str) or not value):
+            raise AiBatchCorruptError("batch applied audit is invalid")
+    if record.last_applied_at is not None:
+        _parse_timestamp(record.last_applied_at, "last_applied_at")
+    if not isinstance(record.last_applied_identity_hashes, (tuple, list)):
+        raise AiBatchCorruptError("batch applied identity audit is invalid")
+    if any(
+        not isinstance(identity, str) or not _IDENTITY_HASH.fullmatch(identity)
+        for identity in record.last_applied_identity_hashes
+    ):
+        raise AiBatchCorruptError("batch applied identity audit is invalid")
     created = _parse_timestamp(record.created_at, "created_at")
     expires = _parse_timestamp(record.expires_at, "expires_at")
     if expires < created:
         raise AiBatchCorruptError("batch expiry precedes creation")
+    if not isinstance(record.custom_id_manifest, dict):
+        raise AiBatchCorruptError("batch custom_id_manifest is invalid")
     manifest: dict[str, AiBatchManifestEntry] = {}
     for custom_id, entry in record.custom_id_manifest.items():
+        if not isinstance(entry, AiBatchManifestEntry):
+            raise AiBatchCorruptError("batch manifest entry is invalid")
         if custom_id != entry.custom_id:
             raise AiBatchCorruptError("batch custom_id manifest key does not match entry")
-        manifest[custom_id] = _validate_manifest_entry(entry)
+        validated_entry = _validate_manifest_entry(entry)
+        if set(validated_entry.post_mask_row) - set(allowlist):
+            raise AiBatchCorruptError("batch post_mask_row contains a field outside the allowlist")
+        for field_name, rule in record.mask_contract.items():
+            if field_name not in validated_entry.post_mask_row:
+                continue
+            value = validated_entry.post_mask_row[field_name]
+            strategy = rule if isinstance(rule, str) else rule["strategy"]
+            if value is not None and not _has_masked_shape(value, strategy, rule):
+                raise AiBatchCorruptError(f"batch post_mask_row field '{field_name}' is not masked")
+        manifest[custom_id] = validated_entry
     if record.state == "accepted" or record.state in {"in_progress", "ended", "applied"}:
         if not record.batch_id or not isinstance(record.batch_id, str):
             raise AiBatchCorruptError("accepted batch is missing batch_id")
@@ -264,6 +357,9 @@ def _validate_record(record: AiBatchRecord) -> AiBatchRecord:
         created_at=_timestamp(created),
         expires_at=_timestamp(expires),
         custom_id_manifest=manifest,
+        fencing_token=record.fencing_token,
+        manifest_allowlist=allowlist,
+        mask_contract=dict(record.mask_contract),
         batch_id=record.batch_id,
         updated_at=(
             _timestamp(_parse_timestamp(record.updated_at, "updated_at"))
@@ -271,7 +367,24 @@ def _validate_record(record: AiBatchRecord) -> AiBatchRecord:
             else None
         ),
         lease=record.lease,
+        last_applied_run_id=record.last_applied_run_id,
+        last_applied_at=(
+            _timestamp(_parse_timestamp(record.last_applied_at, "last_applied_at"))
+            if record.last_applied_at is not None
+            else None
+        ),
+        last_applied_batch_id=record.last_applied_batch_id,
+        last_applied_identity_hashes=tuple(record.last_applied_identity_hashes),
     )
+
+
+def _has_masked_shape(value: Any, strategy: str, rule: str | dict[str, Any]) -> bool:
+    if strategy == "hash":
+        return isinstance(value, str) and bool(re.fullmatch(r"[a-f0-9]{64}", value))
+    if strategy == "redact":
+        return bool(value == "[REDACTED]")
+    length = rule.get("length") if isinstance(rule, dict) else None
+    return isinstance(value, str) and isinstance(length, int) and len(value) <= length
 
 
 def _record_to_json(record: AiBatchRecord) -> dict[str, Any]:
@@ -283,6 +396,9 @@ def _record_to_json(record: AiBatchRecord) -> dict[str, Any]:
         "state": record.state,
         "created_at": record.created_at,
         "expires_at": record.expires_at,
+        "fencing_token": record.fencing_token,
+        "manifest_allowlist": list(record.manifest_allowlist),
+        "mask_contract": record.mask_contract,
         "updated_at": record.updated_at,
         "batch_id": record.batch_id,
         "lease": (
@@ -299,6 +415,10 @@ def _record_to_json(record: AiBatchRecord) -> dict[str, Any]:
             }
             for custom_id, entry in record.custom_id_manifest.items()
         },
+        "last_applied_run_id": record.last_applied_run_id,
+        "last_applied_at": record.last_applied_at,
+        "last_applied_batch_id": record.last_applied_batch_id,
+        "last_applied_identity_hashes": list(record.last_applied_identity_hashes),
     }
 
 
@@ -312,10 +432,17 @@ def _record_from_json(value: Any) -> AiBatchRecord:
         "state",
         "created_at",
         "expires_at",
+        "fencing_token",
+        "manifest_allowlist",
+        "mask_contract",
         "updated_at",
         "batch_id",
         "lease",
         "custom_id_manifest",
+        "last_applied_run_id",
+        "last_applied_at",
+        "last_applied_batch_id",
+        "last_applied_identity_hashes",
     }
     if set(value) != allowed:
         raise AiBatchCorruptError("batch sidecar contains unsupported or missing fields")
@@ -324,12 +451,7 @@ def _record_from_json(value: Any) -> AiBatchRecord:
         raise AiBatchCorruptError("batch custom_id_manifest is invalid")
     manifest: dict[str, AiBatchManifestEntry] = {}
     for custom_id, raw_entry in raw_manifest.items():
-        if not isinstance(raw_entry, dict) or set(raw_entry) != {
-            "custom_id",
-            "post_mask_row",
-            "cursor",
-            "identity_hash",
-        }:
+        if not isinstance(raw_entry, dict) or set(raw_entry) != _MANIFEST_ENTRY_FIELDS:
             raise AiBatchCorruptError("batch manifest entry is invalid")
         manifest[str(custom_id)] = AiBatchManifestEntry(
             custom_id=raw_entry["custom_id"],
@@ -337,6 +459,12 @@ def _record_from_json(value: Any) -> AiBatchRecord:
             cursor=raw_entry["cursor"],
             identity_hash=raw_entry["identity_hash"],
         )
+    raw_allowlist = value["manifest_allowlist"]
+    if not isinstance(raw_allowlist, list):
+        raise AiBatchCorruptError("batch manifest_allowlist is invalid")
+    raw_audit_identities = value["last_applied_identity_hashes"]
+    if not isinstance(raw_audit_identities, list):
+        raise AiBatchCorruptError("batch applied identity audit is invalid")
     raw_lease = value["lease"]
     lease = None
     if raw_lease is not None:
@@ -352,9 +480,16 @@ def _record_from_json(value: Any) -> AiBatchRecord:
             created_at=value["created_at"],
             expires_at=value["expires_at"],
             custom_id_manifest=manifest,
+            fencing_token=value["fencing_token"],
+            manifest_allowlist=tuple(raw_allowlist),
+            mask_contract=value["mask_contract"],
             batch_id=value["batch_id"],
             updated_at=value["updated_at"],
             lease=lease,
+            last_applied_run_id=value["last_applied_run_id"],
+            last_applied_at=value["last_applied_at"],
+            last_applied_batch_id=value["last_applied_batch_id"],
+            last_applied_identity_hashes=tuple(raw_audit_identities),
         )
     )
 
@@ -366,6 +501,15 @@ def _assert_fingerprint(record: AiBatchRecord, fingerprint: str | None) -> None:
         )
 
 
+def _assert_fencing_token(record: AiBatchRecord, fencing_token: int) -> None:
+    if (
+        not isinstance(fencing_token, int)
+        or isinstance(fencing_token, bool)
+        or fencing_token != record.fencing_token
+    ):
+        raise AiBatchLeaseError("batch fencing token is stale")
+
+
 def _replace_record(
     record: AiBatchRecord,
     *,
@@ -374,6 +518,11 @@ def _replace_record(
     lease: AiBatchLease | None = None,
     now: datetime,
     manifest: dict[str, AiBatchManifestEntry] | None = None,
+    fencing_token: int | None = None,
+    last_applied_run_id: str | None = None,
+    last_applied_at: str | None = None,
+    last_applied_batch_id: str | None = None,
+    last_applied_identity_hashes: tuple[str, ...] | None = None,
 ) -> AiBatchRecord:
     next_batch_id = record.batch_id if batch_id is None else batch_id
     if state in {"prepared", "submitting", "submission_unknown"}:
@@ -386,9 +535,24 @@ def _replace_record(
         created_at=record.created_at,
         expires_at=record.expires_at,
         custom_id_manifest=manifest if manifest is not None else record.custom_id_manifest,
+        fencing_token=record.fencing_token if fencing_token is None else fencing_token,
+        manifest_allowlist=record.manifest_allowlist,
+        mask_contract=record.mask_contract,
         batch_id=next_batch_id,
         updated_at=_timestamp(now),
         lease=lease,
+        last_applied_run_id=(
+            record.last_applied_run_id if last_applied_run_id is None else last_applied_run_id
+        ),
+        last_applied_at=record.last_applied_at if last_applied_at is None else last_applied_at,
+        last_applied_batch_id=(
+            record.last_applied_batch_id if last_applied_batch_id is None else last_applied_batch_id
+        ),
+        last_applied_identity_hashes=(
+            record.last_applied_identity_hashes
+            if last_applied_identity_hashes is None
+            else last_applied_identity_hashes
+        ),
     )
 
 
@@ -408,6 +572,8 @@ class _BatchStoreMixin:
     def get(self, sync_name: str, *, config_fingerprint: str | None = None) -> AiBatchRecord | None:
         record = self._get_loaded(sync_name)
         if record is not None:
+            if record.sync_name != sync_name:
+                raise AiBatchCorruptError("batch sidecar sync name does not match its path")
             _assert_fingerprint(record, config_fingerprint)
         return record
 
@@ -417,11 +583,22 @@ class _BatchStoreMixin:
             raise AiBatchInvalidTransitionError("new batch records must start in prepared state")
 
         def create(current: AiBatchRecord | None) -> tuple[AiBatchRecord, AiBatchRecord]:
-            if current is not None:
+            if current is not None and current.state != "applied":
                 raise AiBatchAlreadyExistsError(
                     f"sync '{record.sync_name}' already has a batch recovery record"
                 )
-            return record, record
+            if current is None:
+                return record, record
+            reusable = _replace_record(
+                record,
+                now=_utc_now(),
+                fencing_token=current.fencing_token + 1,
+                last_applied_run_id=current.last_applied_run_id or current.run_id,
+                last_applied_at=current.last_applied_at,
+                last_applied_batch_id=current.last_applied_batch_id or current.batch_id,
+                last_applied_identity_hashes=current.last_applied_identity_hashes,
+            )
+            return reusable, reusable
 
         return self._atomic_update(record.sync_name, create)
 
@@ -432,6 +609,7 @@ class _BatchStoreMixin:
         owner: str,
         lease_seconds: float,
         config_fingerprint: str,
+        fencing_token: int,
         now: datetime | None = None,
     ) -> AiBatchRecord:
         if not owner or not math.isfinite(lease_seconds) or lease_seconds <= 0:
@@ -442,6 +620,7 @@ class _BatchStoreMixin:
             if current is None:
                 raise AiBatchNotFoundError(f"no batch recovery record for '{sync_name}'")
             _assert_fingerprint(current, config_fingerprint)
+            _assert_fencing_token(current, fencing_token)
             if current.state in {"submission_unknown", "applied"}:
                 raise AiBatchInvalidTransitionError(
                     f"batch state '{current.state}' is blocked or terminal and cannot be claimed"
@@ -455,6 +634,7 @@ class _BatchStoreMixin:
             updated = _replace_record(
                 current,
                 now=timestamp,
+                fencing_token=current.fencing_token + 1,
                 lease=AiBatchLease(owner, _timestamp(timestamp + timedelta(seconds=lease_seconds))),
             )
             return updated, updated
@@ -468,6 +648,7 @@ class _BatchStoreMixin:
         to_state: BatchState,
         owner: str,
         config_fingerprint: str,
+        fencing_token: int,
         batch_id: str | None = None,
         now: datetime | None = None,
     ) -> AiBatchRecord:
@@ -477,6 +658,7 @@ class _BatchStoreMixin:
             if current is None:
                 raise AiBatchNotFoundError(f"no batch recovery record for '{sync_name}'")
             _assert_fingerprint(current, config_fingerprint)
+            _assert_fencing_token(current, fencing_token)
             if current.lease is None or current.lease.owner != owner:
                 raise AiBatchLeaseError("batch transition requires the current lease owner")
             if _parse_timestamp(current.lease.expires_at, "lease.expires_at") <= timestamp:
@@ -493,14 +675,29 @@ class _BatchStoreMixin:
                 raise AiBatchInvalidTransitionError(
                     "a known batch cannot become submission_unknown"
                 )
-            updated = _replace_record(
-                current,
-                state=to_state,
-                batch_id=batch_id if to_state == "accepted" else None,
-                lease=None if to_state == "applied" else current.lease,
-                now=timestamp,
-                manifest={} if to_state == "applied" else None,
-            )
+            if to_state == "applied":
+                updated = _replace_record(
+                    current,
+                    state=to_state,
+                    batch_id=None,
+                    lease=None,
+                    now=timestamp,
+                    manifest={},
+                    last_applied_run_id=current.run_id,
+                    last_applied_at=_timestamp(timestamp),
+                    last_applied_batch_id=current.batch_id,
+                    last_applied_identity_hashes=tuple(
+                        entry.identity_hash for entry in current.custom_id_manifest.values()
+                    ),
+                )
+            else:
+                updated = _replace_record(
+                    current,
+                    state=to_state,
+                    batch_id=batch_id if to_state == "accepted" else None,
+                    lease=current.lease,
+                    now=timestamp,
+                )
             return updated, updated
 
         return self._atomic_update(sync_name, move)
@@ -512,6 +709,7 @@ class _BatchStoreMixin:
         to_state: BatchState,
         owner: str,
         config_fingerprint: str,
+        fencing_token: int,
         batch_id: str | None = None,
         now: datetime | None = None,
     ) -> AiBatchRecord:
@@ -520,6 +718,7 @@ class _BatchStoreMixin:
             to_state=to_state,
             owner=owner,
             config_fingerprint=config_fingerprint,
+            fencing_token=fencing_token,
             batch_id=batch_id,
             now=now,
         )
