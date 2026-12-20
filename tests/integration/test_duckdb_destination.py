@@ -26,6 +26,13 @@ from drt.destinations.duckdb import (  # noqa: E402
     DuckDBDestinationError,
     DuckDBFileLockedError,
 )
+from drt.destinations.duckdb_types import (  # noqa: E402
+    contains_nested_decimal,
+    decimal_is_exact,
+    decimal_parts,
+    decimal_quantize,
+    json_bind,
+)
 from drt.destinations.query import (  # noqa: E402
     execute_test_query,
     fetch_all_keys,
@@ -290,6 +297,141 @@ def test_scalar_binding_uses_destination_type_and_decimal_json_is_stable(
     }
     diff = compute_diff([diff_record], config, _options())
     assert diff.updated == []
+
+
+@pytest.mark.parametrize("on_error", ["skip", "fail"])
+def test_decimal_scale_overflow_is_a_row_error_before_writing(
+    tmp_path: Path, on_error: str
+) -> None:
+    path = tmp_path / f"decimal-scale-{on_error}.duckdb"
+    _seed(path, "CREATE TABLE values_table (id INTEGER, amount DECIMAL(5, 2))")
+    config = _config(path, table="values_table")
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [
+                {"id": 1, "amount": Decimal("12.34")},
+                {"id": 2, "amount": Decimal("12.345")},
+                {"id": 3, "amount": Decimal("56.78")},
+            ],
+            config,
+            _options(on_error),
+        )
+    finally:
+        destination.reset_write_state(config, _options(on_error))
+
+    assert result.failed >= 1
+    assert any("DECIMAL rounding" in error.error_message for error in result.row_errors)
+    assert _rows(path, "SELECT id, amount FROM values_table ORDER BY id") == (
+        [(1, Decimal("12.34")), (3, Decimal("56.78"))] if on_error == "skip" else []
+    )
+
+
+@pytest.mark.parametrize(
+    ("column_type", "value"),
+    [
+        ("STRUCT(amount DECIMAL(5, 2))", {"amount": Decimal("1.23")}),
+        ("DECIMAL(5, 2)[]", [Decimal("1.23")]),
+    ],
+)
+def test_nested_decimals_are_rejected_before_list_or_struct_binding(
+    tmp_path: Path, column_type: str, value: Any
+) -> None:
+    path = tmp_path / "nested-decimal.duckdb"
+    _seed(path, f"CREATE TABLE values_table (id INTEGER, value {column_type})")
+    config = _config(path, table="values_table")
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([{"id": 1, "value": value}], config, _options("skip"))
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+
+    assert (result.success, result.failed) == (0, 1)
+    assert "nested Decimal" in result.row_errors[0].error_message
+    assert _rows(path, "SELECT COUNT(*) FROM values_table") == [(0,)]
+
+
+def test_decimal_positive_exponent_is_normalized_before_binding(tmp_path: Path) -> None:
+    path = tmp_path / "decimal-positive-exponent.duckdb"
+    _seed(path, "CREATE TABLE values_table (amount DECIMAL(5, 0))")
+    config = _config(path, table="values_table")
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([{"amount": Decimal("1E+2")}], config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+
+    assert (result.success, result.failed) == (1, 0)
+    assert _rows(path, "SELECT amount FROM values_table") == [(Decimal("100"),)]
+
+
+def test_decimal_very_large_precision_is_a_row_error(tmp_path: Path) -> None:
+    path = tmp_path / "decimal-large-precision.duckdb"
+    _seed(path, "CREATE TABLE values_table (amount DECIMAL(38, 2))")
+    config = _config(path, table="values_table")
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([{"amount": Decimal("1" + "0" * 100)}], config, _options("skip"))
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+
+    assert (result.success, result.failed) == (0, 1)
+    assert "DECIMAL rounding" in result.row_errors[0].error_message
+    assert _rows(path, "SELECT COUNT(*) FROM values_table") == [(0,)]
+
+
+def test_nested_json_decimals_are_exact_numbers_and_remain_unavailable_to_diff(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "decimal-json-nested.duckdb"
+    _seed(path, "CREATE TABLE values_table (id INTEGER PRIMARY KEY, payload JSON)")
+    config = _config(path, table="values_table", mode="merge", key=["id"])
+    record = {
+        "id": 1,
+        "payload": {
+            "amount": Decimal("12.3400"),
+            "nested": [Decimal("1E+2"), {"small": Decimal("0.00120")}],
+        },
+    }
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([record], config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+
+    assert (result.success, result.failed) == (1, 0)
+    assert _rows(path, "SELECT payload::VARCHAR FROM values_table") == [
+        ('{"amount": 12.3400, "nested": [100, {"small": 0.00120}]}',)
+    ]
+
+    diff = compute_diff([record], config, _options())
+    assert not diff.supported
+    assert "JSON" in (diff.fallback_reason or "")
+
+
+def test_duckdb_decimal_and_json_helpers_cover_edge_contracts() -> None:
+    assert decimal_parts("INTEGER") is None
+    assert decimal_parts("DECIMAL(not-a-number, 2)") is None
+    assert not decimal_is_exact(1, "DECIMAL(5, 2)")
+    assert not decimal_is_exact(Decimal("NaN"), "DECIMAL(5, 2)")
+    assert not decimal_is_exact(Decimal("1"), "DECIMAL(5)")
+    assert decimal_quantize(Decimal("1"), "INTEGER") == Decimal("1")
+    with pytest.raises(ValueError, match="must be finite"):
+        decimal_quantize(Decimal("NaN"), "DECIMAL(5, 2)")
+
+    assert not contains_nested_decimal(Decimal("1.2"))
+    assert not contains_nested_decimal({"value": 1})
+    assert contains_nested_decimal({"value": [Decimal("1.2")]})
+
+    encoded = json_bind({None: Decimal("1.20"), True: 2, 3: 4.5, "text": "x"})
+    assert encoded == '{"null": 1.20, "true": 2, "3": 4.5, "text": "x"}'
+    with pytest.raises(TypeError, match="object keys"):
+        json_bind({Decimal("1.2"): "not a supported key"})
+    with pytest.raises(ValueError, match="must be finite"):
+        json_bind(Decimal("Infinity"))
+    assert json_bind({"value": object()}).startswith('{"value": "<object object at ')
+    marker = object()
+    assert json_bind(marker) is marker
 
 
 def test_real_duckdb_round_trips_destination_type_families(tmp_path: Path) -> None:

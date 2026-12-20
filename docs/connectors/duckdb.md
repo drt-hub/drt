@@ -80,15 +80,27 @@ pre-created, so DuckDB's declared column type is authoritative.
 | `uuid.UUID` | `UUID` | `uuid.UUID` | Exact |
 | `bytes` | `BLOB` | `bytes` | Exact |
 | `str` | `VARCHAR` / `TEXT` / `CHAR` | `str` | Exact, including Unicode, NUL bytes, and long values; `VARCHAR` remains unavailable as an `upsert_key` because collation/key equality is not part of this contract |
-| `dict`, `list`, `bool`, `int`, `float`, `Decimal`, or an already-serialized `str` | `JSON` | JSON text (`str`) | Write-supported; unavailable for diff/plan because source Python shape and DuckDB JSON text are not the same exact representation |
-| `list` | DuckDB `LIST` / `ARRAY` | Python `list` | Write-supported when the declared element type accepts the values; unavailable for diff/plan |
-| `dict` | DuckDB `STRUCT` or `MAP` | Python `dict` | Write-supported when the declared fields/key/value types accept the values; unavailable for diff/plan |
+| `dict`, `list`, `bool`, `int`, `float`, `Decimal`, or an already-serialized `str` | `JSON` | JSON text (`str`) | Write-supported; Decimal values remain JSON numbers with exact decimal digits; unavailable for diff/plan because source Python shape and DuckDB JSON text are not the same exact representation |
+| `list` | DuckDB `LIST` / `ARRAY` | Python `list` | Write-supported when the declared element type accepts the values; nested Decimal values are rejected before writing; unavailable for diff/plan |
+| `dict` | DuckDB `STRUCT` or `MAP` | Python `dict` | Write-supported when the declared fields/key/value types accept the values; nested Decimal values are rejected before writing; unavailable for diff/plan |
 
 The writer only custom-serializes `JSON`: Python JSON-shaped values are encoded
-as JSON text (with `Decimal` rendered without converting through binary float).
+as JSON text, and every Decimal at any nesting depth is rendered as a JSON
+number without converting through binary float. Non-finite Decimals are row
+errors. For DECIMAL/NUMERIC columns, drt reads the declared precision and scale
+from DuckDB's catalog before writing: a Decimal with too many fractional digits
+or too many integer digits is a row error, so DuckDB never gets a chance to
+silently round it. A Decimal with a positive exponent is normalized to the
+destination scale before binding. Decimal values nested inside LIST, ARRAY,
+STRUCT, or MAP values are rejected as row errors rather than being passed to
+DuckDB's coercion path.
+
 All other rows use DuckDB's parameter binding directly. That means a write can
-still be rejected by DuckDB for a target schema mismatch; drt does not invent a
-second serializer for nested values.
+still be rejected by DuckDB for a target schema mismatch. `on_error: skip`
+isolates these type errors and continues; `on_error: fail` reports the bad row
+and rolls back the batch. JSON remains deliberately unavailable to diff and
+plan, including when nested Decimals are encoded losslessly, so review output
+never claims exact comparison for a JSON value it cannot compare.
 
 Diff and plan are deliberately narrower than writes. `INTERVAL`, JSON, LIST,
 STRUCT, MAP, and other unlisted DuckDB logical types return an unavailable

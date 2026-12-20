@@ -21,7 +21,7 @@ import math
 import struct
 import uuid
 from dataclasses import dataclass, field
-from decimal import Decimal, localcontext
+from decimal import Decimal
 from typing import Any
 
 from drt.config.models import (
@@ -33,6 +33,11 @@ from drt.config.models import (
     SyncOptions,
 )
 from drt.destinations._mirror_state import decode_key, diff_keys
+from drt.destinations.duckdb_types import (
+    decimal_is_exact,
+    decimal_parts,
+    decimal_quantize,
+)
 from drt.destinations.query import (
     DuckDBReadBackUnavailable,
     fetch_all_keys,
@@ -361,35 +366,12 @@ def _duckdb_type_for(column_types: dict[str, str], column: str) -> str | None:
 
 
 def _duckdb_decimal_scale(column_type: str) -> int | None:
-    normalized = " ".join(column_type.upper().split())
-    try:
-        precision_scale = normalized.split("(", 1)[1].rstrip(")")
-        _precision, scale = (int(part.strip()) for part in precision_scale.split(",", 1))
-    except (IndexError, TypeError, ValueError):
-        return None
-    return scale
+    parts = decimal_parts(column_type)
+    return parts[1] if parts is not None else None
 
 
 def _duckdb_decimal_is_exact(value: Any, column_type: str) -> bool:
-    if type(value) is not Decimal or not value.is_finite():
-        return False
-    exponent = value.as_tuple().exponent
-    if not isinstance(exponent, int):
-        return False
-    normalized = " ".join(column_type.upper().split())
-    try:
-        precision_scale = normalized.split("(", 1)[1].rstrip(")")
-        precision, scale = (int(part.strip()) for part in precision_scale.split(",", 1))
-        with localcontext() as context:
-            context.prec = max(
-                28,
-                precision + 2,
-                len(value.as_tuple().digits) + abs(exponent) + 2,
-            )
-            quantized = value.quantize(Decimal(1).scaleb(-scale))
-    except (IndexError, TypeError, ValueError, ArithmeticError):
-        return False
-    return quantized == value and abs(quantized) < Decimal(10) ** (precision - scale)
+    return decimal_is_exact(value, column_type)
 
 
 def _duckdb_real_is_exact(value: Any) -> bool:
@@ -407,14 +389,8 @@ def _duckdb_compare_value(value: Any, column_type: str) -> Any:
     """Normalize only representations proven by the real DuckDB round-trip tests."""
     kind = _duckdb_diff_kind(column_type)
     if kind == "decimal":
-        scale = _duckdb_decimal_scale(column_type)
-        if scale is not None:
-            with localcontext() as context:
-                context.prec = max(
-                    28,
-                    len(value.as_tuple().digits) + abs(value.as_tuple().exponent) + scale + 2,
-                )
-                return value.quantize(Decimal(1).scaleb(-scale))
+        if _duckdb_decimal_scale(column_type) is not None and type(value) is Decimal:
+            return decimal_quantize(value, column_type)
     if kind == "timestamptz" and isinstance(value, dt.datetime) and value.tzinfo is not None:
         return value.astimezone(dt.timezone.utc)
     return value

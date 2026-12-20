@@ -17,6 +17,13 @@ from typing import Any, NoReturn
 
 from drt.config.models import DestinationConfig, DuckDBDestinationConfig, SyncOptions
 from drt.destinations.base import SyncResult
+from drt.destinations.duckdb_types import (
+    contains_nested_decimal,
+    decimal_is_exact,
+    decimal_parts,
+    decimal_quantize,
+    json_bind,
+)
 from drt.destinations.row_errors import RowError, record_preview
 from drt.destinations.sql_utils import double_quote_ident, double_quote_ident_part, tag_query
 
@@ -62,19 +69,8 @@ def _looks_locked(exc: Exception) -> bool:
 
 
 def _json_bind(value: Any) -> Any:
-    """Bind Python JSON-shaped values as the text DuckDB stores.
-
-    Strings are already serialized JSON text in the writer contract; ``None``
-    remains SQL NULL.  Numeric, boolean, and Decimal scalars need explicit
-    serialization so diff comparisons use the same representation as the
-    writer. Decimal is rendered as a JSON number without going through float,
-    preserving its value and making the representation deterministic.
-    """
-    if isinstance(value, Decimal):
-        return format(value, "f")
-    if isinstance(value, (dict, list, bool, int, float)):
-        return json.dumps(value, ensure_ascii=False, default=str)
-    return value
+    """Compatibility wrapper for the exact JSON serializer."""
+    return json_bind(value)
 
 
 def _table_parts(table: str) -> tuple[str, str]:
@@ -238,7 +234,7 @@ class DuckDBDestination:
             self._table_types = {str(name): str(column_type).upper() for name, column_type in info}
 
     def _bind_value(self, column: str, value: Any) -> Any:
-        """Serialize a value only when its target column is DuckDB JSON."""
+        """Validate exact DECIMAL values and serialize only DuckDB JSON."""
         column_type = None
         if self._table_types is not None:
             column_type = self._table_types.get(column)
@@ -250,7 +246,21 @@ class DuckDBDestination:
                 ]
                 if len(matches) == 1:
                     column_type = matches[0]
-        return _json_bind(value) if column_type == "JSON" else value
+        if column_type == "JSON":
+            return _json_bind(value)
+        if contains_nested_decimal(value):
+            raise ValueError(
+                f"DuckDB destination column {column!r} contains a nested Decimal in a "
+                "LIST/STRUCT value; nested Decimal values are not supported"
+            )
+        if type(value) is not Decimal or decimal_parts(column_type or "") is None:
+            return value
+        if not decimal_is_exact(value, column_type or ""):
+            raise ValueError(
+                f"DuckDB destination column {column!r} value cannot be represented exactly "
+                f"as {column_type}; refusing DuckDB DECIMAL rounding"
+            )
+        return decimal_quantize(value, column_type or "")
 
     def _validate_merge_target(
         self,
@@ -436,6 +446,59 @@ class DuckDBDestination:
             )
         )
 
+    def _preflight_value_errors(self, records: list[dict[str, Any]]) -> dict[int, ValueError]:
+        """Reject values DuckDB would silently round or stringify."""
+        errors: dict[int, ValueError] = {}
+        for index, record in enumerate(records):
+            for column, value in record.items():
+                try:
+                    self._bind_value(column, value)
+                except (ArithmeticError, TypeError, ValueError) as error:
+                    errors[index] = ValueError(str(error))
+                    break
+        return errors
+
+    def _remove_invalid_rows(
+        self,
+        result: SyncResult,
+        records: list[dict[str, Any]],
+        record_indexes: list[int],
+        invalid_rows: dict[int, ValueError],
+        on_error: str,
+    ) -> tuple[list[dict[str, Any]], list[int]] | None:
+        if not invalid_rows:
+            return records, record_indexes
+        if on_error == "fail":
+            first_index = min(invalid_rows)
+            for position in range(first_index):
+                self._record_error(
+                    result,
+                    record_indexes[position],
+                    records[position],
+                    RuntimeError("batch aborted: transaction rolled back after an earlier failure"),
+                )
+            self._record_error(
+                result,
+                record_indexes[first_index],
+                records[first_index],
+                invalid_rows[first_index],
+            )
+            result.unattempted.extend(record_indexes[first_index + 1 :])
+            result.skipped += len(records) - first_index - 1
+            return None
+
+        for index, row_error in invalid_rows.items():
+            self._record_error(result, record_indexes[index], records[index], row_error)
+        invalid_indexes = set(invalid_rows)
+        return (
+            [record for index, record in enumerate(records) if index not in invalid_indexes],
+            [
+                index
+                for position, index in enumerate(record_indexes)
+                if position not in invalid_indexes
+            ],
+        )
+
     def _diagnose_failure(
         self,
         cur: Any,
@@ -613,40 +676,33 @@ class DuckDBDestination:
                     else:
                         seen_keys.add(key)
 
-                records = canonical_records
-                if invalid_rows:
-                    if sync_options.on_error == "fail":
-                        first_index = min(invalid_rows)
-                        for index in range(first_index):
-                            self._record_error(
-                                result,
-                                index,
-                                records[index],
-                                RuntimeError(
-                                    "batch aborted: transaction rolled back "
-                                    "after an earlier failure"
-                                ),
-                            )
-                        self._record_error(
-                            result, first_index, records[first_index], invalid_rows[first_index]
-                        )
-                        result.unattempted.extend(range(first_index + 1, len(records)))
-                        result.skipped += len(records) - first_index - 1
-                        return result
+                for index, row_error in self._preflight_value_errors(canonical_records).items():
+                    invalid_rows.setdefault(index, row_error)
 
-                    for index, row_error in invalid_rows.items():
-                        self._record_error(result, index, records[index], row_error)
-                    invalid_indexes = set(invalid_rows)
-                    record_indexes = [
-                        index for index in record_indexes if index not in invalid_indexes
-                    ]
-                    records = [
-                        record
-                        for index, record in enumerate(records)
-                        if index not in invalid_indexes
-                    ]
+                records = canonical_records
+                filtered = self._remove_invalid_rows(
+                    result,
+                    records,
+                    record_indexes,
+                    invalid_rows,
+                    sync_options.on_error,
+                )
+                if filtered is None:
+                    return result
+                records, record_indexes = filtered
             else:
                 self._introspect_column_types(cur, config, sync_options)
+                invalid_rows = self._preflight_value_errors(records)
+                filtered = self._remove_invalid_rows(
+                    result,
+                    records,
+                    record_indexes,
+                    invalid_rows,
+                    sync_options.on_error,
+                )
+                if filtered is None:
+                    return result
+                records, record_indexes = filtered
 
             if not records:
                 return result

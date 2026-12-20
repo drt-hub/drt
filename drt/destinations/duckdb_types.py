@@ -1,0 +1,117 @@
+"""Type helpers shared by DuckDB writes and exact diff comparisons."""
+
+from __future__ import annotations
+
+import json
+from decimal import Decimal, localcontext
+from typing import Any
+
+
+def decimal_parts(column_type: str) -> tuple[int, int] | None:
+    """Return ``(precision, scale)`` for a catalog DECIMAL/NUMERIC type."""
+    normalized = " ".join(column_type.upper().split())
+    base, separator, parameters = normalized.partition("(")
+    if base not in {"DECIMAL", "NUMERIC"} or not separator or not parameters.endswith(")"):
+        return None
+    try:
+        precision, scale = (int(part.strip()) for part in parameters[:-1].split(",", 1))
+    except (TypeError, ValueError):
+        return None
+    return precision, scale
+
+
+def decimal_is_exact(value: Any, column_type: str) -> bool:
+    """Return whether a Decimal fits a DuckDB DECIMAL without rounding."""
+    if type(value) is not Decimal or not value.is_finite():
+        return False
+    parts = decimal_parts(column_type)
+    if parts is None:
+        return False
+    precision, scale = parts
+    exponent = value.as_tuple().exponent
+    if not isinstance(exponent, int):
+        return False
+
+    digits = value.as_tuple().digits
+    trailing_zeroes = 0
+    for digit in reversed(digits):
+        if digit != 0:
+            break
+        trailing_zeroes += 1
+    fractional_digits = max(-exponent - trailing_zeroes, 0)
+    if fractional_digits > scale:
+        return False
+
+    integer_digits = 0 if value.is_zero() else max(value.adjusted() + 1, 0)
+    return integer_digits + scale <= precision
+
+
+def decimal_quantize(value: Decimal, column_type: str) -> Decimal:
+    """Normalize an exact Decimal to the target scale before binding it.
+
+    DuckDB's Python adapter can misread a Decimal whose exponent is positive
+    (for example, ``Decimal("1E+2")``) as ``1``. Binding the fixed-scale
+    representation avoids that negative-source-scale corruption.
+    """
+    parts = decimal_parts(column_type)
+    if parts is None:
+        return value
+    _precision, scale = parts
+    exponent = value.as_tuple().exponent
+    if not isinstance(exponent, int):
+        raise ValueError("DuckDB DECIMAL values must be finite")
+    with localcontext() as context:
+        context.prec = max(28, len(value.as_tuple().digits) + abs(exponent) + 2)
+        return value.quantize(Decimal(1).scaleb(-scale))
+
+
+def contains_nested_decimal(value: Any) -> bool:
+    """Return whether a container contains a Decimal below its top level."""
+    if isinstance(value, dict):
+        return any(
+            type(item) is Decimal or contains_nested_decimal(item) for item in value.values()
+        )
+    if isinstance(value, (list, tuple)):
+        return any(type(item) is Decimal or contains_nested_decimal(item) for item in value)
+    return False
+
+
+def _json_key(value: Any) -> str:
+    if isinstance(value, str):
+        return value
+    if value is None:
+        return "null"
+    if type(value) is bool:
+        return "true" if value else "false"
+    if type(value) in {int, float}:
+        return json.dumps(value, ensure_ascii=False)
+    raise TypeError(
+        f"JSON object keys must be strings or scalar values, not {type(value).__name__}"
+    )
+
+
+def _json_text(value: Any) -> str:
+    if type(value) is Decimal:
+        if not value.is_finite():
+            raise ValueError("DuckDB JSON Decimal values must be finite")
+        return format(value, "f")
+    if isinstance(value, dict):
+        items = [
+            f"{json.dumps(_json_key(key), ensure_ascii=False)}: {_json_text(item)}"
+            for key, item in value.items()
+        ]
+        return "{" + ", ".join(items) + "}"
+    if isinstance(value, (list, tuple)):
+        return "[" + ", ".join(_json_text(item) for item in value) + "]"
+    if isinstance(value, (bool, int, float, str)) or value is None:
+        return json.dumps(value, ensure_ascii=False)
+    return json.dumps(value, ensure_ascii=False, default=str)
+
+
+def json_bind(value: Any) -> Any:
+    """Serialize JSON values while keeping Decimal values as exact numbers."""
+    if isinstance(value, (dict, list, tuple, Decimal)):
+        return _json_text(value)
+    if isinstance(value, (bool, int, float)):
+        return json.dumps(value, ensure_ascii=False)
+    return value
