@@ -10,6 +10,20 @@ extraction or any provider call. `drt plan`/`drt apply`, MCP execution, `drt ser
 fail-closed; they never call the model. `skip_unchanged` requires `sync.ai.key`
 or the destination's `upsert_key`; drt never hashes the whole row.
 
+The durable PR 2 sidecar is an additive recovery capability, separate from the
+`skip_unchanged` cache and the frozen state protocol. It stores one atomic,
+sync-scoped pending record under `.drt/state/ai-batch/` for local state, or the
+equivalent conditional object-store namespace for GCS/S3. The record contains
+only the post-mask row snapshot, cursor/identity metadata, opaque custom IDs,
+run/config fingerprints, provider batch ID when known, and lease timestamps.
+Its lifecycle is `prepared → submitting → accepted → in_progress → ended →
+applied`; a lost create response becomes blocking `submission_unknown`. Active
+leases refuse a second claimant and expired leases may be reclaimed. The
+manifest is scrubbed when application reaches `applied`; warehouse state
+backends remain unsupported because their sidecar compare-and-swap guarantees
+are not established. Batch execution and provider calls remain fail-closed
+until the later adapter and engine PRs land.
+
 ```yaml
 sync:
   mask:

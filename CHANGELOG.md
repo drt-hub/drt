@@ -93,6 +93,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#1426](https://github.com/drt-hub/drt/issues/1426)).
 ### Added
 
+- **ADR 0028 third-amendment PR 2 — durable Anthropic batch sidecar**: adds an
+  atomic, sync-scoped recovery record beside the AI cache for local, GCS, and
+  S3 state backends. Prepared/submitting/accepted/in-progress/ended/applied
+  transitions, blocking `submission_unknown`, opaque custom-ID manifests,
+  post-mask snapshots, config fingerprints, leases, crash-resume reads,
+  corruption blocking, and manifest scrubbing are covered without changing the
+  frozen state protocol. Batch execution and provider calls remain fail-closed.
+
 - **ADR 0028 third-amendment PR 1 — Anthropic batch configuration seam**: accepts
   `sync.ai.mode: batch` with bounded `batch.max_requests` and duration-validated
   `batch.poll_interval`, defines the additive batch-capable AI client protocol,
