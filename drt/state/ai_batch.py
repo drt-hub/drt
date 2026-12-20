@@ -10,11 +10,14 @@ compare-and-swap semantics.
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import math
 import re
+import secrets
 import threading
+import uuid
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -33,6 +36,7 @@ BatchState = Literal[
     "ended",
     "applied",
     "submission_unknown",
+    "expired",
 ]
 
 _BATCH_STATES = {
@@ -43,6 +47,7 @@ _BATCH_STATES = {
     "ended",
     "applied",
     "submission_unknown",
+    "expired",
 }
 _TRANSITIONS: dict[BatchState, set[BatchState]] = {
     "prepared": {"submitting"},
@@ -52,9 +57,12 @@ _TRANSITIONS: dict[BatchState, set[BatchState]] = {
     "ended": {"applied"},
     "applied": set(),
     "submission_unknown": set(),
+    "expired": set(),
 }
-_CUSTOM_ID = re.compile(r"^[a-f0-9]{16,64}$")
+_CUSTOM_ID = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
 _IDENTITY_HASH = re.compile(r"^(?:sha256:)?[a-f0-9]{16,64}$")
+_LEASE_OWNER = re.compile(r"^.+\|epoch=(?P<epoch>[1-9][0-9]*)\|token=(?P<token>[0-9a-f]{32})$")
+_IDENTITY_FRAGMENT_LENGTH = 8
 _SENSITIVE_FIELD = re.compile(
     r"(?:api[_-]?key|access[_-]?token|authorization|password|secret|prompt|raw[_-]?error|exception)",
     re.IGNORECASE,
@@ -109,10 +117,23 @@ _MANIFEST_ENTRY_FIELDS = frozenset({"custom_id", "post_mask_row", "cursor", "ide
 _MASK_STRATEGIES = {"hash", "redact", "truncate"}
 
 
-def make_custom_id(*parts: Any) -> str:
-    """Create the opaque bounded identifier used by a provider batch."""
-    payload = json.dumps(parts, sort_keys=True, separators=(",", ":"), default=str)
-    return hashlib.sha256(payload.encode("utf-8")).hexdigest()[:32]
+def make_custom_id(sync_run_id: str, batch_ordinal: int) -> str:
+    """Create a random-salted, opaque identifier for one provider request.
+
+    The random salt is deliberately generated here rather than accepting a row
+    key or row value.  The resulting identifier is persisted in the manifest,
+    so recovery never needs to regenerate it.
+    """
+    if not isinstance(sync_run_id, str) or not sync_run_id:
+        raise ValueError("sync_run_id must be a non-empty string")
+    if not isinstance(batch_ordinal, int) or isinstance(batch_ordinal, bool) or batch_ordinal < 0:
+        raise ValueError("batch_ordinal must be a non-negative integer")
+    salt = secrets.token_bytes(32)
+    payload = json.dumps(
+        [sync_run_id, batch_ordinal, base64.urlsafe_b64encode(salt).decode("ascii")],
+        separators=(",", ":"),
+    ).encode("utf-8")
+    return base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).decode("ascii").rstrip("=")
 
 
 @dataclass(frozen=True)
@@ -259,6 +280,27 @@ def _validate_manifest_entry(entry: AiBatchManifestEntry) -> AiBatchManifestEntr
         entry.identity_hash
     ):
         raise AiBatchCorruptError("batch identity_hash is invalid")
+    identity_values = [entry.identity_hash.removeprefix("sha256:")]
+
+    def collect_strings(value: Any) -> None:
+        if isinstance(value, dict):
+            for child in value.values():
+                collect_strings(child)
+        elif isinstance(value, list):
+            for child in value:
+                collect_strings(child)
+        elif isinstance(value, str):
+            identity_values.append(value)
+
+    collect_strings(entry.post_mask_row)
+    for identity in identity_values:
+        if identity and identity in entry.custom_id:
+            raise AiBatchCorruptError("batch custom_id contains the row identity")
+        if len(identity) >= _IDENTITY_FRAGMENT_LENGTH and any(
+            identity[offset : offset + _IDENTITY_FRAGMENT_LENGTH] in entry.custom_id
+            for offset in range(len(identity) - _IDENTITY_FRAGMENT_LENGTH + 1)
+        ):
+            raise AiBatchCorruptError("batch custom_id contains a row identity fragment")
     if isinstance(entry.cursor, (dict, list)):
         raise AiBatchCorruptError("batch cursor metadata must be a scalar")
     row = _validate_json_value(entry.post_mask_row, field="post_mask_row")
@@ -346,8 +388,11 @@ def _validate_record(record: AiBatchRecord) -> AiBatchRecord:
     if record.state in {"prepared", "submitting", "submission_unknown"} and record.batch_id:
         raise AiBatchCorruptError("unaccepted batch contains batch_id")
     if record.lease is not None:
-        if not record.lease.owner:
-            raise AiBatchCorruptError("batch lease owner is missing")
+        lease_match = _LEASE_OWNER.fullmatch(record.lease.owner)
+        if lease_match is None:
+            raise AiBatchCorruptError("batch lease owner is invalid")
+        if int(lease_match["epoch"]) != record.fencing_token:
+            raise AiBatchCorruptError("batch lease owner epoch is invalid")
         _parse_timestamp(record.lease.expires_at, "lease.expires_at")
     return AiBatchRecord(
         sync_name=record.sync_name,
@@ -510,6 +555,10 @@ def _assert_fencing_token(record: AiBatchRecord, fencing_token: int) -> None:
         raise AiBatchLeaseError("batch fencing token is stale")
 
 
+def _make_lease_owner(owner: str, fencing_token: int) -> str:
+    return f"{owner}|epoch={fencing_token}|token={uuid.uuid4().hex}"
+
+
 def _replace_record(
     record: AiBatchRecord,
     *,
@@ -583,9 +632,13 @@ class _BatchStoreMixin:
             raise AiBatchInvalidTransitionError("new batch records must start in prepared state")
 
         def create(current: AiBatchRecord | None) -> tuple[AiBatchRecord, AiBatchRecord]:
-            if current is not None and current.state != "applied":
+            if current is not None and current.state not in {"applied", "expired"}:
                 raise AiBatchAlreadyExistsError(
                     f"sync '{record.sync_name}' already has a batch recovery record"
+                )
+            if current is not None and current.state == "expired" and current.custom_id_manifest:
+                raise AiBatchInvalidTransitionError(
+                    "expired batch recovery records require explicit cleanup"
                 )
             if current is None:
                 return record, record
@@ -612,7 +665,12 @@ class _BatchStoreMixin:
         fencing_token: int,
         now: datetime | None = None,
     ) -> AiBatchRecord:
-        if not owner or not math.isfinite(lease_seconds) or lease_seconds <= 0:
+        if (
+            not isinstance(owner, str)
+            or not owner
+            or not math.isfinite(lease_seconds)
+            or lease_seconds <= 0
+        ):
             raise AiBatchLeaseError("batch lease owner and positive duration are required")
         timestamp = _utc_now(now)
 
@@ -621,25 +679,37 @@ class _BatchStoreMixin:
                 raise AiBatchNotFoundError(f"no batch recovery record for '{sync_name}'")
             _assert_fingerprint(current, config_fingerprint)
             _assert_fencing_token(current, fencing_token)
-            if current.state in {"submission_unknown", "applied"}:
+            if current.state in {"submission_unknown", "applied", "expired"}:
                 raise AiBatchInvalidTransitionError(
                     f"batch state '{current.state}' is blocked or terminal and cannot be claimed"
                 )
+            if _parse_timestamp(current.expires_at, "expires_at") <= timestamp:
+                expired = _replace_record(current, state="expired", now=timestamp, lease=None)
+                return expired, expired
             if current.lease is not None:
                 lease_expires = _parse_timestamp(current.lease.expires_at, "lease.expires_at")
-                if lease_expires > timestamp and current.lease.owner != owner:
+                if lease_expires > timestamp:
                     raise AiBatchLeaseError(
                         "batch recovery record is actively claimed by another process"
                     )
+            next_fencing_token = current.fencing_token + 1
             updated = _replace_record(
                 current,
                 now=timestamp,
-                fencing_token=current.fencing_token + 1,
-                lease=AiBatchLease(owner, _timestamp(timestamp + timedelta(seconds=lease_seconds))),
+                fencing_token=next_fencing_token,
+                lease=AiBatchLease(
+                    _make_lease_owner(owner, next_fencing_token),
+                    _timestamp(timestamp + timedelta(seconds=lease_seconds)),
+                ),
             )
             return updated, updated
 
-        return self._atomic_update(sync_name, claim_record)
+        claimed = self._atomic_update(sync_name, claim_record)
+        if claimed.state == "expired":
+            raise AiBatchInvalidTransitionError(
+                "batch recovery record has expired and requires explicit cleanup"
+            )
+        return claimed
 
     def update(
         self,
@@ -735,8 +805,10 @@ class _BatchStoreMixin:
             if current is None:
                 raise AiBatchNotFoundError(f"no batch recovery record for '{sync_name}'")
             _assert_fingerprint(current, config_fingerprint)
-            if current.state != "applied":
-                raise AiBatchInvalidTransitionError("only an applied batch can be cleaned up")
+            if current.state not in {"applied", "expired"}:
+                raise AiBatchInvalidTransitionError(
+                    "only an applied or expired batch can be cleaned up"
+                )
             updated = _replace_record(
                 current,
                 now=_utc_now(),

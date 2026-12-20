@@ -46,7 +46,7 @@ class MemoryObjectClient:
 
 
 def _record() -> AiBatchRecord:
-    custom_id = make_custom_id("run-1", 0, "customer-1")
+    custom_id = make_custom_id("run-1", 0)
     return AiBatchRecord(
         sync_name="enrich",
         run_id="run-1",
@@ -70,6 +70,11 @@ def _record() -> AiBatchRecord:
 def _stores(tmp_path: Path):
     yield LocalAiBatchStore(tmp_path)
     yield ObjectStoreAiBatchStore(MemoryObjectClient(), prefix="team")
+
+
+def _lease_owner(record: AiBatchRecord) -> str:
+    assert record.lease is not None
+    return record.lease.owner
 
 
 @pytest.mark.parametrize("store_factory", ["local", "object"])
@@ -98,7 +103,7 @@ def test_full_state_machine_scrubs_manifest_on_application(
         claimed = store.transition(
             "enrich",
             to_state=state,  # type: ignore[arg-type]
-            owner="worker-a",
+            owner=_lease_owner(claimed),
             config_fingerprint="fp-1",
             fencing_token=claimed.fencing_token,
             batch_id="msgbatch_123" if state == "accepted" else None,
@@ -132,6 +137,16 @@ def test_local_record_survives_a_new_store_instance_and_rejects_duplicate_create
         LocalAiBatchStore(tmp_path).create_prepared(_record())
 
 
+def test_custom_ids_are_random_salted_and_bounded() -> None:
+    first = make_custom_id("run-1", 0)
+    second = make_custom_id("run-1", 0)
+
+    assert first != second
+    assert 16 <= len(first) <= 64
+    assert all(character.isalnum() or character in "_-" for character in first)
+    assert "customer-1" not in first
+
+
 def test_stale_lease_can_be_reclaimed_but_active_lease_refuses_second_owner(
     tmp_path: Path,
 ) -> None:
@@ -151,6 +166,15 @@ def test_stale_lease_can_be_reclaimed_but_active_lease_refuses_second_owner(
     with pytest.raises(AiBatchLeaseError):
         store.claim(
             "enrich",
+            owner="first",
+            lease_seconds=10,
+            config_fingerprint="fp-1",
+            fencing_token=first_claim.fencing_token,
+            now=first + timedelta(seconds=5),
+        )
+    with pytest.raises(AiBatchLeaseError):
+        store.claim(
+            "enrich",
             owner="second",
             lease_seconds=10,
             config_fingerprint="fp-1",
@@ -165,7 +189,64 @@ def test_stale_lease_can_be_reclaimed_but_active_lease_refuses_second_owner(
         fencing_token=first_claim.fencing_token,
         now=first + timedelta(seconds=11),
     )
-    assert reclaimed.lease == AiBatchLease("second", "2026-12-20T00:00:21+00:00")
+    assert reclaimed.lease is not None
+    assert reclaimed.lease.owner.startswith("second|epoch=2|token=")
+    assert reclaimed.lease.expires_at == "2026-12-20T00:00:21+00:00"
+
+
+def test_expired_batch_is_terminal_until_explicitly_cleaned_up(tmp_path: Path) -> None:
+    store = LocalAiBatchStore(tmp_path)
+    record = replace(_record(), expires_at="2026-12-20T00:00:01+00:00")
+    store.create_prepared(record)
+    start = datetime(2026, 12, 20, tzinfo=timezone.utc)
+    prepared = store.get("enrich", config_fingerprint="fp-1")
+    assert prepared is not None
+    claimed = store.claim(
+        "enrich",
+        owner="worker",
+        lease_seconds=60,
+        config_fingerprint="fp-1",
+        fencing_token=prepared.fencing_token,
+        now=start,
+    )
+    submitting = store.transition(
+        "enrich",
+        to_state="submitting",
+        owner=_lease_owner(claimed),
+        config_fingerprint="fp-1",
+        fencing_token=claimed.fencing_token,
+        now=start,
+    )
+    accepted = store.transition(
+        "enrich",
+        to_state="accepted",
+        owner=_lease_owner(submitting),
+        config_fingerprint="fp-1",
+        fencing_token=submitting.fencing_token,
+        batch_id="batch-1",
+        now=start,
+    )
+
+    with pytest.raises(AiBatchInvalidTransitionError, match="expired"):
+        store.claim(
+            "enrich",
+            owner="recovery",
+            lease_seconds=60,
+            config_fingerprint="fp-1",
+            fencing_token=accepted.fencing_token,
+            now=start + timedelta(seconds=2),
+        )
+    expired = store.get("enrich", config_fingerprint="fp-1")
+    assert expired is not None
+    assert expired.state == "expired"
+    assert expired.batch_id == "batch-1"
+    with pytest.raises(AiBatchInvalidTransitionError, match="expired"):
+        store.create_prepared(replace(_record(), run_id="run-2"))
+
+    cleaned = store.cleanup("enrich", config_fingerprint="fp-1")
+    assert cleaned.state == "expired"
+    assert cleaned.custom_id_manifest == {}
+    assert store.create_prepared(replace(_record(), run_id="run-2")).run_id == "run-2"
 
 
 def test_expired_holder_cannot_accept_after_fencing_takeover(tmp_path: Path) -> None:
@@ -185,7 +266,7 @@ def test_expired_holder_cannot_accept_after_fencing_takeover(tmp_path: Path) -> 
     submitting = store.transition(
         "enrich",
         to_state="submitting",
-        owner="first",
+        owner=_lease_owner(first),
         config_fingerprint="fp-1",
         fencing_token=first.fencing_token,
         now=start,
@@ -202,7 +283,7 @@ def test_expired_holder_cannot_accept_after_fencing_takeover(tmp_path: Path) -> 
         store.transition(
             "enrich",
             to_state="accepted",
-            owner="first",
+            owner=_lease_owner(submitting),
             config_fingerprint="fp-1",
             fencing_token=submitting.fencing_token,
             batch_id="must-not-be-created",
@@ -211,7 +292,7 @@ def test_expired_holder_cannot_accept_after_fencing_takeover(tmp_path: Path) -> 
     accepted = store.transition(
         "enrich",
         to_state="accepted",
-        owner="second",
+        owner=_lease_owner(takeover),
         config_fingerprint="fp-1",
         fencing_token=takeover.fencing_token,
         batch_id="batch-2",
@@ -236,7 +317,7 @@ def test_applied_record_is_reusable_and_retains_pruning_audit(tmp_path: Path) ->
         claimed = store.transition(
             "enrich",
             to_state=state,  # type: ignore[arg-type]
-            owner="worker",
+            owner=_lease_owner(claimed),
             config_fingerprint="fp-1",
             fencing_token=claimed.fencing_token,
             batch_id="batch-1" if state == "accepted" else None,
@@ -274,14 +355,14 @@ def test_submission_unknown_cannot_be_reused_by_create_prepared(tmp_path: Path) 
     submitting = store.transition(
         "enrich",
         to_state="submitting",
-        owner="worker",
+        owner=_lease_owner(claimed),
         config_fingerprint="fp-1",
         fencing_token=claimed.fencing_token,
     )
     unknown = store.transition(
         "enrich",
         to_state="submission_unknown",
-        owner="worker",
+        owner=_lease_owner(submitting),
         config_fingerprint="fp-1",
         fencing_token=submitting.fencing_token,
     )
@@ -320,7 +401,7 @@ def test_submission_unknown_is_blocking_and_never_reinterpreted(tmp_path: Path) 
     unknown = store.transition(
         "enrich",
         to_state="submitting",
-        owner="worker",
+        owner=_lease_owner(claimed),
         config_fingerprint="fp-1",
         fencing_token=claimed.fencing_token,
     )
@@ -328,7 +409,7 @@ def test_submission_unknown_is_blocking_and_never_reinterpreted(tmp_path: Path) 
     unknown = store.transition(
         "enrich",
         to_state="submission_unknown",
-        owner="worker",
+        owner=_lease_owner(unknown),
         config_fingerprint="fp-1",
         fencing_token=unknown.fencing_token,
     )
@@ -345,7 +426,7 @@ def test_submission_unknown_is_blocking_and_never_reinterpreted(tmp_path: Path) 
         store.transition(
             "enrich",
             to_state="accepted",
-            owner="worker",
+            owner=_lease_owner(unknown),
             config_fingerprint="fp-1",
             fencing_token=unknown.fencing_token,
             batch_id="must-not-be-created",
@@ -366,12 +447,13 @@ def test_corrupt_record_blocks_reads_and_cannot_be_overwritten(tmp_path: Path) -
 def test_sensitive_manifest_fields_and_invalid_custom_ids_are_rejected(tmp_path: Path) -> None:
     store = LocalAiBatchStore(tmp_path)
     sensitive = _record()
+    sensitive_id = make_custom_id("sensitive", 0)
     sensitive = AiBatchRecord(
         **{
             **sensitive.__dict__,
             "custom_id_manifest": {
-                make_custom_id("sensitive"): AiBatchManifestEntry(
-                    make_custom_id("sensitive"),
+                sensitive_id: AiBatchManifestEntry(
+                    sensitive_id,
                     {"api_key": "secret", "name": "masked"},
                     None,
                     "sha256:" + "a" * 64,
@@ -411,11 +493,26 @@ def test_raw_custom_id_and_unmasked_snapshot_value_are_rejected(tmp_path: Path) 
     with pytest.raises(AiBatchCorruptError, match="custom_id"):
         store.create_prepared(raw_id)
 
+    identity_fragment = replace(
+        _record(),
+        custom_id_manifest={
+            "xxdeadbeefyy1234": AiBatchManifestEntry(
+                "xxdeadbeefyy1234",
+                {"customer_id": "deadbeef" * 8, "email": "[REDACTED]"},
+                None,
+                "sha256:" + "c" * 64,
+            )
+        },
+    )
+    with pytest.raises(AiBatchCorruptError, match="row identity"):
+        store.create_prepared(identity_fragment)
+
+    unmasked_id = make_custom_id("unmasked", 0)
     unmasked = replace(
         _record(),
         custom_id_manifest={
-            next(iter(_record().custom_id_manifest)): AiBatchManifestEntry(
-                next(iter(_record().custom_id_manifest)),
+            unmasked_id: AiBatchManifestEntry(
+                unmasked_id,
                 {"customer_id": "a" * 64, "email": "raw@example.test"},
                 None,
                 "sha256:" + "a" * 64,
@@ -484,22 +581,24 @@ def test_record_validation_rejects_unsafe_or_inconsistent_shapes(tmp_path: Path)
             _record(),
             custom_id_manifest={
                 "different": AiBatchManifestEntry(
-                    make_custom_id("different"), {}, None, "sha256:" + "a" * 64
+                    make_custom_id("different", 0), {}, None, "sha256:" + "a" * 64
                 )
             },
         ),
         replace(
             _record(),
             custom_id_manifest={
-                make_custom_id("list"): AiBatchManifestEntry(
-                    make_custom_id("list"), {}, [], "sha256:" + "a" * 64
+                make_custom_id("list", 0): AiBatchManifestEntry(
+                    make_custom_id("list", 0), {}, [], "sha256:" + "a" * 64
                 )
             },
         ),
         replace(
             _record(),
             custom_id_manifest={
-                make_custom_id("empty"): AiBatchManifestEntry(make_custom_id("empty"), {}, None, "")
+                make_custom_id("empty", 0): AiBatchManifestEntry(
+                    make_custom_id("empty", 0), {}, None, ""
+                )
             },
         ),
         replace(_record(), lease=AiBatchLease("", "2026-12-21T00:00:00+00:00")),
@@ -528,8 +627,8 @@ def test_record_validation_rejects_fencing_contract_and_audit_shapes(tmp_path: P
         replace(
             _record(),
             custom_id_manifest={
-                make_custom_id("json"): AiBatchManifestEntry(
-                    make_custom_id("json"), {"email": {1, 2}}, None, "sha256:" + "a" * 64
+                make_custom_id("json", 0): AiBatchManifestEntry(
+                    make_custom_id("json", 0), {"email": {1, 2}}, None, "sha256:" + "a" * 64
                 )
             },
         ),
@@ -622,7 +721,7 @@ def test_missing_records_and_transition_guards_fail_closed(tmp_path: Path) -> No
         store.update(
             "enrich",
             to_state="accepted",
-            owner="worker",
+            owner=_lease_owner(claimed),
             config_fingerprint="fp-1",
             fencing_token=claimed.fencing_token,
         )
@@ -630,7 +729,7 @@ def test_missing_records_and_transition_guards_fail_closed(tmp_path: Path) -> No
         store.update(
             "enrich",
             to_state="submitting",
-            owner="worker",
+            owner=_lease_owner(claimed),
             config_fingerprint="fp-1",
             fencing_token=claimed.fencing_token,
             batch_id="wrong-state",
@@ -639,7 +738,7 @@ def test_missing_records_and_transition_guards_fail_closed(tmp_path: Path) -> No
         store.update(
             "enrich",
             to_state="submitting",
-            owner="worker",
+            owner=_lease_owner(claimed),
             config_fingerprint="fp-1",
             fencing_token=claimed.fencing_token,
             now=datetime.now(timezone.utc) + timedelta(seconds=2),
