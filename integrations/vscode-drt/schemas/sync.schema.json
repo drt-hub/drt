@@ -37,6 +37,26 @@
       "title": "AiAuthConfig",
       "type": "object"
     },
+    "AiBatchConfig": {
+      "additionalProperties": false,
+      "description": "Bounded operator controls for Anthropic Message Batches.",
+      "properties": {
+        "max_requests": {
+          "default": 1000,
+          "exclusiveMinimum": 0,
+          "maximum": 100000,
+          "title": "Max Requests",
+          "type": "integer"
+        },
+        "poll_interval": {
+          "default": "60s",
+          "title": "Poll Interval",
+          "type": "string"
+        }
+      },
+      "title": "AiBatchConfig",
+      "type": "object"
+    },
     "AiCompatibleProfileConfig": {
       "additionalProperties": false,
       "description": "Verified capabilities for one OpenAI-compatible endpoint.",
@@ -98,8 +118,11 @@
           "type": "string"
         },
         "mode": {
-          "const": "realtime",
           "default": "realtime",
+          "enum": [
+            "realtime",
+            "batch"
+          ],
           "title": "Mode",
           "type": "string"
         },
@@ -229,6 +252,17 @@
         },
         "auth": {
           "$ref": "#/$defs/AiAuthConfig"
+        },
+        "batch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiBatchConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [

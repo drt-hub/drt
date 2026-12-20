@@ -87,6 +87,24 @@ class AiCompatibleProfileConfig(BaseModel):
     strict_json_schema: bool = False
 
 
+class AiBatchConfig(BaseModel):
+    """Bounded operator controls for Anthropic Message Batches."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # Anthropic's hard limit is 100,000 requests. This is only drt's
+    # per-batch operator bound; a later engine slice also enforces the
+    # provider's serialized-byte limit.
+    max_requests: int = Field(default=1000, gt=0, le=100_000)
+    poll_interval: str = "60s"
+
+    @field_validator("poll_interval")
+    @classmethod
+    def _validate_poll_interval(cls, value: str) -> str:
+        parse_duration(value, field_name="sync.ai.batch.poll_interval")
+        return value
+
+
 class AiConfig(BaseModel):
     """The provider-neutral, phase-one ``sync.ai`` configuration boundary."""
 
@@ -109,7 +127,7 @@ class AiConfig(BaseModel):
     )
 
     provider: Literal["anthropic", "gemini", "openai", "openai_compatible"] = "anthropic"
-    mode: Literal["realtime"] = "realtime"
+    mode: Literal["realtime", "batch"] = "realtime"
     model: str = Field(min_length=1)
     base_url: str | None = None
     allow_private_hosts: bool = False
@@ -126,6 +144,7 @@ class AiConfig(BaseModel):
     concurrency: int = Field(default=4, gt=0, le=32)
     max_output_tokens: int = Field(default=1024, gt=0)
     auth: AiAuthConfig = Field(default_factory=AiAuthConfig)
+    batch: AiBatchConfig | None = None
     _prompt_file_info: PromptFileInfo | None = PrivateAttr(default=None)
 
     @model_validator(mode="before")
@@ -209,6 +228,14 @@ class AiConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_provider_config(self) -> AiConfig:
+        if self.mode == "batch":
+            if self.provider != "anthropic":
+                raise ValueError("sync.ai.mode: batch is supported only with provider: anthropic.")
+            if self.batch is None:
+                self.batch = AiBatchConfig()
+        elif self.batch is not None:
+            raise ValueError("sync.ai.batch is valid only when sync.ai.mode is 'batch'.")
+
         if self.provider in {"anthropic", "gemini"}:
             if (
                 self.base_url is not None

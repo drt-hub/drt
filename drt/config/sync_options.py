@@ -1360,6 +1360,12 @@ class SyncConfig(BaseModel):
                 "insert; append-only AI replay is not idempotent. Use destination.mode: "
                 "merge with destination.upsert_key."
             )
+        if ai.mode == "batch" and getattr(self.destination, "mode", None) == "insert":
+            raise ValueError(
+                "sync.ai mode: batch cannot be combined with append-only "
+                "destination.mode: insert; batch recovery requires a keyed/replay-safe "
+                "destination."
+            )
         if self.sync.backfill is not None:
             raise ValueError(
                 "sync.ai cannot be combined with sync.backfill; windowed backfill "
