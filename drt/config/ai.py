@@ -7,8 +7,17 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
 
+from drt.config.ai_prompt import PromptFileInfo, _normalise_relative_path
 from drt.config.duration import parse_duration
 from drt.templates.renderer import validate_sandboxed_template_syntax
 
@@ -99,7 +108,23 @@ class AiBatchConfig(BaseModel):
 class AiConfig(BaseModel):
     """The provider-neutral, phase-one ``sync.ai`` configuration boundary."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "oneOf": [
+                {
+                    "required": ["prompt"],
+                    "properties": {"prompt": {"type": "string"}},
+                    "not": {"required": ["prompt_file"]},
+                },
+                {
+                    "required": ["prompt_file"],
+                    "properties": {"prompt_file": {"type": "string"}},
+                    "not": {"required": ["prompt"]},
+                },
+            ]
+        },
+    )
 
     provider: Literal["anthropic", "gemini", "openai", "openai_compatible"] = "anthropic"
     mode: Literal["realtime", "batch"] = "realtime"
@@ -107,7 +132,8 @@ class AiConfig(BaseModel):
     base_url: str | None = None
     allow_private_hosts: bool = False
     compatible_profile: AiCompatibleProfileConfig | None = None
-    prompt: str = Field(min_length=1)
+    prompt: str | None = Field(default=None, min_length=1)
+    prompt_file: StrictStr | None = Field(default=None, min_length=1)
     output_schema: dict[str, Any]
     max_rows: int = Field(default=1000, gt=0)
     max_input_tokens: int = Field(default=200_000, gt=0)
@@ -119,6 +145,18 @@ class AiConfig(BaseModel):
     max_output_tokens: int = Field(default=1024, gt=0)
     auth: AiAuthConfig = Field(default_factory=AiAuthConfig)
     batch: AiBatchConfig | None = None
+    _prompt_file_info: PromptFileInfo | None = PrivateAttr(default=None)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _require_one_prompt_source(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        has_prompt = value.get("prompt") is not None
+        has_prompt_file = value.get("prompt_file") is not None
+        if has_prompt == has_prompt_file:
+            raise ValueError("sync.ai requires exactly one of prompt or prompt_file.")
+        return value
 
     @model_validator(mode="before")
     @classmethod
@@ -155,6 +193,14 @@ class AiConfig(BaseModel):
             raise ValueError(f"sync.ai.prompt: {exc}") from None
         return value
 
+    @field_validator("prompt_file")
+    @classmethod
+    def _validate_prompt_file_shape(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        _, normalized = _normalise_relative_path(value)
+        return normalized
+
     @field_validator("output_schema")
     @classmethod
     def _validate_output_schema(cls, value: dict[str, Any]) -> dict[str, Any]:
@@ -182,6 +228,14 @@ class AiConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_provider_config(self) -> AiConfig:
+        if self.mode == "batch":
+            if self.provider != "anthropic":
+                raise ValueError("sync.ai.mode: batch is supported only with provider: anthropic.")
+            if self.batch is None:
+                self.batch = AiBatchConfig()
+        elif self.batch is not None:
+            raise ValueError("sync.ai.batch is valid only when sync.ai.mode is 'batch'.")
+
         if self.provider in {"anthropic", "gemini"}:
             if (
                 self.base_url is not None
@@ -192,25 +246,27 @@ class AiConfig(BaseModel):
                     "sync.ai.base_url, sync.ai.allow_private_hosts, and "
                     "sync.ai.compatible_profile are only valid for OpenAI providers."
                 )
-        elif self.provider == "openai" and self.compatible_profile is not None:
+            return self
+
+        if self.provider == "openai" and self.compatible_profile is not None:
             raise ValueError(
                 "sync.ai.compatible_profile is only valid for provider openai_compatible."
             )
-        elif self.provider == "openai" and self.allow_private_hosts:
+        if self.provider == "openai" and self.allow_private_hosts:
             raise ValueError(
                 "sync.ai.allow_private_hosts is only valid for provider openai_compatible."
             )
-        elif self.provider == "openai" and self.base_url not in {None, _OPENAI_BASE_URL}:
+        if self.provider == "openai" and self.base_url not in {None, _OPENAI_BASE_URL}:
             raise ValueError(
                 "sync.ai.base_url for provider openai must be exactly "
                 f"{_OPENAI_BASE_URL}; use provider openai_compatible for a custom endpoint."
             )
-        elif self.provider == "openai_compatible":
-            if self.auth.api_key_env == "OPENAI_API_KEY":
-                raise ValueError(
-                    "sync.ai.auth.api_key_env for provider openai_compatible must be an explicit "
-                    "compatible-provider environment variable, not OPENAI_API_KEY."
-                )
+        if self.provider == "openai_compatible" and self.auth.api_key_env == "OPENAI_API_KEY":
+            raise ValueError(
+                "sync.ai.auth.api_key_env for provider openai_compatible must be an explicit "
+                "compatible-provider environment variable, not OPENAI_API_KEY."
+            )
+        if self.provider == "openai_compatible":
             if self.base_url is None:
                 raise ValueError("sync.ai.base_url is required for provider openai_compatible.")
             if self.compatible_profile is None or not self.compatible_profile.strict_json_schema:
@@ -224,16 +280,7 @@ class AiConfig(BaseModel):
                 self.base_url,
                 allow_private_hosts=self.allow_private_hosts,
             )
-        if self.provider in {"openai", "openai_compatible"}:
-            _validate_openai_schema(self.output_schema)
-
-        if self.mode == "batch":
-            if self.provider != "anthropic":
-                raise ValueError("sync.ai.mode: batch is supported only with provider: anthropic.")
-            if self.batch is None:
-                self.batch = AiBatchConfig()
-        elif self.batch is not None:
-            raise ValueError("sync.ai.batch is valid only when sync.ai.mode is 'batch'.")
+        _validate_openai_schema(self.output_schema)
         return self
 
     @model_validator(mode="after")

@@ -417,6 +417,9 @@ def _run_one(
             entry["ai_rows"] = result.ai_rows
             entry["ai_input_tokens_estimate"] = result.ai_input_tokens_estimate
             entry["ai_rows_skipped_unchanged"] = result.ai_rows_skipped_unchanged
+            prompt_source = getattr(result, "ai_prompt_source", None)
+            if isinstance(prompt_source, dict):
+                entry["ai_prompt_source"] = dict(prompt_source)
         if result.watermark_source:
             entry["watermark_source"] = result.watermark_source
         if result.cursor_value_used is not None:
@@ -465,6 +468,8 @@ def _run_one(
                         dest,
                         ai_rows=getattr(result, "ai_rows", 0),
                         ai_input_tokens_estimate=getattr(result, "ai_input_tokens_estimate", 0),
+                        ai_rows_skipped_unchanged=getattr(result, "ai_rows_skipped_unchanged", 0),
+                        ai_prompt_source=getattr(result, "ai_prompt_source", None),
                         ai_prompt_previews=(
                             getattr(result, "ai_prompt_previews", []) if ctx.verbose else []
                         ),

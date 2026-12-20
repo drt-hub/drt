@@ -19,6 +19,8 @@ sync:
     mode: realtime
     model: claude-sonnet-5-5
     prompt: 'Classify this customer: {{ row | tojson_safe }}'
+    # Use exactly one of prompt and prompt_file.
+    # prompt_file: prompts/classify-customer.md
     output_schema:
       type: object
       properties:
@@ -97,6 +99,41 @@ those modes can change or delete destination rows before a failed AI row is
 known. An incremental sync also cannot use an append-only
 `destination.mode: insert`, because replay after an AI failure would duplicate
 rows; use `destination.mode: merge` with an `upsert_key` instead.
+
+### Repository prompt files
+
+Use `prompt_file` when a prompt is easier to review as a version-controlled
+file:
+
+```yaml
+sync:
+  ai:
+    provider: openai
+    mode: realtime
+    model: gpt-4.1-mini
+    prompt_file: prompts/classify-customer.md
+    output_schema:
+      type: object
+      properties: {segment: {type: string}}
+      required: [segment]
+```
+
+Exactly one of `prompt` and `prompt_file` is required. The file path is
+relative to the project root, not the current working directory or sync YAML;
+absolute paths, URI schemes, `..` traversal, environment/Jinja expressions,
+symlinked files or directories, non-regular files, oversized files, invalid
+UTF-8, empty files, and invalid Jinja are rejected by `drt validate`. Reads
+are bounded to 1 MiB and do not follow symlinks. The file uses the same strict
+sandboxed Jinja environment as an inline prompt and receives only the
+post-mask `row`; it cannot include another file or access the filesystem.
+
+At runtime drt re-reads and hashes the file before any provider call. Its
+normalized project-relative path, byte size, and SHA-256 are safe metadata in
+dry-run output; prompt contents are not printed or persisted. The content hash
+and path also participate in `skip_unchanged`, so renaming or changing any
+part of the file invalidates cached model output. Masking and rendering order
+remain unchanged: computed fields → lookups → field mappings → `sync.mask` →
+prompt rendering.
 
 Prompt preparation follows the normal sync pipeline:
 

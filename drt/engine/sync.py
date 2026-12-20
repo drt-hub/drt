@@ -34,6 +34,7 @@ from drt.ai import (
     get_ai_client,
     redact_prompt_preview,
 )
+from drt.config.ai_prompt import PromptFileInfo, load_prompt_file
 from drt.config.base import QueryTaggingConfig
 from drt.config.duration import parse_duration
 from drt.config.hooks import (
@@ -441,6 +442,9 @@ def _preflight_ai(
     ai_preview: bool,
     ai_cache: AiCacheStore | None = None,
     identity_fields: list[str] | None = None,
+    prompt_template: str | None = None,
+    prompt_source: dict[str, str] | None = None,
+    cache_skipped: list[int] | None = None,
 ) -> tuple[Iterator[dict[str, Any]], int, int, list[str], str | None, int]:
     """Render and estimate the complete AI input before any generation.
 
@@ -454,6 +458,8 @@ def _preflight_ai(
     """
     ai_config = sync.sync.ai
     assert ai_config is not None
+    effective_prompt = prompt_template if prompt_template is not None else ai_config.prompt
+    assert effective_prompt is not None
 
     eligible_rows = 0
     extracted_rows = 0
@@ -504,16 +510,18 @@ def _preflight_ai(
                         "sync.ai.max_rows guard tripped before model spend: "
                         f"{eligible_rows} eligible rows exceeds max_rows={ai_config.max_rows}."
                     )
-            prompt = render_sandboxed_template(ai_config.prompt, record)
+            prompt = render_sandboxed_template(effective_prompt, record)
             request = ai_adapter.render_request(ai_config, prompt)
             identity = _ai_identity_digest(identity_record, identity_fields)
-            fingerprint = _ai_request_fingerprint(ai_config, request)
+            fingerprint = _ai_request_fingerprint(ai_config, request, prompt_source)
             if (
                 ai_config.skip_unchanged
                 and ai_cache is not None
                 and identity is not None
                 and _ai_cache_get(ai_cache, sync.name, identity, ai_config, fingerprint) is not None
             ):
+                if cache_skipped is not None:
+                    cache_skipped.append(1)
                 continue
             if ai_config.skip_unchanged:
                 eligible_rows += 1
@@ -538,7 +546,12 @@ def _preflight_ai(
                     f"max_input_tokens={ai_config.max_input_tokens}."
                 )
             if ai_preview:
-                previews.append(redact_prompt_preview(prompt))
+                # Only the bounded, redacted rendered request is eligible for
+                # an explicit local preview.  A static prompt file renders to
+                # its raw template unchanged, so do not turn --verbose into a
+                # path-less file-content dump in that case.
+                if prompt_source is None or prompt != effective_prompt:
+                    previews.append(redact_prompt_preview(prompt))
 
     # This iterator is intentionally empty because preflight must never itself
     # write or generate; the caller re-extracts after the guards pass.
@@ -685,8 +698,16 @@ def _ai_identity_fields(config: Any, destination: Any) -> list[str] | None:
     return list(key) if key else None
 
 
-def _ai_request_fingerprint(config: Any, request: AiRequest) -> str:
+def _ai_request_fingerprint(
+    config: Any,
+    request: AiRequest,
+    prompt_source: dict[str, str] | None = None,
+) -> str:
     """Return a canonical fingerprint for all model-output-relevant inputs."""
+    if prompt_source is None:
+        prompt_file_info = getattr(config, "_prompt_file_info", None)
+        if prompt_file_info is not None:
+            prompt_source = prompt_file_info.descriptor
     payload = {
         "provider": request.provider,
         "mode": config.mode,
@@ -699,6 +720,8 @@ def _ai_request_fingerprint(config: Any, request: AiRequest) -> str:
         "max_output_tokens": request.max_output_tokens,
         "prompt_cache": request.prompt_cache,
     }
+    if prompt_source is not None:
+        payload["prompt_source"] = prompt_source
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode()
     return hashlib.sha256(encoded).hexdigest()
 
@@ -846,12 +869,16 @@ def _execute_ai_batch(
     cache_candidates: list[tuple[dict[str, Any], str, AiCacheEntry]] | None = None,
     cache_skipped: list[int] | None = None,
     cache_seen: set[str] | None = None,
+    prompt_template: str | None = None,
+    prompt_source: dict[str, str] | None = None,
 ) -> tuple[list[dict[str, Any]], list[tuple[int, dict[str, Any], AiOutcome]]]:
     """Enrich a bounded batch concurrently, preserving input order."""
     requests: list[tuple[int, dict[str, Any], AiRequest]] = []
     request_by_index: dict[int, AiRequest] = {}
     cached_successes: list[tuple[int, dict[str, Any]]] = []
     prompt_failures: list[tuple[int, dict[str, Any], AiOutcome]] = []
+    effective_prompt = prompt_template if prompt_template is not None else config.prompt
+    assert effective_prompt is not None
     limiter = _ai_limiter(config, sync_options)
     estimates: list[int] = []
     stop_event = threading.Event()
@@ -859,7 +886,7 @@ def _execute_ai_batch(
         if stop_event.is_set():
             break
         try:
-            prompt = render_sandboxed_template(config.prompt, record)
+            prompt = render_sandboxed_template(effective_prompt, record)
             request = adapter.render_request(config, prompt)
         except Exception:
             prompt_failures.append(
@@ -877,7 +904,7 @@ def _execute_ai_batch(
         if identity is not None:
             if cache_seen is not None:
                 cache_seen.add(identity)
-            fingerprint = _ai_request_fingerprint(config, request)
+            fingerprint = _ai_request_fingerprint(config, request, prompt_source)
             cached = (
                 _ai_cache_get(ai_cache, sync_name, identity, config, fingerprint)
                 if config.skip_unchanged and ai_cache is not None
@@ -1007,7 +1034,7 @@ def _execute_ai_batch(
                             identity,
                             AiCacheEntry(
                                 fingerprint=_ai_request_fingerprint(
-                                    config, request_by_index[index]
+                                    config, request_by_index[index], prompt_source
                                 ),
                                 output=dict(outcome.output),
                                 cached_at=datetime.now(timezone.utc).isoformat(),
@@ -1245,7 +1272,17 @@ def run_sync(
         Aggregated SyncResult across all batches, with ``run_id`` and
         ``sync_run_id`` stamped on it.
     """
+    # ``load_syncs`` validates and records this metadata, but run_sync is also
+    # a public library/orchestrator entry point.  Re-validate there before any
+    # source extraction or model setup so an unvalidated or changed prompt file
+    # always fails closed before provider spend.
     ai_config = sync.sync.ai
+    if ai_config is not None and ai_config.prompt_file is not None:
+        load_prompt_file(
+            project_dir,
+            ai_config.prompt_file,
+            expected=ai_config._prompt_file_info,
+        )
     if ai_config is not None and ai_config.mode == "batch" and exact:
         raise ValueError(
             "sync.ai mode: batch cannot be used with apply --exact; "
@@ -1719,6 +1756,8 @@ def _accumulate_result(total: SyncResult, window: SyncResult) -> None:
     total.ai_input_tokens_estimate += window.ai_input_tokens_estimate
     total.ai_rows_skipped_unchanged += window.ai_rows_skipped_unchanged
     total.ai_prompt_previews.extend(window.ai_prompt_previews)
+    if window.ai_prompt_source is not None:
+        total.ai_prompt_source = dict(window.ai_prompt_source)
     total.errors.extend(window.errors)
     total.hook_outcomes.extend(window.hook_outcomes)
     total.row_errors.extend(window.row_errors)
@@ -2869,6 +2908,16 @@ def _run_sync_body(
         [] if dry_run and compute_diff and sync.sync._capture_plan_payload else None
     )
     ai_config = sync.sync.ai
+    ai_prompt_file_info: PromptFileInfo | None = None
+    ai_prompt_template: str | None = None
+    ai_prompt_source: dict[str, str] | None = None
+    if ai_config is not None:
+        ai_prompt_template = ai_config.prompt
+        ai_prompt_metadata: dict[str, object] | None = (
+            {"kind": "file"} if ai_config.prompt_file is not None else {"kind": "inline"}
+        )
+    else:
+        ai_prompt_metadata = None
     ai_identity_fields = _ai_identity_fields(ai_config, sync.destination) if ai_config else None
     ai_adapter: AiClient | None = None
     ai_spend_budget: _AiSpendBudget | None = None
@@ -2940,12 +2989,25 @@ def _run_sync_body(
     ai_watermark_ceiling: str | None = None
     ai_safe_cursor_value: str | None = last_cursor_value
     ai_cache_seen: set[str] = set()
+    ai_preflight_cache_skipped: list[int] = []
     window_upsert_key = (
         getattr(sync.destination, "upsert_key", None) if window_bounds is not None else None
     )
     try:
         if ai_config is not None:
             assert ai_adapter is not None
+            # The config loader has already validated and hashed the file. Read
+            # it again at the preflight boundary so a working-tree change after
+            # validation fails before any provider call or spend.
+            if ai_config.prompt_file is not None:
+                ai_prompt_file_info = load_prompt_file(
+                    project_dir,
+                    ai_config.prompt_file,
+                    expected=ai_config._prompt_file_info,
+                )
+                ai_prompt_template = ai_prompt_file_info.text
+                ai_prompt_source = ai_prompt_file_info.descriptor
+                ai_prompt_metadata = ai_prompt_file_info.metadata
             (
                 records_iter,
                 ai_rows,
@@ -2961,10 +3023,15 @@ def _run_sync_body(
                 ai_preview=ai_preview and dry_run,
                 ai_cache=ai_cache,
                 identity_fields=ai_identity_fields,
+                prompt_template=ai_prompt_template,
+                prompt_source=ai_prompt_source,
+                cache_skipped=ai_preflight_cache_skipped if dry_run else None,
             )
             total_result.ai_rows = ai_rows
             total_result.ai_input_tokens_estimate = ai_tokens
             total_result.ai_prompt_previews = ai_previews
+            total_result.ai_rows_skipped_unchanged = len(ai_preflight_cache_skipped)
+            total_result.ai_prompt_source = ai_prompt_metadata
             if preflight_contract_error is not None:
                 stream_consumed = False
                 contract_failed = True
@@ -3235,6 +3302,8 @@ def _run_sync_body(
                     cache_candidates=ai_cache_candidates,
                     cache_skipped=ai_cache_skipped,
                     cache_seen=ai_cache_seen,
+                    prompt_template=ai_prompt_template,
+                    prompt_source=ai_prompt_source,
                 )
                 total_result.ai_rows_skipped_unchanged += len(ai_cache_skipped)
                 cache_entries_by_record = {
