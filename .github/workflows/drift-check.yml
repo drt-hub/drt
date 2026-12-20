@@ -64,6 +64,8 @@ on:
       - 'drt/state/warehouse*.py'
       - 'drt/config/hooks.py'
       - 'drt/config/destinations_sql.py'
+      - 'tests/integration/**'
+      - 'tests/unit/**'
       - 'scripts/drift_baseline.txt'
   schedule:
     # Monday 01:00 UTC — offset from contributors-audit (00:30) and the

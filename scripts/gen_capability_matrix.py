@@ -34,16 +34,19 @@ from drt.destinations.base import (
 )
 from drt.destinations.query import supports_keyed_readback
 from drt.engine.plan_coverage import PLAN_COVERAGE
+from drt.plugins import load_plugins
 from drt.sources.base import ManagedTableCapable, SnapshotDiffSource, SqlHookSource
 
 ROOT = Path(__file__).resolve().parent.parent
 DOC = ROOT / "docs" / "guides" / "destination-capability-matrix.md"
 EVIDENCE = Path(__file__).resolve().with_name("capability_matrix_evidence.yml")
 SQL_CONFIG_MODULE = "drt.config.destinations_sql"
+BUILTIN_DESTINATION_TYPES = frozenset(registry._destination_registry)
 
 
 def registered_destinations() -> tuple[str, ...]:
     """Return every destination currently registered by drt."""
+    load_plugins()
     return tuple(sorted(registry._destination_registry))
 
 
@@ -321,7 +324,42 @@ def _destination_exclusions(raw: Mapping[str, Any], path: Path) -> tuple[Destina
         covered.update(matched)
         exclusions.append(DestinationExclusion(name, reason, tuple(patterns)))
 
+    plugin_results = load_plugins()
+    has_external_destination_plugin = any(
+        item.group == "drt.destinations" and item.loaded for item in plugin_results
+    )
+    external_plugins = (
+        sorted(set(registered) - BUILTIN_DESTINATION_TYPES - covered)
+        if has_external_destination_plugin
+        else []
+    )
+    if external_plugins:
+        exclusions.append(
+            DestinationExclusion(
+                "external_plugin",
+                "Entry-point destination plugin; external connector evidence is not "
+                "maintained in this repository.",
+                tuple(external_plugins),
+            )
+        )
+
     return tuple(exclusions)
+
+
+def _validate_symbol_checks(
+    name: str, symbol_checks: tuple[tuple[str, str], ...], path: Path
+) -> None:
+    """Validate evidence symbols so generated cells cannot silently go stale."""
+    for module_name, symbol in symbol_checks:
+        qualified_name = f"{module_name}.{symbol}"
+        try:
+            target: Any = import_module(module_name)
+            for part in symbol.split("."):
+                target = getattr(target, part)
+        except (AttributeError, ImportError) as exc:
+            raise ValueError(
+                f"{path}: {name} symbol check failed for cell {name}: {qualified_name} is missing"
+            ) from exc
 
 
 def _required_evidence_files() -> set[str]:
@@ -409,13 +447,15 @@ def load_evidence(path: Path = EVIDENCE) -> dict[str, Evidence]:
             for item in symbol_checks
         ):
             raise ValueError(f"{path}: {name}.symbol_checks must contain module/symbol mappings")
+        parsed_symbol_checks = tuple((item["module"], item["symbol"]) for item in symbol_checks)
+        _validate_symbol_checks(name, parsed_symbol_checks, path)
         referenced_tests.update(tests)
         result[name] = Evidence(
             entry["evidence_tier"],
             tuple(tests),
             tuple(notes),
             dict(cells),
-            tuple((item["module"], item["symbol"]) for item in symbol_checks),
+            parsed_symbol_checks,
         )
 
     exclusions = raw.get("excluded_tests", {})

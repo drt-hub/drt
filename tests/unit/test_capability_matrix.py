@@ -6,6 +6,7 @@ import importlib
 import importlib.util
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import yaml
@@ -85,6 +86,26 @@ def test_registered_destination_must_have_evidence(tmp_path: Path, monkeypatch) 
         module.load_evidence(path)
 
 
+def test_entry_point_destination_is_listed_as_external_plugin(tmp_path: Path, monkeypatch) -> None:
+    module = _generator()
+    config_class = type("ExternalDestinationConfig", (), {})
+    config_class.__module__ = "external_package.config"
+    plugin_name = "external_destination"
+    monkeypatch.setitem(module.registry._destination_registry, plugin_name, (config_class, object))
+    monkeypatch.setattr(
+        module,
+        "load_plugins",
+        lambda: [SimpleNamespace(group="drt.destinations", loaded=True)],
+    )
+
+    raw = yaml.safe_load(module.EVIDENCE.read_text())
+    exclusions = module._destination_exclusions(raw, tmp_path / "evidence.yml")
+
+    external = next(item for item in exclusions if item.name == "external_plugin")
+    assert external.patterns == (plugin_name,)
+    assert "external connector evidence" in external.reason
+
+
 def test_new_registered_destination_must_have_row_or_exclusion(tmp_path: Path, monkeypatch) -> None:
     module = _generator()
     config_class = type("NewSaaSDestinationConfig", (), {})
@@ -150,6 +171,17 @@ def test_evidence_can_exclude_required_tests_with_a_glob(tmp_path: Path) -> None
     path.write_text(yaml.safe_dump(data, sort_keys=False))
 
     assert module.load_evidence(path)["bigquery"].tier == "live cloud smoke"
+
+
+def test_evidence_rejects_missing_symbol_check(tmp_path: Path) -> None:
+    module = _generator()
+    data = yaml.safe_load(module.EVIDENCE.read_text())
+    data["destinations"]["bigquery"]["symbol_checks"][0]["symbol"] = "BigQueryDestination._missing"
+    path = tmp_path / "evidence.yml"
+    path.write_text(yaml.safe_dump(data, sort_keys=False))
+
+    with pytest.raises(ValueError, match=r"bigquery.*_missing"):
+        module.load_evidence(path)
 
 
 def test_evidence_rejects_stale_exclusion_glob(tmp_path: Path) -> None:
