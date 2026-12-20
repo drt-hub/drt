@@ -36,6 +36,7 @@ from drt.destinations._mirror_state import decode_key, diff_keys
 from drt.destinations.duckdb_types import (
     decimal_is_exact,
     decimal_parts,
+    decimal_plain,
     decimal_quantize,
 )
 from drt.destinations.query import (
@@ -443,10 +444,18 @@ def _duckdb_unsupported_type_error(column_types: dict[str, str]) -> str | None:
 def _duckdb_key(
     record: dict[str, Any], key_columns: list[str], column_types: dict[str, str]
 ) -> tuple[Any, ...]:
-    return tuple(
-        _duckdb_compare_value(record.get(column), _duckdb_type_for(column_types, column) or "")
-        for column in key_columns
-    )
+    values: list[Any] = []
+    for column in key_columns:
+        value = record.get(column)
+        column_type = _duckdb_type_for(column_types, column)
+        if column_type is not None:
+            value = _duckdb_compare_value(value, column_type)
+        elif type(value) is Decimal:
+            # The keyed read happens before DuckDB returns catalog metadata.
+            # Expand exponent notation so the adapter cannot bind 1E+2 as 1.
+            value = decimal_plain(value)
+        values.append(value)
+    return tuple(values)
 
 
 def _full_scan_relation(config: DestinationConfig, table: str) -> str:
@@ -881,7 +890,10 @@ def compute_diff(
     # keyed fetch can never see — so that path keeps the full ``SELECT *`` scan.
     source_keys: set[tuple[Any, ...]] = set()
     for record, key_columns in zip(records, source_key_columns):
-        source_keys.add(tuple(record.get(column) for column in key_columns))
+        if isinstance(config, DuckDBDestinationConfig):
+            source_keys.add(_duckdb_key(record, key_columns, {}))
+        else:
+            source_keys.add(tuple(record.get(column) for column in key_columns))
 
     # keyed fetch is sound only when ``deleted`` is not the source-key
     # complement (mode != "replace") and there are records to key on (we read

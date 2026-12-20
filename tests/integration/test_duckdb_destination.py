@@ -30,6 +30,7 @@ from drt.destinations.duckdb_types import (  # noqa: E402
     contains_nested_decimal,
     decimal_is_exact,
     decimal_parts,
+    decimal_plain,
     decimal_quantize,
     json_bind,
 )
@@ -332,6 +333,11 @@ def test_decimal_scale_overflow_is_a_row_error_before_writing(
     [
         ("STRUCT(amount DECIMAL(5, 2))", {"amount": Decimal("1.23")}),
         ("DECIMAL(5, 2)[]", [Decimal("1.23")]),
+        ("MAP(DECIMAL(5, 2), INTEGER)", {Decimal("1.235"): 1}),
+        (
+            "STRUCT(payload MAP(DECIMAL(5, 2), INTEGER))",
+            {"payload": {Decimal("1.235"): 1}},
+        ),
     ],
 )
 def test_nested_decimals_are_rejected_before_list_or_struct_binding(
@@ -416,12 +422,15 @@ def test_duckdb_decimal_and_json_helpers_cover_edge_contracts() -> None:
     assert not decimal_is_exact(Decimal("NaN"), "DECIMAL(5, 2)")
     assert not decimal_is_exact(Decimal("1"), "DECIMAL(5)")
     assert decimal_quantize(Decimal("1"), "INTEGER") == Decimal("1")
+    assert decimal_plain(Decimal("1E+2")) == Decimal("100")
+    assert decimal_plain(Decimal("0E-5")) == Decimal("0.00000")
     with pytest.raises(ValueError, match="must be finite"):
         decimal_quantize(Decimal("NaN"), "DECIMAL(5, 2)")
 
     assert not contains_nested_decimal(Decimal("1.2"))
     assert not contains_nested_decimal({"value": 1})
     assert contains_nested_decimal({"value": [Decimal("1.2")]})
+    assert contains_nested_decimal({Decimal("1.2"): "value"})
 
     encoded = json_bind({None: Decimal("1.20"), True: 2, 3: 4.5, "text": "x"})
     assert encoded == '{"null": 1.20, "true": 2, "3": 4.5, "text": "x"}'
@@ -1290,6 +1299,37 @@ def test_compute_diff_duckdb_decimal_key_compares_exact_decimal_value(
 
     result = compute_diff([{"id": Decimal("12.340"), "name": "Ada"}], config, _options())
     assert result.supported
+    assert result.updated == []
+
+
+@pytest.mark.parametrize(
+    ("column_type", "stored_value", "source_value"),
+    [
+        ("DECIMAL(38, 0)", "100", Decimal("1E+2")),
+        ("DECIMAL(38, 5)", "0", Decimal("0E-5")),
+        ("DECIMAL(38, 5)", "0.01230", Decimal("1.230E-2")),
+        (
+            "DECIMAL(38, 0)",
+            "10000000000000000000000000000000000000",
+            Decimal("1E+37"),
+        ),
+    ],
+)
+def test_compute_diff_duckdb_decimal_key_binds_plain_decimal_exponents(
+    tmp_path: Path, column_type: str, stored_value: str, source_value: Decimal
+) -> None:
+    path = tmp_path / "decimal-key-exponents.duckdb"
+    _seed(
+        path,
+        f"CREATE TABLE users (id {column_type} UNIQUE, name VARCHAR); "
+        f"INSERT INTO users VALUES ({stored_value}, 'Ada')",
+    )
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    result = compute_diff([{"id": source_value, "name": "Ada"}], config, _options())
+
+    assert result.supported
+    assert result.added == []
     assert result.updated == []
 
 

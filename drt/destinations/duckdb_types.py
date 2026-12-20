@@ -65,11 +65,17 @@ def decimal_quantize(value: Decimal, column_type: str) -> Decimal:
         return value.quantize(Decimal(1).scaleb(-scale))
 
 
+def decimal_plain(value: Decimal) -> Decimal:
+    """Return an exact Decimal with its exponent expanded to plain notation."""
+    return Decimal(format(value, "f"))
+
+
 def contains_nested_decimal(value: Any) -> bool:
     """Return whether a container contains a Decimal below its top level."""
     if isinstance(value, dict):
         return any(
-            type(item) is Decimal or contains_nested_decimal(item) for item in value.values()
+            type(item) is Decimal or contains_nested_decimal(item)
+            for item in (*value.keys(), *value.values())
         )
     if isinstance(value, (list, tuple)):
         return any(type(item) is Decimal or contains_nested_decimal(item) for item in value)
