@@ -18,10 +18,12 @@ from typing import Any, NoReturn
 from drt.config.models import DestinationConfig, DuckDBDestinationConfig, SyncOptions
 from drt.destinations.base import SyncResult
 from drt.destinations.duckdb_types import (
+    contains_float_like,
     contains_nested_decimal,
     decimal_is_exact,
     decimal_parts,
     decimal_quantize,
+    is_float_like,
     json_bind,
 )
 from drt.destinations.row_errors import RowError, record_preview
@@ -248,6 +250,15 @@ class DuckDBDestination:
                     column_type = matches[0]
         if column_type == "JSON":
             return _json_bind(value)
+        if (
+            column_type is not None
+            and ("DECIMAL" in column_type or "NUMERIC" in column_type)
+            and (is_float_like(value) or contains_float_like(value))
+        ):
+            raise ValueError(
+                f"DuckDB destination column {column!r} does not accept float values for "
+                f"DECIMAL targets such as {column_type}; use int or Decimal"
+            )
         if contains_nested_decimal(value):
             raise ValueError(
                 f"DuckDB destination column {column!r} contains a nested Decimal in a "
@@ -666,6 +677,9 @@ class DuckDBDestination:
                             )
                             break
 
+                for index, row_error in self._preflight_value_errors(canonical_records).items():
+                    invalid_rows.setdefault(index, row_error)
+
                 seen_keys: set[tuple[Any, ...]] = set()
                 for index, record in enumerate(canonical_records):
                     if index in invalid_rows:
@@ -675,9 +689,6 @@ class DuckDBDestination:
                         invalid_rows[index] = self._duplicate_merge_key_error()
                     else:
                         seen_keys.add(key)
-
-                for index, row_error in self._preflight_value_errors(canonical_records).items():
-                    invalid_rows.setdefault(index, row_error)
 
                 records = canonical_records
                 filtered = self._remove_invalid_rows(

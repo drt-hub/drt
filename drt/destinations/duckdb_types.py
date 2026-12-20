@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from decimal import Decimal, localcontext
+from numbers import Integral, Real
 from typing import Any
 
 
@@ -65,6 +66,11 @@ def decimal_quantize(value: Decimal, column_type: str) -> Decimal:
         return value.quantize(Decimal(1).scaleb(-scale))
 
 
+def is_float_like(value: Any) -> bool:
+    """Return whether a value is a float-like real, including NumPy scalars."""
+    return isinstance(value, Real) and not isinstance(value, Integral)
+
+
 def decimal_plain(value: Decimal) -> Decimal:
     """Return an exact Decimal with its exponent expanded to plain notation."""
     return Decimal(format(value, "f"))
@@ -79,6 +85,17 @@ def contains_nested_decimal(value: Any) -> bool:
         )
     if isinstance(value, (list, tuple)):
         return any(type(item) is Decimal or contains_nested_decimal(item) for item in value)
+    return False
+
+
+def contains_float_like(value: Any) -> bool:
+    """Return whether a value or a nested container value is float-like."""
+    if is_float_like(value):
+        return True
+    if isinstance(value, dict):
+        return any(contains_float_like(item) for item in (*value.keys(), *value.values()))
+    if isinstance(value, (list, tuple)):
+        return any(contains_float_like(item) for item in value)
     return False
 
 

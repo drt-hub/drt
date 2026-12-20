@@ -328,6 +328,76 @@ def test_decimal_scale_overflow_is_a_row_error_before_writing(
     )
 
 
+def test_decimal_accepts_int_and_exact_decimal_but_rejects_float(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "decimal-float.duckdb"
+    _seed(path, "CREATE TABLE values_table (id INTEGER, amount DECIMAL(10, 2))")
+    config = _config(path, table="values_table")
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [
+                {"id": 1, "amount": 1},
+                {"id": 2, "amount": Decimal("2.30")},
+                {"id": 3, "amount": 0.1},
+            ],
+            config,
+            _options("skip"),
+        )
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+
+    assert (result.success, result.failed) == (2, 1)
+    assert "does not accept float values" in result.row_errors[0].error_message
+    assert _rows(path, "SELECT id, amount FROM values_table ORDER BY id") == [
+        (1, Decimal("1.00")),
+        (2, Decimal("2.30")),
+    ]
+
+
+def test_merge_decimal_float_is_a_row_error_before_key_normalization(tmp_path: Path) -> None:
+    path = tmp_path / "merge-decimal-float.duckdb"
+    _seed(path, "CREATE TABLE values_table (amount DECIMAL(10, 2) UNIQUE, label VARCHAR)")
+    config = _config(path, table="values_table", mode="merge", key=["amount"])
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [{"amount": 0.1, "label": "not written"}], config, _options("skip")
+        )
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+
+    assert (result.success, result.failed) == (0, 1)
+    assert "does not accept float values" in result.row_errors[0].error_message
+    assert _rows(path, "SELECT COUNT(*) FROM values_table") == [(0,)]
+
+
+@pytest.mark.parametrize(
+    ("column_type", "value"),
+    [
+        ("STRUCT(amount DECIMAL(10, 2))", {"amount": 0.1}),
+        ("DECIMAL(10, 2)[]", [0.1]),
+        ("MAP(DECIMAL(10, 2), INTEGER)", {0.1: 1}),
+    ],
+)
+def test_nested_float_is_a_row_error_for_decimal_targets(
+    tmp_path: Path, column_type: str, value: Any
+) -> None:
+    path = tmp_path / "nested-decimal-float.duckdb"
+    _seed(path, f"CREATE TABLE values_table (id INTEGER, value {column_type})")
+    config = _config(path, table="values_table")
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([{"id": 1, "value": value}], config, _options("skip"))
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+
+    assert (result.success, result.failed) == (0, 1)
+    assert "does not accept float values" in result.row_errors[0].error_message
+    assert _rows(path, "SELECT COUNT(*) FROM values_table") == [(0,)]
+
+
 @pytest.mark.parametrize(
     ("column_type", "value"),
     [
