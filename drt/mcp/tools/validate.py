@@ -42,10 +42,10 @@ def validate(
     )
     from drt.config.hooks import project_hook_validation_errors
     from drt.config.secrets import find_hardcoded_secrets
-    from drt.mcp._context import ManifestPathError, resolve_manifest_path
+    from drt.mcp._context import ManifestPathError, resolve_manifest_path_for_context
 
     try:
-        safe_manifest_path = resolve_manifest_path(ctx.project_dir, manifest_path)
+        safe_manifest_path = resolve_manifest_path_for_context(ctx, manifest_path)
     except ManifestPathError as exc:
         return {"valid": [], "errors": {"manifest_path": [str(exc)]}}
 

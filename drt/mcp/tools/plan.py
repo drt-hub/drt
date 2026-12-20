@@ -76,13 +76,13 @@ def plan(
     max_entries: int = 100,
 ) -> dict[str, Any]:
     from drt.cli._plan_runner import PlanCliError, compute_plan, load_plan_key
-    from drt.mcp._context import ManifestPathError, resolve_manifest_path
+    from drt.mcp._context import ManifestPathError, resolve_manifest_path_for_context
 
     if max_entries < 0 or max_entries > _MAX_ENTRIES_CAP:
         return {"error": f"max_entries must be between 0 and {_MAX_ENTRIES_CAP}."}
 
     try:
-        safe_manifest_path = resolve_manifest_path(ctx.project_dir, manifest_path)
+        safe_manifest_path = resolve_manifest_path_for_context(ctx, manifest_path)
         try:
             planned = compute_plan(
                 sync_name,

@@ -44,10 +44,10 @@ def get_manifest(
     manifest_path: str | None = None,
 ) -> dict[str, Any]:
     from drt.docs.builder import build_manifest
-    from drt.mcp._context import ManifestPathError, resolve_manifest_path
+    from drt.mcp._context import ManifestPathError, resolve_manifest_path_for_context
 
     try:
-        safe_manifest_path = resolve_manifest_path(ctx.project_dir, manifest_path)
+        safe_manifest_path = resolve_manifest_path_for_context(ctx, manifest_path)
     except ManifestPathError as exc:
         return {"error": str(exc), "code": "invalid_manifest_path"}
 

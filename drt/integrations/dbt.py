@@ -119,7 +119,7 @@ def _safe(value: object, limit: int = 80) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-ManifestCache = dict[Path, dict[str, Any] | Exception]
+ManifestCache = dict[object, dict[str, Any] | Exception]
 
 
 def _read_manifest(

@@ -13,6 +13,7 @@ import pytest
 pytest.importorskip("fastmcp", reason="requires drt-core[mcp]")
 
 from drt.mcp._context import (  # noqa: E402
+    DescriptorSafeManifestPath,
     ManifestPathError,
     McpContext,
     resolve_manifest_path,
@@ -90,6 +91,21 @@ def test_resolve_manifest_path_rejects_directory_symlink_escape(tmp_path: Path) 
         resolve_manifest_path(tmp_path, "artifacts/manifest.json")
 
 
+def test_resolve_manifest_path_rejects_hard_linked_manifest(tmp_path: Path) -> None:
+    outside = tmp_path.parent / "outside-hard-linked-manifest.json"
+    outside.write_text('{"secret": "must not be exposed"}')
+    manifest = tmp_path / "manifest.json"
+    try:
+        os.link(outside, manifest)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) in {1314, 17}:
+            pytest.skip("hard-link creation is unavailable on this platform")
+        raise
+
+    with pytest.raises(ManifestPathError, match="hard-linked"):
+        resolve_manifest_path(tmp_path, "manifest.json")
+
+
 @pytest.mark.skipif(sys.platform == "win32", reason="symlink creation needs privileges on Windows")
 def test_resolve_manifest_path_handles_symlink_loop_without_host_error(tmp_path: Path) -> None:
     os.symlink("loop-b", tmp_path / "loop-a")
@@ -124,7 +140,7 @@ def test_resolve_manifest_path_rejects_symlink_swap_before_descriptor_open(
     def open_with_swap(
         path: object,
         flags: int,
-        mode: int = 0o777,
+        mode: int = 0o600,
         *,
         dir_fd: int | None = None,
     ) -> int:
@@ -155,7 +171,7 @@ def test_resolve_manifest_path_reads_open_inode_after_path_swap(
     def open_then_swap(
         path: object,
         flags: int,
-        mode: int = 0o777,
+        mode: int = 0o600,
         *,
         dir_fd: int | None = None,
     ) -> int:
@@ -182,6 +198,8 @@ def test_descriptor_safe_manifest_path_lifecycle(tmp_path: Path) -> None:
     manifest.write_text('{"safe": true}')
 
     safe_manifest_path = resolve_manifest_path(tmp_path, "manifest.json")
+    assert isinstance(safe_manifest_path, DescriptorSafeManifestPath)
+    assert not isinstance(safe_manifest_path, Path)
     assert safe_manifest_path.read_text() == '{"safe": true}'
     assert safe_manifest_path.exists()
     assert safe_manifest_path.is_file()
@@ -192,6 +210,35 @@ def test_descriptor_safe_manifest_path_lifecycle(tmp_path: Path) -> None:
         safe_manifest_path.read_bytes()
     assert not safe_manifest_path.exists()
     assert not safe_manifest_path.is_file()
+
+
+def test_descriptor_safe_manifest_path_is_path_like_without_path_subclassing(
+    tmp_path: Path,
+) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("{}")
+    safe_manifest_path = resolve_manifest_path(tmp_path, "manifest.json")
+    try:
+        same_path = DescriptorSafeManifestPath(safe_manifest_path.path, None)
+        assert safe_manifest_path.name == "manifest.json"
+        assert str(safe_manifest_path) == str(manifest)
+        assert repr(safe_manifest_path).startswith("DescriptorSafeManifestPath(")
+        assert os.fspath(safe_manifest_path) == str(manifest)
+        assert safe_manifest_path == same_path
+        assert safe_manifest_path == manifest
+        assert safe_manifest_path != object()
+        assert hash(safe_manifest_path) == hash(manifest)
+    finally:
+        safe_manifest_path.close()
+
+
+def test_resolve_manifest_path_returns_closed_handle_for_missing_default(
+    tmp_path: Path,
+) -> None:
+    safe_manifest_path = resolve_manifest_path(tmp_path)
+    assert not safe_manifest_path.exists()
+    assert not safe_manifest_path.is_file()
+    safe_manifest_path.close()
 
 
 def test_resolve_manifest_path_rejects_unsupported_descriptor_platform(
@@ -221,6 +268,25 @@ def test_resolve_manifest_path_normalizes_safe_parent_component(tmp_path: Path) 
     safe_manifest_path = resolve_manifest_path(tmp_path, "nested/../manifest.json")
     safe_manifest_path.close()
     assert safe_manifest_path == manifest.resolve()
+
+
+def test_context_manifest_path_stays_on_pinned_root_after_path_swap(tmp_path: Path) -> None:
+    project_dir = tmp_path / "project"
+    project_dir.mkdir()
+    (project_dir / "manifest.json").write_text('{"safe": true}')
+    ctx = McpContext(project_dir)
+
+    moved_root = tmp_path / "moved-project"
+    project_dir.rename(moved_root)
+    project_dir.mkdir()
+    (project_dir / "manifest.json").write_text('{"secret": "must not be read"}')
+
+    safe_manifest_path = ctx.resolve_manifest_path("manifest.json")
+    try:
+        assert safe_manifest_path.read_bytes() == b'{"safe": true}'
+    finally:
+        safe_manifest_path.close()
+        ctx.close()
 
 
 def test_descriptor_safe_manifest_path_handles_fstat_failure(

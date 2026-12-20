@@ -16,9 +16,9 @@ from __future__ import annotations
 import errno
 import os
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, cast
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from drt.config.models import ProjectConfig, SyncConfig
@@ -29,24 +29,57 @@ class ManifestPathError(ValueError):
     """A caller-supplied MCP manifest path is not project-contained."""
 
 
-_PathBase = type(Path())
 _OPEN_SUPPORTS_DIR_FD = os.open in os.supports_dir_fd
 
 
-class DescriptorSafeManifestPath(_PathBase):  # type: ignore[misc,valid-type]
-    """An already-open manifest whose reads cannot be redirected by a rename."""
+def _close_fd(fd: int) -> None:
+    try:
+        os.close(fd)
+    except OSError:
+        pass
 
+
+@dataclass(eq=False)
+class DescriptorSafeManifestPath:
+    """A path-like name paired with an already-open manifest descriptor.
+
+    This deliberately is not a ``pathlib.Path`` subclass.  Path subclasses
+    have version-specific construction hooks on the supported Python
+    versions, while this object only needs the small path/read API used by
+    the dbt manifest loader.
+    """
+
+    path: Path
     _manifest_fd: int | None
 
-    def __new__(cls, path: Path, fd: int | None) -> DescriptorSafeManifestPath:
-        return cast("DescriptorSafeManifestPath", super().__new__(cls, path))
+    @property
+    def name(self) -> str:
+        return self.path.name
 
-    def __init__(self, path: Path, fd: int | None) -> None:
-        super().__init__(path)
-        self._manifest_fd = fd
+    def __str__(self) -> str:
+        return str(self.path)
+
+    def __repr__(self) -> str:
+        return f"{type(self).__name__}({self.path!r})"
+
+    def __fspath__(self) -> str:
+        return os.fspath(self.path)
+
+    def __eq__(self, other: object) -> bool:
+        if isinstance(other, DescriptorSafeManifestPath):
+            return self.path == other.path
+        if isinstance(other, Path):
+            return self.path == other
+        return NotImplemented
+
+    def __hash__(self) -> int:
+        return hash(self.path)
+
+    def is_absolute(self) -> bool:
+        return self.path.is_absolute()
 
     def close(self) -> None:
-        fd = getattr(self, "_manifest_fd", None)
+        fd = self._manifest_fd
         if fd is not None:
             self._manifest_fd = None
             try:
@@ -58,7 +91,7 @@ class DescriptorSafeManifestPath(_PathBase):  # type: ignore[misc,valid-type]
         self.close()
 
     def _duplicate_fd(self) -> int:
-        fd = getattr(self, "_manifest_fd", None)
+        fd = self._manifest_fd
         if fd is None:
             raise FileNotFoundError(str(self))
         return os.dup(fd)
@@ -75,7 +108,7 @@ class DescriptorSafeManifestPath(_PathBase):  # type: ignore[misc,valid-type]
         return self.read_bytes().decode(encoding or "utf-8", errors or "strict")
 
     def exists(self) -> bool:
-        fd = getattr(self, "_manifest_fd", None)
+        fd = self._manifest_fd
         if fd is None:
             return False
         try:
@@ -85,7 +118,7 @@ class DescriptorSafeManifestPath(_PathBase):  # type: ignore[misc,valid-type]
         return True
 
     def is_file(self) -> bool:
-        fd = getattr(self, "_manifest_fd", None)
+        fd = self._manifest_fd
         if fd is None:
             return False
         try:
@@ -109,15 +142,24 @@ def _require_descriptor_safe_open_support() -> tuple[int, int, int]:
     return nofollow, cloexec, directory
 
 
-def _open_manifest_path(
-    project_dir: Path, candidate: Path, *, allow_missing: bool
-) -> DescriptorSafeManifestPath:
+def _pin_project_root(project_dir: Path) -> tuple[Path, int]:
     nofollow, cloexec, directory = _require_descriptor_safe_open_support()
     try:
         base = project_dir.resolve()
-    except (OSError, RuntimeError):
+        root_fd = os.open(base, os.O_RDONLY | directory | nofollow | cloexec)
+    except (OSError, RuntimeError, ValueError):
         raise ManifestPathError("manifest_path could not be resolved safely.") from None
+    return base, root_fd
 
+
+def _open_manifest_path(
+    project_dir: Path,
+    candidate: Path,
+    *,
+    allow_missing: bool,
+    project_root_fd: int | None = None,
+) -> DescriptorSafeManifestPath:
+    nofollow, cloexec, directory = _require_descriptor_safe_open_support()
     # Normalize lexical `.` and `..` components before walking from the root
     # descriptor. Walking a `..` component directly could escape that root.
     parts: list[str] = []
@@ -131,26 +173,36 @@ def _open_manifest_path(
     if not parts:
         raise ManifestPathError("manifest_path must point to a file inside the project directory.")
 
-    root_fd: int | None = None
-    current_fd: int | None = None
+    if project_root_fd is None:
+        base, root_fd = _pin_project_root(project_dir)
+    else:
+        base = project_dir
+        try:
+            root_fd = os.dup(project_root_fd)
+        except (OSError, ValueError):
+            raise ManifestPathError("manifest_path could not be resolved safely.") from None
+
+    current_fd: int | None = root_fd
     try:
-        root_fd = os.open(
-            base,
-            os.O_RDONLY | directory | nofollow | cloexec,
-        )
-        current_fd = root_fd
         for index, part in enumerate(parts):
             flags = os.O_RDONLY | nofollow | cloexec
             if index < len(parts) - 1:
                 flags |= directory
             next_fd = os.open(part, flags, dir_fd=current_fd)
-            if current_fd != root_fd:
-                os.close(current_fd)
+            if current_fd is not None:
+                _close_fd(current_fd)
             current_fd = next_fd
 
         assert current_fd is not None
-        if not stat.S_ISREG(os.fstat(current_fd).st_mode):
+        file_stat = os.fstat(current_fd)
+        if not stat.S_ISREG(file_stat.st_mode):
             raise ManifestPathError("manifest_path must point to a regular file.")
+        # Hard links make a file reachable from outside the project while it
+        # still looks like a regular project-relative path. The MCP client
+        # controls only ``manifest_path``; concurrent host filesystem writers
+        # are outside the threat model, but this boundary closes that case too.
+        if file_stat.st_nlink > 1:
+            raise ManifestPathError("manifest_path must not be hard-linked.")
         result = DescriptorSafeManifestPath(base.joinpath(*parts), current_fd)
         current_fd = None
         return result
@@ -164,14 +216,7 @@ def _open_manifest_path(
         raise ManifestPathError("manifest_path could not be resolved safely.") from None
     finally:
         if current_fd is not None:
-            os.close(current_fd)
-        if root_fd is not None and root_fd != current_fd:
-            # The root remains open while walking, and is distinct from the
-            # final descriptor after the first component is opened.
-            try:
-                os.close(root_fd)
-            except OSError:
-                pass
+            _close_fd(current_fd)
 
 
 def resolve_manifest_path(
@@ -199,6 +244,37 @@ class McpContext:
     """
 
     project_dir: Path
+    _project_root_fd: int = field(init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        # Resolve and pin the trusted project root once. Manifest calls below
+        # duplicate this descriptor; they never re-resolve its pathname.
+        self.project_dir, self._project_root_fd = _pin_project_root(self.project_dir)
+
+    def close(self) -> None:
+        fd = getattr(self, "_project_root_fd", None)
+        if fd is not None:
+            self._project_root_fd = -1
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def __del__(self) -> None:
+        self.close()
+
+    def resolve_manifest_path(
+        self, manifest_path: str | Path | None = None
+    ) -> DescriptorSafeManifestPath:
+        candidate = Path("target/manifest.json") if manifest_path is None else Path(manifest_path)
+        if candidate.is_absolute():
+            raise ManifestPathError("manifest_path must be relative to the project directory.")
+        return _open_manifest_path(
+            self.project_dir,
+            candidate,
+            allow_missing=manifest_path is None,
+            project_root_fd=self._project_root_fd,
+        )
 
     def load_project(self) -> ProjectConfig:
         from drt.config.parser import load_project
@@ -221,28 +297,38 @@ class McpContext:
     def load_syncs(
         self,
         vars: dict[str, Any] | None = None,
-        manifest_path: str | Path | None = None,
+        manifest_path: str | Path | DescriptorSafeManifestPath | None = None,
     ) -> list[SyncConfig]:
         from drt.config.parser import load_syncs
 
         if manifest_path is None:
-            return load_syncs(self.project_dir, vars=vars)
+            safe_manifest_path = self.resolve_manifest_path()
+            try:
+                return load_syncs(self.project_dir, vars=vars, manifest_path=safe_manifest_path)
+            finally:
+                safe_manifest_path.close()
         if isinstance(manifest_path, DescriptorSafeManifestPath):
             return load_syncs(self.project_dir, vars=vars, manifest_path=manifest_path)
-        safe_manifest_path = resolve_manifest_path(self.project_dir, manifest_path)
+        safe_manifest_path = self.resolve_manifest_path(manifest_path)
         try:
             return load_syncs(self.project_dir, vars=vars, manifest_path=safe_manifest_path)
         finally:
             safe_manifest_path.close()
 
-    def load_syncs_safe(self, manifest_path: str | Path | None = None) -> SyncLoadResult:
+    def load_syncs_safe(
+        self, manifest_path: str | Path | DescriptorSafeManifestPath | None = None
+    ) -> SyncLoadResult:
         from drt.config.parser import load_syncs_safe
 
         if manifest_path is None:
-            return load_syncs_safe(self.project_dir)
+            safe_manifest_path = self.resolve_manifest_path()
+            try:
+                return load_syncs_safe(self.project_dir, manifest_path=safe_manifest_path)
+            finally:
+                safe_manifest_path.close()
         if isinstance(manifest_path, DescriptorSafeManifestPath):
             return load_syncs_safe(self.project_dir, manifest_path=manifest_path)
-        safe_manifest_path = resolve_manifest_path(self.project_dir, manifest_path)
+        safe_manifest_path = self.resolve_manifest_path(manifest_path)
         try:
             return load_syncs_safe(self.project_dir, manifest_path=safe_manifest_path)
         finally:
@@ -252,7 +338,7 @@ class McpContext:
         self,
         sync_name: str,
         vars: dict[str, Any] | None = None,
-        manifest_path: str | Path | None = None,
+        manifest_path: str | Path | DescriptorSafeManifestPath | None = None,
     ) -> SyncConfig | None:
         """First sync named *sync_name* among ``load_syncs(vars=vars)``, or None."""
         return next(
@@ -268,3 +354,12 @@ class McpContext:
 def _load_ctx(project_dir: Path) -> McpContext:
     """Build the shared context for one ``create_server()`` instance."""
     return McpContext(project_dir)
+
+
+def resolve_manifest_path_for_context(
+    ctx: McpContext, manifest_path: str | Path | None = None
+) -> DescriptorSafeManifestPath:
+    """Resolve through a pinned context, retaining compatibility with test doubles."""
+    if isinstance(ctx, McpContext):
+        return ctx.resolve_manifest_path(manifest_path)
+    return resolve_manifest_path(ctx.project_dir, manifest_path)
