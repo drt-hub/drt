@@ -82,7 +82,10 @@ def test_diff_with_dry_run_runs(project: Path, monkeypatch: pytest.MonkeyPatch) 
             fallback_reason="rest_api: no comparison available",
         )
 
-    def fake_run_sync(*_args: Any, **_kwargs: Any) -> _FakeResult:
+    calls: dict[str, Any] = {}
+
+    def fake_run_sync(*_args: Any, **kwargs: Any) -> _FakeResult:
+        calls.update(kwargs)
         return _FakeResult()
 
     monkeypatch.setattr(sync_module, "run_sync", fake_run_sync, raising=False)
@@ -99,6 +102,22 @@ def test_diff_with_dry_run_runs(project: Path, monkeypatch: pytest.MonkeyPatch) 
     assert result.exit_code == 0
     # The fallback reason should appear in the rendered preview
     assert "no comparison available" in result.output
+
+    result = runner.invoke(app, ["run", "--dry-run", "--diff", "--diff-fields", "id, name"])
+    assert result.exit_code == 0
+    assert calls["diff_fields"] == ["id", "name"]
+
+
+def test_diff_fields_requires_diff(project: Path) -> None:
+    result = runner.invoke(app, ["run", "--dry-run", "--diff-fields", "id"])
+    assert result.exit_code == 1
+    assert "--diff-fields requires --diff" in result.output
+
+
+def test_diff_fields_rejects_negated_names(project: Path) -> None:
+    result = runner.invoke(app, ["run", "--dry-run", "--diff", "--diff-fields=-secret"])
+    assert result.exit_code == 1
+    assert "positive field names" in result.output
 
 
 def test_dry_run_contract_failure_is_rendered_with_category_and_column(
@@ -198,6 +217,76 @@ def test_diff_json_mode_embeds_diff(project: Path, monkeypatch: pytest.MonkeyPat
     assert sync_entry["diff"]["supported"] is False
     assert sync_entry["diff"]["fallback_reason"]
     assert sync_entry["diff"]["sample"] == [{"id": 1, "msg": "ping"}]
+
+
+def test_diff_fields_filter_text_and_json_but_keep_unlisted_updates() -> None:
+    from drt.cli.output import diff_to_dict
+    from drt.engine import diff as diff_mod
+
+    diff = diff_mod.DiffResult(
+        updated=[
+            (
+                {"id": 1, "score": 0.5, "updated_at": "old", "secret": "before"},
+                {"id": 1, "score": 0.5, "updated_at": "old", "secret": "after"},
+            )
+        ],
+        total_source_rows=1,
+        total_destination_rows=1,
+        supported=True,
+        resolved_key_columns=["id"],
+        display_fields=["score", "updated_at"],
+    )
+
+    out = _rendered(diff)
+    payload = diff_to_dict(diff)
+
+    assert "~ Updated (1)" in out
+    assert "id=1" in out
+    assert "other columns changed" in out
+    assert "secret" not in out
+    updated = cast("list[dict[str, Any]]", payload["updated"])[0]
+    assert updated["old"] == {"id": 1, "score": 0.5, "updated_at": "old"}
+    assert updated["new"] == {"id": 1, "score": 0.5, "updated_at": "old"}
+    assert updated["changed_fields"] == []
+    assert "secret" not in str(payload)
+
+    replaced = diff_mod.DiffResult(
+        replaced=[
+            (
+                {"id": 1, "score": 0.5, "secret": "before"},
+                {"id": 1, "score": 0.5, "secret": "after"},
+            )
+        ],
+        total_source_rows=1,
+        total_destination_rows=1,
+        supported=True,
+        resolved_key_columns=["id"],
+        display_fields=["score"],
+    )
+    assert "other columns changed" in _rendered(replaced)
+
+
+def test_diff_fields_always_include_key_columns_in_text_and_json() -> None:
+    from drt.cli.output import diff_to_dict
+    from drt.engine import diff as diff_mod
+
+    diff = diff_mod.DiffResult(
+        added=[{"id": 7, "score": 0.9, "name": "Ada"}],
+        deleted=[{"id": 8, "score": 0.2, "name": "Bea"}],
+        total_source_rows=1,
+        total_destination_rows=2,
+        supported=True,
+        resolved_key_columns=["id"],
+        display_fields=["score"],
+    )
+
+    out = _rendered(diff)
+    payload = diff_to_dict(diff)
+
+    assert "+ id=7, score=0.9" in out
+    assert "name" not in out
+    assert payload["added"] == [{"id": 7, "score": 0.9}]
+    assert payload["deleted"] == [{"id": 8, "score": 0.2}]
 
 
 # ---------------------------------------------------------------------------

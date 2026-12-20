@@ -24,6 +24,7 @@ def run_sync(
     dry_run: bool = False,
     compute_diff: bool = False,
     diff_limit: int = 20,
+    diff_fields: str | None = None,
     cursor_value: str | None = None,
     profile_name: str | None = None,
     manifest_path: str | None = None,
@@ -61,6 +62,17 @@ def run_sync(
             "error": "compute_diff requires dry_run=True (matches the "
             "`drt run --dry-run --diff` CLI contract)."
         }
+
+    if diff_fields is not None and not compute_diff:
+        return {"error": "diff_fields requires compute_diff=True."}
+    parsed_diff_fields: list[str] | None = None
+    if diff_fields is not None:
+        from drt.engine.diff import normalize_diff_fields
+
+        try:
+            parsed_diff_fields = normalize_diff_fields(diff_fields)
+        except ValueError as exc:
+            return {"error": str(exc)}
 
     if full_refresh and cursor_value is not None:
         # Same exclusion as the CLI: one says "start from nothing", the other
@@ -206,6 +218,7 @@ def run_sync(
             history_retention_days=project.history.retention_days,
             compute_diff=compute_diff,
             diff_limit=diff_limit,
+            diff_fields=parsed_diff_fields,
             extract_limit=limit,
             vars=resolved_vars,
             project_vars=project.vars,
@@ -226,6 +239,14 @@ def run_sync(
         from drt.engine.sync import backfill_failure_metadata
 
         failure_metadata = backfill_failure_metadata(exc)
+        if isinstance(exc, ValueError) and str(exc).startswith("Unknown --diff-fields"):
+            return {
+                "sync_name": sync_name,
+                "dry_run": dry_run,
+                "success": 0,
+                "failed": 1,
+                "errors": [str(exc)],
+            }
         if not isinstance(exc, GuardTripped) and failure_metadata is None:
             raise
         failure_response: dict[str, Any] = {

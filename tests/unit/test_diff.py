@@ -37,6 +37,7 @@ from drt.engine.diff import (
     _preview_tracked_mirror_deletes,
     _resolve_key_columns,
     compute_diff,
+    normalize_diff_fields,
 )
 
 
@@ -117,6 +118,15 @@ def _options(mode: str = "full") -> SyncOptions:
 
 
 class TestComputeDiffSampleMode:
+    @pytest.mark.parametrize("value", ["-score", "!score", " , "])
+    def test_diff_fields_rejects_negation_and_empty_values(self, value: str) -> None:
+        with pytest.raises(ValueError, match="positive field names|at least one"):
+            normalize_diff_fields(value)
+
+    def test_diff_fields_rejects_an_empty_list(self) -> None:
+        with pytest.raises(ValueError, match="at least one"):
+            normalize_diff_fields([])
+
     def test_rest_api_returns_sample(self) -> None:
         config = RestApiDestinationConfig(type="rest_api", url="https://x", method="POST")
         records = [{"id": i, "name": f"u{i}"} for i in range(50)]
@@ -221,6 +231,44 @@ def test_duckdb_diff_helper_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class TestComputeDiffQueryable:
+    @patch("drt.engine.diff.fetch_rows_by_keys")
+    def test_diff_fields_only_change_display_projection(self, mock_fetch_keys: Any) -> None:
+        """An unlisted change still produces an update for the renderer."""
+        mock_fetch_keys.return_value = [
+            {"id": 1, "score": 0.5, "updated_at": "2026-12-19", "secret": "old"}
+        ]
+
+        result = compute_diff(
+            [{"id": 1, "score": 0.5, "updated_at": "2026-12-20", "secret": "new"}],
+            _pg_config(),
+            _options("full"),
+            diff_fields="id,score,updated_at",
+        )
+
+        assert result.display_fields == ["id", "score", "updated_at"]
+        assert len(result.updated) == 1
+        old, new = result.updated[0]
+        assert old["secret"] == "old" and new["secret"] == "new"
+
+    @patch("drt.engine.diff.fetch_rows_by_keys")
+    def test_unknown_diff_field_lists_columns_without_row_values(
+        self, mock_fetch_keys: Any
+    ) -> None:
+        mock_fetch_keys.return_value = []
+
+        with pytest.raises(ValueError, match=r"Unknown --diff-fields field\(s\)") as exc_info:
+            compute_diff(
+                [{"id": 42, "score": 0.5, "updated_at": "2026-12-20"}],
+                _pg_config(),
+                _options("full"),
+                diff_fields="missing",
+            )
+
+        message = str(exc_info.value)
+        assert "Available columns: id, score, updated_at" in message
+        assert "42" not in message
+        mock_fetch_keys.assert_not_called()
+
     @patch("drt.engine.diff.fetch_rows")
     def test_added_only(self, mock_fetch: Any) -> None:
         """Source has rows that destination doesn't — all added."""

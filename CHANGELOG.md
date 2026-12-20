@@ -70,6 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Display-only diff field selection** ([#471](https://github.com/drt-hub/drt/issues/471)): `drt run --dry-run --diff --diff-fields id,score,updated_at` and the MCP `drt_run_sync(diff_fields=...)` preview only the listed columns (with key columns always included) in text and JSON. Comparison still uses all columns, unknown names fail with a content-free available-column error, and the selection is never persisted.
 - **Agent skills and docs**: retry safety now documents delivery-unknown
   recovery, `destination.retry_creates`, keyed/reconcilable creates, supported
   windowed backfill limits, Kafka, Zendesk bulk polling, and Salesforce Bulk

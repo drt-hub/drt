@@ -34,6 +34,7 @@ Create a drt sync YAML configuration file for the user.
    drt validate                          # YAML schema check
    drt list                              # confirm the new sync is discovered
    drt run --select <name> --dry-run --diff  # preview actions/field changes — no data written
+   drt run --select <name> --dry-run --diff --diff-fields id,score  # show selected fields; keys are always included
    drt plan <name> --out plan.json       # (v1.2) reviewable change set; then `drt apply plan.json` — SQL databases/warehouses only
    drt run --select <name> --limit 10    # real send, capped at 10 rows
    drt run --select <name>               # full run

@@ -128,9 +128,7 @@ def _median_contributors(
     medians = [
         (
             module,
-            statistics.median(
-                sample.imports.get(module, (0.0, 0.0))[index] for sample in samples
-            ),
+            statistics.median(sample.imports.get(module, (0.0, 0.0))[index] for sample in samples),
         )
         for module in modules
     ]
