@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import builtins
+import hashlib
 import json
+import os
 import sys
 import threading
 import time
@@ -34,6 +36,7 @@ from drt.cli.output import print_dry_run_summary
 from drt.config.ai import AiAuthConfig, AiConfig
 from drt.config.credentials import BigQueryProfile
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
+from drt.config.parser import load_syncs_safe
 from drt.destinations.base import SyncResult
 from drt.engine.sync import run_sync
 from drt.state.ai import atomic_write_json
@@ -211,6 +214,142 @@ def test_ai_config_is_strict_and_validates_schema() -> None:
                 }
             )
         )
+
+
+def test_ai_config_requires_exactly_one_prompt_source() -> None:
+    with pytest.raises(ValueError, match="exactly one of prompt or prompt_file"):
+        _sync(**_ai(prompt=None, prompt_file=None))
+    with pytest.raises(ValueError, match="exactly one of prompt or prompt_file"):
+        _sync(**_ai(prompt_file="prompts/classify.md"))
+
+
+def _prompt_file_project(tmp_path: Path, prompt_file: str) -> None:
+    (tmp_path / "syncs").mkdir()
+    (tmp_path / "syncs" / "enrich.yml").write_text(
+        "\n".join(
+            [
+                "name: enrich",
+                "model: SELECT 1",
+                "destination:",
+                "  type: rest_api",
+                "  url: https://example.invalid",
+                "sync:",
+                "  ai:",
+                "    model: claude-sonnet-test",
+                f"    prompt_file: {json.dumps(prompt_file)}",
+                "    output_schema: {type: object, properties: {label: {type: string}}}",
+            ]
+        )
+        + "\n"
+    )
+
+
+@pytest.mark.parametrize("prompt_file", ["../prompt.md", "prompts/../../prompt.md"])
+def test_ai_prompt_file_rejects_traversal_during_validation(
+    tmp_path: Path, prompt_file: str
+) -> None:
+    _prompt_file_project(tmp_path, prompt_file)
+
+    result = load_syncs_safe(tmp_path)
+
+    assert "enrich" in result.errors
+    assert "traversal" in result.errors["enrich"][0]
+
+
+@pytest.mark.parametrize("prompt_file", ["missing.md", "empty.md"])
+def test_ai_prompt_file_rejects_missing_and_empty_files(tmp_path: Path, prompt_file: str) -> None:
+    _prompt_file_project(tmp_path, prompt_file)
+    if prompt_file == "empty.md":
+        (tmp_path / prompt_file).write_text("")
+
+    result = load_syncs_safe(tmp_path)
+
+    assert "enrich" in result.errors
+    assert "prompt_file" in result.errors["enrich"][0]
+
+
+@pytest.mark.skipif(not hasattr(os, "symlink"), reason="symlinks are unavailable")
+def test_ai_prompt_file_rejects_symlinked_directory_component(tmp_path: Path) -> None:
+    (tmp_path / "real").mkdir()
+    (tmp_path / "real" / "prompt.md").write_text("Classify {{ row.name }}")
+    (tmp_path / "link").symlink_to(tmp_path / "real", target_is_directory=True)
+    _prompt_file_project(tmp_path, "link/prompt.md")
+
+    result = load_syncs_safe(tmp_path)
+
+    assert "enrich" in result.errors
+    assert "symlink" in result.errors["enrich"][0]
+
+
+def test_ai_prompt_file_renders_and_reports_content_free_metadata(tmp_path: Path) -> None:
+    prompt = tmp_path / "prompts" / "classify.md"
+    prompt.parent.mkdir()
+    prompt.write_text("Classify {{ row.name }}")
+    sync = _sync(
+        **_ai(
+            prompt=None,
+            prompt_file="prompts/classify.md",
+        )
+    )
+    client = FakeAiClient(estimated_tokens=3)
+
+    result = run_sync(
+        sync,
+        _Source([{"name": "Ada"}]),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        dry_run=True,
+        ai_client=client,
+        ai_preview=True,
+    )
+
+    assert client.requests[0].prompt == "Classify Ada"
+    assert result.ai_prompt_source == {
+        "kind": "file",
+        "path": "prompts/classify.md",
+        "byte_size": len(prompt.read_bytes()),
+        "sha256": hashlib.sha256(prompt.read_bytes()).hexdigest(),
+    }
+    assert "Classify {{ row.name }}" not in json.dumps(result.ai_prompt_source)
+
+
+def test_ai_prompt_file_change_invalidates_skip_unchanged_cache(tmp_path: Path) -> None:
+    prompt = tmp_path / "prompt.md"
+    prompt.write_text("Classify {{ row.name }}")
+    sync = _sync(
+        **_ai(
+            prompt=None,
+            prompt_file="prompt.md",
+            skip_unchanged=True,
+            key="id",
+        )
+    )
+    profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
+    run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "old"})),
+        allow_ai_execution=True,
+    )
+    prompt.write_text("Reclassify {{ row.name }}")
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "new"}))
+
+    result = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=client,
+        allow_ai_execution=True,
+    )
+
+    assert result.ai_rows_skipped_unchanged == 0
+    assert client.generated == 1
 
 
 def test_ai_config_validates_cache_ttl() -> None:
@@ -663,6 +802,64 @@ def test_ai_skip_unchanged_reuses_cached_row_output_without_model_spend(tmp_path
     assert second_client.generated == 0
     assert second.ai_rows_skipped_unchanged == 1
     assert second_destination.calls == [[{"id": 1, "name": "Ada", "ai": {"label": "safe"}}]]
+
+
+def test_ai_prompt_file_change_invalidates_cache_and_stale_config_fails_closed(
+    tmp_path: Path,
+) -> None:
+    from drt.config.ai_prompt import load_prompt_file
+
+    prompt_path = tmp_path / "prompt.md"
+    prompt_path.write_text("classify {{ row.name }}", encoding="utf-8")
+    ai = _ai(skip_unchanged=True, key="id")
+    ai.pop("prompt")
+    ai["prompt_file"] = "prompt.md"
+    sync = _sync(**ai)
+    assert sync.sync.ai is not None
+    sync.sync.ai._prompt_file_info = load_prompt_file(tmp_path, "prompt.md")
+    profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
+
+    run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "old"})),
+        allow_ai_execution=True,
+    )
+
+    prompt_path.write_text("classify changed {{ row.name }}", encoding="utf-8")
+    changed = _sync(**ai)
+    assert changed.sync.ai is not None
+    changed.sync.ai._prompt_file_info = load_prompt_file(tmp_path, "prompt.md")
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "new"}))
+    result = run_sync(
+        changed,
+        _Source([{"id": 1, "name": "Ada"}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=client,
+        allow_ai_execution=True,
+    )
+
+    assert result.ai_rows_skipped_unchanged == 0
+    assert client.generated == 1
+
+    prompt_path.write_text("classify changed again {{ row.name }}", encoding="utf-8")
+    stale_client = FakeAiClient(outcome=AiOutcome("success", output={"label": "stale"}))
+    with pytest.raises(ValueError, match="changed since configuration validation"):
+        run_sync(
+            changed,
+            _Source([{"id": 1, "name": "Ada"}]),
+            _Destination(),
+            profile,
+            tmp_path,
+            ai_client=stale_client,
+            allow_ai_execution=True,
+        )
+    assert stale_client.generated == 0
 
 
 @pytest.mark.parametrize("cached_label", [42, float("nan")], ids=["schema", "nan"])

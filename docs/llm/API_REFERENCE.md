@@ -341,7 +341,8 @@ sync:                       # optional: all fields have defaults
     provider: anthropic     # anthropic | gemini | openai | openai_compatible | claude_code
     mode: realtime           # only supported mode in phase 1
     model: claude-sonnet-5-5  # required; no permanent default
-    prompt: "Classify: {{ row | tojson_safe }}"  # required sandboxed Jinja template
+    prompt: "Classify: {{ row | tojson_safe }}"  # exactly one of prompt / prompt_file
+    # prompt_file: prompts/classify-customer.md  # project-relative UTF-8 Jinja file
     output_schema: {type: object, properties: {segment: {type: string}}, required: [segment]}
     max_rows: 1000
     max_input_tokens: 200000

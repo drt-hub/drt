@@ -9,8 +9,17 @@ from typing import Any, Literal
 from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    PrivateAttr,
+    StrictStr,
+    field_validator,
+    model_validator,
+)
 
+from drt.config.ai_prompt import PromptFileInfo, _normalise_relative_path
 from drt.config.duration import DURATION_JSON_PATTERN, parse_duration
 from drt.templates.renderer import validate_sandboxed_template_syntax
 
@@ -102,7 +111,23 @@ class AiCompatibleProfileConfig(BaseModel):
 class AiConfig(BaseModel):
     """The provider-neutral, phase-one ``sync.ai`` configuration boundary."""
 
-    model_config = ConfigDict(extra="forbid")
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "oneOf": [
+                {
+                    "required": ["prompt"],
+                    "properties": {"prompt": {"type": "string"}},
+                    "not": {"required": ["prompt_file"]},
+                },
+                {
+                    "required": ["prompt_file"],
+                    "properties": {"prompt_file": {"type": "string"}},
+                    "not": {"required": ["prompt"]},
+                },
+            ]
+        },
+    )
 
     provider: Literal["anthropic", "gemini", "openai", "openai_compatible", "claude_code"] = (
         "anthropic"
@@ -112,7 +137,8 @@ class AiConfig(BaseModel):
     base_url: str | None = None
     allow_private_hosts: bool = False
     compatible_profile: AiCompatibleProfileConfig | None = None
-    prompt: str = Field(min_length=1)
+    prompt: str | None = Field(default=None, min_length=1)
+    prompt_file: StrictStr | None = Field(default=None, min_length=1)
     output_schema: dict[str, Any]
     max_rows: int = Field(default=1000, gt=0)
     max_input_tokens: int = Field(default=200_000, gt=0)
@@ -132,6 +158,18 @@ class AiConfig(BaseModel):
     max_budget_usd: float | None = Field(default=None, gt=0)
     timeout: str | None = Field(default=None, pattern=DURATION_JSON_PATTERN)
     env_passthrough: list[str] = Field(default_factory=list)
+    _prompt_file_info: PromptFileInfo | None = PrivateAttr(default=None)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _require_one_prompt_source(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        has_prompt = value.get("prompt") is not None
+        has_prompt_file = value.get("prompt_file") is not None
+        if has_prompt == has_prompt_file:
+            raise ValueError("sync.ai requires exactly one of prompt or prompt_file.")
+        return value
 
     @model_validator(mode="before")
     @classmethod
@@ -167,6 +205,14 @@ class AiConfig(BaseModel):
         except ValueError as exc:
             raise ValueError(f"sync.ai.prompt: {exc}") from None
         return value
+
+    @field_validator("prompt_file")
+    @classmethod
+    def _validate_prompt_file_shape(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        _, normalized = _normalise_relative_path(value)
+        return normalized
 
     @field_validator("output_schema")
     @classmethod

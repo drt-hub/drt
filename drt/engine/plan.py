@@ -245,6 +245,10 @@ def canonical_sync_dump(sync_config: Any) -> dict[str, Any]:
         for optional_surface in ("hooks", "ai"):
             if options.get(optional_surface) is None:
                 options.pop(optional_surface, None)
+        ai = sync_config.sync.ai
+        prompt_file_info = getattr(ai, "_prompt_file_info", None) if ai is not None else None
+        if prompt_file_info is not None and isinstance(options.get("ai"), dict):
+            options["ai"]["prompt_source"] = prompt_file_info.descriptor
     return dumped
 
 
