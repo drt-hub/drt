@@ -133,7 +133,8 @@ When `--diff` is combined with `--output json`, the diff is embedded in each syn
           {
             "old": {"id": 10, "score": 0.62},
             "new": {"id": 10, "score": 0.74},
-            "changed_fields": ["score"]
+            "changed_fields": ["score"],
+            "unselected_changed_count": 0
           }
         ],
         "deleted": [],
@@ -175,8 +176,13 @@ the list. Field names are validated against the extracted columns; an unknown
 name fails with the available column names and never includes row values in the
 error. The list affects rendering only: drt still compares every column, so a
 row changed only in an unlisted column remains under **Updated**. JSON uses the
-same projected rows and `changed_fields` as text output. The option is
-invocation-only and is not persisted.
+same projected rows and `changed_fields` as text output. Each updated or
+replaced row also has `unselected_changed_count`: the number of changed columns
+hidden by `--diff-fields`. Text output reports the same count, for example
+`(2 unselected fields changed)`. Only the count is exposed for unlisted columns;
+their names and values are never included unless they were listed. With no
+`--diff-fields` projection, the count is `0`. The option is invocation-only and
+is not persisted.
 
 MCP callers pass the same comma-separated value as `diff_fields` to
 `drt_run_sync` together with `dry_run=true` and `compute_diff=true`.

@@ -226,8 +226,20 @@ def test_diff_fields_filter_text_and_json_but_keep_unlisted_updates() -> None:
     diff = diff_mod.DiffResult(
         updated=[
             (
-                {"id": 1, "score": 0.5, "updated_at": "old", "secret": "before"},
-                {"id": 1, "score": 0.5, "updated_at": "old", "secret": "after"},
+                {
+                    "id": 1,
+                    "score": 0.5,
+                    "updated_at": "old",
+                    "secret": "before",
+                    "private_note": "before",
+                },
+                {
+                    "id": 1,
+                    "score": 0.7,
+                    "updated_at": "old",
+                    "secret": "after",
+                    "private_note": "after",
+                },
             )
         ],
         total_source_rows=1,
@@ -242,16 +254,47 @@ def test_diff_fields_filter_text_and_json_but_keep_unlisted_updates() -> None:
 
     assert "~ Updated (1)" in out
     assert "id=1" in out
-    assert "other columns changed" in out
+    assert "score: 0.5 → 0.7" in out
+    assert "2 unselected fields changed" in out
     assert "secret" not in out
+    assert "private_note" not in out
     updated = cast("list[dict[str, Any]]", payload["updated"])[0]
     assert updated["old"] == {"id": 1, "score": 0.5, "updated_at": "old"}
-    assert updated["new"] == {"id": 1, "score": 0.5, "updated_at": "old"}
-    assert updated["changed_fields"] == []
+    assert updated["new"] == {"id": 1, "score": 0.7, "updated_at": "old"}
+    assert updated["changed_fields"] == ["score"]
+    assert updated["unselected_changed_count"] == 2
     assert "secret" not in str(payload)
+    assert "private_note" not in str(payload)
 
     replaced = diff_mod.DiffResult(
         replaced=[
+            (
+                {"id": 1, "score": 0.5, "secret": "before", "private_note": "before"},
+                {"id": 1, "score": 0.7, "secret": "after", "private_note": "after"},
+            )
+        ],
+        total_source_rows=1,
+        total_destination_rows=1,
+        supported=True,
+        resolved_key_columns=["id"],
+        display_fields=["score"],
+    )
+    replaced_out = _rendered(replaced)
+    assert "score: 0.5 → 0.7" in replaced_out
+    assert "2 unselected fields changed" in replaced_out
+    replaced_payload = cast("list[dict[str, Any]]", diff_to_dict(replaced)["replaced"])[0]
+    assert replaced_payload["changed_fields"] == ["score"]
+    assert replaced_payload["unselected_changed_count"] == 2
+    assert "secret" not in str(replaced_payload)
+    assert "private_note" not in str(replaced_payload)
+
+
+def test_diff_fields_count_only_unselected_update_without_leaking_values() -> None:
+    from drt.cli.output import diff_to_dict
+    from drt.engine import diff as diff_mod
+
+    diff = diff_mod.DiffResult(
+        updated=[
             (
                 {"id": 1, "score": 0.5, "secret": "before"},
                 {"id": 1, "score": 0.5, "secret": "after"},
@@ -263,7 +306,16 @@ def test_diff_fields_filter_text_and_json_but_keep_unlisted_updates() -> None:
         resolved_key_columns=["id"],
         display_fields=["score"],
     )
-    assert "other columns changed" in _rendered(replaced)
+
+    out = _rendered(diff)
+    updated = cast("list[dict[str, Any]]", diff_to_dict(diff)["updated"])[0]
+    assert "~ Updated (1)" in out
+    assert "1 unselected field changed" in out
+    assert "other columns changed" not in out
+    assert updated["changed_fields"] == []
+    assert updated["unselected_changed_count"] == 1
+    assert "secret" not in out
+    assert "secret" not in str(updated)
 
 
 def test_diff_fields_always_include_key_columns_in_text_and_json() -> None:

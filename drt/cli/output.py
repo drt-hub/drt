@@ -447,6 +447,29 @@ def _display_changed_fields(
     return {column: values for column, values in changed.items() if column.casefold() in selected}
 
 
+def _unselected_changed_count(
+    old: dict[str, object], new: dict[str, object], diff: object, *, include_removed: bool = False
+) -> int:
+    """Count changed columns hidden by an active ``--diff-fields`` projection."""
+    from drt.engine.diff import DiffResult
+
+    display_fields = getattr(diff, "display_fields", None)
+    if display_fields is None:
+        return 0
+
+    selected = {field.casefold() for field in display_fields}
+    selected.update(
+        field.casefold() for field in (getattr(diff, "resolved_key_columns", None) or [])
+    )
+    changed = DiffResult.changed_fields(old, new, include_removed=include_removed)
+    return sum(column.casefold() not in selected for column in changed)
+
+
+def _unselected_changed_text(count: int) -> str:
+    noun = "field" if count == 1 else "fields"
+    return f"{count} unselected {noun} changed"
+
+
 def _diff_key_repr(old: dict[str, object], new: dict[str, object], diff: object) -> str:
     """Render all configured key columns when a projection is active."""
     key_columns = list(getattr(diff, "resolved_key_columns", None) or [])
@@ -523,11 +546,17 @@ def print_diff_table(diff: object, sync_name: str) -> None:
         console.print(f"\n  [yellow]~ Updated ({n_updated}):[/yellow]")
         for old, new in diff.updated:
             changed = _display_changed_fields(old, new, diff)
+            unselected_changed_count = _unselected_changed_count(old, new, diff)
             key_repr = _diff_key_repr(old, new, diff)
             change_repr = ", ".join(
                 f"{c}: {_format_diff_value(old_v)} → {_format_diff_value(new_v)}"
                 for c, (old_v, new_v) in changed.items()
             )
+            if unselected_changed_count:
+                hidden_text = _unselected_changed_text(unselected_changed_count)
+                change_repr = (
+                    f"{change_repr}, ({hidden_text})" if change_repr else f"({hidden_text})"
+                )
             if not change_repr:
                 change_repr = "(other columns changed)"
             console.print(f"    [yellow]~[/yellow] {key_repr} — {change_repr}")
@@ -540,11 +569,19 @@ def print_diff_table(diff: object, sync_name: str) -> None:
         console.print(f"\n  [yellow]~ REPLACE (full row) ({n_replaced}):[/yellow]")
         for old, new in diff.replaced:
             changed = _display_changed_fields(old, new, diff, include_removed=True)
+            unselected_changed_count = _unselected_changed_count(
+                old, new, diff, include_removed=True
+            )
             key_repr = _diff_key_repr(old, new, diff)
             change_repr = ", ".join(
                 f"{column}: {_format_diff_value(old_value)} → {_format_diff_value(new_value)}"
                 for column, (old_value, new_value) in changed.items()
             )
+            if unselected_changed_count:
+                hidden_text = _unselected_changed_text(unselected_changed_count)
+                change_repr = (
+                    f"{change_repr}, ({hidden_text})" if change_repr else f"({hidden_text})"
+                )
             if not change_repr:
                 change_repr = "(other columns changed)"
             console.print(f"    [yellow]~[/yellow] {key_repr} — {change_repr}")
@@ -631,6 +668,7 @@ def diff_to_dict(diff: object) -> dict[str, object]:
                 "old": _project_diff_row(old, diff),
                 "new": _project_diff_row(new, diff),
                 "changed_fields": list(_display_changed_fields(old, new, diff).keys()),
+                "unselected_changed_count": _unselected_changed_count(old, new, diff),
             }
             for old, new in diff.updated
         ],
@@ -640,6 +678,9 @@ def diff_to_dict(diff: object) -> dict[str, object]:
                 "new": _project_diff_row(new, diff),
                 "changed_fields": list(
                     _display_changed_fields(old, new, diff, include_removed=True).keys()
+                ),
+                "unselected_changed_count": _unselected_changed_count(
+                    old, new, diff, include_removed=True
                 ),
             }
             for old, new in diff.replaced
