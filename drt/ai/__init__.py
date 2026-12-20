@@ -1,6 +1,9 @@
 """Provider-neutral AI enrichment contracts used by the sync engine."""
 
 from drt.ai.contract import (
+    AiBatchHandle,
+    AiBatchResult,
+    AiBatchStatus,
     AiClient,
     AiErrorKind,
     AiOutcome,
@@ -8,6 +11,7 @@ from drt.ai.contract import (
     AiProviderError,
     AiRequest,
     AiUsage,
+    BatchCapableAiClient,
     FakeAiClient,
     ensure_ai_execution_allowed,
     get_ai_client,
@@ -18,6 +22,9 @@ from drt.ai.providers.gemini import GeminiAdapter
 from drt.ai.providers.openai import OpenAIAdapter
 
 __all__ = [
+    "AiBatchHandle",
+    "AiBatchResult",
+    "AiBatchStatus",
     "AiClient",
     "AiErrorKind",
     "AiOutcome",
@@ -25,6 +32,7 @@ __all__ = [
     "AiProviderError",
     "AiRequest",
     "AiUsage",
+    "BatchCapableAiClient",
     "AnthropicAdapter",
     "GeminiAdapter",
     "OpenAIAdapter",
