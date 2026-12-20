@@ -183,7 +183,8 @@ def create_server(project_dir: Path | None = None) -> Any:
             profile_name: Override the profile resolved from drt_project.yml /
                 ``DRT_PROFILE`` (mirrors ``drt run --profile``).
             manifest_path: dbt manifest used by ``contract.source: dbt``;
-                defaults to ``target/manifest.json`` in the project.
+                defaults to ``target/manifest.json`` in the project. MCP paths
+                must be relative and resolve inside the project directory.
             full_refresh: Clear the stored watermark first, so this run
                 re-reads everything and then persists a fresh watermark
                 (mirrors ``drt run --full-refresh``, #776). Mutually exclusive
@@ -269,7 +270,8 @@ def create_server(project_dir: Path | None = None) -> Any:
                 ``drt_run_sync``; pass the same value to ``drt_apply``.
             profile_name: Override the profile (mirrors ``drt plan --profile``).
             manifest_path: dbt manifest used by ``contract.source: dbt``;
-                defaults to ``target/manifest.json`` in the project.
+                defaults to ``target/manifest.json`` in the project. MCP paths
+                must be relative and resolve inside the project directory.
             vars: Override project vars, already parsed (mirrors ``--vars``).
             max_entries: How many changed keys to return (0-1000, default 100);
                 ``entries_total`` and ``entries_truncated`` say what was cut.
@@ -327,7 +329,8 @@ def create_server(project_dir: Path | None = None) -> Any:
             cursor_value: The cursor override the plan was made with, if any.
             profile_name: Override the profile (mirrors ``drt apply --profile``).
             manifest_path: dbt manifest used by ``contract.source: dbt``;
-                must match the path used to create the plan.
+                must match the path used to create the plan and resolve inside
+                the project directory.
             vars: Override project vars, already parsed (mirrors ``--vars``).
 
         Returns:
@@ -555,7 +558,8 @@ def create_server(project_dir: Path | None = None) -> Any:
                 a sync with a warning moves from 'valid' into 'errors' and
                 its messages appear there instead of in 'warnings'.
             manifest_path: dbt manifest used by ``contract.source: dbt``;
-                defaults to ``target/manifest.json`` in the project.
+                defaults to ``target/manifest.json`` in the project. MCP paths
+                must be relative and resolve inside the project directory.
             select: Optional sync selectors (name/glob, tag, or destination),
                 unioned with the same grammar as the CLI.
             exclude: Optional sync selectors to subtract after selection.
@@ -706,7 +710,8 @@ def create_server(project_dir: Path | None = None) -> Any:
             history_depth: Recent runs per sync to embed when *include_state*
                 (newest first; 0 disables). Mirrors ``--history-depth``.
             manifest_path: dbt manifest used by ``contract.source: dbt``;
-                defaults to ``target/manifest.json`` in the project.
+                defaults to ``target/manifest.json`` in the project. MCP paths
+                must be relative and resolve inside the project directory.
 
         Returns:
             The manifest as a JSON-serializable dict (schema-versioned).

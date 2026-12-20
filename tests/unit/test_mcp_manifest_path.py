@@ -1,0 +1,229 @@
+"""MCP manifest-path containment checks (#1386)."""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+pytest.importorskip("fastmcp", reason="requires drt-core[mcp]")
+
+from drt.mcp._context import ManifestPathError, resolve_manifest_path  # noqa: E402
+from drt.mcp.server import create_server  # noqa: E402
+
+
+async def _call(server: Any, tool_name: str, **kwargs: Any) -> Any:
+    result = await server.call_tool(tool_name, kwargs)
+    structured = result.structured_content
+    if isinstance(structured, dict) and list(structured) == ["result"]:
+        return structured["result"]
+    return structured
+
+
+def _write_project(project_dir: Path) -> None:
+    (project_dir / "drt_project.yml").write_text("name: test-project\nprofile: default\n")
+    (project_dir / "syncs").mkdir()
+    (project_dir / "syncs" / "notify.yml").write_text(
+        "name: notify\n"
+        "model: ref('users')\n"
+        "destination:\n"
+        "  type: rest_api\n"
+        "  url: https://example.com/hook\n"
+    )
+
+
+@pytest.mark.parametrize(
+    "manifest_path",
+    ["/tmp/manifest.json", "../outside.json"],
+)
+def test_resolve_manifest_path_rejects_absolute_and_parent_escape(
+    tmp_path: Path, manifest_path: str
+) -> None:
+    with pytest.raises(ManifestPathError, match="manifest_path"):
+        resolve_manifest_path(tmp_path, manifest_path)
+
+
+def test_resolve_manifest_path_rejects_absolute_path_inside_project(tmp_path: Path) -> None:
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text("{}")
+
+    with pytest.raises(ManifestPathError, match="relative"):
+        resolve_manifest_path(tmp_path, manifest)
+
+
+def test_resolve_manifest_path_rejects_file_symlink_escape(tmp_path: Path) -> None:
+    outside = tmp_path.parent / "outside-manifest.json"
+    outside.write_text("{}")
+    link = tmp_path / "manifest.json"
+    try:
+        link.symlink_to(outside)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("symlink creation requires developer mode or admin on Windows")
+        raise
+
+    with pytest.raises(ManifestPathError, match="manifest_path"):
+        resolve_manifest_path(tmp_path, "manifest.json")
+
+
+def test_resolve_manifest_path_rejects_directory_symlink_escape(tmp_path: Path) -> None:
+    outside = tmp_path.parent / "outside-manifest-dir"
+    outside.mkdir()
+    (outside / "manifest.json").write_text("{}")
+    link = tmp_path / "artifacts"
+    try:
+        link.symlink_to(outside, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("symlink creation requires developer mode or admin on Windows")
+        raise
+
+    with pytest.raises(ManifestPathError, match="manifest_path"):
+        resolve_manifest_path(tmp_path, "artifacts/manifest.json")
+
+
+@pytest.mark.skipif(sys.platform == "win32", reason="symlink creation needs privileges on Windows")
+def test_resolve_manifest_path_handles_symlink_loop_without_host_error(tmp_path: Path) -> None:
+    os.symlink("loop-b", tmp_path / "loop-a")
+    os.symlink("loop-a", tmp_path / "loop-b")
+
+    try:
+        resolved = resolve_manifest_path(tmp_path, "loop-a/manifest.json")
+    except ManifestPathError as exc:
+        assert "could not be resolved safely" in str(exc)
+    else:
+        assert resolved.is_relative_to(tmp_path.resolve())
+
+
+def test_resolve_manifest_path_accepts_nested_project_file(tmp_path: Path) -> None:
+    manifest = tmp_path / "artifacts" / "manifest.json"
+    manifest.parent.mkdir()
+    manifest.write_text("{}")
+
+    assert resolve_manifest_path(tmp_path, "artifacts/manifest.json") == manifest.resolve()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["drt_validate", "drt_get_manifest"])
+@pytest.mark.parametrize(
+    "manifest_path",
+    ["/tmp/manifest.json", "../outside.json"],
+)
+async def test_mcp_manifest_tools_return_structured_content_free_path_errors(
+    tmp_path: Path, tool_name: str, manifest_path: str
+) -> None:
+    _write_project(tmp_path)
+    sentinel = "manifest_contents_must_not_cross_mcp_boundary"
+    outside = tmp_path.parent / "outside.json"
+    outside.write_text(json.dumps({"secret": sentinel}))
+
+    result = await _call(create_server(tmp_path), tool_name, manifest_path=manifest_path)
+
+    assert "manifest_path" in str(result)
+    assert sentinel not in str(result)
+    if tool_name == "drt_validate":
+        assert "manifest_path" in result["errors"]
+    else:
+        assert result["code"] == "invalid_manifest_path"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("tool_name", "kwargs"),
+    [
+        ("drt_run_sync", {"sync_name": "notify"}),
+        ("drt_plan", {"sync_name": "notify"}),
+        ("drt_apply", {"plan_id": "plan-0000000000000000", "approved_by": "reviewer"}),
+    ],
+)
+async def test_other_mcp_manifest_callers_reject_path_before_work(
+    tmp_path: Path, tool_name: str, kwargs: dict[str, str]
+) -> None:
+    _write_project(tmp_path)
+
+    result = await _call(
+        create_server(tmp_path), tool_name, manifest_path="/tmp/manifest.json", **kwargs
+    )
+
+    assert result["code"] == "invalid_manifest_path"
+    assert "manifest_path" in result["error"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["drt_validate", "drt_get_manifest"])
+async def test_mcp_manifest_tools_reject_file_and_directory_symlink_escapes(
+    tmp_path: Path, tool_name: str
+) -> None:
+    _write_project(tmp_path)
+    sentinel = "symlink_manifest_contents_must_not_cross_mcp_boundary"
+    outside_file = tmp_path.parent / f"outside-file-{tool_name}.json"
+    outside_file.write_text(json.dumps({"secret": sentinel}))
+    outside_dir = tmp_path.parent / f"outside-dir-{tool_name}"
+    outside_dir.mkdir()
+    (outside_dir / "manifest.json").write_text(json.dumps({"secret": sentinel}))
+
+    try:
+        (tmp_path / "file-link.json").symlink_to(outside_file)
+        (tmp_path / "dir-link").symlink_to(outside_dir, target_is_directory=True)
+    except OSError as exc:
+        if getattr(exc, "winerror", None) == 1314:
+            pytest.skip("symlink creation requires developer mode or admin on Windows")
+        raise
+
+    for manifest_path in ("file-link.json", "dir-link/manifest.json"):
+        result = await _call(create_server(tmp_path), tool_name, manifest_path=manifest_path)
+        assert "manifest_path" in str(result)
+        assert sentinel not in str(result)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("tool_name", ["drt_validate", "drt_get_manifest"])
+async def test_mcp_manifest_tools_accept_real_project_relative_manifest(
+    tmp_path: Path, tool_name: str
+) -> None:
+    _write_project(tmp_path)
+    (tmp_path / "syncs" / "notify.yml").write_text(
+        "name: notify\n"
+        "model: ref('users')\n"
+        "contract:\n"
+        "  source: dbt\n"
+        "  enforced: true\n"
+        "destination:\n"
+        "  type: rest_api\n"
+        "  url: https://example.com/hook\n"
+    )
+    manifest = tmp_path / "artifacts" / "dbt-manifest.json"
+    manifest.parent.mkdir()
+    manifest.write_text(
+        json.dumps(
+            {
+                "metadata": {"dbt_schema_version": "v12"},
+                "nodes": {
+                    "model.analytics.users": {
+                        "resource_type": "model",
+                        "name": "users",
+                        "package_name": "analytics",
+                        "relation_name": '"warehouse"."users"',
+                        "config": {"contract": {"enforced": True}},
+                        "columns": {
+                            "id": {"name": "id", "data_type": "bigint"},
+                        },
+                    }
+                },
+            }
+        )
+    )
+
+    result = await _call(
+        create_server(tmp_path), tool_name, manifest_path="artifacts/dbt-manifest.json"
+    )
+
+    if tool_name == "drt_validate":
+        assert result["valid"] == ["notify"]
+        assert result["errors"] == {}
+    else:
+        assert [sync["name"] for sync in result["syncs"]] == ["notify"]

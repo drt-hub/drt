@@ -6,7 +6,6 @@ Public docstring lives on the ``@mcp.tool()`` wrapper in
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -45,12 +44,18 @@ def get_manifest(
     manifest_path: str | None = None,
 ) -> dict[str, Any]:
     from drt.docs.builder import build_manifest
+    from drt.mcp._context import ManifestPathError, resolve_manifest_path
+
+    try:
+        safe_manifest_path = resolve_manifest_path(ctx.project_dir, manifest_path)
+    except ManifestPathError as exc:
+        return {"error": str(exc), "code": "invalid_manifest_path"}
 
     manifest = build_manifest(
         ctx.project_dir,
         include_state=include_state,
         full_labels=full_labels,
         history_depth=history_depth,
-        manifest_path=Path(manifest_path) if manifest_path is not None else None,
+        manifest_path=safe_manifest_path,
     ).to_dict()
     return _drop_embedded_runtime_values(manifest)

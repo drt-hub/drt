@@ -8,7 +8,6 @@ stale or was already applied.
 
 from __future__ import annotations
 
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from drt.mcp._untrusted import DATA_NOTICE, message
@@ -43,6 +42,7 @@ def apply(
 ) -> dict[str, Any]:
     from drt.cli._apply_flow import PLAN_ID_PATTERN, ApplyRefused, apply_plan, parse_duration
     from drt.cli._plan_runner import load_plan_key
+    from drt.mcp._context import ManifestPathError, resolve_manifest_path
     from drt.mcp.tools.plan import load_stored_plan
 
     who = (approved_by or "").strip()
@@ -57,6 +57,11 @@ def apply(
         max_age_delta = parse_duration(max_age)
     except ValueError as e:
         return {"applied": False, "error": f"max_age: {e}"}
+
+    try:
+        safe_manifest_path = resolve_manifest_path(ctx.project_dir, manifest_path)
+    except ManifestPathError as e:
+        return {"applied": False, "error": str(e), "code": "invalid_manifest_path"}
 
     text = load_stored_plan(ctx.project_dir, plan_id)
     if text is None:
@@ -82,7 +87,7 @@ def apply(
             cursor_value=cursor_value,
             cli_vars=vars,
             profile_name=profile_name,
-            manifest_path=Path(manifest_path) if manifest_path is not None else None,
+            manifest_path=safe_manifest_path,
             json_output=True,
             notify=notes.append,
             expect_plan_id=plan_id,

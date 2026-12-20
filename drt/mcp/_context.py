@@ -22,6 +22,33 @@ if TYPE_CHECKING:
     from drt.config.parser import SyncLoadResult
 
 
+class ManifestPathError(ValueError):
+    """A caller-supplied MCP manifest path is not project-contained."""
+
+
+def resolve_manifest_path(project_dir: Path, manifest_path: str | Path | None = None) -> Path:
+    """Resolve an MCP manifest path without permitting filesystem escapes.
+
+    MCP clients may select an alternate dbt manifest, but the server must not
+    let that selection read outside its project.  Keep diagnostics fixed and
+    content-free: a filesystem exception can contain an untrusted path or
+    other host details, so it must never be returned to the client.
+    """
+    candidate = Path("target/manifest.json") if manifest_path is None else Path(manifest_path)
+    if candidate.is_absolute():
+        raise ManifestPathError("manifest_path must be relative to the project directory.")
+
+    try:
+        base = project_dir.resolve()
+        resolved = (base / candidate).resolve()
+    except (OSError, RuntimeError):
+        raise ManifestPathError("manifest_path could not be resolved safely.") from None
+
+    if resolved == base or not resolved.is_relative_to(base):
+        raise ManifestPathError("manifest_path must resolve inside the project directory.")
+    return resolved
+
+
 @dataclass
 class McpContext:
     """Bundles a resolved ``project_dir`` with on-demand project/sync
@@ -52,7 +79,7 @@ class McpContext:
     def load_syncs(
         self,
         vars: dict[str, Any] | None = None,
-        manifest_path: str | None = None,
+        manifest_path: str | Path | None = None,
     ) -> list[SyncConfig]:
         from drt.config.parser import load_syncs
 
@@ -60,7 +87,7 @@ class McpContext:
             return load_syncs(self.project_dir, vars=vars)
         return load_syncs(self.project_dir, vars=vars, manifest_path=Path(manifest_path))
 
-    def load_syncs_safe(self, manifest_path: str | None = None) -> SyncLoadResult:
+    def load_syncs_safe(self, manifest_path: str | Path | None = None) -> SyncLoadResult:
         from drt.config.parser import load_syncs_safe
 
         if manifest_path is None:
@@ -71,7 +98,7 @@ class McpContext:
         self,
         sync_name: str,
         vars: dict[str, Any] | None = None,
-        manifest_path: str | None = None,
+        manifest_path: str | Path | None = None,
     ) -> SyncConfig | None:
         """First sync named *sync_name* among ``load_syncs(vars=vars)``, or None."""
         return next(
