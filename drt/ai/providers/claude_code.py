@@ -179,13 +179,23 @@ def _reported_version(resolved_binary: str) -> str | None:
         return version_text
 
 
-def claude_code_runtime_fingerprint(binary: str, extra_names: list[str]) -> dict[str, str | None]:
+def claude_code_runtime_fingerprint(
+    binary: str, extra_names: list[str]
+) -> dict[str, str | int | None]:
     """Return the safe executable identity used by the Claude Code cache."""
     child_env = _child_environment(extra_names)
     resolved = _resolved_binary(binary, child_env)
+    if resolved is None:
+        return {"path": None, "mtime_ns": None, "size": None, "version": None}
+    try:
+        stat = Path(resolved).stat()
+    except OSError:
+        return {"path": resolved, "mtime_ns": None, "size": None, "version": None}
     return {
         "path": resolved,
-        "version": _reported_version(resolved) if resolved is not None else None,
+        "mtime_ns": stat.st_mtime_ns,
+        "size": stat.st_size,
+        "version": _reported_version(resolved),
     }
 
 
@@ -358,7 +368,9 @@ class ClaudeCodeAdapter(AiClient):
     # This is an adapter property, not a change to the provider-neutral config
     # concurrency setting.  The engine observes it only for this provider.
     max_concurrency: int = 1
-    _verified_binaries: set[str] = field(default_factory=set, init=False, repr=False)
+    _verified_binaries: dict[str, tuple[str, int, int]] = field(
+        default_factory=dict, init=False, repr=False
+    )
     _supported_flags: dict[str, frozenset[str]] = field(
         default_factory=dict, init=False, repr=False
     )
@@ -428,18 +440,27 @@ class ClaudeCodeAdapter(AiClient):
 
     def _ensure_binary_version(self, binary: str, extra_names: list[str] | None = None) -> None:
         with self._version_lock:
-            if binary in self._verified_binaries:
-                return
             names = extra_names or []
             child_env = _child_environment(names)
             resolved = _resolved_binary(binary, child_env)
+            identity: tuple[str, int, int] | None = None
+            if resolved is not None:
+                try:
+                    stat = Path(resolved).stat()
+                except OSError:
+                    resolved = None
+                else:
+                    identity = (resolved, stat.st_mtime_ns, stat.st_size)
+            if identity is not None and self._verified_binaries.get(binary) == identity:
+                return
             version_text = _reported_version(resolved) if resolved is not None else None
             version = _version_tuple(version_text)
-            if version is None:
+            if version is None or identity is None:
                 raise RuntimeError(
                     "Unable to verify Claude Code version with `claude --version`; "
                     "refusing to run the claude_code provider."
                 )
+            resolved = identity[0]
             if version < MIN_CLAUDE_CODE_VERSION:
                 raise RuntimeError(
                     "claude binary too old: upgrade; Claude Code "
@@ -448,7 +469,7 @@ class ClaudeCodeAdapter(AiClient):
                 )
             try:
                 flag_probe = subprocess.run(
-                    [binary, "--help"],
+                    [resolved, "--help"],
                     stdin=subprocess.DEVNULL,
                     capture_output=True,
                     check=False,
@@ -502,7 +523,7 @@ class ClaudeCodeAdapter(AiClient):
                     "structured-output flags."
                 )
             self._supported_flags[binary] = supported
-            self._verified_binaries.add(binary)
+            self._verified_binaries[binary] = identity
 
     @property
     def startup_warning(self) -> str:
@@ -593,7 +614,6 @@ class ClaudeCodeAdapter(AiClient):
             request.provider_options.get("env_passthrough", []),
         )
         self._require_model_support(request.model, binary)
-        argv = self._argv(request, self._supported_flags.get(binary))
 
         process: subprocess.Popen[bytes] | None = None
         child_output: _BoundedChildOutput | None = None
@@ -610,8 +630,15 @@ class ClaudeCodeAdapter(AiClient):
                         child_env[CLAUDE_CODE_SKIP_PROMPT_HISTORY_ENV] = "1"
                         # A queued request may have passed the first check while
                         # another Claude process held the semaphore. Re-check
-                        # both kill switches at the final launch boundary.
+                        # both kill switches and the executable identity at the
+                        # final launch boundary.
                         self._assert_launch_allowed(request)
+                        self._ensure_binary_version(
+                            binary,
+                            request.provider_options.get("env_passthrough", []),
+                        )
+                        self._require_model_support(request.model, binary)
+                        argv = self._argv(request, self._supported_flags.get(binary))
                         process = subprocess.Popen(
                             argv,
                             stdin=subprocess.PIPE,

@@ -1152,8 +1152,18 @@ def test_claude_code_cache_fingerprint_binds_resolved_binary_and_version(
     second = _ai_request_fingerprint(config, request)
 
     assert first_binary != second_binary
-    assert first_runtime == {"path": str(Path(first_binary).resolve()), "version": "2.1.300"}
-    assert second_runtime == {"path": str(Path(second_binary).resolve()), "version": "2.1.258"}
+    assert first_runtime == {
+        "path": str(Path(first_binary).resolve()),
+        "mtime_ns": Path(first_binary).stat().st_mtime_ns,
+        "size": Path(first_binary).stat().st_size,
+        "version": "2.1.300",
+    }
+    assert second_runtime == {
+        "path": str(Path(second_binary).resolve()),
+        "mtime_ns": Path(second_binary).stat().st_mtime_ns,
+        "size": Path(second_binary).stat().st_size,
+        "version": "2.1.258",
+    }
     assert first != second
 
 
@@ -1187,6 +1197,59 @@ def test_claude_code_version_probe_reprobes_rewritten_binary(
         "env"
     ]
     assert "CLAUDE_CODE_OAUTH_TOKEN" not in version_env
+
+
+def test_claude_code_fingerprint_changes_when_same_version_binary_is_replaced(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.ai.providers.claude_code import claude_code_runtime_fingerprint
+
+    binary, _ = _binary(tmp_path, monkeypatch, "success")
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    first = claude_code_runtime_fingerprint("claude", [])
+    first_stat = Path(binary).stat()
+
+    replacement = FAKE_CLAUDE.replace("#!/usr/bin/env python3", f"#!{sys.executable}")
+    replacement = replacement.replace("__FAKE_CLAUDE_MODE__", "invalid_json")
+    Path(binary).write_text(replacement, encoding="utf-8")
+    Path(binary).chmod(0o755)
+    replacement_stat = Path(binary).stat()
+    if (replacement_stat.st_mtime_ns, replacement_stat.st_size) == (
+        first_stat.st_mtime_ns,
+        first_stat.st_size,
+    ):
+        os.utime(binary, ns=(replacement_stat.st_atime_ns, first_stat.st_mtime_ns + 1))
+
+    second = claude_code_runtime_fingerprint("claude", [])
+
+    assert first["path"] == second["path"] == str(Path(binary).resolve())
+    assert first["version"] == second["version"] == "2.1.300"
+    assert first != second
+
+
+def test_claude_code_reverifies_replaced_binary_before_second_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, _ = _binary(tmp_path, monkeypatch, "success")
+    adapter = ClaudeCodeAdapter()
+    request = _request(binary)
+
+    assert adapter.generate(request).kind == "success"
+    first_stat = Path(binary).stat()
+
+    replacement = FAKE_CLAUDE.replace("#!/usr/bin/env python3", f"#!{sys.executable}")
+    replacement = replacement.replace("__FAKE_CLAUDE_MODE__", "old_no_session")
+    Path(binary).write_text(replacement, encoding="utf-8")
+    Path(binary).chmod(0o755)
+    replacement_stat = Path(binary).stat()
+    if (replacement_stat.st_mtime_ns, replacement_stat.st_size) == (
+        first_stat.st_mtime_ns,
+        first_stat.st_size,
+    ):
+        os.utime(binary, ns=(replacement_stat.st_atime_ns, first_stat.st_mtime_ns + 1))
+
+    with pytest.raises(RuntimeError, match="does not document all required"):
+        adapter.generate(request)
 
 
 def test_claude_code_cache_fingerprint_binds_forwarded_endpoint_values_but_not_secrets(
