@@ -26,6 +26,7 @@ from drt.ai.contract import (
     parse_ai_output,
 )
 from drt.config.ai import _OPENAI_BASE_URL, AiConfig, _validate_ai_base_url, _validate_openai_schema
+from drt.config.ai_prompt import context_preamble
 from drt.destinations.retry import parse_retry_after
 
 _RATE_LIMIT_CODES = frozenset({"rate_limit_exceeded", "slow_down"})
@@ -158,6 +159,7 @@ class OpenAIAdapter(AiClient):
             model=config.model,
             prompt=prompt,
             output_schema=self.output_schema(config),
+            system_prompt=context_preamble(config),
             max_output_tokens=config.max_output_tokens,
             api_key_env=config.auth.api_key_env,
             base_url=self._base_url(config),
