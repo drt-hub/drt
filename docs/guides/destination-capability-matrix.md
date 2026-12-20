@@ -11,13 +11,13 @@ This matrix covers the SQL and warehouse destinations with comparable table-writ
 | Destination | Insert / merge | Replace (truncate / swap) | Mirror strategies / scope | Managed destination table / `on_schema_change` | Plan / dry-run read-back | Source snapshot-diff | Warehouse state / history / DLQ |
 |---|---|---|---|---|---|---|---|
 | `duckdb` | insert / merge | — | — | no | full plan + keyed dry-run read-back | no | no |
-| `sqlserver` | insert / merge | — | — | no (rejected by config) | partial (Append-only insert and merge can be planned; replace, mirror, managed DDL, and replace staging are not supported yet. Merge diffs use exact-match-only key comparisons for string keys; SQL Server collation-equivalent keys are not identified in the dry-run diff.); queryable | no | no |
-| `clickhouse` | insert | truncate / swap | destination, tracked, diff; scope | yes (fail, ignore, append_new_columns) | full plan + keyed dry-run read-back | no | no |
+| `sqlserver` | insert / merge | — | — | no (rejected by config) | partial (Append-only insert and merge can be planned; replace, mirror, managed DDL, and replace staging are not supported yet. Merge diffs use exact-match-only key comparisons for string keys; SQL Server collation-equivalent keys are not identified in the dry-run diff.); keyed dry-run read-back | no | no |
+| `clickhouse` | insert | truncate / swap | destination, tracked, diff; scope | yes (fail, ignore, append_new_columns) | full plan + dry-run read-back (full scan) | no | no |
 | `postgres` | insert / merge | truncate / swap | destination, tracked, diff; scope | yes (fail, ignore, append_new_columns) | full plan + keyed dry-run read-back | yes (source ManagedTableCapable + SnapshotDiffSource) | yes (state / history / DLQ) |
 | `mysql` | insert / merge | truncate / swap | destination, tracked, diff; scope | yes (fail, ignore, append_new_columns) | full plan + keyed dry-run read-back | no | no |
 | `snowflake` | insert / merge | truncate / swap | destination, tracked, diff; scope | no | full plan + keyed dry-run read-back | yes (source ManagedTableCapable + SnapshotDiffSource) | yes (state / history / DLQ) |
 | `databricks` | insert / merge | truncate / swap | destination, tracked, diff; scope | no | full plan + keyed dry-run read-back | yes (source ManagedTableCapable + SnapshotDiffSource) | yes (state / history / DLQ) |
-| `bigquery` | insert / merge | truncate | destination, diff; scope | no | partial (Only `mode: insert` (append-only) can be planned. `merge`, mirror and replace need a target read that BigQuery does not implement yet.); no keyed query protocol | yes (source ManagedTableCapable + SnapshotDiffSource) | yes (state / history / DLQ) |
+| `bigquery` | insert / merge | truncate / swap | destination, diff; scope | no | partial (Only `mode: insert` (append-only) can be planned. `merge`, mirror and replace need a target read that BigQuery does not implement yet.); no keyed query protocol | yes (source ManagedTableCapable + SnapshotDiffSource) | yes (state / history / DLQ) |
 
 ## Cross-cutting capabilities
 

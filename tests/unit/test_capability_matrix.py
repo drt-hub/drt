@@ -39,6 +39,10 @@ def test_audit_asymmetries_are_reflected_in_runtime_matrix() -> None:
         assert rows[name].warehouse_state == "yes (state / history / DLQ)"
     for name in ("duckdb", "sqlserver", "clickhouse", "mysql"):
         assert rows[name].warehouse_state == "no"
+    for name in ("clickhouse", "postgres", "mysql", "snowflake", "databricks", "bigquery"):
+        assert rows[name].replace == "truncate / swap"
+    assert rows["clickhouse"].plan_readback == "full plan + dry-run read-back (full scan)"
+    assert "keyed dry-run read-back" not in rows["clickhouse"].plan_readback
 
 
 def test_evidence_rejects_unknown_destination(tmp_path: Path) -> None:

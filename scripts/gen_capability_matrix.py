@@ -31,6 +31,7 @@ from drt.destinations.base import (
     SqlHookDestination,
     WritePolicyCapable,
 )
+from drt.destinations.query import supports_keyed_readback
 from drt.engine.plan_coverage import PLAN_COVERAGE
 from drt.sources.base import ManagedTableCapable, SnapshotDiffSource, SqlHookSource
 
@@ -110,8 +111,10 @@ def _replace_strategies(implementation: type[Any], modes: set[str]) -> str:
     strategies = ["truncate"] if "TRUNCATE" in source or "WRITE_TRUNCATE" in source else []
     own_swap = implementation.__dict__.get("_complete_swap")
     swap_source = inspect.getsource(own_swap) if own_swap is not None else ""
-    swap_supported = "EXCHANGE TABLES" in source or (
-        own_swap is not None and "not support" not in swap_source.casefold()
+    swap_supported = (
+        "EXCHANGE TABLES" in source
+        or (own_swap is not None and "not support" not in swap_source.casefold())
+        or ("_swap_shadow_created" in source and "copy_table(" in source)
     )
     if swap_supported:
         strategies.append("swap")
@@ -151,13 +154,18 @@ def _managed_tables(config_class: type[Any], implementation: object) -> str:
     return "yes (" + ", ".join(policies) + ")"
 
 
-def _plan_readback(name: str, implementation: object) -> str:
+def _plan_readback(name: str, implementation: object, config: Any) -> str:
     coverage = PLAN_COVERAGE[name]
     queryable = isinstance(implementation, QueryableDestination)
+    keyed = supports_keyed_readback(config)
     if coverage.status == "available" and queryable:
-        return "full plan + keyed dry-run read-back"
+        return (
+            "full plan + keyed dry-run read-back"
+            if keyed
+            else "full plan + dry-run read-back (full scan)"
+        )
     if coverage.status == "partial":
-        suffix = "; queryable" if queryable else "; no keyed query protocol"
+        suffix = "; keyed dry-run read-back" if keyed else "; no keyed query protocol"
         return f"partial ({coverage.reason}){suffix}"
     return f"{coverage.status} ({coverage.reason})"
 
@@ -242,7 +250,9 @@ def build_capabilities() -> tuple[Capabilities, ...]:
                 replace=_replace_strategies(implementation_class, modes),
                 mirror=_mirror_capabilities(implementation_class, modes),
                 managed_tables=_managed_tables(config_class, implementation),
-                plan_readback=_plan_readback(name, implementation),
+                plan_readback=_plan_readback(
+                    name, implementation, config_class.model_construct(type=name)
+                ),
                 snapshot_diff=(
                     "yes (source ManagedTableCapable + SnapshotDiffSource)" if source_diff else "no"
                 ),
