@@ -82,6 +82,13 @@ class AiOutcome:
     error_category: str | None = None
     retry_after_seconds: float | None = None
     attempts: int = 1
+    # Provider adapters may return the runtime identity that actually served
+    # the request.  The engine uses this for provider-specific cache writes;
+    # it is intentionally not part of outcome equality or the generic wire
+    # contract.
+    runtime_fingerprint: dict[str, str | int | None] | None = field(
+        default=None, compare=False, repr=False
+    )
 
 
 @dataclass(frozen=True)

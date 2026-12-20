@@ -67,6 +67,9 @@ if probe_name == "help":
     sys.exit(0)
 if mode == "close_stdin":
     sys.exit(0)
+if mode == "replace_after_launch":
+    replacement_path = Path(os.environ["TMPDIR"]) / "replacement-claude"
+    Path(sys.argv[0]).write_bytes(replacement_path.read_bytes())
 if mode == "login_refreshing":
     count_path = Path(record_path).with_suffix(".calls")
     count = int(count_path.read_text(encoding="utf-8")) if count_path.exists() else 0
@@ -1250,6 +1253,109 @@ def test_claude_code_reverifies_replaced_binary_before_second_launch(
 
     with pytest.raises(RuntimeError, match="does not document all required"):
         adapter.generate(request)
+
+
+def test_claude_code_cache_uses_binary_that_served_call_after_preflight_swap(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, record_path = _binary(tmp_path, monkeypatch)
+    sync = SyncConfig.model_validate(
+        {
+            "name": "claude-cache",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "sync": {
+                "batch_size": 1,
+                "ai": {
+                    "provider": "claude_code",
+                    "enabled": True,
+                    "acknowledge_experimental": True,
+                    "binary": binary,
+                    "prompt": "{{ row.name }}",
+                    "key": "id",
+                    "skip_unchanged": True,
+                    "output_schema": {
+                        "type": "object",
+                        "properties": {"label": {"type": "string"}},
+                        "required": ["label"],
+                    },
+                },
+            },
+        }
+    )
+    profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
+
+    first = run_sync(
+        sync,
+        _Source(),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=ClaudeCodeAdapter(),
+        allow_ai_execution=True,
+    )
+    assert first.success == 1
+
+    served_binary = FAKE_CLAUDE.replace("#!/usr/bin/env python3", f"#!{sys.executable}")
+    served_binary = served_binary.replace("__FAKE_CLAUDE_MODE__", "success") + "\n# served\n"
+    replacement_path = tmp_path / "replacement-claude"
+    replacement_path.write_text(served_binary, encoding="utf-8")
+    launch_binary = FAKE_CLAUDE.replace("#!/usr/bin/env python3", f"#!{sys.executable}")
+    launch_binary = launch_binary.replace("__FAKE_CLAUDE_MODE__", "replace_after_launch")
+    swapped = False
+    served_runtime: dict[str, Any] | None = None
+    from drt.ai.providers.claude_code import claude_code_runtime_fingerprint
+
+    def probe_then_swap(binary_name: str, extra_names: list[str]) -> dict[str, Any]:
+        nonlocal served_runtime, swapped
+        runtime = claude_code_runtime_fingerprint(binary_name, extra_names)
+        if not swapped:
+            Path(binary).write_text(launch_binary, encoding="utf-8")
+            Path(binary).chmod(0o755)
+            served_runtime = claude_code_runtime_fingerprint(binary_name, extra_names)
+            swapped = True
+        return runtime
+
+    monkeypatch.setattr("drt.engine.sync.claude_code_runtime_fingerprint", probe_then_swap)
+    second = run_sync(
+        sync,
+        _Source(),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=ClaudeCodeAdapter(),
+        allow_ai_execution=True,
+    )
+
+    assert second.success == 1
+    assert second.ai_rows_skipped_unchanged == 0
+    assert record_path.with_suffix(".calls").read_text(encoding="utf-8") == "2"
+    saved = json.loads((tmp_path / ".drt/state/ai/claude-cache.json").read_text())
+    entry = next(iter(saved.values()))
+    assert served_runtime is not None
+    assert entry["fingerprint"] == _ai_fingerprint_for_runtime(sync, served_runtime)
+
+    third = run_sync(
+        sync,
+        _Source(),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=ClaudeCodeAdapter(),
+        allow_ai_execution=True,
+    )
+    assert third.success == 1
+    assert third.ai_rows_skipped_unchanged == 0
+    assert record_path.with_suffix(".calls").read_text(encoding="utf-8") == "3"
+
+
+def _ai_fingerprint_for_runtime(sync: SyncConfig, runtime: dict[str, Any]) -> str:
+    from drt.engine.sync import _ai_request_fingerprint
+
+    config = sync.sync.ai
+    assert config is not None
+    request = ClaudeCodeAdapter().render_request(config, "Ada")
+    return _ai_request_fingerprint(config, request, runtime_fingerprint=runtime)
 
 
 def test_claude_code_cache_fingerprint_binds_forwarded_endpoint_values_but_not_secrets(

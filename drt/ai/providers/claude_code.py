@@ -20,7 +20,7 @@ import subprocess
 import tempfile
 import threading
 import time
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -179,14 +179,9 @@ def _reported_version(resolved_binary: str) -> str | None:
         return version_text
 
 
-def claude_code_runtime_fingerprint(
-    binary: str, extra_names: list[str]
+def _runtime_fingerprint_for_resolved_binary(
+    resolved: str,
 ) -> dict[str, str | int | None]:
-    """Return the safe executable identity used by the Claude Code cache."""
-    child_env = _child_environment(extra_names)
-    resolved = _resolved_binary(binary, child_env)
-    if resolved is None:
-        return {"path": None, "mtime_ns": None, "size": None, "version": None}
     try:
         stat = Path(resolved).stat()
     except OSError:
@@ -197,6 +192,17 @@ def claude_code_runtime_fingerprint(
         "size": stat.st_size,
         "version": _reported_version(resolved),
     }
+
+
+def claude_code_runtime_fingerprint(
+    binary: str, extra_names: list[str]
+) -> dict[str, str | int | None]:
+    """Return the safe executable identity used by the Claude Code cache."""
+    child_env = _child_environment(extra_names)
+    resolved = _resolved_binary(binary, child_env)
+    if resolved is None:
+        return {"path": None, "mtime_ns": None, "size": None, "version": None}
+    return _runtime_fingerprint_for_resolved_binary(resolved)
 
 
 def _schema_text(schema: dict[str, Any]) -> str:
@@ -438,7 +444,9 @@ class ClaudeCodeAdapter(AiClient):
         self._ensure_binary_version(config.binary, config.env_passthrough)
         self._require_model_support(config.model, config.binary)
 
-    def _ensure_binary_version(self, binary: str, extra_names: list[str] | None = None) -> None:
+    def _ensure_binary_version(
+        self, binary: str, extra_names: list[str] | None = None
+    ) -> dict[str, str | int | None]:
         with self._version_lock:
             names = extra_names or []
             child_env = _child_environment(names)
@@ -452,7 +460,8 @@ class ClaudeCodeAdapter(AiClient):
                 else:
                     identity = (resolved, stat.st_mtime_ns, stat.st_size)
             if identity is not None and self._verified_binaries.get(binary) == identity:
-                return
+                assert resolved is not None
+                return _runtime_fingerprint_for_resolved_binary(resolved)
             version_text = _reported_version(resolved) if resolved is not None else None
             version = _version_tuple(version_text)
             if version is None or identity is None:
@@ -524,6 +533,7 @@ class ClaudeCodeAdapter(AiClient):
                 )
             self._supported_flags[binary] = supported
             self._verified_binaries[binary] = identity
+            return _runtime_fingerprint_for_resolved_binary(resolved)
 
     @property
     def startup_warning(self) -> str:
@@ -633,12 +643,23 @@ class ClaudeCodeAdapter(AiClient):
                         # both kill switches and the executable identity at the
                         # final launch boundary.
                         self._assert_launch_allowed(request)
-                        self._ensure_binary_version(
+                        launch_runtime = self._ensure_binary_version(
                             binary,
                             request.provider_options.get("env_passthrough", []),
                         )
                         self._require_model_support(request.model, binary)
                         argv = self._argv(request, self._supported_flags.get(binary))
+                        launch_path = launch_runtime["path"]
+                        if not isinstance(launch_path, str):
+                            return AiOutcome("retryable", error_category="launch_failure")
+
+                        def served(outcome: AiOutcome) -> AiOutcome:
+                            return replace(outcome, runtime_fingerprint=launch_runtime)
+
+                        # Execute the same resolved path whose identity was
+                        # captured at the final launch boundary.  The earlier
+                        # preflight probe is only for cache lookup/guards.
+                        argv[0] = launch_path
                         process = subprocess.Popen(
                             argv,
                             stdin=subprocess.PIPE,
@@ -659,49 +680,51 @@ class ClaudeCodeAdapter(AiClient):
                         )
                     except subprocess.TimeoutExpired:
                         _kill_process_group(process)
-                        return AiOutcome("delivery_unknown", error_category="timeout")
+                        return served(AiOutcome("delivery_unknown", error_category="timeout"))
                     except (OSError, ValueError):
                         # Popen succeeded: a write/read/close failure is ambiguous
                         # even if the exception happened before communicate returned.
                         _kill_process_group(process)
-                        return AiOutcome("delivery_unknown", error_category="io_failure")
+                        return served(AiOutcome("delivery_unknown", error_category="io_failure"))
         except OSError as exc:
             if process is not None:
                 logger.warning("Claude Code temporary workspace cleanup failed: %s", exc)
                 if child_output is None:
-                    return AiOutcome("delivery_unknown", error_category="cleanup_failure")
+                    return served(AiOutcome("delivery_unknown", error_category="cleanup_failure"))
             else:
                 # Temporary-directory setup failed before a child existed.
                 return AiOutcome("retryable", error_category="launch_failure")
 
         assert child_output is not None
         if child_output.stdout_exceeded:
-            return AiOutcome("invalid_output", error_category="output_too_large")
+            return served(AiOutcome("invalid_output", error_category="output_too_large"))
 
         if process.returncode != 0:
             if _login_refreshing(child_output.stderr):
                 # The child was launched, so this diagnostic does not prove
                 # that the request was never sent. Keep it as a row-level DLQ
                 # outcome rather than replaying an ambiguous invocation.
-                return AiOutcome("delivery_unknown", error_category="login_refresh_conflict")
+                return served(
+                    AiOutcome("delivery_unknown", error_category="login_refresh_conflict")
+                )
             # Once Popen succeeded, communicate may have sent input even when
             # the child exits non-zero.  This is therefore never replayed.
-            return AiOutcome("delivery_unknown", error_category="process_exit")
+            return served(AiOutcome("delivery_unknown", error_category="process_exit"))
 
         if child_output.write_failed:
-            return AiOutcome("delivery_unknown", error_category="io_failure")
+            return served(AiOutcome("delivery_unknown", error_category="io_failure"))
 
         try:
             payload = parse_ai_output(child_output.stdout.decode("utf-8"))
         except (UnicodeDecodeError, ValueError):
-            return AiOutcome("invalid_output", error_category="invalid_json")
+            return served(AiOutcome("invalid_output", error_category="invalid_json"))
         if not isinstance(payload, dict):
-            return AiOutcome("invalid_output", error_category="invalid_json")
+            return served(AiOutcome("invalid_output", error_category="invalid_json"))
 
         usage = AiUsage(total_cost_usd=_safe_cost(payload.get("total_cost_usd")))
         if payload.get("is_error") is True and payload.get("stop_reason") == "refusal":
-            return AiOutcome(
-                "refusal", usage=usage, stop_reason="refusal", error_category="refusal"
+            return served(
+                AiOutcome("refusal", usage=usage, stop_reason="refusal", error_category="refusal")
             )
         if payload.get("is_error") is True:
             status = payload.get("api_error_status")
@@ -713,25 +736,31 @@ class ClaudeCodeAdapter(AiClient):
                     status_code=status,
                 )
             if status == 429 or status == 408:
-                return AiOutcome("retryable", usage=usage, error_category="provider_error")
+                return served(AiOutcome("retryable", usage=usage, error_category="provider_error"))
             if isinstance(status, int) and status >= 500:
-                return AiOutcome("delivery_unknown", usage=usage, error_category="provider_error")
+                return served(
+                    AiOutcome("delivery_unknown", usage=usage, error_category="provider_error")
+                )
             if subtype in {
                 "error_max_turns",
                 "error_max_budget_usd",
                 "error_max_structured_output_retries",
             }:
-                return AiOutcome("invalid_output", usage=usage, error_category="provider_error")
-            return AiOutcome("delivery_unknown", usage=usage, error_category="provider_error")
+                return served(
+                    AiOutcome("invalid_output", usage=usage, error_category="provider_error")
+                )
+            return served(
+                AiOutcome("delivery_unknown", usage=usage, error_category="provider_error")
+            )
         if payload.get("subtype") != "success" or payload.get("is_error") is not False:
-            return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
+            return served(AiOutcome("invalid_output", usage=usage, error_category="invalid_output"))
         output = payload.get("structured_output")
         if not isinstance(output, dict):
-            return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
+            return served(AiOutcome("invalid_output", usage=usage, error_category="invalid_output"))
         try:
             valid = Draft202012Validator(request.output_schema).is_valid(output)
         except Exception:
             valid = False
         if not valid:
-            return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
-        return AiOutcome("success", output=output, usage=usage, stop_reason="end_turn")
+            return served(AiOutcome("invalid_output", usage=usage, error_category="invalid_output"))
+        return served(AiOutcome("success", output=output, usage=usage, stop_reason="end_turn"))

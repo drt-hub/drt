@@ -754,6 +754,7 @@ def _ai_request_fingerprint(
     config: Any,
     request: AiRequest,
     prompt_source: dict[str, str] | None = None,
+    runtime_fingerprint: dict[str, str | int | None] | None = None,
 ) -> str:
     """Return a canonical fingerprint for all model-output-relevant inputs."""
     if prompt_source is None:
@@ -762,10 +763,13 @@ def _ai_request_fingerprint(
             prompt_source = prompt_file_info.descriptor
     claude_runtime = None
     if request.provider == "claude_code":
-        binary = request.provider_options.get("binary")
-        env_passthrough = request.provider_options.get("env_passthrough", [])
-        if isinstance(binary, str) and isinstance(env_passthrough, list):
-            claude_runtime = claude_code_runtime_fingerprint(binary, env_passthrough)
+        if runtime_fingerprint is not None:
+            claude_runtime = runtime_fingerprint
+        else:
+            binary = request.provider_options.get("binary")
+            env_passthrough = request.provider_options.get("env_passthrough", [])
+            if isinstance(binary, str) and isinstance(env_passthrough, list):
+                claude_runtime = claude_code_runtime_fingerprint(binary, env_passthrough)
     payload = {
         "provider": request.provider,
         "mode": config.mode,
@@ -906,6 +910,7 @@ def _generate_ai_with_policy(
             error_category=outcome.error_category,
             retry_after_seconds=outcome.retry_after_seconds,
             attempts=attempts,
+            runtime_fingerprint=outcome.runtime_fingerprint,
         )
         if outcome.kind != "retryable" or attempts >= max_attempts:
             return outcome
@@ -1135,7 +1140,10 @@ def _execute_ai_batch(
                             identity,
                             AiCacheEntry(
                                 fingerprint=_ai_request_fingerprint(
-                                    config, request_by_index[index], prompt_source
+                                    config,
+                                    request_by_index[index],
+                                    prompt_source,
+                                    outcome.runtime_fingerprint,
                                 ),
                                 output=dict(outcome.output),
                                 cached_at=datetime.now(timezone.utc).isoformat(),
