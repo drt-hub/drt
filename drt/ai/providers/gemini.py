@@ -36,6 +36,7 @@ from drt.ai.contract import (
     parse_ai_output,
 )
 from drt.config.ai import AiConfig
+from drt.config.ai_prompt import context_preamble
 from drt.destinations.retry import parse_retry_after
 
 _BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
@@ -356,6 +357,7 @@ class GeminiAdapter(AiClient):
             prompt=prompt,
             output_schema=self.output_schema(config),
             max_output_tokens=config.max_output_tokens,
+            system_prompt=context_preamble(config),
             api_key_env=config.auth.api_key_env,
             provider=config.provider,
         )

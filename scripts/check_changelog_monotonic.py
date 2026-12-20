@@ -130,9 +130,7 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     try:
-        tags_text = subprocess.check_output(
-            ["git", "tag", "-l", "v*"], text=True
-        )
+        tags_text = subprocess.check_output(["git", "tag", "-l", "v*"], text=True)
     except (subprocess.CalledProcessError, FileNotFoundError) as exc:
         print(f"ERROR: failed to list git tags: {exc}", file=sys.stderr)
         return 1

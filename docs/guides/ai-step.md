@@ -135,6 +135,37 @@ part of the file invalidates cached model output. Masking and rendering order
 remain unchanged: computed fields → lookups → field mappings → `sync.mask` →
 prompt rendering.
 
+### Static context blocks
+
+Use `context` for small, reviewed repository-owned material that should be
+available beside every row prompt:
+
+```yaml
+sync:
+  ai:
+    prompt: 'Classify this customer: {{ row | tojson_safe }}'
+    context:
+      - name: classification-rubric
+        file: prompts/classification-rubric.md
+      - name: product-taxonomy
+        text: |
+          Use only these categories: core, premium, enterprise.
+```
+
+The list order is stable and names must be unique. Each block has exactly one
+of `text` or `file`; both are literal static content, not Jinja templates, and
+block names are not prompt variables. Context files use the same project-root,
+no-traversal, no-symlink, regular-file, bounded UTF-8 rules as `prompt_file`.
+Remote URLs, environment interpolation and dynamic/row-templated context are
+rejected. Context is operator-owned reviewed input: `sync.mask` applies only to
+rows, not to context.
+
+Every uncached row's provider-native token guard includes the complete system
+context, rendered post-mask prompt and output schema. Context names, sizes,
+paths and SHA-256 hashes may appear in dry-run metadata; context content never
+appears in logs, plans, run results, alerts or DLQ entries. Changing a block's
+name, order, text, file path or file content invalidates `skip_unchanged`.
+
 Prompt preparation follows the normal sync pipeline:
 
 `computed_fields` → destination lookups → `field_mappings` → `sync.mask` →
