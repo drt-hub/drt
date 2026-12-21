@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import builtins
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -229,6 +230,18 @@ def test_ai_span_mapping_and_bounded_error_categories(monkeypatch: pytest.Monkey
     monkeypatch.setattr(ai_spans, "get_tracer", lambda: (_ for _ in ()).throw(RuntimeError("x")))
     with ai_spans.generation_span(request):
         pass
+
+
+def test_capture_current_context_is_best_effort(monkeypatch: pytest.MonkeyPatch) -> None:
+    real_import = builtins.__import__
+
+    def fail_otel_import(name: str, *args: Any, **kwargs: Any) -> Any:
+        if name == "opentelemetry":
+            raise RuntimeError("context exporter failure")
+        return real_import(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, "__import__", fail_otel_import)
+    assert ai_spans.capture_current_context() is None
 
 
 def test_ai_span_recording_failures_are_swallowed(monkeypatch: pytest.MonkeyPatch) -> None:
