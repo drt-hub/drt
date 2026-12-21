@@ -88,13 +88,14 @@ def test_postgres_hook_prepares_executes_and_deallocates_each_statement(
         [HookExecutionStatement("INSERT INTO audit VALUES (1)", 3.5)],
         _config(),
         {"phase": "post_load"},
-        {"app": "drt", "sync": "users"},
+        {"app": "drt", "sync": "users", "run_id": "run-1", "sync_run_id": "sync-1"},
     )
 
     assert outcomes[0].status == "success"
     assert [call[0] for call in cursor.calls] == [
         "SET LOCAL statement_timeout = %s",
-        "PREPARE drt_hook_1 AS /* drt app=drt sync=users hook_phase=post_load */\n"
+        "PREPARE drt_hook_1 AS /* drt app=drt sync=users run_id=run-1 "
+        "sync_run_id=sync-1 hook_phase=post_load */\n"
         "INSERT INTO audit VALUES (1)",
         "EXECUTE drt_hook_1",
         "DEALLOCATE drt_hook_1",
@@ -117,7 +118,7 @@ def test_postgres_hook_guards_the_tagged_statement_and_sanitizes_tag_injection(
         [HookExecutionStatement("SELECT 1", 3.5)],
         _config(),
         {"phase": "post_load"},
-        {"sync": "users*/; DROP TABLE users; --"},
+        {"sync": "users*/; DROP TABLE 'users'\n; --"},
     )
 
     assert outcomes[0].status == "success"
@@ -126,6 +127,8 @@ def test_postgres_hook_guards_the_tagged_statement_and_sanitizes_tag_injection(
         "PREPARE drt_hook_1 AS /* drt sync=users DROP TABLE users -- hook_phase=post_load */\n"
     )
     assert ";" not in prepared
+    assert "'" not in prepared
+    assert "\n;" not in prepared
 
 
 def test_postgres_hook_rejects_unsafe_final_tagged_statement(
@@ -154,6 +157,30 @@ def test_postgres_hook_rejects_unsafe_final_tagged_statement(
         "cursor.close",
     ]
     assert connection.rolled_back is True
+
+
+def test_postgres_hook_guard_rejects_multi_statement_final_tagged_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cursor = _Cursor()
+    connection = _Connection(cursor)
+    monkeypatch.setattr(PostgresDestination, "_connect", lambda _self, _config: connection)
+    monkeypatch.setattr(
+        source_hooks,
+        "hook_sql",
+        lambda _sql, _phase, _query_tags: "/* drt sync=users */\nSELECT 1; SELECT 2",
+    )
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        PostgresDestination().execute_hook(
+            [HookExecutionStatement("SELECT 1", 3.5)],
+            _config(),
+            {"phase": "post_load"},
+            {"sync": "users"},
+        )
+
+    assert raised.value.outcome.error_code == "hook_statement_not_allowed"
+    assert all(not call[0].startswith("PREPARE") for call in cursor.calls)
 
 
 def test_postgres_refresh_hook_uses_the_strict_utility_path(

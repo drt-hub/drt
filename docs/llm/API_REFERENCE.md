@@ -52,13 +52,14 @@ State backend selection is documented in `docs/guides/remote-state.md`; it is in
 
 ### Query tagging (#768)
 
-Every extract query gets a leading `/* drt app=drt sync=<name> run_id=<id> ... */` SQL comment
+Every extract query gets a leading `/* drt app=drt sync=<name> run_id=<id> sync_run_id=<id> ... */` SQL comment
 by default — the universal fallback every dialect understands. BigQuery, Snowflake, and
 Databricks additionally get warehouse-native tagging (BigQuery job `labels`, Snowflake session
 `QUERY_TAG`, Databricks `query_tags`), so `INFORMATION_SCHEMA.JOBS` / `QUERY_HISTORY` queries can
 attribute warehouse spend per sync without grepping SQL text. `extra` keys are merged into every
-tag payload alongside drt's own `app` / `sync` / `run_id` — set `query_tagging.enabled: false` to
-turn it off entirely.
+tag payload alongside drt's own `app` / `sync` / `run_id` / `sync_run_id`; `run_id` is the
+query-attribution id and `sync_run_id` is the engine's per-sync execution id. Set
+`query_tagging.enabled: false` to turn it off entirely.
 
 ### Project vars (#783)
 

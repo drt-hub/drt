@@ -2711,7 +2711,12 @@ def _run_sync_body(
     query_tags: dict[str, str] | None = None
     if query_tagging is None or query_tagging.enabled:
         extra = query_tagging.extra if query_tagging else {}
-        query_tags = build_query_tags(sync.name, new_run_id(), extra)
+        query_tags = build_query_tags(
+            sync.name,
+            new_run_id(),
+            extra,
+            sync_run_id=total_result.sync_run_id,
+        )
         query = f"{render_comment_header(query_tags)}\n{query}"
     sync.sync._query_tags = query_tags
 

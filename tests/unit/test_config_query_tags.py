@@ -31,6 +31,19 @@ def test_build_query_tags_extra_can_override_defaults() -> None:
     assert tags == {"app": "custom", "sync": "s", "run_id": "r", "team": "growth"}
 
 
+def test_build_query_tags_includes_sync_run_id_when_supplied() -> None:
+    tags = build_query_tags(
+        "s\n", "r;", {"sync_run_id": "wrong", "team": "O'Reilly\"s"}, sync_run_id="sync-r"
+    )
+    assert tags == {
+        "app": "drt",
+        "sync": "s",
+        "run_id": "r",
+        "sync_run_id": "sync-r",
+        "team": "OReillys",
+    }
+
+
 def test_render_comment_header_shape() -> None:
     header = render_comment_header({"app": "drt", "sync": "users", "run_id": "abc123"})
     assert header == "/* drt app=drt sync=users run_id=abc123 */"
@@ -55,6 +68,13 @@ def test_render_comment_header_strips_newlines() -> None:
     header = render_comment_header({"sync": "a\nb\rc"})
     assert "\n" not in header
     assert "\r" not in header
+
+
+def test_render_comment_header_strips_quotes() -> None:
+    header = render_comment_header({"sync": "a'b\"c"})
+
+    assert "'" not in header[:-2]
+    assert '"' not in header[:-2]
 
 
 def test_normalize_bigquery_label_lowercases_and_substitutes() -> None:

@@ -131,6 +131,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Post-load hook query attribution** ([#1445](https://github.com/drt-hub/drt/issues/1445)): destination hook statements now receive the same query-tag payload as extract and write queries, including the per-sync `sync_run_id`. Tag values are sanitised before being rendered into SQL comments, and PostgreSQL's final-statement guard validates the tagged text so attribution cannot weaken its multi-statement protection.
+
 - **MCP test and manifest responses no longer expose runtime record values or exception text** ([#1430](https://github.com/drt-hub/drt/issues/1430)): `drt_run_test` drops test values and categorises execution errors, while `drt_get_manifest` omits embedded state errors by default and continues to honour the explicit `full_labels` opt-in for trusted contexts.
 
 ## [1.4.2] - 2026-12-16

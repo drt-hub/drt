@@ -5,7 +5,8 @@ anonymously today: no BigQuery job label, no Snowflake ``QUERY_TAG``, no
 Databricks session tag, not even a SQL comment. Warehouse admins can't answer
 "what does reverse ETL cost us" without falling back to account-level spend
 (see the #710/#738 smoke-account digest). This module builds one tag payload
-— ``app`` / ``sync`` / ``run_id`` plus the project's ``query_tagging.extra``
+— ``app`` / ``sync`` / ``run_id`` / ``sync_run_id`` plus the project's
+``query_tagging.extra``
 — that every connector renders in whatever shape its warehouse understands:
 a leading SQL comment (universal fallback, every dialect), a BigQuery job
 label dict, a Snowflake session parameter, a Databricks ``query_tags`` kwarg.
@@ -24,7 +25,7 @@ from __future__ import annotations
 import re
 import uuid
 
-_COMMENT_UNSAFE = re.compile(r"\*/|;|[\r\n]")
+_COMMENT_UNSAFE = re.compile(r"\*/|;|[\r\n]|['\"]")
 
 
 def new_run_id() -> str:
@@ -43,14 +44,34 @@ def new_run_id() -> str:
     return uuid.uuid4().hex[:12]
 
 
-def build_query_tags(sync_name: str, run_id: str, extra: dict[str, str]) -> dict[str, str]:
-    """The canonical, unnormalized tag payload for one sync run.
+def _sanitize_tag_value(value: str) -> str:
+    """Keep a tag value safe for both SQL comments and native tag payloads."""
+    return _COMMENT_UNSAFE.sub("", value)
+
+
+def build_query_tags(
+    sync_name: str,
+    run_id: str,
+    extra: dict[str, str],
+    *,
+    sync_run_id: str | None = None,
+) -> dict[str, str]:
+    """Build the canonical, sanitized tag payload for one sync run.
 
     ``extra`` is merged last so a project's own keys can override drt's
     defaults (e.g. supplying a custom ``app``) — same override direction as
     every other ``extra``-shaped config in this codebase.
     """
-    return {"app": "drt", "sync": sync_name, "run_id": run_id, **extra}
+    tags = {
+        key: _sanitize_tag_value(value)
+        for key, value in {"app": "drt", "sync": sync_name, "run_id": run_id, **extra}.items()
+    }
+    if sync_run_id is not None:
+        # The execution id is engine-owned and must stay stable across the
+        # extract, writes, and hooks in this sync. Unlike the legacy query
+        # run_id, project ``extra`` must not replace it.
+        tags["sync_run_id"] = _sanitize_tag_value(sync_run_id)
+    return tags
 
 
 def render_comment_header(tags: dict[str, str]) -> str:
@@ -60,13 +81,13 @@ def render_comment_header(tags: dict[str, str]) -> str:
     sources register against) accepts a leading block comment ahead of a
     statement, so this needs no per-connector support to be useful.
 
-    Values are stripped of ``*/``, semicolons, and newlines before rendering: they come
+    Values are stripped of ``*/``, semicolons, quotes, and newlines before rendering: they come
     from project config (sync names, ``query_tagging.extra``) rather than
     request-time user input, so this is corruption-proofing against a stray
     character breaking the comment open into live SQL, not an injection
     defense against an adversarial value.
     """
-    parts = " ".join(f"{k}={_COMMENT_UNSAFE.sub('', v)}" for k, v in tags.items())
+    parts = " ".join(f"{k}={_sanitize_tag_value(v)}" for k, v in tags.items())
     return f"/* drt {parts} */"
 
 
