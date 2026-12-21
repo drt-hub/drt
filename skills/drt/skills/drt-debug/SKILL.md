@@ -24,7 +24,7 @@ Debug a failing drt sync.
 3. Reproduce with more signal — pick the right verbosity:
    - `drt run --select <name> --verbose` — row-level error details
    - `drt run --select <name> --dry-run` — config parses, no data sent
-   - `drt run --select <name> --dry-run --diff` — record-level preview for queryable destinations. It distinguishes omitted fields from explicit nulls: partial updates preserve them, replace shows `<default>`, and append-only writes show INSERT (#1138)
+   - `drt run --select <name> --dry-run --diff` — record-level preview for queryable destinations. Add `--diff-fields id,score` to limit displayed columns (upsert keys remain visible); comparison still uses all columns. It distinguishes omitted fields from explicit nulls: partial updates preserve them, replace shows `<default>`, and append-only writes show INSERT (#1138, #471)
    - `drt run --output json` / `drt status --output json` — structured output for CI / scripting (v0.7+)
    - `drt run --log-format json` — JSON Lines logs to stderr (separate from `--output`)
    - `drt run --select <name> --limit 10` — really load ≤10 rows (#774) to reproduce with a small, inspectable send; cursor watermarks and snapshot-diff baselines do not advance (refused for `mode: mirror` / `replace`)
