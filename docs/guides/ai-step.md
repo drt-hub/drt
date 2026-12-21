@@ -432,6 +432,88 @@ the required `segment` + `explanation` schema and writes the resulting nested
 record to JSONL. It is a dry-run-safe way to validate the configuration before
 connecting a real provider or destination.
 
+## One narrative for a whole table
+
+For a table-level narrative, make the aggregation an ordinary SQL or dbt
+model, then use the normal per-row `sync.ai` step on its single output row. The
+SQL model owns the numbers; the model owns only the prose. A useful shape is a
+stable period key plus counts, shares, and explicit week-over-week deltas:
+
+```sql
+SELECT
+    report_week,
+    total_events,
+    success_share,
+    total_events_wow_delta,
+    success_share_wow_delta
+FROM weekly_table_rollup
+WHERE report_week = (SELECT max(report_week) FROM weekly_table_rollup)
+```
+
+The sync can then use a keyed merge so the same period is updated on a rerun:
+
+```yaml
+name: weekly_table_narrative
+model: ref('weekly_table_rollup')
+
+destination:
+  type: duckdb
+  database: ./data/narrative.duckdb
+  table: weekly_narratives
+  mode: merge
+  upsert_key: [report_week]
+
+sync:
+  mode: full
+  ai:
+    provider: anthropic
+    mode: realtime
+    model: claude-sonnet-5-5
+    key: report_week
+    skip_unchanged: true
+    prompt: >-
+      Write one concise explanation of this week's table metrics. The numeric
+      fields are authoritative SQL outputs: {{ row | tojson_safe }}
+      Do not invent, recalculate, or change any number. Return prose only.
+    output_schema:
+      type: object
+      properties:
+        explanation: {type: string}
+      required: [explanation]
+      additionalProperties: false
+```
+
+`sync.ai.key` makes `report_week` the durable AI identity, while the
+destination `upsert_key` makes it the delivery identity. `skip_unchanged`
+reuses the cached prose when the post-mask prompt and model configuration are
+unchanged; if any metric changes, the rendered prompt changes and the cache is
+missed. The cached output is still sent through the merge, so the SQL numbers
+can be updated without duplicating the period row. The local, GCS, and S3
+state backends support this atomic AI sidecar; a warehouse state backend does
+not.
+
+The current output is the top-level SQL columns next to the reserved `ai`
+object, for example `total_events` beside `ai.explanation`. `sync.ai` cannot
+flatten its nested result into a dedicated SQL text column: `field_mappings`
+and `computed_fields` run before AI. Configure the destination's JSON column
+appropriately (DuckDB infers this from a pre-created `JSON` column; PostgreSQL
+uses `json_columns: [ai]`).
+
+`drt run --dry-run` renders and counts prompts without generating or writing,
+but it still calls the configured provider's token-counting endpoint for every
+uncached row. Therefore this example, like the existing
+[AI dry-run example](../../examples/ai_enrich_dry_run/), needs the provider's
+API key for a non-empty preview with the current code. It makes no generation
+request; `drt validate` remains completely local. A real run needs the key and
+writes one prose result per aggregate row.
+
+This recipe does not make the numbers trustworthy merely by putting them in
+the prompt. The model can still misstate a number in its explanation, so keep
+the SQL fields as the source of truth and treat the prose as a lossy summary.
+There is also no built-in run-level narrative over an arbitrary collection of
+rows. ADR 0028's fourth amendment explicitly defers that separate aggregation,
+budgeting, caching, and delivery lifecycle.
+
 This feature does not produce a narrative for the run as a whole. A run-level
 narrative over many rows is **not supported**: it would require a defined
 aggregation phase, row-order/snapshot contract, second token and output
