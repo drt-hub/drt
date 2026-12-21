@@ -184,7 +184,6 @@ class BaseSqlDestination:
         managed-table config fields yet, so they return unchanged records and
         never reach a dialect DDL hook.
         """
-        self._managed_validate_source_column_names(records)
         configured_fields: set[str] = set(getattr(config, "model_fields_set", set()))
         managed_keys_present = bool({"manage_table", "on_schema_change"} & set(configured_fields))
         if not records or not hasattr(config, "manage_table") or not managed_keys_present:
