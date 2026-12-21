@@ -8,20 +8,33 @@ from decimal import Decimal, localcontext
 from numbers import Integral, Real
 from typing import Any
 
-_NESTED_CONTAINER_IDS = {"struct", "list", "map", "union", "array"}
-_UNSUPPORTED_NESTED_SCALAR_IDS = {
-    "decimal",
-    "numeric",
-    "float",
-    "real",
-    "date",
-    "time",
-    "timetz",
-    "timestamp",
-    "timestamp with time zone",
-    "timestamptz",
-    "interval",
-}
+_NESTED_CONTAINER_IDS = frozenset({"struct", "list", "map", "union", "array"})
+_EXACT_SCALAR_IDS = frozenset({"decimal", "date", "time", "timestamp", "timestamp with time zone"})
+_PASS_THROUGH_SCALAR_IDS = frozenset(
+    {
+        "tinyint",
+        "smallint",
+        "integer",
+        "bigint",
+        "hugeint",
+        "bignum",
+        "utinyint",
+        "usmallint",
+        "uinteger",
+        "ubigint",
+        "uhugeint",
+        "boolean",
+        "varchar",
+        "blob",
+        "uuid",
+        "float",
+        "double",
+        # DuckDB exposes JSON as a VARCHAR-compatible logical type in its
+        # Python type object, so ``varchar`` above is the JSON object id too.
+        "json",
+        "enum",
+    }
+)
 
 
 def is_nested_container_type(column_type: str) -> bool:
@@ -35,38 +48,74 @@ def is_nested_container_type(column_type: str) -> bool:
     )
 
 
-def nested_type_contains_unsupported_scalar(column_type: Any) -> bool:
-    """Return whether a DuckDB nested type contains an unsupported scalar.
-
-    DuckDB's relation description exposes nested types as ``DuckDBPyType``
-    objects.  Their ``id`` and ``children`` are authoritative; parsing the
-    rendered type would mistake a STRUCT field named ``date`` or ``decimal``
-    for a nested scalar type.
-    """
+def _type_id(column_type: Any) -> str | None:
     type_id = getattr(column_type, "id", None)
-    if type_id is None or str(type_id).lower() not in _NESTED_CONTAINER_IDS:
-        return False
+    if type_id is None:
+        return None
+    return str(type_id).lower()
 
+
+def _children(column_type: Any) -> list[Any] | None:
     try:
         children = column_type.children
     except (AttributeError, TypeError, ValueError):
+        return None
+    return [child_type for _child_name, child_type in children if _type_id(child_type) is not None]
+
+
+def _nested_type_is_supported(column_type: Any) -> bool:
+    type_id = _type_id(column_type)
+    if type_id not in _NESTED_CONTAINER_IDS:
+        return type_id in _PASS_THROUGH_SCALAR_IDS
+
+    children = _children(column_type)
+    if children is None:
         return False
-    for _child_name, child_type in children:
-        child_id = getattr(child_type, "id", None)
-        if child_id is None:
-            continue
-        normalized_id = str(child_id).lower()
-        if normalized_id in _UNSUPPORTED_NESTED_SCALAR_IDS:
-            return True
-        if normalized_id in _NESTED_CONTAINER_IDS and nested_type_contains_unsupported_scalar(
-            child_type
-        ):
-            return True
+    return bool(children) and all(_nested_type_is_supported(child_type) for child_type in children)
+
+
+def is_supported_duckdb_type(column_type: Any) -> bool:
+    """Return whether a DuckDB type is safe to bind on the destination path.
+
+    This deliberately uses DuckDBPyType's ``id`` and ``children`` rather than
+    the rendered type name.  Unknown scalar ids fail closed, and nested values
+    are accepted only when every typed leaf is a pass-through scalar.
+    """
+    type_id = _type_id(column_type)
+    if type_id in _EXACT_SCALAR_IDS or type_id in _PASS_THROUGH_SCALAR_IDS:
+        return True
+    if type_id in _NESTED_CONTAINER_IDS:
+        return _nested_type_is_supported(column_type)
     return False
 
 
-def decimal_parts(column_type: str) -> tuple[int, int] | None:
+def nested_type_contains_unsupported_scalar(column_type: Any) -> bool:
+    """Return whether a nested DuckDB type is not safe to bind."""
+    return is_nested_container_type(column_type) and not is_supported_duckdb_type(column_type)
+
+
+def decimal_parts(column_type: Any) -> tuple[int, int] | None:
     """Return ``(precision, scale)`` for a catalog DECIMAL/NUMERIC type."""
+    type_id = _type_id(column_type)
+    if type_id is not None:
+        if type_id != "decimal":
+            return None
+        try:
+            raw_children = column_type.children
+        except (AttributeError, TypeError, ValueError):
+            return None
+        values = {
+            str(child_name).lower(): child_value
+            for child_name, child_value in raw_children
+            if child_name in {"precision", "scale"}
+        }
+        precision = values.get("precision")
+        scale = values.get("scale")
+        if type(precision) is int and type(scale) is int:
+            return precision, scale
+        return None
+    if not isinstance(column_type, str):
+        return None
     normalized = " ".join(column_type.upper().split())
     base, separator, parameters = normalized.partition("(")
     if base not in {"DECIMAL", "NUMERIC"} or not separator or not parameters.endswith(")"):
@@ -78,7 +127,7 @@ def decimal_parts(column_type: str) -> tuple[int, int] | None:
     return precision, scale
 
 
-def decimal_is_exact(value: Any, column_type: str) -> bool:
+def decimal_is_exact(value: Any, column_type: Any) -> bool:
     """Return whether a Decimal fits a DuckDB DECIMAL without rounding."""
     if type(value) is not Decimal or not value.is_finite():
         return False
@@ -110,7 +159,7 @@ def decimal_is_exact(value: Any, column_type: str) -> bool:
     return integer_digits + scale <= precision
 
 
-def decimal_quantize(value: Decimal, column_type: str) -> Decimal:
+def decimal_quantize(value: Decimal, column_type: Any) -> Decimal:
     """Normalize an exact Decimal to the target scale before binding it.
 
     DuckDB's Python adapter can misread a Decimal whose exponent is positive

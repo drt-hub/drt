@@ -33,6 +33,7 @@ from drt.destinations.duckdb_types import (  # noqa: E402
     decimal_plain,
     decimal_quantize,
     is_nested_container_type,
+    is_supported_duckdb_type,
     json_bind,
     nested_type_contains_unsupported_scalar,
 )
@@ -77,6 +78,77 @@ def _rows(path: Path, query: str):
         return conn.execute(query).fetchall()
     finally:
         conn.close()
+
+
+def _duckdb_type_names() -> list[str]:
+    conn = duckdb.connect()
+    try:
+        return [
+            str(type_name)
+            for (type_name,) in conn.execute(
+                "SELECT DISTINCT type_name FROM duckdb_types() ORDER BY type_name"
+            ).fetchall()
+        ]
+    finally:
+        conn.close()
+
+
+def _duckdb_type_object(conn: Any, type_name: str) -> Any:
+    type_sql = {
+        "array": "INTEGER[2]",
+        "enum": "ENUM('value')",
+        "list": "INTEGER[]",
+        "map": "MAP(VARCHAR, INTEGER)",
+        "row": "STRUCT(value INTEGER)",
+        "struct": "STRUCT(value INTEGER)",
+        "union": "UNION(value INTEGER, label VARCHAR)",
+    }.get(type_name.lower(), f'"{type_name.replace(chr(34), chr(34) * 2)}"')
+    return conn.execute(f"SELECT NULL::{type_sql}").description[0][1]
+
+
+@pytest.mark.parametrize("type_name", _duckdb_type_names())
+def test_every_duckdb_catalog_type_id_is_fail_closed(type_name: str) -> None:
+    """Every type DuckDB advertises is classified by its object id, never its text."""
+    conn = duckdb.connect()
+    try:
+        type_object = _duckdb_type_object(conn, type_name)
+    finally:
+        conn.close()
+
+    type_id = str(type_object.id).lower()
+    supported_scalars = {
+        "tinyint",
+        "smallint",
+        "integer",
+        "bigint",
+        "hugeint",
+        "bignum",
+        "utinyint",
+        "usmallint",
+        "uinteger",
+        "ubigint",
+        "uhugeint",
+        "boolean",
+        "varchar",
+        "blob",
+        "uuid",
+        "float",
+        "double",
+        "enum",
+        "decimal",
+        "date",
+        "time",
+        "timestamp",
+        "timestamp with time zone",
+    }
+    expected = type_id in supported_scalars or type_id in {
+        "struct",
+        "list",
+        "map",
+        "union",
+        "array",
+    }
+    assert is_supported_duckdb_type(type_object) is expected
 
 
 class _CursorProxy:
@@ -562,6 +634,34 @@ def test_nested_temporal_types_are_row_errors(tmp_path: Path, column_type: str, 
     assert "nested DECIMAL/temporal values are not supported yet" in (
         result.row_errors[0].error_message
     )
+    assert _rows(path, "SELECT COUNT(*) FROM values_table") == [(0,)]
+
+
+@pytest.mark.parametrize(
+    ("column_type", "value"),
+    [
+        ("TIMESTAMP_S", dt.datetime(2026, 1, 1)),
+        ("TIMESTAMP_MS", dt.datetime(2026, 1, 1)),
+        ("TIMESTAMP_NS", dt.datetime(2026, 1, 1)),
+        ("TIMETZ", dt.time(12, tzinfo=dt.timezone.utc)),
+        ("TIME_NS", dt.time(12)),
+        ("INTERVAL", dt.timedelta(days=1)),
+    ],
+)
+def test_unlisted_duckdb_type_ids_are_row_errors(
+    tmp_path: Path, column_type: str, value: Any
+) -> None:
+    path = tmp_path / "unsupported-type-id.duckdb"
+    _seed(path, f"CREATE TABLE values_table (id INTEGER, value {column_type})")
+    config = _config(path, table="values_table")
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([{"id": 1, "value": value}], config, _options("skip"))
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+
+    assert (result.success, result.failed) == (0, 1)
+    assert "not supported yet" in result.row_errors[0].error_message
     assert _rows(path, "SELECT COUNT(*) FROM values_table") == [(0,)]
 
 
@@ -1991,7 +2091,12 @@ def test_compute_diff_nested_scalar_contract_is_unavailable_consistently(
     result = compute_diff([{"id": 1, "value": value}], config, _options())
 
     assert not result.supported
-    assert "nested DECIMAL/temporal values are not supported yet" in (result.fallback_reason or "")
+    if column_type == "STRUCT(ratio FLOAT)":
+        assert "has type STRUCT(RATIO FLOAT)" in (result.fallback_reason or "")
+    else:
+        assert "nested DECIMAL/temporal values are not supported yet" in (
+            result.fallback_reason or ""
+        )
     plan = build_plan(
         result,
         sync_name="users",
