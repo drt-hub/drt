@@ -51,6 +51,10 @@ class MemoryObjectClient:
         return sorted(key for key in self.objects if key.startswith(prefix))
 
 
+class _HashableDict(dict[str, object]):
+    __hash__ = object.__hash__
+
+
 def _record(run_id: str = "run-1") -> AiBatchRecord:
     custom_id = _custom_id(run_id, 0)
     return AiBatchRecord(
@@ -216,6 +220,29 @@ def test_manifest_validation_rejects_nested_sensitive_data_and_bad_shapes(
     for invalid in invalid_records:
         with pytest.raises(AiBatchCorruptError):
             store.create_prepared(invalid)
+
+
+@pytest.mark.parametrize(
+    "post_mask_row",
+    [
+        {"nested": ({"password": "secret"},)},
+        {"nested": {_HashableDict({"authorization": "secret"})}},
+        {"nested": (object(),)},
+        {"nested": [bytearray(b"not-json")]},
+    ],
+)
+def test_manifest_screening_walks_nested_containers_and_rejects_unknown_values(
+    tmp_path: Path, post_mask_row: dict[str, object]
+) -> None:
+    with pytest.raises(AiBatchCorruptError):
+        LocalAiBatchStore(tmp_path).create_prepared(_record_with_entry(post_mask_row))
+
+
+def test_manifest_screening_accepts_nested_tuples_before_json_normalization(
+    tmp_path: Path,
+) -> None:
+    row = {"nested": ("safe", {"value": "also-safe"})}
+    assert LocalAiBatchStore(tmp_path).create_prepared(_record_with_entry(row)).custom_id_manifest
 
 
 def test_manifest_validation_collects_nested_strings_and_accepts_truncation(
@@ -512,6 +539,56 @@ def test_applied_record_is_reusable_and_retains_pruning_audit(tmp_path: Path) ->
     assert reusable.fencing_token == claimed.fencing_token + 1
     assert reusable.last_applied_run_id == "run-1"
     assert reusable.custom_id_manifest
+
+
+@pytest.mark.parametrize("store_factory", ["local", "object"])
+def test_cleanup_scrubs_manifest_without_rewriting_terminal_audit(
+    tmp_path: Path, store_factory: str
+) -> None:
+    cleanup_time = datetime(2026, 12, 21, 12, 0, tzinfo=timezone.utc)
+    store = (
+        LocalAiBatchStore(tmp_path, clock=lambda: cleanup_time)
+        if store_factory == "local"
+        else ObjectStoreAiBatchStore(
+            MemoryObjectClient(), prefix="team", clock=lambda: cleanup_time
+        )
+    )
+    store.create_prepared(_record())
+    prepared = store.get("enrich", config_fingerprint="fp-1")
+    assert prepared is not None
+    current = store.claim(
+        "enrich",
+        owner="worker",
+        lease_seconds=60,
+        config_fingerprint="fp-1",
+        fencing_token=prepared.fencing_token,
+        now=datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc),
+    )
+    for state in ("submitting", "accepted", "in_progress", "ended", "applied"):
+        current = store.transition(
+            "enrich",
+            to_state=state,  # type: ignore[arg-type]
+            owner=_lease_owner(current),
+            config_fingerprint="fp-1",
+            fencing_token=current.fencing_token,
+            batch_id="batch-1" if state == "accepted" else None,
+            now=datetime(2026, 12, 20, 12, 0, 1, tzinfo=timezone.utc),
+        )
+    terminal = current
+
+    cleaned = store.cleanup("enrich", config_fingerprint="fp-1")
+
+    assert cleaned.updated_at == terminal.updated_at
+    assert cleaned.last_applied_run_id == terminal.last_applied_run_id
+    assert cleaned.last_applied_at == terminal.last_applied_at
+    assert cleaned.last_applied_batch_id == terminal.last_applied_batch_id
+    assert cleaned.last_applied_identity_hashes == terminal.last_applied_identity_hashes
+    assert cleaned.audit_trail[:-1] == terminal.audit_trail
+    cleanup_event = cleaned.audit_trail[-1]
+    assert cleanup_event.event == "cleanup"
+    assert cleanup_event.event_at == "2026-12-21T12:00:00+00:00"
+    assert cleanup_event.updated_at == terminal.updated_at
+    assert cleaned.custom_id_manifest == {}
 
 
 def test_submission_unknown_cannot_be_reused_by_create_prepared(tmp_path: Path) -> None:

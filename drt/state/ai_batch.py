@@ -114,6 +114,8 @@ class AiBatchAuditEntry:
     last_applied_at: str | None
     last_applied_batch_id: str | None
     last_applied_identity_hashes: tuple[str, ...]
+    event: Literal["terminal", "cleanup"] = "terminal"
+    event_at: str | None = None
 
 
 @dataclass(frozen=True)
@@ -149,8 +151,11 @@ _AUDIT_ENTRY_FIELDS = frozenset(
         "last_applied_at",
         "last_applied_batch_id",
         "last_applied_identity_hashes",
+        "event",
+        "event_at",
     }
 )
+_LEGACY_AUDIT_ENTRY_FIELDS = _AUDIT_ENTRY_FIELDS - {"event", "event_at"}
 
 
 def make_custom_id(sync_run_id: str, batch_ordinal: int, secret: str | bytes) -> str:
@@ -297,18 +302,45 @@ def _validate_manifest_entry(entry: AiBatchManifestEntry) -> AiBatchManifestEntr
     if not isinstance(entry.post_mask_row, dict):
         raise AiBatchCorruptError("batch post_mask_row must be an object")
 
-    def contains_sensitive_field(value: Any) -> bool:
+    def screen_value(value: Any, active: set[int]) -> None:
+        """Screen every supported nested shape before JSON normalization."""
+        if value is None or isinstance(value, (str, int, float, bool)):
+            return
+        if isinstance(value, (bytes, bytearray, memoryview)):
+            return
         if isinstance(value, dict):
-            return any(
-                _SENSITIVE_FIELD.search(str(key)) or contains_sensitive_field(child)
-                for key, child in value.items()
-            )
-        if isinstance(value, list):
-            return any(contains_sensitive_field(child) for child in value)
-        return False
+            marker = id(value)
+            if marker in active:
+                raise AiBatchCorruptError("batch post_mask_row contains a cyclic value")
+            active.add(marker)
+            try:
+                for key, child in value.items():
+                    if not isinstance(key, str):
+                        raise AiBatchCorruptError(
+                            "batch post_mask_row contains an unsupported value type"
+                        )
+                    if _SENSITIVE_FIELD.search(key):
+                        raise AiBatchCorruptError(
+                            "batch post_mask_row contains a prohibited sensitive field"
+                        )
+                    screen_value(child, active)
+            finally:
+                active.remove(marker)
+            return
+        if isinstance(value, (list, tuple, set, frozenset)):
+            marker = id(value)
+            if marker in active:
+                raise AiBatchCorruptError("batch post_mask_row contains a cyclic value")
+            active.add(marker)
+            try:
+                for child in value:
+                    screen_value(child, active)
+            finally:
+                active.remove(marker)
+            return
+        raise AiBatchCorruptError("batch post_mask_row contains an unsupported value type")
 
-    if contains_sensitive_field(entry.post_mask_row):
-        raise AiBatchCorruptError("batch post_mask_row contains a prohibited sensitive field")
+    screen_value(entry.post_mask_row, set())
     if not isinstance(entry.identity_hash, str) or not _IDENTITY_HASH.fullmatch(
         entry.identity_hash
     ):
@@ -325,7 +357,7 @@ def _validate_manifest_entry(entry: AiBatchManifestEntry) -> AiBatchManifestEntr
         if isinstance(value, dict):
             for child in value.values():
                 collect_strings(child)
-        elif isinstance(value, list):
+        elif isinstance(value, (list, tuple, set, frozenset)):
             for child in value:
                 collect_strings(child)
         elif isinstance(value, str):
@@ -409,6 +441,8 @@ def _validate_record(record: AiBatchRecord) -> AiBatchRecord:
         if (
             not isinstance(audit_entry, AiBatchAuditEntry)
             or audit_entry.state not in {"applied", "expired"}
+            or not isinstance(audit_entry.event, str)
+            or audit_entry.event not in {"terminal", "cleanup"}
             or not isinstance(audit_entry.generation, int)
             or isinstance(audit_entry.generation, bool)
             or not isinstance(audit_entry.run_id, str)
@@ -429,6 +463,10 @@ def _validate_record(record: AiBatchRecord) -> AiBatchRecord:
                 raise AiBatchCorruptError("batch audit trail entry is invalid")
         if audit_entry.last_applied_at is not None:
             _parse_timestamp(audit_entry.last_applied_at, "audit_trail.last_applied_at")
+        if audit_entry.event_at is not None:
+            _parse_timestamp(audit_entry.event_at, "audit_trail.event_at")
+        if audit_entry.event == "cleanup" and audit_entry.event_at is None:
+            raise AiBatchCorruptError("batch audit trail cleanup event is invalid")
         if not isinstance(audit_entry.last_applied_identity_hashes, (tuple, list)) or any(
             not isinstance(identity, str) or not _IDENTITY_HASH.fullmatch(identity)
             for identity in audit_entry.last_applied_identity_hashes
@@ -461,6 +499,12 @@ def _validate_record(record: AiBatchRecord) -> AiBatchRecord:
                 ),
                 last_applied_batch_id=audit_entry.last_applied_batch_id,
                 last_applied_identity_hashes=tuple(audit_entry.last_applied_identity_hashes),
+                event=audit_entry.event,
+                event_at=(
+                    _timestamp(_parse_timestamp(audit_entry.event_at, "audit_trail.event_at"))
+                    if audit_entry.event_at is not None
+                    else None
+                ),
             )
         )
     created = _parse_timestamp(record.created_at, "created_at")
@@ -590,6 +634,8 @@ def _record_to_json(record: AiBatchRecord) -> dict[str, Any]:
                 "last_applied_at": entry.last_applied_at,
                 "last_applied_batch_id": entry.last_applied_batch_id,
                 "last_applied_identity_hashes": list(entry.last_applied_identity_hashes),
+                "event": entry.event,
+                "event_at": entry.event_at,
             }
             for entry in record.audit_trail
         ],
@@ -647,7 +693,10 @@ def _record_from_json(value: Any) -> AiBatchRecord:
         raise AiBatchCorruptError("batch audit trail is invalid")
     audit_trail: list[AiBatchAuditEntry] = []
     for raw_entry in raw_audit_trail:
-        if not isinstance(raw_entry, dict) or set(raw_entry) != _AUDIT_ENTRY_FIELDS:
+        if not isinstance(raw_entry, dict) or set(raw_entry) not in {
+            _AUDIT_ENTRY_FIELDS,
+            _LEGACY_AUDIT_ENTRY_FIELDS,
+        }:
             raise AiBatchCorruptError("batch audit trail entry is invalid")
         raw_identities = raw_entry["last_applied_identity_hashes"]
         if not isinstance(raw_identities, list):
@@ -665,6 +714,8 @@ def _record_from_json(value: Any) -> AiBatchRecord:
                 last_applied_at=raw_entry["last_applied_at"],
                 last_applied_batch_id=raw_entry["last_applied_batch_id"],
                 last_applied_identity_hashes=tuple(raw_identities),
+                event=raw_entry.get("event", "terminal"),
+                event_at=raw_entry.get("event_at"),
             )
         )
     raw_lease = value["lease"]
@@ -732,6 +783,7 @@ def _replace_record(
     last_applied_batch_id: str | None = None,
     last_applied_identity_hashes: tuple[str, ...] | None = None,
     audit_trail: tuple[AiBatchAuditEntry, ...] | None = None,
+    update_timestamp: bool = True,
 ) -> AiBatchRecord:
     next_batch_id = record.batch_id if batch_id is None else batch_id
     if state in {"prepared", "submitting", "submission_unknown"}:
@@ -749,7 +801,7 @@ def _replace_record(
         manifest_allowlist=record.manifest_allowlist,
         mask_contract=record.mask_contract,
         batch_id=next_batch_id,
-        updated_at=_timestamp(now),
+        updated_at=_timestamp(now) if update_timestamp else record.updated_at,
         lease=lease,
         last_applied_run_id=(
             record.last_applied_run_id if last_applied_run_id is None else last_applied_run_id
@@ -787,6 +839,32 @@ def _audit_entry(record: AiBatchRecord) -> AiBatchAuditEntry:
         last_applied_at=record.last_applied_at,
         last_applied_batch_id=record.last_applied_batch_id,
         last_applied_identity_hashes=record.last_applied_identity_hashes,
+    )
+
+
+def _cleanup_audit_entry(record: AiBatchRecord, timestamp: datetime) -> AiBatchAuditEntry:
+    """Record scrubbing without changing the terminal generation snapshot."""
+    state: Literal["applied", "expired"]
+    if record.state == "applied":
+        state = "applied"
+    elif record.state == "expired":
+        state = "expired"
+    else:
+        raise AiBatchInvalidTransitionError("only an applied or expired batch can be cleaned up")
+    return AiBatchAuditEntry(
+        generation=record.fencing_token,
+        run_id=record.run_id,
+        state=state,
+        created_at=record.created_at,
+        expires_at=record.expires_at,
+        updated_at=record.updated_at,
+        batch_id=record.batch_id,
+        last_applied_run_id=record.last_applied_run_id,
+        last_applied_at=record.last_applied_at,
+        last_applied_batch_id=record.last_applied_batch_id,
+        last_applied_identity_hashes=record.last_applied_identity_hashes,
+        event="cleanup",
+        event_at=_timestamp(timestamp),
     )
 
 
@@ -1003,6 +1081,8 @@ class _BatchStoreMixin:
         privacy guarantee without weakening its conditional-write contract.
         """
 
+        timestamp = self._now()
+
         def scrub(current: AiBatchRecord | None) -> tuple[AiBatchRecord, AiBatchRecord]:
             if current is None:
                 raise AiBatchNotFoundError(f"no batch recovery record for '{sync_name}'")
@@ -1013,9 +1093,11 @@ class _BatchStoreMixin:
                 )
             updated = _replace_record(
                 current,
-                now=self._now(),
+                now=timestamp,
                 manifest={},
                 lease=None,
+                audit_trail=current.audit_trail + (_cleanup_audit_entry(current, timestamp),),
+                update_timestamp=False,
             )
             return updated, updated
 
