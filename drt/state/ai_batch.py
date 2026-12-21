@@ -22,7 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Literal, Protocol, TypeVar, cast, runtime_checkable
+from typing import Any, Literal, Protocol, TypeVar, runtime_checkable
 from urllib.parse import quote
 
 from drt.state._atomic import atomic_write_json
@@ -768,9 +768,13 @@ def _replace_record(
 
 
 def _audit_entry(record: AiBatchRecord) -> AiBatchAuditEntry:
-    if record.state not in {"applied", "expired"}:
+    state: Literal["applied", "expired"]
+    if record.state == "applied":
+        state = "applied"
+    elif record.state == "expired":
+        state = "expired"
+    else:
         raise AiBatchInvalidTransitionError("only an applied or expired batch can be recycled")
-    state = cast(Literal["applied", "expired"], record.state)
     return AiBatchAuditEntry(
         generation=record.fencing_token,
         run_id=record.run_id,
