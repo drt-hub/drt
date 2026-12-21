@@ -47,48 +47,31 @@ _SAFE_RESPONSE_MODEL = re.compile(r"[A-Za-z0-9_.:/@-]{1,128}\Z")
 _OUTCOMES = frozenset(
     {"success", "refusal", "invalid_output", "retryable_exhausted", "delivery_unknown", "fatal"}
 )
-_FINISH_REASONS: dict[str, frozenset[str]] = {
-    "anthropic": frozenset(
-        {
-            "end_turn",
-            "max_tokens",
-            "stop_sequence",
-            "tool_use",
-            "pause_turn",
-            "refusal",
-            "model_context_window_exceeded",
-        }
-    ),
-    "openai": frozenset(
-        {"stop", "length", "tool_calls", "function_call", "content_filter", "refusal"}
-    ),
-    "openai_compatible": frozenset(
-        {"stop", "length", "tool_calls", "function_call", "content_filter", "refusal"}
-    ),
-    "gemini": frozenset(
-        {
-            "STOP",
-            "MAX_TOKENS",
-            "SAFETY",
-            "RECITATION",
-            "BLOCKLIST",
-            "PROHIBITED_CONTENT",
-            "SPII",
-            "MALFORMED_RESPONSE",
-            "MALFORMED_FUNCTION_CALL",
-            "IMAGE_SAFETY",
-            "IMAGE_PROHIBITED_CONTENT",
-            "IMAGE_RECITATION",
-            "IMAGE_OTHER",
-            "CONTENT_BLOCKED",
-            "ESCALATION",
-            "PUP_LIMITED_DISABLED",
-            "LANGUAGE",
-            "UNEXPECTED_TOOL_CALL",
-            "MODEL_ARMOR",
-            "OTHER",
-        }
-    ),
+_FINISH_REASON_MAP = {
+    "stop": "stop",
+    "end_turn": "stop",
+    "stop_sequence": "stop",
+    "pause_turn": "stop",
+    "length": "length",
+    "max_tokens": "length",
+    "MAX_TOKENS": "length",
+    "model_context_window_exceeded": "length",
+    "tool_use": "tool_call",
+    "tool_calls": "tool_call",
+    "function_call": "tool_call",
+    "MALFORMED_FUNCTION_CALL": "tool_call",
+    "UNEXPECTED_TOOL_CALL": "tool_call",
+    "refusal": "refusal",
+    "SAFETY": "content_filter",
+    "RECITATION": "content_filter",
+    "BLOCKLIST": "content_filter",
+    "PROHIBITED_CONTENT": "content_filter",
+    "SPII": "content_filter",
+    "IMAGE_SAFETY": "content_filter",
+    "IMAGE_PROHIBITED_CONTENT": "content_filter",
+    "IMAGE_RECITATION": "content_filter",
+    "CONTENT_BLOCKED": "content_filter",
+    "content_filter": "content_filter",
 }
 _ERROR_TYPES = {
     "retryable": "retryable",
@@ -130,13 +113,16 @@ def _safe_response_model(value: Any) -> str | None:
     return value
 
 
-def _finish_reason(value: Any, provider: str | None) -> str | None:
+def _finish_reason(value: Any, _provider: str | None = None) -> str | None:
     if not isinstance(value, str):
         return None
-    known = _FINISH_REASONS.get(provider or "")
-    if known is None:
-        known = frozenset().union(*_FINISH_REASONS.values())
-    return value if value in known else "other"
+    return _FINISH_REASON_MAP.get(value, "other")
+
+
+def _nonnegative_int(value: Any) -> int | None:
+    if type(value) is not int or value < 0:
+        return None
+    return value
 
 
 def _verified_provider_name(request: AiRequest) -> str | None:
@@ -260,26 +246,27 @@ def _set_outcome_attributes(span: Any, outcome: AiOutcome, provider: str | None 
     reason = _finish_reason(outcome.stop_reason, provider)
     if reason is not None:
         span.set_attribute("gen_ai.response.finish_reasons", [reason])
-    response_model = _safe_response_model(outcome.response_model)
-    if response_model is not None:
-        span.set_attribute("gen_ai.response.model", response_model)
-    response_id = _safe_response_id(outcome.response_id)
-    if response_id is not None:
-        span.set_attribute("gen_ai.response.id", response_id)
+    if provider != "openai_compatible":
+        response_model = _safe_response_model(outcome.response_model)
+        if response_model is not None:
+            span.set_attribute("gen_ai.response.model", response_model)
+        response_id = _safe_response_id(outcome.response_id)
+        if response_id is not None:
+            span.set_attribute("gen_ai.response.id", response_id)
     usage = outcome.usage
     if usage is not None:
-        if usage.input_tokens >= 0:
-            span.set_attribute("gen_ai.usage.input_tokens", usage.input_tokens)
-        if usage.output_tokens >= 0:
-            span.set_attribute("gen_ai.usage.output_tokens", usage.output_tokens)
-        if usage.cache_write_input_tokens is not None and usage.cache_write_input_tokens >= 0:
-            span.set_attribute(
-                "gen_ai.usage.cache_write.input_tokens", usage.cache_write_input_tokens
-            )
-        if usage.cache_read_input_tokens is not None and usage.cache_read_input_tokens >= 0:
-            span.set_attribute(
-                "gen_ai.usage.cache_read.input_tokens", usage.cache_read_input_tokens
-            )
+        input_tokens = _nonnegative_int(usage.input_tokens)
+        if input_tokens is not None:
+            span.set_attribute("gen_ai.usage.input_tokens", input_tokens)
+        output_tokens = _nonnegative_int(usage.output_tokens)
+        if output_tokens is not None:
+            span.set_attribute("gen_ai.usage.output_tokens", output_tokens)
+        cache_write_input_tokens = _nonnegative_int(usage.cache_write_input_tokens)
+        if cache_write_input_tokens is not None:
+            span.set_attribute("gen_ai.usage.cache_write.input_tokens", cache_write_input_tokens)
+        cache_read_input_tokens = _nonnegative_int(usage.cache_read_input_tokens)
+        if cache_read_input_tokens is not None:
+            span.set_attribute("gen_ai.usage.cache_read.input_tokens", cache_read_input_tokens)
 
 
 def set_generation_result(span: Any, outcome: AiOutcome, *, provider: str | None = None) -> None:

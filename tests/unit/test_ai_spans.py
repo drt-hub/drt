@@ -96,7 +96,7 @@ def test_generation_span_is_child_and_contains_only_allowlisted_metadata(
         "gen_ai.output.type": "json",
         "gen_ai.request.max_tokens": 1024,
         "drt.ai.outcome": "success",
-        "gen_ai.response.finish_reasons": ["end_turn"],
+        "gen_ai.response.finish_reasons": ["stop"],
         "gen_ai.response.model": "claude-sonnet-test",
         "gen_ai.response.id": "msg_123",
         "gen_ai.usage.input_tokens": 12,
@@ -168,6 +168,66 @@ def test_response_metadata_uses_the_provider_specific_safe_shapes() -> None:
     assert span.attributes["gen_ai.response.id"] == "resp:abc_123-xyz"
     assert span.attributes["gen_ai.response.finish_reasons"] == ["stop"]
     assert ai_spans._finish_reason("stop", "unrecognised-provider") == "stop"
+
+
+def test_openai_compatible_response_strings_are_never_recorded() -> None:
+    span = _RecordingSpan()
+    ai_spans.set_generation_result(
+        span,
+        AiOutcome(
+            "invalid_output",
+            output={"result": "output-canary"},
+            usage=AiUsage(
+                input_tokens=12,
+                output_tokens=4,
+                cache_write_input_tokens=2,
+                cache_read_input_tokens=3,
+            ),
+            stop_reason="stop-canary",
+            error_category="error-canary",
+            response_model="model-canary",
+            response_id="id-canary",
+        ),
+        provider="openai_compatible",
+    )
+
+    assert span.attributes == {
+        "drt.ai.outcome": "invalid_output",
+        "error.type": "fatal",
+        "gen_ai.response.finish_reasons": ["other"],
+        "gen_ai.usage.input_tokens": 12,
+        "gen_ai.usage.output_tokens": 4,
+        "gen_ai.usage.cache_write.input_tokens": 2,
+        "gen_ai.usage.cache_read.input_tokens": 3,
+    }
+    assert all(
+        canary not in repr(span.attributes)
+        for canary in (
+            "output-canary",
+            "stop-canary",
+            "error-canary",
+            "model-canary",
+            "id-canary",
+        )
+    )
+
+
+@pytest.mark.parametrize("provider", ("anthropic", "openai", "openai_compatible", "gemini"))
+@pytest.mark.parametrize(
+    ("raw_reason", "expected"),
+    (
+        ("end_turn", "stop"),
+        ("MAX_TOKENS", "length"),
+        ("tool_calls", "tool_call"),
+        ("SAFETY", "content_filter"),
+        ("refusal", "refusal"),
+        ("provider-canary", "other"),
+    ),
+)
+def test_finish_reasons_are_mapped_to_a_fixed_enum(
+    provider: str, raw_reason: str, expected: str
+) -> None:
+    assert ai_spans._finish_reason(raw_reason, provider) == expected
 
 
 def test_openai_compatible_does_not_claim_openai_provider_identity() -> None:
@@ -344,6 +404,10 @@ def test_ai_span_mapping_and_bounded_error_categories(monkeypatch: pytest.Monkey
     assert ai_spans._error_type(AiOutcome("retryable", error_category="rate_limit")) == "rate_limit"
     assert ai_spans._error_type(AiOutcome("refusal")) == "refusal"
     assert ai_spans._error_type(AiOutcome("invalid_output", error_category="unknown")) == "fatal"
+    assert ai_spans._nonnegative_int(0) == 0
+    assert ai_spans._nonnegative_int(-1) is None
+    assert ai_spans._nonnegative_int(True) is None
+    assert ai_spans._nonnegative_int(1.0) is None
 
     ordinary = RuntimeError("ordinary")
     assert ai_spans.sanitized_exception(ordinary) is ordinary
