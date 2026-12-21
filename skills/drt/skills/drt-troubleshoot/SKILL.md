@@ -99,6 +99,7 @@ drt list                         # confirm your sync is actually discovered
 ```bash
 drt run --select <name> --dry-run            # config parses, rows extract, nothing is written
 drt run --select <name> --dry-run --diff     # record-level preview for queryable destinations (v0.7.1+)
+drt run --select <name> --dry-run --diff --diff-fields id,score # display-only field filter; keys stay visible
 ```
 
 This is the single most useful step for "the sync runs but the data looks
