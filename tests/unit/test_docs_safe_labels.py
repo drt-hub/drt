@@ -36,6 +36,7 @@ from drt.config.models import (
     BigQueryDestinationConfig,
     ClickHouseDestinationConfig,
     DatabricksDestinationConfig,
+    DeltaLakeDestinationConfig,
     DiscordDestinationConfig,
     DuckDBDestinationConfig,
     EmailSmtpDestinationConfig,
@@ -44,6 +45,7 @@ from drt.config.models import (
     GoogleAdsDestinationConfig,
     GoogleSheetsDestinationConfig,
     HubSpotDestinationConfig,
+    IcebergDestinationConfig,
     IntercomDestinationConfig,
     JiraDestinationConfig,
     KafkaDestinationConfig,
@@ -95,6 +97,13 @@ SAMPLES: dict[str, object] = {
         schema="silver",
         table="users",
     ),
+    "deltalake": DeltaLakeDestinationConfig(
+        type="deltalake",
+        location=f"s3://{S}/delta/users",
+        table="users",
+        storage_options={"AWS_ACCESS_KEY_ID": S},
+        mode="insert",
+    ),
     "discord": DiscordDestinationConfig(
         type="discord", webhook_url=f"https://{S}.discord.com/api/webhooks/1"
     ),
@@ -121,6 +130,15 @@ SAMPLES: dict[str, object] = {
         type="google_sheets", spreadsheet_id="sheet1", sheet="Leads"
     ),
     "hubspot": HubSpotDestinationConfig(type="hubspot"),
+    "iceberg": IcebergDestinationConfig(
+        type="iceberg",
+        table="activation.users",
+        catalog_uri=f"https://{S}.catalog.example/v1",
+        warehouse=f"s3://{S}-warehouse/activation",
+        catalog_name=S,
+        properties={"warehouse": f"s3://{S}-properties"},
+        mode="insert",
+    ),
     "intercom": IntercomDestinationConfig(
         type="intercom",
         auth={"type": "bearer", "token_env": "T"},
@@ -225,6 +243,7 @@ EXPECTED_SAFE: dict[str, str] = {
     "bigquery": "bigquery (proj.mart.users)",
     "clickhouse": "clickhouse (events)",
     "databricks": "databricks (cat.silver.users)",
+    "deltalake": "deltalake",  # location and storage options dropped
     "discord": "discord (webhook)",
     "elasticsearch": "elasticsearch (events)",  # url dropped by describe() already
     "email_smtp": "email_smtp",  # host dropped
@@ -234,6 +253,7 @@ EXPECTED_SAFE: dict[str, str] = {
     "google_ads": "google_ads",  # customer id dropped
     "google_sheets": "google_sheets (Leads)",
     "hubspot": "hubspot (contacts)",
+    "iceberg": "iceberg",  # catalog URI and warehouse location dropped
     "intercom": "intercom (contacts)",
     "jira": "jira (OPS)",
     "klaviyo": "klaviyo (profiles)",
