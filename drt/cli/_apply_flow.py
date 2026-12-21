@@ -28,9 +28,12 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from drt import __version__
+
+if TYPE_CHECKING:
+    from drt.mcp._context import DescriptorSafeManifestPath
 
 _DURATION = re.compile(r"^(\d+)([smhd])$")
 _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
@@ -424,7 +427,7 @@ def apply_plan(
     cursor_value: str | None = None,
     cli_vars: dict[str, Any] | None = None,
     profile_name: str | None = None,
-    manifest_path: Path | None = None,
+    manifest_path: Path | DescriptorSafeManifestPath | None = None,
     json_output: bool = False,
     notify: Callable[[str], None] | None = None,
     expect_plan_id: str | None = None,

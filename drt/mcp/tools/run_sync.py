@@ -45,6 +45,7 @@ def run_sync(
     from drt.engine.observer import CompositeObserver, DlqObserver, StatePersistingObserver
     from drt.engine.sync import ensure_sync_hooks_allowed
     from drt.engine.sync import run_sync as engine_run_sync
+    from drt.mcp._context import ManifestPathError, resolve_manifest_path_for_context
     from drt.state.factory import build_state_bundle
 
     approver = (approved_by or "").strip()
@@ -86,9 +87,15 @@ def run_sync(
         # precedence `drt run --vars` resolves, minus the string-parsing step
         # (an MCP caller passes an already-structured dict, not `'k: v, k2: v2'`).
         resolved_vars = resolve_project_vars(ctx.project_dir, cli_vars=vars)
-        sync = ctx.find_sync(sync_name, vars=resolved_vars, manifest_path=manifest_path)
+        safe_manifest_path = resolve_manifest_path_for_context(ctx, manifest_path)
+        try:
+            sync = ctx.find_sync(sync_name, vars=resolved_vars, manifest_path=safe_manifest_path)
+        finally:
+            safe_manifest_path.close()
     except ValidationError as exc:
         return {"error": format_validation_error(exc)}
+    except ManifestPathError as exc:
+        return {"error": str(exc), "code": "invalid_manifest_path"}
     if sync is None:
         return {"error": f"No sync named '{sync_name}' found."}
     from drt.ai import ensure_ai_execution_allowed
