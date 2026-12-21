@@ -184,6 +184,7 @@ class BaseSqlDestination:
         managed-table config fields yet, so they return unchanged records and
         never reach a dialect DDL hook.
         """
+        self._managed_validate_source_column_names(records)
         configured_fields: set[str] = set(getattr(config, "model_fields_set", set()))
         managed_keys_present = bool({"manage_table", "on_schema_change"} & set(configured_fields))
         if not records or not hasattr(config, "manage_table") or not managed_keys_present:
@@ -259,7 +260,11 @@ class BaseSqlDestination:
                     for column in new_columns:
                         ddl.append(
                             self._managed_build_add_column(
-                                cfg, column, sync_options._source_column_types.get(column)
+                                cfg,
+                                column,
+                                self._managed_source_type(
+                                    column, sync_options._source_column_types
+                                ),
                             )
                         )
                 self._managed_known_columns.update(normalized_batch)
@@ -378,7 +383,7 @@ class BaseSqlDestination:
                     statement = self._managed_build_add_column(
                         cfg,
                         column,
-                        sync_options._source_column_types.get(column),
+                        self._managed_source_type(column, sync_options._source_column_types),
                     )
                     if dry_run:
                         ddl.append(statement)
@@ -486,7 +491,7 @@ class BaseSqlDestination:
                 name
                 for record in records
                 for normalized, name in required_columns.items()
-                if normalized not in {self._managed_normalize_identifier(key) for key in record}
+                if self._managed_record_column(record, normalized) is None
             }
         )
         if missing:
@@ -517,7 +522,7 @@ class BaseSqlDestination:
         incompatible: list[str] = []
         for normalized, source_name in source_by_name.items():
             destination = destination_by_name.get(normalized)
-            source_type = source_types.get(source_name)
+            source_type = self._managed_source_type(source_name, source_types)
             if (
                 destination is not None
                 and source_type is not None
@@ -539,6 +544,45 @@ class BaseSqlDestination:
     def _managed_normalize_identifier(identifier: str) -> str:
         """Postgres quoted identifiers are case-sensitive; dialects may override."""
         return identifier
+
+    def _managed_source_type(self, column: str, source_types: dict[str, str]) -> str | None:
+        """Resolve source metadata using the destination's identifier rules."""
+        normalized = self._managed_normalize_identifier(column)
+        for source_name, source_type in source_types.items():
+            if self._managed_normalize_identifier(source_name) == normalized:
+                return source_type
+        return None
+
+    def _managed_record_column(self, record: dict[str, Any], column: str) -> str | None:
+        """Return the record key matching ``column`` under the dialect's rules."""
+        normalized = self._managed_normalize_identifier(column)
+        for record_column in record:
+            if self._managed_normalize_identifier(record_column) == normalized:
+                return record_column
+        return None
+
+    def _managed_record_value(self, record: dict[str, Any], column: str) -> Any:
+        """Read a record value through the destination's column-name rules."""
+        record_column = self._managed_record_column(record, column)
+        return record[column] if record_column is None else record[record_column]
+
+    def _managed_validate_source_column_names(self, records: list[dict[str, Any]]) -> None:
+        """Reject source columns that collapse under the destination's name rules."""
+        seen: dict[str, str] = {}
+        collisions: set[str] = set()
+        for column in _union_columns(records):
+            normalized = self._managed_normalize_identifier(column)
+            previous = seen.get(normalized)
+            if previous is not None and previous != column:
+                collisions.update((previous, column))
+            else:
+                seen[normalized] = column
+        if collisions:
+            names = sorted(collisions)
+            raise ValueError(
+                f"Source column names {names} collide under the destination's "
+                "identifier rules. Rename them before loading."
+            )
 
     @staticmethod
     def _managed_types_compatible(source_type: str, destination_type: str) -> bool:
@@ -1088,7 +1132,9 @@ class BaseSqlDestination:
             and sync_options.mirror.scope
         ):
             missing = [
-                c for c in sync_options.mirror.scope if not all(c in record for record in records)
+                c
+                for c in sync_options.mirror.scope
+                if not all(self._managed_record_column(record, c) is not None for record in records)
             ]
             if missing:
                 raise ValueError(
@@ -1151,7 +1197,11 @@ class BaseSqlDestination:
             effective_mode = "merge" if sync_options.mode == "mirror" else dialect_mode
             if effective_mode != "merge":
                 return
-        missing = [c for c in upsert_key if not all(c in record for record in records)]
+        missing = [
+            c
+            for c in upsert_key
+            if not all(self._managed_record_column(record, c) is not None for record in records)
+        ]
         if missing:
             raise ValueError(
                 f"upsert_key columns missing from the model output: {missing} "

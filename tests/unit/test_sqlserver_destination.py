@@ -222,6 +222,107 @@ def test_sqlserver_managed_ignore_rejects_incompatible_shared_types(
 
 
 @patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_managed_case_variant_shared_type_is_checked(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.return_value = [
+        ("id", "int", False, False, 0, 0, 0),
+        ("amount", "int", True, False, 0, 0, 0),
+    ]
+    mock_connect.return_value = conn
+
+    with pytest.raises(ValueError, match=r"incompatible.*Amount \(string -> int\)"):
+        SQLServerDestination().prepare_table(
+            [{"id": 1, "Amount": "not an integer"}],
+            _config(manage_table=False, on_schema_change="ignore"),
+            _managed_options({"id": "integer", "amount": "string"}),
+            dry_run=False,
+        )
+
+    assert all("ALTER TABLE" not in str(call.args[0]) for call in cur.execute.call_args_list)
+    conn.commit.assert_not_called()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_managed_case_variant_is_not_appended(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    cur.fetchall.return_value = [
+        ("id", "int", False, False, 0, 0, 0),
+        ("amount", "int", True, False, 0, 0, 0),
+    ]
+    mock_connect.return_value = conn
+
+    preparation = SQLServerDestination().prepare_table(
+        [{"id": 1, "Amount": 12}],
+        _config(manage_table=False, on_schema_change="append_new_columns"),
+        _managed_options({"id": "integer", "amount": "integer"}),
+        dry_run=False,
+    )
+
+    assert preparation.records == [{"id": 1, "Amount": 12}]
+    assert preparation.ddl == []
+    assert all("ALTER TABLE" not in str(call.args[0]) for call in cur.execute.call_args_list)
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_managed_dry_run_append_resolves_case_variant_source_type(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.return_value = []
+    mock_connect.return_value = conn
+    destination = SQLServerDestination()
+    config = _config(manage_table=True, on_schema_change="append_new_columns")
+
+    destination.prepare_table(
+        [{"id": 1}],
+        config,
+        _managed_options({"id": "integer"}),
+        dry_run=True,
+    )
+    preparation = destination.prepare_table(
+        [{"id": 1, "Amount": 12.5}],
+        config,
+        _managed_options({"id": "integer", "amount": "number"}),
+        dry_run=True,
+    )
+
+    assert preparation.ddl == ["ALTER TABLE [dbo].[users] ADD [Amount] DECIMAL(38, 18) NULL"]
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_case_variant_source_columns_fail_before_connect(
+    mock_connect: MagicMock,
+) -> None:
+    with pytest.raises(ValueError, match="collide"):
+        SQLServerDestination().load(
+            [{"Amount": 1, "amount": 2}],
+            _config(),
+            SyncOptions(),
+        )
+
+    mock_connect.assert_not_called()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_case_variant_upsert_key_is_present_and_writable(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    mock_connect.return_value = conn
+
+    result = SQLServerDestination().load(
+        [{"ID": 1, "name": "Ada"}],
+        _config(mode="merge", upsert_key=["id"]),
+        SyncOptions(),
+    )
+
+    assert result.success == 1
+    assert cur.execute.call_args.args[1] == ("Ada", 1)
+
+
+@patch.object(SQLServerDestination, "_connect")
 def test_sqlserver_managed_filter_rejects_supplied_generated_columns(
     mock_connect: MagicMock,
 ) -> None:

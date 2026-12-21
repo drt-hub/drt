@@ -145,6 +145,7 @@ class SQLServerDestination(BaseSqlDestination):
         sync_options: SyncOptions,
     ) -> SyncResult:
         assert isinstance(config, SQLServerDestinationConfig)
+        self._managed_validate_source_column_names(records)
         mode = str(sync_options.mode)
         if mode == "mirror":
             raise ValueError(_MIRROR_UNSUPPORTED_REASON)
@@ -159,7 +160,10 @@ class SQLServerDestination(BaseSqlDestination):
             assert config.upsert_key
             seen: set[tuple[Any, ...]] = set()
             for index, record in enumerate(records):
-                key = tuple(record.get(column) for column in config.upsert_key)
+                key = tuple(
+                    record.get(self._managed_record_column(record, column) or column)
+                    for column in config.upsert_key
+                )
                 if any(value is None for value in key):
                     raise ValueError(
                         f"SQL Server upsert_key values must be non-NULL (record {index})."
@@ -231,7 +235,10 @@ class SQLServerDestination(BaseSqlDestination):
 
         seen: set[tuple[Any, ...]] = set()
         for index, record in enumerate(records):
-            key = tuple(normalize(record[column], column) for column in config.upsert_key)
+            key = tuple(
+                normalize(self._managed_record_value(record, column), column)
+                for column in config.upsert_key
+            )
             if key in seen:
                 raise ValueError(
                     "SQL Server upsert_key values must be unique within a batch "
@@ -673,7 +680,11 @@ class SQLServerDestination(BaseSqlDestination):
         if config.mode == "merge" or sync_options.mode == "mirror":
             assert config.upsert_key
             missing = [
-                key for key in config.upsert_key if not all(key in record for record in records)
+                key
+                for key in config.upsert_key
+                if not all(
+                    self._managed_record_column(record, key) is not None for record in records
+                )
             ]
             if missing:
                 raise ValueError(f"upsert_key columns missing from the model output: {missing}")
@@ -711,7 +722,14 @@ class SQLServerDestination(BaseSqlDestination):
                 )
             else:
                 assert config.upsert_key
-                missing = [key for key in config.upsert_key if key not in run_columns]
+                run_column_names = {
+                    self._managed_normalize_identifier(column) for column in run_columns
+                }
+                missing = [
+                    key
+                    for key in config.upsert_key
+                    if self._managed_normalize_identifier(key) not in run_column_names
+                ]
                 if missing:
                     raise ValueError(f"upsert_key columns missing from the model output: {missing}")
                 completed = self._write_merge_rows(
@@ -760,11 +778,15 @@ class SQLServerDestination(BaseSqlDestination):
     ) -> None:
         assert config.upsert_key
         key_values = tuple(
-            _serialize_config_value(record[column], column, config, schema)
+            _serialize_config_value(
+                self._managed_record_value(record, column), column, config, schema
+            )
             for column in config.upsert_key
         )
         update_values = tuple(
-            _serialize_config_value(record[column], column, config, schema)
+            _serialize_config_value(
+                self._managed_record_value(record, column), column, config, schema
+            )
             for column in update_columns
         )
         cur.execute(update_sql, update_values + key_values)
@@ -774,7 +796,9 @@ class SQLServerDestination(BaseSqlDestination):
             cur.execute(
                 insert_sql,
                 tuple(
-                    _serialize_config_value(record[column], column, config, schema)
+                    _serialize_config_value(
+                        self._managed_record_value(record, column), column, config, schema
+                    )
                     for column in columns
                 ),
             )
@@ -796,7 +820,9 @@ class SQLServerDestination(BaseSqlDestination):
             statement = self._build_insert_sql(self._table_name(config), columns)
             try:
                 values = tuple(
-                    _serialize_config_value(record[column], column, config, schema)
+                    _serialize_config_value(
+                        self._managed_record_value(record, column), column, config, schema
+                    )
                     for column in columns
                 )
                 cur.execute(statement, values)
@@ -827,7 +853,12 @@ class SQLServerDestination(BaseSqlDestination):
         committed = 0
         for index, record in enumerate(records):
             columns = list(record)
-            update_columns = [column for column in columns if column not in config.upsert_key]
+            key_names = {self._managed_normalize_identifier(column) for column in config.upsert_key}
+            update_columns = [
+                column
+                for column in columns
+                if self._managed_normalize_identifier(column) not in key_names
+            ]
             update_sql = self._build_update_sql(
                 self._table_name(config), update_columns, config.upsert_key
             )
@@ -874,7 +905,9 @@ class SQLServerDestination(BaseSqlDestination):
                 statement = self._build_insert_sql(self._table_name(config), run_columns)
                 for record in run_records:
                     values = tuple(
-                        _serialize_config_value(record[column], column, config, schema)
+                        _serialize_config_value(
+                            self._managed_record_value(record, column), column, config, schema
+                        )
                         for column in run_columns
                     )
                     cur.execute(statement, values)
@@ -907,8 +940,13 @@ class SQLServerDestination(BaseSqlDestination):
         row_errors_before = len(result.row_errors)
         try:
             for run_columns, run_records in self._contiguous_signature_runs(records):
+                key_names = {
+                    self._managed_normalize_identifier(column) for column in config.upsert_key
+                }
                 update_columns = [
-                    column for column in run_columns if column not in config.upsert_key
+                    column
+                    for column in run_columns
+                    if self._managed_normalize_identifier(column) not in key_names
                 ]
                 update_sql = self._build_update_sql(
                     self._table_name(config), update_columns, config.upsert_key
@@ -955,7 +993,9 @@ class SQLServerDestination(BaseSqlDestination):
         for index, record in enumerate(records):
             try:
                 values = tuple(
-                    _serialize_config_value(record[column], column, config, schema)
+                    _serialize_config_value(
+                        self._managed_record_value(record, column), column, config, schema
+                    )
                     for column in value_columns
                 )
                 cur.execute(statement, values)
@@ -982,7 +1022,12 @@ class SQLServerDestination(BaseSqlDestination):
         batch_records: list[dict[str, Any]],
     ) -> bool:
         assert config.upsert_key
-        update_columns = [column for column in columns if column not in config.upsert_key]
+        key_names = {self._managed_normalize_identifier(column) for column in config.upsert_key}
+        update_columns = [
+            column
+            for column in columns
+            if self._managed_normalize_identifier(column) not in key_names
+        ]
         update_sql = self._build_update_sql(
             self._table_name(config), update_columns, config.upsert_key
         )
@@ -1284,7 +1329,7 @@ class SQLServerDestination(BaseSqlDestination):
         definitions: list[str] = []
         for column in columns:
             data_type = self._managed_sqlserver_type(
-                source_types.get(column), key=column.casefold() in key_names
+                self._managed_source_type(column, source_types), key=column.casefold() in key_names
             )
             nullability = " NOT NULL" if column.casefold() in key_names else " NULL"
             definitions.append(f"{bracket_quote_ident_part(column)} {data_type}{nullability}")

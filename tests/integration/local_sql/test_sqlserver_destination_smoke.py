@@ -248,6 +248,50 @@ def test_sqlserver_managed_ignore_rejects_incompatible_shared_type(sqlserver: An
     assert _rows(sqlserver, f"SELECT COUNT(*) FROM {bracket_quote_ident(table)}") == [(0,)]
 
 
+def test_sqlserver_managed_case_variant_shared_column_matching(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_managed_case_variant"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        "CREATE TABLE [dbo].[drt_sqlserver_managed_case_variant] ("
+        "[id] INT NOT NULL PRIMARY KEY, [amount] INT NULL)",
+    )
+
+    options = SyncOptions()
+    options._source_column_types = {"id": "integer", "amount": "integer"}
+    result = SQLServerDestination().load(
+        [{"id": 1, "Amount": 12}],
+        _config(sqlserver, table, on_schema_change="append_new_columns"),
+        options,
+    )
+
+    assert result.success == 1
+    assert _rows(sqlserver, f"SELECT [id], [amount] FROM {bracket_quote_ident(table)}") == [(1, 12)]
+    assert _rows(
+        sqlserver,
+        "SELECT COUNT(*) FROM INFORMATION_SCHEMA.COLUMNS "
+        "WHERE TABLE_SCHEMA = 'dbo' AND TABLE_NAME = 'drt_sqlserver_managed_case_variant'",
+    ) == [(2,)]
+
+    incompatible = SyncOptions()
+    incompatible._source_column_types = {"id": "integer", "amount": "string"}
+    with pytest.raises(ValueError, match=r"incompatible.*Amount.*string -> int"):
+        SQLServerDestination().load(
+            [{"id": 2, "Amount": "not an integer"}],
+            _config(sqlserver, table, on_schema_change="append_new_columns"),
+            incompatible,
+        )
+
+    with pytest.raises(ValueError, match="collide"):
+        SQLServerDestination().load(
+            [{"id": 3, "Amount": 1, "amount": 2}],
+            _config(sqlserver, table, on_schema_change="append_new_columns"),
+            options,
+        )
+
+    assert _rows(sqlserver, f"SELECT COUNT(*) FROM {bracket_quote_ident(table)}") == [(1,)]
+
+
 def test_sqlserver_managed_table_hostile_identifier_and_case_insensitive_columns(
     sqlserver: Any,
 ) -> None:
