@@ -48,12 +48,14 @@ _None._
 |---|---|
 | `amplitude` | Events and user/people profiles are written through an API that drt cannot read back by key, so there is no plan. |
 | `azure_blob` | Writes whole files or objects; there are no keyed target rows to diff. |
+| `deltalake` | The PR 1 Delta Lake destination seam is fail-closed; its writer and target read-back are not implemented yet. |
 | `discord` | Event/message sink: there is no stored target state to diff. |
 | `email_smtp` | Event/message sink: there is no stored target state to diff. |
 | `file` | Writes whole files or objects; there are no keyed target rows to diff. |
 | `gcs` | Writes whole files or objects; there are no keyed target rows to diff. |
 | `github_actions` | Triggers a workflow run; Event/message sink: there is no stored target state to diff. |
 | `google_ads` | Conversion upload: Event/message sink: there is no stored target state to diff. |
+| `iceberg` | The PR 1 Iceberg destination seam is fail-closed; its writer and target read-back are not implemented yet. |
 | `kafka` | Topic: Event/message sink: there is no stored target state to diff. |
 | `klaviyo` | Events and user/people profiles are written through an API that drt cannot read back by key, so there is no plan. |
 | `meta_conversions` | Event/message sink: there is no stored target state to diff. |

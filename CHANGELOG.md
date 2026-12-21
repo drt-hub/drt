@@ -70,7 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **Proposed [ADR 0031](docs/adr/0031-delta-iceberg-athena-writers.md) for Delta Lake / Iceberg destinations and Athena** ([#1403](https://github.com/drt-hub/drt/issues/1403)): documents direct `deltalake` and PyIceberg writer feasibility, local filesystem and SQLite-catalog evidence tiers, commit ambiguity and ADR 0023 retry safety, mode and plan/diff boundaries, and an optional Iceberg-only Athena path with explicit per-query cost and AWS-account requirements. No runtime connector or configuration is added by this ADR.
+- **ADR 0031 PR 1 — Delta Lake / Iceberg core seam and config** ([#1403](https://github.com/drt-hub/drt/issues/1403)): adds strict, explicit `insert`/`merge` destination config, shared real-PyArrow batch conversion with whole-batch column union and lossless type checks, deterministic batch markers, lazy optional-install errors, and registry entries. Writers remain fail-closed with `writer not implemented yet`; no table or plan/read-back capability is claimed. `replace`, `mirror`, managed tables, match policies, `fill_empty`, hooks, and Athena remain unsupported until later PRs.
 - **Static AI context blocks** (ADR 0028, fourth amendment PR 3): `sync.ai.context`
   accepts an ordered list of uniquely named literal `text` or project-relative
   `file` blocks. Blocks are framed as provider system content for every AI

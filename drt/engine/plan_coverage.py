@@ -89,6 +89,16 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
         "destination modes (`insert` and `merge`) and sync modes (`full`, "
         "`incremental`, and `upsert`); `replace` and `mirror` are not implemented yet.",
     ),
+    "deltalake": PlanCoverage(
+        "unavailable",
+        "The PR 1 Delta Lake destination seam is fail-closed; its writer and target read-back "
+        "are not implemented yet.",
+    ),
+    "iceberg": PlanCoverage(
+        "unavailable",
+        "The PR 1 Iceberg destination seam is fail-closed; its writer and target read-back "
+        "are not implemented yet.",
+    ),
     "clickhouse": PlanCoverage(
         "available",
         "Managed-table CREATE/ALTER statements are previewed for append/upsert-family syncs; "
