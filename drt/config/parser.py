@@ -19,6 +19,7 @@ from drt.config.vars import expand_vars, has_var_template, render_vars, resolve_
 
 if TYPE_CHECKING:
     from drt.integrations.dbt import ManifestCache
+    from drt.mcp._context import DescriptorSafeManifestPath
 
 _ENV_VAR_PATTERN = re.compile(r"\$\{([^}]+)\}")
 
@@ -251,7 +252,9 @@ def _expand_sync_env_vars(data: Any) -> Any:
     return expanded
 
 
-def _manifest_path(project_dir: Path, manifest_path: Path | None) -> Path:
+def _manifest_path(
+    project_dir: Path, manifest_path: Path | DescriptorSafeManifestPath | None
+) -> Path | DescriptorSafeManifestPath:
     if manifest_path is None:
         return project_dir / "target" / "manifest.json"
     return manifest_path if manifest_path.is_absolute() else project_dir / manifest_path
@@ -324,7 +327,7 @@ def _dbt_disagreement(
 def _resolve_dbt_contract(
     sync: SyncConfig,
     project_dir: Path,
-    manifest_path: Path | None,
+    manifest_path: Path | DescriptorSafeManifestPath | None,
     manifest_cache: ManifestCache,
 ) -> tuple[SyncConfig, str | None]:
     """Resolve ``contract.source: dbt`` once into ordinary ``columns``."""
@@ -598,7 +601,7 @@ def project_vars(
 def load_syncs(
     project_dir: Path = Path("."),
     vars: dict[str, Any] | None = None,
-    manifest_path: Path | None = None,
+    manifest_path: Path | DescriptorSafeManifestPath | None = None,
 ) -> list[SyncConfig]:
     """Load and validate all sync YAML files from syncs/.
 
@@ -647,7 +650,7 @@ def load_syncs(
 def load_syncs_safe(
     project_dir: Path = Path("."),
     vars: dict[str, Any] | None = None,
-    manifest_path: Path | None = None,
+    manifest_path: Path | DescriptorSafeManifestPath | None = None,
 ) -> SyncLoadResult:
     """Load sync YAML files, collecting errors instead of raising.
 

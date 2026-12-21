@@ -13,7 +13,7 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from pydantic import ValidationError
 
@@ -34,6 +34,9 @@ from drt.engine.plan import (
     hash_value,
     unsupported_reason,
 )
+
+if TYPE_CHECKING:
+    from drt.mcp._context import DescriptorSafeManifestPath
 
 
 class PlanCliError(Exception):
@@ -163,7 +166,7 @@ def compute_plan(
     cursor_value: str | None = None,
     cli_vars: dict[str, Any] | None = None,
     profile_name: str | None = None,
-    manifest_path: Path | None = None,
+    manifest_path: Path | DescriptorSafeManifestPath | None = None,
     project_dir: Path = Path("."),
     preflight: Callable[[Any, Any, SyncConfig], None] | None = None,
     include_values: bool = False,
@@ -333,7 +336,7 @@ def compute_plan_from_records(
     redact_keys: bool = False,
     cli_vars: dict[str, Any] | None = None,
     profile_name: str | None = None,
-    manifest_path: Path | None = None,
+    manifest_path: Path | DescriptorSafeManifestPath | None = None,
     project_dir: Path = Path("."),
     preflight: Callable[[Any, Any, SyncConfig], None] | None = None,
 ) -> PlanContext:

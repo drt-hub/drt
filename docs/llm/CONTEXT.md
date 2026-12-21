@@ -223,12 +223,12 @@ drt mcp run   # starts stdio MCP server
 | `drt_plan(sync_name, redact_keys=False, max_entries=100)` | Read-only change set (keys, actions, counts, tripped guards) + `plan_id`; never row values |
 | `drt_apply(plan_id, approved_by, ...)` | Applies a plan fetched with `drt_plan` only if recomputing it matches; `approved_by` is mandatory; call only after a human approved |
 | `drt_get_history(sync_name=None, limit=20)` | Returns past execution entries |
-| `drt_validate()` | Validates all sync YAMLs; returns valid list and errors dict |
+| `drt_validate()` | Validates all sync YAMLs; returns valid list and errors dict. `manifest_path`, when supplied, must resolve to a file inside the MCP project. |
 | `drt_get_schema(schema_type="sync")` | Returns JSON Schema for "sync" or "project" config |
 | `drt_list_connectors()` | Lists all available sources and destinations |
 | `drt_dlq(sync_name=None)` | Inspects failed records persisted for replay |
 | `drt_retry(sync_name, ...)` | Replays or clears a sync's DLQ |
-| `drt_get_manifest(...)` | Returns the machine-readable docs/lineage manifest |
+| `drt_get_manifest(...)` | Returns the machine-readable docs/lineage manifest. An absolute, parent-escaping, or symlink-escaping `manifest_path` returns a structured content-free error. |
 | `drt_list_profiles()` | Lists credential profile names and source types without secrets |
 | `drt_test_profile(name)` | Tests a source profile connection |
 | `drt_doctor()` | Returns structured environment diagnostics |
