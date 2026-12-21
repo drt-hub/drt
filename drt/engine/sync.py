@@ -872,6 +872,7 @@ def _generate_ai_with_policy(
 ) -> AiOutcome:
     """Run one non-idempotent generation with drt's commit-aware policy."""
     attempts = 0
+    cacheable = True
     backoff = max(0.0, float(retry_config.initial_backoff))
     max_attempts = max(1, int(retry_config.max_attempts))
     while True:
@@ -900,6 +901,7 @@ def _generate_ai_with_policy(
             if kind == "fatal":
                 raise
             outcome = AiOutcome(kind=kind, error_category=kind)
+        cacheable = cacheable and outcome.cacheable
         if outcome.usage is not None:
             adapter.report_usage(outcome.usage)
         outcome = AiOutcome(
@@ -911,6 +913,7 @@ def _generate_ai_with_policy(
             retry_after_seconds=outcome.retry_after_seconds,
             attempts=attempts,
             runtime_fingerprint=outcome.runtime_fingerprint,
+            cacheable=cacheable,
         )
         if outcome.kind != "retryable" or attempts >= max_attempts:
             return outcome
@@ -1133,7 +1136,7 @@ def _execute_ai_batch(
             if cache_candidates is not None:
                 identity_record = record if identity_records is None else identity_records[index]
                 identity = _ai_identity_digest(identity_record, identity_fields)
-                if identity is not None:
+                if identity is not None and outcome.cacheable:
                     cache_candidates.append(
                         (
                             enriched,

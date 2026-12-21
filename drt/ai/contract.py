@@ -89,6 +89,10 @@ class AiOutcome:
     runtime_fingerprint: dict[str, str | int | None] | None = field(
         default=None, compare=False, repr=False
     )
+    # A provider may successfully serve a response whose runtime identity was
+    # not stable for the whole call. Such output remains usable for this run,
+    # but must not be persisted as a reusable cache entry.
+    cacheable: bool = True
 
 
 @dataclass(frozen=True)

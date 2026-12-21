@@ -1255,8 +1255,8 @@ def test_claude_code_reverifies_replaced_binary_before_second_launch(
         adapter.generate(request)
 
 
-def test_claude_code_cache_uses_binary_that_served_call_after_preflight_swap(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+def test_claude_code_does_not_cache_when_binary_is_replaced_during_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
     binary, record_path = _binary(tmp_path, monkeypatch)
     sync = SyncConfig.model_validate(
@@ -1295,6 +1295,8 @@ def test_claude_code_cache_uses_binary_that_served_call_after_preflight_swap(
         allow_ai_execution=True,
     )
     assert first.success == 1
+    cache_path = tmp_path / ".drt/state/ai/claude-cache.json"
+    saved_after_first = json.loads(cache_path.read_text())
 
     served_binary = FAKE_CLAUDE.replace("#!/usr/bin/env python3", f"#!{sys.executable}")
     served_binary = served_binary.replace("__FAKE_CLAUDE_MODE__", "success") + "\n# served\n"
@@ -1303,16 +1305,14 @@ def test_claude_code_cache_uses_binary_that_served_call_after_preflight_swap(
     launch_binary = FAKE_CLAUDE.replace("#!/usr/bin/env python3", f"#!{sys.executable}")
     launch_binary = launch_binary.replace("__FAKE_CLAUDE_MODE__", "replace_after_launch")
     swapped = False
-    served_runtime: dict[str, Any] | None = None
     from drt.ai.providers.claude_code import claude_code_runtime_fingerprint
 
     def probe_then_swap(binary_name: str, extra_names: list[str]) -> dict[str, Any]:
-        nonlocal served_runtime, swapped
+        nonlocal swapped
         runtime = claude_code_runtime_fingerprint(binary_name, extra_names)
         if not swapped:
             Path(binary).write_text(launch_binary, encoding="utf-8")
             Path(binary).chmod(0o755)
-            served_runtime = claude_code_runtime_fingerprint(binary_name, extra_names)
             swapped = True
         return runtime
 
@@ -1330,10 +1330,14 @@ def test_claude_code_cache_uses_binary_that_served_call_after_preflight_swap(
     assert second.success == 1
     assert second.ai_rows_skipped_unchanged == 0
     assert record_path.with_suffix(".calls").read_text(encoding="utf-8") == "2"
-    saved = json.loads((tmp_path / ".drt/state/ai/claude-cache.json").read_text())
-    entry = next(iter(saved.values()))
-    assert served_runtime is not None
-    assert entry["fingerprint"] == _ai_fingerprint_for_runtime(sync, served_runtime)
+    assert json.loads(cache_path.read_text()) == saved_after_first
+    warnings = [record.getMessage() for record in caplog.records]
+    assert (
+        warnings.count(
+            "Claude Code executable identity changed during the call; output will not be cached."
+        )
+        == 1
+    )
 
     third = run_sync(
         sync,

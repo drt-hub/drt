@@ -74,6 +74,9 @@ logger = logging.getLogger(__name__)
 
 _CLAUDE_CODE_VERSION_CACHE: dict[tuple[str, int, int], str] = {}
 _CLAUDE_CODE_VERSION_CACHE_LOCK = threading.Lock()
+_CLAUDE_CODE_CACHE_WARNING = (
+    "Claude Code executable identity changed during the call; output will not be cached."
+)
 
 
 def _proxy_has_userinfo(value: str) -> bool:
@@ -192,6 +195,30 @@ def _runtime_fingerprint_for_resolved_binary(
         "size": stat.st_size,
         "version": _reported_version(resolved),
     }
+
+
+def _binary_identity(path: str) -> tuple[str, int, int] | None:
+    """Return the executable identity used for the cache safety check."""
+    try:
+        stat = Path(path).stat()
+    except OSError:
+        return None
+    return path, stat.st_mtime_ns, stat.st_size
+
+
+def _runtime_identity(runtime: dict[str, str | int | None]) -> tuple[str, int, int] | None:
+    path = runtime.get("path")
+    mtime_ns = runtime.get("mtime_ns")
+    size = runtime.get("size")
+    if (
+        not isinstance(path, str)
+        or not isinstance(mtime_ns, int)
+        or isinstance(mtime_ns, bool)
+        or not isinstance(size, int)
+        or isinstance(size, bool)
+    ):
+        return None
+    return path, mtime_ns, size
 
 
 def claude_code_runtime_fingerprint(
@@ -653,8 +680,36 @@ class ClaudeCodeAdapter(AiClient):
                         if not isinstance(launch_path, str):
                             return AiOutcome("retryable", error_category="launch_failure")
 
+                        fingerprint_identity = _runtime_identity(launch_runtime)
+                        warned_about_cache = False
+                        cacheable = True
+
+                        def mark_non_cacheable() -> None:
+                            nonlocal cacheable, warned_about_cache
+                            cacheable = False
+                            if not warned_about_cache:
+                                logger.warning(_CLAUDE_CODE_CACHE_WARNING)
+                                warned_about_cache = True
+
+                        pre_spawn_identity = _binary_identity(launch_path)
+
+                        def verify_after_exit() -> None:
+                            post_exit_identity = _binary_identity(launch_path)
+                            if (
+                                pre_spawn_identity is None
+                                or fingerprint_identity is None
+                                or pre_spawn_identity != fingerprint_identity
+                                or post_exit_identity != pre_spawn_identity
+                                or post_exit_identity != fingerprint_identity
+                            ):
+                                mark_non_cacheable()
+
                         def served(outcome: AiOutcome) -> AiOutcome:
-                            return replace(outcome, runtime_fingerprint=launch_runtime)
+                            return replace(
+                                outcome,
+                                runtime_fingerprint=launch_runtime,
+                                cacheable=cacheable,
+                            )
 
                         # Execute the same resolved path whose identity was
                         # captured at the final launch boundary.  The earlier
@@ -669,6 +724,12 @@ class ClaudeCodeAdapter(AiClient):
                             env=child_env,
                             start_new_session=True,
                         )
+                        if (
+                            pre_spawn_identity is None
+                            or fingerprint_identity is None
+                            or pre_spawn_identity != fingerprint_identity
+                        ):
+                            mark_non_cacheable()
                     except OSError:
                         # No child exists, so no input could have been delivered.
                         return AiOutcome("retryable", error_category="launch_failure")
@@ -680,12 +741,15 @@ class ClaudeCodeAdapter(AiClient):
                         )
                     except subprocess.TimeoutExpired:
                         _kill_process_group(process)
+                        verify_after_exit()
                         return served(AiOutcome("delivery_unknown", error_category="timeout"))
                     except (OSError, ValueError):
                         # Popen succeeded: a write/read/close failure is ambiguous
                         # even if the exception happened before communicate returned.
                         _kill_process_group(process)
+                        verify_after_exit()
                         return served(AiOutcome("delivery_unknown", error_category="io_failure"))
+                    verify_after_exit()
         except OSError as exc:
             if process is not None:
                 logger.warning("Claude Code temporary workspace cleanup failed: %s", exc)
