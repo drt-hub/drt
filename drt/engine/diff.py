@@ -10,7 +10,6 @@ back to "sample mode" — shows the first ``limit`` records that would
 be sent. Same flag, different depth.
 
 Out of scope (tracked separately):
-- ``--diff-fields`` column filter (#471)
 - API-based diff for upsert-keyed SaaS destinations (#472)
 """
 
@@ -81,6 +80,60 @@ def _values_equal(left: Any, right: Any) -> bool:
         if math.isnan(left) and math.isnan(right):
             return True
     return bool(left == right)
+
+
+def normalize_diff_fields(value: str | list[str] | None) -> list[str] | None:
+    """Normalize the positive, comma-separated ``--diff-fields`` list.
+
+    The option is intentionally an invocation-only display setting.  It does
+    not alter the row comparison, and there is no negated form: a leading
+    ``-`` or ``!`` is rejected rather than being interpreted as a second
+    selector language.
+    """
+    if value is None:
+        return None
+    raw_fields = value.split(",") if isinstance(value, str) else value
+    fields: list[str] = []
+    seen: set[str] = set()
+    for raw_field in raw_fields:
+        field_name = raw_field.strip()
+        if not field_name or field_name.startswith(("-", "!")):
+            raise ValueError(
+                "--diff-fields must be a comma-separated list of positive field names."
+            )
+        normalized = field_name.casefold()
+        if normalized not in seen:
+            seen.add(normalized)
+            fields.append(field_name)
+    if not fields:
+        raise ValueError("--diff-fields must contain at least one field name.")
+    return fields
+
+
+def _validate_diff_fields(
+    records: list[dict[str, Any]],
+    diff_fields: list[str] | None,
+    key_columns: list[str] | None,
+) -> list[str] | None:
+    """Validate display fields without putting row values into the error."""
+    if diff_fields is None:
+        return None
+    available: list[str] = []
+    seen: set[str] = set()
+    for column in [*(key_columns or []), *(column for row in records for column in row)]:
+        normalized = column.casefold()
+        if normalized not in seen:
+            seen.add(normalized)
+            available.append(column)
+    by_normalized = {column.casefold(): column for column in available}
+    unknown = [field for field in diff_fields if field.casefold() not in by_normalized]
+    if unknown:
+        available_text = ", ".join(available) if available else "(none)"
+        raise ValueError(
+            "Unknown --diff-fields field(s): "
+            f"{', '.join(unknown)}. Available columns: {available_text}."
+        )
+    return [by_normalized[field.casefold()] for field in diff_fields]
 
 
 @dataclass
@@ -167,6 +220,9 @@ class DiffResult:
     # Resolved catalog spelling for case-insensitive DuckDB keys. Plan entry
     # keys must use the same spelling as the destination read-back.
     resolved_key_columns: list[str] | None = None
+    # Positive display projection requested for this invocation. Comparison
+    # always uses the complete source/destination rows above.
+    display_fields: list[str] | None = None
 
     @staticmethod
     def changed_fields(
@@ -676,6 +732,7 @@ def _append_only_diff(
     sync_options: SyncOptions,
     upsert_key: list[str] | None,
     limit: int,
+    display_fields: list[str] | None,
 ) -> DiffResult:
     """Preview append-only writes without comparing source keys to target rows.
 
@@ -752,6 +809,7 @@ def _append_only_diff(
         delete_preview_unavailable_reason=delete_preview_unavailable_reason,
         delete_baseline=delete_baseline,
         resolved_key_columns=resolved_key_columns,
+        display_fields=display_fields,
     )
 
 
@@ -760,6 +818,7 @@ def compute_diff(
     config: DestinationConfig,
     sync_options: SyncOptions,
     limit: int = 20,
+    diff_fields: str | list[str] | None = None,
 ) -> DiffResult:
     """Compute a record-level diff for the given source records and destination.
 
@@ -769,12 +828,17 @@ def compute_diff(
         sync_options: Sync options (used to read ``mode`` for delete semantics).
         limit: Maximum number of records to include per category. Truncation
             is reported via :attr:`DiffResult.truncated`.
+        diff_fields: Optional positive display-only field list. Values are
+            compared using all columns regardless of this projection.
 
     Returns:
         :class:`DiffResult` populated with either a true diff (queryable
         destinations) or a sample of the source records (non-queryable).
     """
     upsert_key: list[str] | None = getattr(config, "upsert_key", None)
+    requested_diff_fields = normalize_diff_fields(diff_fields)
+    display_fields = _validate_diff_fields(records, requested_diff_fields, upsert_key)
+    display_key_columns = list(upsert_key) if upsert_key else None
     managed_unavailable = getattr(sync_options, "_managed_table_unavailable_reason", None)
     if managed_unavailable:
         return DiffResult(
@@ -783,6 +847,8 @@ def compute_diff(
             truncated=len(records) > limit,
             supported=False,
             fallback_reason=str(managed_unavailable),
+            display_fields=display_fields,
+            resolved_key_columns=display_key_columns,
         )
     if getattr(sync_options, "_managed_table_missing", False) and getattr(
         config, "manage_table", False
@@ -796,6 +862,8 @@ def compute_diff(
             total_destination_rows=0,
             truncated=len(records) > limit,
             supported=True,
+            display_fields=display_fields,
+            resolved_key_columns=display_key_columns,
         )
     # An append-only destination never looks up a matching target row: the
     # write creates a physical row even if the incoming key already exists.
@@ -804,7 +872,7 @@ def compute_diff(
     if _is_append_only(config, sync_options) and (
         sync_options.mode != "mirror" or upsert_key is not None
     ):
-        return _append_only_diff(records, config, sync_options, upsert_key, limit)
+        return _append_only_diff(records, config, sync_options, upsert_key, limit, display_fields)
 
     # Non-queryable → sample mode. This deliberately comes after the
     # append-only branch: BigQuery's streaming ``mode: insert`` does not
@@ -820,6 +888,8 @@ def compute_diff(
                 f"True diff not available for destination type '{config.type}' "
                 f"— showing a sample of records that would be sent."
             ),
+            display_fields=display_fields,
+            resolved_key_columns=display_key_columns,
         )
 
     # Queryable → true diff
@@ -835,6 +905,8 @@ def compute_diff(
                 f"upsert_key not configured for destination '{config.type}' "
                 f"— showing a sample of records that would be written."
             ),
+            display_fields=display_fields,
+            resolved_key_columns=display_key_columns,
         )
 
     # Identifier folding is a destination behavior, not a config-model
@@ -857,6 +929,8 @@ def compute_diff(
                 total_source_rows=len(records),
                 supported=False,
                 fallback_reason=str(error),
+                display_fields=display_fields,
+                resolved_key_columns=display_key_columns,
             )
         raise
     except Exception:
@@ -882,6 +956,8 @@ def compute_diff(
                 f"sync.write_policy_overrides names column(s) {unseen} that the source does "
                 "not produce; check the spelling"
             ),
+            display_fields=display_fields,
+            resolved_key_columns=resolved_key_columns or display_key_columns,
         )
 
     records = _normalize_key_names(records, source_key_columns, upsert_key)
@@ -973,6 +1049,8 @@ def compute_diff(
                 fallback_reason=(
                     f"could not read the DuckDB destination for the diff: {type(e).__name__}"
                 ),
+                display_fields=display_fields,
+                resolved_key_columns=resolved_key_columns or display_key_columns,
             )
         return DiffResult(
             sample=list(records[:limit]),
@@ -984,6 +1062,8 @@ def compute_diff(
             # artifact today, and a driver error routinely embeds a DSN,
             # host, or credential in its message.
             fallback_reason=f"Could not query destination ({type(e).__name__})",
+            display_fields=display_fields,
+            resolved_key_columns=resolved_key_columns or display_key_columns,
         )
 
     column_types = dict(getattr(dest_rows, "column_types", {}))
@@ -996,6 +1076,8 @@ def compute_diff(
                 total_destination_rows=len(dest_rows),
                 supported=False,
                 fallback_reason=unsupported_type,
+                display_fields=display_fields,
+                resolved_key_columns=resolved_key_columns or display_key_columns,
             )
         source_type_error = _duckdb_source_value_error(records, column_types)
         if source_type_error:
@@ -1004,6 +1086,8 @@ def compute_diff(
                 total_destination_rows=len(dest_rows),
                 supported=False,
                 fallback_reason=source_type_error,
+                display_fields=display_fields,
+                resolved_key_columns=resolved_key_columns or display_key_columns,
             )
         source_keys = {
             _duckdb_key(record, key_columns, column_types)
@@ -1161,4 +1245,5 @@ def compute_diff(
         delete_baseline=delete_baseline,
         kept_values=kept_values,
         resolved_key_columns=resolved_key_columns,
+        display_fields=display_fields,
     )
