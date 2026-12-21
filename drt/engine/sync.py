@@ -122,7 +122,11 @@ from drt.observability.ai_spans import (
     set_generation_error,
     set_generation_result,
 )
-from drt.observability.otel import safe_start_as_current_span, safe_start_span
+from drt.observability.otel import (
+    safe_start_as_current_span,
+    safe_start_span,
+    warn_observability,
+)
 from drt.sources.base import (
     HookExecutionStatement,
     HookStatementOutcome,
@@ -878,6 +882,14 @@ def _generate_ai_with_policy(
 _AI_CANCELLATION_GRACE_SECONDS = 1.0
 
 
+def _set_span_status_best_effort(span: Any, *, ok: bool, description: str = "") -> None:
+    """Set a span status without changing the sync's outcome."""
+    try:
+        span.set_status(build_status(ok=ok, description=description))
+    except Exception:
+        warn_observability("OTel span status update failed; continuing without tracing.")
+
+
 def _execute_ai_batch(
     record_batch: list[dict[str, Any]],
     config: Any,
@@ -973,7 +985,7 @@ def _execute_ai_batch(
                     set_generation_error(span, error)
                     stop_event.set()
                     raise
-                set_generation_result(span, outcome)
+                set_generation_result(span, outcome, provider=request.provider)
         except BaseException:
             stop_event.set()
             raise
@@ -1590,9 +1602,13 @@ def run_sync(
                     _attach_backfill_failure_metadata(exc, total_result)
                 _mark_post_load_replay_warning(exc, total_result, observer, sync.name)
                 run_span.record_exception(sanitized_exception(exc))
-                run_span.set_status(build_status(ok=False, description=sanitized_description(exc)))
+                _set_span_status_best_effort(
+                    run_span,
+                    ok=False,
+                    description=sanitized_description(exc),
+                )
                 raise
-            run_span.set_status(build_status(ok=True))
+            _set_span_status_best_effort(run_span, ok=True)
             return result
     finally:
         duration_s = round(time.perf_counter() - t0, 3)
@@ -2121,7 +2137,7 @@ def _run_backfill_body(
                 _set_backfill_window_span_attributes(
                     window_span, index=index, low=low, high=high, result=window_result
                 )
-                window_span.set_status(build_status(ok=True))
+                _set_span_status_best_effort(window_span, ok=True)
                 _window_event(
                     observer,
                     "window_completed",
@@ -2227,7 +2243,7 @@ def _run_backfill_body(
                 _set_backfill_window_span_attributes(
                     window_span, index=index, low=low, high=high, result=window_result
                 )
-                window_span.set_status(build_status(ok=False))
+                _set_span_status_best_effort(window_span, ok=False)
                 _window_event(observer, "window_failed", sync.name, index, low, high, exc)
                 _flush_uncheckpointed_window(observer, sync.name, total_result, original_error=exc)
                 raise
@@ -2255,7 +2271,7 @@ def _run_backfill_body(
             )
             if not window_succeeded:
                 _mark_failed_backfill_window(summary, index, low, high)
-                window_span.set_status(build_status(ok=False))
+                _set_span_status_best_effort(window_span, ok=False)
                 _window_event(observer, "window_failed", sync.name, index, low, high, None)
                 _flush_uncheckpointed_window(observer, sync.name, total_result, original_error=None)
                 break
@@ -2290,13 +2306,13 @@ def _run_backfill_body(
                 detail["status"] = "failed"
                 detail["checkpoint"] = "failed"
                 _mark_failed_backfill_window(summary, index, low, high)
-                window_span.set_status(build_status(ok=False))
+                _set_span_status_best_effort(window_span, ok=False)
                 _window_event(observer, "window_failed", sync.name, index, low, high, exc)
                 raise
             detail["checkpoint"] = "written"
             summary["final_checkpoint"] = final_checkpoint
             summary["windows_completed"] = int(summary["windows_completed"]) + 1
-            window_span.set_status(build_status(ok=True))
+            _set_span_status_best_effort(window_span, ok=True)
             _window_event(observer, "window_completed", sync.name, index, low, high, window_result)
 
     total_result.duration_seconds = round(time.perf_counter() - t0, 3)

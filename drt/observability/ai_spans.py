@@ -40,10 +40,56 @@ _DEFAULT_ENDPOINTS: dict[str, tuple[str, int]] = {
     "openai": ("api.openai.com", 443),
     "gemini": ("generativelanguage.googleapis.com", 443),
 }
+_OFFICIAL_OPENAI_BASE_URL = "https://api.openai.com/v1"
 _SAFE_IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:/-]{0,127}\Z")
+_SAFE_RESPONSE_ID = re.compile(r"[A-Za-z0-9_.:-]{1,128}\Z")
+_SAFE_RESPONSE_MODEL = re.compile(r"[A-Za-z0-9_.:/@-]{1,128}\Z")
 _OUTCOMES = frozenset(
     {"success", "refusal", "invalid_output", "retryable_exhausted", "delivery_unknown", "fatal"}
 )
+_FINISH_REASONS: dict[str, frozenset[str]] = {
+    "anthropic": frozenset(
+        {
+            "end_turn",
+            "max_tokens",
+            "stop_sequence",
+            "tool_use",
+            "pause_turn",
+            "refusal",
+            "model_context_window_exceeded",
+        }
+    ),
+    "openai": frozenset(
+        {"stop", "length", "tool_calls", "function_call", "content_filter", "refusal"}
+    ),
+    "openai_compatible": frozenset(
+        {"stop", "length", "tool_calls", "function_call", "content_filter", "refusal"}
+    ),
+    "gemini": frozenset(
+        {
+            "STOP",
+            "MAX_TOKENS",
+            "SAFETY",
+            "RECITATION",
+            "BLOCKLIST",
+            "PROHIBITED_CONTENT",
+            "SPII",
+            "MALFORMED_RESPONSE",
+            "MALFORMED_FUNCTION_CALL",
+            "IMAGE_SAFETY",
+            "IMAGE_PROHIBITED_CONTENT",
+            "IMAGE_RECITATION",
+            "IMAGE_OTHER",
+            "CONTENT_BLOCKED",
+            "ESCALATION",
+            "PUP_LIMITED_DISABLED",
+            "LANGUAGE",
+            "UNEXPECTED_TOOL_CALL",
+            "MODEL_ARMOR",
+            "OTHER",
+        }
+    ),
+}
 _ERROR_TYPES = {
     "retryable": "retryable",
     "rate_limit": "rate_limit",
@@ -70,6 +116,38 @@ def _safe_identifier(value: Any) -> str | None:
     if not isinstance(value, str) or not _SAFE_IDENTIFIER.fullmatch(value):
         return None
     return value
+
+
+def _safe_response_id(value: Any) -> str | None:
+    if not isinstance(value, str) or not _SAFE_RESPONSE_ID.fullmatch(value):
+        return None
+    return value
+
+
+def _safe_response_model(value: Any) -> str | None:
+    if not isinstance(value, str) or not _SAFE_RESPONSE_MODEL.fullmatch(value):
+        return None
+    return value
+
+
+def _finish_reason(value: Any, provider: str | None) -> str | None:
+    if not isinstance(value, str):
+        return None
+    known = _FINISH_REASONS.get(provider or "")
+    if known is None:
+        known = frozenset().union(*_FINISH_REASONS.values())
+    return value if value in known else "other"
+
+
+def _verified_provider_name(request: AiRequest) -> str | None:
+    if request.provider in {"anthropic", "gemini"}:
+        return request.provider
+    if request.provider == "openai" and request.base_url in {
+        None,
+        _OFFICIAL_OPENAI_BASE_URL,
+    }:
+        return "openai"
+    return None
 
 
 def _endpoint(request: AiRequest) -> tuple[str, int] | None:
@@ -155,9 +233,13 @@ def _error_type(outcome: AiOutcome) -> str:
 
 
 def _set_common_attributes(span: Any, request: AiRequest) -> None:
-    operation, provider = _operation(request)
+    operation, _provider = _operation(request)
     span.set_attribute("gen_ai.operation.name", operation)
-    span.set_attribute("gen_ai.provider.name", provider)
+    provider = _verified_provider_name(request)
+    if provider is not None:
+        span.set_attribute("gen_ai.provider.name", provider)
+    elif request.provider == "openai_compatible":
+        span.set_attribute("drt.ai.provider", "openai_compatible")
     model = _safe_identifier(request.model)
     if model is not None:
         span.set_attribute("gen_ai.request.model", model)
@@ -170,18 +252,18 @@ def _set_common_attributes(span: Any, request: AiRequest) -> None:
         span.set_attribute("gen_ai.request.max_tokens", request.max_output_tokens)
 
 
-def _set_outcome_attributes(span: Any, outcome: AiOutcome) -> None:
+def _set_outcome_attributes(span: Any, outcome: AiOutcome, provider: str | None = None) -> None:
     outcome_name = _outcome_name(outcome)
     span.set_attribute("drt.ai.outcome", outcome_name)
     if outcome_name != "success":
         span.set_attribute("error.type", _error_type(outcome))
-    reason = _safe_identifier(outcome.stop_reason)
+    reason = _finish_reason(outcome.stop_reason, provider)
     if reason is not None:
         span.set_attribute("gen_ai.response.finish_reasons", [reason])
-    response_model = _safe_identifier(outcome.response_model)
+    response_model = _safe_response_model(outcome.response_model)
     if response_model is not None:
         span.set_attribute("gen_ai.response.model", response_model)
-    response_id = _safe_identifier(outcome.response_id)
+    response_id = _safe_response_id(outcome.response_id)
     if response_id is not None:
         span.set_attribute("gen_ai.response.id", response_id)
     usage = outcome.usage
@@ -200,10 +282,10 @@ def _set_outcome_attributes(span: Any, outcome: AiOutcome) -> None:
             )
 
 
-def set_generation_result(span: Any, outcome: AiOutcome) -> None:
+def set_generation_result(span: Any, outcome: AiOutcome, *, provider: str | None = None) -> None:
     """Attach the bounded metadata for a returned provider outcome."""
-    _set_outcome_attributes(span, outcome)
     try:
+        _set_outcome_attributes(span, outcome, provider)
         span.set_status(build_status(ok=outcome.kind == "success"))
     except Exception:
         warn_observability("OTel AI outcome recording failed; continuing without tracing.")

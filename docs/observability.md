@@ -119,7 +119,7 @@ Realtime `sync.ai` generation calls add one child span beneath `drt.sync.run`
 for each actual provider call. The span represents the logical call, so engine
 HTTP retries do not create additional generation spans. Cache hits do not call
 the provider and do not create a span. Names are `chat <model>` for Anthropic,
-OpenAI and verified OpenAI-compatible calls, and `generate_content <model>` for
+OpenAI and OpenAI-compatible calls, and `generate_content <model>` for
 Gemini.
 
 The spans use the metadata-only allowlist from ADR 0028, targeting the
@@ -127,7 +127,10 @@ OpenTelemetry GenAI Development convention snapshot
 `development-2026-12-19`: operation/provider/model, provider host and port,
 structured output type, configured output-token limit, bounded response model,
 finish reason and response ID, provider-reported usage, bounded `error.type`,
-and `drt.ai.outcome`. The provider mappings are centralized in
+and `drt.ai.outcome`. Compatible endpoints use `drt.ai.provider:
+openai_compatible` and never claim `gen_ai.provider.name: openai`; the standard
+provider attribute is emitted only for Anthropic, Gemini, and the official
+OpenAI endpoint. The provider mappings are centralized in
 `drt.observability.ai_spans`.
 
 Prompts, static context, model output, `row.ai`, customer keys (including

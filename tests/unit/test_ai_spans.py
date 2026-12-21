@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import builtins
+from contextlib import contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -16,7 +17,7 @@ from drt.ai import AiOutcome, AiProviderError, AiRequest, AiUsage, FakeAiClient
 from drt.engine.sync import run_sync
 from tests.unit.test_ai import _ai, _Destination, _Source, _sync
 from tests.unit.test_engine import _make_profile
-from tests.unit.test_engine_tracing import _RecTracer
+from tests.unit.test_engine_tracing import _RecSpan, _RecTracer
 
 _ALLOWED = {
     "gen_ai.operation.name",
@@ -35,6 +36,7 @@ _ALLOWED = {
     "gen_ai.usage.cache_read.input_tokens",
     "error.type",
     "drt.ai.outcome",
+    "drt.ai.provider",
 }
 
 
@@ -73,7 +75,7 @@ def test_generation_span_is_child_and_contains_only_allowlisted_metadata(
                 cache_write_input_tokens=2,
                 cache_read_input_tokens=3,
             ),
-            stop_reason="stop",
+            stop_reason="end_turn",
             response_model="claude-sonnet-test",
             response_id="msg_123",
         )
@@ -94,7 +96,7 @@ def test_generation_span_is_child_and_contains_only_allowlisted_metadata(
         "gen_ai.output.type": "json",
         "gen_ai.request.max_tokens": 1024,
         "drt.ai.outcome": "success",
-        "gen_ai.response.finish_reasons": ["stop"],
+        "gen_ai.response.finish_reasons": ["end_turn"],
         "gen_ai.response.model": "claude-sonnet-test",
         "gen_ai.response.id": "msg_123",
         "gen_ai.usage.input_tokens": 12,
@@ -122,12 +124,133 @@ def test_cache_hit_emits_no_generation_span(
     assert second.generated == 0
 
 
+def test_untrusted_response_metadata_is_dropped_or_normalized() -> None:
+    span = _RecordingSpan()
+    ai_spans.set_generation_result(
+        span,
+        AiOutcome(
+            "success",
+            stop_reason="provider injected\ncontent",
+            response_model="gpt-4o\nleaked-content",
+            response_id="resp/with-untrusted-content",
+        ),
+        provider="openai",
+    )
+
+    assert "gen_ai.response.model" not in span.attributes
+    assert "gen_ai.response.id" not in span.attributes
+    assert span.attributes["gen_ai.response.finish_reasons"] == ["other"]
+
+    too_long = _RecordingSpan()
+    ai_spans.set_generation_result(
+        too_long,
+        AiOutcome("success", response_model="m" * 129, response_id="i" * 129),
+        provider="openai",
+    )
+    assert "gen_ai.response.model" not in too_long.attributes
+    assert "gen_ai.response.id" not in too_long.attributes
+
+
+def test_response_metadata_uses_the_provider_specific_safe_shapes() -> None:
+    span = _RecordingSpan()
+    ai_spans.set_generation_result(
+        span,
+        AiOutcome(
+            "success",
+            stop_reason="stop",
+            response_model="gpt-4o@vendor/v1",
+            response_id="resp:abc_123-xyz",
+        ),
+        provider="openai",
+    )
+
+    assert span.attributes["gen_ai.response.model"] == "gpt-4o@vendor/v1"
+    assert span.attributes["gen_ai.response.id"] == "resp:abc_123-xyz"
+    assert span.attributes["gen_ai.response.finish_reasons"] == ["stop"]
+    assert ai_spans._finish_reason("stop", "unrecognised-provider") == "stop"
+
+
+def test_openai_compatible_does_not_claim_openai_provider_identity() -> None:
+    span = _RecordingSpan()
+    request = AiRequest(
+        model="model/test",
+        prompt="prompt",
+        output_schema={},
+        provider="openai_compatible",
+        base_url="https://llm.example.test/v1",
+    )
+
+    ai_spans._set_common_attributes(span, request)
+
+    assert "gen_ai.provider.name" not in span.attributes
+    assert span.attributes["drt.ai.provider"] == "openai_compatible"
+
+
+def test_openai_provider_identity_requires_the_official_endpoint() -> None:
+    official = _RecordingSpan()
+    ai_spans._set_common_attributes(
+        official,
+        AiRequest("model", "prompt", {}, provider="openai"),
+    )
+    assert official.attributes["gen_ai.provider.name"] == "openai"
+
+    custom = _RecordingSpan()
+    ai_spans._set_common_attributes(
+        custom,
+        AiRequest("model", "prompt", {}, provider="openai", base_url="https://proxy.test/v1"),
+    )
+    assert "gen_ai.provider.name" not in custom.attributes
+
+
 class _RaisingTracer:
     def start_as_current_span(self, *_args: object, **_kwargs: object) -> Any:
         raise RuntimeError("exporter canary")
 
     def start_span(self, *_args: object, **_kwargs: object) -> Any:
         raise RuntimeError("exporter canary")
+
+
+class _RecordingSpan:
+    def __init__(self) -> None:
+        self.attributes: dict[str, Any] = {}
+
+    def set_attribute(self, key: str, value: Any) -> None:
+        self.attributes[key] = value
+
+    def set_status(self, _status: Any) -> None:
+        pass
+
+
+class _RaisingStatusSpan(_RecSpan):
+    def set_status(self, _status: Any, *_args: object, **_kwargs: object) -> None:
+        raise RuntimeError("status exporter canary")
+
+
+@contextmanager
+def _raw_raising_status_span(
+    tracer: _RecTracer, name: str, *_args: object, **_kwargs: object
+) -> Any:
+    span = _RaisingStatusSpan(name, tracer)
+    tracer.spans.append(span)
+    tracer._active.append(span)
+    try:
+        yield span
+    finally:
+        assert tracer._active.pop() is span
+        span.ended = True
+
+
+def test_span_status_failure_cannot_change_successful_ai_sync(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    tracer = _RecTracer()
+    monkeypatch.setattr(sync_mod, "safe_start_as_current_span", _raw_raising_status_span)
+    client = FakeAiClient(outcome=AiOutcome("success", output={"result": "safe"}))
+
+    result = _run_with_tracer(monkeypatch, tracer, tmp_path, client)
+
+    assert result.success == 1
+    assert client.generated == 1
 
 
 def test_tracer_failure_cannot_change_successful_sync(
