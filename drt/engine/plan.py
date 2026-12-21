@@ -28,6 +28,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any, cast
 
+from drt.config.ai_prompt import context_descriptors
 from drt.engine.diff import DiffResult
 from drt.engine.guards import GuardTrip, evaluate_guards
 from drt.engine.key_safety import destination_key_overlaps
@@ -249,6 +250,8 @@ def canonical_sync_dump(sync_config: Any) -> dict[str, Any]:
         prompt_file_info = getattr(ai, "_prompt_file_info", None) if ai is not None else None
         if prompt_file_info is not None and isinstance(options.get("ai"), dict):
             options["ai"]["prompt_source"] = prompt_file_info.descriptor
+        if ai is not None and getattr(ai, "context", None) and isinstance(options.get("ai"), dict):
+            options["ai"]["context"] = context_descriptors(ai)
     return dumped
 
 

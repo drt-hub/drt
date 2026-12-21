@@ -14,6 +14,7 @@ from typing import Any, Literal, NoReturn, Protocol, runtime_checkable
 
 from drt._redaction import redact_error_text
 from drt.config.ai import AiConfig
+from drt.config.ai_prompt import context_preamble
 from drt.config.models import SyncConfig
 
 AiOutcomeKind = Literal["success", "refusal", "invalid_output", "retryable", "delivery_unknown"]
@@ -147,10 +148,12 @@ class FakeAiClient:
     reported_usage: list[AiUsage] = field(default_factory=list)
 
     def render_request(self, config: AiConfig, prompt: str) -> AiRequest:
+        system_prompt = context_preamble(config)
         request = AiRequest(
             config.model,
             prompt,
             self.output_schema(config),
+            system_prompt=system_prompt,
             provider=config.provider,
         )
         self.requests.append(request)

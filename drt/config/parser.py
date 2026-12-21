@@ -13,12 +13,13 @@ import yaml
 from pydantic import ValidationError
 from pydantic_core import InitErrorDetails, PydanticCustomError
 
-from drt.config.ai_prompt import load_prompt_file
+from drt.config.ai_prompt import load_context_blocks, load_prompt_file
 from drt.config.models import ColumnConfig, DuckDBDestinationConfig, ProjectConfig, SyncConfig
 from drt.config.vars import expand_vars, has_var_template, render_vars, resolve_vars
 
 if TYPE_CHECKING:
     from drt.integrations.dbt import ManifestCache
+    from drt.mcp._context import DescriptorSafeManifestPath
 
 _ENV_VAR_PATTERN = re.compile(r"\$\{([^}]+)\}")
 
@@ -209,15 +210,24 @@ def _expand_sync_env_vars(data: Any) -> Any:
         sync_without_hooks = {key: value for key, value in sync.items() if key != "hooks"}
         ai = sync_without_hooks.get("ai")
         prompt_file: Any = None
+        context: Any = None
         has_prompt_file = isinstance(ai, dict) and "prompt_file" in ai
+        has_context = isinstance(ai, dict) and "context" in ai
         if isinstance(ai, dict) and "prompt_file" in ai:
             ai = dict(ai)
             prompt_file = ai.pop("prompt_file")
+        if isinstance(ai, dict) and "context" in ai:
+            ai = dict(ai)
+            context = ai.pop("context")
+        if has_prompt_file or has_context:
             sync_without_hooks["ai"] = ai
         expanded_sync = expand_env_vars(sync_without_hooks)
         if has_prompt_file:
             assert isinstance(expanded_sync.get("ai"), dict)
             expanded_sync["ai"]["prompt_file"] = prompt_file
+        if has_context:
+            assert isinstance(expanded_sync.get("ai"), dict)
+            expanded_sync["ai"]["context"] = context
         expanded["sync"] = {
             **expanded_sync,
             "hooks": _expand_hook_env_vars(sync["hooks"], prefix="sync.hooks"),
@@ -230,16 +240,21 @@ def _expand_sync_env_vars(data: Any) -> Any:
                 sync_value = dict(value)
                 ai = dict(sync_value["ai"])
                 prompt_file = ai.pop("prompt_file", None)
+                context = ai.pop("context", None)
                 sync_value["ai"] = expand_env_vars(ai)
                 if prompt_file is not None:
                     sync_value["ai"]["prompt_file"] = prompt_file
+                if context is not None:
+                    sync_value["ai"]["context"] = context
                 expanded[key] = sync_value
             else:
                 expanded[key] = expand_env_vars(value)
     return expanded
 
 
-def _manifest_path(project_dir: Path, manifest_path: Path | None) -> Path:
+def _manifest_path(
+    project_dir: Path, manifest_path: Path | DescriptorSafeManifestPath | None
+) -> Path | DescriptorSafeManifestPath:
     if manifest_path is None:
         return project_dir / "target" / "manifest.json"
     return manifest_path if manifest_path.is_absolute() else project_dir / manifest_path
@@ -312,7 +327,7 @@ def _dbt_disagreement(
 def _resolve_dbt_contract(
     sync: SyncConfig,
     project_dir: Path,
-    manifest_path: Path | None,
+    manifest_path: Path | DescriptorSafeManifestPath | None,
     manifest_cache: ManifestCache,
 ) -> tuple[SyncConfig, str | None]:
     """Resolve ``contract.source: dbt`` once into ordinary ``columns``."""
@@ -532,23 +547,34 @@ def expand_sync_vars(data: Any, variables: dict[str, Any]) -> Any:
             hooks = sync_value.pop("hooks")
             ai = sync_value.get("ai")
             prompt_file: Any = None
+            context: Any = None
             if isinstance(ai, dict) and "prompt_file" in ai:
                 ai = dict(ai)
                 prompt_file = ai.pop("prompt_file")
+            if isinstance(ai, dict) and "context" in ai:
+                ai = dict(ai)
+                context = ai.pop("context")
+            if prompt_file is not None or context is not None:
                 sync_value["ai"] = ai
             expanded_sync = expand_vars(sync_value, variables)
             if prompt_file is not None:
                 assert isinstance(expanded_sync.get("ai"), dict)
                 expanded_sync["ai"]["prompt_file"] = prompt_file
+            if context is not None:
+                assert isinstance(expanded_sync.get("ai"), dict)
+                expanded_sync["ai"]["context"] = context
             expanded[key] = {**expanded_sync, "hooks": hooks}
             continue
         if key == "sync" and isinstance(value, dict) and isinstance(value.get("ai"), dict):
             sync_value = dict(value)
             ai = dict(sync_value["ai"])
             prompt_file = ai.pop("prompt_file", None)
+            context = ai.pop("context", None)
             sync_value["ai"] = expand_vars(ai, variables)
             if prompt_file is not None:
                 sync_value["ai"]["prompt_file"] = prompt_file
+            if context is not None:
+                sync_value["ai"]["context"] = context
             expanded[key] = sync_value
             continue
         expanded[key] = expand_vars(value, variables)
@@ -575,7 +601,7 @@ def project_vars(
 def load_syncs(
     project_dir: Path = Path("."),
     vars: dict[str, Any] | None = None,
-    manifest_path: Path | None = None,
+    manifest_path: Path | DescriptorSafeManifestPath | None = None,
 ) -> list[SyncConfig]:
     """Load and validate all sync YAML files from syncs/.
 
@@ -600,6 +626,8 @@ def load_syncs(
                 sync.sync.ai._prompt_file_info = load_prompt_file(
                     project_dir, sync.sync.ai.prompt_file
                 )
+            if sync.sync.ai is not None and sync.sync.ai.context:
+                sync.sync.ai._context_info = load_context_blocks(project_dir, sync.sync.ai.context)
         except ValidationError as exc:
             if _sync_has_hooks(data):
                 hook_error = safe_hook_validation_error(exc)
@@ -622,7 +650,7 @@ def load_syncs(
 def load_syncs_safe(
     project_dir: Path = Path("."),
     vars: dict[str, Any] | None = None,
-    manifest_path: Path | None = None,
+    manifest_path: Path | DescriptorSafeManifestPath | None = None,
 ) -> SyncLoadResult:
     """Load sync YAML files, collecting errors instead of raising.
 
@@ -648,6 +676,8 @@ def load_syncs_safe(
                 sync.sync.ai._prompt_file_info = load_prompt_file(
                     project_dir, sync.sync.ai.prompt_file
                 )
+            if sync.sync.ai is not None and sync.sync.ai.context:
+                sync.sync.ai._context_info = load_context_blocks(project_dir, sync.sync.ai.context)
             candidate = sync
             result.selection_candidates.append(candidate)
             sync, dbt_warning = _resolve_dbt_contract(
