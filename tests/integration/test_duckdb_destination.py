@@ -783,6 +783,11 @@ def test_real_duckdb_timestamptz_compares_instants_across_session_timezones(
 def test_real_duckdb_timestamptz_diff_is_unavailable_without_pytz(
     tmp_path: Path,
 ) -> None:
+    """With pytz blocked, the diff is unavailable exactly when this DuckDB needs pytz.
+
+    Older DuckDB Python packages need the optional ``pytz`` to fetch TIMESTAMPTZ; newer
+    ones (2.x) do not, so the expectation is derived from the installed DuckDB itself.
+    """
     path = tmp_path / "timestamptz-no-pytz.duckdb"
     _seed(
         path,
@@ -792,6 +797,16 @@ def test_real_duckdb_timestamptz_diff_is_unavailable_without_pytz(
     script = """
 import sys
 sys.modules['pytz'] = None
+import duckdb
+probe = duckdb.connect(sys.argv[1], read_only=True)
+try:
+    probe.execute('SELECT event_ts FROM fidelity_values').fetchall()
+    needs_pytz = False
+except Exception as exc:
+    needs_pytz = 'pytz' in str(exc).casefold()
+finally:
+    probe.close()
+print(needs_pytz)
 from drt.config.models import DuckDBDestinationConfig, SyncOptions
 from drt.engine.diff import compute_diff
 config = DuckDBDestinationConfig(
@@ -810,13 +825,18 @@ print(result.fallback_reason or '')
         capture_output=True,
         text=True,
     )
-    assert completed.stdout.splitlines() == [
-        "False",
-        (
-            "DuckDB TIMESTAMPTZ read-back is unavailable without optional pytz; "
-            "install drt-core[duckdb]."
-        ),
-    ]
+    lines = completed.stdout.splitlines()
+    needs_pytz = lines[0] == "True"
+    if needs_pytz:
+        assert lines[1:] == [
+            "False",
+            (
+                "DuckDB TIMESTAMPTZ read-back is unavailable without optional pytz; "
+                "install drt-core[duckdb]."
+            ),
+        ]
+    else:
+        assert lines[1] == "True"
 
 
 def test_merge_updates_and_inserts_composite_keys_and_nulls(tmp_path: Path) -> None:
