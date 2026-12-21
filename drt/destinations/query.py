@@ -513,9 +513,11 @@ class _DuckDBRows(list[dict[str, Any]]):
         self,
         rows: list[dict[str, Any]],
         column_types: dict[str, str],
+        column_type_objects: dict[str, Any],
     ) -> None:
         super().__init__(rows)
         self.column_types = column_types
+        self.column_type_objects = column_type_objects
 
 
 def _fetch_rows_duckdb(
@@ -576,9 +578,15 @@ def _normalize_duckdb_rows(
         for position in range(len(columns))
         if position < len(description) and len(description[position]) > 1
     }
+    column_type_objects = {
+        columns[position]: description[position][1]
+        for position in range(len(columns))
+        if position < len(description) and len(description[position]) > 1
+    }
     return _DuckDBRows(
         [dict(zip(columns, row)) for row in rows],
         column_types,
+        column_type_objects,
     )
 
 
@@ -816,6 +824,7 @@ def _fetch_rows_by_keys_duckdb(
     try:
         result: list[dict[str, Any]] = []
         column_types: dict[str, str] = {}
+        column_type_objects: dict[str, Any] = {}
         for batch in _chunks(key_tuples, batch_size):
             if len(key_cols) == 1:
                 placeholders = ", ".join("?" for _ in batch)
@@ -829,7 +838,8 @@ def _fetch_rows_by_keys_duckdb(
             )
             result.extend(rows)
             column_types.update(rows.column_types)
-        return _DuckDBRows(result, column_types)
+            column_type_objects.update(rows.column_type_objects)
+        return _DuckDBRows(result, column_types, column_type_objects)
     finally:
         conn.close()
 

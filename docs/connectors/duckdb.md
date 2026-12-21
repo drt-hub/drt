@@ -70,7 +70,7 @@ pre-created, so DuckDB's declared column type is authoritative.
 | `None` | Any nullable target type | `None` | Exact for otherwise-supported types |
 | `bool` | `BOOLEAN` | `bool` | Exact |
 | `int` | Signed/unsigned integer types, including `HUGEINT` | `int` | Exact when the value is in the declared range |
-| `Decimal` | scalar `DECIMAL(p,s)` / `NUMERIC(p,s)` | `Decimal` at the declared scale | Exact if the numeric value fits `p,s` after trailing zeroes are normalized; zeroes beyond `s` are accepted, but non-zero digits that need rounding are row errors |
+| `int` or `Decimal` | scalar `DECIMAL(p,s)` / `NUMERIC(p,s)` | `Decimal` at the declared scale | Exact if the numeric value fits `p,s` after trailing zeroes are normalized; zeroes beyond `s` are accepted, but non-zero digits that need rounding are row errors; strings and other Python types are row errors |
 | `float` | `DOUBLE` | `float` | Exact, including `NaN`, `+inf`, and `-inf`; `NaN` compares equal to `NaN` for diff purposes |
 | `float` | `REAL` / `FLOAT` | Python `float` after DuckDB float32 conversion | Writes are supported and intentionally round to float32 because the operator chose a 32-bit target; exact diff/plan is unavailable when that round-trip changes the source value |
 | naive `datetime.datetime` | `TIMESTAMP` | naive `datetime.datetime` | Exact |
@@ -97,7 +97,10 @@ or too many integer digits is a row error, so DuckDB never gets a chance to
 silently round it. Trailing zeroes are removed for this check, so values such
 as `Decimal("0.000")` fit `DECIMAL(10,2)` and are bound as `0.00`; only
 non-zero digits that would be lost are rejected. A Decimal with a positive
-exponent is normalized to the destination scale before binding.
+exponent is normalized to the destination scale before binding. DECIMAL and
+NUMERIC accept only Python `int` and `Decimal` values (plus `None` for nullable
+columns). A string such as `"12.34"` is a row-level error rather than an
+implicit cast; cast it in the model SQL before it reaches the destination.
 
 DECIMAL, NUMERIC, FLOAT, REAL, and temporal types are supported only as scalar
 columns. A nested LIST, ARRAY, STRUCT, MAP, or UNION whose declared type
@@ -106,6 +109,9 @@ contains any of those types is rejected as a row error with
 value to make a partial decision. Nested containers made only from strings,
 integers, booleans, and DOUBLE remain write-supported. This is a declared-type
 rule, so it applies even when a particular row happens to contain `NULL`.
+Nested detection follows DuckDB's structured relation type metadata, so STRUCT
+field names such as `date`, `timestamp`, and `decimal` do not by themselves
+make an otherwise-supported nested type unsupported.
 
 `REAL` and `FLOAT` are 32-bit DuckDB types. Writes accept ordinary Python
 floats and DuckDB rounds them to float32; that precision loss is intentional
@@ -119,7 +125,9 @@ timezone-aware `datetime` is accepted only by `TIMESTAMPTZ` / `TIMESTAMP WITH
 TIME ZONE`; a naive `datetime` is accepted only by `TIMESTAMP`. A `date` is
 accepted only by `DATE`, and a `datetime` is not truncated into `DATE`. A
 timezone-aware `datetime` is also rejected for `TIME`. These rules prevent
-session-dependent interpretation and silent truncation.
+session-dependent interpretation and silent truncation. Strings are not parsed
+or implicitly cast for any DATE/TIME/TIMESTAMP/TIMESTAMPTZ column; they are
+row-level errors with a direction to cast in the model SQL.
 
 All other rows use DuckDB's parameter binding directly. That means a write can
 still be rejected by DuckDB for a target schema mismatch. `on_error: skip`

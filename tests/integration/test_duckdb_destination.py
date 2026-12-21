@@ -32,7 +32,9 @@ from drt.destinations.duckdb_types import (  # noqa: E402
     decimal_parts,
     decimal_plain,
     decimal_quantize,
+    is_nested_container_type,
     json_bind,
+    nested_type_contains_unsupported_scalar,
 )
 from drt.destinations.query import (  # noqa: E402
     execute_test_query,
@@ -363,6 +365,75 @@ def test_decimal_accepts_int_and_exact_decimal_but_rejects_float(
         (1, Decimal("1.00")),
         (2, Decimal("2.30")),
     ]
+
+
+@pytest.mark.parametrize(
+    ("column_type", "value"),
+    [
+        ("DECIMAL(10, 2)", "1.23"),
+        ("DATE", "2026-03-29"),
+        ("TIME", "01:30:00"),
+        ("TIMESTAMP", "2026-03-29 01:30:00"),
+        ("TIMESTAMPTZ", "2026-03-29 01:30:00+00"),
+    ],
+)
+def test_real_duckdb_rejects_string_coercion_for_exact_scalar_types(
+    tmp_path: Path, column_type: str, value: str
+) -> None:
+    path = tmp_path / f"string-coercion-{column_type.lower()}.duckdb"
+    _seed(path, f"CREATE TABLE values_table (id INTEGER, value {column_type})")
+    config = _config(path, table="values_table")
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([{"id": 1, "value": value}], config, _options("skip"))
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+
+    assert (result.success, result.failed) == (0, 1)
+    assert "cast the value in the model SQL" in result.row_errors[0].error_message
+    assert _rows(path, "SELECT COUNT(*) FROM values_table") == [(0,)]
+
+
+def test_real_duckdb_struct_field_names_do_not_trigger_nested_scalar_detection(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "nested-field-names.duckdb"
+    _seed(
+        path,
+        'CREATE TABLE values_table (id INTEGER, value STRUCT("date" VARCHAR, '
+        '"timestamp" INTEGER, "decimal" BOOLEAN))',
+    )
+    config = _config(path, table="values_table")
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [{"id": 1, "value": {"date": "today", "timestamp": 1, "decimal": True}}],
+            config,
+            _options(),
+        )
+    finally:
+        destination.reset_write_state(config, _options())
+
+    assert (result.success, result.failed) == (1, 0)
+    assert _rows(path, "SELECT value FROM values_table") == [
+        ({"date": "today", "timestamp": 1, "decimal": True},)
+    ]
+
+
+def test_duckdb_nested_type_helpers_use_relation_type_structure(tmp_path: Path) -> None:
+    path = tmp_path / "nested-type-metadata.duckdb"
+    _seed(
+        path,
+        'CREATE TABLE values_table (value STRUCT("date" VARCHAR, "decimal" INTEGER))',
+    )
+    conn = duckdb.connect(str(path))
+    try:
+        type_object = conn.execute("SELECT value FROM values_table").description[0][1]
+    finally:
+        conn.close()
+
+    assert is_nested_container_type(type_object)
+    assert not nested_type_contains_unsupported_scalar(type_object)
 
 
 def test_merge_decimal_float_is_a_row_error_before_key_normalization(tmp_path: Path) -> None:
@@ -2310,6 +2381,7 @@ def test_initial_rollback_failure_is_delivery_unknown_and_resets_connection(
     assert destination._connection is None
     assert calls == [
         ("execute", "SELECT name, type FROM pragma_table_info(?) ORDER BY cid"),
+        ("execute", 'SELECT * FROM "users" LIMIT 0'),
         ("execute", "BEGIN"),
         ("executemany", 'INSERT INTO "users" ("id") VALUES (?)'),
         ("execute", "COMMIT"),
@@ -2363,6 +2435,7 @@ def test_diagnostic_rollback_failure_is_delivery_unknown_and_resets_connection(
     assert destination._connection is None
     assert calls == [
         ("execute", "SELECT name, type FROM pragma_table_info(?) ORDER BY cid"),
+        ("execute", 'SELECT * FROM "users" LIMIT 0'),
         ("execute", "BEGIN"),
         ("executemany", 'INSERT INTO "users" ("id") VALUES (?)'),
         ("execute", "ROLLBACK"),

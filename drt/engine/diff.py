@@ -437,10 +437,13 @@ def _duckdb_source_value_error(
     return None
 
 
-def _duckdb_unsupported_type_error(column_types: dict[str, str]) -> str | None:
+def _duckdb_unsupported_type_error(
+    column_types: dict[str, str], column_type_objects: dict[str, Any] | None = None
+) -> str | None:
     """Return a clear unavailable reason for the first non-exact target type."""
     for column, column_type in column_types.items():
-        if nested_type_contains_unsupported_scalar(column_type):
+        type_object = (column_type_objects or {}).get(column)
+        if type_object is not None and nested_type_contains_unsupported_scalar(type_object):
             return (
                 f"{_DUCKDB_EXACT_DIFF_MESSAGE}; column {column!r} has nested type "
                 f"{column_type}; nested DECIMAL/temporal values are not supported yet"
@@ -984,8 +987,9 @@ def compute_diff(
         )
 
     column_types = dict(getattr(dest_rows, "column_types", {}))
+    column_type_objects = dict(getattr(dest_rows, "column_type_objects", {}))
     if isinstance(config, DuckDBDestinationConfig):
-        unsupported_type = _duckdb_unsupported_type_error(column_types)
+        unsupported_type = _duckdb_unsupported_type_error(column_types, column_type_objects)
         if unsupported_type:
             return DiffResult(
                 total_source_rows=len(records),

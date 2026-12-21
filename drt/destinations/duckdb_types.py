@@ -8,24 +8,61 @@ from decimal import Decimal, localcontext
 from numbers import Integral, Real
 from typing import Any
 
-_NESTED_TYPE_RE = re.compile(
-    r"\b(?:DECIMAL|NUMERIC|FLOAT|REAL|DATE|TIME|TIMESTAMP(?:_[A-Z]+)?|"
-    r"TIMESTAMPTZ|TIMETZ|INTERVAL)\b"
-)
+_NESTED_CONTAINER_IDS = {"struct", "list", "map", "union", "array"}
+_UNSUPPORTED_NESTED_SCALAR_IDS = {
+    "decimal",
+    "numeric",
+    "float",
+    "real",
+    "date",
+    "time",
+    "timetz",
+    "timestamp",
+    "timestamp with time zone",
+    "timestamptz",
+    "interval",
+}
 
 
 def is_nested_container_type(column_type: str) -> bool:
     """Return whether a DuckDB catalog type is a nested container."""
+    type_id = getattr(column_type, "id", None)
+    if type_id is not None:
+        return str(type_id).lower() in _NESTED_CONTAINER_IDS
     normalized = " ".join(column_type.upper().split())
     return normalized.startswith(("STRUCT(", "LIST(", "MAP(", "UNION(", "ARRAY(")) or bool(
         re.search(r"\[\d*\]$", normalized)
     )
 
 
-def nested_type_contains_unsupported_scalar(column_type: str) -> bool:
-    """Return whether a nested type contains a scalar we do not walk."""
-    normalized = " ".join(column_type.upper().split())
-    return is_nested_container_type(normalized) and _NESTED_TYPE_RE.search(normalized) is not None
+def nested_type_contains_unsupported_scalar(column_type: Any) -> bool:
+    """Return whether a DuckDB nested type contains an unsupported scalar.
+
+    DuckDB's relation description exposes nested types as ``DuckDBPyType``
+    objects.  Their ``id`` and ``children`` are authoritative; parsing the
+    rendered type would mistake a STRUCT field named ``date`` or ``decimal``
+    for a nested scalar type.
+    """
+    type_id = getattr(column_type, "id", None)
+    if type_id is None or str(type_id).lower() not in _NESTED_CONTAINER_IDS:
+        return False
+
+    try:
+        children = column_type.children
+    except (AttributeError, TypeError, ValueError):
+        return False
+    for _child_name, child_type in children:
+        child_id = getattr(child_type, "id", None)
+        if child_id is None:
+            continue
+        normalized_id = str(child_id).lower()
+        if normalized_id in _UNSUPPORTED_NESTED_SCALAR_IDS:
+            return True
+        if normalized_id in _NESTED_CONTAINER_IDS and nested_type_contains_unsupported_scalar(
+            child_type
+        ):
+            return True
+    return False
 
 
 def decimal_parts(column_type: str) -> tuple[int, int] | None:
