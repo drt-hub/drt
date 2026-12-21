@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from drt.cli.errors import Stage, infer_stage
+from drt.config.base import QueryTaggingConfig
 from drt.config.credentials import SQLiteProfile
 from drt.config.models import MySQLDestinationConfig, PostgresDestinationConfig, SyncConfig
 from drt.destinations.base import SyncResult
@@ -352,6 +353,36 @@ def test_post_load_runs_after_finalize_and_keeps_non_hook_tags_unchanged(
     assert destination.query_tags == {**expected_tags, "sync_run_id": result.sync_run_id}
     assert destination.query_tags["sync_run_id"] == result.sync_run_id
     observer.on_sync_completed.assert_called_once()
+
+
+def test_post_load_preserves_custom_sync_run_id_tag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("drt.engine.sync.new_run_id", lambda: "query-run")
+    destination = _Destination()
+    source = _Source([{"id": 1, "updated_at": "2026-12-10T00:00:00+00:00"}])
+
+    result = run_sync(
+        _sync(),
+        source,  # type: ignore[arg-type]
+        destination,  # type: ignore[arg-type]
+        SQLiteProfile(type="sqlite", database=":memory:"),
+        tmp_path,
+        query_tagging=QueryTaggingConfig(extra={"sync_run_id": "custom-sync-run"}),
+        allow_hooks=True,
+        hook_entry_point="test",
+    )
+
+    expected_tags = {
+        "app": "drt",
+        "sync": "destination_hook",
+        "run_id": "query-run",
+        "sync_run_id": "custom-sync-run",
+    }
+    assert source.query_tags == expected_tags
+    assert destination.load_query_tags == expected_tags
+    assert destination.query_tags == expected_tags
+    assert result.sync_run_id != expected_tags["sync_run_id"]
 
 
 def test_post_load_failure_carries_partial_counts_and_does_not_promote_state(

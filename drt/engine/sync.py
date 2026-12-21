@@ -2469,7 +2469,10 @@ def _run_post_load_hook(
 
     post_tags = query_tags
     if query_tags is not None and result.sync_run_id is not None:
-        post_tags = {**query_tags, "sync_run_id": result.sync_run_id}
+        # Keep the same extra-tag precedence as the base query payload.  A
+        # project's explicit sync_run_id tag is valid and must not be replaced
+        # only because post_load is the one path that adds drt's execution id.
+        post_tags = {"sync_run_id": result.sync_run_id, **query_tags}
 
     try:
         hook_context = {"phase": phase}
