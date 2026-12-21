@@ -122,9 +122,11 @@ class AiBatchAuditEntry:
 class AiBatchManifestEntry:
     """Recovery data for one request, including its post-mask row snapshot.
 
-    ``post_mask_row`` is by contract the row after the normal masking step.
-    This type has no prompt, output, credential, header, or raw-error field;
-    callers cannot use the sidecar record as a generic payload container.
+    ``post_mask_row`` being after the normal masking step is only a caller
+    assertion; the sidecar can validate its shape and identity boundaries but
+    cannot prove that masking happened. The engine must prove this at its own
+    boundary. This type has no prompt, output, credential, header, or raw-error
+    field; callers cannot use the sidecar record as a generic payload container.
     """
 
     custom_id: str
@@ -933,15 +935,23 @@ class _BatchStoreMixin:
                 raise AiBatchInvalidTransitionError(
                     f"batch state '{current.state}' is blocked or terminal and cannot be claimed"
                 )
+            if current.lease is not None:
+                lease_expires = _parse_timestamp(current.lease.expires_at, "lease.expires_at")
+                lease_expired = lease_expires <= timestamp
+            else:
+                lease_expired = True
+            if current.state == "submitting" and lease_expired:
+                unknown = _replace_record(
+                    current, state="submission_unknown", now=timestamp, lease=None
+                )
+                return unknown, unknown
             if _parse_timestamp(current.expires_at, "expires_at") <= timestamp:
                 expired = _replace_record(current, state="expired", now=timestamp, lease=None)
                 return expired, expired
-            if current.lease is not None:
-                lease_expires = _parse_timestamp(current.lease.expires_at, "lease.expires_at")
-                if lease_expires > timestamp:
-                    raise AiBatchLeaseError(
-                        "batch recovery record is actively claimed by another process"
-                    )
+            if current.lease is not None and not lease_expired:
+                raise AiBatchLeaseError(
+                    "batch recovery record is actively claimed by another process"
+                )
             next_fencing_token = current.fencing_token + 1
             updated = _replace_record(
                 current,
@@ -958,6 +968,10 @@ class _BatchStoreMixin:
         if claimed.state == "expired":
             raise AiBatchInvalidTransitionError(
                 "batch recovery record has expired and requires explicit cleanup"
+            )
+        if claimed.state == "submission_unknown":
+            raise AiBatchInvalidTransitionError(
+                "expired submitting lease moved the batch to submission_unknown"
             )
         return claimed
 

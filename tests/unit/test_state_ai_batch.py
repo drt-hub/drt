@@ -440,34 +440,130 @@ def test_expired_holder_cannot_accept_after_fencing_takeover(tmp_path: Path) -> 
         fencing_token=first.fencing_token,
         now=start,
     )
-    takeover = store.claim(
-        "enrich",
-        owner="second",
-        lease_seconds=30,
-        config_fingerprint="fp-1",
-        fencing_token=submitting.fencing_token,
-        now=start + timedelta(seconds=2),
-    )
-    with pytest.raises(AiBatchLeaseError):
-        store.transition(
+    with pytest.raises(AiBatchInvalidTransitionError, match="submission_unknown"):
+        store.claim(
             "enrich",
-            to_state="accepted",
-            owner=_lease_owner(submitting),
+            owner="second",
+            lease_seconds=30,
             config_fingerprint="fp-1",
             fencing_token=submitting.fencing_token,
-            batch_id="must-not-be-created",
             now=start + timedelta(seconds=2),
         )
-    accepted = store.transition(
+    unknown = store.get("enrich", config_fingerprint="fp-1")
+    assert unknown is not None
+    assert unknown.state == "submission_unknown"
+    assert unknown.lease is None
+
+
+@pytest.mark.parametrize(
+    "state",
+    [
+        "prepared",
+        "submitting",
+        "accepted",
+        "in_progress",
+        "ended",
+        "applied",
+        "submission_unknown",
+        "expired",
+    ],
+)
+def test_expired_lease_takeover_is_safe_from_every_state(tmp_path: Path, state: str) -> None:
+    start = datetime(2026, 12, 20, tzinfo=timezone.utc)
+    record = _record()
+    if state == "expired":
+        record = replace(record, expires_at="2026-12-20T00:00:01+00:00")
+    store = LocalAiBatchStore(tmp_path)
+    store.create_prepared(record)
+    prepared = store.get("enrich", config_fingerprint="fp-1")
+    assert prepared is not None
+
+    if state == "expired":
+        with pytest.raises(AiBatchInvalidTransitionError, match="expired"):
+            store.claim(
+                "enrich",
+                owner="recovery",
+                lease_seconds=30,
+                config_fingerprint="fp-1",
+                fencing_token=prepared.fencing_token,
+                now=start + timedelta(seconds=2),
+            )
+        current = store.get("enrich", config_fingerprint="fp-1")
+        assert current is not None
+        assert current.state == "expired"
+        return
+
+    current = store.claim(
         "enrich",
-        to_state="accepted",
-        owner=_lease_owner(takeover),
+        owner="worker",
+        lease_seconds=1,
         config_fingerprint="fp-1",
-        fencing_token=takeover.fencing_token,
-        batch_id="batch-2",
-        now=start + timedelta(seconds=2),
+        fencing_token=prepared.fencing_token,
+        now=start,
     )
-    assert accepted.batch_id == "batch-2"
+    target_state = "submitting" if state == "submission_unknown" else state
+    for next_state in ("submitting", "accepted", "in_progress", "ended", "applied"):
+        if target_state not in {"submitting", "accepted", "in_progress", "ended", "applied"}:
+            break
+        current = store.transition(
+            "enrich",
+            to_state=next_state,  # type: ignore[arg-type]
+            owner=_lease_owner(current),
+            config_fingerprint="fp-1",
+            fencing_token=current.fencing_token,
+            batch_id="batch-1" if next_state == "accepted" else None,
+            now=start,
+        )
+        if next_state == target_state:
+            break
+    if state == "submission_unknown":
+        current = store.transition(
+            "enrich",
+            to_state="submission_unknown",
+            owner=_lease_owner(current),
+            config_fingerprint="fp-1",
+            fencing_token=current.fencing_token,
+            now=start,
+        )
+
+    if state in {"prepared", "accepted", "in_progress", "ended"}:
+        reclaimed = store.claim(
+            "enrich",
+            owner="recovery",
+            lease_seconds=30,
+            config_fingerprint="fp-1",
+            fencing_token=current.fencing_token,
+            now=start + timedelta(seconds=2),
+        )
+        assert reclaimed.state == state
+        assert reclaimed.lease is not None
+    elif state == "submitting":
+        with pytest.raises(AiBatchInvalidTransitionError, match="submission_unknown"):
+            store.claim(
+                "enrich",
+                owner="recovery",
+                lease_seconds=30,
+                config_fingerprint="fp-1",
+                fencing_token=current.fencing_token,
+                now=start + timedelta(seconds=2),
+            )
+        current = store.get("enrich", config_fingerprint="fp-1")
+        assert current is not None
+        assert current.state == "submission_unknown"
+        assert current.lease is None
+    else:
+        with pytest.raises(AiBatchInvalidTransitionError):
+            store.claim(
+                "enrich",
+                owner="recovery",
+                lease_seconds=30,
+                config_fingerprint="fp-1",
+                fencing_token=current.fencing_token,
+                now=start + timedelta(seconds=2),
+            )
+        unchanged = store.get("enrich", config_fingerprint="fp-1")
+        assert unchanged is not None
+        assert unchanged.state == state
 
 
 def test_applied_record_is_reusable_and_retains_pruning_audit(tmp_path: Path) -> None:
