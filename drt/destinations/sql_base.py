@@ -352,7 +352,7 @@ class BaseSqlDestination:
                     "renames, or retypes columns."
                 )
 
-            if cfg.on_schema_change != "ignore":
+            if cfg.on_schema_change != "ignore" or self._managed_check_shared_types_on_ignore():
                 incompatible = self._managed_incompatible_columns(
                     source_columns,
                     source_by_name,
@@ -525,6 +525,15 @@ class BaseSqlDestination:
             ):
                 incompatible.append(f"{source_name} ({source_type} -> {destination.data_type})")
         return sorted(incompatible)
+
+    def _managed_check_shared_types_on_ignore(self) -> bool:
+        """Whether ``ignore`` still validates types of shared columns.
+
+        The original shared SQL managed-table contract deliberately leaves
+        ``ignore`` unchanged for the destinations that already rely on it.
+        Dialects with a stricter existing-table write contract can opt in.
+        """
+        return False
 
     @staticmethod
     def _managed_normalize_identifier(identifier: str) -> str:

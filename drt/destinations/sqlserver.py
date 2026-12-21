@@ -97,6 +97,7 @@ class SQLServerDestination(BaseSqlDestination):
     def __init__(self) -> None:
         super().__init__()
         self._managed_generated_columns: set[str] = set()
+        self._managed_generated_column_reasons: dict[str, str] = {}
 
     def reset_write_state(
         self,
@@ -105,6 +106,7 @@ class SQLServerDestination(BaseSqlDestination):
     ) -> None:
         super().reset_write_state(config, sync_options)
         self._managed_generated_columns.clear()
+        self._managed_generated_column_reasons.clear()
 
     def supported_modes(self) -> frozenset[str]:
         """SQL Server declares no advanced mode until atomic paths are available."""
@@ -1158,16 +1160,23 @@ class SQLServerDestination(BaseSqlDestination):
         cur.execute(self._managed_describe_query(), (schema, table))
         result: list[DestinationTableColumn] = []
         generated_columns: set[str] = set()
+        generated_column_reasons: dict[str, str] = {}
         for row in cur.fetchall():
             data_type = str(row[1]).lower()
-            generated = (
-                (len(row) > 4 and bool(row[4]))
-                or (len(row) > 5 and bool(row[5]))
-                or (len(row) > 6 and bool(row[6]))
-                or data_type in {"timestamp", "rowversion"}
-            )
-            if generated:
-                generated_columns.add(str(row[0]).casefold())
+            reason: str | None = None
+            if len(row) > 4 and bool(row[4]):
+                reason = "identity"
+            elif len(row) > 5 and bool(row[5]):
+                reason = "computed"
+            elif len(row) > 6 and bool(row[6]):
+                reason = "generated always"
+            elif data_type in {"timestamp", "rowversion"}:
+                reason = "rowversion/timestamp"
+            generated = reason is not None
+            if reason is not None:
+                normalized = str(row[0]).casefold()
+                generated_columns.add(normalized)
+                generated_column_reasons[normalized] = reason
             result.append(
                 DestinationTableColumn(
                     name=str(row[0]),
@@ -1181,9 +1190,23 @@ class SQLServerDestination(BaseSqlDestination):
                 )
             )
         self._managed_generated_columns = generated_columns
+        self._managed_generated_column_reasons = generated_column_reasons
         return result
 
     def _filter_managed_columns(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        supplied = {key.casefold(): key for record in records for key in record}
+        blocked = [
+            (supplied[column], self._managed_generated_column_reasons.get(column, "non-writable"))
+            for column in self._managed_generated_columns
+            if column in supplied
+        ]
+        if blocked:
+            details = ", ".join(f"{column!r} ({reason})" for column, reason in blocked)
+            raise ValueError(
+                f"SQL Server managed destination table has non-writable column(s) in the "
+                f"model output: {details}. Omit these columns from the record; drt does not "
+                "enable identity writes or write computed/generated columns."
+            )
         records = super()._filter_managed_columns(records)
         if not self._managed_generated_columns:
             return records
@@ -1195,6 +1218,10 @@ class SQLServerDestination(BaseSqlDestination):
             }
             for record in records
         ]
+
+    def _managed_check_shared_types_on_ignore(self) -> bool:
+        """Reject coercion of shared source columns under ``ignore``."""
+        return True
 
     def _managed_validate_upsert_constraint(
         self, cur: Any, config: SQLServerDestinationConfig, upsert_keys: list[str]

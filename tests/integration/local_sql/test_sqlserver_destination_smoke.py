@@ -227,6 +227,27 @@ def test_sqlserver_managed_table_drift_fail_and_ignore(sqlserver: Any) -> None:
     assert _rows(sqlserver, f"SELECT [id] FROM {bracket_quote_ident(ignore_table)}") == [(1,)]
 
 
+def test_sqlserver_managed_ignore_rejects_incompatible_shared_type(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_managed_ignore_type"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        "CREATE TABLE [dbo].[drt_sqlserver_managed_ignore_type] ("
+        "[id] INT NOT NULL PRIMARY KEY, [value] INT NULL)",
+    )
+    options = SyncOptions()
+    options._source_column_types = {"id": "integer", "value": "string", "extra": "string"}
+
+    with pytest.raises(ValueError, match=r"incompatible.*value.*string -> int"):
+        SQLServerDestination().load(
+            [{"id": 1, "value": "not an integer", "extra": "ignored"}],
+            _config(sqlserver, table, on_schema_change="ignore"),
+            options,
+        )
+
+    assert _rows(sqlserver, f"SELECT COUNT(*) FROM {bracket_quote_ident(table)}") == [(0,)]
+
+
 def test_sqlserver_managed_table_hostile_identifier_and_case_insensitive_columns(
     sqlserver: Any,
 ) -> None:
@@ -409,6 +430,28 @@ def test_sqlserver_generated_columns_are_refused_before_write(sqlserver: Any) ->
         )
 
     assert _rows(sqlserver, "SELECT COUNT(*) FROM [dbo].[drt_sqlserver_smoke_generated]") == [(0,)]
+
+
+def test_sqlserver_managed_generated_columns_are_refused_before_write(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_managed_generated"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        "CREATE TABLE [dbo].[drt_sqlserver_managed_generated] ("
+        "[id] INT IDENTITY(1, 1) NOT NULL, [value] INT NOT NULL, "
+        "[computed_value] AS ([value] * 2), [version] ROWVERSION)",
+    )
+
+    with pytest.raises(ValueError, match=r"identity|computed|rowversion"):
+        SQLServerDestination().load(
+            [{"id": 1, "value": 2, "computed_value": 4, "version": b"bad"}],
+            _config(sqlserver, table, on_schema_change="ignore"),
+            SyncOptions(),
+        )
+
+    assert _rows(sqlserver, "SELECT COUNT(*) FROM [dbo].[drt_sqlserver_managed_generated]") == [
+        (0,)
+    ]
 
 
 def test_sqlserver_large_batch_stays_below_parameter_budget(sqlserver: Any) -> None:

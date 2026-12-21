@@ -199,6 +199,75 @@ def test_sqlserver_managed_schema_drift_policy(mock_connect: MagicMock, policy: 
         assert "Ignoring new source column" in preparation.warnings[0]
 
 
+@patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_managed_ignore_rejects_incompatible_shared_types(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.return_value = [
+        ("id", "int", False, False, 0, 0, 0),
+        ("value", "int", True, False, 0, 0, 0),
+    ]
+    mock_connect.return_value = conn
+
+    with pytest.raises(ValueError, match=r"incompatible.*value \(string -> int\)"):
+        SQLServerDestination().prepare_table(
+            [{"id": 1, "value": "not an integer", "extra": "ignored"}],
+            _config(manage_table=False, on_schema_change="ignore"),
+            _managed_options({"id": "integer", "value": "string", "extra": "string"}),
+            dry_run=False,
+        )
+
+    conn.commit.assert_not_called()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_managed_filter_rejects_supplied_generated_columns(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.return_value = [
+        ("id", "int", False, True, 1, 0, 0),
+        ("value", "int", False, False, 0, 0, 0),
+    ]
+    mock_connect.return_value = conn
+
+    with pytest.raises(ValueError, match=r"id.*identity"):
+        SQLServerDestination().prepare_table(
+            [{"id": 1, "value": 2}],
+            _config(manage_table=False, on_schema_change="ignore"),
+            _managed_options({}),
+            dry_run=False,
+        )
+
+    conn.commit.assert_not_called()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_managed_filter_allows_omitted_generated_columns(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.return_value = [
+        ("id", "int", False, True, 1, 0, 0),
+        ("computed_value", "int", True, True, 0, 1, 0),
+        ("period_start", "datetime2", True, True, 0, 0, 1),
+        ("version", "timestamp", True, True, 0, 0, 0),
+        ("value", "int", True, False, 0, 0, 0),
+    ]
+    mock_connect.return_value = conn
+
+    preparation = SQLServerDestination().prepare_table(
+        [{"value": 2}],
+        _config(manage_table=False, on_schema_change="ignore"),
+        _managed_options({}),
+        dry_run=False,
+    )
+
+    assert preparation.records == [{"value": 2}]
+    conn.commit.assert_not_called()
+
+
 def test_sqlserver_managed_type_mapping_bounds_max_key_types() -> None:
     mapping = SQLServerDestination._managed_sqlserver_type
     assert mapping("string") == "NVARCHAR(MAX)"
