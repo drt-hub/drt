@@ -146,6 +146,7 @@ def create_server(project_dir: Path | None = None) -> Any:
         dry_run: bool = False,
         compute_diff: bool = False,
         diff_limit: int = 20,
+        diff_fields: str | None = None,
         cursor_value: str | None = None,
         profile_name: str | None = None,
         manifest_path: str | None = None,
@@ -176,6 +177,9 @@ def create_server(project_dir: Path | None = None) -> Any:
                 removed-key set without a destination delete scan.
                 Mirrors ``drt run --dry-run --diff`` (v0.7.1+).
             diff_limit: Cap on records per diff category (default 20).
+            diff_fields: Optional comma-separated positive list of fields to
+                display in the diff. Upsert key columns are always included;
+                comparison still uses every column.
             cursor_value: Override the legacy incremental watermark for
                 one-bound recovery (mirrors ``drt run --cursor-value``,
                 v0.6.2). Refused when ``sync.backfill`` is configured and
@@ -228,6 +232,7 @@ def create_server(project_dir: Path | None = None) -> Any:
             dry_run=dry_run,
             compute_diff=compute_diff,
             diff_limit=diff_limit,
+            diff_fields=diff_fields,
             cursor_value=cursor_value,
             profile_name=profile_name,
             manifest_path=manifest_path,

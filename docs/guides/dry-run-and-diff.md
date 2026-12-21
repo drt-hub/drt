@@ -12,6 +12,7 @@ This guide covers `--diff` (added in v0.7.1, [#413](https://github.com/drt-hub/d
 ```bash
 drt run --dry-run --diff
 drt run --dry-run --diff --select customer_health --diff-limit 50
+drt run --dry-run --diff --diff-fields id,score,updated_at
 drt run --dry-run --diff --output json   # for CI scripting
 ```
 
@@ -132,7 +133,8 @@ When `--diff` is combined with `--output json`, the diff is embedded in each syn
           {
             "old": {"id": 10, "score": 0.62},
             "new": {"id": 10, "score": 0.74},
-            "changed_fields": ["score"]
+            "changed_fields": ["score"],
+            "unselected_changed_count": 0
           }
         ],
         "deleted": [],
@@ -160,10 +162,34 @@ When `--diff` is combined with `--output json`, the diff is embedded in each syn
 
 This makes `--diff` useful in CI scripts that gate deployments on previewed change counts.
 
+## `--diff-fields`
+
+Use `--diff-fields` with a comma-separated positive list to limit the columns
+shown in added, updated, deleted, inserted, and sample rows:
+
+```bash
+drt run --dry-run --diff --diff-fields id,score,updated_at
+```
+
+The configured `upsert_key` columns are always shown, even when omitted from
+the list. Field names are validated against the extracted columns; an unknown
+name fails with the available column names and never includes row values in the
+error. The list affects rendering only: drt still compares every column, so a
+row changed only in an unlisted column remains under **Updated**. JSON uses the
+same projected rows and `changed_fields` as text output. Each updated or
+replaced row also has `unselected_changed_count`: the number of changed columns
+hidden by `--diff-fields`. Text output reports the same count, for example
+`(2 unselected fields changed)`. Only the count is exposed for unlisted columns;
+their names and values are never included unless they were listed. With no
+`--diff-fields` projection, the count is `0`. The option is invocation-only and
+is not persisted.
+
+MCP callers pass the same comma-separated value as `diff_fields` to
+`drt_run_sync` together with `dry_run=true` and `compute_diff=true`.
+
 ## Limitations and follow-ups
 
 The current implementation is intentionally simple for v0.7.1. Tracked follow-ups:
 
 - The destination read is keyed on the source primary keys (`WHERE <key> IN (…)`, batched) when an `upsert_key` is set and `mode` is not `replace` ([#470](https://github.com/drt-hub/drt/issues/470)). `mode: replace` still needs the whole table — `deleted` there is precisely the rows a keyed read cannot see — and ClickHouse falls back to the full scan for paramstyle reasons.
-- A future `--diff-fields` flag will let you limit the displayed columns ([#471](https://github.com/drt-hub/drt/issues/471)).
 - API-based diff for upsert-keyed SaaS destinations (HubSpot, Notion) is parked behind `--diff-saas` ([#472](https://github.com/drt-hub/drt/issues/472)).
