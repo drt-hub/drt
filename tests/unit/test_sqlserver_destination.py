@@ -89,9 +89,8 @@ class TestSQLServerConfig:
         ("field", "value"),
         [("manage_table", True), ("on_schema_change", "ignore")],
     )
-    def test_managed_ddl_fields_are_not_supported_yet(self, field: str, value: Any) -> None:
-        with pytest.raises(ValidationError, match="managed DDL is not supported yet"):
-            _config(**{field: value})
+    def test_managed_ddl_fields_are_supported(self, field: str, value: Any) -> None:
+        assert getattr(_config(**{field: value}), field) == value
 
     @pytest.mark.parametrize(
         ("overrides", "message"),
@@ -112,6 +111,106 @@ class TestSQLServerConfig:
 
     def test_describe_detail_supports_unqualified_table(self) -> None:
         assert _config(table="users")._describe_detail() == "dbo.users"
+
+
+def _managed_options(source_types: dict[str, str]) -> SyncOptions:
+    options = SyncOptions()
+    options._source_column_types = source_types
+    return options
+
+
+def test_sqlserver_managed_create_preview_uses_conservative_types_and_brackets() -> None:
+    destination = SQLServerDestination()
+    conn, cur = _connection()
+    cur.fetchall.return_value = []
+    config = _config(
+        table="dbo.hostile]managed",
+        manage_table=True,
+        upsert_key=["user]id"],
+    )
+    with patch.object(SQLServerDestination, "_connect", return_value=conn):
+        preparation = destination.prepare_table(
+            [{"user]id": 1, "payload": {"a": 1}, "active": True}],
+            config,
+            _managed_options({"user]id": "integer", "payload": "json", "active": "boolean"}),
+            dry_run=True,
+        )
+
+    assert len(preparation.ddl) == 1
+    assert "[dbo].[hostile]]managed]" in preparation.ddl[0]
+    assert "[user]]id] BIGINT NOT NULL" in preparation.ddl[0]
+    assert "[payload] NVARCHAR(MAX) NULL" in preparation.ddl[0]
+    assert "[active] BIT NULL" in preparation.ddl[0]
+    cur.execute.assert_called_once_with(
+        SQLServerDestination._managed_describe_query(), ("dbo", "hostile]managed")
+    )
+    conn.commit.assert_not_called()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_managed_append_executes_nullable_alter(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    describe_rows = [
+        [("id", "int", False, False)],
+        [("id", "int", False, False), ("note", "nvarchar", True, False)],
+    ]
+    describe_calls = 0
+
+    def execute(statement: str, params: Any = None) -> None:
+        nonlocal describe_calls
+        if statement == SQLServerDestination._managed_describe_query():
+            cur.fetchall.return_value = describe_rows[describe_calls]
+            describe_calls += 1
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+    config = _config(manage_table=False, on_schema_change="append_new_columns")
+    preparation = SQLServerDestination().prepare_table(
+        [{"id": 1, "note": "hello"}],
+        config,
+        _managed_options({"id": "integer", "note": "string"}),
+        dry_run=False,
+    )
+
+    assert preparation.records == [{"id": 1, "note": "hello"}]
+    assert preparation.ddl == ["ALTER TABLE [dbo].[users] ADD [note] NVARCHAR(MAX) NULL"]
+    assert conn.commit.call_count == 1
+    assert describe_calls == 2
+
+
+@pytest.mark.parametrize("policy", ["fail", "ignore"])
+@patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_managed_schema_drift_policy(mock_connect: MagicMock, policy: str) -> None:
+    conn, cur = _connection()
+    cur.fetchall.return_value = [("id", "int", False, False)]
+    mock_connect.return_value = conn
+    config = _config(manage_table=False, on_schema_change=policy)
+    destination = SQLServerDestination()
+    options = _managed_options({"id": "integer", "extra": "string"})
+
+    if policy == "fail":
+        with pytest.raises(ValueError, match="extra.*not present"):
+            destination.prepare_table([{"id": 1, "extra": "x"}], config, options, dry_run=False)
+    else:
+        preparation = destination.prepare_table(
+            [{"id": 1, "extra": "x"}], config, options, dry_run=False
+        )
+        assert preparation.records == [{"id": 1}]
+        assert "Ignoring new source column" in preparation.warnings[0]
+
+
+def test_sqlserver_managed_type_mapping_bounds_max_key_types() -> None:
+    mapping = SQLServerDestination._managed_sqlserver_type
+    assert mapping("string") == "NVARCHAR(MAX)"
+    assert mapping("string", key=True) == "NVARCHAR(450)"
+    assert mapping("number") == "DECIMAL(38, 18)"
+    assert mapping("integer") == "BIGINT"
+    assert mapping("boolean") == "BIT"
+    assert mapping("timestamp") == "DATETIME2(7)"
+    assert mapping("date") == "DATE"
+    assert mapping("json") == "NVARCHAR(MAX)"
+    assert mapping(None) == "NVARCHAR(MAX)"
+    assert mapping(None, key=True) == "NVARCHAR(450)"
 
 
 def test_bracket_quoting_is_componentwise_and_escapes_closing_brackets() -> None:
@@ -221,7 +320,6 @@ def test_merge_updates_existing_and_inserts_missing(mock_connect: MagicMock) -> 
         "JOIN sys.columns AS c ON c.object_id = i.object_id "
         "AND c.column_id = ic.column_id "
         "WHERE s.name = %s AND t.name = %s AND i.is_unique = 1 "
-        "AND (i.is_primary_key = 1 OR i.is_unique_constraint = 1) "
         "AND i.is_disabled = 0 AND i.has_filter = 0 "
         "ORDER BY i.name, ic.key_ordinal"
     )

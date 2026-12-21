@@ -217,7 +217,7 @@ class BaseSqlDestination:
         source_by_name = dict(self._managed_known_columns)
         source_by_name.update(normalized_batch)
         source_columns = list(source_by_name.values())
-        active_upsert_keys = list(cfg.upsert_key) if sync_options.mode != "replace" else []
+        active_upsert_keys = list(cfg.upsert_key or []) if sync_options.mode != "replace" else []
         missing_keys = [
             column
             for column in active_upsert_keys

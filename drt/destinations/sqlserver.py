@@ -250,7 +250,6 @@ class SQLServerDestination(BaseSqlDestination):
             "AND c.column_id = ic.column_id "
             "WHERE s.name = %s AND t.name = %s "
             "AND i.is_unique = 1 "
-            "AND (i.is_primary_key = 1 OR i.is_unique_constraint = 1) "
             "AND i.is_disabled = 0 AND i.has_filter = 0 "
             "ORDER BY i.name, ic.key_ordinal"
         )
@@ -1135,33 +1134,50 @@ class SQLServerDestination(BaseSqlDestination):
     def _supports_runtime_delete_guards(self) -> bool:
         return True
 
+    @staticmethod
+    def _managed_describe_query() -> str:
+        return (
+            "SELECT c.name, ty.name, c.is_nullable, "
+            "CASE WHEN dc.object_id IS NOT NULL OR c.is_identity = 1 "
+            "OR c.is_computed = 1 OR c.generated_always_type <> 0 "
+            "OR ty.name IN ('timestamp', 'rowversion') THEN 1 ELSE 0 END, "
+            "c.is_identity, c.is_computed, c.generated_always_type "
+            "FROM sys.columns AS c "
+            "JOIN sys.tables AS t ON t.object_id = c.object_id "
+            "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+            "JOIN sys.types AS ty ON ty.user_type_id = c.user_type_id "
+            "LEFT JOIN sys.default_constraints AS dc "
+            "ON dc.parent_object_id = c.object_id AND dc.parent_column_id = c.column_id "
+            "WHERE s.name = %s AND t.name = %s ORDER BY c.column_id"
+        )
+
     def _managed_describe_table(
         self, cur: Any, config: SQLServerDestinationConfig
     ) -> list[DestinationTableColumn]:
         schema, table = _split_table(config.table, config.schema_)
-        cur.execute(
-            "SELECT c.column_name, c.data_type, c.is_nullable, c.column_default, "
-            "COLUMNPROPERTY(OBJECT_ID(c.table_schema + '.' + c.table_name), "
-            "c.column_name, 'IsIdentity'), "
-            "COLUMNPROPERTY(OBJECT_ID(c.table_schema + '.' + c.table_name), "
-            "c.column_name, 'IsComputed') "
-            "FROM INFORMATION_SCHEMA.COLUMNS AS c WHERE c.table_schema = %s "
-            "AND c.table_name = %s ORDER BY c.ordinal_position",
-            (schema, table),
-        )
+        cur.execute(self._managed_describe_query(), (schema, table))
         result: list[DestinationTableColumn] = []
         generated_columns: set[str] = set()
         for row in cur.fetchall():
             data_type = str(row[1]).lower()
-            generated = bool(row[4]) or bool(row[5]) or data_type in {"timestamp", "rowversion"}
+            generated = (
+                (len(row) > 4 and bool(row[4]))
+                or (len(row) > 5 and bool(row[5]))
+                or (len(row) > 6 and bool(row[6]))
+                or data_type in {"timestamp", "rowversion"}
+            )
             if generated:
                 generated_columns.add(str(row[0]).casefold())
             result.append(
                 DestinationTableColumn(
                     name=str(row[0]),
                     data_type=str(row[1]),
-                    nullable=str(row[2]).upper() == "YES",
-                    has_default=row[3] is not None or generated,
+                    nullable=(
+                        bool(row[2])
+                        if isinstance(row[2], (bool, int))
+                        else str(row[2]).upper() == "YES"
+                    ),
+                    has_default=bool(row[3]) or generated,
                 )
             )
         self._managed_generated_columns = generated_columns
@@ -1183,32 +1199,22 @@ class SQLServerDestination(BaseSqlDestination):
     def _managed_validate_upsert_constraint(
         self, cur: Any, config: SQLServerDestinationConfig, upsert_keys: list[str]
     ) -> None:
-        if not upsert_keys:
+        if config.mode != "merge" or not upsert_keys:
             return
         schema, table = _split_table(config.table, config.schema_)
-        cur.execute(
-            "SELECT kc.name, col.name, ic.key_ordinal, col.is_nullable, ty.name "
-            "FROM sys.key_constraints AS kc "
-            "JOIN sys.tables AS t ON t.object_id = kc.parent_object_id "
-            "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
-            "JOIN sys.index_columns AS ic ON ic.object_id = t.object_id "
-            "AND ic.index_id = kc.unique_index_id "
-            "JOIN sys.columns AS col ON col.object_id = t.object_id "
-            "AND col.column_id = ic.column_id "
-            "JOIN sys.types AS ty ON ty.user_type_id = col.user_type_id "
-            "WHERE s.name = %s AND t.name = %s ORDER BY kc.name, ic.key_ordinal",
-            (schema, table),
-        )
+        cur.execute(self._merge_constraint_query(), (schema, table))
         indexes: dict[str, list[str]] = {}
         for row in cur.fetchall():
             indexes.setdefault(str(row[0]), []).append(str(row[1]))
         wanted = {key.casefold() for key in upsert_keys}
         if not any(
-            {column.casefold() for column in values} == wanted for values in indexes.values()
+            len(values) == len(wanted) and {column.casefold() for column in values} == wanted
+            for values in indexes.values()
         ):
             raise ValueError(
-                f"Destination table {self._table_name(config)!r} must have a full PRIMARY KEY "
-                f"or UNIQUE constraint exactly covering destination.upsert_key {upsert_keys}."
+                f"Destination table {self._table_name(config)!r} must have a PRIMARY KEY or "
+                f"UNIQUE index exactly covering destination.upsert_key {upsert_keys}; drt "
+                "never adds or changes constraints on an existing table."
             )
 
     @staticmethod
@@ -1216,21 +1222,29 @@ class SQLServerDestination(BaseSqlDestination):
         return identifier.casefold()
 
     @staticmethod
+    def _managed_types_compatible(source_type: str, destination_type: str) -> bool:
+        source_family = _sql_type_family(source_type)
+        destination_family = _sql_type_family(destination_type)
+        if source_family in {"json", "array"} and destination_family == "text":
+            return True
+        return BaseSqlDestination._managed_types_compatible(source_type, destination_type)
+
+    @staticmethod
     def _managed_sqlserver_type(source_type: str | None, *, key: bool = False) -> str:
         family = _sql_type_family(source_type or "")
-        if key and family == "text":
-            return "nvarchar(450)"
+        if key and family in {"", "text", "json", "array"}:
+            return "NVARCHAR(450)"
         return {
-            "integer": "bigint",
-            "number": "decimal(38, 18)",
-            "boolean": "bit",
-            "timestamp": "datetime2(7)",
-            "date": "date",
-            "json": "nvarchar(max)",
-            "binary": "varbinary(max)",
-            "array": "nvarchar(max)",
-            "text": "nvarchar(max)",
-        }.get(family, "nvarchar(450)" if key else "nvarchar(max)")
+            "integer": "BIGINT",
+            "number": "DECIMAL(38, 18)",
+            "boolean": "BIT",
+            "timestamp": "DATETIME2(7)",
+            "date": "DATE",
+            "json": "NVARCHAR(MAX)",
+            "binary": "VARBINARY(MAX)",
+            "array": "NVARCHAR(MAX)",
+            "text": "NVARCHAR(MAX)",
+        }.get(family, "NVARCHAR(450)" if key else "NVARCHAR(MAX)")
 
     def _managed_build_create_table(
         self,
@@ -1248,9 +1262,17 @@ class SQLServerDestination(BaseSqlDestination):
             nullability = " NOT NULL" if column.casefold() in key_names else " NULL"
             definitions.append(f"{bracket_quote_ident_part(column)} {data_type}{nullability}")
         if upsert_keys:
-            keys = ", ".join(bracket_quote_ident_part(key) for key in upsert_keys)
+            names_by_case = {column.casefold(): column for column in columns}
+            keys = ", ".join(
+                bracket_quote_ident_part(names_by_case.get(key.casefold(), key))
+                for key in upsert_keys
+            )
             definitions.append(f"PRIMARY KEY ({keys})")
-        return f"CREATE TABLE {self._table_ident(config)} ({', '.join(definitions)})"
+        qualified_literal = self._table_name(config).replace("'", "''")
+        return (
+            f"IF OBJECT_ID(N'{qualified_literal}', N'U') IS NULL BEGIN "
+            f"CREATE TABLE {self._table_ident(config)} ({', '.join(definitions)}) END"
+        )
 
     def _managed_build_add_column(
         self, config: SQLServerDestinationConfig, column: str, source_type: str | None
@@ -1259,6 +1281,20 @@ class SQLServerDestination(BaseSqlDestination):
             f"ALTER TABLE {self._table_ident(config)} ADD "
             f"{bracket_quote_ident_part(column)} {self._managed_sqlserver_type(source_type)} NULL"
         )
+
+    @staticmethod
+    def _managed_is_duplicate_column_error(exc: Exception) -> bool:
+        return SQLServerDestination._error_number(exc) == 2705
+
+    @staticmethod
+    def _managed_is_permission_error(exc: Exception) -> bool:
+        return isinstance(exc, PermissionError) or SQLServerDestination._error_number(exc) in {
+            229,
+            262,
+            15151,
+            15247,
+            2760,
+        }
 
     def _build_swap_delete_count(self, table: str, shadow: str, upsert_cols: list[str]) -> Any:
         raise ValueError("SQL Server destination does not support replace_strategy: swap.")

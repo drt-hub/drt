@@ -112,23 +112,163 @@ def _config(
     *,
     mode: str = "insert",
     upsert_key: list[str] | None = None,
+    manage_table: bool | None = None,
+    on_schema_change: str | None = None,
 ) -> SQLServerDestinationConfig:
-    return SQLServerDestinationConfig(
-        type="sqlserver",
-        host=container.get_container_host_ip(),
-        port=int(container.get_exposed_port(1433)),
-        database="tempdb",
-        user="SA",
-        password=_PASSWORD,
-        table=table,
-        mode=mode,  # type: ignore[arg-type]
-        upsert_key=upsert_key,
-        introspect_schema=False,
-    )
+    values: dict[str, Any] = {
+        "type": "sqlserver",
+        "host": container.get_container_host_ip(),
+        "port": int(container.get_exposed_port(1433)),
+        "database": "tempdb",
+        "user": "SA",
+        "password": _PASSWORD,
+        "table": table,
+        "mode": mode,
+        "upsert_key": upsert_key,
+        "introspect_schema": False,
+    }
+    if manage_table is not None:
+        values["manage_table"] = manage_table
+    if on_schema_change is not None:
+        values["on_schema_change"] = on_schema_change
+    return SQLServerDestinationConfig(**values)
 
 
 def _drop(container: Any, table: str) -> None:
     _execute(container, f"DROP TABLE IF EXISTS {bracket_quote_ident(table)}")
+
+
+def test_sqlserver_managed_table_create_and_type_mapping(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_managed_create"
+    _drop(sqlserver, table)
+    config = _config(
+        sqlserver,
+        table,
+        upsert_key=["id"],
+        manage_table=True,
+    )
+    options = SyncOptions()
+    options._source_column_types = {
+        "id": "integer",
+        "name": "string",
+        "amount": "number",
+        "active": "boolean",
+    }
+    result = SQLServerDestination().load(
+        [{"id": 1, "name": "Ada", "amount": 12.5, "active": True}],
+        config,
+        options,
+    )
+
+    assert result.success == 1
+    assert _rows(
+        sqlserver,
+        "SELECT c.name, ty.name, c.max_length "
+        "FROM sys.columns AS c JOIN sys.tables AS t ON t.object_id = c.object_id "
+        "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+        "JOIN sys.types AS ty ON ty.user_type_id = c.user_type_id "
+        "WHERE s.name = 'dbo' AND t.name = 'drt_sqlserver_managed_create' "
+        "ORDER BY c.column_id",
+    ) == [
+        ("id", "bigint", 8),
+        ("name", "nvarchar", -1),
+        ("amount", "decimal", 17),
+        ("active", "bit", 1),
+    ]
+
+
+def test_sqlserver_managed_table_appends_nullable_column(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_managed_append"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        "CREATE TABLE [dbo].[drt_sqlserver_managed_append] ([id] INT NOT NULL PRIMARY KEY)",
+    )
+    result = SQLServerDestination().load(
+        [{"id": 1, "note": "added"}],
+        _config(sqlserver, table, manage_table=False, on_schema_change="append_new_columns"),
+        SyncOptions(),
+    )
+    assert result.success == 1
+    assert _rows(sqlserver, "SELECT [id], [note] FROM [dbo].[drt_sqlserver_managed_append]") == [
+        (1, "added")
+    ]
+    assert _rows(
+        sqlserver,
+        "SELECT is_nullable FROM INFORMATION_SCHEMA.COLUMNS "
+        "WHERE table_schema = 'dbo' AND table_name = 'drt_sqlserver_managed_append' "
+        "AND column_name = 'note'",
+    ) == [("YES",)]
+
+
+def test_sqlserver_managed_table_drift_fail_and_ignore(sqlserver: Any) -> None:
+    fail_table = "dbo.drt_sqlserver_managed_fail"
+    ignore_table = "dbo.drt_sqlserver_managed_ignore"
+    for table in (fail_table, ignore_table):
+        _drop(sqlserver, table)
+        _execute(
+            sqlserver,
+            f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NOT NULL PRIMARY KEY)",
+        )
+
+    with pytest.raises(ValueError, match="extra.*not present"):
+        SQLServerDestination().load(
+            [{"id": 1, "extra": "rejected"}],
+            _config(sqlserver, fail_table, on_schema_change="fail"),
+            SyncOptions(),
+        )
+
+    result = SQLServerDestination().load(
+        [{"id": 1, "extra": "ignored"}],
+        _config(sqlserver, ignore_table, on_schema_change="ignore"),
+        SyncOptions(),
+    )
+    assert result.success == 1
+    assert _rows(sqlserver, f"SELECT [id] FROM {bracket_quote_ident(ignore_table)}") == [(1,)]
+
+
+def test_sqlserver_managed_table_hostile_identifier_and_case_insensitive_columns(
+    sqlserver: Any,
+) -> None:
+    table = "dbo.drt_sqlserver_managed_bracket]name"
+    _drop(sqlserver, table)
+    options = SyncOptions()
+    options._source_column_types = {"ID": "integer", "Display]Name": "string"}
+    result = SQLServerDestination().load(
+        [{"ID": 1, "Display]Name": "Ada"}],
+        _config(sqlserver, table, manage_table=True, upsert_key=["id"]),
+        options,
+    )
+    assert result.success == 1
+    assert _rows(
+        sqlserver,
+        "SELECT [ID], [Display]]Name] FROM [dbo].[drt_sqlserver_managed_bracket]]name]",
+    ) == [(1, "Ada")]
+
+
+def test_sqlserver_managed_table_composite_merge_key(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_managed_composite"
+    _drop(sqlserver, table)
+    config = _config(
+        sqlserver,
+        table,
+        mode="merge",
+        upsert_key=["tenant_id", "user_id"],
+        manage_table=True,
+    )
+    destination = SQLServerDestination()
+    options = SyncOptions()
+    options._source_column_types = {
+        "tenant_id": "integer",
+        "user_id": "integer",
+        "name": "string",
+    }
+    result = destination.load([{"tenant_id": 7, "user_id": 1, "name": "Ada"}], config, options)
+    assert result.success == 1
+    assert _rows(
+        sqlserver,
+        "SELECT [tenant_id], [user_id], [name] FROM [dbo].[drt_sqlserver_managed_composite]",
+    ) == [(7, 1, "Ada")]
 
 
 def test_sqlserver_append_only_insert_and_bracket_quoted_target(sqlserver: Any) -> None:

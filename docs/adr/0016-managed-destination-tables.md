@@ -85,8 +85,9 @@ managed encoding safely.
 
 ### 5. Phasing
 
-Postgres and MySQL first, with ClickHouse now following through the same additive capability while
-keeping its HTTP insert path separate. Snowflake, BigQuery, and Databricks remain future phases.
+Postgres and MySQL first, with ClickHouse following through the same additive capability while
+keeping its HTTP insert path separate, and SQL Server now following through the DB-API SQL base
+with bracket-quoted T-SQL DDL. Snowflake, BigQuery, and Databricks remain future phases.
 `plan_coverage` gets a line per destination as it lands. Each SQL dialect keeps its DDL behind its
 existing destination seam; ClickHouse intentionally does not inherit the DB-API `sql_base` path.
 

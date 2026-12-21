@@ -68,6 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **SQL Server managed destination tables** ([#1461](https://github.com/drt-hub/drt/issues/1461), v1.5.4 plan item 1): `manage_table` and `on_schema_change` now support bracket-quoted SQL Server `CREATE TABLE` / nullable `ALTER TABLE ADD` reconciliation, conservative SQL Server type mapping, case-insensitive catalog matching, generated-column protection, and existing merge-key index verification. Dry runs and plans preview the DDL without executing it; drt never drops, renames, retypes, or changes constraints.
+
 ### Changed
 
 - **Static AI context blocks** (ADR 0028, fourth amendment PR 3): `sync.ai.context`
