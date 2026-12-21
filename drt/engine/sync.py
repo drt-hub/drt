@@ -879,8 +879,14 @@ def _execute_ai_batch(
     cache_seen: set[str] | None = None,
     prompt_template: str | None = None,
     prompt_source: dict[str, Any] | None = None,
-) -> tuple[list[dict[str, Any]], list[tuple[int, dict[str, Any], AiOutcome]]]:
-    """Enrich a bounded batch concurrently, preserving input order."""
+    shutdown_event: threading.Event | None = None,
+) -> tuple[list[dict[str, Any]], list[tuple[int, dict[str, Any], AiOutcome]], list[int]]:
+    """Enrich a bounded batch concurrently, preserving input order.
+
+    The third return value contains original row indices cancelled before a
+    provider call was made.  They are intentionally separate from failures:
+    cancellation is replayable work, not a DLQ outcome.
+    """
     requests: list[tuple[int, dict[str, Any], AiRequest]] = []
     request_by_index: dict[int, AiRequest] = {}
     cached_successes: list[tuple[int, dict[str, Any]]] = []
@@ -941,7 +947,7 @@ def _execute_ai_batch(
         item: tuple[int, dict[str, Any], AiRequest],
     ) -> tuple[int, dict[str, Any], AiOutcome]:
         index, record, request = item
-        if stop_event.is_set():
+        if stop_event.is_set() or (shutdown_event is not None and shutdown_event.is_set()):
             return index, record, AiOutcome("delivery_unknown", error_category="cancelled")
         try:
             outcome = _generate_ai_with_policy(
@@ -987,6 +993,7 @@ def _execute_ai_batch(
         worker_thread.start()
 
     stopped_after_failure = False
+    cancelled_indices: list[int] = []
     for _ in requests:
         kind, payload = result_queue.get()
         if kind == "error":
@@ -999,6 +1006,7 @@ def _execute_ai_batch(
                 worker_thread.join(max(0.0, deadline - time.monotonic()))
             raise payload
         if payload[2].error_category == "cancelled":
+            cancelled_indices.append(payload[0])
             continue
         completed.append(payload)
         if (
@@ -1052,7 +1060,7 @@ def _execute_ai_batch(
         else:
             failures.append((index, record, outcome))
     successes = [successes_by_index[index] for index in sorted(successes_by_index)]
-    return successes, failures
+    return successes, failures, sorted(cancelled_indices)
 
 
 class _stage_ctx:
@@ -3072,6 +3080,7 @@ def _run_sync_body(
                 row.get(cursor_field) if cursor_field is not None else None for row in record_batch
             ]
             cursor_value_before_batch = new_cursor_value
+            ai_batch_interrupted = False
             batch_pre_metadata_records: list[dict[str, Any] | None] = [None] * len(record_batch)
             # Cooperative shutdown — break before processing this batch.
             # Existing batches are already finalized; partial state save below
@@ -3307,7 +3316,7 @@ def _run_sync_body(
                 ai_input_records = [dict(record) for record in record_batch]
                 ai_cache_candidates: list[tuple[dict[str, Any], str, AiCacheEntry]] = []
                 ai_cache_skipped: list[int] = []
-                ai_successes, ai_failures = _execute_ai_batch(
+                ai_successes, ai_failures, ai_cancelled_indices = _execute_ai_batch(
                     ai_input_records,
                     ai_config,
                     ai_adapter,
@@ -3322,6 +3331,7 @@ def _run_sync_body(
                     cache_seen=ai_cache_seen,
                     prompt_template=ai_prompt_template,
                     prompt_source=ai_prompt_source,
+                    shutdown_event=stop_event,
                 )
                 total_result.ai_rows_skipped_unchanged += len(ai_cache_skipped)
                 cache_entries_by_record = {
@@ -3423,9 +3433,12 @@ def _run_sync_body(
                                 ai_safe_cursor_value = candidate
                         new_cursor_value = ai_safe_cursor_value
 
+                cancelled_indices = set(ai_cancelled_indices)
                 failed_indices = {failed_index for failed_index, _, _ in ai_failures}
                 successful_original_indices = [
-                    index for index in range(len(record_batch)) if index not in failed_indices
+                    index
+                    for index in range(len(record_batch))
+                    if index not in failed_indices and index not in cancelled_indices
                 ]
                 record_batch = ai_successes
                 batch_ai_cache_entries = [
@@ -3458,7 +3471,48 @@ def _run_sync_body(
                             ai_safe_cursor_value = candidate
                     if ai_watermark_ceiling is not None:
                         new_cursor_value = ai_safe_cursor_value
+                if ai_cancelled_indices:
+                    first_cancelled_index = min(ai_cancelled_indices)
+                    first_cancelled_cursor = batch_cursor_values[first_cancelled_index]
+                    if first_cancelled_cursor is None:
+                        safe_cursor_value = last_cursor_value
+                    else:
+                        first_cancelled_value = _stringify_cursor_value(first_cancelled_cursor)
+                        safe_cursor_value = (
+                            cursor_value_before_batch
+                            if cursor_value_before_batch is not None
+                            and _cursor_gt(first_cancelled_value, cursor_value_before_batch)
+                            else last_cursor_value
+                        )
+                        for index in range(first_cancelled_index):
+                            cursor = batch_cursor_values[index]
+                            if cursor is None:
+                                continue
+                            candidate = _stringify_cursor_value(cursor)
+                            if not _cursor_gt(first_cancelled_value, candidate):
+                                continue
+                            if safe_cursor_value is None or _cursor_gt(
+                                candidate, safe_cursor_value
+                            ):
+                                safe_cursor_value = candidate
+                    if (
+                        ai_watermark_ceiling is not None
+                        and ai_safe_cursor_value is not None
+                        and (
+                            safe_cursor_value is None
+                            or _cursor_gt(safe_cursor_value, ai_safe_cursor_value)
+                        )
+                    ):
+                        safe_cursor_value = ai_safe_cursor_value
+                    new_cursor_value = safe_cursor_value
+                    ai_batch_interrupted = True
+                    stream_consumed = False
+                    total_result.interrupted = True
+                    sync.sync._interrupted = True
+                    observer.on_interrupted(sync.name, batches_processed)
                 if not record_batch:
+                    if ai_batch_interrupted:
+                        break
                     continue
 
             # Opt-in engine metadata columns (#762). Applied last — after
@@ -3599,6 +3653,8 @@ def _run_sync_body(
                 total_result.skipped += batch_len_before - len(record_batch)
                 total_result.skipped_duplicate += batch_len_before - len(record_batch)
                 if not record_batch:
+                    if ai_batch_interrupted:
+                        break
                     continue
 
             if is_staged:
@@ -3791,6 +3847,8 @@ def _run_sync_body(
                 break
 
             batches_processed += 1
+            if ai_batch_interrupted:
+                break
     finally:
         total_result._stream_consumed = stream_consumed
         extract_span.set_attribute("extract.rows_extracted", total_result.rows_extracted)
