@@ -4,8 +4,9 @@ from __future__ import annotations
 
 import json
 from concurrent.futures import ThreadPoolExecutor
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
+from decimal import Decimal
 from pathlib import Path
 
 import pytest
@@ -51,8 +52,9 @@ class MemoryObjectClient:
         return sorted(key for key in self.objects if key.startswith(prefix))
 
 
-class _HashableDict(dict[str, object]):
-    __hash__ = object.__hash__
+@dataclass(frozen=True)
+class _RecordWithUnknownField(AiBatchRecord):
+    unknown: str = "must-not-be-serialized"
 
 
 def _record(run_id: str = "run-1") -> AiBatchRecord:
@@ -73,8 +75,6 @@ def _record(run_id: str = "run-1") -> AiBatchRecord:
             )
         },
         custom_id_secret=_SECRET,
-        manifest_allowlist=("customer_id", "email"),
-        mask_contract={"customer_id": "hash", "email": "redact"},
     )
 
 
@@ -191,7 +191,6 @@ def _record_with_entry(
     cursor: object = None,
     identity_hash: str = "sha256:" + "c" * 64,
     custom_id: str | None = None,
-    mask_contract: dict[str, object] | None = None,
 ) -> AiBatchRecord:
     entry_id = custom_id or _custom_id("run-1", 0)
     row = post_mask_row if isinstance(post_mask_row, dict) else post_mask_row
@@ -200,63 +199,31 @@ def _record_with_entry(
         custom_id_manifest={
             entry_id: AiBatchManifestEntry(entry_id, row, cursor, identity_hash)  # type: ignore[arg-type]
         },
-        manifest_allowlist=tuple(row) if isinstance(row, dict) else (),
-        mask_contract=mask_contract or {},
     )
 
 
-def test_manifest_validation_rejects_nested_sensitive_data_and_bad_shapes(
+def test_manifest_validation_rejects_bad_shapes_and_unsupported_values(
     tmp_path: Path,
 ) -> None:
     store = LocalAiBatchStore(tmp_path)
     invalid_records = [
         _record_with_entry("not-an-object"),
-        _record_with_entry({"nested": [{"password": "secret"}]}),
         _record_with_entry({}, identity_hash="not-a-hash"),
-        _record_with_entry({}, cursor=[]),
+        _record_with_entry({}, cursor=("tuple",)),
         _record_with_entry({"value": {1, 2}}),
-        _record_with_entry({"email": "raw"}, mask_contract={"email": []}),
+        _record_with_entry({"value": object()}),
     ]
     for invalid in invalid_records:
         with pytest.raises(AiBatchCorruptError):
             store.create_prepared(invalid)
 
 
-@pytest.mark.parametrize(
-    "post_mask_row",
-    [
-        {"nested": ({"password": "secret"},)},
-        {"nested": {_HashableDict({"authorization": "secret"})}},
-        {"nested": (object(),)},
-        {"nested": [bytearray(b"not-json")]},
-    ],
-)
-def test_manifest_screening_walks_nested_containers_and_rejects_unknown_values(
-    tmp_path: Path, post_mask_row: dict[str, object]
-) -> None:
-    with pytest.raises(AiBatchCorruptError):
-        LocalAiBatchStore(tmp_path).create_prepared(_record_with_entry(post_mask_row))
-
-
-def test_manifest_screening_accepts_nested_tuples_before_json_normalization(
-    tmp_path: Path,
-) -> None:
-    row = {"nested": ("safe", {"value": "also-safe"})}
-    assert LocalAiBatchStore(tmp_path).create_prepared(_record_with_entry(row)).custom_id_manifest
-
-
-def test_manifest_validation_collects_nested_strings_and_accepts_truncation(
+def test_manifest_validation_accepts_nested_json_values(
     tmp_path: Path,
 ) -> None:
     store = LocalAiBatchStore(tmp_path)
     safe = _record_with_entry({"nested": ["safe"]})
     assert store.create_prepared(safe).custom_id_manifest
-
-    truncated = _record_with_entry(
-        {"email": "abc"},
-        mask_contract={"email": {"strategy": "truncate", "length": 3}},
-    )
-    assert LocalAiBatchStore(tmp_path / "second").create_prepared(truncated).custom_id_manifest
 
 
 def test_manifest_validation_rejects_identity_embedded_in_custom_id(tmp_path: Path) -> None:
@@ -695,25 +662,40 @@ def test_corrupt_record_blocks_reads_and_cannot_be_overwritten(tmp_path: Path) -
         store.create_prepared(_record())
 
 
-def test_sensitive_manifest_fields_and_invalid_custom_ids_are_rejected(tmp_path: Path) -> None:
+def test_unknown_record_fields_are_rejected_on_write(tmp_path: Path) -> None:
+    base = _record()
+    with pytest.raises(AiBatchCorruptError, match="unsupported or missing fields"):
+        LocalAiBatchStore(tmp_path).create_prepared(_RecordWithUnknownField(**base.__dict__))
+
+
+def test_unknown_record_fields_are_rejected_on_read(tmp_path: Path) -> None:
     store = LocalAiBatchStore(tmp_path)
-    sensitive = _record()
-    sensitive_id = _custom_id("sensitive", 0)
-    sensitive = AiBatchRecord(
-        **{
-            **sensitive.__dict__,
-            "custom_id_manifest": {
-                sensitive_id: AiBatchManifestEntry(
-                    sensitive_id,
-                    {"api_key": "secret", "name": "masked"},
-                    None,
-                    "sha256:" + "a" * 64,
-                )
-            },
-        }
+    store.create_prepared(_record())
+    path = tmp_path / ".drt/state/ai-batch/enrich.json"
+    saved = json.loads(path.read_text())
+    saved["headers"] = {"Authorization": "must-not-be-stored"}
+    path.write_text(json.dumps(saved))
+    with pytest.raises(AiBatchCorruptError, match="unsupported or missing fields"):
+        store.get("enrich")
+
+
+def test_post_mask_row_is_a_named_contract_not_a_sensitive_name_denylist(
+    tmp_path: Path,
+) -> None:
+    store = LocalAiBatchStore(tmp_path)
+    masked_id = _custom_id("run-1", 0)
+    post_masked = replace(
+        _record(),
+        custom_id_manifest={
+            masked_id: AiBatchManifestEntry(
+                masked_id,
+                {"api_key": "[REDACTED]", "nested": {"authorization": "[REDACTED]"}},
+                None,
+                "sha256:" + "a" * 64,
+            )
+        },
     )
-    with pytest.raises(AiBatchCorruptError):
-        store.create_prepared(sensitive)
+    assert store.create_prepared(post_masked).custom_id_manifest
 
     invalid = _record()
     invalid = AiBatchRecord(
@@ -757,21 +739,6 @@ def test_raw_custom_id_and_unmasked_snapshot_value_are_rejected(tmp_path: Path) 
     )
     with pytest.raises(AiBatchCorruptError, match="custom_id"):
         store.create_prepared(identity_fragment)
-
-    unmasked_id = _custom_id("run-1", 0)
-    unmasked = replace(
-        _record(),
-        custom_id_manifest={
-            unmasked_id: AiBatchManifestEntry(
-                unmasked_id,
-                {"customer_id": "a" * 64, "email": "raw@example.test"},
-                None,
-                "sha256:" + "a" * 64,
-            )
-        },
-    )
-    with pytest.raises(AiBatchCorruptError, match="not masked"):
-        store.create_prepared(unmasked)
 
 
 def test_get_rejects_a_record_under_the_wrong_sync_path(tmp_path: Path) -> None:
@@ -827,18 +794,12 @@ def test_local_store_rejects_malformed_json_during_read_and_update(tmp_path: Pat
         store.create_prepared(_record())
 
 
-def test_record_json_rejects_non_list_allowlist_and_audit(tmp_path: Path) -> None:
+def test_record_json_rejects_invalid_audit_shapes(tmp_path: Path) -> None:
     store = LocalAiBatchStore(tmp_path)
     store.create_prepared(_record())
     path = tmp_path / ".drt/state/ai-batch/enrich.json"
     saved = json.loads(path.read_text())
 
-    saved["manifest_allowlist"] = "email"
-    path.write_text(json.dumps(saved))
-    with pytest.raises(AiBatchCorruptError, match="manifest_allowlist"):
-        store.get("enrich")
-
-    saved["manifest_allowlist"] = ["customer_id", "email"]
     saved["last_applied_identity_hashes"] = "not-a-list"
     path.write_text(json.dumps(saved))
     with pytest.raises(AiBatchCorruptError, match="identity audit"):
@@ -922,14 +883,6 @@ def test_record_validation_rejects_fencing_contract_and_audit_shapes(tmp_path: P
     invalid_records = [
         replace(_record(), fencing_token=-1),
         replace(_record(), fencing_token=True),  # type: ignore[arg-type]
-        replace(_record(), manifest_allowlist="email"),  # type: ignore[arg-type]
-        replace(_record(), manifest_allowlist=("email", "email")),
-        replace(_record(), manifest_allowlist=(1,)),  # type: ignore[arg-type]
-        replace(_record(), mask_contract=[]),  # type: ignore[arg-type]
-        replace(_record(), mask_contract={"raw": "hash"}),
-        replace(_record(), mask_contract={"email": "unknown"}),
-        replace(_record(), mask_contract={"email": {"extra": True}}),
-        replace(_record(), mask_contract={"email": {"strategy": "truncate"}}),
         replace(_record(), last_applied_run_id=""),
         replace(_record(), last_applied_at="not-a-time"),
         replace(_record(), last_applied_identity_hashes=("raw-id",)),
@@ -945,6 +898,26 @@ def test_record_validation_rejects_fencing_contract_and_audit_shapes(tmp_path: P
     for invalid in invalid_records:
         with pytest.raises(AiBatchCorruptError):
             store.create_prepared(invalid)
+
+
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        ("tuple", ("cursor",)),
+        ("set", {"value"}),
+        ("bytes", b"value"),
+        ("object", object()),
+        ("decimal", Decimal("1.0")),
+    ],
+)
+def test_post_mask_rows_and_cursors_reject_non_json_types(
+    tmp_path: Path, unsupported: tuple[str, object]
+) -> None:
+    label, value = unsupported
+    row = {"nested": value} if label != "tuple" else {}
+    cursor = value if label == "tuple" else None
+    with pytest.raises(AiBatchCorruptError, match="unsupported|JSON-safe"):
+        LocalAiBatchStore(tmp_path).create_prepared(_record_with_entry(row, cursor=cursor))
 
 
 def test_epoch_alias_and_naive_timestamps_are_normalized(tmp_path: Path) -> None:
@@ -1066,8 +1039,6 @@ def test_json_shapes_and_path_identity_are_strict(tmp_path: Path) -> None:
         "expires_at": "2026-12-21T00:00:00+00:00",
         "fencing_token": 0,
         "custom_id_secret": _SECRET,
-        "manifest_allowlist": [],
-        "mask_contract": {},
         "updated_at": None,
         "batch_id": None,
         "lease": None,

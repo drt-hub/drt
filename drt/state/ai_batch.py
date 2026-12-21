@@ -22,7 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Literal, Protocol, TypeVar, runtime_checkable
+from typing import Any, Literal, Protocol, TypeAlias, TypeVar, runtime_checkable
 from urllib.parse import quote
 
 from drt.state._atomic import atomic_write_json
@@ -63,12 +63,12 @@ _CUSTOM_ID = re.compile(r"^drt_[0-9a-f]{32}$")
 _IDENTITY_HASH = re.compile(r"^(?:sha256:)?[a-f0-9]{16,64}$")
 _LEASE_OWNER = re.compile(r"^.+\|epoch=(?P<epoch>[1-9][0-9]*)\|token=(?P<token>[0-9a-f]{32})$")
 _IDENTITY_FRAGMENT_LENGTH = 8
-_SENSITIVE_FIELD = re.compile(
-    r"(?:api[_-]?key|access[_-]?token|authorization|password|secret|prompt|raw[_-]?error|exception)",
-    re.IGNORECASE,
-)
 _ResultT = TypeVar("_ResultT")
 _Clock = Callable[[], datetime]
+
+JsonScalar: TypeAlias = None | bool | int | float | str
+JsonValue: TypeAlias = JsonScalar | list["JsonValue"] | dict[str, "JsonValue"]
+AiBatchPostMaskRow: TypeAlias = dict[str, JsonValue]
 
 
 class AiBatchSidecarError(RuntimeError):
@@ -120,16 +120,16 @@ class AiBatchAuditEntry:
 
 @dataclass(frozen=True)
 class AiBatchManifestEntry:
-    """The safe recovery data for one submitted request.
+    """Recovery data for one request, including its post-mask row snapshot.
 
-    ``post_mask_row`` is intentionally named for the contract it represents:
-    callers must construct the manifest after the normal masking step.  The
-    sidecar has no prompt, output, credential, or raw-error field.
+    ``post_mask_row`` is by contract the row after the normal masking step.
+    This type has no prompt, output, credential, header, or raw-error field;
+    callers cannot use the sidecar record as a generic payload container.
     """
 
     custom_id: str
-    post_mask_row: dict[str, Any]
-    cursor: Any
+    post_mask_row: AiBatchPostMaskRow
+    cursor: JsonValue
     identity_hash: str
     batch_ordinal: int = 0
 
@@ -137,7 +137,7 @@ class AiBatchManifestEntry:
 _MANIFEST_ENTRY_FIELDS = frozenset(
     {"custom_id", "post_mask_row", "cursor", "identity_hash", "batch_ordinal"}
 )
-_MASK_STRATEGIES = {"hash", "redact", "truncate"}
+_LEASE_FIELDS = frozenset({"owner", "expires_at"})
 _AUDIT_ENTRY_FIELDS = frozenset(
     {
         "generation",
@@ -192,12 +192,6 @@ class AiBatchRecord:
     expires_at: str
     custom_id_manifest: dict[str, AiBatchManifestEntry]
     fencing_token: int = 0
-    # These two fields make the post-mask contract part of the record rather
-    # than an unenforced promise made by the caller.  The allowlist is for
-    # snapshot keys; the contract describes fields which must already have
-    # their configured masked shape.
-    manifest_allowlist: tuple[str, ...] = ()
-    mask_contract: dict[str, Any] = field(default_factory=dict)
     batch_id: str | None = None
     updated_at: str | None = None
     lease: AiBatchLease | None = None
@@ -212,6 +206,29 @@ class AiBatchRecord:
     def epoch(self) -> int:
         """Compatibility name for the fencing token used by lease holders."""
         return self.fencing_token
+
+
+_RECORD_FIELDS = frozenset(
+    {
+        "sync_name",
+        "run_id",
+        "config_fingerprint",
+        "state",
+        "created_at",
+        "expires_at",
+        "custom_id_manifest",
+        "fencing_token",
+        "batch_id",
+        "updated_at",
+        "lease",
+        "last_applied_run_id",
+        "last_applied_at",
+        "last_applied_batch_id",
+        "last_applied_identity_hashes",
+        "custom_id_secret",
+        "audit_trail",
+    }
+)
 
 
 _Update = Callable[[AiBatchRecord | None], tuple[AiBatchRecord, _ResultT]]
@@ -288,59 +305,70 @@ def _parse_timestamp(value: Any, field: str) -> datetime:
     return parsed.astimezone(timezone.utc)
 
 
-def _validate_json_value(value: Any, *, field: str) -> Any:
-    try:
-        encoded = json.dumps(value, allow_nan=False)
-    except (TypeError, ValueError) as exc:
-        raise AiBatchCorruptError(f"batch sidecar field '{field}' is not JSON-safe") from exc
-    return json.loads(encoded)
+def _validate_json_value(value: Any, *, field: str) -> JsonValue:
+    """Validate and normalize one strict JSON value.
+
+    ``json.dumps`` accepts Python tuples and several other container-like
+    objects.  The sidecar deliberately accepts only the JSON data model so a
+    cursor cannot bypass the same recursive validation as a row snapshot.
+    """
+
+    active: set[int] = set()
+
+    def visit(candidate: Any, path: str) -> JsonValue:
+        candidate_type = type(candidate)
+        if candidate is None:
+            return None
+        if candidate_type is bool:
+            return bool(candidate)
+        if candidate_type is int:
+            return int(candidate)
+        if candidate_type is str:
+            return str(candidate)
+        if candidate_type is float:
+            if not math.isfinite(candidate):
+                raise AiBatchCorruptError(f"batch sidecar field '{path}' is not JSON-safe")
+            return float(candidate)
+        if candidate_type is list:
+            marker = id(candidate)
+            if marker in active:
+                raise AiBatchCorruptError(f"batch sidecar field '{path}' is cyclic")
+            active.add(marker)
+            try:
+                return [visit(child, f"{path}[{index}]") for index, child in enumerate(candidate)]
+            finally:
+                active.remove(marker)
+        if candidate_type is dict:
+            marker = id(candidate)
+            if marker in active:
+                raise AiBatchCorruptError(f"batch sidecar field '{path}' is cyclic")
+            active.add(marker)
+            try:
+                normalized: dict[str, JsonValue] = {}
+                for key, child in candidate.items():
+                    if type(key) is not str:
+                        raise AiBatchCorruptError(
+                            f"batch sidecar field '{path}' has a non-string object key"
+                        )
+                    normalized[key] = visit(child, f"{path}.{key}")
+                return normalized
+            finally:
+                active.remove(marker)
+        raise AiBatchCorruptError(
+            f"batch sidecar field '{path}' contains unsupported value type "
+            f"{candidate_type.__name__}"
+        )
+
+    return visit(value, field)
 
 
 def _validate_manifest_entry(entry: AiBatchManifestEntry) -> AiBatchManifestEntry:
+    if set(vars(entry)) != _MANIFEST_ENTRY_FIELDS:
+        raise AiBatchCorruptError("batch manifest entry contains unsupported or missing fields")
     if not isinstance(entry.custom_id, str) or not _CUSTOM_ID.fullmatch(entry.custom_id):
         raise AiBatchCorruptError("batch custom_id is invalid")
     if not isinstance(entry.post_mask_row, dict):
         raise AiBatchCorruptError("batch post_mask_row must be an object")
-
-    def screen_value(value: Any, active: set[int]) -> None:
-        """Screen every supported nested shape before JSON normalization."""
-        if value is None or isinstance(value, (str, int, float, bool)):
-            return
-        if isinstance(value, (bytes, bytearray, memoryview)):
-            return
-        if isinstance(value, dict):
-            marker = id(value)
-            if marker in active:
-                raise AiBatchCorruptError("batch post_mask_row contains a cyclic value")
-            active.add(marker)
-            try:
-                for key, child in value.items():
-                    if not isinstance(key, str):
-                        raise AiBatchCorruptError(
-                            "batch post_mask_row contains an unsupported value type"
-                        )
-                    if _SENSITIVE_FIELD.search(key):
-                        raise AiBatchCorruptError(
-                            "batch post_mask_row contains a prohibited sensitive field"
-                        )
-                    screen_value(child, active)
-            finally:
-                active.remove(marker)
-            return
-        if isinstance(value, (list, tuple, set, frozenset)):
-            marker = id(value)
-            if marker in active:
-                raise AiBatchCorruptError("batch post_mask_row contains a cyclic value")
-            active.add(marker)
-            try:
-                for child in value:
-                    screen_value(child, active)
-            finally:
-                active.remove(marker)
-            return
-        raise AiBatchCorruptError("batch post_mask_row contains an unsupported value type")
-
-    screen_value(entry.post_mask_row, set())
     if not isinstance(entry.identity_hash, str) or not _IDENTITY_HASH.fullmatch(
         entry.identity_hash
     ):
@@ -363,7 +391,10 @@ def _validate_manifest_entry(entry: AiBatchManifestEntry) -> AiBatchManifestEntr
         elif isinstance(value, str):
             identity_values.append(value)
 
-    collect_strings(entry.post_mask_row)
+    row = _validate_json_value(entry.post_mask_row, field="post_mask_row")
+    if not isinstance(row, dict):
+        raise AiBatchCorruptError("batch post_mask_row must be an object")
+    collect_strings(row)
     for identity in identity_values:
         if identity and identity in entry.custom_id:
             raise AiBatchCorruptError("batch custom_id contains the row identity")
@@ -372,9 +403,6 @@ def _validate_manifest_entry(entry: AiBatchManifestEntry) -> AiBatchManifestEntr
             for offset in range(len(identity) - _IDENTITY_FRAGMENT_LENGTH + 1)
         ):
             raise AiBatchCorruptError("batch custom_id contains a row identity fragment")
-    if isinstance(entry.cursor, (dict, list)):
-        raise AiBatchCorruptError("batch cursor metadata must be a scalar")
-    row = _validate_json_value(entry.post_mask_row, field="post_mask_row")
     cursor = _validate_json_value(entry.cursor, field="cursor")
     return AiBatchManifestEntry(
         entry.custom_id, row, cursor, entry.identity_hash, entry.batch_ordinal
@@ -382,6 +410,8 @@ def _validate_manifest_entry(entry: AiBatchManifestEntry) -> AiBatchManifestEntr
 
 
 def _validate_record(record: AiBatchRecord) -> AiBatchRecord:
+    if set(vars(record)) != _RECORD_FIELDS:
+        raise AiBatchCorruptError("batch record contains unsupported or missing fields")
     if (
         not isinstance(record.sync_name, str)
         or not isinstance(record.run_id, str)
@@ -399,29 +429,6 @@ def _validate_record(record: AiBatchRecord) -> AiBatchRecord:
         raise AiBatchCorruptError("batch fencing_token cannot be negative")
     if not isinstance(record.custom_id_secret, str) or not record.custom_id_secret:
         raise AiBatchCorruptError("batch custom_id_secret is invalid")
-    if not isinstance(record.manifest_allowlist, (tuple, list)):
-        raise AiBatchCorruptError("batch manifest_allowlist is invalid")
-    allowlist = tuple(record.manifest_allowlist)
-    if any(not isinstance(key, str) or not key for key in allowlist):
-        raise AiBatchCorruptError("batch manifest_allowlist is invalid")
-    if len(set(allowlist)) != len(allowlist):
-        raise AiBatchCorruptError("batch manifest_allowlist is invalid")
-    if not isinstance(record.mask_contract, dict):
-        raise AiBatchCorruptError("batch mask_contract is invalid")
-    if not set(record.mask_contract).issubset(allowlist):
-        raise AiBatchCorruptError("batch mask_contract contains a field outside the allowlist")
-    for key, rule in record.mask_contract.items():
-        if not isinstance(key, str) or not isinstance(rule, (str, dict)):
-            raise AiBatchCorruptError("batch mask_contract is invalid")
-        if isinstance(rule, str) and rule not in _MASK_STRATEGIES - {"truncate"}:
-            raise AiBatchCorruptError("batch mask_contract strategy is invalid")
-        if isinstance(rule, dict):
-            if set(rule) - {"strategy", "length"} or rule.get("strategy") not in _MASK_STRATEGIES:
-                raise AiBatchCorruptError("batch mask_contract strategy is invalid")
-            if rule["strategy"] == "truncate" and (
-                not isinstance(rule.get("length"), int) or rule["length"] < 0
-            ):
-                raise AiBatchCorruptError("batch mask_contract truncate length is invalid")
     for value in (record.last_applied_run_id, record.last_applied_batch_id):
         if value is not None and (not isinstance(value, str) or not value):
             raise AiBatchCorruptError("batch applied audit is invalid")
@@ -448,6 +455,8 @@ def _validate_record(record: AiBatchRecord) -> AiBatchRecord:
             or not isinstance(audit_entry.run_id, str)
         ):
             raise AiBatchCorruptError("batch audit trail entry is invalid")
+        if set(vars(audit_entry)) != _AUDIT_ENTRY_FIELDS:
+            raise AiBatchCorruptError("batch audit trail entry contains unsupported fields")
         if audit_entry.generation < 0 or not audit_entry.run_id:
             raise AiBatchCorruptError("batch audit trail entry is invalid")
         _parse_timestamp(audit_entry.created_at, "audit_trail.created_at")
@@ -525,15 +534,6 @@ def _validate_record(record: AiBatchRecord) -> AiBatchRecord:
         )
         if not hmac.compare_digest(validated_entry.custom_id, expected_custom_id):
             raise AiBatchCorruptError("batch custom_id does not match the record secret")
-        if set(validated_entry.post_mask_row) - set(allowlist):
-            raise AiBatchCorruptError("batch post_mask_row contains a field outside the allowlist")
-        for field_name, rule in record.mask_contract.items():
-            if field_name not in validated_entry.post_mask_row:
-                continue
-            value = validated_entry.post_mask_row[field_name]
-            strategy = rule if isinstance(rule, str) else rule["strategy"]
-            if value is not None and not _has_masked_shape(value, strategy, rule):
-                raise AiBatchCorruptError(f"batch post_mask_row field '{field_name}' is not masked")
         manifest[custom_id] = validated_entry
     if record.state == "accepted" or record.state in {"in_progress", "ended", "applied"}:
         if not record.batch_id or not isinstance(record.batch_id, str):
@@ -541,6 +541,8 @@ def _validate_record(record: AiBatchRecord) -> AiBatchRecord:
     if record.state in {"prepared", "submitting", "submission_unknown"} and record.batch_id:
         raise AiBatchCorruptError("unaccepted batch contains batch_id")
     if record.lease is not None:
+        if set(vars(record.lease)) != _LEASE_FIELDS:
+            raise AiBatchCorruptError("batch lease contains unsupported or missing fields")
         lease_match = _LEASE_OWNER.fullmatch(record.lease.owner)
         if lease_match is None:
             raise AiBatchCorruptError("batch lease owner is invalid")
@@ -557,8 +559,6 @@ def _validate_record(record: AiBatchRecord) -> AiBatchRecord:
         custom_id_manifest=manifest,
         custom_id_secret=record.custom_id_secret,
         fencing_token=record.fencing_token,
-        manifest_allowlist=allowlist,
-        mask_contract=dict(record.mask_contract),
         batch_id=record.batch_id,
         updated_at=(
             _timestamp(_parse_timestamp(record.updated_at, "updated_at"))
@@ -578,15 +578,6 @@ def _validate_record(record: AiBatchRecord) -> AiBatchRecord:
     )
 
 
-def _has_masked_shape(value: Any, strategy: str, rule: str | dict[str, Any]) -> bool:
-    if strategy == "hash":
-        return isinstance(value, str) and bool(re.fullmatch(r"[a-f0-9]{64}", value))
-    if strategy == "redact":
-        return bool(value == "[REDACTED]")
-    length = rule.get("length") if isinstance(rule, dict) else None
-    return isinstance(value, str) and isinstance(length, int) and len(value) <= length
-
-
 def _record_to_json(record: AiBatchRecord) -> dict[str, Any]:
     record = _validate_record(record)
     return {
@@ -598,8 +589,6 @@ def _record_to_json(record: AiBatchRecord) -> dict[str, Any]:
         "expires_at": record.expires_at,
         "fencing_token": record.fencing_token,
         "custom_id_secret": record.custom_id_secret,
-        "manifest_allowlist": list(record.manifest_allowlist),
-        "mask_contract": record.mask_contract,
         "updated_at": record.updated_at,
         "batch_id": record.batch_id,
         "lease": (
@@ -654,8 +643,6 @@ def _record_from_json(value: Any) -> AiBatchRecord:
         "expires_at",
         "fencing_token",
         "custom_id_secret",
-        "manifest_allowlist",
-        "mask_contract",
         "updated_at",
         "batch_id",
         "lease",
@@ -675,16 +662,15 @@ def _record_from_json(value: Any) -> AiBatchRecord:
     for custom_id, raw_entry in raw_manifest.items():
         if not isinstance(raw_entry, dict) or set(raw_entry) != _MANIFEST_ENTRY_FIELDS:
             raise AiBatchCorruptError("batch manifest entry is invalid")
-        manifest[str(custom_id)] = AiBatchManifestEntry(
+        if not isinstance(custom_id, str):
+            raise AiBatchCorruptError("batch custom_id manifest key is invalid")
+        manifest[custom_id] = AiBatchManifestEntry(
             custom_id=raw_entry["custom_id"],
             post_mask_row=raw_entry["post_mask_row"],
             cursor=raw_entry["cursor"],
             identity_hash=raw_entry["identity_hash"],
             batch_ordinal=raw_entry["batch_ordinal"],
         )
-    raw_allowlist = value["manifest_allowlist"]
-    if not isinstance(raw_allowlist, list):
-        raise AiBatchCorruptError("batch manifest_allowlist is invalid")
     raw_audit_identities = value["last_applied_identity_hashes"]
     if not isinstance(raw_audit_identities, list):
         raise AiBatchCorruptError("batch applied identity audit is invalid")
@@ -735,8 +721,6 @@ def _record_from_json(value: Any) -> AiBatchRecord:
             custom_id_manifest=manifest,
             fencing_token=value["fencing_token"],
             custom_id_secret=value["custom_id_secret"],
-            manifest_allowlist=tuple(raw_allowlist),
-            mask_contract=value["mask_contract"],
             batch_id=value["batch_id"],
             updated_at=value["updated_at"],
             lease=lease,
@@ -798,8 +782,6 @@ def _replace_record(
         custom_id_manifest=manifest if manifest is not None else record.custom_id_manifest,
         custom_id_secret=record.custom_id_secret,
         fencing_token=record.fencing_token if fencing_token is None else fencing_token,
-        manifest_allowlist=record.manifest_allowlist,
-        mask_contract=record.mask_contract,
         batch_id=next_batch_id,
         updated_at=_timestamp(now) if update_timestamp else record.updated_at,
         lease=lease,
