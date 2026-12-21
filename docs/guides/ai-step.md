@@ -262,6 +262,184 @@ run-results, alerts, or DLQ entries.
 
 The adapter follows Anthropic's [structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs), [token counting](https://platform.claude.com/docs/en/api/beta/messages/count_tokens), [prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching), and [stop-reason](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons) documentation. The SDK's [retry configuration](https://platform.claude.com/docs/en/cli-sdks-libraries/sdks/python) is set to `max_retries=0`.
 
+## Text next to categorical fields
+
+AI output is per row. The provider returns one JSON object, and drt merges that
+object under the reserved `row.ai` key before the destination write. A category
+and a short explanation can therefore travel together:
+
+```yaml
+output_schema:
+  type: object
+  properties:
+    segment:
+      type: string
+      enum: [low, medium, high]
+    explanation:
+      type: string
+      description: One short explanation for the selected segment.
+  required: [segment, explanation]
+  additionalProperties: false
+```
+
+This is the portable form: the category is constrained by `enum`, while the
+description guides the model but is not itself a length or style constraint.
+For a successful row, the destination-side record has the following shape:
+
+```json
+{
+  "customer_id": 1,
+  "ai": {
+    "segment": "high",
+    "explanation": "Annual value is above the high-value threshold."
+  }
+}
+```
+
+### Nullable or omitted narrative text
+
+The nullable/optional shape depends on the selected provider's validator. The
+following are the exact boundaries enforced by this repository before a model
+call:
+
+- **OpenAI and verified OpenAI-compatible endpoints:** strict mode requires
+  every object property to appear in `required` and every object to set
+  `additionalProperties: false`. To allow no explanation value, keep the
+  property required and allow JSON `null`; the model must return
+  `"explanation": null`, not omit the key:
+
+  ```yaml
+  provider: openai
+  output_schema:
+    type: object
+    properties:
+      segment:
+        type: string
+        enum: [low, medium, high]
+      explanation:
+        type: [string, 'null']
+    required: [segment, explanation]
+    additionalProperties: false
+  ```
+
+  Leaving `explanation` out of `required`, omitting
+  `additionalProperties: false`, or omitting the key from the response is
+  rejected by the strict schema boundary.
+
+- **Gemini:** drt's Gemini subset accepts `anyOf`, `type: null`, and does not
+  require every property to be listed in `required`. This permits an actually
+  omitted explanation or an explicit `null`:
+
+  ```yaml
+  provider: gemini
+  output_schema:
+    type: object
+    properties:
+      segment:
+        type: string
+        enum: [low, medium, high]
+      explanation:
+        anyOf:
+          - type: string
+          - type: 'null'
+    required: [segment]
+  ```
+
+  Gemini still rejects schema keywords outside its implemented subset (for
+  example `pattern`, `minLength`, `maxLength`, and boolean subschemas). The
+  complete response is checked against the authored JSON Schema after the
+  provider returns it.
+
+- **Anthropic:** drt applies the base JSON Schema validation and has no
+  additional Anthropic-specific schema validator in this boundary. An
+  optional property can therefore be left out of `required`, and a nullable
+  property can use the same `anyOf` or `type: [string, 'null']` form. The
+  adapter passes that schema to Anthropic and validates the returned object
+  with `Draft202012Validator`; any provider-side API restriction remains a
+  provider response rather than a rule added by drt.
+
+Use the schema form supported by the provider you selected. If the same sync
+must work with all three providers, use the first, fully required example.
+
+### Writing `row.ai.explanation`
+
+`sync.field_mappings` is a single-pass rename of top-level source keys. It runs
+before the AI call and does not extract nested paths, so this does **not** map
+the result to a SQL column:
+
+```yaml
+sync:
+  field_mappings:
+    ai.explanation: explanation # not a supported nested-path mapping
+```
+
+For a SQL destination, the current engine can persist the whole nested result
+in one JSON/JSONB column when that column is configured as JSON. For example,
+PostgreSQL accepts an explicit JSON-column allowlist:
+
+```yaml
+destination:
+  type: postgres
+  # connection fields omitted
+  table: customer_enrichment
+  json_columns: [ai]
+```
+
+That writes `segment` and `explanation` inside the destination's `ai` column;
+it does not create a separate `explanation` column. A dedicated SQL column
+requires a source/top-level field or a future flattening transform—neither
+`field_mappings` nor `computed_fields` can read AI output because both run
+before the AI step.
+
+Templated destinations can address the nested value after the AI merge. In a
+REST record request, use the existing `body_template` syntax and JSON-encode
+the value:
+
+```yaml
+destination:
+  type: rest_api
+  url: https://api.example.test/customer-enrichment
+  method: POST
+  body_template: |
+    {
+      "customer_id": {{ row.customer_id }},
+      "segment": {{ row.ai.segment | tojson_safe }},
+      "explanation": {{ row.ai.explanation | tojson_safe }}
+    }
+```
+
+Slack's text destination uses its existing `message_template` field in the
+same way:
+
+```yaml
+destination:
+  type: slack
+  webhook_url_env: SLACK_WEBHOOK_URL
+  message_template: |
+    *{{ row.customer_name }}* — {{ row.ai.segment }}
+    {{ row.ai.explanation }}
+```
+
+Google Sheets has no body/message template. It derives headers from the
+top-level record keys and stringifies each cell, so the nested result appears
+as one `ai` column rather than separate `segment` and `explanation` columns.
+The Slack template above is the text-destination pattern for a destination
+that supports templating; Sheets needs a top-level shape if separate columns
+are required.
+
+The runnable [AI enrichment example](../../examples/ai_enrich_dry_run/) uses
+the required `segment` + `explanation` schema and writes the resulting nested
+record to JSONL. It is a dry-run-safe way to validate the configuration before
+connecting a real provider or destination.
+
+This feature does not produce a narrative for the run as a whole. A run-level
+narrative over many rows is **not supported**: it would require a defined
+aggregation phase, row-order/snapshot contract, second token and output
+budget, bounded chunking or reduction, cache identity, and a delivery target
+with its own privacy and retry semantics. That is a new run lifecycle rather
+than another per-row output field, and is explicitly deferred by ADR 0028's
+fourth amendment, section 3.
+
 ## Google Gemini provider
 
 Set `provider: gemini` to use the Gemini Developer API through the native

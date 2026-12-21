@@ -348,14 +348,34 @@ Released as **v1.3.0** on 2026-11-06. See [CHANGELOG.md](CHANGELOG.md#130---2026
 |---|---|---|
 | Run-level AI narrative (a table-wide explanation) | ADR first (bounded chunk-and-reduce aggregation, token budget, delivery target), implementation in v1.6 | design review only |
 | `--diff-fields` ([#471](https://github.com/drt-hub/drt/issues/471)) | small CLI addition, pulled into v1.5.1 | nothing |
-| Delta Lake / Iceberg writers ([#1403](https://github.com/drt-hub/drt/issues/1403)) | feasibility ADR, then implementation; verified locally (local files and a local catalog, no cloud) | ADR approval |
-| Athena | decided in the same feasibility ADR; writes through Iceberg/Athena | a small AWS account (per-query scan cost) |
+| Delta Lake / Iceberg writers ([#1403](https://github.com/drt-hub/drt/issues/1403)) | [ADR 0031](docs/adr/0031-delta-iceberg-athena-writers.md) proposed; direct writers first, verified locally (local files and a local catalog, no cloud) | ADR approval |
+| Athena | [ADR 0031](docs/adr/0031-delta-iceberg-athena-writers.md) proposes an optional Iceberg/Athena backend after direct writers | a small AWS account (per-query scan cost) |
 | Redshift ([#1402](https://github.com/drt-hub/drt/issues/1402), ADR 0029) | code on the PostgreSQL base, mocks plus PostgreSQL-compatible tests first | an AWS account and a spend cap for a live smoke; otherwise ships as "not verified live" |
 | MotherDuck | after DuckDB reaches the warehouse tier (v1.5.3); lifts the `md:` rejection | a free-tier account and token; approval for a short live check |
 | HubSpot ([#472](https://github.com/drt-hub/drt/issues/472), [#1237](https://github.com/drt-hub/drt/issues/1237)) | continue the bounded API-read plan work (#1305) | a free developer test account |
 | Upstream API change detection ([#649](https://github.com/drt-hub/drt/issues/649)) | research note: weekly comparison of vendor OpenAPI specs for the few APIs drt calls, opening an issue; may be closed instead | keep or close |
 
 **Held back on purpose:** content tracing of prompts and model output (conflicts with ADR 0028 section 5; if ever approved, only behind two explicit opt-ins and a self-hosted collector); `claude_code` in CI (the operator confirms with their organisation or Anthropic that scripted use of subscription credentials is covered; docs carry a warning until then).
+
+**Every other open issue, and where it sits (audited 2026-12-20).**
+
+| Issue | Where |
+|---|---|
+| [#1420](https://github.com/drt-hub/drt/issues/1420) dwh-smoke Databricks leg skipped, workspace INACTIVE | owner action: reactivate the Databricks workspace; until then Databricks has no live evidence in CI. Tracked with the warehouse-tier completeness bucket |
+| [#1307](https://github.com/drt-hub/drt/issues/1307) retry-safety audit (lost response on a committed create) | v1.4 shipped the policy (ADR 0023); the remaining per-destination behavioural checks join v1.5.6 (engine safety) |
+| [#1245](https://github.com/drt-hub/drt/issues/1245) shared claim store | v1.5.6 |
+| [#757](https://github.com/drt-hub/drt/issues/757) `match_policy` remaining destinations | warehouse-tier completeness bucket and per-destination slices (DuckDB v1.5.3, SQL Server v1.5.4) |
+| [#1254](https://github.com/drt-hub/drt/issues/1254) `drt init --from-ossie` | stage A spike merged; later stages unscheduled |
+| [#1183](https://github.com/drt-hub/drt/issues/1183) Pipedrive organizations and deals (persons shipped) | community backlog |
+| [#1181](https://github.com/drt-hub/drt/issues/1181), [#1184](https://github.com/drt-hub/drt/issues/1184), [#1185](https://github.com/drt-hub/drt/issues/1185), [#1186](https://github.com/drt-hub/drt/issues/1186), [#1187](https://github.com/drt-hub/drt/issues/1187) Pub/Sub, MongoDB, Redis, TikTok, LinkedIn destinations | community backlog (help wanted): contribution slots, not scheduled by the maintainer; each needs the usual retry-safety and evidence tier before merge |
+| [#1179](https://github.com/drt-hub/drt/issues/1179) rest_api recipes for long-tail SaaS | community / docs backlog |
+| [#1282](https://github.com/drt-hub/drt/issues/1282) test-infra ideas (fork-gated live tests) | after the capability matrix lands; a CI-evidence follow-up |
+| [#425](https://github.com/drt-hub/drt/issues/425) fan-out guide | docs backlog (ADR 0025) |
+| [#948](https://github.com/drt-hub/drt/issues/948) state.json layout under remote-backend `--threads` contention | evidence-gated: only if contention is measured |
+| [#808](https://github.com/drt-hub/drt/issues/808) docs-site follow-ups | docs backlog |
+| [#1017](https://github.com/drt-hub/drt/issues/1017) Rust distribution (Nuitka) | parked (ADR 0024) |
+| [#1259](https://github.com/drt-hub/drt/pull/1259), [#1255](https://github.com/drt-hub/drt/issues/1255) trust-layer explorations (canary apply, undo, blame) | exploration epic, draft spike only; not planned for v1.5.x |
+| growth / GTM issues (#75, #115-#117, #121, #284, #289, #294, #306, #375, #378) | tracked outside the engine roadmap (marketing plan) |
 
 **Cost rule:** a connector that is not a priority adds no new cloud spend. Each connector declares an evidence tier (local, cheap live, expensive live) up front; local tiers run on every PR, live tiers need explicit owner approval ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md#test-tiers-and-cost-policy)).
 
