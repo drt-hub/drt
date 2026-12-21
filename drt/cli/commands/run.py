@@ -136,6 +136,7 @@ class _RunContext:
     # the engine populates result.diff for the renderer to display.
     compute_diff: bool = False
     diff_limit: int = 20
+    diff_fields: list[str] | None = None
     # Sampling (#774) — cap extraction at N rows per sync; watermarks frozen.
     extract_limit: int | None = None
     # Project vars (#783) — resolved `vars:` + DRT_VAR_* + --vars, for var()
@@ -285,6 +286,7 @@ def _run_one(
                 stop_event=ctx.stop_event,
                 compute_diff=ctx.compute_diff,
                 diff_limit=ctx.diff_limit,
+                diff_fields=ctx.diff_fields,
                 observer=observer,
                 extract_limit=ctx.extract_limit,
                 vars=ctx.vars,
@@ -1002,6 +1004,14 @@ def run(
         "--diff-limit",
         help="Maximum number of records to show per diff category (default 20).",
     ),
+    diff_fields: str | None = typer.Option(
+        None,
+        "--diff-fields",
+        help=(
+            "Comma-separated fields to display in the diff; upsert key columns are "
+            "always included. Comparison still uses all columns."
+        ),
+    ),
     target_path: Path = typer.Option(
         Path("target/drt"),
         "--target-path",
@@ -1050,6 +1060,18 @@ def run(
     if diff and not dry_run:
         print_error("--diff requires --dry-run")
         raise typer.Exit(1)
+    if diff_fields is not None and not diff:
+        print_error("--diff-fields requires --diff")
+        raise typer.Exit(1)
+    parsed_diff_fields: list[str] | None = None
+    if diff_fields is not None:
+        from drt.engine.diff import normalize_diff_fields
+
+        try:
+            parsed_diff_fields = normalize_diff_fields(diff_fields)
+        except ValueError as e:
+            print_error(str(e))
+            raise typer.Exit(1) from e
     from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 
     from pydantic import ValidationError
@@ -1420,6 +1442,7 @@ def run(
             full_refresh=full_refresh,
             compute_diff=diff,
             diff_limit=diff_limit,
+            diff_fields=parsed_diff_fields,
             extract_limit=limit,
             vars=project_vars,
             project_vars=project.vars,
