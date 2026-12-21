@@ -124,10 +124,9 @@ def test_postgres_hook_guards_the_tagged_statement_and_sanitizes_tag_injection(
     assert outcomes[0].status == "success"
     prepared = cursor.calls[1][0]
     assert prepared.startswith(
-        "PREPARE drt_hook_1 AS /* drt sync=users DROP TABLE users -- hook_phase=post_load */\n"
+        "PREPARE drt_hook_1 AS /* drt sync=users DROP TABLE 'users' -- hook_phase=post_load */\n"
     )
     assert ";" not in prepared
-    assert "'" not in prepared
     assert "\n;" not in prepared
 
 

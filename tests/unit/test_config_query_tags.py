@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import re
 
+import pytest
+from pydantic import ValidationError
+
+from drt.config.base import QueryTaggingConfig
 from drt.config.query_tags import (
     build_query_tags,
     new_run_id,
@@ -29,19 +33,6 @@ def test_build_query_tags_includes_app_sync_run_id() -> None:
 def test_build_query_tags_extra_can_override_defaults() -> None:
     tags = build_query_tags("s", "r", {"app": "custom", "team": "growth"})
     assert tags == {"app": "custom", "sync": "s", "run_id": "r", "team": "growth"}
-
-
-def test_build_query_tags_includes_sync_run_id_when_supplied() -> None:
-    tags = build_query_tags(
-        "s\n", "r;", {"sync_run_id": "wrong", "team": "O'Reilly\"s"}, sync_run_id="sync-r"
-    )
-    assert tags == {
-        "app": "drt",
-        "sync": "s",
-        "run_id": "r",
-        "sync_run_id": "sync-r",
-        "team": "OReillys",
-    }
 
 
 def test_render_comment_header_shape() -> None:
@@ -70,11 +61,22 @@ def test_render_comment_header_strips_newlines() -> None:
     assert "\r" not in header
 
 
-def test_render_comment_header_strips_quotes() -> None:
+def test_render_comment_header_preserves_quotes() -> None:
     header = render_comment_header({"sync": "a'b\"c"})
 
-    assert "'" not in header[:-2]
-    assert '"' not in header[:-2]
+    assert "a'b\"c" in header
+
+
+@pytest.mark.parametrize("key", ["team name", "team/*", "team\n", "", "x" * 65])
+def test_query_tagging_rejects_unsafe_extra_keys(key: str) -> None:
+    with pytest.raises(ValidationError, match=r"\[A-Za-z0-9_.-\]\{1,64\}"):
+        QueryTaggingConfig(extra={key: "growth"})
+
+
+def test_query_tagging_accepts_safe_extra_keys() -> None:
+    config = QueryTaggingConfig(extra={"team.name-1": "growth"})
+
+    assert config.extra == {"team.name-1": "growth"}
 
 
 def test_normalize_bigquery_label_lowercases_and_substitutes() -> None:

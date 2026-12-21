@@ -2467,10 +2467,13 @@ def _run_post_load_hook(
             raise SqlHookExecutionError(outcome) from None
         rendered.append(HookExecutionStatement(sql, statement.timeout_seconds))
 
+    post_tags = query_tags
+    if query_tags is not None and result.sync_run_id is not None:
+        post_tags = {**query_tags, "sync_run_id": result.sync_run_id}
+
     try:
-        outcomes = destination.execute_hook(
-            rendered, sync.destination, {"phase": phase}, query_tags
-        )
+        hook_context = {"phase": phase}
+        outcomes = destination.execute_hook(rendered, sync.destination, hook_context, post_tags)
     except SqlHookExecutionError as exc:
         safe_outcome = _sanitize_hook_exception_outcome(exc, phase=phase, index=1)
         _record_hook_outcome(result, observer, sync.name, safe_outcome)
@@ -2711,12 +2714,7 @@ def _run_sync_body(
     query_tags: dict[str, str] | None = None
     if query_tagging is None or query_tagging.enabled:
         extra = query_tagging.extra if query_tagging else {}
-        query_tags = build_query_tags(
-            sync.name,
-            new_run_id(),
-            extra,
-            sync_run_id=total_result.sync_run_id,
-        )
+        query_tags = build_query_tags(sync.name, new_run_id(), extra)
         query = f"{render_comment_header(query_tags)}\n{query}"
     sync.sync._query_tags = query_tags
 

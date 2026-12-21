@@ -8,6 +8,7 @@ union). ``models.py`` re-exports everything here — import sites are unchanged.
 
 from __future__ import annotations
 
+import re
 from collections.abc import Mapping
 from typing import Annotated, Any, ClassVar, Literal
 
@@ -456,6 +457,14 @@ class QueryTaggingConfig(BaseModel):
 
     enabled: bool = True
     extra: dict[str, str] = Field(default_factory=dict)
+
+    @field_validator("extra")
+    @classmethod
+    def _valid_extra_keys(cls, value: dict[str, str]) -> dict[str, str]:
+        """Keep configured tag keys inside the SQL comment's name grammar."""
+        if any(re.fullmatch(r"[A-Za-z0-9_.-]{1,64}", key) is None for key in value):
+            raise ValueError("query_tagging.extra keys must match [A-Za-z0-9_.-]{1,64}.")
+        return value
 
 
 class ProjectConfig(BaseModel):
