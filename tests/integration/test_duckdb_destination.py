@@ -17,6 +17,7 @@ import pytest
 
 duckdb = pytest.importorskip("duckdb")
 
+from drt.cli.output import diff_to_dict  # noqa: E402
 from drt.config.models import DuckDBDestinationConfig, SyncOptions  # noqa: E402
 from drt.destinations.duckdb import (  # noqa: E402
     DuckDBDestination,
@@ -311,6 +312,44 @@ def test_merge_accepts_reversed_composite_key_order(tmp_path: Path) -> None:
 
     assert (result.success, result.failed) == (1, 0)
     assert _rows(path, "SELECT a, b, name FROM users") == [(1, 2, "inserted")]
+
+
+def test_duckdb_diff_output_counts_unselected_changed_fields(tmp_path: Path) -> None:
+    """A real DuckDB diff keeps hidden changes visible as a count."""
+    path = tmp_path / "diff-fields-output.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users ("
+        "id INTEGER PRIMARY KEY, score INTEGER, region VARCHAR, secret VARCHAR, "
+        "private_note VARCHAR"
+        "); INSERT INTO users VALUES (1, 5, 'old', 'before', 'before')",
+    )
+    config = _config(path, mode="merge", key=["id"])
+
+    diff = compute_diff(
+        [
+            {
+                "id": 1,
+                "score": 7,
+                "region": "new",
+                "secret": "after",
+                "private_note": "after",
+            }
+        ],
+        config,
+        _options(),
+        diff_fields=["score"],
+    )
+
+    payload = diff_to_dict(diff)
+    updated = payload["updated"][0]
+    assert updated["changed_fields"] == ["score"]
+    assert updated["unselected_changed_count"] == 3
+    assert updated["old"] == {"id": 1, "score": 5}
+    assert updated["new"] == {"id": 1, "score": 7}
+    assert "region" not in str(updated)
+    assert "secret" not in str(updated)
+    assert "private_note" not in str(updated)
 
 
 def test_merge_rejects_case_colliding_input_names_without_record_values(
