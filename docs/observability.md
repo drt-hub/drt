@@ -113,6 +113,31 @@ these calls resolve to no-ops when OpenTelemetry is absent or unconfigured.
   `SyncResult`. Staged destinations (`stage()`/`finalize()`) are not wrapped by a
   load span.
 
+### AI generation spans
+
+Realtime `sync.ai` generation calls add one child span beneath `drt.sync.run`
+for each actual provider call. The span represents the logical call, so engine
+HTTP retries do not create additional generation spans. Cache hits do not call
+the provider and do not create a span. Names are `chat <model>` for Anthropic,
+OpenAI and verified OpenAI-compatible calls, and `generate_content <model>` for
+Gemini.
+
+The spans use the metadata-only allowlist from ADR 0028, targeting the
+OpenTelemetry GenAI Development convention snapshot
+`development-2026-12-19`: operation/provider/model, provider host and port,
+structured output type, configured output-token limit, bounded response model,
+finish reason and response ID, provider-reported usage, bounded `error.type`,
+and `drt.ai.outcome`. The provider mappings are centralized in
+`drt.observability.ai_spans`.
+
+Prompts, static context, model output, `row.ai`, customer keys (including
+hashes), headers, full URLs, provider bodies and raw exception text are never
+span attributes or exception events. Tracing is best effort: absent OTel,
+invalid exporter setup, span API failures and exporter failures become a
+bounded warning/no-op and cannot change retries, DLQ handling, watermark,
+destination writes or cache behavior. Batch lifecycle spans and content
+tracing are not implemented by this release.
+
 When `--threads` runs syncs in parallel, each sync executes on its own thread
 and produces its own independent `drt.sync.run` trace.
 

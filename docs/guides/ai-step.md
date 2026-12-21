@@ -218,6 +218,24 @@ After a complete failure-free run, entries for identities no longer present in
 the source are pruned. `cache_ttl` defaults to no expiry and accepts values
 such as `7d` or `1 hour`.
 
+### OpenTelemetry metadata spans
+
+When OpenTelemetry tracing is configured, each realtime provider generation
+call emits one child span beneath `drt.sync.run`: `chat <model>` for Anthropic,
+OpenAI and verified OpenAI-compatible providers, or
+`generate_content <model>` for Gemini. The span follows the logical generation
+call, not individual HTTP retries. A valid `skip_unchanged` cache hit emits no
+generation span because no provider call occurs.
+
+AI spans are metadata-only. They contain the ADR 0028 allowlist for operation,
+verified provider identity, request/response model metadata, provider host and
+port, JSON output type, max output tokens, bounded finish/error metadata,
+provider-reported usage, and the bounded `drt.ai.outcome`. They never contain
+prompts or context, `row.ai`, customer keys or key hashes, headers, full URLs,
+provider bodies, or raw exception text. Span/exporter failures are isolated and
+cannot change retries, destination writes, DLQ behavior, cache writes, or
+watermarks. Content tracing and batch lifecycle spans are not enabled.
+
 The sidecar contains model output, which may be sensitive. Protect and retain
 it according to the configured state backend's security and retention policy;
 it is never written to the destination, plan payload, logs, run results, or

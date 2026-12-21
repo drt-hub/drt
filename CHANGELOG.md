@@ -70,6 +70,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Realtime AI metadata-only OTel spans** (ADR 0028, fourth amendment PR 4):
+  each uncached provider generation call emits one safe child span under
+  `drt.sync.run`, with centralized provider mappings, bounded outcomes/errors,
+  provider-reported usage metadata, and no prompt, output, row, key, URL,
+  header, provider-body, or raw exception content. Tracing is isolated from
+  sync outcomes and remains a no-op when OTel is unavailable; batch lifecycle
+  and content tracing remain deferred.
 - **Static AI context blocks** (ADR 0028, fourth amendment PR 3): `sync.ai.context`
   accepts an ordered list of uniquely named literal `text` or project-relative
   `file` blocks. Blocks are framed as provider system content for every AI
