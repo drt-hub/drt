@@ -42,8 +42,17 @@ def validate(
     )
     from drt.config.hooks import project_hook_validation_errors
     from drt.config.secrets import find_hardcoded_secrets
+    from drt.mcp._context import ManifestPathError, resolve_manifest_path_for_context
 
-    result = ctx.load_syncs_safe(manifest_path=manifest_path)
+    try:
+        safe_manifest_path = resolve_manifest_path_for_context(ctx, manifest_path)
+    except ManifestPathError as exc:
+        return {"valid": [], "errors": {"manifest_path": [str(exc)]}}
+
+    try:
+        result = ctx.load_syncs_safe(manifest_path=safe_manifest_path)
+    finally:
+        safe_manifest_path.close()
     candidates = result.selection_candidates
     parseable_syncs = list(candidates if isinstance(candidates, list) else result.syncs)
     candidate_names = {sync.name for sync in parseable_syncs}
