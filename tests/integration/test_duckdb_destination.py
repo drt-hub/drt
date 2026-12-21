@@ -28,7 +28,6 @@ from drt.destinations.duckdb import (  # noqa: E402
     DuckDBFileLockedError,
 )
 from drt.destinations.duckdb_types import (  # noqa: E402
-    contains_nested_decimal,
     decimal_is_exact,
     decimal_parts,
     decimal_plain,
@@ -387,11 +386,13 @@ def test_merge_decimal_float_is_a_row_error_before_key_normalization(tmp_path: P
     ("column_type", "value"),
     [
         ("STRUCT(amount DECIMAL(10, 2))", {"amount": 0.1}),
+        ("STRUCT(amount DECIMAL(10, 2), ratio DOUBLE)", {"amount": 1, "ratio": 0.1}),
         ("DECIMAL(10, 2)[]", [0.1]),
         ("MAP(DECIMAL(10, 2), INTEGER)", {0.1: 1}),
+        ("UNION(amount DECIMAL(10, 2), label VARCHAR)", 1),
     ],
 )
-def test_nested_float_is_a_row_error_for_decimal_targets(
+def test_nested_decimal_float_and_mixed_types_are_row_errors(
     tmp_path: Path, column_type: str, value: Any
 ) -> None:
     path = tmp_path / "nested-decimal-float.duckdb"
@@ -404,7 +405,9 @@ def test_nested_float_is_a_row_error_for_decimal_targets(
         destination.reset_write_state(config, _options("skip"))
 
     assert (result.success, result.failed) == (0, 1)
-    assert "does not accept float values" in result.row_errors[0].error_message
+    assert "nested DECIMAL/temporal values are not supported yet" in (
+        result.row_errors[0].error_message
+    )
     assert _rows(path, "SELECT COUNT(*) FROM values_table") == [(0,)]
 
 
@@ -433,7 +436,61 @@ def test_nested_decimals_are_rejected_before_list_or_struct_binding(
         destination.reset_write_state(config, _options("skip"))
 
     assert (result.success, result.failed) == (0, 1)
-    assert "nested Decimal" in result.row_errors[0].error_message
+    assert "nested DECIMAL/temporal values are not supported yet" in (
+        result.row_errors[0].error_message
+    )
+    assert _rows(path, "SELECT COUNT(*) FROM values_table") == [(0,)]
+
+
+@pytest.mark.parametrize(
+    ("column_type", "value"),
+    [
+        ("STRUCT(label VARCHAR, ratio DOUBLE)", {"label": "x", "ratio": 0.1}),
+        ("DOUBLE[]", [0.1, 0.2]),
+        ("MAP(VARCHAR, DOUBLE)", {"x": 0.1}),
+        ("INTEGER[2]", [1, 2]),
+        ("UNION(number INTEGER, label VARCHAR)", 1),
+    ],
+)
+def test_nested_non_decimal_temporal_types_still_write(
+    tmp_path: Path, column_type: str, value: Any
+) -> None:
+    path = tmp_path / "nested-safe-types.duckdb"
+    _seed(path, f"CREATE TABLE values_table (id INTEGER, value {column_type})")
+    config = _config(path, table="values_table")
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([{"id": 1, "value": value}], config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+
+    assert (result.success, result.failed) == (1, 0)
+    assert _rows(path, "SELECT COUNT(*) FROM values_table") == [(1,)]
+
+
+@pytest.mark.parametrize(
+    ("column_type", "value"),
+    [
+        ("STRUCT(event_ts TIMESTAMP)", {"event_ts": dt.datetime(2026, 1, 1)}),
+        ("DATE[]", [dt.date(2026, 1, 1)]),
+        ("MAP(VARCHAR, TIMESTAMPTZ)", {"x": dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)}),
+        ("UNION(event_ts TIMESTAMP, label VARCHAR)", dt.datetime(2026, 1, 1)),
+    ],
+)
+def test_nested_temporal_types_are_row_errors(tmp_path: Path, column_type: str, value: Any) -> None:
+    path = tmp_path / "nested-temporal.duckdb"
+    _seed(path, f"CREATE TABLE values_table (id INTEGER, value {column_type})")
+    config = _config(path, table="values_table")
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([{"id": 1, "value": value}], config, _options("skip"))
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+
+    assert (result.success, result.failed) == (0, 1)
+    assert "nested DECIMAL/temporal values are not supported yet" in (
+        result.row_errors[0].error_message
+    )
     assert _rows(path, "SELECT COUNT(*) FROM values_table") == [(0,)]
 
 
@@ -506,11 +563,6 @@ def test_duckdb_decimal_and_json_helpers_cover_edge_contracts() -> None:
     assert decimal_plain(Decimal("0E-5")) == Decimal("0.00000")
     with pytest.raises(ValueError, match="must be finite"):
         decimal_quantize(Decimal("NaN"), "DECIMAL(5, 2)")
-
-    assert not contains_nested_decimal(Decimal("1.2"))
-    assert not contains_nested_decimal({"value": 1})
-    assert contains_nested_decimal({"value": [Decimal("1.2")]})
-    assert contains_nested_decimal({Decimal("1.2"): "value"})
 
     encoded = json_bind({None: Decimal("1.20"), True: 2, 3: 4.5, "text": "x"})
     assert encoded == '{"null": 1.20, "true": 2, "3": 4.5, "text": "x"}'
@@ -655,9 +707,21 @@ def test_real_and_double_writes_preserve_documented_precision(tmp_path: Path) ->
     [
         (
             "TIMESTAMP",
+            dt.datetime(2026, 3, 29, 1, 30),
+            True,
+            None,
+        ),
+        (
+            "TIMESTAMP",
             dt.datetime(2026, 3, 29, 1, 30, tzinfo=dt.timezone.utc),
             False,
             "timezone-aware datetimes are rejected",
+        ),
+        (
+            "DATE",
+            dt.datetime(2026, 3, 29, 1, 30),
+            False,
+            "naive datetimes are accepted only by TIMESTAMP",
         ),
         (
             "DATE",
@@ -672,6 +736,36 @@ def test_real_and_double_writes_preserve_documented_precision(tmp_path: Path) ->
             "naive datetimes are rejected",
         ),
         (
+            "DATE",
+            dt.date(2026, 3, 29),
+            True,
+            None,
+        ),
+        (
+            "TIMESTAMP",
+            dt.date(2026, 3, 29),
+            False,
+            "date values are accepted only by DATE",
+        ),
+        (
+            "TIME",
+            dt.datetime(2026, 3, 29, 1, 30),
+            False,
+            "naive datetimes are accepted only by TIMESTAMP",
+        ),
+        (
+            "TIME",
+            dt.time(1, 30),
+            True,
+            None,
+        ),
+        (
+            "DATE",
+            dt.time(1, 30),
+            False,
+            "time values are accepted only by timezone-naive TIME",
+        ),
+        (
             "TIMESTAMPTZ",
             dt.datetime(2026, 3, 29, 1, 30, tzinfo=dt.timezone.utc),
             True,
@@ -682,7 +776,7 @@ def test_real_and_double_writes_preserve_documented_precision(tmp_path: Path) ->
 def test_real_duckdb_temporal_timezone_contract(
     tmp_path: Path,
     column_type: str,
-    value: dt.datetime,
+    value: Any,
     succeeds: bool,
     message_fragment: str | None,
 ) -> None:
@@ -1806,6 +1900,50 @@ def test_compute_diff_duckdb_nested_type_is_unavailable(
 
     assert not result.supported
     assert "type coercion is not attempted" in (result.fallback_reason or "")
+
+
+@pytest.mark.parametrize(
+    ("column_type", "value"),
+    [
+        ("DECIMAL(10, 2)[]", [Decimal("1.23")]),
+        ("STRUCT(event_ts TIMESTAMP)", {"event_ts": dt.datetime(2026, 1, 1)}),
+        ("STRUCT(ratio FLOAT)", {"ratio": 0.5}),
+    ],
+)
+def test_compute_diff_nested_scalar_contract_is_unavailable_consistently(
+    tmp_path: Path, column_type: str, value: Any
+) -> None:
+    path = tmp_path / "nested-scalar-contract-diff.duckdb"
+    _seed(path, f"CREATE TABLE users (id INTEGER PRIMARY KEY, value {column_type})")
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    result = compute_diff([{"id": 1, "value": value}], config, _options())
+
+    assert not result.supported
+    assert "nested DECIMAL/temporal values are not supported yet" in (result.fallback_reason or "")
+    plan = build_plan(
+        result,
+        sync_name="users",
+        sync_mode="full",
+        match_policy="upsert",
+        destination="duckdb",
+        config_fingerprint="sha256:config",
+        environment_fingerprint="sha256:environment",
+        plan_key=b"test-key",
+        drt_version="test",
+        key_columns=["id"],
+    )
+    assert not plan.available
+    assert plan.unavailable_reason == result.fallback_reason
+
+
+def test_duckdb_nested_container_key_is_unavailable_to_diff_and_plan(tmp_path: Path) -> None:
+    path = tmp_path / "nested-key-diff.duckdb"
+    _seed(path, "CREATE TABLE users (id DECIMAL(10, 2)[], name VARCHAR)")
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    with pytest.raises(ValueError, match="nested container columns are not supported"):
+        validate_read_back_keys(config, ["id"])
 
 
 def test_compute_diff_refuses_keyed_read_back_from_duckdb_view(tmp_path: Path) -> None:

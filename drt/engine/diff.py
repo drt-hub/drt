@@ -38,6 +38,8 @@ from drt.destinations.duckdb_types import (
     decimal_parts,
     decimal_plain,
     decimal_quantize,
+    is_nested_container_type,
+    nested_type_contains_unsupported_scalar,
 )
 from drt.destinations.query import (
     DuckDBReadBackUnavailable,
@@ -312,6 +314,8 @@ def _changed_fields_for_config(
 def _duckdb_diff_kind(column_type: str) -> str | None:
     """Return the exact-comparison family for a DuckDB type, if supported."""
     normalized = " ".join(column_type.upper().split())
+    if is_nested_container_type(normalized):
+        return None
     base = normalized.split("(", 1)[0].strip()
     if base in {
         "TINYINT",
@@ -436,6 +440,11 @@ def _duckdb_source_value_error(
 def _duckdb_unsupported_type_error(column_types: dict[str, str]) -> str | None:
     """Return a clear unavailable reason for the first non-exact target type."""
     for column, column_type in column_types.items():
+        if nested_type_contains_unsupported_scalar(column_type):
+            return (
+                f"{_DUCKDB_EXACT_DIFF_MESSAGE}; column {column!r} has nested type "
+                f"{column_type}; nested DECIMAL/temporal values are not supported yet"
+            )
         if _duckdb_diff_kind(column_type) is None:
             return f"{_DUCKDB_EXACT_DIFF_MESSAGE}; column {column!r} has type {column_type}"
     return None

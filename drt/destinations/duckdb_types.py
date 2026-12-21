@@ -3,9 +3,29 @@
 from __future__ import annotations
 
 import json
+import re
 from decimal import Decimal, localcontext
 from numbers import Integral, Real
 from typing import Any
+
+_NESTED_TYPE_RE = re.compile(
+    r"\b(?:DECIMAL|NUMERIC|FLOAT|REAL|DATE|TIME|TIMESTAMP(?:_[A-Z]+)?|"
+    r"TIMESTAMPTZ|TIMETZ|INTERVAL)\b"
+)
+
+
+def is_nested_container_type(column_type: str) -> bool:
+    """Return whether a DuckDB catalog type is a nested container."""
+    normalized = " ".join(column_type.upper().split())
+    return normalized.startswith(("STRUCT(", "LIST(", "MAP(", "UNION(", "ARRAY(")) or bool(
+        re.search(r"\[\d*\]$", normalized)
+    )
+
+
+def nested_type_contains_unsupported_scalar(column_type: str) -> bool:
+    """Return whether a nested type contains a scalar we do not walk."""
+    normalized = " ".join(column_type.upper().split())
+    return is_nested_container_type(normalized) and _NESTED_TYPE_RE.search(normalized) is not None
 
 
 def decimal_parts(column_type: str) -> tuple[int, int] | None:
@@ -80,29 +100,6 @@ def is_float_like(value: Any) -> bool:
 def decimal_plain(value: Decimal) -> Decimal:
     """Return an exact Decimal with its exponent expanded to plain notation."""
     return Decimal(format(value, "f"))
-
-
-def contains_nested_decimal(value: Any) -> bool:
-    """Return whether a container contains a Decimal below its top level."""
-    if isinstance(value, dict):
-        return any(
-            type(item) is Decimal or contains_nested_decimal(item)
-            for item in (*value.keys(), *value.values())
-        )
-    if isinstance(value, (list, tuple)):
-        return any(type(item) is Decimal or contains_nested_decimal(item) for item in value)
-    return False
-
-
-def contains_float_like(value: Any) -> bool:
-    """Return whether a value or a nested container value is float-like."""
-    if is_float_like(value):
-        return True
-    if isinstance(value, dict):
-        return any(contains_float_like(item) for item in (*value.keys(), *value.values()))
-    if isinstance(value, (list, tuple)):
-        return any(contains_float_like(item) for item in value)
-    return False
 
 
 def _json_key(value: Any) -> str:

@@ -70,21 +70,23 @@ pre-created, so DuckDB's declared column type is authoritative.
 | `None` | Any nullable target type | `None` | Exact for otherwise-supported types |
 | `bool` | `BOOLEAN` | `bool` | Exact |
 | `int` | Signed/unsigned integer types, including `HUGEINT` | `int` | Exact when the value is in the declared range |
-| `Decimal` | `DECIMAL(p,s)` / `NUMERIC(p,s)` | `Decimal` at the declared scale | Exact if the numeric value fits `p,s` after trailing zeroes are normalized; zeroes beyond `s` are accepted, but non-zero digits that need rounding are row errors |
+| `Decimal` | scalar `DECIMAL(p,s)` / `NUMERIC(p,s)` | `Decimal` at the declared scale | Exact if the numeric value fits `p,s` after trailing zeroes are normalized; zeroes beyond `s` are accepted, but non-zero digits that need rounding are row errors |
 | `float` | `DOUBLE` | `float` | Exact, including `NaN`, `+inf`, and `-inf`; `NaN` compares equal to `NaN` for diff purposes |
 | `float` | `REAL` / `FLOAT` | Python `float` after DuckDB float32 conversion | Writes are supported and intentionally round to float32 because the operator chose a 32-bit target; exact diff/plan is unavailable when that round-trip changes the source value |
 | naive `datetime.datetime` | `TIMESTAMP` | naive `datetime.datetime` | Exact |
-| timezone-aware `datetime.datetime` | `TIMESTAMP` or `DATE` | — | Row error: drt never drops the timezone into a target without timezone support |
+| timezone-aware `datetime.datetime` | `TIMESTAMP`, `DATE`, or `TIME` | — | Row error: drt never drops the timezone into a target without timezone support |
 | timezone-aware `datetime.datetime` | `TIMESTAMPTZ` / `TIMESTAMP WITH TIME ZONE` | aware `datetime.datetime` in the connection session timezone | Compared as UTC instants, independent of session timezone; requires `pytz` for the DuckDB Python read-back adapter |
 | naive `datetime.datetime` | `TIMESTAMPTZ` / `TIMESTAMP WITH TIME ZONE` | — | Row error: drt rejects it rather than interpreting it in a session timezone |
 | `datetime.date` | `DATE` | `datetime.date` | Exact |
+| `datetime.date` | `TIMESTAMP`, `TIMESTAMPTZ`, or `TIME` | — | Row error: dates are accepted only by `DATE` |
+| `datetime.datetime` | `DATE` | — | Row error: drt does not allow datetime-to-date truncation |
 | naive `datetime.time` | `TIME` | `datetime.time` | Exact |
 | `uuid.UUID` | `UUID` | `uuid.UUID` | Exact |
 | `bytes` | `BLOB` | `bytes` | Exact |
 | `str` | `VARCHAR` / `TEXT` / `CHAR` | `str` | Exact, including Unicode, NUL bytes, and long values; `VARCHAR` remains unavailable as an `upsert_key` because collation/key equality is not part of this contract |
 | `dict`, `list`, `bool`, `int`, `float`, `Decimal`, or an already-serialized `str` | `JSON` | JSON text (`str`) | Write-supported; Decimal values remain JSON numbers with exact decimal digits; unavailable for diff/plan because source Python shape and DuckDB JSON text are not the same exact representation |
-| `list` | DuckDB `LIST` / `ARRAY` | Python `list` | Write-supported when the declared element type accepts the values; nested Decimal values are rejected before writing; unavailable for diff/plan |
-| `dict` | DuckDB `STRUCT` or `MAP` | Python `dict` | Write-supported when the declared fields/key/value types accept the values; nested Decimal values are rejected before writing; unavailable for diff/plan |
+| `list` | DuckDB `LIST` / `ARRAY` containing only `VARCHAR`, integer, `BOOLEAN`, or `DOUBLE` children | Python `list` | Write-supported when the declared element type accepts the values; unavailable for diff/plan |
+| `dict` | DuckDB `STRUCT`, `MAP`, or `UNION` containing only `VARCHAR`, integer, `BOOLEAN`, or `DOUBLE` children | Python `dict` | Write-supported when the declared fields/key/value types accept the values; unavailable for diff/plan |
 
 The writer only custom-serializes `JSON`: Python JSON-shaped values are encoded
 as JSON text, and every Decimal at any nesting depth is rendered as a JSON
@@ -95,9 +97,15 @@ or too many integer digits is a row error, so DuckDB never gets a chance to
 silently round it. Trailing zeroes are removed for this check, so values such
 as `Decimal("0.000")` fit `DECIMAL(10,2)` and are bound as `0.00`; only
 non-zero digits that would be lost are rejected. A Decimal with a positive
-exponent is normalized to the destination scale before binding. Decimal values nested inside LIST, ARRAY,
-STRUCT, or MAP values are rejected as row errors rather than being passed to
-DuckDB's coercion path.
+exponent is normalized to the destination scale before binding.
+
+DECIMAL, NUMERIC, FLOAT, REAL, and temporal types are supported only as scalar
+columns. A nested LIST, ARRAY, STRUCT, MAP, or UNION whose declared type
+contains any of those types is rejected as a row error with
+`nested DECIMAL/temporal values are not supported yet`; drt does not walk the
+value to make a partial decision. Nested containers made only from strings,
+integers, booleans, and DOUBLE remain write-supported. This is a declared-type
+rule, so it applies even when a particular row happens to contain `NULL`.
 
 `REAL` and `FLOAT` are 32-bit DuckDB types. Writes accept ordinary Python
 floats and DuckDB rounds them to float32; that precision loss is intentional
@@ -106,11 +114,12 @@ exact 64-bit floating-point target. Exact diff/plan deliberately stays stricter:
 if a REAL/FLOAT round-trip changes the source float, diff and plan report it as
 unavailable instead of pretending the values are equal.
 
-Temporal writes are strict about timezone fidelity. An aware `datetime` is
-accepted only by `TIMESTAMPTZ` / `TIMESTAMP WITH TIME ZONE`; writing it to
-`TIMESTAMP` or `DATE` is a row error rather than a silent timezone drop. A
-naive `datetime` is rejected for TIMESTAMPTZ as well, so drt never relies on
-the connection's session `TimeZone` to invent an instant.
+Temporal writes are strict about both type and timezone fidelity. A
+timezone-aware `datetime` is accepted only by `TIMESTAMPTZ` / `TIMESTAMP WITH
+TIME ZONE`; a naive `datetime` is accepted only by `TIMESTAMP`. A `date` is
+accepted only by `DATE`, and a `datetime` is not truncated into `DATE`. A
+timezone-aware `datetime` is also rejected for `TIME`. These rules prevent
+session-dependent interpretation and silent truncation.
 
 All other rows use DuckDB's parameter binding directly. That means a write can
 still be rejected by DuckDB for a target schema mismatch. `on_error: skip`
@@ -120,8 +129,11 @@ plan, including when nested Decimals are encoded losslessly, so review output
 never claims exact comparison for a JSON value it cannot compare.
 
 Diff and plan are deliberately narrower than writes. `INTERVAL`, JSON, LIST,
-STRUCT, MAP, and other unlisted DuckDB logical types return an unavailable
-result with a reason naming the column and type. A source value whose Python
+STRUCT, MAP, UNION, ARRAY, and other unlisted DuckDB logical types return an
+unavailable result with a reason naming the column and type. Nested containers
+that contain DECIMAL, FLOAT/REAL, or a temporal type use the same unavailable
+contract as the write path and report `nested DECIMAL/temporal values are not
+supported yet`. A source value whose Python
 type would require DuckDB to coerce it—such as a string into `BOOLEAN`, an
 aware datetime into `TIMESTAMP`, a non-exact float into `REAL`, or a DECIMAL
 that needs rounding—is also unavailable. No plan/dry-run diff silently casts

@@ -93,7 +93,14 @@ _DUCKDB_DIFF_KEY_TYPES = {
 
 def _duckdb_diff_key_type_error(column: str, column_type: str) -> str | None:
     """Return a clear validation error for a key the diff cannot compare exactly."""
+    from drt.destinations.duckdb_types import is_nested_container_type
+
     normalized = " ".join(column_type.upper().split())
+    if is_nested_container_type(normalized):
+        return (
+            f"DuckDB destination read-back key column {column!r} has unsupported "
+            f"{column_type} type; nested container columns are not supported by diff or plan."
+        )
     base = normalized.split("(", 1)[0].strip()
     if base == "JSON":
         return None

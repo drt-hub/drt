@@ -11,7 +11,7 @@ from __future__ import annotations
 import json
 import math
 import threading
-from datetime import datetime
+from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, NoReturn
@@ -19,13 +19,12 @@ from typing import Any, NoReturn
 from drt.config.models import DestinationConfig, DuckDBDestinationConfig, SyncOptions
 from drt.destinations.base import SyncResult
 from drt.destinations.duckdb_types import (
-    contains_float_like,
-    contains_nested_decimal,
     decimal_is_exact,
     decimal_parts,
     decimal_quantize,
     is_float_like,
     json_bind,
+    nested_type_contains_unsupported_scalar,
 )
 from drt.destinations.row_errors import RowError, record_preview
 from drt.destinations.sql_utils import double_quote_ident, double_quote_ident_part, tag_query
@@ -81,23 +80,33 @@ def _is_timestamptz(column_type: str) -> bool:
 
 
 def _validate_temporal_value(column: str, value: Any, column_type: str) -> None:
-    if not isinstance(value, datetime):
-        return
-
-    aware = value.utcoffset() is not None
-    if _is_timestamptz(column_type):
-        if not aware:
+    if isinstance(value, datetime):
+        aware = value.utcoffset() is not None
+        if aware and not _is_timestamptz(column_type):
             raise ValueError(
-                f"DuckDB destination column {column!r} is TIMESTAMPTZ; "
-                "naive datetimes are rejected, use a timezone-aware datetime"
+                f"DuckDB destination column {column!r} is {column_type}; "
+                "timezone-aware datetimes are rejected unless the target is TIMESTAMPTZ"
             )
+        if not aware and column_type != "TIMESTAMP":
+            if _is_timestamptz(column_type):
+                detail = "naive datetimes are rejected, use a timezone-aware datetime"
+            else:
+                detail = "naive datetimes are accepted only by TIMESTAMP"
+            raise ValueError(f"DuckDB destination column {column!r} is {column_type}; {detail}")
         return
 
-    if aware and column_type in {"TIMESTAMP", "DATE"}:
+    if type(value) is date and column_type != "DATE":
         raise ValueError(
             f"DuckDB destination column {column!r} is {column_type}; "
-            "timezone-aware datetimes are rejected because the target has no timezone"
+            "date values are accepted only by DATE"
         )
+
+    if isinstance(value, time):
+        if value.utcoffset() is not None or column_type != "TIME":
+            raise ValueError(
+                f"DuckDB destination column {column!r} is {column_type}; "
+                "time values are accepted only by timezone-naive TIME"
+            )
 
 
 def _table_parts(table: str) -> tuple[str, str]:
@@ -261,7 +270,7 @@ class DuckDBDestination:
             self._table_types = {str(name): str(column_type).upper() for name, column_type in info}
 
     def _bind_value(self, column: str, value: Any) -> Any:
-        """Validate exact DECIMAL values and serialize only DuckDB JSON."""
+        """Validate scalar fidelity and serialize only DuckDB JSON."""
         column_type = None
         if self._table_types is not None:
             column_type = self._table_types.get(column)
@@ -274,22 +283,22 @@ class DuckDBDestination:
                 if len(matches) == 1:
                     column_type = matches[0]
         if column_type is not None:
+            if nested_type_contains_unsupported_scalar(column_type):
+                raise ValueError(
+                    f"DuckDB destination column {column!r} has nested type {column_type}; "
+                    "nested DECIMAL/temporal values are not supported yet"
+                )
             _validate_temporal_value(column, value, column_type)
         if column_type == "JSON":
             return _json_bind(value)
         if (
             column_type is not None
             and ("DECIMAL" in column_type or "NUMERIC" in column_type)
-            and (is_float_like(value) or contains_float_like(value))
+            and is_float_like(value)
         ):
             raise ValueError(
                 f"DuckDB destination column {column!r} does not accept float values for "
                 f"DECIMAL targets such as {column_type}; use int or Decimal"
-            )
-        if contains_nested_decimal(value):
-            raise ValueError(
-                f"DuckDB destination column {column!r} contains a nested Decimal in a "
-                "LIST/STRUCT value; nested Decimal values are not supported"
             )
         if type(value) is not Decimal or decimal_parts(column_type or "") is None:
             return value
