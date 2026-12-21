@@ -9,6 +9,7 @@ at a time.
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
@@ -73,10 +74,24 @@ _SECRET_ENV_NAME_RE = re.compile(r"(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH)
 _RELOGIN_MESSAGE = re.compile(r"another Claude Code process is refreshing the login", re.IGNORECASE)
 logger = logging.getLogger(__name__)
 
-_CLAUDE_CODE_VERSION_CACHE: dict[tuple[str, int, int], str] = {}
+# Hashing is bounded so a malformed or unexpectedly large executable cannot
+# make every cache lookup read an unbounded amount of data. Normal Claude Code
+# executables are well below this 64 MiB limit; larger files use stat metadata
+# only, and a warning explains that same-metadata replacements are not detected.
+MAX_CLAUDE_CODE_EXECUTABLE_HASH_BYTES = 64 * 1024 * 1024
+_CLAUDE_CODE_EXECUTABLE_HASH_CHUNK_BYTES = 1024 * 1024
+_ExecutableStatKey = tuple[str, int, int, int, int]
+_ExecutableIdentity = tuple[str, int, int, int, int, str | None]
+_CLAUDE_CODE_EXECUTABLE_HASH_CACHE: dict[_ExecutableStatKey, str | None] = {}
+_CLAUDE_CODE_EXECUTABLE_HASH_CACHE_LOCK = threading.Lock()
+_CLAUDE_CODE_VERSION_CACHE: dict[_ExecutableStatKey, str] = {}
 _CLAUDE_CODE_VERSION_CACHE_LOCK = threading.Lock()
 _CLAUDE_CODE_CACHE_WARNING = (
     "Claude Code executable identity changed during the call; output will not be cached."
+)
+_CLAUDE_CODE_LARGE_EXECUTABLE_WARNING = (
+    "Claude Code executable %s is larger than the %d-byte content-hash limit; "
+    "using path, mtime, size, ctime, and inode metadata only."
 )
 
 
@@ -155,13 +170,11 @@ def _reported_version(resolved_binary: str) -> str | None:
     is re-probed. Forwarded token values are never cache keys or returned to the
     caller.
     """
-    try:
-        stat = Path(resolved_binary).stat()
-    except OSError:
+    stat_key = _executable_stat_key(resolved_binary)
+    if stat_key is None:
         return None
-    cache_key = (resolved_binary, stat.st_mtime_ns, stat.st_size)
     with _CLAUDE_CODE_VERSION_CACHE_LOCK:
-        cached = _CLAUDE_CODE_VERSION_CACHE.get(cache_key)
+        cached = _CLAUDE_CODE_VERSION_CACHE.get(stat_key)
         if cached is not None:
             return cached
         child_env = _child_environment([])
@@ -186,47 +199,105 @@ def _reported_version(resolved_binary: str) -> str | None:
         for name, value in child_env.items():
             if value and _SECRET_ENV_NAME_RE.search(name):
                 version_text = version_text.replace(value, "<redacted>")
-        _CLAUDE_CODE_VERSION_CACHE[cache_key] = version_text
+        _CLAUDE_CODE_VERSION_CACHE[stat_key] = version_text
         return version_text
+
+
+def _executable_stat_key(path: str) -> _ExecutableStatKey | None:
+    try:
+        stat = Path(path).stat()
+    except OSError:
+        return None
+    return path, stat.st_mtime_ns, stat.st_size, stat.st_ino, stat.st_ctime_ns
+
+
+def _executable_content_sha256(path: str, stat_key: _ExecutableStatKey) -> str | None:
+    """Hash a bounded executable once for each relevant stat tuple.
+
+    ``st_ctime_ns`` is part of the key because an in-place rewrite can restore
+    mtime and preserve size and inode while still changing the file contents.
+    """
+    with _CLAUDE_CODE_EXECUTABLE_HASH_CACHE_LOCK:
+        if stat_key in _CLAUDE_CODE_EXECUTABLE_HASH_CACHE:
+            return _CLAUDE_CODE_EXECUTABLE_HASH_CACHE[stat_key]
+
+        size = stat_key[2]
+        if size > MAX_CLAUDE_CODE_EXECUTABLE_HASH_BYTES:
+            logger.warning(
+                _CLAUDE_CODE_LARGE_EXECUTABLE_WARNING,
+                path,
+                MAX_CLAUDE_CODE_EXECUTABLE_HASH_BYTES,
+            )
+            digest: str | None = None
+        else:
+            hasher = hashlib.sha256()
+            try:
+                with Path(path).open("rb") as executable:
+                    while chunk := executable.read(_CLAUDE_CODE_EXECUTABLE_HASH_CHUNK_BYTES):
+                        hasher.update(chunk)
+            except OSError:
+                digest = None
+            else:
+                digest = hasher.hexdigest()
+        _CLAUDE_CODE_EXECUTABLE_HASH_CACHE[stat_key] = digest
+        return digest
 
 
 def _runtime_fingerprint_for_resolved_binary(
     resolved: str,
 ) -> dict[str, str | int | None]:
-    try:
-        stat = Path(resolved).stat()
-    except OSError:
-        return {"path": resolved, "mtime_ns": None, "size": None, "version": None}
+    stat_key = _executable_stat_key(resolved)
+    if stat_key is None:
+        return {
+            "path": resolved,
+            "mtime_ns": None,
+            "size": None,
+            "inode": None,
+            "ctime_ns": None,
+            "content_sha256": None,
+            "version": None,
+        }
+    path, mtime_ns, size, inode, ctime_ns = stat_key
     return {
-        "path": resolved,
-        "mtime_ns": stat.st_mtime_ns,
-        "size": stat.st_size,
+        "path": path,
+        "mtime_ns": mtime_ns,
+        "size": size,
+        "inode": inode,
+        "ctime_ns": ctime_ns,
+        "content_sha256": _executable_content_sha256(resolved, stat_key),
         "version": _reported_version(resolved),
     }
 
 
-def _binary_identity(path: str) -> tuple[str, int, int] | None:
+def _binary_identity(path: str) -> _ExecutableIdentity | None:
     """Return the executable identity used for the cache safety check."""
-    try:
-        stat = Path(path).stat()
-    except OSError:
+    stat_key = _executable_stat_key(path)
+    if stat_key is None:
         return None
-    return path, stat.st_mtime_ns, stat.st_size
+    return (*stat_key, _executable_content_sha256(path, stat_key))
 
 
-def _runtime_identity(runtime: dict[str, str | int | None]) -> tuple[str, int, int] | None:
+def _runtime_identity(runtime: dict[str, str | int | None]) -> _ExecutableIdentity | None:
     path = runtime.get("path")
     mtime_ns = runtime.get("mtime_ns")
     size = runtime.get("size")
+    inode = runtime.get("inode")
+    ctime_ns = runtime.get("ctime_ns")
+    content_sha256 = runtime.get("content_sha256")
     if (
         not isinstance(path, str)
         or not isinstance(mtime_ns, int)
         or isinstance(mtime_ns, bool)
         or not isinstance(size, int)
         or isinstance(size, bool)
+        or not isinstance(inode, int)
+        or isinstance(inode, bool)
+        or not isinstance(ctime_ns, int)
+        or isinstance(ctime_ns, bool)
+        or (content_sha256 is not None and not isinstance(content_sha256, str))
     ):
         return None
-    return path, mtime_ns, size
+    return path, mtime_ns, size, inode, ctime_ns, content_sha256
 
 
 def claude_code_runtime_fingerprint(
@@ -236,7 +307,15 @@ def claude_code_runtime_fingerprint(
     child_env = _child_environment(extra_names)
     resolved = _resolved_binary(binary, child_env)
     if resolved is None:
-        return {"path": None, "mtime_ns": None, "size": None, "version": None}
+        return {
+            "path": None,
+            "mtime_ns": None,
+            "size": None,
+            "inode": None,
+            "ctime_ns": None,
+            "content_sha256": None,
+            "version": None,
+        }
     return _runtime_fingerprint_for_resolved_binary(resolved)
 
 
@@ -409,7 +488,7 @@ class ClaudeCodeAdapter(AiClient):
     # This is an adapter property, not a change to the provider-neutral config
     # concurrency setting.  The engine observes it only for this provider.
     max_concurrency: int = 1
-    _verified_binaries: dict[str, tuple[str, int, int]] = field(
+    _verified_binaries: dict[str, _ExecutableIdentity] = field(
         default_factory=dict, init=False, repr=False
     )
     _supported_flags: dict[str, frozenset[str]] = field(
@@ -489,14 +568,11 @@ class ClaudeCodeAdapter(AiClient):
             names = extra_names or []
             child_env = _child_environment(names)
             resolved = _resolved_binary(binary, child_env)
-            identity: tuple[str, int, int] | None = None
+            identity: _ExecutableIdentity | None = None
             if resolved is not None:
-                try:
-                    stat = Path(resolved).stat()
-                except OSError:
+                identity = _binary_identity(resolved)
+                if identity is None:
                     resolved = None
-                else:
-                    identity = (resolved, stat.st_mtime_ns, stat.st_size)
             if identity is not None and self._verified_binaries.get(binary) == identity:
                 assert resolved is not None
                 return _runtime_fingerprint_for_resolved_binary(resolved)

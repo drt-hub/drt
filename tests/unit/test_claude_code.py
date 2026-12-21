@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
@@ -1159,12 +1160,18 @@ def test_claude_code_cache_fingerprint_binds_resolved_binary_and_version(
         "path": str(Path(first_binary).resolve()),
         "mtime_ns": Path(first_binary).stat().st_mtime_ns,
         "size": Path(first_binary).stat().st_size,
+        "inode": Path(first_binary).stat().st_ino,
+        "ctime_ns": Path(first_binary).stat().st_ctime_ns,
+        "content_sha256": hashlib.sha256(Path(first_binary).read_bytes()).hexdigest(),
         "version": "2.1.300",
     }
     assert second_runtime == {
         "path": str(Path(second_binary).resolve()),
         "mtime_ns": Path(second_binary).stat().st_mtime_ns,
         "size": Path(second_binary).stat().st_size,
+        "inode": Path(second_binary).stat().st_ino,
+        "ctime_ns": Path(second_binary).stat().st_ctime_ns,
+        "content_sha256": hashlib.sha256(Path(second_binary).read_bytes()).hexdigest(),
         "version": "2.1.258",
     }
     assert first != second
@@ -1228,6 +1235,58 @@ def test_claude_code_fingerprint_changes_when_same_version_binary_is_replaced(
     assert first["path"] == second["path"] == str(Path(binary).resolve())
     assert first["version"] == second["version"] == "2.1.300"
     assert first != second
+
+
+def test_claude_code_fingerprint_hashes_same_size_replacement_with_restored_mtime(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.ai.providers.claude_code import claude_code_runtime_fingerprint
+
+    binary, _ = _binary(tmp_path, monkeypatch, "success")
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    path = Path(binary)
+    first = claude_code_runtime_fingerprint("claude", [])
+    first_stat = path.stat()
+
+    original = path.read_bytes()
+    replacement = original.replace(b'mode = "success"', b'mode = "changed"', 1)
+    assert len(replacement) == len(original)
+    assert replacement != original
+    path.write_bytes(replacement)
+    path.chmod(0o755)
+    replacement_stat = path.stat()
+    os.utime(path, ns=(replacement_stat.st_atime_ns, first_stat.st_mtime_ns))
+    second_stat = path.stat()
+
+    assert second_stat.st_mtime_ns == first_stat.st_mtime_ns
+    assert second_stat.st_size == first_stat.st_size
+    assert second_stat.st_ino == first_stat.st_ino
+    assert second_stat.st_ctime_ns != first_stat.st_ctime_ns
+
+    second = claude_code_runtime_fingerprint("claude", [])
+
+    assert first["version"] == second["version"] == "2.1.300"
+    assert first["content_sha256"] == hashlib.sha256(original).hexdigest()
+    assert second["content_sha256"] == hashlib.sha256(replacement).hexdigest()
+    assert first["content_sha256"] != second["content_sha256"]
+    assert first != second
+
+
+def test_claude_code_fingerprint_falls_back_for_large_binary(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    import drt.ai.providers.claude_code as provider
+
+    binary, _ = _binary(tmp_path, monkeypatch, "success")
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(provider, "MAX_CLAUDE_CODE_EXECUTABLE_HASH_BYTES", 1)
+
+    runtime = provider.claude_code_runtime_fingerprint("claude", [])
+
+    assert runtime["content_sha256"] is None
+    assert runtime["inode"] == Path(binary).stat().st_ino
+    assert runtime["ctime_ns"] == Path(binary).stat().st_ctime_ns
+    assert "content-hash limit" in caplog.text
 
 
 def test_claude_code_reverifies_replaced_binary_before_second_launch(
