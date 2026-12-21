@@ -16,7 +16,10 @@ import json
 import re
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal
+from typing import TYPE_CHECKING, Any, Literal
+
+if TYPE_CHECKING:
+    from drt.mcp._context import DescriptorSafeManifestPath
 
 
 @dataclass
@@ -116,11 +119,11 @@ def _safe(value: object, limit: int = 80) -> str:
     return text if len(text) <= limit else text[: limit - 1] + "…"
 
 
-ManifestCache = dict[Path, dict[str, Any] | Exception]
+ManifestCache = dict[object, dict[str, Any] | Exception]
 
 
 def _read_manifest(
-    manifest_path: Path, manifest_cache: ManifestCache | None = None
+    manifest_path: Path | DescriptorSafeManifestPath, manifest_cache: ManifestCache | None = None
 ) -> dict[str, Any]:
     """Read a manifest, reusing it only within the caller's load operation."""
     cache = manifest_cache if manifest_cache is not None else {}
@@ -158,7 +161,7 @@ def _package_name(unique_id: str, node: dict[str, Any]) -> str:
 
 def resolve_contract_from_manifest(
     model_name: str,
-    manifest_path: Path,
+    manifest_path: Path | DescriptorSafeManifestPath,
     manifest_cache: ManifestCache | None = None,
 ) -> DbtContractModel:
     """Resolve and normalize the dbt model used by a dbt-sourced contract.

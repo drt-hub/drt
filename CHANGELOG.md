@@ -139,6 +139,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **MCP manifest paths stay inside the project** ([#1386](https://github.com/drt-hub/drt/issues/1386)): `drt_validate` and `drt_get_manifest` now reject absolute paths, parent-directory escapes, and file or directory symlinks that resolve outside the MCP server's canonical `project_dir`. The same boundary is applied to the manifest option on the other MCP plan/run paths; rejected inputs return structured, content-free errors. CLI `--manifest-path` behavior is unchanged.
+
 - **MCP test and manifest responses no longer expose runtime record values or exception text** ([#1430](https://github.com/drt-hub/drt/issues/1430)): `drt_run_test` drops test values and categorises execution errors, while `drt_get_manifest` omits embedded state errors by default and continues to honour the explicit `full_labels` opt-in for trusted contexts.
 
 ## [1.4.2] - 2026-12-16
