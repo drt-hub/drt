@@ -11,6 +11,7 @@ from __future__ import annotations
 import json
 import math
 import threading
+from datetime import datetime
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, NoReturn
@@ -73,6 +74,30 @@ def _looks_locked(exc: Exception) -> bool:
 def _json_bind(value: Any) -> Any:
     """Compatibility wrapper for the exact JSON serializer."""
     return json_bind(value)
+
+
+def _is_timestamptz(column_type: str) -> bool:
+    return column_type in {"TIMESTAMPTZ", "TIMESTAMP WITH TIME ZONE"}
+
+
+def _validate_temporal_value(column: str, value: Any, column_type: str) -> None:
+    if not isinstance(value, datetime):
+        return
+
+    aware = value.utcoffset() is not None
+    if _is_timestamptz(column_type):
+        if not aware:
+            raise ValueError(
+                f"DuckDB destination column {column!r} is TIMESTAMPTZ; "
+                "naive datetimes are rejected, use a timezone-aware datetime"
+            )
+        return
+
+    if aware and column_type in {"TIMESTAMP", "DATE"}:
+        raise ValueError(
+            f"DuckDB destination column {column!r} is {column_type}; "
+            "timezone-aware datetimes are rejected because the target has no timezone"
+        )
 
 
 def _table_parts(table: str) -> tuple[str, str]:
@@ -248,6 +273,8 @@ class DuckDBDestination:
                 ]
                 if len(matches) == 1:
                     column_type = matches[0]
+        if column_type is not None:
+            _validate_temporal_value(column, value, column_type)
         if column_type == "JSON":
             return _json_bind(value)
         if (

@@ -6,6 +6,7 @@ import datetime as dt
 import json
 import math
 import os
+import struct
 import subprocess
 import sys
 import uuid
@@ -314,6 +315,8 @@ def test_decimal_scale_overflow_is_a_row_error_before_writing(
                 {"id": 1, "amount": Decimal("12.34")},
                 {"id": 2, "amount": Decimal("12.345")},
                 {"id": 3, "amount": Decimal("56.78")},
+                {"id": 4, "amount": Decimal("0.000")},
+                {"id": 5, "amount": Decimal("0.0000")},
             ],
             config,
             _options(on_error),
@@ -324,7 +327,14 @@ def test_decimal_scale_overflow_is_a_row_error_before_writing(
     assert result.failed >= 1
     assert any("DECIMAL rounding" in error.error_message for error in result.row_errors)
     assert _rows(path, "SELECT id, amount FROM values_table ORDER BY id") == (
-        [(1, Decimal("12.34")), (3, Decimal("56.78"))] if on_error == "skip" else []
+        [
+            (1, Decimal("12.34")),
+            (3, Decimal("56.78")),
+            (4, Decimal("0.00")),
+            (5, Decimal("0.00")),
+        ]
+        if on_error == "skip"
+        else []
     )
 
 
@@ -596,6 +606,8 @@ def test_real_duckdb_float32_requires_an_exact_python_float(tmp_path: Path) -> N
     finally:
         destination.reset_write_state(config, _options())
     assert result.success == 4
+    expected_float32 = struct.unpack("!f", struct.pack("!f", 0.1))[0]
+    assert _rows(path, "SELECT value FROM fidelity_values WHERE id = 2") == [(expected_float32,)]
 
     exact = compute_diff([{"id": 1, "value": 0.5}], config, _options())
     assert exact.supported and exact.updated == []
@@ -612,6 +624,81 @@ def test_real_duckdb_float32_requires_an_exact_python_float(tmp_path: Path) -> N
     overflowing = compute_diff([{"id": 5, "value": 1e40}], config, _options())
     assert not overflowing.supported
     assert "exact REAL" in (overflowing.fallback_reason or "")
+
+
+def test_real_and_double_writes_preserve_documented_precision(tmp_path: Path) -> None:
+    path = tmp_path / "real-double-precision.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE fidelity_values (id INTEGER, real_value REAL, double_value DOUBLE)",
+    )
+    config = _config(path, table="fidelity_values")
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [{"id": 1, "real_value": 0.1, "double_value": 0.1}], config, _options()
+        )
+    finally:
+        destination.reset_write_state(config, _options())
+
+    assert result.success == 1
+    stored_real, stored_double = _rows(
+        path, "SELECT real_value, double_value FROM fidelity_values"
+    )[0]
+    expected_real = struct.unpack("!f", struct.pack("!f", 0.1))[0]
+    assert stored_real == expected_real
+    assert stored_double == 0.1
+
+
+@pytest.mark.parametrize(
+    ("column_type", "value", "succeeds", "message_fragment"),
+    [
+        (
+            "TIMESTAMP",
+            dt.datetime(2026, 3, 29, 1, 30, tzinfo=dt.timezone.utc),
+            False,
+            "timezone-aware datetimes are rejected",
+        ),
+        (
+            "DATE",
+            dt.datetime(2026, 3, 29, 1, 30, tzinfo=dt.timezone.utc),
+            False,
+            "timezone-aware datetimes are rejected",
+        ),
+        (
+            "TIMESTAMPTZ",
+            dt.datetime(2026, 3, 29, 1, 30),
+            False,
+            "naive datetimes are rejected",
+        ),
+        (
+            "TIMESTAMPTZ",
+            dt.datetime(2026, 3, 29, 1, 30, tzinfo=dt.timezone.utc),
+            True,
+            None,
+        ),
+    ],
+)
+def test_real_duckdb_temporal_timezone_contract(
+    tmp_path: Path,
+    column_type: str,
+    value: dt.datetime,
+    succeeds: bool,
+    message_fragment: str | None,
+) -> None:
+    path = tmp_path / f"temporal-{column_type.lower()}.duckdb"
+    _seed(path, f"CREATE TABLE values_table (id INTEGER, value {column_type})")
+    config = _config(path, table="values_table")
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([{"id": 1, "value": value}], config, _options("skip"))
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+
+    assert (result.success, result.failed) == ((1, 0) if succeeds else (0, 1))
+    if message_fragment is not None:
+        assert message_fragment in result.row_errors[0].error_message
+    assert _rows(path, "SELECT COUNT(*) FROM values_table") == [(1 if succeeds else 0,)]
 
 
 @pytest.mark.parametrize(

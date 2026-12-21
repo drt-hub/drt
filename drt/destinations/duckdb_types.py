@@ -33,17 +33,23 @@ def decimal_is_exact(value: Any, column_type: str) -> bool:
     if not isinstance(exponent, int):
         return False
 
-    digits = value.as_tuple().digits
-    trailing_zeroes = 0
-    for digit in reversed(digits):
-        if digit != 0:
-            break
-        trailing_zeroes += 1
-    fractional_digits = max(-exponent - trailing_zeroes, 0)
+    # Normalize the numeric value before counting digits.  In particular, a
+    # zero's coefficient is represented by one zero digit regardless of how
+    # many trailing fractional zeroes the source carried.
+    with localcontext() as context:
+        context.prec = max(28, len(value.as_tuple().digits) + abs(exponent) + 2)
+        normalized = value.normalize()
+    if normalized.is_zero():
+        return True
+
+    normalized_exponent = normalized.as_tuple().exponent
+    if not isinstance(normalized_exponent, int):
+        return False
+    fractional_digits = max(-normalized_exponent, 0)
     if fractional_digits > scale:
         return False
 
-    integer_digits = 0 if value.is_zero() else max(value.adjusted() + 1, 0)
+    integer_digits = max(normalized.adjusted() + 1, 0)
     return integer_digits + scale <= precision
 
 
