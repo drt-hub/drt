@@ -100,6 +100,14 @@ def print_dry_run_summary(
                 console.print(f"  AI prompt_file: {ai_prompt_source.get('path')}")
                 console.print(f"  AI prompt_file_bytes: {ai_prompt_source.get('byte_size')}")
                 console.print(f"  AI prompt_file_sha256: {ai_prompt_source.get('sha256')}")
+            context_blocks = ai_prompt_source.get("context", [])
+            for block in context_blocks if isinstance(context_blocks, list) else []:
+                if isinstance(block, dict):
+                    console.print(
+                        "  AI context: "
+                        f"{block.get('name')} ({block.get('kind')}, "
+                        f"{block.get('byte_size')} bytes, {block.get('sha256')})"
+                    )
         console.print(
             "  AI dry-run note: sync results are computed from a second source extraction; "
             "guards are enforced again at execution."
