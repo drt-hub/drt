@@ -25,6 +25,12 @@ from drt.state.ai_batch import (
     make_custom_id,
 )
 
+_SECRET = "s" * 64
+
+
+def _custom_id(sync_run_id: str, batch_ordinal: int) -> str:
+    return make_custom_id(sync_run_id, batch_ordinal, _SECRET)
+
 
 class MemoryObjectClient:
     def __init__(self) -> None:
@@ -45,15 +51,15 @@ class MemoryObjectClient:
         return sorted(key for key in self.objects if key.startswith(prefix))
 
 
-def _record() -> AiBatchRecord:
-    custom_id = make_custom_id("run-1", 0)
+def _record(run_id: str = "run-1") -> AiBatchRecord:
+    custom_id = _custom_id(run_id, 0)
     return AiBatchRecord(
         sync_name="enrich",
-        run_id="run-1",
+        run_id=run_id,
         config_fingerprint="fp-1",
         state="prepared",
         created_at="2026-12-20T00:00:00+00:00",
-        expires_at="2026-12-21T00:00:00+00:00",
+        expires_at="2026-12-23T00:00:00+00:00",
         custom_id_manifest={
             custom_id: AiBatchManifestEntry(
                 custom_id=custom_id,
@@ -62,6 +68,7 @@ def _record() -> AiBatchRecord:
                 identity_hash="sha256:" + "b" * 64,
             )
         },
+        custom_id_secret=_SECRET,
         manifest_allowlist=("customer_id", "email"),
         mask_contract={"customer_id": "hash", "email": "redact"},
     )
@@ -138,12 +145,13 @@ def test_local_record_survives_a_new_store_instance_and_rejects_duplicate_create
 
 
 def test_custom_ids_are_random_salted_and_bounded() -> None:
-    first = make_custom_id("run-1", 0)
-    second = make_custom_id("run-1", 0)
+    first = make_custom_id("run-1", 0, _SECRET)
+    second = make_custom_id("run-1", 1, _SECRET)
 
     assert first != second
-    assert 16 <= len(first) <= 64
-    assert all(character.isalnum() or character in "_-" for character in first)
+    assert len(first) == 36
+    assert first.startswith("drt_")
+    assert all(character in "0123456789abcdef" for character in first[4:])
     assert "customer-1" not in first
 
 
@@ -153,7 +161,24 @@ def test_custom_ids_are_random_salted_and_bounded() -> None:
 )
 def test_custom_id_rejects_invalid_inputs(sync_run_id: object, batch_ordinal: object) -> None:
     with pytest.raises(ValueError):
-        make_custom_id(sync_run_id, batch_ordinal)  # type: ignore[arg-type]
+        make_custom_id(sync_run_id, batch_ordinal, _SECRET)  # type: ignore[arg-type]
+
+
+def test_custom_id_must_verify_against_the_record_secret(tmp_path: Path) -> None:
+    wrong_secret_id = make_custom_id("run-1", 0, "different-secret")
+    record = replace(
+        _record(),
+        custom_id_manifest={
+            wrong_secret_id: AiBatchManifestEntry(
+                wrong_secret_id,
+                {"customer_id": "a" * 64, "email": "[REDACTED]"},
+                None,
+                "sha256:" + "b" * 64,
+            )
+        },
+    )
+    with pytest.raises(AiBatchCorruptError, match="record secret"):
+        LocalAiBatchStore(tmp_path).create_prepared(record)
 
 
 def _record_with_entry(
@@ -164,7 +189,7 @@ def _record_with_entry(
     custom_id: str | None = None,
     mask_contract: dict[str, object] | None = None,
 ) -> AiBatchRecord:
-    entry_id = custom_id or make_custom_id("edge", 0)
+    entry_id = custom_id or _custom_id("run-1", 0)
     row = post_mask_row if isinstance(post_mask_row, dict) else post_mask_row
     return replace(
         _record(),
@@ -214,7 +239,7 @@ def test_manifest_validation_rejects_identity_embedded_in_custom_id(tmp_path: Pa
         identity_hash=identity,
         custom_id="x" + identity,
     )
-    with pytest.raises(AiBatchCorruptError, match="row identity"):
+    with pytest.raises(AiBatchCorruptError, match="custom_id"):
         LocalAiBatchStore(tmp_path).create_prepared(record)
 
 
@@ -312,12 +337,91 @@ def test_expired_batch_is_terminal_until_explicitly_cleaned_up(tmp_path: Path) -
     assert expired.state == "expired"
     assert expired.batch_id == "batch-1"
     with pytest.raises(AiBatchInvalidTransitionError, match="expired"):
-        store.create_prepared(replace(_record(), run_id="run-2"))
+        store.create_prepared(_record("run-2"))
 
     cleaned = store.cleanup("enrich", config_fingerprint="fp-1")
     assert cleaned.state == "expired"
     assert cleaned.custom_id_manifest == {}
-    assert store.create_prepared(replace(_record(), run_id="run-2")).run_id == "run-2"
+    recycled = store.create_prepared(_record("run-2"))
+    assert recycled.run_id == "run-2"
+    assert recycled.last_applied_run_id is None
+    assert recycled.audit_trail[-1].state == "expired"
+    assert recycled.audit_trail[-1].run_id == "run-1"
+    assert recycled.audit_trail[-1].batch_id == "batch-1"
+    assert recycled.audit_trail[-1].last_applied_run_id is None
+
+
+@pytest.mark.parametrize(
+    ("from_state", "to_state"),
+    [
+        ("submitting", "accepted"),
+        ("accepted", "in_progress"),
+        ("in_progress", "ended"),
+        ("ended", "applied"),
+    ],
+)
+def test_every_transition_fails_closed_after_record_expiry(
+    tmp_path: Path, from_state: str, to_state: str
+) -> None:
+    clock = [datetime(2026, 12, 20, tzinfo=timezone.utc)]
+    store = LocalAiBatchStore(tmp_path, clock=lambda: clock[0])
+    store.create_prepared(_record())
+    prepared = store.get("enrich", config_fingerprint="fp-1")
+    assert prepared is not None
+    current = store.claim(
+        "enrich",
+        owner="worker",
+        lease_seconds=60,
+        config_fingerprint="fp-1",
+        fencing_token=prepared.fencing_token,
+    )
+    if from_state in {"submitting", "accepted", "in_progress", "ended"}:
+        current = store.transition(
+            "enrich",
+            to_state="submitting",
+            owner=_lease_owner(current),
+            config_fingerprint="fp-1",
+            fencing_token=current.fencing_token,
+        )
+    if from_state in {"accepted", "in_progress", "ended"}:
+        current = store.transition(
+            "enrich",
+            to_state="accepted",
+            owner=_lease_owner(current),
+            config_fingerprint="fp-1",
+            fencing_token=current.fencing_token,
+            batch_id="batch-1",
+        )
+    if from_state in {"in_progress", "ended"}:
+        current = store.transition(
+            "enrich",
+            to_state="in_progress",
+            owner=_lease_owner(current),
+            config_fingerprint="fp-1",
+            fencing_token=current.fencing_token,
+        )
+    if from_state == "ended":
+        current = store.transition(
+            "enrich",
+            to_state="ended",
+            owner=_lease_owner(current),
+            config_fingerprint="fp-1",
+            fencing_token=current.fencing_token,
+        )
+
+    clock[0] = datetime(2026, 12, 23, tzinfo=timezone.utc)
+    with pytest.raises(AiBatchInvalidTransitionError, match="expired"):
+        store.transition(
+            "enrich",
+            to_state=to_state,  # type: ignore[arg-type]
+            owner=_lease_owner(current),
+            config_fingerprint="fp-1",
+            fencing_token=current.fencing_token,
+            batch_id="batch-1" if to_state == "accepted" else None,
+        )
+    expired = store.get("enrich", config_fingerprint="fp-1")
+    assert expired is not None
+    assert expired.state == "expired"
 
 
 def test_expired_holder_cannot_accept_after_fencing_takeover(tmp_path: Path) -> None:
@@ -398,8 +502,7 @@ def test_applied_record_is_reusable_and_retains_pruning_audit(tmp_path: Path) ->
     assert claimed.last_applied_identity_hashes == ("sha256:" + "b" * 64,)
 
     next_run = replace(
-        _record(),
-        run_id="run-2",
+        _record("run-2"),
         created_at="2026-12-22T00:00:00+00:00",
         expires_at="2026-12-23T00:00:00+00:00",
     )
@@ -438,7 +541,7 @@ def test_submission_unknown_cannot_be_reused_by_create_prepared(tmp_path: Path) 
         fencing_token=submitting.fencing_token,
     )
     with pytest.raises(AiBatchAlreadyExistsError):
-        store.create_prepared(replace(_record(), run_id="run-2"))
+        store.create_prepared(_record("run-2"))
     assert unknown.state == "submission_unknown"
 
 
@@ -518,7 +621,7 @@ def test_corrupt_record_blocks_reads_and_cannot_be_overwritten(tmp_path: Path) -
 def test_sensitive_manifest_fields_and_invalid_custom_ids_are_rejected(tmp_path: Path) -> None:
     store = LocalAiBatchStore(tmp_path)
     sensitive = _record()
-    sensitive_id = make_custom_id("sensitive", 0)
+    sensitive_id = _custom_id("sensitive", 0)
     sensitive = AiBatchRecord(
         **{
             **sensitive.__dict__,
@@ -575,10 +678,10 @@ def test_raw_custom_id_and_unmasked_snapshot_value_are_rejected(tmp_path: Path) 
             )
         },
     )
-    with pytest.raises(AiBatchCorruptError, match="row identity"):
+    with pytest.raises(AiBatchCorruptError, match="custom_id"):
         store.create_prepared(identity_fragment)
 
-    unmasked_id = make_custom_id("unmasked", 0)
+    unmasked_id = _custom_id("run-1", 0)
     unmasked = replace(
         _record(),
         custom_id_manifest={
@@ -712,24 +815,22 @@ def test_record_validation_rejects_unsafe_or_inconsistent_shapes(tmp_path: Path)
             _record(),
             custom_id_manifest={
                 "different": AiBatchManifestEntry(
-                    make_custom_id("different", 0), {}, None, "sha256:" + "a" * 64
+                    _custom_id("different", 0), {}, None, "sha256:" + "a" * 64
                 )
             },
         ),
         replace(
             _record(),
             custom_id_manifest={
-                make_custom_id("list", 0): AiBatchManifestEntry(
-                    make_custom_id("list", 0), {}, [], "sha256:" + "a" * 64
+                _custom_id("list", 0): AiBatchManifestEntry(
+                    _custom_id("list", 0), {}, [], "sha256:" + "a" * 64
                 )
             },
         ),
         replace(
             _record(),
             custom_id_manifest={
-                make_custom_id("empty", 0): AiBatchManifestEntry(
-                    make_custom_id("empty", 0), {}, None, ""
-                )
+                _custom_id("empty", 0): AiBatchManifestEntry(_custom_id("empty", 0), {}, None, "")
             },
         ),
         replace(_record(), lease=AiBatchLease("", "2026-12-21T00:00:00+00:00")),
@@ -758,8 +859,8 @@ def test_record_validation_rejects_fencing_contract_and_audit_shapes(tmp_path: P
         replace(
             _record(),
             custom_id_manifest={
-                make_custom_id("json", 0): AiBatchManifestEntry(
-                    make_custom_id("json", 0), {"email": {1, 2}}, None, "sha256:" + "a" * 64
+                _custom_id("json", 0): AiBatchManifestEntry(
+                    _custom_id("json", 0), {"email": {1, 2}}, None, "sha256:" + "a" * 64
                 )
             },
         ),
@@ -887,6 +988,7 @@ def test_json_shapes_and_path_identity_are_strict(tmp_path: Path) -> None:
         "created_at": "2026-12-20T00:00:00+00:00",
         "expires_at": "2026-12-21T00:00:00+00:00",
         "fencing_token": 0,
+        "custom_id_secret": _SECRET,
         "manifest_allowlist": [],
         "mask_contract": {},
         "updated_at": None,
@@ -897,6 +999,7 @@ def test_json_shapes_and_path_identity_are_strict(tmp_path: Path) -> None:
         "last_applied_at": None,
         "last_applied_batch_id": None,
         "last_applied_identity_hashes": [],
+        "audit_trail": [],
     }
     for value in ([], {**base, "custom_id_manifest": []}):
         path.write_text(json.dumps(value))

@@ -10,8 +10,8 @@ compare-and-swap semantics.
 
 from __future__ import annotations
 
-import base64
 import hashlib
+import hmac
 import json
 import math
 import re
@@ -22,7 +22,7 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Literal, Protocol, TypeVar, runtime_checkable
+from typing import Any, Literal, Protocol, TypeVar, cast, runtime_checkable
 from urllib.parse import quote
 
 from drt.state._atomic import atomic_write_json
@@ -59,7 +59,7 @@ _TRANSITIONS: dict[BatchState, set[BatchState]] = {
     "submission_unknown": set(),
     "expired": set(),
 }
-_CUSTOM_ID = re.compile(r"^[A-Za-z0-9_-]{16,64}$")
+_CUSTOM_ID = re.compile(r"^drt_[0-9a-f]{32}$")
 _IDENTITY_HASH = re.compile(r"^(?:sha256:)?[a-f0-9]{16,64}$")
 _LEASE_OWNER = re.compile(r"^.+\|epoch=(?P<epoch>[1-9][0-9]*)\|token=(?P<token>[0-9a-f]{32})$")
 _IDENTITY_FRAGMENT_LENGTH = 8
@@ -68,6 +68,7 @@ _SENSITIVE_FIELD = re.compile(
     re.IGNORECASE,
 )
 _ResultT = TypeVar("_ResultT")
+_Clock = Callable[[], datetime]
 
 
 class AiBatchSidecarError(RuntimeError):
@@ -99,6 +100,23 @@ class AiBatchInvalidTransitionError(AiBatchSidecarError):
 
 
 @dataclass(frozen=True)
+class AiBatchAuditEntry:
+    """Immutable summary of a retired batch generation."""
+
+    generation: int
+    run_id: str
+    state: Literal["applied", "expired"]
+    created_at: str
+    expires_at: str
+    updated_at: str | None
+    batch_id: str | None
+    last_applied_run_id: str | None
+    last_applied_at: str | None
+    last_applied_batch_id: str | None
+    last_applied_identity_hashes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
 class AiBatchManifestEntry:
     """The safe recovery data for one submitted request.
 
@@ -111,29 +129,42 @@ class AiBatchManifestEntry:
     post_mask_row: dict[str, Any]
     cursor: Any
     identity_hash: str
+    batch_ordinal: int = 0
 
 
-_MANIFEST_ENTRY_FIELDS = frozenset({"custom_id", "post_mask_row", "cursor", "identity_hash"})
+_MANIFEST_ENTRY_FIELDS = frozenset(
+    {"custom_id", "post_mask_row", "cursor", "identity_hash", "batch_ordinal"}
+)
 _MASK_STRATEGIES = {"hash", "redact", "truncate"}
+_AUDIT_ENTRY_FIELDS = frozenset(
+    {
+        "generation",
+        "run_id",
+        "state",
+        "created_at",
+        "expires_at",
+        "updated_at",
+        "batch_id",
+        "last_applied_run_id",
+        "last_applied_at",
+        "last_applied_batch_id",
+        "last_applied_identity_hashes",
+    }
+)
 
 
-def make_custom_id(sync_run_id: str, batch_ordinal: int) -> str:
-    """Create a random-salted, opaque identifier for one provider request.
-
-    The random salt is deliberately generated here rather than accepting a row
-    key or row value.  The resulting identifier is persisted in the manifest,
-    so recovery never needs to regenerate it.
-    """
+def make_custom_id(sync_run_id: str, batch_ordinal: int, secret: str | bytes) -> str:
+    """Create a record-bound opaque identifier for one provider request."""
     if not isinstance(sync_run_id, str) or not sync_run_id:
         raise ValueError("sync_run_id must be a non-empty string")
     if not isinstance(batch_ordinal, int) or isinstance(batch_ordinal, bool) or batch_ordinal < 0:
         raise ValueError("batch_ordinal must be a non-negative integer")
-    salt = secrets.token_bytes(32)
-    payload = json.dumps(
-        [sync_run_id, batch_ordinal, base64.urlsafe_b64encode(salt).decode("ascii")],
-        separators=(",", ":"),
-    ).encode("utf-8")
-    return base64.urlsafe_b64encode(hashlib.sha256(payload).digest()).decode("ascii").rstrip("=")
+    if not isinstance(secret, (str, bytes)) or not secret:
+        raise ValueError("secret must be non-empty text or bytes")
+    secret_bytes = secret.encode("utf-8") if isinstance(secret, str) else secret
+    payload = f"{sync_run_id}:{batch_ordinal}".encode()
+    digest = hmac.new(secret_bytes, payload, hashlib.sha256).hexdigest()[:32]
+    return f"drt_{digest}"
 
 
 @dataclass(frozen=True)
@@ -169,6 +200,8 @@ class AiBatchRecord:
     last_applied_at: str | None = None
     last_applied_batch_id: str | None = None
     last_applied_identity_hashes: tuple[str, ...] = ()
+    custom_id_secret: str = field(default_factory=lambda: secrets.token_hex(32))
+    audit_trail: tuple[AiBatchAuditEntry, ...] = ()
 
     @property
     def epoch(self) -> int:
@@ -280,6 +313,12 @@ def _validate_manifest_entry(entry: AiBatchManifestEntry) -> AiBatchManifestEntr
         entry.identity_hash
     ):
         raise AiBatchCorruptError("batch identity_hash is invalid")
+    if (
+        not isinstance(entry.batch_ordinal, int)
+        or isinstance(entry.batch_ordinal, bool)
+        or entry.batch_ordinal < 0
+    ):
+        raise AiBatchCorruptError("batch ordinal is invalid")
     identity_values = [entry.identity_hash.removeprefix("sha256:")]
 
     def collect_strings(value: Any) -> None:
@@ -305,7 +344,9 @@ def _validate_manifest_entry(entry: AiBatchManifestEntry) -> AiBatchManifestEntr
         raise AiBatchCorruptError("batch cursor metadata must be a scalar")
     row = _validate_json_value(entry.post_mask_row, field="post_mask_row")
     cursor = _validate_json_value(entry.cursor, field="cursor")
-    return AiBatchManifestEntry(entry.custom_id, row, cursor, entry.identity_hash)
+    return AiBatchManifestEntry(
+        entry.custom_id, row, cursor, entry.identity_hash, entry.batch_ordinal
+    )
 
 
 def _validate_record(record: AiBatchRecord) -> AiBatchRecord:
@@ -324,6 +365,8 @@ def _validate_record(record: AiBatchRecord) -> AiBatchRecord:
         raise AiBatchCorruptError("batch fencing_token is invalid")
     if record.fencing_token < 0:
         raise AiBatchCorruptError("batch fencing_token cannot be negative")
+    if not isinstance(record.custom_id_secret, str) or not record.custom_id_secret:
+        raise AiBatchCorruptError("batch custom_id_secret is invalid")
     if not isinstance(record.manifest_allowlist, (tuple, list)):
         raise AiBatchCorruptError("batch manifest_allowlist is invalid")
     allowlist = tuple(record.manifest_allowlist)
@@ -359,6 +402,67 @@ def _validate_record(record: AiBatchRecord) -> AiBatchRecord:
         for identity in record.last_applied_identity_hashes
     ):
         raise AiBatchCorruptError("batch applied identity audit is invalid")
+    if not isinstance(record.audit_trail, (tuple, list)):
+        raise AiBatchCorruptError("batch audit trail is invalid")
+    audit_trail: list[AiBatchAuditEntry] = []
+    for audit_entry in record.audit_trail:
+        if (
+            not isinstance(audit_entry, AiBatchAuditEntry)
+            or audit_entry.state not in {"applied", "expired"}
+            or not isinstance(audit_entry.generation, int)
+            or isinstance(audit_entry.generation, bool)
+            or not isinstance(audit_entry.run_id, str)
+        ):
+            raise AiBatchCorruptError("batch audit trail entry is invalid")
+        if audit_entry.generation < 0 or not audit_entry.run_id:
+            raise AiBatchCorruptError("batch audit trail entry is invalid")
+        _parse_timestamp(audit_entry.created_at, "audit_trail.created_at")
+        _parse_timestamp(audit_entry.expires_at, "audit_trail.expires_at")
+        if audit_entry.updated_at is not None:
+            _parse_timestamp(audit_entry.updated_at, "audit_trail.updated_at")
+        if audit_entry.batch_id is not None and (
+            not isinstance(audit_entry.batch_id, str) or not audit_entry.batch_id
+        ):
+            raise AiBatchCorruptError("batch audit trail entry is invalid")
+        for value in (audit_entry.last_applied_run_id, audit_entry.last_applied_batch_id):
+            if value is not None and (not isinstance(value, str) or not value):
+                raise AiBatchCorruptError("batch audit trail entry is invalid")
+        if audit_entry.last_applied_at is not None:
+            _parse_timestamp(audit_entry.last_applied_at, "audit_trail.last_applied_at")
+        if not isinstance(audit_entry.last_applied_identity_hashes, (tuple, list)) or any(
+            not isinstance(identity, str) or not _IDENTITY_HASH.fullmatch(identity)
+            for identity in audit_entry.last_applied_identity_hashes
+        ):
+            raise AiBatchCorruptError("batch audit trail entry is invalid")
+        audit_trail.append(
+            AiBatchAuditEntry(
+                generation=audit_entry.generation,
+                run_id=audit_entry.run_id,
+                state=audit_entry.state,
+                created_at=_timestamp(
+                    _parse_timestamp(audit_entry.created_at, "audit_trail.created_at")
+                ),
+                expires_at=_timestamp(
+                    _parse_timestamp(audit_entry.expires_at, "audit_trail.expires_at")
+                ),
+                updated_at=(
+                    _timestamp(_parse_timestamp(audit_entry.updated_at, "audit_trail.updated_at"))
+                    if audit_entry.updated_at is not None
+                    else None
+                ),
+                batch_id=audit_entry.batch_id,
+                last_applied_run_id=audit_entry.last_applied_run_id,
+                last_applied_at=(
+                    _timestamp(
+                        _parse_timestamp(audit_entry.last_applied_at, "audit_trail.last_applied_at")
+                    )
+                    if audit_entry.last_applied_at is not None
+                    else None
+                ),
+                last_applied_batch_id=audit_entry.last_applied_batch_id,
+                last_applied_identity_hashes=tuple(audit_entry.last_applied_identity_hashes),
+            )
+        )
     created = _parse_timestamp(record.created_at, "created_at")
     expires = _parse_timestamp(record.expires_at, "expires_at")
     if expires < created:
@@ -372,6 +476,11 @@ def _validate_record(record: AiBatchRecord) -> AiBatchRecord:
         if custom_id != entry.custom_id:
             raise AiBatchCorruptError("batch custom_id manifest key does not match entry")
         validated_entry = _validate_manifest_entry(entry)
+        expected_custom_id = make_custom_id(
+            record.run_id, validated_entry.batch_ordinal, record.custom_id_secret
+        )
+        if not hmac.compare_digest(validated_entry.custom_id, expected_custom_id):
+            raise AiBatchCorruptError("batch custom_id does not match the record secret")
         if set(validated_entry.post_mask_row) - set(allowlist):
             raise AiBatchCorruptError("batch post_mask_row contains a field outside the allowlist")
         for field_name, rule in record.mask_contract.items():
@@ -402,6 +511,7 @@ def _validate_record(record: AiBatchRecord) -> AiBatchRecord:
         created_at=_timestamp(created),
         expires_at=_timestamp(expires),
         custom_id_manifest=manifest,
+        custom_id_secret=record.custom_id_secret,
         fencing_token=record.fencing_token,
         manifest_allowlist=allowlist,
         mask_contract=dict(record.mask_contract),
@@ -420,6 +530,7 @@ def _validate_record(record: AiBatchRecord) -> AiBatchRecord:
         ),
         last_applied_batch_id=record.last_applied_batch_id,
         last_applied_identity_hashes=tuple(record.last_applied_identity_hashes),
+        audit_trail=tuple(audit_trail),
     )
 
 
@@ -442,6 +553,7 @@ def _record_to_json(record: AiBatchRecord) -> dict[str, Any]:
         "created_at": record.created_at,
         "expires_at": record.expires_at,
         "fencing_token": record.fencing_token,
+        "custom_id_secret": record.custom_id_secret,
         "manifest_allowlist": list(record.manifest_allowlist),
         "mask_contract": record.mask_contract,
         "updated_at": record.updated_at,
@@ -457,6 +569,7 @@ def _record_to_json(record: AiBatchRecord) -> dict[str, Any]:
                 "post_mask_row": entry.post_mask_row,
                 "cursor": entry.cursor,
                 "identity_hash": entry.identity_hash,
+                "batch_ordinal": entry.batch_ordinal,
             }
             for custom_id, entry in record.custom_id_manifest.items()
         },
@@ -464,6 +577,22 @@ def _record_to_json(record: AiBatchRecord) -> dict[str, Any]:
         "last_applied_at": record.last_applied_at,
         "last_applied_batch_id": record.last_applied_batch_id,
         "last_applied_identity_hashes": list(record.last_applied_identity_hashes),
+        "audit_trail": [
+            {
+                "generation": entry.generation,
+                "run_id": entry.run_id,
+                "state": entry.state,
+                "created_at": entry.created_at,
+                "expires_at": entry.expires_at,
+                "updated_at": entry.updated_at,
+                "batch_id": entry.batch_id,
+                "last_applied_run_id": entry.last_applied_run_id,
+                "last_applied_at": entry.last_applied_at,
+                "last_applied_batch_id": entry.last_applied_batch_id,
+                "last_applied_identity_hashes": list(entry.last_applied_identity_hashes),
+            }
+            for entry in record.audit_trail
+        ],
     }
 
 
@@ -478,6 +607,7 @@ def _record_from_json(value: Any) -> AiBatchRecord:
         "created_at",
         "expires_at",
         "fencing_token",
+        "custom_id_secret",
         "manifest_allowlist",
         "mask_contract",
         "updated_at",
@@ -488,6 +618,7 @@ def _record_from_json(value: Any) -> AiBatchRecord:
         "last_applied_at",
         "last_applied_batch_id",
         "last_applied_identity_hashes",
+        "audit_trail",
     }
     if set(value) != allowed:
         raise AiBatchCorruptError("batch sidecar contains unsupported or missing fields")
@@ -503,6 +634,7 @@ def _record_from_json(value: Any) -> AiBatchRecord:
             post_mask_row=raw_entry["post_mask_row"],
             cursor=raw_entry["cursor"],
             identity_hash=raw_entry["identity_hash"],
+            batch_ordinal=raw_entry["batch_ordinal"],
         )
     raw_allowlist = value["manifest_allowlist"]
     if not isinstance(raw_allowlist, list):
@@ -510,6 +642,31 @@ def _record_from_json(value: Any) -> AiBatchRecord:
     raw_audit_identities = value["last_applied_identity_hashes"]
     if not isinstance(raw_audit_identities, list):
         raise AiBatchCorruptError("batch applied identity audit is invalid")
+    raw_audit_trail = value["audit_trail"]
+    if not isinstance(raw_audit_trail, list):
+        raise AiBatchCorruptError("batch audit trail is invalid")
+    audit_trail: list[AiBatchAuditEntry] = []
+    for raw_entry in raw_audit_trail:
+        if not isinstance(raw_entry, dict) or set(raw_entry) != _AUDIT_ENTRY_FIELDS:
+            raise AiBatchCorruptError("batch audit trail entry is invalid")
+        raw_identities = raw_entry["last_applied_identity_hashes"]
+        if not isinstance(raw_identities, list):
+            raise AiBatchCorruptError("batch audit trail entry is invalid")
+        audit_trail.append(
+            AiBatchAuditEntry(
+                generation=raw_entry["generation"],
+                run_id=raw_entry["run_id"],
+                state=raw_entry["state"],
+                created_at=raw_entry["created_at"],
+                expires_at=raw_entry["expires_at"],
+                updated_at=raw_entry["updated_at"],
+                batch_id=raw_entry["batch_id"],
+                last_applied_run_id=raw_entry["last_applied_run_id"],
+                last_applied_at=raw_entry["last_applied_at"],
+                last_applied_batch_id=raw_entry["last_applied_batch_id"],
+                last_applied_identity_hashes=tuple(raw_identities),
+            )
+        )
     raw_lease = value["lease"]
     lease = None
     if raw_lease is not None:
@@ -526,6 +683,7 @@ def _record_from_json(value: Any) -> AiBatchRecord:
             expires_at=value["expires_at"],
             custom_id_manifest=manifest,
             fencing_token=value["fencing_token"],
+            custom_id_secret=value["custom_id_secret"],
             manifest_allowlist=tuple(raw_allowlist),
             mask_contract=value["mask_contract"],
             batch_id=value["batch_id"],
@@ -535,6 +693,7 @@ def _record_from_json(value: Any) -> AiBatchRecord:
             last_applied_at=value["last_applied_at"],
             last_applied_batch_id=value["last_applied_batch_id"],
             last_applied_identity_hashes=tuple(raw_audit_identities),
+            audit_trail=tuple(audit_trail),
         )
     )
 
@@ -572,6 +731,7 @@ def _replace_record(
     last_applied_at: str | None = None,
     last_applied_batch_id: str | None = None,
     last_applied_identity_hashes: tuple[str, ...] | None = None,
+    audit_trail: tuple[AiBatchAuditEntry, ...] | None = None,
 ) -> AiBatchRecord:
     next_batch_id = record.batch_id if batch_id is None else batch_id
     if state in {"prepared", "submitting", "submission_unknown"}:
@@ -584,6 +744,7 @@ def _replace_record(
         created_at=record.created_at,
         expires_at=record.expires_at,
         custom_id_manifest=manifest if manifest is not None else record.custom_id_manifest,
+        custom_id_secret=record.custom_id_secret,
         fencing_token=record.fencing_token if fencing_token is None else fencing_token,
         manifest_allowlist=record.manifest_allowlist,
         mask_contract=record.mask_contract,
@@ -602,6 +763,26 @@ def _replace_record(
             if last_applied_identity_hashes is None
             else last_applied_identity_hashes
         ),
+        audit_trail=record.audit_trail if audit_trail is None else audit_trail,
+    )
+
+
+def _audit_entry(record: AiBatchRecord) -> AiBatchAuditEntry:
+    if record.state not in {"applied", "expired"}:
+        raise AiBatchInvalidTransitionError("only an applied or expired batch can be recycled")
+    state = cast(Literal["applied", "expired"], record.state)
+    return AiBatchAuditEntry(
+        generation=record.fencing_token,
+        run_id=record.run_id,
+        state=state,
+        created_at=record.created_at,
+        expires_at=record.expires_at,
+        updated_at=record.updated_at,
+        batch_id=record.batch_id,
+        last_applied_run_id=record.last_applied_run_id,
+        last_applied_at=record.last_applied_at,
+        last_applied_batch_id=record.last_applied_batch_id,
+        last_applied_identity_hashes=record.last_applied_identity_hashes,
     )
 
 
@@ -617,6 +798,10 @@ class _BatchStoreMixin:
         update: _Update[_ResultT],
     ) -> _ResultT:
         raise NotImplementedError
+
+    def _now(self, now: datetime | None = None) -> datetime:
+        clock = getattr(self, "_clock", lambda: datetime.now(timezone.utc))
+        return _utc_now(now if now is not None else clock())
 
     def get(self, sync_name: str, *, config_fingerprint: str | None = None) -> AiBatchRecord | None:
         record = self._get_loaded(sync_name)
@@ -644,12 +829,13 @@ class _BatchStoreMixin:
                 return record, record
             reusable = _replace_record(
                 record,
-                now=_utc_now(),
+                now=self._now(),
                 fencing_token=current.fencing_token + 1,
-                last_applied_run_id=current.last_applied_run_id or current.run_id,
+                last_applied_run_id=current.last_applied_run_id,
                 last_applied_at=current.last_applied_at,
-                last_applied_batch_id=current.last_applied_batch_id or current.batch_id,
+                last_applied_batch_id=current.last_applied_batch_id,
                 last_applied_identity_hashes=current.last_applied_identity_hashes,
+                audit_trail=current.audit_trail + (_audit_entry(current),),
             )
             return reusable, reusable
 
@@ -672,7 +858,7 @@ class _BatchStoreMixin:
             or lease_seconds <= 0
         ):
             raise AiBatchLeaseError("batch lease owner and positive duration are required")
-        timestamp = _utc_now(now)
+        timestamp = self._now(now)
 
         def claim_record(current: AiBatchRecord | None) -> tuple[AiBatchRecord, AiBatchRecord]:
             if current is None:
@@ -722,13 +908,20 @@ class _BatchStoreMixin:
         batch_id: str | None = None,
         now: datetime | None = None,
     ) -> AiBatchRecord:
-        timestamp = _utc_now(now)
+        timestamp = self._now(now)
 
         def move(current: AiBatchRecord | None) -> tuple[AiBatchRecord, AiBatchRecord]:
             if current is None:
                 raise AiBatchNotFoundError(f"no batch recovery record for '{sync_name}'")
             _assert_fingerprint(current, config_fingerprint)
             _assert_fencing_token(current, fencing_token)
+            if current.state == "expired":
+                raise AiBatchInvalidTransitionError(
+                    "batch recovery record has expired and requires explicit cleanup"
+                )
+            if _parse_timestamp(current.expires_at, "expires_at") <= timestamp:
+                expired = _replace_record(current, state="expired", now=timestamp, lease=None)
+                return expired, expired
             if current.lease is None or current.lease.owner != owner:
                 raise AiBatchLeaseError("batch transition requires the current lease owner")
             if _parse_timestamp(current.lease.expires_at, "lease.expires_at") <= timestamp:
@@ -770,7 +963,12 @@ class _BatchStoreMixin:
                 )
             return updated, updated
 
-        return self._atomic_update(sync_name, move)
+        updated = self._atomic_update(sync_name, move)
+        if updated.state == "expired":
+            raise AiBatchInvalidTransitionError(
+                "batch recovery record has expired and requires explicit cleanup"
+            )
+        return updated
 
     def transition(
         self,
@@ -811,7 +1009,7 @@ class _BatchStoreMixin:
                 )
             updated = _replace_record(
                 current,
-                now=_utc_now(),
+                now=self._now(),
                 manifest={},
                 lease=None,
             )
@@ -823,9 +1021,10 @@ class _BatchStoreMixin:
 class LocalAiBatchStore(_BatchStoreMixin):
     """Atomic batch records under ``.drt/state/ai-batch``."""
 
-    def __init__(self, project_dir: Path = Path(".")) -> None:
+    def __init__(self, project_dir: Path = Path("."), *, clock: _Clock | None = None) -> None:
         self._directory = project_dir / ".drt" / "state" / "ai-batch"
         self._lock = threading.Lock()
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
 
     def _path(self, sync_name: str) -> Path:
         return self._directory / f"{quote(sync_name, safe='-_.~')}.json"

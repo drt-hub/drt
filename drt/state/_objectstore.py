@@ -14,7 +14,7 @@ import random
 import sys
 import threading
 import time
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol, runtime_checkable
@@ -85,10 +85,17 @@ class _ObjectStoreBase:
     _BASE_BACKOFF_SECONDS = 0.01
     _MAX_BACKOFF_SECONDS = 0.25
 
-    def __init__(self, client: ObjectClient, *, prefix: str | None = None) -> None:
+    def __init__(
+        self,
+        client: ObjectClient,
+        *,
+        prefix: str | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
         self._client = client
         self._prefix = prefix.strip("/") if prefix else ""
         self._lock = threading.Lock()
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
 
     def _key(self, relative: str) -> str:
         return f"{self._prefix}/{relative}" if self._prefix else relative
