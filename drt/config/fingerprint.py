@@ -50,7 +50,7 @@ from typing import TYPE_CHECKING, Any
 
 import yaml
 
-from drt.config.ai_prompt import load_prompt_file
+from drt.config.ai_prompt import context_text_info, load_context_file, load_prompt_file
 from drt.config.parser import expand_env_vars, expand_sync_vars, project_vars
 from drt.engine.resolver import parse_ref
 
@@ -195,7 +195,7 @@ def _model_bytes(data: dict[str, Any], project_dir: Path) -> bytes:
 
 
 def _prompt_file_digest(data: dict[str, Any], project_dir: Path) -> str | None:
-    """Return the full content hash of a declared prompt file, if any.
+    """Return content hashes for prompt and static context file dependencies.
 
     Fingerprinting is also used by ``state:modified`` before a fully validated
     config is necessarily available.  An unreadable prompt therefore gets a
@@ -205,14 +205,50 @@ def _prompt_file_digest(data: dict[str, Any], project_dir: Path) -> str | None:
     sync = data.get("sync")
     ai = sync.get("ai") if isinstance(sync, dict) else None
     prompt_file = ai.get("prompt_file") if isinstance(ai, dict) else None
-    if prompt_file is None:
+    context = ai.get("context") if isinstance(ai, dict) else None
+    if prompt_file is None and not context:
         return None
-    if not isinstance(prompt_file, str):
+    descriptors: list[dict[str, str]] = []
+    if prompt_file is not None:
+        if not isinstance(prompt_file, str):
+            return "unavailable"
+        try:
+            descriptors.append(
+                {"kind": "prompt", "sha256": load_prompt_file(project_dir, prompt_file).sha256}
+            )
+        except ValueError:
+            return "unavailable"
+    if context is None:
+        context = []
+    if not isinstance(context, list):
         return "unavailable"
-    try:
-        return load_prompt_file(project_dir, prompt_file).sha256
-    except ValueError:
-        return "unavailable"
+    for block in context:
+        if not isinstance(block, dict):
+            return "unavailable"
+        name = block.get("name")
+        if not isinstance(name, str):
+            return "unavailable"
+        if isinstance(block.get("text"), str):
+            info = context_text_info(name, block["text"])
+            descriptors.append(info.descriptor)
+        elif isinstance(block.get("file"), str):
+            try:
+                file_info = load_context_file(project_dir, block["file"])
+            except ValueError:
+                return "unavailable"
+            descriptors.append(
+                {
+                    "name": name,
+                    "kind": "file",
+                    "path": file_info.path,
+                    "sha256": file_info.sha256,
+                }
+            )
+        else:
+            return "unavailable"
+    return hashlib.sha256(
+        json.dumps(descriptors, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
 
 
 def _digest(yaml_bytes: bytes, model_bytes: bytes, prompt_file_hash: str | None = None) -> str:

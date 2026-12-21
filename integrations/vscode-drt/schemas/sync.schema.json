@@ -194,6 +194,14 @@
           "default": null,
           "title": "Prompt File"
         },
+        "context": {
+          "items": {
+            "$ref": "#/$defs/AiContextBlock"
+          },
+          "maxItems": 32,
+          "title": "Context",
+          "type": "array"
+        },
         "output_schema": {
           "additionalProperties": true,
           "title": "Output Schema",
@@ -374,6 +382,71 @@
         "output_schema"
       ],
       "title": "AiConfig",
+      "type": "object"
+    },
+    "AiContextBlock": {
+      "additionalProperties": false,
+      "description": "One literal, repository-owned static context block.",
+      "oneOf": [
+        {
+          "not": {
+            "required": [
+              "file"
+            ]
+          },
+          "required": [
+            "text"
+          ]
+        },
+        {
+          "not": {
+            "required": [
+              "text"
+            ]
+          },
+          "required": [
+            "file"
+          ]
+        }
+      ],
+      "properties": {
+        "name": {
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "text": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text"
+        },
+        "file": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "File"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "AiContextBlock",
       "type": "object"
     },
     "AirtableDestinationConfig": {

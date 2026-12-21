@@ -70,6 +70,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Static AI context blocks** (ADR 0028, fourth amendment PR 3): `sync.ai.context`
+  accepts an ordered list of uniquely named literal `text` or project-relative
+  `file` blocks. Blocks are framed as provider system content for every AI
+  provider, included in uncached token guards and request fingerprints, and
+  exposed in dry-run output only as names, sizes, paths and SHA-256 hashes.
+  Traversal, symlink, remote, environment-interpolated and Jinja context is
+  rejected; context content is excluded from logs, plans, run results, alerts
+  and DLQ entries.
 - **Agent skills and docs**: retry safety now documents delivery-unknown
   recovery, `destination.retry_creates`, keyed/reconcilable creates, supported
   windowed backfill limits, Kafka, Zendesk bulk polling, and Salesforce Bulk
@@ -124,6 +132,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Local DuckDB destination** ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md)): `type: duckdb` writes to pre-created local DuckDB tables with parameterized transactional `insert` or keyed `merge` batches. MotherDuck URIs, managed tables, advanced modes and destination planning remain later slices.
 
 ### Fixed
+
+- **MCP manifest paths stay inside the project** ([#1386](https://github.com/drt-hub/drt/issues/1386)): `drt_validate` and `drt_get_manifest` now reject absolute paths, parent-directory escapes, and file or directory symlinks that resolve outside the MCP server's canonical `project_dir`. The same boundary is applied to the manifest option on the other MCP plan/run paths; rejected inputs return structured, content-free errors. CLI `--manifest-path` behavior is unchanged.
 
 - **MCP test and manifest responses no longer expose runtime record values or exception text** ([#1430](https://github.com/drt-hub/drt/issues/1430)): `drt_run_test` drops test values and categorises execution errors, while `drt_get_manifest` omits embedded state errors by default and continues to honour the explicit `full_labels` opt-in for trusted contexts.
 

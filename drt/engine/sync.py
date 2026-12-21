@@ -36,7 +36,13 @@ from drt.ai import (
     redact_prompt_preview,
 )
 from drt.ai.providers.claude_code import claude_code_runtime_fingerprint
-from drt.config.ai_prompt import PromptFileInfo, load_prompt_file
+from drt.config.ai_prompt import (
+    PromptFileInfo,
+    context_descriptors,
+    context_metadata,
+    load_context_blocks,
+    load_prompt_file,
+)
 from drt.config.base import QueryTaggingConfig
 from drt.config.duration import parse_duration
 from drt.config.hooks import (
@@ -445,7 +451,7 @@ def _preflight_ai(
     ai_cache: AiCacheStore | None = None,
     identity_fields: list[str] | None = None,
     prompt_template: str | None = None,
-    prompt_source: dict[str, str] | None = None,
+    prompt_source: dict[str, Any] | None = None,
     cache_skipped: list[int] | None = None,
 ) -> tuple[Iterator[dict[str, Any]], int, int, list[str], str | None, int]:
     """Render and estimate the complete AI input before any generation.
@@ -753,7 +759,7 @@ def _ai_forwarded_endpoint_environment(request: AiRequest) -> dict[str, Any]:
 def _ai_request_fingerprint(
     config: Any,
     request: AiRequest,
-    prompt_source: dict[str, str] | None = None,
+    prompt_source: dict[str, Any] | None = None,
     runtime_fingerprint: dict[str, str | int | None] | None = None,
 ) -> str:
     """Return a canonical fingerprint for all model-output-relevant inputs."""
@@ -794,6 +800,8 @@ def _ai_request_fingerprint(
     }
     if prompt_source is not None:
         payload["prompt_source"] = prompt_source
+    if getattr(config, "context", None):
+        payload["context"] = context_descriptors(config)
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode()
     return hashlib.sha256(encoded).hexdigest()
 
@@ -947,7 +955,7 @@ def _execute_ai_batch(
     cache_skipped: list[int] | None = None,
     cache_seen: set[str] | None = None,
     prompt_template: str | None = None,
-    prompt_source: dict[str, str] | None = None,
+    prompt_source: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], list[tuple[int, dict[str, Any], AiOutcome]]]:
     """Enrich a bounded batch concurrently, preserving input order."""
     requests: list[tuple[int, dict[str, Any], AiRequest]] = []
@@ -3035,7 +3043,7 @@ def _run_sync_body(
     ai_config = sync.sync.ai
     ai_prompt_file_info: PromptFileInfo | None = None
     ai_prompt_template: str | None = None
-    ai_prompt_source: dict[str, str] | None = None
+    ai_prompt_source: dict[str, Any] | None = None
     if ai_config is not None:
         ai_prompt_template = ai_config.prompt
         ai_prompt_metadata: dict[str, object] | None = (
@@ -3133,6 +3141,16 @@ def _run_sync_body(
                 ai_prompt_template = ai_prompt_file_info.text
                 ai_prompt_source = ai_prompt_file_info.descriptor
                 ai_prompt_metadata = ai_prompt_file_info.metadata
+            if ai_config.context:
+                ai_config._context_info = load_context_blocks(
+                    project_dir,
+                    ai_config.context,
+                    expected=ai_config._context_info or None,
+                )
+                ai_prompt_metadata = {
+                    **(ai_prompt_metadata or {}),
+                    "context": context_metadata(ai_config),
+                }
             (
                 records_iter,
                 ai_rows,

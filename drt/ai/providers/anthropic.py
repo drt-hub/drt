@@ -36,6 +36,7 @@ from drt.ai.contract import (
     parse_ai_output,
 )
 from drt.config.ai import AiConfig
+from drt.config.ai_prompt import context_preamble
 from drt.destinations.retry import parse_retry_after
 
 _API_KEY_RE = re.compile(r"(?i)\b(?:sk-ant-[a-z0-9_-]+|sk-[a-z0-9_-]{20,})\b")
@@ -151,16 +152,18 @@ class AnthropicAdapter(AiClient):
         auth = config.auth
         if auth is None:
             raise ValueError("sync.ai.auth is required for provider 'anthropic'.")
-        system_prompt = (
-            "Return exactly one JSON object that conforms to the configured output schema."
-            if config.prompt_cache
-            else ""
-        )
+        system_parts = []
+        if static_context := context_preamble(config):
+            system_parts.append(static_context)
+        if config.prompt_cache:
+            system_parts.append(
+                "Return exactly one JSON object that conforms to the configured output schema."
+            )
         return AiRequest(
             model=config.model,
             prompt=prompt,
             output_schema=self.output_schema(config),
-            system_prompt=system_prompt,
+            system_prompt="\n\n".join(system_parts),
             max_output_tokens=config.max_output_tokens,
             prompt_cache=config.prompt_cache,
             api_key_env=auth.api_key_env,

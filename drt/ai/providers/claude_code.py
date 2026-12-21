@@ -37,6 +37,7 @@ from drt.ai.contract import (
     parse_ai_output,
 )
 from drt.config.ai import MAX_CLAUDE_CODE_SCHEMA_BYTES, AiConfig
+from drt.config.ai_prompt import context_preamble
 from drt.config.duration import parse_duration
 
 MAX_STDIN_BYTES = 10 * 1024 * 1024
@@ -77,6 +78,13 @@ _CLAUDE_CODE_VERSION_CACHE_LOCK = threading.Lock()
 _CLAUDE_CODE_CACHE_WARNING = (
     "Claude Code executable identity changed during the call; output will not be cached."
 )
+
+
+def _claude_code_prompt(system_prompt: str, prompt: str) -> str:
+    """Render provider-neutral system content ahead of the row prompt."""
+    if not system_prompt:
+        return prompt
+    return f"{system_prompt}\n\n{prompt}"
 
 
 def _proxy_has_userinfo(value: str) -> bool:
@@ -410,7 +418,8 @@ class ClaudeCodeAdapter(AiClient):
     _version_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
 
     def render_request(self, config: AiConfig, prompt: str) -> AiRequest:
-        if len(prompt.encode("utf-8")) > MAX_STDIN_BYTES:
+        system_prompt = context_preamble(config)
+        if len(_claude_code_prompt(system_prompt, prompt).encode("utf-8")) > MAX_STDIN_BYTES:
             raise ValueError("sync.ai prompt exceeds Claude Code's 10MB stdin limit.")
         options: dict[str, Any] = {
             "binary": config.binary,
@@ -429,6 +438,7 @@ class ClaudeCodeAdapter(AiClient):
             model=config.model or "",
             prompt=prompt,
             output_schema=self.output_schema(config),
+            system_prompt=system_prompt,
             # Claude Code uses the operator's existing login or an explicitly
             # forwarded OAuth token, never an AI API-key environment default.
             api_key_env="",
@@ -442,7 +452,8 @@ class ClaudeCodeAdapter(AiClient):
     def estimate_tokens(self, request: AiRequest) -> int:
         # Claude Code has no count-only subprocess operation.  This is a
         # bounded client-side estimate used only by the existing spend guard.
-        return max(1, math.ceil(len(request.prompt.encode("utf-8")) / 4))
+        prompt = _claude_code_prompt(request.system_prompt, request.prompt)
+        return max(1, math.ceil(len(prompt.encode("utf-8")) / 4))
 
     def classify_error(self, error: BaseException, *, request_sent: bool) -> AiErrorKind:
         if isinstance(error, AiProviderError):
@@ -637,7 +648,7 @@ class ClaudeCodeAdapter(AiClient):
             )
 
     def generate(self, request: AiRequest) -> AiOutcome:
-        prompt_bytes = request.prompt.encode("utf-8")
+        prompt_bytes = _claude_code_prompt(request.system_prompt, request.prompt).encode("utf-8")
         if len(prompt_bytes) > MAX_STDIN_BYTES:
             return AiOutcome("invalid_output", error_category="input_too_large")
 
