@@ -12,6 +12,10 @@ AI sidecar the same stable identity, and `skip_unchanged: true` reuses prose
 when the rendered prompt and model configuration have not changed. A changed
 SQL metric changes the prompt, so the cached explanation is regenerated.
 
+Week-over-week deltas compare with the immediately preceding calendar week, not
+the most recent observed week. If that calendar week has no events, the delta
+fields are `NULL` rather than comparing across the gap.
+
 Install DuckDB, stage the local profile, and inspect the configuration:
 
 ```bash

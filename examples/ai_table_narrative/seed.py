@@ -16,11 +16,12 @@ with duckdb.connect(str(data_dir / "source.duckdb")) as connection:
             ('2026-12-07'::DATE, 2, 'success'),
             ('2026-12-07'::DATE, 3, 'error'),
             ('2026-12-07'::DATE, 4, 'success'),
-            ('2026-12-14'::DATE, 1, 'success'),
-            ('2026-12-14'::DATE, 2, 'error'),
-            ('2026-12-14'::DATE, 3, 'success'),
-            ('2026-12-14'::DATE, 4, 'success'),
-            ('2026-12-14'::DATE, 5, 'success')
+            -- Dec 14 has no rows: it is an intentional calendar-week gap.
+            ('2026-12-21'::DATE, 1, 'success'),
+            ('2026-12-21'::DATE, 2, 'error'),
+            ('2026-12-21'::DATE, 3, 'success'),
+            ('2026-12-21'::DATE, 4, 'success'),
+            ('2026-12-21'::DATE, 5, 'success')
         ) AS events(event_date, account_id, status)
         """
     )
