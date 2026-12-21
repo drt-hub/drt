@@ -2,7 +2,9 @@
 
 This example previews a row-level Anthropic enrichment from a local DuckDB
 file. It is intentionally small so you can inspect the prompt shape and the
-two spend guards before allowing a real model call.
+two spend guards before allowing a real model call. Each successful result has
+a categorical `segment` and a short per-row `explanation` under the nested
+`ai` object; this example writes that nested object to JSONL.
 
 Install the DuckDB extra and stage the example-local profile:
 
@@ -41,7 +43,8 @@ env HOME="$PWD/.demo-home" drt run
 A real run calls Anthropic with **your own** `ANTHROPIC_API_KEY` and incurs
 usage charges that cost you money through your Anthropic account. The
 structured result is added under the reserved `ai` row namespace and written
-to `output/enriched.jsonl`.
+to `output/enriched.jsonl`. The example does not attempt to create a run-level
+summary: ADR 0028 defers that separate aggregation and delivery lifecycle.
 
 The prompt is rendered from the post-mask row. This example has no mask, but
 production prompts should mask sensitive fields before they reach a provider.
