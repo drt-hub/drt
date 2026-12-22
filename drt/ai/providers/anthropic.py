@@ -51,6 +51,9 @@ _ANTHROPIC_API_VERSION = "2026-10-21"
 _ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 _MAX_BATCH_REQUESTS = 100_000
 _MAX_BATCH_BODY_BYTES = 256 * 1024 * 1024
+# Message Batch metadata responses are small JSON documents.  Read them only
+# through a bounded stream so an error body cannot exhaust the process.
+_MAX_BATCH_RESPONSE_BYTES = 1 * 1024 * 1024
 # Maximum total bytes accepted from one streamed results response. This is an
 # adapter-level safety bound; ``max_result_bytes`` may lower it per deployment.
 _MAX_BATCH_RESULT_BYTES = 256 * 1024 * 1024
@@ -137,7 +140,9 @@ def _validate_result_contract(
     except Exception as exc:  # noqa: BLE001 - jsonschema exposes several schema errors
         raise ValueError("Anthropic batch results require a valid output schema.") from exc
     ids: set[str] = set()
-    for custom_id in custom_ids:
+    for count, custom_id in enumerate(custom_ids, start=1):
+        if count > _MAX_BATCH_REQUESTS:
+            raise ValueError("Anthropic batch results exceed the maximum request count.")
         if not isinstance(custom_id, str) or _CUSTOM_ID_RE.fullmatch(custom_id) is None:
             raise ValueError("Anthropic batch manifest contains an invalid custom_id.")
         if custom_id in ids:
@@ -177,6 +182,10 @@ def _iter_bounded_lines(response: httpx.Response, *, limit: int, total_limit: in
             yield bytes(pending).rstrip(b"\r").decode("utf-8")
         except UnicodeDecodeError:
             raise ValueError("Anthropic batch results contain invalid UTF-8.") from None
+
+
+def _invalid_batch_response(message: str) -> AiProviderError:
+    return AiProviderError(message, request_sent=True, error_code="invalid_response")
 
 
 def _build_sdk_client(sdk: Any, key: str, api_key_env: str) -> Any:
@@ -533,12 +542,41 @@ class AnthropicAdapter(AiClient):
             with httpx.Client(
                 transport=self.transport, timeout=self.timeout, follow_redirects=False
             ) as http:
-                return http.request(
+                with http.stream(
                     method,
                     url,
                     headers=self._batch_headers(key),
                     content=content,
-                )
+                ) as response:
+                    response_body = bytearray()
+                    for chunk in response.iter_bytes():
+                        response_body.extend(chunk)
+                        if len(response_body) > _MAX_BATCH_RESPONSE_BYTES:
+                            category = "delivery_unknown" if creation else "invalid_response"
+                            raise AiProviderError(
+                                f"Anthropic batch {operation} response exceeds the byte bound; "
+                                f"outcome category is {category}.",
+                                request_sent=True,
+                                status_code=response.status_code,
+                                retry_after_seconds=parse_retry_after(
+                                    response.headers.get("retry-after")
+                                    or response.headers.get("Retry-After")
+                                ),
+                                error_code=category,
+                            )
+                    # The body is already decoded, so its encoding must not be applied again.
+                    headers = httpx.Headers(response.headers)
+                    headers.pop("content-encoding", None)
+                    headers.pop("content-length", None)
+                    return httpx.Response(
+                        response.status_code,
+                        headers=headers,
+                        content=bytes(response_body),
+                        request=response.request,
+                        extensions=response.extensions,
+                    )
+        except AiProviderError:
+            raise
         except httpx.HTTPError as exc:
             request_sent = not _pre_send_connection_failure(exc)
             if creation:
@@ -594,31 +632,43 @@ class AnthropicAdapter(AiClient):
         if len(requests) > self.max_requests or len(requests) > _MAX_BATCH_REQUESTS:
             raise ValueError("Anthropic batch request count exceeds the configured bound.")
         custom_ids: set[str] = set()
-        payload_requests: list[dict[str, Any]] = []
-        api_key_env = requests[0][1].api_key_env
+        body = bytearray(b'{"requests":[')
+        body_limit = min(self.max_body_bytes, _MAX_BATCH_BODY_BYTES)
         for custom_id, request in requests:
             if not isinstance(custom_id, str) or _CUSTOM_ID_RE.fullmatch(custom_id) is None:
                 raise ValueError("Anthropic batch custom_id does not match the provider format.")
             if custom_id in custom_ids:
                 raise ValueError("Anthropic batch contains duplicate custom_id values.")
-            if request.api_key_env != api_key_env:
-                raise ValueError("Anthropic batch requests must use one API-key environment.")
+            if request.api_key_env != self.api_key_env:
+                raise ValueError(
+                    "Anthropic batch requests must use the adapter's API-key environment."
+                )
             custom_ids.add(custom_id)
-            payload_requests.append({"custom_id": custom_id, "params": self._batch_params(request)})
+            if len(custom_ids) > 1:
+                body.extend(b",")
+            body.extend(
+                json.dumps(
+                    {"custom_id": custom_id, "params": self._batch_params(request)},
+                    ensure_ascii=False,
+                    separators=(",", ":"),
+                ).encode("utf-8")
+            )
+            if len(body) + 2 > body_limit:
+                raise ValueError("Anthropic batch request body exceeds the configured byte bound.")
+        body.extend(b"]}")
 
-        body = json.dumps(
-            {"requests": payload_requests}, ensure_ascii=False, separators=(",", ":")
-        ).encode("utf-8")
-        if len(body) > self.max_body_bytes or len(body) > _MAX_BATCH_BODY_BYTES:
-            raise ValueError("Anthropic batch request body exceeds the configured byte bound.")
-
-        key = self._batch_key(requests[0][1])
+        key = os.environ.get(self.api_key_env)
+        if not key:
+            raise RuntimeError(
+                f"AI provider 'anthropic' could not find the API key in {self.api_key_env}; "
+                "set that environment variable."
+            )
         response = self._batch_call(
             "POST",
             self._batch_url("/v1/messages/batches"),
             key=key,
             operation="creation",
-            content=body,
+            content=bytes(body),
             creation=True,
         )
         if not response.is_success:
@@ -675,6 +725,7 @@ class AnthropicAdapter(AiClient):
         """
         manifest_ids = _validate_result_contract(custom_ids, output_schema)
         key = self._batch_key_for_id(batch_id)
+        results_url = self._batch_id_url(batch_id, "/results")
         seen: set[str] = set()
         result_file = tempfile.TemporaryFile(mode="w+b")
         try:
@@ -684,7 +735,7 @@ class AnthropicAdapter(AiClient):
                 ) as http:
                     with http.stream(
                         "GET",
-                        self._batch_id_url(batch_id, "/results"),
+                        results_url,
                         headers=self._batch_headers(key),
                     ) as response:
                         if not response.is_success:
@@ -701,27 +752,33 @@ class AnthropicAdapter(AiClient):
                             try:
                                 payload = json.loads(line)
                             except (TypeError, ValueError, json.JSONDecodeError):
-                                raise ValueError(
+                                raise _invalid_batch_response(
                                     "Anthropic batch results contain invalid JSONL."
                                 ) from None
                             if not isinstance(payload, dict):
-                                raise ValueError("Anthropic batch result entry is invalid.")
+                                raise _invalid_batch_response(
+                                    "Anthropic batch result entry is invalid."
+                                )
                             custom_id = payload.get("custom_id")
                             if not isinstance(custom_id, str):
-                                raise ValueError("Anthropic batch result is missing custom_id.")
+                                raise _invalid_batch_response(
+                                    "Anthropic batch result is missing custom_id."
+                                )
                             if custom_id in seen:
-                                raise ValueError(
+                                raise _invalid_batch_response(
                                     "Anthropic batch results contain duplicate custom_id values."
                                 )
                             if custom_id not in manifest_ids:
-                                raise ValueError(
+                                raise _invalid_batch_response(
                                     "Anthropic batch results contain an unknown custom_id."
                                 )
                             result = payload.get("result")
                             if not isinstance(result, dict) or not isinstance(
                                 result.get("type"), str
                             ):
-                                raise ValueError("Anthropic batch result has no safe result type.")
+                                raise _invalid_batch_response(
+                                    "Anthropic batch result has no safe result type."
+                                )
                             result_type = result["type"]
                             if result_type == "succeeded":
                                 outcome = _outcome_from_message(
@@ -761,7 +818,7 @@ class AnthropicAdapter(AiClient):
                                                 "attempts": outcome.attempts,
                                             },
                                         },
-                                        ensure_ascii=False,
+                                        ensure_ascii=True,  # keeps a lone surrogate encodable
                                         separators=(",", ":"),
                                     )
                                     + "\n"
@@ -770,6 +827,8 @@ class AnthropicAdapter(AiClient):
                         result_file.flush()
             except AiProviderError:
                 raise
+            except ValueError as exc:
+                raise _invalid_batch_response(str(exc)) from None
             except httpx.HTTPError:
                 raise AiProviderError(
                     "Anthropic batch results transport failure; outcome category is retryable.",
@@ -778,7 +837,7 @@ class AnthropicAdapter(AiClient):
                 ) from None
             for custom_id in manifest_ids:
                 if custom_id not in seen:
-                    raise ValueError(
+                    raise _invalid_batch_response(
                         "Anthropic batch results are missing one or more custom_id values."
                     )
             result_file.seek(0)

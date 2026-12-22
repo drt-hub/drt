@@ -143,6 +143,55 @@ def test_batch_create_poll_stream_and_cancel_use_pinned_http_contract() -> None:
     assert payload["requests"][0]["params"]["output_config"]["format"]["type"] == "json_schema"
 
 
+def test_batch_fresh_custom_api_key_env_covers_submit_status_results_and_cancel() -> None:
+    seen_keys: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen_keys.append(request.headers["x-api-key"])
+        if request.method == "POST" and request.url.path.endswith("/cancel"):
+            return httpx.Response(200, json={"processing_status": "canceled"})
+        if request.method == "POST":
+            return httpx.Response(200, json={"id": "msgbatch_custom_env"})
+        if request.url.path.endswith("/results"):
+            return httpx.Response(
+                200,
+                text=json.dumps(
+                    {
+                        "custom_id": "row_a",
+                        "result": {
+                            "type": "succeeded",
+                            "message": _success_message("custom-env"),
+                        },
+                    }
+                ),
+            )
+        return httpx.Response(200, json={"processing_status": "ended"})
+
+    adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
+    handle = adapter.submit_batch([("row_a", _request())])
+    assert adapter.retrieve_batch_status(handle.batch_id).status == "ended"
+    assert next(
+        adapter.stream_batch_results(handle.batch_id, {"row_a"}, _SCHEMA)
+    ).outcome.output == {"label": "custom-env"}
+    assert adapter.cancel_batch(handle.batch_id).status == "canceled"
+    assert seen_keys == ["batch-secret-key"] * 4
+
+
+def test_batch_submit_rejects_request_api_key_env_mismatch_before_transport() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json={"id": "unexpected"})
+
+    mismatched = AiRequest("claude-test", "prompt", _SCHEMA, api_key_env="OTHER_ANTHROPIC_KEY")
+    adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
+    with pytest.raises(ValueError, match="adapter's API-key environment"):
+        adapter.submit_batch([("row_a", mismatched)])
+    assert calls == 0
+
+
 @pytest.mark.parametrize(
     ("lines", "message"),
     [
@@ -182,8 +231,10 @@ def test_batch_results_reject_duplicate_unknown_and_missing_ids(
 
     adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
     adapter.submit_batch([("row_a", _request()), ("row_b", _request())])
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(AiProviderError, match=message) as error:
         list(adapter.stream_batch_results("msgbatch_ids", {"row_a", "row_b"}, _SCHEMA))
+    assert error.value.request_sent is True
+    assert error.value.error_code == "invalid_response"
 
 
 @pytest.mark.parametrize("result_type", ["expired", "canceled"])
@@ -249,10 +300,61 @@ def test_batch_request_count_and_body_bounds_fail_before_transport() -> None:
             [("row_a", _request()), ("row_b", _request())]
         )
     with pytest.raises(ValueError, match="byte bound"):
-        AnthropicAdapter(transport=transport, max_body_bytes=100).submit_batch(
-            [("row_a", _request("x" * 1000))]
-        )
+        AnthropicAdapter(
+            transport=transport, api_key_env=_KEY_ENV, max_body_bytes=100
+        ).submit_batch([("row_a", _request("x" * 1000))])
     assert calls == 0
+
+
+def test_batch_submit_checks_the_cumulative_body_bound_after_each_request() -> None:
+    calls = 0
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        nonlocal calls
+        calls += 1
+        return httpx.Response(200, json={"id": "unexpected"})
+
+    adapter = AnthropicAdapter(
+        transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV, max_body_bytes=500
+    )
+    with pytest.raises(ValueError, match="byte bound"):
+        adapter.submit_batch([("row_a", _request("x")), ("row_b", _request("x"))])
+    assert calls == 0
+
+
+@pytest.mark.parametrize("operation", ["creation", "status", "cancellation"])
+@pytest.mark.parametrize("status", [200, 500])
+def test_batch_metadata_response_body_cap_applies_to_success_and_error(
+    operation: str, status: int
+) -> None:
+    body = b"private provider body " + b"x" * (1024 * 1024)
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, content=body, request=request)
+
+    adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
+    with pytest.raises(AiProviderError) as error:
+        if operation == "creation":
+            adapter.submit_batch([("row_a", _request())])
+        elif operation == "status":
+            adapter.retrieve_batch_status("msgbatch_cap")
+        else:
+            adapter.cancel_batch("msgbatch_cap")
+    assert error.value.error_code == (
+        "delivery_unknown" if operation == "creation" else "invalid_response"
+    )
+    assert error.value.request_sent is True
+    assert "private provider body" not in str(error.value)
+
+
+def test_batch_result_contract_rejects_more_than_100000_custom_ids() -> None:
+    custom_ids = [f"row_{index}" for index in range(100_001)]
+    adapter = AnthropicAdapter(
+        transport=httpx.MockTransport(lambda request: httpx.Response(200, request=request)),
+        api_key_env=_KEY_ENV,
+    )
+    with pytest.raises(ValueError, match="maximum request count"):
+        list(adapter.stream_batch_results("msgbatch_too_many", custom_ids, _SCHEMA))
 
 
 def test_batch_http_errors_never_copy_provider_body_into_errors() -> None:
@@ -525,8 +627,10 @@ def test_batch_results_total_byte_limit_yields_nothing_and_leaves_no_file(
     adapter = AnthropicAdapter(
         transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV, max_result_bytes=10
     )
-    with pytest.raises(ValueError, match="total byte limit; no results were yielded"):
+    with pytest.raises(AiProviderError, match="total byte limit; no results were yielded") as error:
         list(adapter.stream_batch_results("msgbatch_total_bound", {"row_a"}, _SCHEMA))
+    assert error.value.request_sent is True
+    assert error.value.error_code == "invalid_response"
     assert list(tmp_path.iterdir()) == []
 
 
@@ -580,8 +684,10 @@ def test_batch_results_spool_until_complete_and_cleanup_on_malformed_stream(
         return httpx.Response(200, stream=stream, request=request)
 
     adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
-    with pytest.raises(ValueError, match="invalid JSONL"):
+    with pytest.raises(AiProviderError, match="invalid JSONL") as error:
         next(adapter.stream_batch_results("msgbatch_spool", {"row_a"}, _SCHEMA))
+    assert error.value.request_sent is True
+    assert error.value.error_code == "invalid_response"
     assert list(tmp_path.iterdir()) == []
 
     results = list(adapter.stream_batch_results("msgbatch_spool", {"row_a"}, _SCHEMA))
@@ -600,8 +706,10 @@ def test_batch_result_spool_is_anonymous_and_result_lines_are_bounded(
     adapter = AnthropicAdapter(
         transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV, max_body_bytes=64
     )
-    with pytest.raises(ValueError, match="line exceeds"):
+    with pytest.raises(AiProviderError, match="line exceeds") as error:
         list(adapter.stream_batch_results("msgbatch_bound", {"row_a"}, _SCHEMA))
+    assert error.value.request_sent is True
+    assert error.value.error_code == "invalid_response"
     assert list(tmp_path.iterdir()) == []
 
 
@@ -673,5 +781,64 @@ def test_batch_results_reject_invalid_utf8(line: bytes) -> None:
         return httpx.Response(200, content=line, request=request)
 
     adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
-    with pytest.raises(ValueError, match="invalid UTF-8"):
+    with pytest.raises(AiProviderError, match="invalid UTF-8") as error:
         list(adapter.stream_batch_results("msgbatch_utf8", {"row_a"}, _SCHEMA))
+    assert error.value.request_sent is True
+    assert error.value.error_code == "invalid_response"
+
+
+def test_batch_lifecycle_over_real_http_with_gzip(monkeypatch: pytest.MonkeyPatch) -> None:
+    """A mock transport hides framing: real responses are compressed, and the
+    request must carry its length. Model output may also hold a lone surrogate."""
+    import gzip
+    import threading
+    from http.server import BaseHTTPRequestHandler, HTTPServer
+
+    seen: list[tuple[str, str, str | None, str | None]] = []
+    message = {
+        "content": [{"type": "text", "text": json.dumps({"label": "\ud800"})}],
+        "stop_reason": "end_turn",
+        "usage": {"input_tokens": 1, "output_tokens": 1},
+    }
+    line = {"custom_id": "row-1", "result": {"type": "succeeded", "message": message}}
+
+    class Handler(BaseHTTPRequestHandler):
+        def _reply(self) -> None:
+            length = self.headers.get("Content-Length")
+            seen.append((self.command, self.path, length, self.headers.get("Transfer-Encoding")))
+            if length is not None:
+                self.rfile.read(int(length))
+            body = {"id": "msgbatch_1", "processing_status": "ended"}
+            payload = line if self.path.endswith("/results") else body
+            data = gzip.compress(json.dumps(payload).encode())
+            self.send_response(200)
+            self.send_header("Content-Encoding", "gzip")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+        do_GET = do_POST = _reply
+
+        def log_message(self, *args: Any) -> None:
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv(_KEY_ENV, "test-key")
+    try:
+        adapter = AnthropicAdapter(
+            api_key_env=_KEY_ENV, base_url=f"http://127.0.0.1:{server.server_port}"
+        )
+        handle = adapter.submit_batch([("row-1", _request())])
+        assert handle.batch_id == "msgbatch_1"
+        assert adapter.retrieve_batch_status(handle.batch_id).status == "ended"
+        results = list(adapter.stream_batch_results(handle.batch_id, ["row-1"], _SCHEMA))
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    assert [result.outcome.output for result in results] == [{"label": "\ud800"}]
+    method, _path, length, transfer_encoding = seen[0]
+    assert method == "POST"
+    assert length is not None and int(length) > 0
+    assert transfer_encoding is None
