@@ -17,9 +17,11 @@ against the official Claude Platform documentation on 2026-12-08:
 
 from __future__ import annotations
 
+import json
 import os
 import re
-from dataclasses import dataclass
+from collections.abc import Iterator
+from dataclasses import dataclass, field
 from typing import Any
 
 import httpx
@@ -27,6 +29,9 @@ from jsonschema import Draft202012Validator
 
 from drt._redaction import redact_error_text
 from drt.ai.contract import (
+    AiBatchHandle,
+    AiBatchResult,
+    AiBatchStatus,
     AiClient,
     AiErrorKind,
     AiOutcome,
@@ -41,6 +46,11 @@ from drt.destinations.retry import parse_retry_after
 
 _API_KEY_RE = re.compile(r"(?i)\b(?:sk-ant-[a-z0-9_-]+|sk-[a-z0-9_-]{20,})\b")
 _AUTH_RE = re.compile(r"(?i)\b(?:bearer|x-api-key)\s*[:=]?\s+[^\s,;]+")
+_ANTHROPIC_API_VERSION = "2026-10-21"
+_ANTHROPIC_BASE_URL = "https://api.anthropic.com"
+_MAX_BATCH_REQUESTS = 100_000
+_MAX_BATCH_BODY_BYTES = 256 * 1024 * 1024
+_CUSTOM_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 
 
 def _scrub_error_text(text: str, key: str | None = None) -> str:
@@ -138,13 +148,91 @@ def _text_content(response: Any) -> str | None:
     return None
 
 
+def _safe_int(value: Any) -> int:
+    return value if isinstance(value, int) and value >= 0 else 0
+
+
+def _usage_from_mapping(value: Any) -> AiUsage:
+    if not isinstance(value, dict):
+        return AiUsage()
+    return AiUsage(
+        input_tokens=_safe_int(value.get("input_tokens")),
+        output_tokens=_safe_int(value.get("output_tokens")),
+    )
+
+
+def _outcome_from_message(message: Any, output_schema: dict[str, Any]) -> AiOutcome:
+    """Map a Messages API response without retaining provider error text."""
+    if not isinstance(message, dict):
+        return AiOutcome("invalid_output", error_category="invalid_output")
+    stop_reason = message.get("stop_reason")
+    safe_stop_reason = stop_reason if isinstance(stop_reason, str) else None
+    usage = _usage_from_mapping(message.get("usage"))
+    if safe_stop_reason == "refusal":
+        return AiOutcome(
+            "refusal",
+            usage=usage,
+            stop_reason=safe_stop_reason,
+            error_category="refusal",
+        )
+    if safe_stop_reason in {"max_tokens", "model_context_window_exceeded"}:
+        return AiOutcome(
+            "invalid_output",
+            usage=usage,
+            stop_reason=safe_stop_reason,
+            error_category="invalid_output",
+        )
+    if safe_stop_reason != "end_turn":
+        return AiOutcome(
+            "invalid_output",
+            usage=usage,
+            stop_reason=safe_stop_reason,
+            error_category="invalid_output",
+        )
+
+    content = message.get("content")
+    text: str | None = None
+    if isinstance(content, list):
+        for block in content:
+            if isinstance(block, dict) and block.get("type") == "text":
+                candidate = block.get("text")
+                if isinstance(candidate, str):
+                    text = candidate
+                    break
+    if text is None:
+        return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
+    try:
+        output = parse_ai_output(text)
+    except (TypeError, ValueError):
+        return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
+    if not isinstance(output, dict) or not Draft202012Validator(output_schema).is_valid(output):
+        return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
+    return AiOutcome("success", output=output, usage=usage, stop_reason=safe_stop_reason)
+
+
 @dataclass
 class AnthropicAdapter(AiClient):
-    """Provider adapter backed by the official synchronous Anthropic SDK."""
+    """Anthropic realtime SDK adapter plus isolated Message Batches HTTP calls."""
 
     # Tests inject a fake ``Anthropic``-shaped client.  Production clients are
     # constructed lazily per operation so no API key is kept by this adapter.
     client: Any | None = None
+    transport: httpx.BaseTransport | None = None
+    timeout: float = 60.0
+    base_url: str = _ANTHROPIC_BASE_URL
+    api_key_env: str = "ANTHROPIC_API_KEY"
+    max_requests: int = 1000
+    max_body_bytes: int = _MAX_BATCH_BODY_BYTES
+    _batch_schemas: dict[str, dict[str, dict[str, Any]]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+    _batch_key_envs: dict[str, str] = field(default_factory=dict, init=False, repr=False)
+
+    def __post_init__(self) -> None:
+        if not 0 < self.max_requests <= _MAX_BATCH_REQUESTS:
+            raise ValueError("Anthropic batch max_requests must be between 1 and 100000.")
+        if self.max_body_bytes <= 0 or self.max_body_bytes > _MAX_BATCH_BODY_BYTES:
+            raise ValueError("Anthropic batch max_body_bytes must be positive and bounded.")
 
     def render_request(self, config: AiConfig, prompt: str) -> AiRequest:
         system_parts = []
@@ -318,6 +406,299 @@ class AnthropicAdapter(AiClient):
         ):
             return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
         return AiOutcome("success", output=output, usage=usage, stop_reason=stop_reason)
+
+    @staticmethod
+    def _batch_params(request: AiRequest) -> dict[str, Any]:
+        params = AnthropicAdapter._request_kwargs(request)
+        params["max_tokens"] = request.max_output_tokens
+        params["output_config"] = AnthropicAdapter._output_config(request)
+        return params
+
+    def _batch_key(self, request: AiRequest) -> str:
+        key = os.environ.get(request.api_key_env)
+        if not key:
+            raise RuntimeError(
+                f"AI provider 'anthropic' could not find the API key in {request.api_key_env}; "
+                "set that environment variable."
+            )
+        return key
+
+    @staticmethod
+    def _batch_headers(key: str) -> dict[str, str]:
+        return {
+            "x-api-key": key,
+            "anthropic-version": _ANTHROPIC_API_VERSION,
+            "content-type": "application/json",
+        }
+
+    def _batch_url(self, suffix: str) -> str:
+        return f"{self.base_url.rstrip('/')}{suffix}"
+
+    def _batch_http_error(
+        self,
+        response: httpx.Response,
+        *,
+        operation: str,
+        creation: bool,
+    ) -> AiProviderError:
+        status = response.status_code
+        retry_after = parse_retry_after(response.headers.get("retry-after"))
+        if creation and (status == 429 or status >= 500):
+            category = "delivery_unknown"
+        elif not creation and (status == 429 or status >= 500):
+            category = "retryable"
+        else:
+            category = "fatal"
+        return AiProviderError(
+            f"Anthropic batch {operation} failed; outcome category is {category}.",
+            request_sent=True,
+            status_code=status,
+            retry_after_seconds=retry_after,
+            error_code=category,
+        )
+
+    def _batch_call(
+        self,
+        method: str,
+        url: str,
+        *,
+        key: str,
+        operation: str,
+        content: bytes | None = None,
+        creation: bool = False,
+    ) -> httpx.Response:
+        try:
+            with httpx.Client(
+                transport=self.transport, timeout=self.timeout, follow_redirects=False
+            ) as http:
+                return http.request(
+                    method,
+                    url,
+                    headers=self._batch_headers(key),
+                    content=content,
+                )
+        except httpx.HTTPError as exc:
+            request_sent = not _pre_send_connection_failure(exc)
+            category = "delivery_unknown" if request_sent else "retryable"
+            raise AiProviderError(
+                f"Anthropic batch {operation} transport failure; outcome category is {category}.",
+                request_sent=request_sent,
+                error_code=category,
+            ) from None
+        except Exception:
+            raise AiProviderError(
+                f"Anthropic batch {operation} failed without a safe provider response.",
+                request_sent=True,
+                error_code="delivery_unknown",
+            ) from None
+
+    @staticmethod
+    def _batch_json(response: httpx.Response, *, operation: str, creation: bool) -> dict[str, Any]:
+        try:
+            value = response.json()
+        except (ValueError, json.JSONDecodeError):
+            category = "delivery_unknown" if creation else "invalid_response"
+            raise AiProviderError(
+                f"Anthropic batch {operation} returned no safe JSON; "
+                f"outcome category is {category}.",
+                request_sent=True,
+                error_code=category,
+            ) from None
+        if not isinstance(value, dict):
+            category = "delivery_unknown" if creation else "invalid_response"
+            raise AiProviderError(
+                f"Anthropic batch {operation} returned an invalid response; "
+                f"outcome category is {category}.",
+                request_sent=True,
+                error_code=category,
+            )
+        return value
+
+    def submit_batch(self, requests: list[tuple[str, AiRequest]]) -> AiBatchHandle:
+        """Create one bounded Anthropic Message Batch.
+
+        The POST is deliberately issued once.  Any response or transport
+        failure after request bytes may have left the process is surfaced as
+        delivery-unknown so a caller cannot safely submit the same manifest a
+        second time.
+        """
+        if not requests:
+            raise ValueError("Anthropic batch must contain at least one request.")
+        if len(requests) > self.max_requests or len(requests) > _MAX_BATCH_REQUESTS:
+            raise ValueError("Anthropic batch request count exceeds the configured bound.")
+        custom_ids: set[str] = set()
+        payload_requests: list[dict[str, Any]] = []
+        schemas: dict[str, dict[str, Any]] = {}
+        api_key_env = requests[0][1].api_key_env
+        for custom_id, request in requests:
+            if not isinstance(custom_id, str) or _CUSTOM_ID_RE.fullmatch(custom_id) is None:
+                raise ValueError("Anthropic batch custom_id does not match the provider format.")
+            if custom_id in custom_ids:
+                raise ValueError("Anthropic batch contains duplicate custom_id values.")
+            if request.api_key_env != api_key_env:
+                raise ValueError("Anthropic batch requests must use one API-key environment.")
+            custom_ids.add(custom_id)
+            schemas[custom_id] = dict(request.output_schema)
+            payload_requests.append({"custom_id": custom_id, "params": self._batch_params(request)})
+
+        body = json.dumps(
+            {"requests": payload_requests}, ensure_ascii=False, separators=(",", ":")
+        ).encode("utf-8")
+        if len(body) > self.max_body_bytes or len(body) > _MAX_BATCH_BODY_BYTES:
+            raise ValueError("Anthropic batch request body exceeds the configured byte bound.")
+
+        key = self._batch_key(requests[0][1])
+        response = self._batch_call(
+            "POST",
+            self._batch_url("/v1/messages/batches"),
+            key=key,
+            operation="creation",
+            content=body,
+            creation=True,
+        )
+        if not response.is_success:
+            raise self._batch_http_error(response, operation="creation", creation=True)
+        payload = self._batch_json(response, operation="creation", creation=True)
+        batch_id = payload.get("id")
+        if not isinstance(batch_id, str) or not batch_id:
+            raise AiProviderError(
+                "Anthropic batch creation returned no batch ID; "
+                "outcome category is delivery_unknown.",
+                request_sent=True,
+                error_code="delivery_unknown",
+            )
+        self._batch_schemas[batch_id] = schemas
+        self._batch_key_envs[batch_id] = api_key_env
+        return AiBatchHandle(batch_id)
+
+    def _batch_key_for_id(self, batch_id: str) -> str:
+        return self._batch_key(
+            AiRequest("", "", {}, api_key_env=self._batch_key_envs.get(batch_id, self.api_key_env))
+        )
+
+    def _batch_id_url(self, batch_id: str, suffix: str = "") -> str:
+        if not isinstance(batch_id, str) or not batch_id or "/" in batch_id or "\\" in batch_id:
+            raise ValueError("Anthropic batch ID is invalid.")
+        return self._batch_url(f"/v1/messages/batches/{batch_id}{suffix}")
+
+    def retrieve_batch_status(self, batch_id: str) -> AiBatchStatus:
+        key = self._batch_key_for_id(batch_id)
+        response = self._batch_call(
+            "GET",
+            self._batch_id_url(batch_id),
+            key=key,
+            operation="status retrieval",
+        )
+        if not response.is_success:
+            raise self._batch_http_error(response, operation="status retrieval", creation=False)
+        payload = self._batch_json(response, operation="status retrieval", creation=False)
+        status = payload.get("processing_status")
+        if not isinstance(status, str) or not status:
+            raise AiProviderError(
+                "Anthropic batch status response has no safe processing status.",
+                request_sent=True,
+                error_code="invalid_response",
+            )
+        return AiBatchStatus(batch_id, status)
+
+    def stream_batch_results(self, batch_id: str) -> Iterator[AiBatchResult]:
+        schemas = self._batch_schemas.get(batch_id)
+        if schemas is None:
+            raise ValueError("Anthropic batch results cannot be read without its local manifest.")
+        key = self._batch_key_for_id(batch_id)
+        results: list[AiBatchResult] = []
+        seen: set[str] = set()
+        try:
+            with httpx.Client(
+                transport=self.transport, timeout=self.timeout, follow_redirects=False
+            ) as http:
+                with http.stream(
+                    "GET",
+                    self._batch_id_url(batch_id, "/results"),
+                    headers=self._batch_headers(key),
+                ) as response:
+                    if not response.is_success:
+                        raise self._batch_http_error(
+                            response, operation="results retrieval", creation=False
+                        )
+                    for line in response.iter_lines():
+                        if not line:
+                            continue
+                        if len(line.encode("utf-8")) > self.max_body_bytes:
+                            raise ValueError("Anthropic batch result line exceeds the byte bound.")
+                        try:
+                            payload = json.loads(line)
+                        except (TypeError, ValueError, json.JSONDecodeError):
+                            raise ValueError(
+                                "Anthropic batch results contain invalid JSONL."
+                            ) from None
+                        if not isinstance(payload, dict):
+                            raise ValueError("Anthropic batch result entry is invalid.")
+                        custom_id = payload.get("custom_id")
+                        if not isinstance(custom_id, str):
+                            raise ValueError("Anthropic batch result is missing custom_id.")
+                        if custom_id in seen:
+                            raise ValueError(
+                                "Anthropic batch results contain duplicate custom_id values."
+                            )
+                        if custom_id not in schemas:
+                            raise ValueError(
+                                "Anthropic batch results contain an unknown custom_id."
+                            )
+                        result = payload.get("result")
+                        if not isinstance(result, dict) or not isinstance(result.get("type"), str):
+                            raise ValueError("Anthropic batch result has no safe result type.")
+                        result_type = result["type"]
+                        if result_type == "succeeded":
+                            outcome = _outcome_from_message(
+                                result.get("message"), schemas[custom_id]
+                            )
+                        elif result_type in {"errored", "expired", "canceled"}:
+                            outcome = AiOutcome(
+                                "delivery_unknown",
+                                error_category=f"batch_{result_type}",
+                            )
+                        else:
+                            outcome = AiOutcome(
+                                "delivery_unknown", error_category="batch_unknown_result"
+                            )
+                        seen.add(custom_id)
+                        results.append(AiBatchResult(custom_id, outcome))
+        except AiProviderError:
+            raise
+        except httpx.HTTPError:
+            raise AiProviderError(
+                "Anthropic batch results transport failure; outcome category is retryable.",
+                request_sent=True,
+                error_code="retryable",
+            ) from None
+        for custom_id in schemas:
+            if custom_id not in seen:
+                raise ValueError(
+                    "Anthropic batch results are missing one or more custom_id values."
+                )
+        yield from results
+
+    def cancel_batch(self, batch_id: str) -> AiBatchStatus:
+        """Request cancellation once; cancellation is not a create retry."""
+        key = self._batch_key_for_id(batch_id)
+        response = self._batch_call(
+            "DELETE",
+            self._batch_id_url(batch_id),
+            key=key,
+            operation="cancellation",
+        )
+        if not response.is_success:
+            raise self._batch_http_error(response, operation="cancellation", creation=False)
+        payload = self._batch_json(response, operation="cancellation", creation=False)
+        status = payload.get("processing_status", "canceled")
+        if not isinstance(status, str) or not status:
+            raise AiProviderError(
+                "Anthropic batch cancellation returned no safe processing status.",
+                request_sent=True,
+                error_code="invalid_response",
+            )
+        return AiBatchStatus(batch_id, status)
 
     def _client_for_request(self, request: AiRequest) -> Any:
         if self.client is not None:

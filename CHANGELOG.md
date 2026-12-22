@@ -80,6 +80,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   Traversal, symlink, remote, environment-interpolated and Jinja context is
   rejected; context content is excluded from logs, plans, run results, alerts
   and DLQ entries.
+- **ADR 0028 third-amendment PR 3 — Anthropic Message Batches adapter:** adds
+  isolated plain-HTTP create, status, streamed JSONL results, and cancel
+  operations behind the existing batch capability seam. Request count and
+  serialized body bounds are checked before creation; results are mapped by
+  `custom_id` with duplicate, unknown, and missing IDs rejected; `errored`,
+  `expired`, and `canceled` entries become delivery-unknown outcomes. A create
+  whose outcome may be ambiguous is reported as delivery-unknown and is never
+  retried. API keys, prompts, outputs, and provider response bodies are not
+  copied into errors. SDK retries remain disabled, and all contract tests use
+  `httpx.MockTransport`; `sync.ai.mode: batch` remains fail-closed with no
+  engine wiring.
 - **Agent skills and docs**: retry safety now documents delivery-unknown
   recovery, `destination.retry_creates`, keyed/reconcilable creates, supported
   windowed backfill limits, Kafka, Zendesk bulk polling, and Salesforce Bulk

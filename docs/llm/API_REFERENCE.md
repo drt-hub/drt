@@ -339,7 +339,7 @@ sync:                       # optional: all fields have defaults
     # runs as the last SOURCE-DATA transform (after computed_fields and field_mappings); nulls pass through; works on every destination; source SQL untouched
   ai:                       # optional (#1406, ADR 0028): realtime execution for `drt run`; other entry points fail closed
     provider: anthropic     # anthropic | gemini | openai | openai_compatible
-    mode: realtime           # `realtime` or `batch`; batch is a fail-closed PR 1 seam
+    mode: realtime           # `realtime` or `batch`; batch engine execution remains fail-closed
     model: claude-sonnet-5-5  # required; no permanent default
     prompt: "Classify: {{ row | tojson_safe }}"  # exactly one of prompt / prompt_file
     # prompt_file: prompts/classify-customer.md  # project-relative UTF-8 Jinja file
@@ -349,7 +349,7 @@ sync:                       # optional: all fields have defaults
     skip_unchanged: false   # true requires ai.key or destination.upsert_key
     key: customer_id        # optional stable row identity
     cache_ttl: 7d            # optional sidecar expiry; default: no expiry
-    batch:                    # only with mode: batch; execution is not implemented yet
+    batch:                    # only with mode: batch; adapter exists, engine execution is not wired
       max_requests: 10000     # positive, <= 100000; operator bound
       poll_interval: 60s      # positive duration; status-poll interval
     auth: {api_key_env: ANTHROPIC_API_KEY}  # Gemini defaults to GEMINI_API_KEY; OpenAI to OPENAI_API_KEY

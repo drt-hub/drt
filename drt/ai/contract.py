@@ -237,4 +237,5 @@ def get_ai_client(config: AiConfig) -> AiClient:
         raise ValueError(f"Unsupported AI provider: {config.provider}")
     from drt.ai.providers.anthropic import AnthropicAdapter
 
-    return AnthropicAdapter()
+    max_requests = config.batch.max_requests if config.mode == "batch" and config.batch else 1000
+    return AnthropicAdapter(max_requests=max_requests, api_key_env=config.auth.api_key_env)
