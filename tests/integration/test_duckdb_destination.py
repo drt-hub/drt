@@ -37,6 +37,7 @@ from drt.destinations.duckdb_types import (  # noqa: E402
     is_supported_duckdb_type,
     json_bind,
     nested_type_contains_unsupported_scalar,
+    value_fits,
 )
 from drt.destinations.query import (  # noqa: E402
     execute_test_query,
@@ -340,8 +341,8 @@ def test_scalar_binding_uses_destination_type_and_decimal_json_is_stable(
         "text_value": "hello",
         "int_value": 7,
         "bool_value": True,
-        "int_as_text": 8,
-        "bool_as_text": False,
+        "int_as_text": "8",
+        "bool_as_text": "false",
         "bool_json": True,
         "int_json": 3,
         "decimal_json": Decimal("12.340"),
@@ -727,7 +728,7 @@ def test_nested_json_decimals_are_exact_numbers_and_remain_unavailable_to_diff(
 def test_duckdb_decimal_and_json_helpers_cover_edge_contracts() -> None:
     assert decimal_parts("INTEGER") is None
     assert decimal_parts("DECIMAL(not-a-number, 2)") is None
-    assert not decimal_is_exact(1, "DECIMAL(5, 2)")
+    assert decimal_is_exact(1, "DECIMAL(5, 2)")
     assert not decimal_is_exact(Decimal("NaN"), "DECIMAL(5, 2)")
     assert not decimal_is_exact(Decimal("1"), "DECIMAL(5)")
     assert decimal_quantize(Decimal("1"), "INTEGER") == Decimal("1")
@@ -825,13 +826,12 @@ def test_real_duckdb_float32_requires_an_exact_python_float(tmp_path: Path) -> N
                 {"id": 4, "value": float("inf")},
             ],
             config,
-            _options(),
+            _options("skip"),
         )
     finally:
         destination.reset_write_state(config, _options())
-    assert result.success == 4
-    expected_float32 = struct.unpack("!f", struct.pack("!f", 0.1))[0]
-    assert _rows(path, "SELECT value FROM fidelity_values WHERE id = 2") == [(expected_float32,)]
+    assert result.success == 3
+    assert _rows(path, "SELECT value FROM fidelity_values WHERE id = 2") == []
 
     exact = compute_diff([{"id": 1, "value": 0.5}], config, _options())
     assert exact.supported and exact.updated == []
@@ -850,6 +850,55 @@ def test_real_duckdb_float32_requires_an_exact_python_float(tmp_path: Path) -> N
     assert "exact REAL" in (overflowing.fallback_reason or "")
 
 
+@pytest.mark.parametrize(
+    ("column_type", "value", "accepted"),
+    [
+        ("INTEGER", 1, True),
+        ("INTEGER", 1.9, False),
+        ("INTEGER", 2**31, False),
+        ("DOUBLE", 9007199254740992, True),
+        ("DOUBLE", 9007199254740993, False),
+        ("BOOLEAN", True, True),
+        ("BOOLEAN", 1, False),
+        ("VARCHAR", "1", True),
+        ("VARCHAR", 1, False),
+        ("DECIMAL(10, 2)", 1, True),
+        ("DECIMAL(10, 2)", 1.0, False),
+        ("FLOAT", 0.5, True),
+        ("FLOAT[]", [0.5], False),
+        ("INTERVAL", None, True),
+        ("DECIMAL(10, 2)[]", None, True),
+    ],
+)
+def test_duckdb_value_fits_matrix_matches_real_write_and_diff(
+    tmp_path: Path, column_type: str, value: Any, accepted: bool
+) -> None:
+    """The shared compatibility decision agrees with real writes and plans."""
+    path = tmp_path / "value-fits-matrix.duckdb"
+    _seed(path, f"CREATE TABLE users (id INTEGER PRIMARY KEY, value {column_type})")
+    config = _config(path, table="users", mode="merge", key=["id"])
+    destination = DuckDBDestination()
+    record = {"id": 1, "value": value}
+    try:
+        result = destination.load([record], config, _options("skip"))
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+
+    assert (result.failed == 0) is accepted
+    conn = duckdb.connect(str(path))
+    try:
+        type_object = conn.execute("SELECT value FROM users LIMIT 0").description[0][1]
+    finally:
+        conn.close()
+    assert (value_fits(type_object, value) is None) is accepted
+    if accepted:
+        stored = _rows(path, "SELECT value FROM users")[0][0]
+        assert stored == value
+
+    diff = compute_diff([record], config, _options())
+    assert diff.supported is accepted
+
+
 def test_real_and_double_writes_preserve_documented_precision(tmp_path: Path) -> None:
     path = tmp_path / "real-double-precision.duckdb"
     _seed(
@@ -860,7 +909,7 @@ def test_real_and_double_writes_preserve_documented_precision(tmp_path: Path) ->
     destination = DuckDBDestination()
     try:
         result = destination.load(
-            [{"id": 1, "real_value": 0.1, "double_value": 0.1}], config, _options()
+            [{"id": 1, "real_value": 0.5, "double_value": 0.1}], config, _options()
         )
     finally:
         destination.reset_write_state(config, _options())
@@ -869,7 +918,7 @@ def test_real_and_double_writes_preserve_documented_precision(tmp_path: Path) ->
     stored_real, stored_double = _rows(
         path, "SELECT real_value, double_value FROM fidelity_values"
     )[0]
-    expected_real = struct.unpack("!f", struct.pack("!f", 0.1))[0]
+    expected_real = struct.unpack("!f", struct.pack("!f", 0.5))[0]
     assert stored_real == expected_real
     assert stored_double == 0.1
 
@@ -1371,15 +1420,8 @@ def test_merge_rejects_mixed_python_key_types_before_duckdb_coercion(
     finally:
         destination.reset_write_state(config, _options("skip"))
 
-    assert (result.success, result.failed) == (2, 1)
-    assert result.row_errors[0].error_message == (
-        "DuckDB upsert key column 'id' has inconsistent Python types across rows: int and str."
-    )
-    assert result.row_errors[0].record_preview == '["id"]'
-    assert _rows(path, "SELECT id, name FROM users ORDER BY id") == [
-        ("1", "integer"),
-        ("2", "another integer"),
-    ]
+    assert (result.success, result.failed) == (0, 3)
+    assert _rows(path, "SELECT id, name FROM users ORDER BY id") == []
 
 
 def test_merge_requires_a_matching_unique_or_primary_constraint(tmp_path: Path) -> None:
@@ -2002,21 +2044,12 @@ def test_compute_diff_duckdb_boolean_binding_matches_writer(tmp_path: Path) -> N
     ]
     destination = DuckDBDestination()
     try:
-        result = destination.load(records, config, _options())
+        result = destination.load(records, config, _options("skip"))
     finally:
         destination.reset_write_state(config, _options())
 
-    assert result.failed == 0
-    assert _rows(path, "SELECT id, value FROM users ORDER BY id") == [
-        (1, True),
-        (2, True),
-        (3, True),
-        (4, True),
-        (5, False),
-        (6, False),
-        (7, False),
-        (8, False),
-    ]
+    assert result.failed == len(records)
+    assert _rows(path, "SELECT id, value FROM users ORDER BY id") == []
     unsupported = compute_diff(records, config, _options())
     assert not unsupported.supported
     assert "BOOLEAN" in (unsupported.fallback_reason or "")
@@ -2130,12 +2163,7 @@ def test_compute_diff_nested_scalar_contract_is_unavailable_consistently(
     result = compute_diff([{"id": 1, "value": value}], config, _options())
 
     assert not result.supported
-    if column_type == "STRUCT(ratio FLOAT)":
-        assert "has type STRUCT(RATIO FLOAT)" in (result.fallback_reason or "")
-    else:
-        assert "nested DECIMAL/temporal values are not supported yet" in (
-            result.fallback_reason or ""
-        )
+    assert "nested DECIMAL/temporal values are not supported yet" in (result.fallback_reason or "")
     plan = build_plan(
         result,
         sync_name="users",

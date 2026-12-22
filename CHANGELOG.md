@@ -70,6 +70,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **DuckDB type-fidelity validation is shared by writes and plan/diff**: a single
+  declared-type compatibility check now rejects integer overflow and Python
+  coercions (including `1.9` into `INTEGER` and
+  `9007199254740993` into `DOUBLE`), applies the same exact DECIMAL and
+  float32 rules to previews, and recursively validates supported nested leaves.
+  `NULL` remains accepted for every declared type, including unsupported
+  `INTERVAL` and nested DECIMAL types, because it cannot be altered. The
+  contract and real-DuckDB matrix are documented in
+  [`docs/connectors/duckdb.md`](docs/connectors/duckdb.md).
 - **Display-only diff field selection** ([#471](https://github.com/drt-hub/drt/issues/471)): `drt run --dry-run --diff --diff-fields id,score,updated_at` and the MCP `drt_run_sync(diff_fields=...)` preview only the listed columns (with key columns always included) in text and JSON. Comparison still uses all columns, unknown names fail with a content-free available-column error, and the selection is never persisted.
 - **Proposed [ADR 0031](docs/adr/0031-delta-iceberg-athena-writers.md) for Delta Lake / Iceberg destinations and Athena** ([#1403](https://github.com/drt-hub/drt/issues/1403)): documents direct `deltalake` and PyIceberg writer feasibility, local filesystem and SQLite-catalog evidence tiers, commit ambiguity and ADR 0023 retry safety, mode and plan/diff boundaries, and an optional Iceberg-only Athena path with explicit per-query cost and AWS-account requirements. No runtime connector or configuration is added by this ADR.
 - **Static AI context blocks** (ADR 0028, fourth amendment PR 3): `sync.ai.context`

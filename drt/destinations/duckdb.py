@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import math
 import threading
-from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, NoReturn
@@ -19,13 +18,10 @@ from typing import Any, NoReturn
 from drt.config.models import DestinationConfig, DuckDBDestinationConfig, SyncOptions
 from drt.destinations.base import SyncResult
 from drt.destinations.duckdb_types import (
-    decimal_is_exact,
     decimal_parts,
     decimal_quantize,
-    is_float_like,
-    is_supported_duckdb_type,
     json_bind,
-    nested_type_contains_unsupported_scalar,
+    value_fits,
 )
 from drt.destinations.row_errors import RowError, record_preview
 from drt.destinations.sql_utils import double_quote_ident, double_quote_ident_part, tag_query
@@ -74,103 +70,6 @@ def _looks_locked(exc: Exception) -> bool:
 def _json_bind(value: Any) -> Any:
     """Compatibility wrapper for the exact JSON serializer."""
     return json_bind(value)
-
-
-def _is_timestamptz(type_id: str) -> bool:
-    return type_id == "timestamp with time zone"
-
-
-def _temporal_mismatch_detail(value: Any, type_id: str, type_text: str) -> str:
-    """Explain a temporal mismatch while preserving the established guidance."""
-    if isinstance(value, datetime):
-        if value.utcoffset() is not None and not _is_timestamptz(type_id):
-            return "timezone-aware datetimes are rejected unless the target is TIMESTAMPTZ"
-        if value.utcoffset() is None and _is_timestamptz(type_id):
-            return "naive datetimes are rejected, use a timezone-aware datetime"
-        if value.utcoffset() is None and type_id != "timestamp":
-            return "naive datetimes are accepted only by TIMESTAMP"
-    if type(value) is date and type_id != "date":
-        return "date values are accepted only by DATE"
-    if isinstance(value, time) and (value.utcoffset() is not None or type_id != "time"):
-        return "time values are accepted only by timezone-naive TIME"
-    return f"{type_text} columns accept only the matching Python temporal type"
-
-
-def _validate_temporal_value(column: str, value: Any, column_type: Any) -> None:
-    if value is None:
-        return
-
-    type_id = str(getattr(column_type, "id", "")).lower()
-    type_text = str(column_type).upper()
-
-    if type_id == "date":
-        if type(value) is not date:
-            raise ValueError(
-                f"DuckDB destination column {column!r} is DATE; "
-                f"{_temporal_mismatch_detail(value, type_id, type_text)}; cast the value in the "
-                "model SQL"
-            )
-        return
-
-    if type_id == "time":
-        if not isinstance(value, time) or value.utcoffset() is not None:
-            raise ValueError(
-                f"DuckDB destination column {column!r} is TIME; "
-                f"{_temporal_mismatch_detail(value, type_id, type_text)}; cast the value in the "
-                "model SQL"
-            )
-        return
-
-    if type_id == "timestamp":
-        if not isinstance(value, datetime) or value.utcoffset() is not None:
-            raise ValueError(
-                f"DuckDB destination column {column!r} is TIMESTAMP; "
-                f"{_temporal_mismatch_detail(value, type_id, type_text)}; cast the value in the "
-                "model SQL"
-            )
-        return
-
-    if _is_timestamptz(type_id):
-        if not isinstance(value, datetime) or value.utcoffset() is None:
-            raise ValueError(
-                f"DuckDB destination column {column!r} is {type_text}; "
-                f"{_temporal_mismatch_detail(value, type_id, type_text)}; cast the value in the "
-                "model SQL"
-            )
-        return
-
-    if isinstance(value, datetime):
-        aware = value.utcoffset() is not None
-        if aware and not _is_timestamptz(type_id):
-            raise ValueError(
-                f"DuckDB destination column {column!r} is {type_text}; "
-                "timezone-aware datetimes are rejected unless the target is TIMESTAMPTZ; "
-                "cast the value in the model SQL"
-            )
-        if not aware and type_id != "timestamp":
-            if _is_timestamptz(type_id):
-                detail = "naive datetimes are rejected, use a timezone-aware datetime"
-            else:
-                detail = "naive datetimes are accepted only by TIMESTAMP"
-            raise ValueError(
-                f"DuckDB destination column {column!r} is {type_text}; {detail}; cast the "
-                "value in the model SQL"
-            )
-        return
-
-    if type(value) is date and type_id != "date":
-        raise ValueError(
-            f"DuckDB destination column {column!r} is {type_text}; "
-            "date values are accepted only by DATE; cast the value in the model SQL"
-        )
-
-    if isinstance(value, time):
-        if value.utcoffset() is not None or type_id != "time":
-            raise ValueError(
-                f"DuckDB destination column {column!r} is {type_text}; "
-                "time values are accepted only by timezone-naive TIME; cast the value in the "
-                "model SQL"
-            )
 
 
 def _table_parts(table: str) -> tuple[str, str]:
@@ -357,35 +256,19 @@ class DuckDBDestination:
                     column_type = matches[0]
         if column_type is not None:
             type_text = str(column_type).upper()
-            if value is not None and not is_supported_duckdb_type(column_type):
-                detail = "this DuckDB type is not supported yet"
-                if nested_type_contains_unsupported_scalar(column_type):
-                    detail = "nested DECIMAL/temporal values are not supported yet"
+            reason = value_fits(column_type, value)
+            if reason is not None:
                 raise ValueError(
-                    f"DuckDB destination column {column!r} has type {type_text}; {detail}"
+                    f"DuckDB destination column {column!r} has type {type_text}; {reason}; "
+                    "cast the value in the model SQL"
                 )
-            _validate_temporal_value(column, value, column_type)
         else:
             type_text = ""
         if type_text.split("(", 1)[0].strip() == "JSON":
             return _json_bind(value)
         is_decimal = column_type is not None and decimal_parts(column_type) is not None
-        if is_decimal and value is not None and type(value) not in {int, Decimal}:
-            if is_float_like(value):
-                detail = "does not accept float values"
-            else:
-                detail = "accepts only int or Decimal values"
-            raise ValueError(
-                f"DuckDB destination column {column!r} {detail} for DECIMAL target "
-                f"{type_text}; cast the value in the model SQL"
-            )
         if type(value) is not Decimal or not is_decimal:
             return value
-        if not decimal_is_exact(value, column_type):
-            raise ValueError(
-                f"DuckDB destination column {column!r} value cannot be represented exactly "
-                f"as {type_text}; refusing DuckDB DECIMAL rounding"
-            )
         return decimal_quantize(value, column_type)
 
     def _validate_merge_target(
