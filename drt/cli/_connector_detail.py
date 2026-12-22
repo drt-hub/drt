@@ -66,7 +66,6 @@ DESTINATION_CONFIG_CLASSES: dict[str, type[BaseModel]] = {
     "google_sheets": _models.GoogleSheetsDestinationConfig,
     "hubspot": _models.HubSpotDestinationConfig,
     "intercom": _models.IntercomDestinationConfig,
-    "iceberg": _models.IcebergDestinationConfig,
     "jira": _models.JiraDestinationConfig,
     "kafka": _models.KafkaDestinationConfig,
     "klaviyo": _models.KlaviyoDestinationConfig,

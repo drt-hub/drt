@@ -38,10 +38,7 @@ from drt.config.base import (
     RetryConfig,
     destination_type_of,
 )
-from drt.config.destinations_lakehouse import (
-    DeltaLakeDestinationConfig,
-    IcebergDestinationConfig,
-)
+from drt.config.destinations_lakehouse import DeltaLakeDestinationConfig
 from drt.config.destinations_saas import (
     AirtableDestinationConfig,
     AmplitudeDestinationConfig,
@@ -649,6 +646,11 @@ class SyncOptions(BaseModel):
     # state in the destination-side ``_drt_synced_keys`` table.
     _sync_name: str | None = PrivateAttr(default=None)
 
+    # Logical batch number for destinations that attach an application commit
+    # marker. The engine sets this immediately before each destination load;
+    # it is deliberately private so YAML cannot manufacture a replay marker.
+    _lakehouse_batch_number: int | None = PrivateAttr(default=None)
+
     # Query-tagging payload (#768), injected by the engine at run time (not a
     # YAML field, and not set by ``_inject_sync_name`` below — unlike the sync
     # name, this needs a fresh run_id per execution, not just per parse).
@@ -1225,7 +1227,6 @@ DestinationConfig = Annotated[
     | Annotated[AirtableDestinationConfig, Tag("airtable")]
     | Annotated[KlaviyoDestinationConfig, Tag("klaviyo")]
     | Annotated[DeltaLakeDestinationConfig, Tag("deltalake")]
-    | Annotated[IcebergDestinationConfig, Tag("iceberg")]
     # SerializeAsAny: a registered config_class is a *subclass* of this member,
     # and pydantic otherwise serializes through the declared type's schema,
     # silently dropping every field the subclass declares.
@@ -1450,10 +1451,7 @@ class SyncConfig(BaseModel):
         if not isinstance(value, dict):
             return value
         destination = value.get("destination")
-        if not isinstance(destination, dict) or destination.get("type") not in {
-            "deltalake",
-            "iceberg",
-        }:
+        if not isinstance(destination, dict) or destination.get("type") != "deltalake":
             return value
 
         destination_type = destination["type"]

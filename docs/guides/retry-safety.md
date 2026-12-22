@@ -74,7 +74,7 @@ duplicate the object or message; the planned ADR step is noted.
 | `bigquery` | Warehouse write | Nothing: drt does not wrap warehouse writes in retries; replay safety follows `sync.mode` and `upsert_key` | Documented only; see the connector page |
 | `clickhouse` | Warehouse insert | One retry with the same `insert_deduplication_token`; best effort, only effective when the table's deduplication window is enabled | Documented (ADR 0023 item 5) |
 | `databricks` | Warehouse write | Nothing: as for `bigquery` | Documented only |
-| `deltalake` | Direct Delta Lake table write | Nothing: the writer is not implemented yet; `drt run` fails closed before importing the table library or touching a target table | Documented only; writer pending |
+| `deltalake` | Direct Delta Lake table write | No automatic commit retry. Each batch carries a Delta application transaction marker; after an exception drt reloads the table and accepts success only when the exact marker is visible. Otherwise it raises delivery-unknown and requires operator inspection/replay. | Tested with real local Delta append/merge, marker read-back, post-commit exception, and concurrent conflict; cloud locking/consistency are not proven |
 | `discord` | Webhook message | Blind (see above) | Classified |
 | `duckdb` | Local DuckDB table insert / keyed merge | No HTTP retry; each synchronous batch uses an explicit transaction. Driver errors surface for operator inspection/replay, while fail-closed transaction begin/commit/rollback failures are delivery-unknown | Documented only; local-file support only in this slice |
 | `elasticsearch` | Document index | A bulk request is keyed only when every item has an explicit `_id`; otherwise the whole request is blind (see above) | Classified |
@@ -85,7 +85,6 @@ duplicate the object or message; the planned ADR step is noted.
 | `google_ads` | Conversion / offline upload | A request is keyed only when every conversion has a non-empty `orderId`; otherwise it is blind (see above) | Classified |
 | `google_sheets` | Sheet append | Nothing: drt does not retry the append | Documented only (ADR 0023 item 4) |
 | `hubspot` | CRM object create / update | Reconciled when `id_property` is set (see above) | Classified |
-| `iceberg` | Direct Iceberg table write | Nothing: the writer is not implemented yet; `drt run` fails closed before importing the table library or touching a target table | Documented only; writer pending |
 | `intercom` | Contact create / update | Reconciled when a key exists (see above) | Classified |
 | `jira` | Issue create / update | Create is blind; update is idempotent (see above) | Classified |
 | `kafka` | Append-only topic | Only local queue-full (`BufferError`) before enqueue; librdkafka owns broker retries | Documented only; producer-session idempotence does not deduplicate reruns or DLQ replays |

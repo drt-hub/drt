@@ -462,10 +462,10 @@ def _full_scan_relation(config: DestinationConfig, table: str) -> str:
 
 def _is_append_only(config: DestinationConfig, sync_options: SyncOptions) -> bool:
     """Whether this run physically appends records without matching target rows."""
-    # ADR 0031 PR 1 exposes config only.  The fail-closed placeholders have no
-    # write or read-back path, so they must not inherit the generic append-only
-    # planning shortcut until a real writer exists.
-    if getattr(config, "type", None) in {"deltalake", "iceberg"}:
+    # Delta writes are real, but the destination does not yet expose target
+    # read-back, so it must not inherit the generic append-only planning
+    # shortcut.
+    if getattr(config, "type", None) == "deltalake":
         return False
     if sync_options.mode == "replace":
         return False

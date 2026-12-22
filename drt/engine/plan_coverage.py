@@ -91,13 +91,8 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     ),
     "deltalake": PlanCoverage(
         "unavailable",
-        "The PR 1 Delta Lake destination seam is fail-closed; its writer and target read-back "
-        "are not implemented yet.",
-    ),
-    "iceberg": PlanCoverage(
-        "unavailable",
-        "The PR 1 Iceberg destination seam is fail-closed; its writer and target read-back "
-        "are not implemented yet.",
+        "Delta insert and keyed merge writes are implemented and covered by real local Delta "
+        "tests, but target read-back and plan verification are not implemented.",
     ),
     "clickhouse": PlanCoverage(
         "available",

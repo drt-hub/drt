@@ -1,4 +1,4 @@
-"""PR 1 contract tests for the Delta/Iceberg destination seam."""
+"""Unit-level contract tests for the Delta Lake destination seam."""
 
 from __future__ import annotations
 
@@ -10,19 +10,14 @@ from typing import Any
 
 import pytest
 
-from drt.config.models import (
-    DeltaLakeDestinationConfig,
-    IcebergDestinationConfig,
-    SyncConfig,
-)
+from drt.config.models import DeltaLakeDestinationConfig, SyncConfig
 from drt.connectors import registry
 from drt.destinations._lakehouse import (
     build_batch_marker,
     build_batch_metadata,
     records_to_arrow_table,
 )
-from drt.destinations.deltalake import DeltaLakeDestination, require_deltalake
-from drt.destinations.iceberg import IcebergDestination, require_pyiceberg
+from drt.destinations.deltalake import require_deltalake
 
 
 def _sync(destination: dict[str, Any], **sync: Any) -> dict[str, Any]:
@@ -50,10 +45,7 @@ def test_config_accepts_only_insert_or_merge() -> None:
         DeltaLakeDestinationConfig(type="deltalake", location="/tmp/t", mode="replace")
 
 
-@pytest.mark.parametrize(
-    "key",
-    ["manage_table", "match_policy", "fill_empty", "hooks", "athena"],
-)
+@pytest.mark.parametrize("key", ["manage_table", "match_policy", "fill_empty", "hooks", "athena"])
 def test_destination_model_rejects_unimplemented_fields(key: str) -> None:
     with pytest.raises(ValueError, match="not supported yet"):
         DeltaLakeDestinationConfig(
@@ -106,21 +98,8 @@ def test_unimplemented_lakehouse_options_fail_at_config_time(
         SyncConfig.model_validate(_sync(payload, **sync))
 
 
-def test_iceberg_config_shape() -> None:
-    config = IcebergDestinationConfig(
-        type="iceberg",
-        table="activation.users",
-        mode="insert",
-        catalog_uri="sqlite:////tmp/catalog.db",
-        warehouse="file:///tmp/warehouse",
-    )
-    assert config.describe() == "iceberg (activation.users)"
-
-
 def test_arrow_column_union_and_sparse_rows() -> None:
-    table = records_to_arrow_table(
-        [{"id": 1, "first": "a"}, {"id": 2, "later": "b"}], extra="iceberg"
-    )
+    table = records_to_arrow_table([{"id": 1, "first": "a"}, {"id": 2, "later": "b"}])
     assert table.column_names == ["id", "first", "later"]
     assert table.to_pylist() == [
         {"id": 1, "first": "a", "later": None},
@@ -170,7 +149,7 @@ def test_arrow_rejects_aware_and_naive_timestamp_mismatch() -> None:
         )
 
 
-def test_batch_metadata_is_deterministic_and_has_both_marker_shapes() -> None:
+def test_batch_metadata_is_deterministic() -> None:
     kwargs = {
         "project": "demo",
         "sync_name": "users",
@@ -180,67 +159,26 @@ def test_batch_metadata_is_deterministic_and_has_both_marker_shapes() -> None:
         "records": [{"id": 2, "name": "B"}, {"id": 1, "name": "A"}],
     }
     first = build_batch_metadata(**kwargs)
-    second = build_batch_metadata(**kwargs)
-    assert first == second
+    assert build_batch_metadata(**kwargs) == first
     assert first.app_id == "drt/demo/users/activation.users"
     assert first.delta_transaction == {"app_id": first.app_id, "version": 3}
-    assert first.commit_properties == first.iceberg_snapshot_properties
-    assert first.content_hash
+    assert first.commit_properties["drt.content_hash"] == first.content_hash
     assert build_batch_marker(**kwargs) == first
     with pytest.raises(ValueError, match="positive"):
         build_batch_metadata(**{**kwargs, "batch_number": 0})
 
 
-def test_optional_imports_are_lazy_and_actionable(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_optional_import_is_lazy_and_actionable(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setitem(sys.modules, "deltalake", None)
     with pytest.raises(
         ImportError, match=r"Delta Lake destination requires: pip install drt-core\[deltalake\]"
     ):
         require_deltalake()
-    monkeypatch.setitem(sys.modules, "pyiceberg", None)
-    with pytest.raises(
-        ImportError, match=r"Iceberg destination requires: pip install drt-core\[iceberg\]"
-    ):
-        require_pyiceberg()
     monkeypatch.setitem(sys.modules, "deltalake", ModuleType("deltalake"))
-    monkeypatch.setitem(sys.modules, "pyiceberg", ModuleType("pyiceberg"))
     assert require_deltalake().__name__ == "deltalake"
-    assert require_pyiceberg().__name__ == "pyiceberg"
 
 
-def test_missing_pyarrow_has_install_hint(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setitem(sys.modules, "pyarrow", None)
-    with pytest.raises(ImportError, match=r"drt-core\[iceberg\]"):
-        records_to_arrow_table([{"id": 1}], extra="iceberg")
-
-
-@pytest.mark.parametrize(
-    ("config", "destination", "extra"),
-    [
-        (
-            DeltaLakeDestinationConfig(
-                type="deltalake", location="/tmp/never-touched", mode="insert"
-            ),
-            DeltaLakeDestination(),
-            "Delta Lake",
-        ),
-        (
-            IcebergDestinationConfig(type="iceberg", table="never.touched", mode="insert"),
-            IcebergDestination(),
-            "Iceberg",
-        ),
-    ],
-)
-def test_writer_fails_closed_before_any_table_access(
-    config: Any, destination: Any, extra: str
-) -> None:
-    with pytest.raises(
-        NotImplementedError, match=rf"{extra} destination writer not implemented yet"
-    ):
-        destination.load([{"id": 1}], config, type("Options", (), {})())
-
-
-def test_registry_contains_lazy_lakehouse_entries() -> None:
-    assert {"deltalake", "iceberg"}.issubset(registry.registered_destination_types())
+def test_registry_contains_only_the_working_delta_destination_entry() -> None:
+    assert "deltalake" in registry.registered_destination_types()
+    assert "iceberg" not in registry.registered_destination_types()
     assert registry._destination_registry["deltalake"][1].__class__.__name__ == "_LazyConnector"
-    assert registry._destination_registry["iceberg"][1].__class__.__name__ == "_LazyConnector"

@@ -45,7 +45,6 @@ from drt.config.models import (
     GoogleAdsDestinationConfig,
     GoogleSheetsDestinationConfig,
     HubSpotDestinationConfig,
-    IcebergDestinationConfig,
     IntercomDestinationConfig,
     JiraDestinationConfig,
     KafkaDestinationConfig,
@@ -130,15 +129,6 @@ SAMPLES: dict[str, object] = {
         type="google_sheets", spreadsheet_id="sheet1", sheet="Leads"
     ),
     "hubspot": HubSpotDestinationConfig(type="hubspot"),
-    "iceberg": IcebergDestinationConfig(
-        type="iceberg",
-        table="activation.users",
-        catalog_uri=f"https://{S}.catalog.example/v1",
-        warehouse=f"s3://{S}-warehouse/activation",
-        catalog_name=S,
-        properties={"warehouse": f"s3://{S}-properties"},
-        mode="insert",
-    ),
     "intercom": IntercomDestinationConfig(
         type="intercom",
         auth={"type": "bearer", "token_env": "T"},
@@ -253,7 +243,6 @@ EXPECTED_SAFE: dict[str, str] = {
     "google_ads": "google_ads",  # customer id dropped
     "google_sheets": "google_sheets (Leads)",
     "hubspot": "hubspot (contacts)",
-    "iceberg": "iceberg",  # catalog URI and warehouse location dropped
     "intercom": "intercom (contacts)",
     "jira": "jira (OPS)",
     "klaviyo": "klaviyo (profiles)",

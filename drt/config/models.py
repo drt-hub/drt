@@ -37,10 +37,7 @@ from drt.config.base import (
     SslConfig,
     StateConfig,
 )
-from drt.config.destinations_lakehouse import (
-    DeltaLakeDestinationConfig,
-    IcebergDestinationConfig,
-)
+from drt.config.destinations_lakehouse import DeltaLakeDestinationConfig
 from drt.config.destinations_saas import (
     AirtableDestinationConfig,
     AmplitudeDestinationConfig,
@@ -168,7 +165,6 @@ __all__ = [
     "HookStatement",
     "HubSpotDestinationConfig",
     "IntercomDestinationConfig",
-    "IcebergDestinationConfig",
     "JiraDestinationConfig",
     "KafkaAuthConfig",
     "KafkaDestinationConfig",

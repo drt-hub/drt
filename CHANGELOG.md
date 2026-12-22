@@ -70,7 +70,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- **ADR 0031 PR 1 — Delta Lake / Iceberg core seam and config** ([#1403](https://github.com/drt-hub/drt/issues/1403)): adds strict, explicit `insert`/`merge` destination config, shared real-PyArrow batch conversion with whole-batch column union and lossless type checks, deterministic batch markers, lazy optional-install errors, and registry entries. Writers remain fail-closed with `writer not implemented yet`; no table or plan/read-back capability is claimed. `replace`, `mirror`, managed tables, match policies, `fill_empty`, hooks, and Athena remain unsupported until later PRs.
 - **Display-only diff field selection** ([#471](https://github.com/drt-hub/drt/issues/471)): `drt run --dry-run --diff --diff-fields id,score,updated_at` and the MCP `drt_run_sync(diff_fields=...)` preview only the listed columns (with key columns always included) in text and JSON. Comparison still uses all columns, unknown names fail with a content-free available-column error, and the selection is never persisted.
 - **Proposed [ADR 0031](docs/adr/0031-delta-iceberg-athena-writers.md) for Delta Lake / Iceberg destinations and Athena** ([#1403](https://github.com/drt-hub/drt/issues/1403)): documents direct `deltalake` and PyIceberg writer feasibility, local filesystem and SQLite-catalog evidence tiers, commit ambiguity and ADR 0023 retry safety, mode and plan/diff boundaries, and an optional Iceberg-only Athena path with explicit per-query cost and AWS-account requirements. No runtime connector or configuration is added by this ADR.
 - **Static AI context blocks** (ADR 0028, fourth amendment PR 3): `sync.ai.context`
@@ -103,6 +102,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   smoke suite now verifies the write and metadata behavior against SQL Server 2022
   ([#1426](https://github.com/drt-hub/drt/issues/1426)).
 ### Added
+
+- **Delta Lake destination writer** ([ADR 0031](docs/adr/0031-delta-iceberg-athena-writers.md), [#1403](https://github.com/drt-hub/drt/issues/1403)): `type: deltalake` now writes real, pre-existing Delta tables through delta-rs for append (`mode: insert`) and keyed merge (`mode: merge`). Batches use whole-record Arrow conversion, validate duplicate/non-null merge keys and exact existing column types, optionally add nullable columns with `schema_mode: merge`, and attach deterministic Delta application transaction markers. A commit is never blindly retried: after an exception drt accepts delivery only when the exact marker is read from a fresh table snapshot; otherwise it raises delivery-unknown for explicit operator inspection/replay. `replace`, `mirror`, managed tables, hooks, match policies, `fill_empty`, object-store locking guarantees, and plan/read-back remain unsupported; real local Delta integration tests cover the shipped behavior.
 
 - **Per-row AI text next to categorical fields** (ADR 0028 fourth amendment,
   sections 3 and 5 row 5): the AI-step guide now documents enum categories

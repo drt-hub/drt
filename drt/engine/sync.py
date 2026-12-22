@@ -3627,6 +3627,9 @@ def _run_sync_body(
                     load_span.set_attribute("batch_index", load_batch_index)
                     load_span.set_attribute("batch_size", len(record_batch))
                     with _stage_ctx("destination"):
+                        # Lakehouse destinations use this private, logical
+                        # batch number for their application commit marker.
+                        sync.sync._lakehouse_batch_number = load_batch_index + 1
                         result = destination.load(record_batch, sync.destination, sync.sync)
                     load_span.set_attribute("load.success", result.success)
                     load_span.set_attribute("load.failed", result.failed)

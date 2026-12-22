@@ -1540,7 +1540,7 @@
     },
     "DeltaLakeDestinationConfig": {
       "additionalProperties": false,
-      "description": "Direct Delta Lake destination configuration; writer support is PR 2.",
+      "description": "Direct Delta Lake destination configuration.",
       "properties": {
         "mode": {
           "enum": [
@@ -2630,103 +2630,6 @@
         "type"
       ],
       "title": "HubSpotDestinationConfig",
-      "type": "object"
-    },
-    "IcebergDestinationConfig": {
-      "additionalProperties": false,
-      "description": "Catalog-backed Iceberg destination configuration; writer support is PR 3.",
-      "properties": {
-        "mode": {
-          "enum": [
-            "insert",
-            "merge"
-          ],
-          "title": "Mode",
-          "type": "string"
-        },
-        "upsert_key": {
-          "anyOf": [
-            {
-              "items": {
-                "type": "string"
-              },
-              "type": "array"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Upsert Key"
-        },
-        "schema_mode": {
-          "default": "fail",
-          "enum": [
-            "fail",
-            "merge"
-          ],
-          "title": "Schema Mode",
-          "type": "string"
-        },
-        "engine": {
-          "const": "direct",
-          "default": "direct",
-          "title": "Engine",
-          "type": "string"
-        },
-        "type": {
-          "const": "iceberg",
-          "title": "Type",
-          "type": "string"
-        },
-        "table": {
-          "minLength": 1,
-          "title": "Table",
-          "type": "string"
-        },
-        "catalog_uri": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Catalog Uri"
-        },
-        "warehouse": {
-          "anyOf": [
-            {
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Warehouse"
-        },
-        "catalog_name": {
-          "default": "default",
-          "title": "Catalog Name",
-          "type": "string"
-        },
-        "properties": {
-          "type": "object",
-          "additionalProperties": {
-            "type": "string"
-          },
-          "title": "Properties"
-        }
-      },
-      "required": [
-        "mode",
-        "type",
-        "table"
-      ],
-      "title": "IcebergDestinationConfig",
       "type": "object"
     },
     "IntercomDestinationConfig": {
@@ -7420,9 +7323,6 @@
         },
         {
           "$ref": "#/$defs/DeltaLakeDestinationConfig"
-        },
-        {
-          "$ref": "#/$defs/IcebergDestinationConfig"
         },
         {
           "$ref": "#/$defs/GenericDestinationConfig"

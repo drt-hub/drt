@@ -1,9 +1,4 @@
-"""Configuration for the PR 1 lakehouse destination seam (ADR 0031).
-
-These models intentionally describe only the direct Delta Lake and Iceberg
-destination shape.  The concrete writers land in later PRs; accepting a
-configuration here must not imply that a table can already be mutated.
-"""
+"""Configuration for the Delta Lake destination writer (ADR 0031)."""
 
 from __future__ import annotations
 
@@ -20,7 +15,7 @@ _UNSUPPORTED_FIELDS = frozenset(
 
 
 class _LakehouseDestinationConfig(DescribableConfig):
-    """Shared, deliberately narrow config for the two direct writers."""
+    """Shared, deliberately narrow config for the direct Delta writer."""
 
     model_config = ConfigDict(extra="forbid")
 
@@ -73,7 +68,7 @@ class _LakehouseDestinationConfig(DescribableConfig):
 
 
 class DeltaLakeDestinationConfig(_LakehouseDestinationConfig):
-    """Direct Delta Lake destination configuration; writer support is PR 2."""
+    """Direct Delta Lake destination configuration."""
 
     type: Literal["deltalake"]
     location: str = Field(min_length=1)
@@ -82,17 +77,3 @@ class DeltaLakeDestinationConfig(_LakehouseDestinationConfig):
 
     def _describe_detail(self) -> str:
         return self.table or self.location
-
-
-class IcebergDestinationConfig(_LakehouseDestinationConfig):
-    """Catalog-backed Iceberg destination configuration; writer support is PR 3."""
-
-    type: Literal["iceberg"]
-    table: str = Field(min_length=1)
-    catalog_uri: str | None = None
-    warehouse: str | None = None
-    catalog_name: str = "default"
-    properties: dict[str, str] = Field(default_factory=dict)
-
-    def _describe_detail(self) -> str:
-        return self.table

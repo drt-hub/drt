@@ -1,9 +1,4 @@
-"""Shared, side-effect-free lakehouse destination helpers (ADR 0031 PR 1).
-
-This module is intentionally independent of Delta-rs and PyIceberg.  Optional
-libraries are imported only when a caller asks for Arrow conversion or the
-connector-specific import helper.
-"""
+"""Shared, side-effect-free Delta Lake destination helpers (ADR 0031)."""
 
 from __future__ import annotations
 
@@ -21,7 +16,7 @@ def require_pyarrow(extra: str) -> Any:
     try:
         import pyarrow as pa
     except ImportError as exc:
-        label = {"deltalake": "Delta Lake", "iceberg": "Iceberg"}.get(extra, "Lakehouse")
+        label = {"deltalake": "Delta Lake"}.get(extra, "Lakehouse")
         raise ImportError(f"{label} destination requires: pip install drt-core[{extra}]") from exc
     return pa
 
@@ -142,7 +137,7 @@ def records_to_arrow_table(
 
 @dataclass(frozen=True)
 class LakehouseBatchMetadata:
-    """Deterministic metadata shared by future Delta and Iceberg writers."""
+    """Deterministic metadata attached to one Delta commit."""
 
     app_id: str
     version: int
@@ -169,10 +164,6 @@ class LakehouseBatchMetadata:
         if self.run_id is not None:
             values["drt.run_id"] = self.run_id
         return values
-
-    @property
-    def iceberg_snapshot_properties(self) -> dict[str, str]:
-        return self.commit_properties
 
 
 def build_batch_metadata(
