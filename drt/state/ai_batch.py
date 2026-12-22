@@ -1177,9 +1177,19 @@ class _BatchStoreMixin:
                 raise AiBatchInvalidTransitionError(
                     "batch recovery record has expired and requires explicit cleanup"
                 )
-            if _parse_timestamp(current.expires_at, "expires_at") <= timestamp:
-                expired = _replace_record(current, state="expired", now=timestamp, lease=None)
-                return expired, expired
+            if (
+                current.state != "submission_unknown"
+                and _parse_timestamp(current.expires_at, "expires_at") <= timestamp
+            ):
+                # The provider may already hold a batch created while submitting.
+                # Expiring it would allow recycling and a second paid submission.
+                late = _replace_record(
+                    current,
+                    state="submission_unknown" if current.state == "submitting" else "expired",
+                    now=timestamp,
+                    lease=None,
+                )
+                return late, late
             if current.lease is None or current.lease.owner != owner:
                 raise AiBatchLeaseError("batch transition requires the current lease owner")
             if _parse_timestamp(current.lease.expires_at, "lease.expires_at") <= timestamp:
@@ -1228,6 +1238,11 @@ class _BatchStoreMixin:
         if updated.state == "expired":
             raise AiBatchInvalidTransitionError(
                 "batch recovery record has expired and requires explicit cleanup"
+            )
+        if updated.state == "submission_unknown" and to_state != "submission_unknown":
+            raise AiBatchInvalidTransitionError(
+                "batch recovery record expired while submitting; it moved to "
+                "submission_unknown and requires operator reconciliation"
             )
         return updated
 

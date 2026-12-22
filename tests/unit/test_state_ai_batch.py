@@ -446,7 +446,9 @@ def test_every_transition_fails_closed_after_record_expiry(
         )
     expired = store.get("enrich", config_fingerprint="fp-1")
     assert expired is not None
-    assert expired.state == "expired"
+    # An unresolved submission stays blocked instead of becoming recyclable.
+    ambiguous = from_state == "submitting"
+    assert expired.state == ("submission_unknown" if ambiguous else "expired")
 
 
 def test_expired_holder_cannot_accept_after_fencing_takeover(tmp_path: Path) -> None:
@@ -1383,3 +1385,49 @@ def test_json_shapes_and_path_identity_are_strict(tmp_path: Path) -> None:
             config_fingerprint="fp-1",
             fencing_token=0,
         )
+
+
+@pytest.mark.parametrize("unknown_first", [False, True])
+def test_late_update_of_an_ambiguous_submission_never_expires_it(
+    tmp_path: Path, unknown_first: bool
+) -> None:
+    """Expiry would allow recycling, and so a second paid submission."""
+    start = datetime.fromisoformat("2026-12-20T00:00:00+00:00")
+    after_record_expiry = start + timedelta(days=4)
+    for store in _stores(tmp_path):
+        store.create_prepared(_record())
+        prepared = store.get("enrich", config_fingerprint="fp-1")
+        assert prepared is not None
+        current = store.claim(
+            "enrich",
+            owner="worker",
+            lease_seconds=60,
+            config_fingerprint="fp-1",
+            fencing_token=prepared.fencing_token,
+            now=start,
+        )
+        owner = _lease_owner(current)
+        for state in ("submitting", "submission_unknown")[: 2 if unknown_first else 1]:
+            current = store.transition(
+                "enrich",
+                to_state=state,  # type: ignore[arg-type]
+                owner=owner,
+                config_fingerprint="fp-1",
+                fencing_token=current.fencing_token,
+                now=start,
+            )
+
+        with pytest.raises((AiBatchInvalidTransitionError, AiBatchLeaseError)):
+            store.transition(
+                "enrich",
+                to_state="accepted",
+                owner=owner,
+                config_fingerprint="fp-1",
+                fencing_token=current.fencing_token,
+                batch_id="batch-1",
+                now=after_record_expiry,
+            )
+
+        saved = store.get("enrich", config_fingerprint="fp-1")
+        assert saved is not None
+        assert saved.state == "submission_unknown"
