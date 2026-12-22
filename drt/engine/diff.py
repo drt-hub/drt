@@ -17,8 +17,6 @@ from __future__ import annotations
 
 import datetime as dt
 import math
-import struct
-import uuid
 from dataclasses import dataclass, field
 from decimal import Decimal
 from typing import Any
@@ -33,12 +31,12 @@ from drt.config.models import (
 )
 from drt.destinations._mirror_state import decode_key, diff_keys
 from drt.destinations.duckdb_types import (
-    decimal_is_exact,
     decimal_parts,
     decimal_plain,
     decimal_quantize,
-    is_nested_container_type,
+    duckdb_diff_kind,
     nested_type_contains_unsupported_scalar,
+    value_fits,
 )
 from drt.destinations.query import (
     DuckDBReadBackUnavailable,
@@ -369,50 +367,12 @@ def _changed_fields_for_config(
 
 def _duckdb_diff_kind(column_type: str) -> str | None:
     """Return the exact-comparison family for a DuckDB type, if supported."""
-    normalized = " ".join(column_type.upper().split())
-    if is_nested_container_type(normalized):
-        return None
-    base = normalized.split("(", 1)[0].strip()
-    if base in {
-        "TINYINT",
-        "SMALLINT",
-        "INTEGER",
-        "BIGINT",
-        "HUGEINT",
-        "UTINYINT",
-        "USMALLINT",
-        "UINTEGER",
-        "UBIGINT",
-    }:
-        return "integer"
-    if base in {"VARCHAR", "CHAR", "BPCHAR", "TEXT", "STRING"}:
-        return "varchar"
-    if base == "BOOLEAN":
-        return "boolean"
-    if base in {"DECIMAL", "NUMERIC"}:
-        return "decimal"
-    if base in {"DOUBLE", "DOUBLE PRECISION"}:
-        return "double"
-    if base in {"FLOAT", "REAL"}:
-        return "real"
-    if base == "DATE":
-        return "date"
-    if base == "TIME":
-        return "time"
-    if base == "TIMESTAMP":
-        return "timestamp"
-    if base in {"TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ"}:
-        return "timestamptz"
-    if base == "UUID":
-        return "uuid"
-    if base == "BLOB":
-        return "blob"
-    return None
+    return duckdb_diff_kind(column_type)
 
 
 _DUCKDB_EXACT_DIFF_MESSAGE = (
     "DuckDB diff is unavailable for this column: exact round-trip comparison supports "
-    "integer, DECIMAL, DOUBLE, exact REAL, VARCHAR, BOOLEAN, DATE, TIME, UUID, BLOB, "
+    "integer, DECIMAL, DOUBLE, exact REAL, VARCHAR/ENUM, BOOLEAN, DATE, TIME, UUID, BLOB, "
     "naive TIMESTAMP, and TIMESTAMPTZ instants; "
     "type coercion is not attempted"
 )
@@ -431,21 +391,6 @@ def _duckdb_decimal_scale(column_type: str) -> int | None:
     return parts[1] if parts is not None else None
 
 
-def _duckdb_decimal_is_exact(value: Any, column_type: str) -> bool:
-    return decimal_is_exact(value, column_type)
-
-
-def _duckdb_real_is_exact(value: Any) -> bool:
-    if type(value) is not float:
-        return False
-    if math.isnan(value) or math.isinf(value):
-        return True
-    try:
-        return bool(struct.unpack("!f", struct.pack("!f", value))[0] == value)
-    except OverflowError:
-        return False
-
-
 def _duckdb_compare_value(value: Any, column_type: str) -> Any:
     """Normalize only representations proven by the real DuckDB round-trip tests."""
     kind = _duckdb_diff_kind(column_type)
@@ -458,46 +403,47 @@ def _duckdb_compare_value(value: Any, column_type: str) -> Any:
 
 
 def _duckdb_source_value_error(
-    records: list[dict[str, Any]], column_types: dict[str, str]
+    records: list[dict[str, Any]],
+    column_types: dict[str, str],
+    column_type_objects: dict[str, Any] | None = None,
 ) -> str | None:
     """Reject source values that DuckDB would cast instead of round-tripping."""
     for record in records:
         for column, value in record.items():
-            if value is None:
-                continue
             column_type = _duckdb_type_for(column_types, column)
             if column_type is None:
                 return f"{_DUCKDB_EXACT_DIFF_MESSAGE}; column {column!r} has unknown type"
-            kind = _duckdb_diff_kind(column_type)
-            exact_by_kind = {
-                "integer": type(value) is int,
-                "varchar": isinstance(value, str),
-                "boolean": type(value) is bool,
-                "date": type(value) is dt.date,
-                "time": isinstance(value, dt.time) and value.utcoffset() is None,
-                "timestamp": isinstance(value, dt.datetime) and value.utcoffset() is None,
-                "timestamptz": isinstance(value, dt.datetime) and value.utcoffset() is not None,
-                "uuid": type(value) is uuid.UUID,
-                "blob": type(value) is bytes,
-                "double": type(value) is float,
-                "real": _duckdb_real_is_exact(value),
-            }
-            exact = exact_by_kind.get(kind, False) if kind is not None else False
-            if kind == "decimal":
-                exact = _duckdb_decimal_is_exact(value, column_type)
-            if not exact:
+            type_object = next(
+                (
+                    type_object
+                    for name, type_object in (column_type_objects or {}).items()
+                    if name.lower() == column.lower()
+                ),
+                None,
+            )
+            reason = value_fits(type_object or column_type, value)
+            if reason is not None:
                 return (
                     f"{_DUCKDB_EXACT_DIFF_MESSAGE}; source column {column!r} has value type "
-                    f"{type(value).__name__}, which is not an exact {column_type} round-trip"
+                    f"{type(value).__name__}, which is not an exact {column_type} round-trip: "
+                    f"{reason}"
                 )
     return None
 
 
 def _duckdb_unsupported_type_error(
-    column_types: dict[str, str], column_type_objects: dict[str, Any] | None = None
+    column_types: dict[str, str],
+    column_type_objects: dict[str, Any] | None = None,
+    records: list[dict[str, Any]] | None = None,
 ) -> str | None:
     """Return a clear unavailable reason for the first non-exact target type."""
     for column, column_type in column_types.items():
+        if records is not None and all(
+            next((value for name, value in record.items() if name.lower() == column.lower()), None)
+            is None
+            for record in records
+        ):
+            continue
         type_object = (column_type_objects or {}).get(column)
         if type_object is not None and nested_type_contains_unsupported_scalar(type_object):
             return (
@@ -1069,7 +1015,9 @@ def compute_diff(
     column_types = dict(getattr(dest_rows, "column_types", {}))
     column_type_objects = dict(getattr(dest_rows, "column_type_objects", {}))
     if isinstance(config, DuckDBDestinationConfig):
-        unsupported_type = _duckdb_unsupported_type_error(column_types, column_type_objects)
+        unsupported_type = _duckdb_unsupported_type_error(
+            column_types, column_type_objects, records
+        )
         if unsupported_type:
             return DiffResult(
                 total_source_rows=len(records),
@@ -1079,7 +1027,7 @@ def compute_diff(
                 display_fields=display_fields,
                 resolved_key_columns=resolved_key_columns or display_key_columns,
             )
-        source_type_error = _duckdb_source_value_error(records, column_types)
+        source_type_error = _duckdb_source_value_error(records, column_types, column_type_objects)
         if source_type_error:
             return DiffResult(
                 total_source_rows=len(records),

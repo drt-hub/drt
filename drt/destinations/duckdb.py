@@ -11,7 +11,6 @@ from __future__ import annotations
 import json
 import math
 import threading
-from datetime import date, datetime, time
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, NoReturn
@@ -19,14 +18,11 @@ from typing import Any, NoReturn
 from drt.config.models import DestinationConfig, DuckDBDestinationConfig, SyncOptions
 from drt.destinations.base import SyncResult, TablePreparation
 from drt.destinations.duckdb_types import (
-    decimal_is_exact,
     decimal_parts,
     decimal_quantize,
     infer_managed_duckdb_type,
-    is_float_like,
-    is_supported_duckdb_type,
     json_bind,
-    nested_type_contains_unsupported_scalar,
+    value_fits,
 )
 from drt.destinations.row_errors import RowError, record_preview
 from drt.destinations.sql_utils import double_quote_ident, double_quote_ident_part, tag_query
@@ -77,103 +73,6 @@ def _json_bind(value: Any) -> Any:
     return json_bind(value)
 
 
-def _is_timestamptz(type_id: str) -> bool:
-    return type_id == "timestamp with time zone"
-
-
-def _temporal_mismatch_detail(value: Any, type_id: str, type_text: str) -> str:
-    """Explain a temporal mismatch while preserving the established guidance."""
-    if isinstance(value, datetime):
-        if value.utcoffset() is not None and not _is_timestamptz(type_id):
-            return "timezone-aware datetimes are rejected unless the target is TIMESTAMPTZ"
-        if value.utcoffset() is None and _is_timestamptz(type_id):
-            return "naive datetimes are rejected, use a timezone-aware datetime"
-        if value.utcoffset() is None and type_id != "timestamp":
-            return "naive datetimes are accepted only by TIMESTAMP"
-    if type(value) is date and type_id != "date":
-        return "date values are accepted only by DATE"
-    if isinstance(value, time) and (value.utcoffset() is not None or type_id != "time"):
-        return "time values are accepted only by timezone-naive TIME"
-    return f"{type_text} columns accept only the matching Python temporal type"
-
-
-def _validate_temporal_value(column: str, value: Any, column_type: Any) -> None:
-    if value is None:
-        return
-
-    type_id = str(getattr(column_type, "id", "")).lower()
-    type_text = str(column_type).upper()
-
-    if type_id == "date":
-        if type(value) is not date:
-            raise ValueError(
-                f"DuckDB destination column {column!r} is DATE; "
-                f"{_temporal_mismatch_detail(value, type_id, type_text)}; cast the value in the "
-                "model SQL"
-            )
-        return
-
-    if type_id == "time":
-        if not isinstance(value, time) or value.utcoffset() is not None:
-            raise ValueError(
-                f"DuckDB destination column {column!r} is TIME; "
-                f"{_temporal_mismatch_detail(value, type_id, type_text)}; cast the value in the "
-                "model SQL"
-            )
-        return
-
-    if type_id == "timestamp":
-        if not isinstance(value, datetime) or value.utcoffset() is not None:
-            raise ValueError(
-                f"DuckDB destination column {column!r} is TIMESTAMP; "
-                f"{_temporal_mismatch_detail(value, type_id, type_text)}; cast the value in the "
-                "model SQL"
-            )
-        return
-
-    if _is_timestamptz(type_id):
-        if not isinstance(value, datetime) or value.utcoffset() is None:
-            raise ValueError(
-                f"DuckDB destination column {column!r} is {type_text}; "
-                f"{_temporal_mismatch_detail(value, type_id, type_text)}; cast the value in the "
-                "model SQL"
-            )
-        return
-
-    if isinstance(value, datetime):
-        aware = value.utcoffset() is not None
-        if aware and not _is_timestamptz(type_id):
-            raise ValueError(
-                f"DuckDB destination column {column!r} is {type_text}; "
-                "timezone-aware datetimes are rejected unless the target is TIMESTAMPTZ; "
-                "cast the value in the model SQL"
-            )
-        if not aware and type_id != "timestamp":
-            if _is_timestamptz(type_id):
-                detail = "naive datetimes are rejected, use a timezone-aware datetime"
-            else:
-                detail = "naive datetimes are accepted only by TIMESTAMP"
-            raise ValueError(
-                f"DuckDB destination column {column!r} is {type_text}; {detail}; cast the "
-                "value in the model SQL"
-            )
-        return
-
-    if type(value) is date and type_id != "date":
-        raise ValueError(
-            f"DuckDB destination column {column!r} is {type_text}; "
-            "date values are accepted only by DATE; cast the value in the model SQL"
-        )
-
-    if isinstance(value, time):
-        if value.utcoffset() is not None or type_id != "time":
-            raise ValueError(
-                f"DuckDB destination column {column!r} is {type_text}; "
-                "time values are accepted only by timezone-naive TIME; cast the value in the "
-                "model SQL"
-            )
-
-
 def _table_parts(table: str) -> tuple[str, str]:
     parts = table.split(".")
     if len(parts) == 1:
@@ -215,6 +114,7 @@ class DuckDBDestination:
         self._upsert_key: list[str] | None = None
         self._managed_table_checked = False
         self._managed_known_columns: dict[str, str] = {}
+        self._managed_known_types: dict[str, str] = {}
         self._managed_allowed_columns: set[str] | None = None
         self._managed_dry_run_created = False
 
@@ -328,24 +228,21 @@ class DuckDBDestination:
         """
         if self._table_types is not None:
             return
+        resolved = self._resolve_catalog_table(cur, config, sync_options)
+        if resolved is None:
+            return
+        actual_schema, actual_table = resolved
+        info = self._catalog_column_info(cur, actual_schema, actual_table, sync_options)
+        catalog_types = {str(name): str(column_type).upper() for name, column_type in info}
         self._execute(
             cur,
-            "SELECT name, type FROM pragma_table_info(?) ORDER BY cid",
+            f"SELECT * FROM {self._quoted_relation(actual_schema, actual_table)} LIMIT 0",
             sync_options,
-            [config.table],
         )
-        info = cur.fetchall()
-        if info:
-            catalog_types = {str(name): str(column_type).upper() for name, column_type in info}
-            self._execute(
-                cur,
-                f"SELECT * FROM {double_quote_ident(config.table)} LIMIT 0",
-                sync_options,
-            )
-            description = cur.description or []
-            self._table_types = {
-                str(item[0]): item[1] for item in description if len(item) > 1
-            } or catalog_types
+        description = cur.description or []
+        self._table_types = {
+            str(item[0]): item[1] for item in description if len(item) > 1
+        } or catalog_types
 
     def _bind_value(self, column: str, value: Any) -> Any:
         """Validate scalar fidelity and serialize only DuckDB JSON."""
@@ -362,35 +259,19 @@ class DuckDBDestination:
                     column_type = matches[0]
         if column_type is not None:
             type_text = str(column_type).upper()
-            if value is not None and not is_supported_duckdb_type(column_type):
-                detail = "this DuckDB type is not supported yet"
-                if nested_type_contains_unsupported_scalar(column_type):
-                    detail = "nested DECIMAL/temporal values are not supported yet"
+            reason = value_fits(column_type, value)
+            if reason is not None:
                 raise ValueError(
-                    f"DuckDB destination column {column!r} has type {type_text}; {detail}"
+                    f"DuckDB destination column {column!r} has type {type_text}; {reason}; "
+                    "cast the value in the model SQL"
                 )
-            _validate_temporal_value(column, value, column_type)
         else:
             type_text = ""
         if type_text.split("(", 1)[0].strip() == "JSON":
             return _json_bind(value)
         is_decimal = column_type is not None and decimal_parts(column_type) is not None
-        if is_decimal and value is not None and type(value) not in {int, Decimal}:
-            if is_float_like(value):
-                detail = "does not accept float values"
-            else:
-                detail = "accepts only int or Decimal values"
-            raise ValueError(
-                f"DuckDB destination column {column!r} {detail} for DECIMAL target "
-                f"{type_text}; cast the value in the model SQL"
-            )
         if type(value) is not Decimal or not is_decimal:
             return value
-        if not decimal_is_exact(value, column_type):
-            raise ValueError(
-                f"DuckDB destination column {column!r} value cannot be represented exactly "
-                f"as {type_text}; refusing DuckDB DECIMAL rounding"
-            )
         return decimal_quantize(value, column_type)
 
     @staticmethod
@@ -455,10 +336,25 @@ class DuckDBDestination:
 
     @classmethod
     def _managed_type_map(cls, records: list[dict[str, Any]], columns: list[str]) -> dict[str, str]:
-        return {
-            column: infer_managed_duckdb_type(cls._managed_column_values(records, column), column)
-            for column in columns
-        }
+        inferred: dict[str, str] = {}
+        for column in columns:
+            values = cls._managed_column_values(records, column)
+            data_type = infer_managed_duckdb_type(values, column)
+            reason = next(
+                (
+                    value_reason
+                    for value in values
+                    if (value_reason := value_fits(data_type, value))
+                ),
+                None,
+            )
+            if reason is not None:
+                raise ValueError(
+                    f"DuckDB managed column {column!r} inferred unsupported type {data_type}; "
+                    f"{reason}. Cast the model output to a supported type."
+                )
+            inferred[column] = data_type
+        return inferred
 
     @classmethod
     def _managed_create_sql(
@@ -497,17 +393,64 @@ class DuckDBDestination:
     def _managed_table_info(
         self, cur: Any, config: DuckDBDestinationConfig, sync_options: SyncOptions
     ) -> list[tuple[str, str]]:
-        try:
-            self._execute(
-                cur,
-                "SELECT name, type FROM pragma_table_info(?) ORDER BY cid",
-                sync_options,
-                [config.table],
-            )
-        except Exception as exc:
-            if "does not exist" not in str(exc).casefold():
-                raise
+        resolved = self._resolve_catalog_table(cur, config, sync_options)
+        if resolved is None:
             return []
+        return self._catalog_column_info(cur, *resolved, sync_options)
+
+    @staticmethod
+    def _quoted_relation(schema: str, table: str) -> str:
+        return f"{double_quote_ident_part(schema)}.{double_quote_ident_part(table)}"
+
+    def _resolve_catalog_table(
+        self,
+        cur: Any,
+        config: DuckDBDestinationConfig,
+        sync_options: SyncOptions,
+    ) -> tuple[str, str] | None:
+        """Resolve a target once, using catalog schema/table values separately.
+
+        Passing the complete ``schema.table`` string to ``pragma_table_info``
+        is ambiguous for qualified names and fails for names containing quotes.
+        The catalog lookup keeps those concerns separate and returns DuckDB's
+        actual spellings for all later introspection and SQL generation.
+        """
+        schema, table = _table_parts(config.table)
+        self._execute(
+            cur,
+            """SELECT schema_name, table_name
+            FROM duckdb_tables()
+            WHERE lower(schema_name) = lower(?) AND lower(table_name) = lower(?)""",
+            sync_options,
+            [schema, table],
+        )
+        matches = cur.fetchall()
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise ValueError(
+                f"DuckDB destination table {config.table!r} could not be resolved in the "
+                "DuckDB catalog."
+            )
+        match = matches[0]
+        return str(match[0]), str(match[1])
+
+    def _catalog_column_info(
+        self,
+        cur: Any,
+        schema: str,
+        table: str,
+        sync_options: SyncOptions,
+    ) -> list[tuple[str, str]]:
+        self._execute(
+            cur,
+            """SELECT column_name, data_type
+            FROM duckdb_columns()
+            WHERE lower(schema_name) = lower(?) AND lower(table_name) = lower(?)
+            ORDER BY column_index""",
+            sync_options,
+            [schema, table],
+        )
         return [(str(name), str(data_type).upper()) for name, data_type in cur.fetchall()]
 
     def _managed_filter_columns(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -521,6 +464,24 @@ class DuckDBDestination:
             }
             for record in records
         ]
+
+    @classmethod
+    def _managed_validate_known_values(
+        cls,
+        records: list[dict[str, Any]],
+        info: list[tuple[str, str]],
+    ) -> None:
+        """Reject lossy values before DuckDB gets a chance to coerce them."""
+        for column, data_type in info:
+            if not data_type:
+                continue
+            for value in cls._managed_column_values(records, column):
+                reason = value_fits(data_type, value)
+                if reason is not None:
+                    raise ValueError(
+                        f"DuckDB destination column {column!r} has type {data_type}; {reason}; "
+                        "cast the value in the model SQL"
+                    )
 
     def prepare_table(
         self,
@@ -548,6 +509,12 @@ class DuckDBDestination:
                 self._managed_normalize_identifier(column) not in self._managed_known_columns
                 for column in columns
             ):
+                if dry_run:
+                    simulated_info = [
+                        (column, self._managed_known_types.get(normalized, ""))
+                        for normalized, column in self._managed_known_columns.items()
+                    ]
+                    self._managed_validate_known_values(records, simulated_info)
                 return TablePreparation(self._managed_filter_columns(records))
 
         database = _database_key(config.database)
@@ -595,6 +562,10 @@ class DuckDBDestination:
             statement = self._managed_create_sql(config, columns, inferred, active_keys)
             ddl.append(statement)
             self._managed_known_columns = normalized_columns
+            self._managed_known_types = {
+                self._managed_normalize_identifier(column): data_type
+                for column, data_type in inferred.items()
+            }
             self._managed_dry_run_created = dry_run
             self._managed_table_checked = True
             if not dry_run:
@@ -603,6 +574,11 @@ class DuckDBDestination:
 
         catalog = {self._managed_normalize_identifier(name): name for name, _ in info}
         self._managed_known_columns = dict(catalog)
+        if any(data_type for _column, data_type in info):
+            self._managed_known_types = {
+                self._managed_normalize_identifier(column): data_type for column, data_type in info
+            }
+        self._managed_validate_known_values(records, info)
         unseen = [
             column
             for column in columns
@@ -629,9 +605,17 @@ class DuckDBDestination:
             ]
             if not dry_run:
                 self._managed_apply_ddl(ddl, config, sync_options)
-                catalog.update(
-                    {self._managed_normalize_identifier(column): column for column in unseen}
-                )
+            catalog.update(
+                {self._managed_normalize_identifier(column): column for column in unseen}
+            )
+            if dry_run:
+                # The catalog is immutable during a plan/dry-run. Carry the
+                # simulated schema forward so a later batch sees this ALTER as
+                # already applied and the preview matches the real run.
+                self._managed_dry_run_created = True
+            self._managed_known_types.update(
+                {self._managed_normalize_identifier(column): inferred[column] for column in unseen}
+            )
             self._managed_known_columns = catalog
         self._managed_table_checked = True
         return TablePreparation(self._managed_filter_columns(records), ddl=ddl, warnings=warnings)
@@ -656,6 +640,12 @@ class DuckDBDestination:
             raise
         finally:
             cur.close()
+        # A later batch in the same sync may have added columns. Never let the
+        # first batch's catalog cache make that batch fall back to DuckDB's
+        # implicit casts or omit the newly created columns.
+        self._table_columns = None
+        self._table_types = None
+        self._upsert_key = None
         sync_options._executed_ddl.extend(statements)
 
     def _validate_merge_target(
@@ -667,38 +657,17 @@ class DuckDBDestination:
         if self._table_columns is not None:
             return
 
-        self._execute(
-            cur,
-            "SELECT name, type FROM pragma_table_info(?) ORDER BY cid",
-            sync_options,
-            [config.table],
-        )
-        info = cur.fetchall()
-        if not info:
+        resolved = self._resolve_catalog_table(cur, config, sync_options)
+        if resolved is None:
             raise ValueError(
                 f"DuckDB destination table {config.table!r} does not exist; managed tables "
                 "require destination.manage_table: true, so create the table first or enable "
                 "managed tables."
             )
+        actual_schema, actual_table = resolved
+        info = self._catalog_column_info(cur, actual_schema, actual_table, sync_options)
         columns = [str(name) for name, _type in info]
         types = {str(name): str(column_type).upper() for name, column_type in info}
-
-        schema, table = _table_parts(config.table)
-        self._execute(
-            cur,
-            """SELECT schema_name, table_name
-            FROM duckdb_tables()
-            WHERE lower(schema_name) = lower(?) AND lower(table_name) = lower(?)""",
-            sync_options,
-            [schema, table],
-        )
-        table_matches = cur.fetchall()
-        if len(table_matches) != 1:
-            raise ValueError(
-                f"DuckDB destination table {config.table!r} could not be resolved in the "
-                "DuckDB catalog."
-            )
-        actual_schema, actual_table = (str(value) for value in table_matches[0])
 
         key_columns: list[str] = []
         for key in config.upsert_key or []:
@@ -716,7 +685,7 @@ class DuckDBDestination:
 
         self._execute(
             cur,
-            f"SELECT * FROM {double_quote_ident(config.table)} LIMIT 0",
+            f"SELECT * FROM {self._quoted_relation(actual_schema, actual_table)} LIMIT 0",
             sync_options,
         )
         description = cur.description or []
@@ -1176,6 +1145,7 @@ class DuckDBDestination:
         self._upsert_key = None
         self._managed_table_checked = False
         self._managed_known_columns = {}
+        self._managed_known_types = {}
         self._managed_allowed_columns = None
         self._managed_dry_run_created = False
         path_lock = self._path_lock

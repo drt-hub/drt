@@ -67,12 +67,12 @@ pre-created, so DuckDB's declared column type is authoritative.
 
 | Python/source value | DuckDB target column | Read-back value used by the destination | Diff/plan status |
 |---|---|---|---|
-| `None` | Any nullable target type | `None` | Exact for otherwise-supported types |
+| `None` | Any declared target type, including unsupported types | `None` | Exact: no value can be altered |
 | `bool` | `BOOLEAN` | `bool` | Exact |
-| `int` | Signed/unsigned integer types, including `HUGEINT` | `int` | Exact when the value is in the declared range |
-| `int` or `Decimal` | scalar `DECIMAL(p,s)` / `NUMERIC(p,s)` | `Decimal` at the declared scale | Exact if the numeric value fits `p,s` after trailing zeroes are normalized; zeroes beyond `s` are accepted, but non-zero digits that need rounding are row errors; strings and other Python types are row errors |
-| `float` | `DOUBLE` | `float` | Exact, including `NaN`, `+inf`, and `-inf`; `NaN` compares equal to `NaN` for diff purposes |
-| `float` | `REAL` / `FLOAT` | Python `float` after DuckDB float32 conversion | Writes are supported and intentionally round to float32 because the operator chose a 32-bit target; exact diff/plan is unavailable when that round-trip changes the source value |
+| `int` | Signed/unsigned integer types, including `HUGEINT` / `UHUGEINT` | `int` | Exact only when the value is in the declared range; floats, bools and strings are rejected |
+| `int` or `Decimal` | scalar `DECIMAL(p,s)` / `NUMERIC(p,s)` | `Decimal` at the declared scale | Exact if the numeric value fits `p,s` after trailing zeroes are normalized; zeroes beyond `s` are accepted, but non-zero digits that need rounding are row errors; floats, strings and other Python types are row errors |
+| `float` or exactly representable `int` | `DOUBLE` | `float` | Exact, including `NaN`, `+inf`, and `-inf`; `NaN` compares equal to `NaN` for diff purposes |
+| `float` or exactly representable `int` | `REAL` / `FLOAT` | Python `float` | Exact only when the value is representable by DuckDB float32; non-exact floats and ints are rejected |
 | naive `datetime.datetime` | `TIMESTAMP` | naive `datetime.datetime` | Exact |
 | timezone-aware `datetime.datetime` | `TIMESTAMP`, `DATE`, or `TIME` | — | Row error: drt never drops the timezone into a target without timezone support |
 | timezone-aware `datetime.datetime` | `TIMESTAMPTZ` / `TIMESTAMP WITH TIME ZONE` | aware `datetime.datetime` in the connection session timezone | Compared as UTC instants, independent of session timezone; requires `pytz` for the DuckDB Python read-back adapter |
@@ -84,9 +84,10 @@ pre-created, so DuckDB's declared column type is authoritative.
 | `uuid.UUID` | `UUID` | `uuid.UUID` | Exact |
 | `bytes` | `BLOB` | `bytes` | Exact |
 | `str` | `VARCHAR` / `TEXT` / `CHAR` | `str` | Exact, including Unicode, NUL bytes, and long values; `VARCHAR` remains unavailable as an `upsert_key` because collation/key equality is not part of this contract |
+| `str` | `ENUM` | `str` | Exact only when the value is one of the labels declared by the target type; other strings are row errors |
 | `dict`, `list`, `bool`, `int`, `float`, `Decimal`, or an already-serialized `str` | `JSON` | JSON text (`str`) | Write-supported; Decimal values remain JSON numbers with exact decimal digits; unavailable for diff/plan because source Python shape and DuckDB JSON text are not the same exact representation |
-| `list` | DuckDB `LIST` / `ARRAY` containing only `VARCHAR`, integer, `BOOLEAN`, or `DOUBLE` children | Python `list` | Write-supported when the declared element type accepts the values; unavailable for diff/plan |
-| `dict` | DuckDB `STRUCT`, `MAP`, or `UNION` containing only `VARCHAR`, integer, `BOOLEAN`, or `DOUBLE` children | Python `dict` | Write-supported when the declared fields/key/value types accept the values; unavailable for diff/plan |
+| `list` | DuckDB `LIST` / `ARRAY` containing only `VARCHAR`, `ENUM`, integer, `BOOLEAN`, or `DOUBLE` children | Python `list` | Write-supported when the declared element type accepts the values; unavailable for diff/plan |
+| `dict` | DuckDB `STRUCT` or `MAP` containing only `VARCHAR`, `ENUM`, integer, `BOOLEAN`, or `DOUBLE` children | Python `dict` | Write-supported when the declared fields/key/value types accept the values; unavailable for diff/plan |
 
 The writer only custom-serializes `JSON`: Python JSON-shaped values are encoded
 as JSON text, and every Decimal at any nesting depth is rendered as a JSON
@@ -103,22 +104,23 @@ columns). A string such as `"12.34"` is a row-level error rather than an
 implicit cast; cast it in the model SQL before it reaches the destination.
 
 DECIMAL, NUMERIC, FLOAT, REAL, and temporal types are supported only as scalar
-columns. A nested LIST, ARRAY, STRUCT, MAP, or UNION whose declared type
-contains any of those types is rejected as a row error with
-`nested DECIMAL/temporal values are not supported yet`; drt does not walk the
-value to make a partial decision. Nested containers made only from strings,
-integers, booleans, and DOUBLE remain write-supported. This is a declared-type
-rule, so it applies even when a particular row happens to contain `NULL`.
+columns. A nested LIST, ARRAY, STRUCT, or MAP whose declared type
+contains any of those types—or another type not listed as a supported nested
+leaf—is rejected as a row error with `nested DECIMAL/temporal values are not
+supported yet`. For supported nested types, drt walks every leaf through the
+same compatibility check used by scalar columns. Nested containers made only
+from strings, integers, booleans, and DOUBLE remain write-supported. A top-level
+`NULL` is accepted for every declared type, including these unsupported nested
+types, because no value can be altered.
 Nested detection follows DuckDB's structured relation type metadata, so STRUCT
 field names such as `date`, `timestamp`, and `decimal` do not by themselves
 make an otherwise-supported nested type unsupported.
 
-`REAL` and `FLOAT` are 32-bit DuckDB types. Writes accept ordinary Python
-floats and DuckDB rounds them to float32; that precision loss is intentional
-when the target table was declared with a 32-bit type. `DOUBLE` remains the
-exact 64-bit floating-point target. Exact diff/plan deliberately stays stricter:
-if a REAL/FLOAT round-trip changes the source float, diff and plan report it as
-unavailable instead of pretending the values are equal.
+`REAL` and `FLOAT` are 32-bit DuckDB types. A Python float or int is accepted
+only when its float32 representation is exactly equal to the source value;
+otherwise drt rejects it before DuckDB can round it. `DOUBLE` accepts Python
+floats and ints only when the integer is exactly representable as a 64-bit
+float.
 
 Temporal writes are strict about both type and timezone fidelity. A
 timezone-aware `datetime` is accepted only by `TIMESTAMPTZ` / `TIMESTAMP WITH
@@ -145,7 +147,9 @@ supported yet`. A source value whose Python
 type would require DuckDB to coerce it—such as a string into `BOOLEAN`, an
 aware datetime into `TIMESTAMP`, a non-exact float into `REAL`, or a DECIMAL
 that needs rounding—is also unavailable. No plan/dry-run diff silently casts
-source values to make them match.
+source values to make them match. `NULL` is the exception: it is accepted for
+any declared type, including unsupported types, and all-`NULL` source columns
+may still be compared because no value can be altered.
 
 `upsert_key` read-back accepts exact integer, DECIMAL, BOOLEAN, DATE, TIME,
 UUID, BLOB, naive TIMESTAMP, and TIMESTAMPTZ columns. JSON and VARCHAR keys,
