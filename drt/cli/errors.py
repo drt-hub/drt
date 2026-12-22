@@ -189,7 +189,7 @@ def render_to_console(fe: FormattedError) -> None:
 
     lines: list[str] = [
         f"[bold]Stage:[/bold] {fe.stage.value}",
-        f"[bold red]{fe.error_type}:[/bold red] {escape(fe.message)}",
+        f"[bold red]{escape(fe.error_type)}:[/bold red] {escape(fe.message)}",
     ]
     if fe.suggestion:
         lines.extend(["", f"[bold yellow]Suggestion:[/bold yellow] {escape(fe.suggestion)}"])

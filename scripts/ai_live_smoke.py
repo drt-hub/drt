@@ -36,6 +36,12 @@ MAX_INPUT_TOKENS = 10_000
 MAX_OUTPUT_TOKENS = 128
 TRUNCATION_OUTPUT_TOKENS = 1
 TOTAL_PLANNED_ROWS = 16
+# 3 structured + 3 + 0 + 1 cache runs + truncation + refusal. The guard and
+# invalid-key checks stop before generating.
+MAX_GENERATIONS = 9
+MAX_TOTAL_OUTPUT_TOKENS = (MAX_GENERATIONS - 1) * MAX_OUTPUT_TOKENS + TRUNCATION_OUTPUT_TOKENS
+# Only the unit test overrides this, to point the SDK at a loopback fake.
+PROVIDER_ENVIRONMENT: dict[str, str] = {}
 
 _CLI_CODE = "from drt.cli.main import app; app()"
 _SAFE_ERROR_RE = re.compile(r"\s+")
@@ -94,6 +100,8 @@ def print_plan(*, model: str, stream: Any = None) -> None:
     print(f"  max_output_tokens per config: {MAX_OUTPUT_TOKENS}", file=output)
     print(f"  truncation check max_output_tokens: {TRUNCATION_OUTPUT_TOKENS}", file=output)
     print(f"  planned synthetic source rows across checks: {TOTAL_PLANNED_ROWS}", file=output)
+    print(f"  generation calls in total, at most: {MAX_GENERATIONS}", file=output)
+    print(f"  output tokens in total, at most: {MAX_TOTAL_OUTPUT_TOKENS}", file=output)
 
 
 def gate_start(*, yes_spend: bool, env: dict[str, str]) -> str:
@@ -282,9 +290,12 @@ def _run_drt(project: Path, *, key: str, key_override: str | None = None) -> Run
     environment["PYTHONPATH"] = os.pathsep.join(
         part for part in (str(repo_root), environment.get("PYTHONPATH", "")) if part
     )
-    # Only the documented key may reach the provider: an inherited auth token would
-    # defeat the invalid-key check.
-    environment.pop("ANTHROPIC_AUTH_TOKEN", None)
+    # The key must only go to the official endpoint: inherited SDK settings could
+    # redirect it, or replace the credential the invalid-key check relies on.
+    for name in [name for name in environment if name.startswith("ANTHROPIC_")]:
+        if name != "ANTHROPIC_API_KEY":
+            del environment[name]
+    environment.update(PROVIDER_ENVIRONMENT)
     environment["HOME"] = str(project / "home")
     environment["DRT_TELEMETRY"] = "0"
     if key_override is not None:
@@ -566,8 +577,12 @@ def _run_live(model: str, key: str) -> tuple[list[Check], dict[str, Any]]:
         observations.append(truncation_observation)
         truncation_rows, _, _ = _destination_counts(truncation)
         truncation_dlq = _dlq_depth(truncation)
+        truncation_text = _safe_text(truncation_observation.stdout + truncation_observation.stderr)
         truncation_passed = (
-            truncation_observation.returncode != 0 and truncation_rows == 0 and truncation_dlq == 1
+            truncation_observation.returncode != 0
+            and truncation_rows == 0
+            and truncation_dlq == 1
+            and "stop_reason=max_tokens" in truncation_text
         )
         checks.append(
             Check(
@@ -721,6 +736,8 @@ def main(argv: Sequence[str] | None = None) -> int:
 
     for check in checks:
         print(f"{check.status}: {check.name} — {check.evidence}")
+    unproven = sum(check.status == "INCONCLUSIVE" for check in checks)
+    print(f"{unproven} check(s) INCONCLUSIVE: not verified by this run.")
     print(f"Reports: {json_path} and {markdown_path}")
     return 1 if any(check.status == "FAIL" for check in checks) else 0
 

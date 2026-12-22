@@ -135,7 +135,13 @@ def test_whole_smoke_passes_against_a_loopback_provider(
     _FakeAnthropic.generations = 0
     server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeAnthropic)
     threading.Thread(target=server.serve_forever, daemon=True).start()
-    monkeypatch.setenv("ANTHROPIC_BASE_URL", f"http://127.0.0.1:{server.server_port}")
+    # An inherited endpoint must be ignored; only the explicit test hook applies.
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
+    monkeypatch.setattr(
+        ai_live_smoke,
+        "PROVIDER_ENVIRONMENT",
+        {"ANTHROPIC_BASE_URL": f"http://127.0.0.1:{server.server_port}"},
+    )
     monkeypatch.setenv("ANTHROPIC_API_KEY", _FakeAnthropic.key)
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     try:
@@ -149,5 +155,4 @@ def test_whole_smoke_passes_against_a_loopback_provider(
     assert exit_code == 0, statuses
     assert statuses.pop("429 rate-limit behavior") == "INCONCLUSIVE"
     assert set(statuses.values()) == {"PASS"}, statuses
-    # 3 structured + 3 first cache run + 0 second + 1 changed + truncation + refusal.
-    assert _FakeAnthropic.generations == 9
+    assert _FakeAnthropic.generations == ai_live_smoke.MAX_GENERATIONS
