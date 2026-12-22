@@ -243,7 +243,9 @@ are run-level fatal errors, not row-level DLQs. Under `on_error: fail`, the
 first refusal, invalid output, or delivery-unknown result stops the run before
 the next batch, finalization, or sync-state/watermark persistence. Under
 `on_error: skip`, the failed row goes to the DLQ and the watermark is capped at
-that row's position for the rest of the run.
+that row's position for the rest of the run. Prompts and credentials are not
+put in the DLQ, but the failed row itself, after `sync.mask`, is stored there
+for retry; mask sensitive columns accordingly.
 
 If graceful shutdown cancels AI rows, the run restores the durable watermark
 from before the run rather than inferring a safe value from row order. Confirmed

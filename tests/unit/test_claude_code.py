@@ -624,7 +624,7 @@ def test_claude_code_engine_bound_is_one_process(
     config = _config(binary)
     from drt.engine.sync import _execute_ai_batch
 
-    successes, failures = _execute_ai_batch(
+    successes, failures, cancelled = _execute_ai_batch(
         [{"name": "Ada"}, {"name": "Grace"}],
         config,
         ClaudeCodeAdapter(),
@@ -632,6 +632,7 @@ def test_claude_code_engine_bound_is_one_process(
     )
     assert len(successes) == 2
     assert failures == []
+    assert cancelled == []
     assert not overlap.exists()
 
 

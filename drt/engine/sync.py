@@ -877,6 +877,7 @@ def _generate_ai_with_policy(
     retry_config: Any,
     limiter: Any,
     stop_event: threading.Event | None = None,
+    shutdown_event: threading.Event | None = None,
 ) -> AiOutcome:
     """Run one non-idempotent generation with drt's commit-aware policy."""
     attempts = 0
@@ -885,13 +886,21 @@ def _generate_ai_with_policy(
     max_attempts = max(1, int(retry_config.max_attempts))
     while True:
         attempts += 1
-        if stop_event is not None and stop_event.is_set():
+        if (stop_event is not None and stop_event.is_set()) or (
+            shutdown_event is not None and shutdown_event.is_set()
+        ):
             return AiOutcome("delivery_unknown", error_category="cancelled")
         limiter.acquire()
-        if stop_event is not None and stop_event.is_set():
+        if (stop_event is not None and stop_event.is_set()) or (
+            shutdown_event is not None and shutdown_event.is_set()
+        ):
             return AiOutcome("delivery_unknown", error_category="cancelled")
         try:
-            outcome = adapter.generate(request)
+            generate_with_shutdown = getattr(adapter, "generate_with_shutdown", None)
+            if shutdown_event is not None and callable(generate_with_shutdown):
+                outcome = generate_with_shutdown(request, shutdown_event)
+            else:
+                outcome = adapter.generate(request)
         except RuntimeError as exc:
             # Provider errors carry request metadata and participate in the
             # retry policy. Setup failures (missing SDK/credentials/client)
@@ -925,12 +934,17 @@ def _generate_ai_with_policy(
         )
         if outcome.kind != "retryable" or attempts >= max_attempts:
             return outcome
-        if stop_event is not None and stop_event.is_set():
+        if (stop_event is not None and stop_event.is_set()) or (
+            shutdown_event is not None and shutdown_event.is_set()
+        ):
             return AiOutcome("delivery_unknown", error_category="cancelled")
         retry_after = outcome.retry_after_seconds
         delay = backoff if retry_after is None else max(backoff, retry_after)
         if delay > 0:
-            time.sleep(min(delay, max(0.0, float(retry_config.max_backoff))))
+            bounded_delay = min(delay, max(0.0, float(retry_config.max_backoff)))
+            if shutdown_event is not None and shutdown_event.wait(bounded_delay):
+                return AiOutcome("delivery_unknown", error_category="cancelled")
+            time.sleep(0 if shutdown_event is not None else bounded_delay)
         backoff = min(
             max(0.0, float(retry_config.max_backoff)),
             backoff * float(retry_config.backoff_multiplier),
@@ -1030,7 +1044,12 @@ def _execute_ai_batch(
             started_indices.add(index)
         try:
             outcome = _generate_ai_with_policy(
-                adapter, request, sync_options.retry, limiter, stop_event
+                adapter,
+                request,
+                sync_options.retry,
+                limiter,
+                stop_event,
+                shutdown_event,
             )
         except BaseException:
             stop_event.set()
@@ -1083,6 +1102,9 @@ def _execute_ai_batch(
         kind, payload = result_queue.get()
         if kind == "error":
             stop_event.set()
+            cancel = getattr(adapter, "cancel", None)
+            if callable(cancel):
+                cancel()
             # A provider call already in progress cannot be force-cancelled.
             # Give it a short opportunity to exit, but never let a fatal AI
             # error make the sync wait for the provider's full HTTP timeout.
@@ -1101,6 +1123,9 @@ def _execute_ai_batch(
             and payload[2].error_category != "cancelled"
         ):
             stop_event.set()
+            cancel = getattr(adapter, "cancel", None)
+            if callable(cancel):
+                cancel()
             # A provider call already in progress cannot be force-cancelled.
             # Give in-flight calls a short opportunity to exit, but never let
             # a row failure make the sync wait for the provider's full HTTP
@@ -1702,6 +1727,9 @@ def run_sync(
             run_span.set_status(build_status(ok=True))
             return result
     finally:
+        cancel_ai = getattr(run_ai_client, "cancel", None)
+        if callable(cancel_ai):
+            cancel_ai()
         duration_s = round(time.perf_counter() - t0, 3)
         # A forced swap can commit successfully and then fail while dropping
         # the old table. Preserve the already-observed override even though no

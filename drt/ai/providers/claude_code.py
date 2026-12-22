@@ -21,6 +21,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -495,6 +496,52 @@ class ClaudeCodeAdapter(AiClient):
         default_factory=dict, init=False, repr=False
     )
     _version_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _process_lock: threading.Lock = field(default_factory=threading.Lock, init=False, repr=False)
+    _cancel_epoch: int = field(default=0, init=False, repr=False)
+    _running_processes: dict[int, subprocess.Popen[bytes]] = field(
+        default_factory=dict, init=False, repr=False
+    )
+
+    def cancel(self) -> None:
+        """Cancel this adapter's active and queued calls.
+
+        The epoch makes cancellation apply only to calls that were already
+        admitted or waiting when it was requested.  A later run using the
+        same adapter starts with a fresh epoch.
+        """
+        with self._process_lock:
+            self._cancel_epoch += 1
+            processes = list(self._running_processes.values())
+        for process in processes:
+            _kill_process_group(process)
+
+    def _cancelled(self, epoch: int, shutdown_event: threading.Event | None) -> bool:
+        with self._process_lock:
+            cancelled = self._cancel_epoch != epoch
+        return cancelled or (shutdown_event is not None and shutdown_event.is_set())
+
+    @contextmanager
+    def _process_slot(self, shutdown_event: threading.Event | None) -> Any:
+        with self._process_lock:
+            epoch = self._cancel_epoch
+        while not _CLAUDE_CODE_PROCESS_LIMIT.acquire(timeout=0.05):
+            if self._cancelled(epoch, shutdown_event):
+                yield None
+                return
+        if self._cancelled(epoch, shutdown_event):
+            _CLAUDE_CODE_PROCESS_LIMIT.release()
+            yield None
+            return
+        try:
+            yield epoch
+        finally:
+            _CLAUDE_CODE_PROCESS_LIMIT.release()
+
+    def _unregister_process(self, process: subprocess.Popen[bytes] | None) -> None:
+        if process is None:
+            return
+        with self._process_lock:
+            self._running_processes.pop(id(process), None)
 
     def render_request(self, config: AiConfig, prompt: str) -> AiRequest:
         system_prompt = context_preamble(config)
@@ -724,6 +771,15 @@ class ClaudeCodeAdapter(AiClient):
             )
 
     def generate(self, request: AiRequest) -> AiOutcome:
+        return self._generate(request, shutdown_event=None)
+
+    def generate_with_shutdown(
+        self, request: AiRequest, shutdown_event: threading.Event
+    ) -> AiOutcome:
+        """Generate while allowing a queued process-slot wait to shut down."""
+        return self._generate(request, shutdown_event=shutdown_event)
+
+    def _generate(self, request: AiRequest, *, shutdown_event: threading.Event | None) -> AiOutcome:
         prompt_bytes = _claude_code_prompt(request.system_prompt, request.prompt).encode("utf-8")
         if len(prompt_bytes) > MAX_STDIN_BYTES:
             return AiOutcome("invalid_output", error_category="input_too_large")
@@ -742,7 +798,9 @@ class ClaudeCodeAdapter(AiClient):
         process: subprocess.Popen[bytes] | None = None
         child_output: _BoundedChildOutput | None = None
         try:
-            with _CLAUDE_CODE_PROCESS_LIMIT:
+            with self._process_slot(shutdown_event) as launch_epoch:
+                if launch_epoch is None:
+                    return AiOutcome("delivery_unknown", error_category="cancelled")
                 with tempfile.TemporaryDirectory(prefix="drt-claude-code-") as workdir:
                     try:
                         child_env = _child_environment(
@@ -802,15 +860,21 @@ class ClaudeCodeAdapter(AiClient):
                         # captured at the final launch boundary.  The earlier
                         # preflight probe is only for cache lookup/guards.
                         argv[0] = launch_path
-                        process = subprocess.Popen(
-                            argv,
-                            stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE,
-                            stderr=subprocess.PIPE,
-                            cwd=Path(workdir),
-                            env=child_env,
-                            start_new_session=True,
-                        )
+                        with self._process_lock:
+                            if self._cancel_epoch != launch_epoch or (
+                                shutdown_event is not None and shutdown_event.is_set()
+                            ):
+                                return AiOutcome("delivery_unknown", error_category="cancelled")
+                            process = subprocess.Popen(
+                                argv,
+                                stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE,
+                                cwd=Path(workdir),
+                                env=child_env,
+                                start_new_session=True,
+                            )
+                            self._running_processes[id(process)] = process
                         if (
                             pre_spawn_identity is None
                             or fingerprint_identity is None
@@ -836,6 +900,13 @@ class ClaudeCodeAdapter(AiClient):
                         _kill_process_group(process)
                         verify_after_exit()
                         return served(AiOutcome("delivery_unknown", error_category="io_failure"))
+                    with self._process_lock:
+                        cancelled = self._cancel_epoch != launch_epoch
+                    if cancelled:
+                        verify_after_exit()
+                        return served(
+                            AiOutcome("delivery_unknown", error_category="delivery_unknown")
+                        )
                     verify_after_exit()
         except OSError as exc:
             if process is not None:
@@ -845,6 +916,8 @@ class ClaudeCodeAdapter(AiClient):
             else:
                 # Temporary-directory setup failed before a child existed.
                 return AiOutcome("retryable", error_category="launch_failure")
+        finally:
+            self._unregister_process(process)
 
         assert child_output is not None
         if child_output.stdout_exceeded:
