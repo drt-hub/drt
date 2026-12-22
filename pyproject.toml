@@ -123,7 +123,7 @@ dev = [
     "pytest-xdist>=3.5",
     "sqlglot>=30.30.0,<31",
     "mypy>=1.10,<3",
-    "ruff==0.17.6",
+    "ruff==0.17.7",
     "types-pyyaml",
     "types-PyMySQL",
     "testcontainers[mssql,postgres]>=4.0",
