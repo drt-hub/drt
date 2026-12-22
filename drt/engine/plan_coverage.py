@@ -94,7 +94,8 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
         "available",
         "Managed-table CREATE/ALTER statements are previewed for append/upsert-family syncs; "
         "ClickHouse supports on_schema_change: fail, ignore, and append_new_columns; managed "
-        "mirror and replace configurations are rejected.",
+        "mirror and replace configurations are rejected. Keyed dry-run reads are not supported; "
+        "the diff falls back to a full-table scan.",
     ),
     "bigquery": PlanCoverage(
         "partial",
