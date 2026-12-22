@@ -140,6 +140,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`drt run` error panels no longer drop bracketed text**: install hints such as `pip install 'drt-core[ai]'` were shown as `pip install 'drt-core'`, because exception text was rendered as Rich markup.
+- **A rejected Anthropic API key now says so**: the token-count preflight reports HTTP 401/403 and points at the configured key, instead of only "token counting failed".
+
 - **Databricks metadata probes retry transient service errors** ([#1479](https://github.com/drt-hub/drt/issues/1479)): read-only `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW TBLPROPERTIES`, `DESCRIBE HISTORY`, and `information_schema` probes now use a small bounded retry with deadlock-message classification. Databricks 401/403 responses remain non-retryable, and DDL/DML statements are never replayed.
 
 - **MCP manifest paths stay inside the project** ([#1386](https://github.com/drt-hub/drt/issues/1386)): `drt_validate` and `drt_get_manifest` now reject absolute paths, parent-directory escapes, and file or directory symlinks that resolve outside the MCP server's canonical `project_dir`. The same boundary is applied to the manifest option on the other MCP plan/run paths; rejected inputs return structured, content-free errors. CLI `--manifest-path` behavior is unchanged.

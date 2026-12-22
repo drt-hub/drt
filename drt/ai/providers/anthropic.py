@@ -219,10 +219,16 @@ class AnthropicAdapter(AiClient):
             raise
         except Exception as exc:  # noqa: BLE001 - provider text is secret-bearing
             request_sent = not _pre_send_connection_failure(exc)
+            status_code = getattr(exc, "status_code", None)
+            hint = (
+                f" HTTP {status_code}: check the configured API key and its permissions."
+                if status_code in (401, 403)
+                else ""
+            )
             raise AiProviderError(
-                "Anthropic input token counting failed; refusing to spend model tokens.",
+                "Anthropic input token counting failed; refusing to spend model tokens." + hint,
                 request_sent=request_sent,
-                status_code=getattr(exc, "status_code", None),
+                status_code=status_code,
                 retry_after_seconds=_retry_after_seconds(exc),
             ) from None
         count = getattr(response, "input_tokens", None)
