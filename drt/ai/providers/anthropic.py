@@ -20,8 +20,9 @@ from __future__ import annotations
 import json
 import os
 import re
-from collections.abc import Iterator
-from dataclasses import dataclass, field
+import tempfile
+from collections.abc import Iterator, Mapping
+from dataclasses import dataclass
 from typing import Any
 
 import httpx
@@ -50,6 +51,7 @@ _ANTHROPIC_API_VERSION = "2026-10-21"
 _ANTHROPIC_BASE_URL = "https://api.anthropic.com"
 _MAX_BATCH_REQUESTS = 100_000
 _MAX_BATCH_BODY_BYTES = 256 * 1024 * 1024
+_MAX_BATCH_RESULT_LINE_BYTES = 8 * 1024 * 1024
 _CUSTOM_ID_RE = re.compile(r"[A-Za-z0-9_-]{1,64}\Z")
 
 
@@ -118,6 +120,49 @@ def _retry_after_seconds(error: BaseException) -> float | None:
     if value is None and headers is not None:
         value = headers.get("Retry-After")
     return parse_retry_after(value if isinstance(value, str) else None)
+
+
+def _schemas_from_manifest(manifest: Mapping[str, Mapping[str, Any]]) -> dict[str, dict[str, Any]]:
+    if not isinstance(manifest, Mapping) or not manifest:
+        raise ValueError("Anthropic batch results require a non-empty custom-id manifest.")
+    schemas: dict[str, dict[str, Any]] = {}
+    for custom_id, value in manifest.items():
+        if not isinstance(custom_id, str) or _CUSTOM_ID_RE.fullmatch(custom_id) is None:
+            raise ValueError("Anthropic batch manifest contains an invalid custom_id.")
+        if not isinstance(value, Mapping):
+            raise ValueError("Anthropic batch manifest entry must contain an output schema.")
+        schema_value = value.get("output_schema", value)
+        if not isinstance(schema_value, dict):
+            raise ValueError("Anthropic batch manifest entry must contain an output schema.")
+        schemas[custom_id] = schema_value
+    return schemas
+
+
+def _iter_bounded_lines(response: httpx.Response, *, limit: int) -> Iterator[str]:
+    pending = bytearray()
+    for chunk in response.iter_bytes():
+        start = 0
+        while start < len(chunk):
+            newline = chunk.find(b"\n", start)
+            if newline == -1:
+                pending.extend(chunk[start:])
+                if len(pending) > limit:
+                    raise ValueError("Anthropic batch result line exceeds the byte bound.")
+                break
+            pending.extend(chunk[start:newline])
+            if len(pending) > limit:
+                raise ValueError("Anthropic batch result line exceeds the byte bound.")
+            try:
+                yield bytes(pending).rstrip(b"\r").decode("utf-8")
+            except UnicodeDecodeError:
+                raise ValueError("Anthropic batch results contain invalid UTF-8.") from None
+            pending.clear()
+            start = newline + 1
+    if pending:
+        try:
+            yield bytes(pending).rstrip(b"\r").decode("utf-8")
+        except UnicodeDecodeError:
+            raise ValueError("Anthropic batch results contain invalid UTF-8.") from None
 
 
 def _build_sdk_client(sdk: Any, key: str, api_key_env: str) -> Any:
@@ -223,10 +268,6 @@ class AnthropicAdapter(AiClient):
     api_key_env: str = "ANTHROPIC_API_KEY"
     max_requests: int = 1000
     max_body_bytes: int = _MAX_BATCH_BODY_BYTES
-    _batch_schemas: dict[str, dict[str, dict[str, Any]]] = field(
-        default_factory=dict, init=False, repr=False
-    )
-    _batch_key_envs: dict[str, str] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not 0 < self.max_requests <= _MAX_BATCH_REQUESTS:
@@ -443,7 +484,7 @@ class AnthropicAdapter(AiClient):
     ) -> AiProviderError:
         status = response.status_code
         retry_after = parse_retry_after(response.headers.get("retry-after"))
-        if creation and (status == 429 or status >= 500):
+        if creation and (status in {408, 429} or status >= 500):
             category = "delivery_unknown"
         elif not creation and (status == 429 or status >= 500):
             category = "retryable"
@@ -528,7 +569,6 @@ class AnthropicAdapter(AiClient):
             raise ValueError("Anthropic batch request count exceeds the configured bound.")
         custom_ids: set[str] = set()
         payload_requests: list[dict[str, Any]] = []
-        schemas: dict[str, dict[str, Any]] = {}
         api_key_env = requests[0][1].api_key_env
         for custom_id, request in requests:
             if not isinstance(custom_id, str) or _CUSTOM_ID_RE.fullmatch(custom_id) is None:
@@ -538,7 +578,6 @@ class AnthropicAdapter(AiClient):
             if request.api_key_env != api_key_env:
                 raise ValueError("Anthropic batch requests must use one API-key environment.")
             custom_ids.add(custom_id)
-            schemas[custom_id] = dict(request.output_schema)
             payload_requests.append({"custom_id": custom_id, "params": self._batch_params(request)})
 
         body = json.dumps(
@@ -567,14 +606,11 @@ class AnthropicAdapter(AiClient):
                 request_sent=True,
                 error_code="delivery_unknown",
             )
-        self._batch_schemas[batch_id] = schemas
-        self._batch_key_envs[batch_id] = api_key_env
         return AiBatchHandle(batch_id)
 
     def _batch_key_for_id(self, batch_id: str) -> str:
-        return self._batch_key(
-            AiRequest("", "", {}, api_key_env=self._batch_key_envs.get(batch_id, self.api_key_env))
-        )
+        del batch_id
+        return self._batch_key(AiRequest("", "", {}, api_key_env=self.api_key_env))
 
     def _batch_id_url(self, batch_id: str, suffix: str = "") -> str:
         if not isinstance(batch_id, str) or not batch_id or "/" in batch_id or "\\" in batch_id:
@@ -601,90 +637,164 @@ class AnthropicAdapter(AiClient):
             )
         return AiBatchStatus(batch_id, status)
 
-    def stream_batch_results(self, batch_id: str) -> Iterator[AiBatchResult]:
-        schemas = self._batch_schemas.get(batch_id)
-        if schemas is None:
-            raise ValueError("Anthropic batch results cannot be read without its local manifest.")
+    def stream_batch_results(
+        self, batch_id: str, manifest: Mapping[str, Mapping[str, Any]]
+    ) -> Iterator[AiBatchResult]:
+        """Fetch, validate, and then replay a batch's JSONL results.
+
+        The caller supplies the durable manifest because a result fetch may
+        happen in a fresh process.  Results are spooled as they are validated;
+        none are yielded until the provider stream is complete and every
+        manifest ID has appeared.
+        """
+        schemas = _schemas_from_manifest(manifest)
         key = self._batch_key_for_id(batch_id)
-        results: list[AiBatchResult] = []
         seen: set[str] = set()
+        result_file = tempfile.NamedTemporaryFile(
+            mode="w+b", prefix=".drt-anthropic-results-", delete=False
+        )
+        result_path = result_file.name
+        os.chmod(result_path, 0o600)
         try:
-            with httpx.Client(
-                transport=self.transport, timeout=self.timeout, follow_redirects=False
-            ) as http:
-                with http.stream(
-                    "GET",
-                    self._batch_id_url(batch_id, "/results"),
-                    headers=self._batch_headers(key),
-                ) as response:
-                    if not response.is_success:
-                        raise self._batch_http_error(
-                            response, operation="results retrieval", creation=False
-                        )
-                    for line in response.iter_lines():
-                        if not line:
-                            continue
-                        if len(line.encode("utf-8")) > self.max_body_bytes:
-                            raise ValueError("Anthropic batch result line exceeds the byte bound.")
-                        try:
-                            payload = json.loads(line)
-                        except (TypeError, ValueError, json.JSONDecodeError):
-                            raise ValueError(
-                                "Anthropic batch results contain invalid JSONL."
-                            ) from None
-                        if not isinstance(payload, dict):
-                            raise ValueError("Anthropic batch result entry is invalid.")
-                        custom_id = payload.get("custom_id")
-                        if not isinstance(custom_id, str):
-                            raise ValueError("Anthropic batch result is missing custom_id.")
-                        if custom_id in seen:
-                            raise ValueError(
-                                "Anthropic batch results contain duplicate custom_id values."
+            try:
+                with httpx.Client(
+                    transport=self.transport, timeout=self.timeout, follow_redirects=False
+                ) as http:
+                    with http.stream(
+                        "GET",
+                        self._batch_id_url(batch_id, "/results"),
+                        headers=self._batch_headers(key),
+                    ) as response:
+                        if not response.is_success:
+                            raise self._batch_http_error(
+                                response, operation="results retrieval", creation=False
                             )
-                        if custom_id not in schemas:
-                            raise ValueError(
-                                "Anthropic batch results contain an unknown custom_id."
+                        for line in _iter_bounded_lines(
+                            response, limit=min(self.max_body_bytes, _MAX_BATCH_RESULT_LINE_BYTES)
+                        ):
+                            if not line:
+                                continue
+                            try:
+                                payload = json.loads(line)
+                            except (TypeError, ValueError, json.JSONDecodeError):
+                                raise ValueError(
+                                    "Anthropic batch results contain invalid JSONL."
+                                ) from None
+                            if not isinstance(payload, dict):
+                                raise ValueError("Anthropic batch result entry is invalid.")
+                            custom_id = payload.get("custom_id")
+                            if not isinstance(custom_id, str):
+                                raise ValueError("Anthropic batch result is missing custom_id.")
+                            if custom_id in seen:
+                                raise ValueError(
+                                    "Anthropic batch results contain duplicate custom_id values."
+                                )
+                            if custom_id not in schemas:
+                                raise ValueError(
+                                    "Anthropic batch results contain an unknown custom_id."
+                                )
+                            result = payload.get("result")
+                            if not isinstance(result, dict) or not isinstance(
+                                result.get("type"), str
+                            ):
+                                raise ValueError("Anthropic batch result has no safe result type.")
+                            result_type = result["type"]
+                            if result_type == "succeeded":
+                                outcome = _outcome_from_message(
+                                    result.get("message"), schemas[custom_id]
+                                )
+                            elif result_type in {"errored", "expired", "canceled"}:
+                                outcome = AiOutcome(
+                                    "delivery_unknown",
+                                    error_category=f"batch_{result_type}",
+                                )
+                            else:
+                                outcome = AiOutcome(
+                                    "delivery_unknown", error_category="batch_unknown_result"
+                                )
+                            seen.add(custom_id)
+                            result_file.write(
+                                (
+                                    json.dumps(
+                                        {
+                                            "custom_id": custom_id,
+                                            "outcome": {
+                                                "kind": outcome.kind,
+                                                "output": outcome.output,
+                                                "usage": (
+                                                    {
+                                                        "input_tokens": outcome.usage.input_tokens,
+                                                        "output_tokens": (
+                                                            outcome.usage.output_tokens
+                                                        ),
+                                                    }
+                                                    if outcome.usage is not None
+                                                    else None
+                                                ),
+                                                "stop_reason": outcome.stop_reason,
+                                                "error_category": outcome.error_category,
+                                                "retry_after_seconds": outcome.retry_after_seconds,
+                                                "attempts": outcome.attempts,
+                                            },
+                                        },
+                                        ensure_ascii=False,
+                                        separators=(",", ":"),
+                                    )
+                                    + "\n"
+                                ).encode("utf-8")
                             )
-                        result = payload.get("result")
-                        if not isinstance(result, dict) or not isinstance(result.get("type"), str):
-                            raise ValueError("Anthropic batch result has no safe result type.")
-                        result_type = result["type"]
-                        if result_type == "succeeded":
-                            outcome = _outcome_from_message(
-                                result.get("message"), schemas[custom_id]
-                            )
-                        elif result_type in {"errored", "expired", "canceled"}:
-                            outcome = AiOutcome(
-                                "delivery_unknown",
-                                error_category=f"batch_{result_type}",
-                            )
-                        else:
-                            outcome = AiOutcome(
-                                "delivery_unknown", error_category="batch_unknown_result"
-                            )
-                        seen.add(custom_id)
-                        results.append(AiBatchResult(custom_id, outcome))
-        except AiProviderError:
-            raise
-        except httpx.HTTPError:
-            raise AiProviderError(
-                "Anthropic batch results transport failure; outcome category is retryable.",
-                request_sent=True,
-                error_code="retryable",
-            ) from None
-        for custom_id in schemas:
-            if custom_id not in seen:
-                raise ValueError(
-                    "Anthropic batch results are missing one or more custom_id values."
+                        result_file.flush()
+            except AiProviderError:
+                raise
+            except httpx.HTTPError:
+                raise AiProviderError(
+                    "Anthropic batch results transport failure; outcome category is retryable.",
+                    request_sent=True,
+                    error_code="retryable",
+                ) from None
+            for custom_id in schemas:
+                if custom_id not in seen:
+                    raise ValueError(
+                        "Anthropic batch results are missing one or more custom_id values."
+                    )
+            result_file.seek(0)
+            for spooled_line in result_file:
+                payload = json.loads(spooled_line)
+                outcome_value = payload["outcome"]
+                usage_value = outcome_value.get("usage")
+                usage = (
+                    AiUsage(
+                        input_tokens=usage_value["input_tokens"],
+                        output_tokens=usage_value["output_tokens"],
+                    )
+                    if usage_value is not None
+                    else None
                 )
-        yield from results
+                yield AiBatchResult(
+                    payload["custom_id"],
+                    AiOutcome(
+                        kind=outcome_value["kind"],
+                        output=outcome_value.get("output"),
+                        usage=usage,
+                        stop_reason=outcome_value.get("stop_reason"),
+                        error_category=outcome_value.get("error_category"),
+                        retry_after_seconds=outcome_value.get("retry_after_seconds"),
+                        attempts=outcome_value.get("attempts", 1),
+                    ),
+                )
+        finally:
+            result_file.close()
+            try:
+                os.unlink(result_path)
+            except FileNotFoundError:
+                pass
 
     def cancel_batch(self, batch_id: str) -> AiBatchStatus:
         """Request cancellation once; cancellation is not a create retry."""
         key = self._batch_key_for_id(batch_id)
         response = self._batch_call(
-            "DELETE",
-            self._batch_id_url(batch_id),
+            "POST",
+            self._batch_id_url(batch_id, "/cancel"),
             key=key,
             operation="cancellation",
         )

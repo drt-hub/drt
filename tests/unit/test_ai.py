@@ -10,7 +10,7 @@ import sys
 import threading
 import time
 import tracemalloc
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -185,8 +185,10 @@ class _BatchCapableFakeAiClient(FakeAiClient):
     def retrieve_batch_status(self, batch_id: str) -> AiBatchStatus:
         return AiBatchStatus(batch_id, "ended")
 
-    def stream_batch_results(self, batch_id: str) -> Iterator[AiBatchResult]:
-        del batch_id
+    def stream_batch_results(
+        self, batch_id: str, manifest: Mapping[str, Mapping[str, Any]]
+    ) -> Iterator[AiBatchResult]:
+        del batch_id, manifest
         return iter(())
 
 

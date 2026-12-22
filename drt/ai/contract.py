@@ -8,7 +8,7 @@ without installing the optional ``ai`` extra.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Any, Literal, NoReturn, Protocol, runtime_checkable
 
@@ -134,7 +134,9 @@ class BatchCapableAiClient(AiClient, Protocol):
 
     def retrieve_batch_status(self, batch_id: str) -> AiBatchStatus: ...
 
-    def stream_batch_results(self, batch_id: str) -> Iterator[AiBatchResult]: ...
+    def stream_batch_results(
+        self, batch_id: str, manifest: Mapping[str, Mapping[str, Any]]
+    ) -> Iterator[AiBatchResult]: ...
 
 
 @dataclass
