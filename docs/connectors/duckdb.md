@@ -60,6 +60,10 @@ write to it. `destination.table` is either `table` or `schema.table`; three-part
 catalog support. DuckDB destination planning is available for the supported
 insert/merge write shapes when the sync has an `upsert_key`.
 
+A preview checks each value against its column type. It does not predict rows that the
+load rejects for a duplicate `upsert_key` within a batch or a NULL in a `NOT NULL`
+column; the load reports those as failed.
+
 ### Managed tables and permissions
 
 DuckDB's local-file destination has no server-side roles, grants, or privilege
