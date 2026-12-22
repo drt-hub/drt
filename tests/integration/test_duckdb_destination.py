@@ -3721,3 +3721,75 @@ def test_managed_dry_run_checks_values_in_later_batches_that_add_columns(
         conn.close()
     assert previewed == delivered == [1, 3, 5]
     assert preview_ddl == options._executed_ddl
+
+
+def _managed_users_config(path: Path) -> DuckDBDestinationConfig:
+    return DuckDBDestinationConfig(
+        type="duckdb",
+        database=str(path),
+        table="users",
+        manage_table=True,
+        on_schema_change="append_new_columns",
+    )
+
+
+def test_managed_new_column_type_ignores_rows_that_cannot_load(tmp_path: Path) -> None:
+    """The rejected row's value must not choose, or block, the new column's type."""
+    path = tmp_path / "loadable-types.duckdb"
+    _seed(path, "CREATE TABLE users (amount BIGINT)")
+    config = _managed_users_config(path)
+    batch = [{"amount": "bad", "extra": 1}, {"amount": 2, "extra": "ok"}]
+
+    options = _options("skip")
+    destination = DuckDBDestination()
+    preview = destination.prepare_table(batch, config, options, dry_run=True)
+    destination.reset_write_state(config, options)
+
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(batch, config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert preview.ddl == result.ddl == ['ALTER TABLE "users" ADD COLUMN "extra" VARCHAR']
+    assert preview.records == [batch[1]]
+    assert (result.success, result.failed) == (1, 1)
+    assert [error.batch_index for error in result.row_errors] == [0]
+
+
+@pytest.mark.parametrize("dry_run", [True, False])
+def test_managed_insert_requires_not_null_columns_before_ddl(tmp_path: Path, dry_run: bool) -> None:
+    path = tmp_path / "required.duckdb"
+    _seed(path, "CREATE TABLE users (id BIGINT, name VARCHAR NOT NULL, n INT NOT NULL DEFAULT 1)")
+    config = _managed_users_config(path)
+    options = _options()
+    destination = DuckDBDestination()
+    try:
+        with pytest.raises(ValueError, match=r"required column\(s\) \['name'\] missing"):
+            destination.prepare_table([{"id": 1, "extra": "x"}], config, options, dry_run=dry_run)
+    finally:
+        destination.reset_write_state(config, options)
+    assert options._executed_ddl == []
+
+
+def test_managed_declared_number_keeps_decimal_values_exact(tmp_path: Path) -> None:
+    path = tmp_path / "declared-number.duckdb"
+    duckdb.connect(str(path)).close()
+    config = _managed_users_config(path)
+    options = _options()
+    options._source_column_types = {"price": "number", "ratio": "number"}
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([{"price": Decimal("10.10"), "ratio": 0.5}], config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert result.success == 1
+    assert result.ddl == [
+        'CREATE TABLE IF NOT EXISTS "users" ("price" DECIMAL(4, 2), "ratio" DOUBLE)'
+    ]
+    conn = duckdb.connect(str(path), read_only=True)
+    try:
+        assert conn.execute("SELECT price FROM users").fetchone() == (Decimal("10.10"),)
+    finally:
+        conn.close()

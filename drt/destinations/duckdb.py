@@ -360,6 +360,9 @@ class DuckDBDestination:
             # drt does not know can only be another database's metadata, which must
             # not block a load that inference can handle.
             mapped_type = managed_duckdb_type(source_type) if source_type is not None else None
+            if mapped_type == "DOUBLE" and any(isinstance(value, Decimal) for value in values):
+                # A portable ``number`` may arrive as Decimal, which DOUBLE would round.
+                mapped_type = None
             data_type = mapped_type or infer_managed_duckdb_type(values, column)
             reason = next(
                 (
@@ -653,6 +656,19 @@ class DuckDBDestination:
                     # validator runs again from load() when no managed prep is
                     # involved, so merge writes retain one source of truth.
                     self._validate_merge_target(cur, config, sync_options, records=records)
+                elif info:
+                    resolved = self._resolve_catalog_table(cur, config, sync_options)
+                    if resolved is not None:
+                        required = self._catalog_required_columns(cur, *resolved, sync_options)
+                        self._managed_validate_required_columns(
+                            records,
+                            [
+                                column
+                                for column, is_nullable, default in required
+                                if not is_nullable and default is None
+                            ],
+                            config.table,
+                        )
             finally:
                 cur.close()
                 if dry_run:
@@ -722,7 +738,10 @@ class DuckDBDestination:
                 f"{config.table!r}; only columns already shared with the table will be loaded."
             )
         elif unseen:
-            inferred = self._managed_type_map(records, unseen, sync_options._source_column_types)
+            # Choose types from the rows that can load, in a preview and a real run
+            # alike. The load itself still reports each row it rejects.
+            loadable = self._managed_preview_values(records, info, "skip") or records
+            inferred = self._managed_type_map(loadable, unseen, sync_options._source_column_types)
             ddl = [
                 self._managed_add_column_sql(config, column, inferred[column]) for column in unseen
             ]
