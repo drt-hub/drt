@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import os
 import re
+import subprocess
+import sys
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -141,10 +144,161 @@ def test_sqlserver_managed_create_preview_uses_conservative_types_and_brackets()
     assert "[user]]id] BIGINT NOT NULL" in preparation.ddl[0]
     assert "[payload] NVARCHAR(MAX) NULL" in preparation.ddl[0]
     assert "[active] BIT NULL" in preparation.ddl[0]
-    cur.execute.assert_called_once_with(
-        SQLServerDestination._managed_describe_query(), ("dbo", "hostile]managed")
-    )
+    assert [call.args[0] for call in cur.execute.call_args_list] == [
+        SQLServerDestination._managed_database_collation_query(),
+        SQLServerDestination._generated_always_type_support_query(),
+        SQLServerDestination._managed_describe_query(),
+    ]
     conn.commit.assert_not_called()
+
+
+def test_sqlserver_managed_follow_up_ddl_keeps_source_order_across_hash_seeds() -> None:
+    script = r"""
+from unittest.mock import patch
+from drt.config.models import SQLServerDestinationConfig, SyncOptions
+from drt.destinations.sqlserver import SQLServerDestination
+
+class Cursor:
+    def execute(self, statement, params=None):
+        pass
+    def fetchone(self):
+        return (1,)
+    def fetchall(self):
+        return []
+    def close(self):
+        pass
+
+class Connection:
+    def __init__(self):
+        self._cursor = Cursor()
+    def cursor(self):
+        return self._cursor
+    def commit(self):
+        pass
+    def rollback(self):
+        pass
+    def close(self):
+        pass
+
+config = SQLServerDestinationConfig(
+    type="sqlserver", host="localhost", database="app", user="drt",
+    password="secret", table="dbo.users", manage_table=True,
+    on_schema_change="append_new_columns",
+)
+destination = SQLServerDestination()
+first = SyncOptions()
+first._source_column_types = {"id": "integer"}
+second = SyncOptions()
+second._source_column_types = {"id": "integer", "zeta": "string", "alpha": "string"}
+with patch.object(SQLServerDestination, "_connect", return_value=Connection()):
+    destination.prepare_table([{"id": 1}], config, first, dry_run=True)
+    result = destination.prepare_table(
+        [{"id": 1, "zeta": "z", "alpha": "a"}], config, second, dry_run=True
+    )
+print("\n".join(result.ddl))
+"""
+    outputs: list[str] = []
+    for seed in ("1", "7", "42", "101"):
+        environment = os.environ.copy()
+        environment["PYTHONHASHSEED"] = seed
+        completed = subprocess.run(
+            [sys.executable, "-c", script],
+            cwd=os.path.dirname(os.path.dirname(os.path.dirname(__file__))),
+            env=environment,
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        outputs.append(completed.stdout.strip())
+
+    assert outputs == [
+        "ALTER TABLE [dbo].[users] ADD [zeta] NVARCHAR(MAX) NULL\n"
+        "ALTER TABLE [dbo].[users] ADD [alpha] NVARCHAR(MAX) NULL",
+        "ALTER TABLE [dbo].[users] ADD [zeta] NVARCHAR(MAX) NULL\n"
+        "ALTER TABLE [dbo].[users] ADD [alpha] NVARCHAR(MAX) NULL",
+        "ALTER TABLE [dbo].[users] ADD [zeta] NVARCHAR(MAX) NULL\n"
+        "ALTER TABLE [dbo].[users] ADD [alpha] NVARCHAR(MAX) NULL",
+        "ALTER TABLE [dbo].[users] ADD [zeta] NVARCHAR(MAX) NULL\n"
+        "ALTER TABLE [dbo].[users] ADD [alpha] NVARCHAR(MAX) NULL",
+    ]
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_managed_rejects_case_sensitive_database_before_ddl(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchone.return_value = (0,)
+    cur.fetchall.return_value = []
+    mock_connect.return_value = conn
+
+    with pytest.raises(ValueError, match="case-insensitive.*case-sensitive"):
+        SQLServerDestination().prepare_table(
+            [{"id": 1}],
+            _config(manage_table=True),
+            _managed_options({"id": "integer"}),
+            dry_run=False,
+        )
+
+    assert [call.args[0] for call in cur.execute.call_args_list] == [
+        SQLServerDestination._managed_database_collation_query()
+    ]
+    conn.commit.assert_not_called()
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_managed_describe_reuses_legacy_generated_column_fallback(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.return_value = []
+
+    def execute(statement: str, params: Any = None) -> None:
+        if statement == SQLServerDestination._generated_always_type_support_query():
+            raise RuntimeError((207, b"Invalid column name 'generated_always_type'."))
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+
+    SQLServerDestination().prepare_table(
+        [{"id": 1}],
+        _config(manage_table=True),
+        _managed_options({"id": "integer"}),
+        dry_run=True,
+    )
+
+    assert [call.args[0] for call in cur.execute.call_args_list] == [
+        SQLServerDestination._managed_database_collation_query(),
+        SQLServerDestination._generated_always_type_support_query(),
+        SQLServerDestination._managed_describe_query(include_generated_always_type=False),
+    ]
+
+
+def test_sqlserver_managed_type_compatibility_allows_safe_standard_conversions() -> None:
+    compatible = SQLServerDestination._managed_types_compatible
+    assert compatible("string", "uniqueidentifier")
+    assert compatible("number", "money")
+    assert compatible("number", "smallmoney")
+    assert compatible("date", "datetime2")
+    assert not compatible("string", "int")
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_managed_generated_primary_key_width_is_checked(
+    mock_connect: MagicMock,
+) -> None:
+    destination = SQLServerDestination()
+    conn, cur = _connection()
+    cur.fetchall.return_value = []
+    mock_connect.return_value = conn
+    config = _config(manage_table=True, upsert_key=["name", "id"])
+    with pytest.raises(ValueError, match=r"908 bytes.*900-byte.*Pre-create"):
+        destination.prepare_table(
+            [{"name": "Ada", "id": 1}],
+            config,
+            _managed_options({"name": "string", "id": "integer"}),
+            dry_run=True,
+        )
 
 
 @patch.object(SQLServerDestination, "_connect")
@@ -176,6 +330,42 @@ def test_sqlserver_managed_append_executes_nullable_alter(mock_connect: MagicMoc
     assert preparation.ddl == ["ALTER TABLE [dbo].[users] ADD [note] NVARCHAR(MAX) NULL"]
     assert conn.commit.call_count == 1
     assert describe_calls == 2
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_managed_alters_commit_once_and_rollback_mid_sequence(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.return_value = [("id", "int", False, False, 0, 0, 0)]
+
+    def execute(statement: str, params: Any = None) -> None:
+        if "[bad]" in statement:
+            raise RuntimeError("simulated second ALTER failure")
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+
+    class FailingDestination(SQLServerDestination):
+        def _managed_build_add_column(
+            self, config: Any, column: str, source_type: str | None
+        ) -> str:
+            if column == "bad":
+                return "ALTER TABLE [dbo].[users] ADD [bad] invalid_type NULL"
+            return super()._managed_build_add_column(config, column, source_type)
+
+    options = _managed_options({"id": "integer", "first": "string", "bad": "string"})
+    with pytest.raises(RuntimeError, match="second ALTER failure"):
+        FailingDestination().prepare_table(
+            [{"id": 1, "first": "one", "bad": "two"}],
+            _config(manage_table=False, on_schema_change="append_new_columns"),
+            options,
+            dry_run=False,
+        )
+
+    assert conn.commit.call_count == 0
+    assert conn.rollback.call_count >= 1
+    assert options._executed_ddl == []
 
 
 @pytest.mark.parametrize("policy", ["fail", "ignore"])
@@ -289,6 +479,13 @@ def test_sqlserver_managed_dry_run_append_resolves_case_variant_source_type(
     )
 
     assert preparation.ddl == ["ALTER TABLE [dbo].[users] ADD [Amount] DECIMAL(38, 18) NULL"]
+    assert (
+        sum(
+            call.args[0] == SQLServerDestination._managed_database_collation_query()
+            for call in cur.execute.call_args_list
+        )
+        == 1
+    )
 
 
 @patch.object(SQLServerDestination, "_connect")

@@ -53,8 +53,10 @@ column.
 
 A MySQL string or fallback `upsert_key` uses `VARCHAR(255)` because MySQL cannot make an
 unrestricted `TEXT` column a primary key. SQL Server string, JSON, and fallback keys use
-`NVARCHAR(450)` because SQL Server cannot index `NVARCHAR(MAX)`. SQL Server matches identifiers
-case-insensitively and verifies an existing merge table's exact, unfiltered PRIMARY KEY or UNIQUE
+`NVARCHAR(450)` because SQL Server cannot index `NVARCHAR(MAX)`. SQL Server managed tables require
+a case-insensitive target database collation; drt probes `N'a' = N'A' COLLATE DATABASE_DEFAULT`
+once per run and rejects a case-sensitive database before any managed DDL. Within that supported
+boundary, SQL Server matches identifiers case-insensitively and verifies an existing merge table's exact, unfiltered PRIMARY KEY or UNIQUE
 index. A newly created table gets a primary key from
 `upsert_key`, so PostgreSQL `ON CONFLICT` and MySQL `ON DUPLICATE KEY` remain usable. For an
 existing MySQL table, drt verifies before writing that one PRIMARY or UNIQUE index covers exactly
@@ -65,7 +67,15 @@ Type compatibility is deliberately a coarse family check. It compares text, inte
 boolean, timestamp, date, JSON, binary, and array families; it does **not** compare integer width,
 character length, decimal precision/scale, or timestamp timezone semantics. Pre-provision narrower
 types carefully: the database remains responsible for rejecting overflow, rounding, truncation, or
-timezone-loss cases that pass the family check.
+timezone-loss cases that pass the family check. SQL Server additionally allows standard conversion
+targets such as `uniqueidentifier`, `money`, and `smallmoney` when the source family is convertible;
+the write remains authoritative and only known unsafe pairs are rejected during reconciliation.
+
+When SQL Server generates a primary key from `upsert_key`, drt sums the declared key widths before
+emitting `CREATE TABLE`. A generated clustered key over 900 bytes is rejected in both preview and
+execution with guidance to pre-create the table. `NVARCHAR(450)` already consumes the full
+900-byte allowance; drt does not create a nonclustered alternative and does not rely on SQL
+Server's variable-length-key warning.
 
 `append_new_columns` always adds nullable columns. PostgreSQL, MySQL, ClickHouse, and SQL Server `ignore`
 removes unshared columns from every batch in the run, emits a warning, and does not type-check
@@ -142,5 +152,7 @@ redaction.
 - Column drops, renames, type migrations, and constraint/index management on existing tables are
   not performed.
 - DDL is not atomic with the load. drt executes compatible ClickHouse DDL before writing rows; a
-  later load failure leaves the created table or appended nullable columns in place. ClickHouse
+  later load failure leaves the created table or appended nullable columns in place. SQL Server
+  runs all reconciliation `CREATE`/`ALTER` statements for one batch in one explicit transaction,
+  commits once before the write, and rolls the whole reconciliation back on failure. ClickHouse
   `CREATE TABLE shadow AS live` preserves the managed engine during replace swaps.

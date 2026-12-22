@@ -206,7 +206,10 @@ class BaseSqlDestination:
                 "case-insensitive identifier rules. Rename them before loading."
             )
 
-        unseen = set(normalized_batch) - self._managed_known_columns.keys()
+        # Keep the first-seen source/batch order.  A set here makes a dry-run's
+        # follow-up ALTER list depend on PYTHONHASHSEED, which in turn makes an
+        # otherwise unchanged plan fail exact apply.
+        unseen = [name for name in normalized_batch if name not in self._managed_known_columns]
         if self._managed_table_checked:
             self._managed_validate_required_columns(
                 records, self._managed_required_columns, cfg.table
@@ -233,6 +236,8 @@ class BaseSqlDestination:
         cur = None
         ddl: list[str] = []
         warnings: list[str] = []
+        ddl_transaction_started = False
+        executed_ddl_start = len(sync_options._executed_ddl)
         try:
             cur = _tagged_cursor(conn.cursor(), sync_options)
             destination_columns = self._managed_describe_table(cur, cfg)
@@ -305,6 +310,12 @@ class BaseSqlDestination:
                     self._managed_table_checked = True
                     return TablePreparation(records, ddl=ddl)
 
+                if (
+                    not dry_run
+                    and self._managed_ddl_transactional()
+                    and not ddl_transaction_started
+                ):
+                    ddl_transaction_started = True
                 if self._execute_managed_ddl(conn, cur, statement, "CREATE", cfg.table):
                     sync_options._executed_ddl.append(statement)
                 # CREATE IF NOT EXISTS may have lost a race to a differently
@@ -384,11 +395,16 @@ class BaseSqlDestination:
                         column,
                         self._managed_source_type(column, sync_options._source_column_types),
                     )
+                    executed = False
                     if dry_run:
                         ddl.append(statement)
-                    elif self._execute_managed_ddl(
-                        conn, cur, statement, "ALTER", cfg.table, column=column, config=cfg
-                    ):
+                    else:
+                        if self._managed_ddl_transactional() and not ddl_transaction_started:
+                            ddl_transaction_started = True
+                        executed = self._execute_managed_ddl(
+                            conn, cur, statement, "ALTER", cfg.table, column=column, config=cfg
+                        )
+                    if not dry_run and executed:
                         ddl.append(statement)
                         sync_options._executed_ddl.append(statement)
                 if not dry_run:
@@ -429,6 +445,8 @@ class BaseSqlDestination:
                         )
                 self._schema_cache.pop(cfg.table, None)
 
+            if ddl_transaction_started:
+                self._managed_commit_ddl(conn)
             self._managed_known_columns.update(normalized_batch)
             self._managed_table_checked = True
             return TablePreparation(
@@ -436,6 +454,14 @@ class BaseSqlDestination:
                 ddl=ddl,
                 warnings=warnings,
             )
+        except BaseException:
+            if ddl_transaction_started:
+                try:
+                    conn.rollback()
+                except Exception:  # noqa: BLE001 — preserve the original reconciliation error
+                    pass
+                del sync_options._executed_ddl[executed_ddl_start:]
+            raise
         finally:
             if cur is not None:
                 cur.close()
@@ -456,9 +482,10 @@ class BaseSqlDestination:
         message: str
         try:
             cur.execute(statement)
-            # Intentionally commit each compatible DDL before loading. This
-            # gives Postgres and MySQL the same documented non-atomic contract.
-            conn.commit()
+            if not self._managed_ddl_transactional():
+                # Intentionally commit each compatible DDL before loading. This
+                # gives Postgres and MySQL the same documented non-atomic contract.
+                conn.commit()
             return True
         except Exception as exc:
             try:
@@ -478,6 +505,14 @@ class BaseSqlDestination:
                     f"Could not {privilege} destination table {table!r} before loading: {detail}"
                 )
         raise RuntimeError(message) from None
+
+    def _managed_ddl_transactional(self) -> bool:
+        """Whether one reconciliation batch owns one DDL transaction."""
+        return False
+
+    def _managed_commit_ddl(self, conn: Any) -> None:
+        """Commit a completed reconciliation transaction."""
+        conn.commit()
 
     def _managed_validate_required_columns(
         self,

@@ -98,6 +98,7 @@ class SQLServerDestination(BaseSqlDestination):
         super().__init__()
         self._managed_generated_columns: set[str] = set()
         self._managed_generated_column_reasons: dict[str, str] = {}
+        self._managed_database_case_insensitive: bool | None = None
 
     def reset_write_state(
         self,
@@ -107,6 +108,7 @@ class SQLServerDestination(BaseSqlDestination):
         super().reset_write_state(config, sync_options)
         self._managed_generated_columns.clear()
         self._managed_generated_column_reasons.clear()
+        self._managed_database_case_insensitive = None
 
     def supported_modes(self) -> frozenset[str]:
         """SQL Server declares no advanced mode until atomic paths are available."""
@@ -339,6 +341,22 @@ class SQLServerDestination(BaseSqlDestination):
             message = message.decode(errors="replace")
         return "invalid column name" in str(message).casefold()
 
+    def _generated_always_type_supported(self, cur: Any, *, context: str) -> bool:
+        """Reuse the write path's version probe and legacy catalog fallback."""
+        try:
+            cur.execute(self._generated_always_type_support_query())
+            support_row = cur.fetchone()
+            support_value = support_row[0] if support_row else None
+            if support_value not in (0, 1):
+                raise RuntimeError("SQL Server generated-always support probe was inconclusive")
+            return bool(support_value)
+        except Exception as exc:
+            if not self._is_missing_generated_always_type_error(exc):
+                raise ValueError(
+                    f"SQL Server cannot verify {context} for the target table; refusing to write."
+                ) from exc
+            return False
+
     def _validate_writable_columns(
         self,
         cur: Any,
@@ -347,20 +365,9 @@ class SQLServerDestination(BaseSqlDestination):
     ) -> None:
         """Reject source fields SQL Server generates instead of accepting writes."""
         schema, table = _split_table(config.table, config.schema_)
-        try:
-            cur.execute(self._generated_always_type_support_query())
-            support_row = cur.fetchone()
-            support_value = support_row[0] if support_row else None
-            if support_value not in (0, 1):
-                raise RuntimeError("SQL Server generated-always support probe was inconclusive")
-            include_generated_always_type = bool(support_value)
-        except Exception as exc:
-            if not self._is_missing_generated_always_type_error(exc):
-                raise ValueError(
-                    f"SQL Server cannot verify writable columns for {self._table_name(config)!r}; "
-                    "refusing to write."
-                ) from exc
-            include_generated_always_type = False
+        include_generated_always_type = self._generated_always_type_supported(
+            cur, context=f"writable columns for {self._table_name(config)!r}"
+        )
 
         try:
             cur.execute(
@@ -1182,13 +1189,46 @@ class SQLServerDestination(BaseSqlDestination):
         return True
 
     @staticmethod
-    def _managed_describe_query() -> str:
+    def _managed_database_collation_query() -> str:
+        return "SELECT CASE WHEN N'a' = N'A' COLLATE DATABASE_DEFAULT THEN 1 ELSE 0 END"
+
+    def _managed_validate_database_collation(self, cur: Any) -> None:
+        """Managed identifier matching is supported only on CI databases."""
+        if self._managed_database_case_insensitive is None:
+            try:
+                cur.execute(self._managed_database_collation_query())
+                row = cur.fetchone()
+                value = row[0] if row else None
+            except Exception as exc:
+                raise ValueError(
+                    "SQL Server cannot determine the target database collation for managed "
+                    "tables; refusing schema reconciliation."
+                ) from exc
+            if value not in (0, 1):
+                raise ValueError(
+                    "SQL Server could not determine whether the target database collation is "
+                    "case-insensitive; refusing schema reconciliation."
+                )
+            self._managed_database_case_insensitive = bool(value)
+        if not self._managed_database_case_insensitive:
+            raise ValueError(
+                "SQL Server managed tables require a case-insensitive database collation; "
+                "the target database is case-sensitive. Pre-create/use a case-insensitive "
+                "database before enabling manage_table or on_schema_change."
+            )
+
+    @staticmethod
+    def _managed_describe_query(*, include_generated_always_type: bool = True) -> str:
+        generated_always_type = ", c.generated_always_type" if include_generated_always_type else ""
+        generated_always_predicate = (
+            " OR c.generated_always_type <> 0" if include_generated_always_type else ""
+        )
         return (
             "SELECT c.name, ty.name, c.is_nullable, "
             "CASE WHEN dc.object_id IS NOT NULL OR c.is_identity = 1 "
-            "OR c.is_computed = 1 OR c.generated_always_type <> 0 "
+            f"OR c.is_computed = 1{generated_always_predicate} "
             "OR ty.name IN ('timestamp', 'rowversion') THEN 1 ELSE 0 END, "
-            "c.is_identity, c.is_computed, c.generated_always_type "
+            f"c.is_identity, c.is_computed{generated_always_type} "
             "FROM sys.columns AS c "
             "JOIN sys.tables AS t ON t.object_id = c.object_id "
             "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
@@ -1201,8 +1241,17 @@ class SQLServerDestination(BaseSqlDestination):
     def _managed_describe_table(
         self, cur: Any, config: SQLServerDestinationConfig
     ) -> list[DestinationTableColumn]:
+        self._managed_validate_database_collation(cur)
         schema, table = _split_table(config.table, config.schema_)
-        cur.execute(self._managed_describe_query(), (schema, table))
+        include_generated_always_type = self._generated_always_type_supported(
+            cur, context="managed column metadata"
+        )
+        cur.execute(
+            self._managed_describe_query(
+                include_generated_always_type=include_generated_always_type
+            ),
+            (schema, table),
+        )
         result: list[DestinationTableColumn] = []
         generated_columns: set[str] = set()
         generated_column_reasons: dict[str, str] = {}
@@ -1213,7 +1262,7 @@ class SQLServerDestination(BaseSqlDestination):
                 reason = "identity"
             elif len(row) > 5 and bool(row[5]):
                 reason = "computed"
-            elif len(row) > 6 and bool(row[6]):
+            elif include_generated_always_type and len(row) > 6 and bool(row[6]):
                 reason = "generated always"
             elif data_type in {"timestamp", "rowversion"}:
                 reason = "rowversion/timestamp"
@@ -1296,10 +1345,78 @@ class SQLServerDestination(BaseSqlDestination):
     @staticmethod
     def _managed_types_compatible(source_type: str, destination_type: str) -> bool:
         source_family = _sql_type_family(source_type)
-        destination_family = _sql_type_family(destination_type)
+        normalized_destination = destination_type.strip().lower().replace("_", " ")
+        destination_base = normalized_destination.split("(", 1)[0].split()[0]
+        # SQL Server has standard conversion targets whose catalog names are
+        # more specific than drt's portable families. Keep those conversions
+        # authoritative to the write itself instead of rejecting them during
+        # reconciliation.
+        if destination_base in {"money", "smallmoney"}:
+            destination_family = "number"
+        elif destination_base in {
+            "datetime",
+            "datetime2",
+            "smalldatetime",
+            "datetimeoffset",
+            "time",
+        }:
+            destination_family = "timestamp"
+        elif destination_base == "uniqueidentifier":
+            return source_family == "text"
+        else:
+            destination_family = _sql_type_family(destination_type)
         if source_family in {"json", "array"} and destination_family == "text":
             return True
-        return BaseSqlDestination._managed_types_compatible(source_type, destination_type)
+        return (
+            source_family == destination_family
+            or (source_family == "integer" and destination_family == "number")
+            or (source_family == "date" and destination_family == "timestamp")
+            or (source_family == "array" and destination_family == "json")
+        )
+
+    @staticmethod
+    def _managed_sqlserver_key_width(source_type: str | None) -> int:
+        """Return the declared clustered-key width for a generated column."""
+        family = _sql_type_family(source_type or "")
+        return {
+            "integer": 8,  # BIGINT
+            "number": 17,  # DECIMAL(38, 18)
+            "boolean": 1,  # BIT
+            "timestamp": 8,  # DATETIME2(7)
+            "date": 3,  # DATE
+            # NVARCHAR(450) is the bounded text/key fallback.  MAX types are
+            # not valid clustered-key columns, so make them fail the same
+            # actionable width check rather than relying on CREATE's warning.
+            "text": 900,
+            "json": 900,
+            "array": 900,
+            "binary": 901,
+        }.get(family, 900)
+
+    def _managed_validate_generated_key_width(
+        self,
+        config: SQLServerDestinationConfig,
+        columns: list[str],
+        source_types: dict[str, str],
+        upsert_keys: list[str],
+    ) -> None:
+        if not upsert_keys:
+            return
+        names_by_case = {column.casefold(): column for column in columns}
+        widths = [
+            self._managed_sqlserver_key_width(
+                self._managed_source_type(names_by_case.get(key.casefold(), key), source_types)
+            )
+            for key in upsert_keys
+        ]
+        total_width = sum(widths)
+        if total_width > 900:
+            raise ValueError(
+                f"Generated SQL Server PRIMARY KEY for {self._table_name(config)!r} has a "
+                f"declared width of {total_width} bytes, exceeding SQL Server's 900-byte "
+                "clustered-key limit. Pre-create the table with a suitable key definition; "
+                "drt does not create a nonclustered alternative."
+            )
 
     @staticmethod
     def _managed_sqlserver_type(source_type: str | None, *, key: bool = False) -> str:
@@ -1325,6 +1442,7 @@ class SQLServerDestination(BaseSqlDestination):
         source_types: dict[str, str],
         upsert_keys: list[str],
     ) -> str:
+        self._managed_validate_generated_key_width(config, columns, source_types, upsert_keys)
         key_names = {key.casefold() for key in upsert_keys}
         definitions: list[str] = []
         for column in columns:
@@ -1367,6 +1485,12 @@ class SQLServerDestination(BaseSqlDestination):
             15247,
             2760,
         }
+
+    def _managed_ddl_transactional(self) -> bool:
+        # pymssql already holds an open transaction when autocommit is off. An
+        # explicit BEGIN would nest it, and one commit() would then leave the DDL
+        # uncommitted.
+        return True
 
     def _build_swap_delete_count(self, table: str, shadow: str, upsert_cols: list[str]) -> Any:
         raise ValueError("SQL Server destination does not support replace_strategy: swap.")

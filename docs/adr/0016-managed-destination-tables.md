@@ -71,6 +71,15 @@ non-null in every source record before CREATE or ALTER. Dict/list values for an 
 column require a declared JSON column type so a fresh destination instance can reconstruct the
 managed encoding safely.
 
+SQL Server managed tables are supported only when the target database catalog collation is
+case-insensitive. drt probes the database default collation once per run and fails before DDL on a
+case-sensitive database; it does not maintain a second case-sensitive matching implementation.
+SQL Server accepts standard conversion targets such as `uniqueidentifier`, `money`, and
+`smallmoney` when the conversion is a known-safe pair and leaves value-level conversion to the
+write. A generated SQL Server primary key is checked against the 900-byte clustered-key limit by
+summing its declared widths; over-limit keys fail in preview and creation with guidance to
+pre-create the table. No nonclustered fallback is generated.
+
 ### 4. Dry-run, plan and privileges
 
 - `--dry-run` and `drt plan` report the DDL they *would* run and never execute it. A plan whose
@@ -97,7 +106,10 @@ existing destination seam; ClickHouse intentionally does not inherit the DB-API 
   already be a constraint the engine can use; creating one is out of scope).
 - DDL for SaaS destinations (HubSpot properties etc.) — future per-connector work.
 - Atomicity of DDL with the load: most warehouses auto-commit DDL, so the order is
-  check → DDL → load, and a failed load leaves the (compatible) new columns in place.
+  check → DDL → load, and a failed load leaves the (compatible) new columns in place. SQL Server
+  is the deliberate exception for reconciliation: its batch's `CREATE`/`ALTER` statements run in
+  one explicit transaction and roll back together on failure, but that transaction still commits
+  before row loading begins.
 
 ## Consequences
 
