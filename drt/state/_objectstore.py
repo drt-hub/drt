@@ -290,7 +290,13 @@ class ObjectStoreAiBatchStore(_BatchStoreMixin, _ObjectStoreBase):
             return _record_from_json(json.loads(body.decode()))
         except AiBatchCorruptError:
             raise
-        except (json.JSONDecodeError, UnicodeDecodeError, TypeError, ValueError) as exc:
+        except (
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+            TypeError,
+            ValueError,
+            RecursionError,
+        ) as exc:
             raise AiBatchCorruptError("remote AI batch sidecar is corrupt") from exc
 
     @staticmethod

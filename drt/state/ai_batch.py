@@ -64,6 +64,7 @@ _IDENTITY_HASH = re.compile(r"^(?:sha256:)?[a-f0-9]{16,64}$")
 _LEASE_OWNER = re.compile(r"^.+\|epoch=(?P<epoch>[1-9][0-9]*)\|token=(?P<token>[0-9a-f]{32})$")
 _IDENTITY_FRAGMENT_LENGTH = 8
 _MAX_AUDIT_ENTRIES = 8
+_MAX_JSON_DEPTH = 64
 _MAX_CURSOR_STRING_LENGTH = 1024
 _MAX_OPERATOR_REFERENCE_LENGTH = 256
 _MAX_BATCH_ID_LENGTH = 256
@@ -352,6 +353,11 @@ def _validate_json_value(value: Any, *, field: str) -> JsonValue:
     active: set[int] = set()
 
     def visit(candidate: Any, path: str) -> JsonValue:
+        # ``active`` holds the open containers, so its size is the nesting depth.
+        if len(active) > _MAX_JSON_DEPTH:
+            raise AiBatchCorruptError(
+                f"batch sidecar field '{field}' is nested deeper than {_MAX_JSON_DEPTH} levels"
+            )
         candidate_type = type(candidate)
         if candidate is None:
             return None
@@ -1461,6 +1467,7 @@ class LocalAiBatchStore(_BatchStoreMixin):
                 OSError,
                 json.JSONDecodeError,
                 UnicodeDecodeError,
+                RecursionError,
                 TypeError,
                 ValueError,
             ) as exc:
@@ -1481,6 +1488,7 @@ class LocalAiBatchStore(_BatchStoreMixin):
                         OSError,
                         json.JSONDecodeError,
                         UnicodeDecodeError,
+                        RecursionError,
                         TypeError,
                         ValueError,
                     ) as exc:

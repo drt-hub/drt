@@ -1584,3 +1584,25 @@ def test_claim_of_expired_record_with_active_submitting_lease_blocks_reuse(
         assert saved is not None and saved.state == "submission_unknown"
         with pytest.raises(AiBatchAlreadyExistsError):
             store.create_prepared(_record("run-2"))
+
+
+def test_deeply_nested_row_is_a_controlled_error(tmp_path: Path) -> None:
+    nested: object = "x"
+    for _ in range(5000):
+        nested = [nested]
+    record = _record()
+    entry = next(iter(record.custom_id_manifest.values()))
+    deep = replace(
+        record,
+        custom_id_manifest={entry.custom_id: replace(entry, post_mask_row={"payload": nested})},
+    )
+    for store in _stores(tmp_path):
+        with pytest.raises(AiBatchCorruptError, match="nested deeper"):
+            store.create_prepared(deep)
+        assert store.get("enrich", config_fingerprint="fp-1") is None
+
+
+def test_deeply_nested_stored_sidecar_is_reported_as_corrupt() -> None:
+    body = b"[" * 200_000 + b"]" * 200_000
+    with pytest.raises(AiBatchCorruptError):
+        ObjectStoreAiBatchStore._decode(body)
