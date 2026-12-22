@@ -416,10 +416,11 @@ def test_claude_code_fake_failures_are_content_free(
     assert "stderr-secret" not in repr(outcome)
 
 
+@pytest.mark.parametrize("mode", ["provider_error_408", "provider_error_5xx"])
 def test_claude_code_post_launch_5xx_is_not_retried(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str
 ) -> None:
-    binary, record_path = _binary(tmp_path, monkeypatch, "provider_error_5xx")
+    binary, record_path = _binary(tmp_path, monkeypatch, mode)
     from drt.engine.sync import _generate_ai_with_policy
 
     retry = RetryConfig(max_attempts=3, initial_backoff=0, max_backoff=0)
