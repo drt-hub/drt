@@ -401,3 +401,16 @@ def test_concurrent_merge_conflict_does_not_blindly_retry_or_clobber(tmp_path: P
     assert sum(isinstance(outcome, RuntimeError) for outcome in outcomes) == 1
     assert not any(isinstance(outcome, DeliveryUnknownError) for outcome in outcomes)
     assert len(_rows(location)) == 2
+
+
+def test_write_refuses_an_unset_credential_variable(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    location = _table(tmp_path)
+    monkeypatch.delenv("DRT_TEST_KEY", raising=False)
+    config = _config(location).model_copy(
+        update={"storage_options": {"AWS_ACCESS_KEY_ID_ENV": "DRT_TEST_KEY"}}
+    )
+    with pytest.raises(ValueError, match="DRT_TEST_KEY"):
+        DeltaLakeDestination().load([{"id": 2, "name": "two", "score": 20}], config, _options())
+    assert _rows(location) == [{"id": 1, "name": "one", "score": 10}]

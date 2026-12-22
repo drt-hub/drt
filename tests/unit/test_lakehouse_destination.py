@@ -271,3 +271,18 @@ def test_exact_nested_values_are_kept() -> None:
     assert restored[0]["id"] == 2**53 + 1
     assert restored[0]["tags"] == ["a", None]
     assert restored[1]["extra"] == {"ok": True}
+
+
+def test_unset_credential_variable_stops_the_write(monkeypatch: pytest.MonkeyPatch) -> None:
+    from drt.destinations._lakehouse import resolve_write_options
+
+    options = {"AWS_REGION": "eu-west-1", "AWS_ACCESS_KEY_ID_ENV": "DRT_TEST_KEY"}
+    for value in (None, ""):
+        if value is None:
+            monkeypatch.delenv("DRT_TEST_KEY", raising=False)
+        else:
+            monkeypatch.setenv("DRT_TEST_KEY", value)
+        with pytest.raises(ValueError, match="DRT_TEST_KEY"):
+            resolve_write_options(options)
+    monkeypatch.setenv("DRT_TEST_KEY", "abc")
+    assert resolve_write_options(options) == {"AWS_REGION": "eu-west-1", "AWS_ACCESS_KEY_ID": "abc"}

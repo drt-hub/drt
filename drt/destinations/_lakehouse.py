@@ -4,11 +4,14 @@ from __future__ import annotations
 
 import hashlib
 import io
+import os
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from datetime import date, datetime
 from decimal import Decimal
 from typing import Any
+
+from drt.config.credentials import resolve_env_dict
 
 
 def require_pyarrow(extra: str) -> Any:
@@ -130,6 +133,23 @@ def _convert_arrow_array(
         raise TypeError(
             f"Arrow column {column!r} conversion failed: {type(exc).__name__}"
         ) from None
+
+
+def resolve_write_options(options: Mapping[str, str]) -> dict[str, str]:
+    """Resolve ``*_ENV`` options for a writer, refusing any unset variable.
+
+    The shared resolver drops a missing one. For a write that would silently
+    fall back to whatever ambient cloud identity the host has.
+    """
+    missing = sorted(
+        name for key, name in options.items() if key.endswith("_ENV") and not os.environ.get(name)
+    )
+    if missing:
+        raise ValueError(
+            "Environment variable(s) required by the destination's storage options are "
+            f"not set: {', '.join(missing)}."
+        )
+    return resolve_env_dict(dict(options))
 
 
 def _survives_arrow(original: Any, restored: Any) -> bool:

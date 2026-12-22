@@ -6,13 +6,13 @@ import uuid
 from dataclasses import replace
 from typing import Any
 
-from drt.config.credentials import resolve_env_dict
 from drt.config.destinations_lakehouse import delta_location_label
 from drt.config.models import DeltaLakeDestinationConfig, DestinationConfig, SyncOptions
 from drt.destinations._lakehouse import (
     LakehouseBatchMetadata,
     build_batch_metadata,
     records_to_arrow_table,
+    resolve_write_options,
 )
 from drt.destinations.base import SyncResult
 from drt.destinations.retry import DeliveryUnknownError
@@ -47,7 +47,7 @@ class DeltaLakeDestination:
 
     def _load_table(self, config: DeltaLakeDestinationConfig) -> Any:
         deltalake = require_deltalake()
-        storage_options = resolve_env_dict(config.storage_options) or None
+        storage_options = resolve_write_options(config.storage_options) or None
         try:
             return deltalake.DeltaTable(
                 config.location,
@@ -236,7 +236,7 @@ class DeltaLakeDestination:
         deltalake = require_deltalake()
         fresh = deltalake.DeltaTable(
             config.location,
-            storage_options=resolve_env_dict(config.storage_options) or None,
+            storage_options=resolve_write_options(config.storage_options) or None,
         )
         return any(
             entry.get("drt.app_id") == metadata.app_id
