@@ -107,6 +107,17 @@ from drt.cli._logging import _configure_json_logging  # noqa: E402
 # ---------------------------------------------------------------------------
 
 
+def _force_exit(signum: int) -> None:
+    """Hard-exit after the shutdown grace period, leaving no paid AI call behind."""
+    # Only loaded when a sync uses that provider; never import it from here.
+    claude_code = sys.modules.get("drt.ai.providers.claude_code")
+    try:
+        if claude_code is not None:
+            claude_code.kill_running_children()
+    finally:
+        os._exit(_exit_code_for_signal(signum))
+
+
 @dataclass
 class _RunContext:
     """Shared context for executing a single sync within ``run()``."""
@@ -1415,7 +1426,7 @@ def run(
                     f"Finishing current batch — force-exit in 30s.[/yellow]"
                 )
             # Watchdog: if shutdown takes > 30s, hard-exit.
-            timer = threading.Timer(30.0, lambda: os._exit(_exit_code_for_signal(signum)))
+            timer = threading.Timer(30.0, _force_exit, args=(signum,))
             timer.daemon = True
             timer.start()
             force_timer["t"] = timer

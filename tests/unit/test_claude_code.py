@@ -17,7 +17,7 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from drt.ai import AiOutcome, AiProviderError, AiRequest, ClaudeCodeAdapter
+from drt.ai import AiOutcome, AiProviderError, AiRequest, ClaudeCodeAdapter, FakeAiClient
 from drt.config.credentials import BigQueryProfile
 from drt.config.models import DestinationConfig, RetryConfig, SyncConfig, SyncOptions
 from drt.destinations.base import SyncResult
@@ -909,6 +909,42 @@ def test_claude_code_config_validators_cover_provider_boundaries(
                 str(tmp_path / "claude"),
                 **{field: ({"api_key_env": "KEY"} if field == "auth" else True)},
             )
+
+
+def test_forced_exit_kills_a_hung_claude(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The watchdog uses os._exit, which skips every finally block."""
+    from drt.cli.commands import run as run_command
+
+    binary, record_path = _binary(tmp_path, monkeypatch, "timeout")
+    exit_codes: list[int] = []
+    monkeypatch.setattr(run_command.os, "_exit", exit_codes.append)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(ClaudeCodeAdapter().generate, _request(binary, timeout="60s"))
+        pids = _wait_for_fake_pids(record_path)
+        run_command._force_exit(signal.SIGTERM)
+        assert future.result(timeout=10).kind == "delivery_unknown"
+    _assert_gone(pids)
+    assert exit_codes == [143]
+
+
+@pytest.mark.parametrize("owned", [True, False])
+def test_failed_batch_cancels_only_an_owned_client(owned: bool) -> None:
+    from drt.engine.sync import _execute_ai_batch
+
+    cancels: list[None] = []
+
+    class _Refusing(FakeAiClient):
+        def cancel(self) -> None:
+            cancels.append(None)
+
+    _execute_ai_batch(
+        [{"name": "Ada"}],
+        _config("claude"),
+        _Refusing(outcome=AiOutcome("refusal")),
+        SyncOptions(on_error="fail"),
+        cancel_in_flight=owned,
+    )
+    assert len(cancels) == (1 if owned else 0)
 
 
 @pytest.mark.parametrize("shared", [True, False])

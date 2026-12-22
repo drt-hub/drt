@@ -343,6 +343,33 @@ def _safe_cost(value: Any) -> float | None:
     return cost if math.isfinite(cost) and cost >= 0 else None
 
 
+_ALL_RUNNING: dict[int, subprocess.Popen[bytes]] = {}
+_ALL_RUNNING_LOCK = threading.Lock()
+
+
+def kill_running_children() -> None:
+    """Kill every running ``claude`` in this process, for a forced exit.
+
+    ``os._exit`` skips ``finally`` blocks, and the children have their own
+    session, so nothing else would stop them. Never waits.
+    """
+    # The caller is about to exit, so a held lock must not block it.
+    locked = _ALL_RUNNING_LOCK.acquire(timeout=1)
+    try:
+        processes = list(_ALL_RUNNING.values())
+    finally:
+        if locked:
+            _ALL_RUNNING_LOCK.release()
+    for process in processes:
+        try:
+            if os.name == "posix":
+                os.killpg(process.pid, signal.SIGKILL)
+            else:
+                process.kill()
+        except OSError:
+            pass
+
+
 def _kill_process_group(process: subprocess.Popen[bytes]) -> None:
     try:
         if os.name == "posix":
@@ -542,6 +569,8 @@ class ClaudeCodeAdapter(AiClient):
             return
         with self._process_lock:
             self._running_processes.pop(id(process), None)
+        with _ALL_RUNNING_LOCK:
+            _ALL_RUNNING.pop(id(process), None)
 
     def render_request(self, config: AiConfig, prompt: str) -> AiRequest:
         system_prompt = context_preamble(config)
@@ -875,6 +904,8 @@ class ClaudeCodeAdapter(AiClient):
                                 start_new_session=True,
                             )
                             self._running_processes[id(process)] = process
+                            with _ALL_RUNNING_LOCK:
+                                _ALL_RUNNING[id(process)] = process
                         if (
                             pre_spawn_identity is None
                             or fingerprint_identity is None

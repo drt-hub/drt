@@ -971,12 +971,16 @@ def _execute_ai_batch(
     prompt_template: str | None = None,
     prompt_source: dict[str, Any] | None = None,
     shutdown_event: threading.Event | None = None,
+    cancel_in_flight: bool = True,
 ) -> tuple[list[dict[str, Any]], list[tuple[int, dict[str, Any], AiOutcome]], list[int]]:
     """Enrich a bounded batch concurrently, preserving input order.
 
     The third return value contains original row indices cancelled before a
     provider call was made.  They are intentionally separate from failures:
     cancellation is replayable work, not a DLQ outcome.
+
+    ``cancel_in_flight`` must be False for a client the caller supplied: its
+    ``cancel()`` stops every call it is running, including another sync's.
     """
     requests: list[tuple[int, dict[str, Any], AiRequest]] = []
     request_by_index: dict[int, AiRequest] = {}
@@ -1105,13 +1109,13 @@ def _execute_ai_batch(
             # Ctrl-C lands here. Stop the workers first: otherwise they would take
             # the next row and start a new paid call after cancel() returned.
             stop_event.set()
-            cancel = getattr(adapter, "cancel", None)
+            cancel = getattr(adapter, "cancel", None) if cancel_in_flight else None
             if callable(cancel):
                 cancel()
             raise
         if kind == "error":
             stop_event.set()
-            cancel = getattr(adapter, "cancel", None)
+            cancel = getattr(adapter, "cancel", None) if cancel_in_flight else None
             if callable(cancel):
                 cancel()
             # A provider call already in progress cannot be force-cancelled.
@@ -1132,7 +1136,7 @@ def _execute_ai_batch(
             and payload[2].error_category != "cancelled"
         ):
             stop_event.set()
-            cancel = getattr(adapter, "cancel", None)
+            cancel = getattr(adapter, "cancel", None) if cancel_in_flight else None
             if callable(cancel):
                 cancel()
             # A provider call already in progress cannot be force-cancelled.
@@ -1686,6 +1690,7 @@ def run_sync(
                         backfill_start=backfill_start,
                         backfill_end=backfill_end,
                         ai_client=run_ai_client,
+                        ai_client_owned=ai_client is None,
                         ai_cache=ai_cache,
                         ai_preview=ai_preview,
                         allow_ai_execution=allow_ai_execution,
@@ -1720,6 +1725,7 @@ def run_sync(
                     audit_fields=audit_fields,
                     exact=bool(exact),
                     ai_client=run_ai_client,
+                    ai_client_owned=ai_client is None,
                     ai_cache=ai_cache,
                     ai_preview=ai_preview,
                     allow_ai_execution=allow_ai_execution,
@@ -2125,6 +2131,7 @@ def _run_backfill_body(
     backfill_start: str | int | None = None,
     backfill_end: str | int | None = None,
     ai_client: AiClient | None = None,
+    ai_client_owned: bool = False,
     ai_cache: AiCacheStore | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
@@ -2347,6 +2354,7 @@ def _run_backfill_body(
                     renew_idempotency_marks=operator_replay,
                     notify_completion=False,
                     ai_client=ai_client,
+                    ai_client_owned=ai_client_owned,
                     ai_cache=ai_cache,
                     ai_preview=ai_preview,
                     allow_ai_execution=allow_ai_execution,
@@ -2731,6 +2739,7 @@ def _run_sync_body(
     renew_idempotency_marks: bool = False,
     notify_completion: bool = True,
     ai_client: AiClient | None = None,
+    ai_client_owned: bool = False,
     ai_cache: AiCacheStore | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
@@ -3500,6 +3509,7 @@ def _run_sync_body(
                     cache_candidates=ai_cache_candidates,
                     cache_skipped=ai_cache_skipped,
                     cache_seen=ai_cache_seen,
+                    cancel_in_flight=ai_client_owned,
                     prompt_template=ai_prompt_template,
                     prompt_source=ai_prompt_source,
                     shutdown_event=stop_event,
