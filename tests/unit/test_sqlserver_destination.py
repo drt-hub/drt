@@ -333,6 +333,36 @@ def test_sqlserver_managed_append_executes_nullable_alter(mock_connect: MagicMoc
 
 
 @patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_managed_ddl_stays_recorded_when_commit_outcome_is_unknown(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.return_value = [("id", "int", False, False, 0, 0, 0)]
+    conn.commit.side_effect = RuntimeError("connection lost during commit")
+
+    def execute(statement: str, params: Any = None) -> None:
+        if statement.startswith("ALTER TABLE"):
+            cur.fetchall.return_value = [
+                ("id", "int", False, False, 0, 0, 0),
+                ("note", "nvarchar", True, False, 0, 0, 0),
+            ]
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+    options = _managed_options({"id": "integer", "note": "string"})
+
+    with pytest.raises(RuntimeError, match="lost during commit"):
+        SQLServerDestination().prepare_table(
+            [{"id": 1, "note": "one"}],
+            _config(manage_table=False, on_schema_change="append_new_columns"),
+            options,
+            dry_run=False,
+        )
+
+    assert options._executed_ddl == ["ALTER TABLE [dbo].[users] ADD [note] NVARCHAR(MAX) NULL"]
+
+
+@patch.object(SQLServerDestination, "_connect")
 def test_sqlserver_managed_alters_commit_once_and_rollback_mid_sequence(
     mock_connect: MagicMock,
 ) -> None:

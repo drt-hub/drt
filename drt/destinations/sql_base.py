@@ -446,6 +446,9 @@ class BaseSqlDestination:
                 self._schema_cache.pop(cfg.table, None)
 
             if ddl_transaction_started:
+                # Once commit is attempted the server may have applied the DDL even
+                # if the call fails, so keep it in the run's DDL record.
+                ddl_transaction_started = False
                 self._managed_commit_ddl(conn)
             self._managed_known_columns.update(normalized_batch)
             self._managed_table_checked = True

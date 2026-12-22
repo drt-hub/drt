@@ -71,6 +71,9 @@ timezone-loss cases that pass the family check. SQL Server additionally allows s
 targets such as `uniqueidentifier`, `money`, and `smallmoney` when the source family is convertible;
 the write remains authoritative and only known unsafe pairs are rejected during reconciliation.
 
+If two runs create the same missing SQL Server table at the same moment, one of them can fail
+before writing any rows; run it again.
+
 When SQL Server generates a primary key from `upsert_key`, drt sums the declared key widths before
 emitting `CREATE TABLE`. A generated clustered key over 900 bytes is rejected in both preview and
 execution with guidance to pre-create the table. `NVARCHAR(450)` already consumes the full
