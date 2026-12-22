@@ -2333,6 +2333,108 @@ class TestGracefulShutdown:
         assert saved is not None
         assert saved.records_synced == 5  # partial
 
+    def test_staged_shutdown_between_batches_replays_all_rows_from_durable_cursor(
+        self, tmp_path: Path
+    ) -> None:
+        from drt.state.manager import StateManager, SyncState
+
+        stop_event = threading.Event()
+
+        class ReplayableStagedDestination:
+            def __init__(self) -> None:
+                self.records: list[dict] = []
+                self.delivered: list[dict] = []
+                self.finalize_calls = 0
+                self._stop_requested = False
+
+            def stage(
+                self,
+                records: list[dict],
+                config: DestinationConfig,
+                sync_options: SyncOptions,
+            ) -> None:
+                del config, sync_options
+                self.records.extend(records)
+                if not self._stop_requested:
+                    self._stop_requested = True
+                    stop_event.set()
+
+            def finalize(
+                self,
+                config: DestinationConfig,
+                sync_options: SyncOptions,
+            ) -> SyncResult:
+                del config, sync_options
+                self.finalize_calls += 1
+                self.delivered.extend(self.records)
+                count = len(self.records)
+                self.records.clear()
+                return SyncResult(success=count)
+
+            def reset_write_state(
+                self,
+                config: DestinationConfig,
+                sync_options: SyncOptions,
+            ) -> None:
+                del config, sync_options
+                self.records.clear()
+
+        state = StateManager(tmp_path)
+        state.save_sync(
+            SyncState(
+                sync_name="test_sync",
+                last_run_at="2026-01-01T00:00:00Z",
+                records_synced=0,
+                status="success",
+                last_cursor_value="0",
+            )
+        )
+        sync = _make_sync(batch_size=1)
+        sync = sync.model_copy(
+            update={
+                "sync": sync.sync.model_copy(
+                    update={"mode": "incremental", "cursor_field": "updated_at"}
+                )
+            }
+        )
+        destination = ReplayableStagedDestination()
+        rows = [{"id": 1, "updated_at": 1}, {"id": 2, "updated_at": 2}]
+
+        first = run_sync(
+            sync,
+            FakeSource(rows),
+            destination,
+            _make_profile(),
+            tmp_path,
+            state_manager=state,
+            observer=StatePersistingObserver(state, None),
+            stop_event=stop_event,
+        )
+
+        assert first.interrupted is True
+        assert first.success == 0  # stage() did not durably deliver anything
+        assert destination.finalize_calls == 0
+        saved = state.get_last_sync(sync.name)
+        assert saved is not None and saved.last_cursor_value == "0"
+
+        stop_event.clear()
+        second = run_sync(
+            sync,
+            FakeSource(rows),
+            destination,
+            _make_profile(),
+            tmp_path,
+            state_manager=state,
+            observer=StatePersistingObserver(state, None),
+            stop_event=stop_event,
+        )
+
+        assert second.interrupted is False
+        assert second.success == 2
+        assert [row["id"] for row in destination.delivered] == [1, 2]
+        saved = state.get_last_sync(sync.name)
+        assert saved is not None and saved.last_cursor_value == "2"
+
 
 # ---------------------------------------------------------------------------
 # field_mappings (#415)
