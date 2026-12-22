@@ -1120,12 +1120,13 @@ class _BatchStoreMixin:
                 lease_expired = lease_expires <= timestamp
             else:
                 lease_expired = True
-            if current.state == "submitting" and lease_expired:
+            record_expired = _parse_timestamp(current.expires_at, "expires_at") <= timestamp
+            if current.state == "submitting" and (lease_expired or record_expired):
                 unknown = _replace_record(
                     current, state="submission_unknown", now=timestamp, lease=None
                 )
                 return unknown, unknown
-            if _parse_timestamp(current.expires_at, "expires_at") <= timestamp:
+            if record_expired:
                 expired = _replace_record(current, state="expired", now=timestamp, lease=None)
                 return expired, expired
             if current.lease is not None and not lease_expired:

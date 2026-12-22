@@ -1431,3 +1431,45 @@ def test_late_update_of_an_ambiguous_submission_never_expires_it(
         saved = store.get("enrich", config_fingerprint="fp-1")
         assert saved is not None
         assert saved.state == "submission_unknown"
+
+
+def test_claim_of_expired_record_with_active_submitting_lease_blocks_reuse(
+    tmp_path: Path,
+) -> None:
+    start = datetime.fromisoformat("2026-12-20T00:00:00+00:00")
+    late = start + timedelta(days=4)
+    for store in _stores(tmp_path):
+        store.create_prepared(_record())
+        prepared = store.get("enrich", config_fingerprint="fp-1")
+        assert prepared is not None
+        current = store.claim(
+            "enrich",
+            owner="worker",
+            lease_seconds=30 * 86400,
+            config_fingerprint="fp-1",
+            fencing_token=prepared.fencing_token,
+            now=start,
+        )
+        current = store.transition(
+            "enrich",
+            to_state="submitting",
+            owner=_lease_owner(current),
+            config_fingerprint="fp-1",
+            fencing_token=current.fencing_token,
+            now=start,
+        )
+
+        with pytest.raises(AiBatchInvalidTransitionError, match="submission_unknown"):
+            store.claim(
+                "enrich",
+                owner="recovery",
+                lease_seconds=60,
+                config_fingerprint="fp-1",
+                fencing_token=current.fencing_token,
+                now=late,
+            )
+
+        saved = store.get("enrich", config_fingerprint="fp-1")
+        assert saved is not None and saved.state == "submission_unknown"
+        with pytest.raises(AiBatchAlreadyExistsError):
+            store.create_prepared(_record("run-2"))
