@@ -107,7 +107,6 @@ class SQLServerDestination(BaseSqlDestination):
         self._managed_generated_column_reasons.clear()
         self._managed_database_case_insensitive = None
         self._replace_truncated = False
-        self._reset_swap_state()
 
     def supported_modes(self) -> frozenset[str]:
         """SQL Server supports replace, but not mirror."""
@@ -150,6 +149,11 @@ class SQLServerDestination(BaseSqlDestination):
         mode = str(sync_options.mode)
         if mode == "mirror":
             raise ValueError(_MIRROR_UNSUPPORTED_REASON)
+        if mode == "replace" and sync_options.replace_strategy == "swap":
+            raise ValueError(
+                "SQL Server replace_strategy: swap is not supported yet; use "
+                "replace_strategy: truncate."
+            )
         if mode not in {"full", "incremental", "upsert", "replace"}:
             raise ValueError(
                 f"SQL Server sync.mode: {mode} is not supported yet; use full, "
@@ -1120,6 +1124,7 @@ class SQLServerDestination(BaseSqlDestination):
         self._validate_writable_columns(cur, records, config)
         truncated_this_call = False
         if not self._replace_truncated:
+            self._validate_replace_truncate(cur, config)
             cur.execute(f"TRUNCATE TABLE {bracket_quote_ident(target)}")
             self._replace_truncated = True
             truncated_this_call = True
@@ -1133,6 +1138,7 @@ class SQLServerDestination(BaseSqlDestination):
                     # SQL Server rolls the TRUNCATE back with the failed batch.
                     # Re-issue it before the row-by-row replay, otherwise the
                     # replay would append to the old generation.
+                    self._validate_replace_truncate(cur, config)
                     cur.execute(f"TRUNCATE TABLE {bracket_quote_ident(target)}")
 
             self._write_replace_batch_skip(
@@ -1207,146 +1213,66 @@ class SQLServerDestination(BaseSqlDestination):
         return result
 
     @staticmethod
-    def _replace_swap_metadata_query() -> str:
-        """Return metadata needed to prove a SELECT-INTO shadow is safe."""
+    def _replace_truncate_preflight_query() -> str:
+        """Return the metadata needed before SQL Server TRUNCATE TABLE."""
         return (
             "SELECT t.object_id, "
             "CASE WHEN EXISTS ("
-            "SELECT 1 FROM sys.key_constraints AS kc "
-            "WHERE kc.parent_object_id = t.object_id "
-            "UNION ALL SELECT 1 FROM sys.check_constraints AS cc "
-            "WHERE cc.parent_object_id = t.object_id "
-            "UNION ALL SELECT 1 FROM sys.foreign_keys AS fk "
-            "WHERE fk.parent_object_id = t.object_id OR fk.referenced_object_id = t.object_id"
+            "SELECT 1 FROM sys.foreign_keys AS fk "
+            "WHERE fk.referenced_object_id = t.object_id"
             ") THEN 1 ELSE 0 END, "
-            "CASE WHEN EXISTS (SELECT 1 FROM sys.indexes AS i "
-            "WHERE i.object_id = t.object_id AND i.index_id > 0) THEN 1 ELSE 0 END, "
-            "CASE WHEN EXISTS (SELECT 1 FROM sys.default_constraints AS dc "
-            "WHERE dc.parent_object_id = t.object_id) THEN 1 ELSE 0 END, "
-            "CASE WHEN EXISTS (SELECT 1 FROM sys.columns AS c "
-            "WHERE c.object_id = t.object_id AND c.is_identity = 1) THEN 1 ELSE 0 END, "
-            "CASE WHEN EXISTS (SELECT 1 FROM sys.database_permissions AS dp "
-            "WHERE dp.major_id = t.object_id) THEN 1 ELSE 0 END, "
-            "CASE WHEN EXISTS (SELECT 1 FROM sys.triggers AS tr "
-            "WHERE tr.parent_id = t.object_id) THEN 1 ELSE 0 END, "
-            "CASE WHEN EXISTS (SELECT 1 FROM sys.columns AS c "
-            "JOIN sys.types AS ty ON ty.user_type_id = c.user_type_id "
-            "WHERE c.object_id = t.object_id AND (c.is_computed = 1 "
-            "OR ty.name IN ('timestamp', 'rowversion'))) THEN 1 ELSE 0 END "
+            "CASE WHEN EXISTS (SELECT 1 FROM sys.security_predicates AS sp "
+            "WHERE sp.target_object_id = t.object_id) THEN 1 ELSE 0 END, "
+            "CASE WHEN t.temporal_type <> 0 THEN 1 ELSE 0 END, "
+            "HAS_PERMS_BY_NAME(QUOTENAME(s.name) + N'.' + QUOTENAME(t.name), 'OBJECT', 'ALTER') "
             "FROM sys.tables AS t JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
             "WHERE s.name = %s AND t.name = %s"
         )
 
-    def _validate_replace_swap_metadata(self, cur: Any, config: SQLServerDestinationConfig) -> None:
+    def _validate_replace_truncate(self, cur: Any, config: SQLServerDestinationConfig) -> None:
+        """Refuse a destructive replace unless TRUNCATE is safe and authorized."""
         schema, table = _split_table(config.table, config.schema_)
-        cur.execute(self._replace_swap_metadata_query(), (schema, table))
-        row = cur.fetchone()
+        try:
+            cur.execute(self._replace_truncate_preflight_query(), (schema, table))
+            row = cur.fetchone()
+        except Exception as exc:
+            raise ValueError(
+                f"SQL Server cannot verify whether TRUNCATE TABLE is safe and permitted "
+                f"for {self._table_name(config)!r}; refusing before deleting anything."
+            ) from exc
+
         if not row or row[0] is None:
             raise ValueError(
-                f"SQL Server replace_strategy: swap requires an existing target table "
-                f"{self._table_name(config)!r}."
+                f"SQL Server TRUNCATE TABLE refused: target table {self._table_name(config)!r} "
+                "does not exist; refusing before deleting anything."
             )
-        labels = (
-            "constraints",
-            "indexes",
-            "defaults",
-            "identity",
-            "table permissions",
-            "triggers",
-            "computed/rowversion columns",
-        )
-        lost = [label for label, present in zip(labels, row[1:], strict=True) if bool(present)]
-        if lost:
-            joined = ", ".join(lost)
+        if len(row) < 5:
             raise ValueError(
-                f"SQL Server replace_strategy: swap would lose {joined} on "
-                f"{self._table_name(config)!r}; use replace_strategy: truncate or pre-provision "
-                "a plain table without those objects."
+                f"SQL Server cannot verify TRUNCATE TABLE safety metadata for "
+                f"{self._table_name(config)!r}; refusing before deleting anything."
             )
-
-    def _load_replace_swap(
-        self,
-        conn: Any,
-        cur: Any,
-        records: list[dict[str, Any]],
-        columns: list[str],
-        table: str,
-        sync_options: SyncOptions,
-        config: SQLServerDestinationConfig,
-    ) -> SyncResult:
-        del columns, table
-        target = self._table_name(config)
-        shadow = self._shadow_name(target)
-        shadow_preexisted = self._swap_shadow_created
-        self._validate_writable_columns(cur, records, config)
-        if not self._swap_shadow_created:
-            self._validate_replace_swap_metadata(cur, config)
-            cur.execute(f"DROP TABLE IF EXISTS {bracket_quote_ident(shadow)}")
-            cur.execute(
-                f"SELECT TOP (0) * INTO {bracket_quote_ident(shadow)} "
-                f"FROM {bracket_quote_ident(target)}"
+        reasons = (
+            (row[1], "the table is referenced by a foreign key"),
+            (row[2], "the table has a security policy"),
+            (row[3], "the table is system-versioned/temporal"),
+        )
+        for present, reason in reasons:
+            if bool(present):
+                raise ValueError(
+                    f"SQL Server TRUNCATE TABLE refused for {self._table_name(config)!r}: "
+                    f"{reason}; refusing before deleting anything."
+                )
+        permission = row[4]
+        if permission != 1:
+            reason = (
+                "missing ALTER permission required by TRUNCATE TABLE"
+                if permission == 0
+                else "could not verify ALTER permission required by TRUNCATE TABLE"
             )
-            self._swap_shadow_created = True
-            self._swap_table = target
-
-        result = SyncResult()
-        schema = self._resolve_schema(config)
-        if sync_options.on_error == "skip":
-
-            def restore_after_rollback() -> None:
-                if not shadow_preexisted:
-                    cur.execute(f"DROP TABLE IF EXISTS {bracket_quote_ident(shadow)}")
-                    cur.execute(
-                        f"SELECT TOP (0) * INTO {bracket_quote_ident(shadow)} "
-                        f"FROM {bracket_quote_ident(target)}"
-                    )
-
-            self._write_replace_batch_skip(
-                conn,
-                cur,
-                records,
-                result,
-                config,
-                schema,
-                shadow,
-                restore_after_rollback,
+            raise ValueError(
+                f"SQL Server TRUNCATE TABLE refused for {self._table_name(config)!r}: "
+                f"{reason}; refusing before deleting anything."
             )
-            return result
-
-        offset = 0
-        for run_columns, run_records in self._contiguous_signature_runs(records):
-            completed = self._write_rows(
-                conn,
-                cur,
-                run_records,
-                run_columns,
-                self._build_insert_sql(shadow, run_columns),
-                run_columns,
-                result,
-                offset,
-                schema=schema,
-                config=config,
-                batch_records=records,
-            )
-            if not completed:
-                cleanup_cur = conn.cursor()
-                try:
-                    cleanup_cur.execute(f"DROP TABLE IF EXISTS {bracket_quote_ident(shadow)}")
-                    self._commit_or_raise_delivery_unknown(conn)
-                finally:
-                    cleanup_cur.close()
-                self._reset_swap_state()
-                return result
-            offset += len(run_records)
-        self._commit_or_raise_delivery_unknown(conn)
-        return result
-
-    def _shadow_name(self, table: str) -> str:
-        schema, relation = _split_table(table, "dbo") if "." in table else (None, table)
-        shadow_relation = f"{relation}__drt_swap"
-        if len(shadow_relation) > 128:
-            raise ValueError("SQL Server replace-swap shadow table name exceeds 128 characters.")
-        return f"{schema}.{shadow_relation}" if schema else shadow_relation
 
     def _build_mirror_delete(
         self,
@@ -1723,90 +1649,3 @@ class SQLServerDestination(BaseSqlDestination):
         # explicit BEGIN would nest it, and one commit() would then leave the DDL
         # uncommitted.
         return True
-
-    def _build_swap_delete_count(self, table: str, shadow: str, upsert_cols: list[str]) -> Any:
-        equality = " AND ".join(
-            "(l.{column} = s.{column} OR (l.{column} IS NULL AND s.{column} IS NULL))".format(
-                column=bracket_quote_ident_part(column)
-            )
-            for column in upsert_cols
-        )
-        return (
-            f"SELECT COUNT(*) FROM {bracket_quote_ident(table)} AS l "
-            f"WHERE NOT EXISTS (SELECT 1 FROM {bracket_quote_ident(shadow)} AS s "
-            f"WHERE {equality})"
-        )
-
-    @staticmethod
-    def _sql_nliteral(value: str) -> str:
-        return "N'" + value.replace("'", "''") + "'"
-
-    def _old_name(self, table: str) -> str:
-        schema, relation = _split_table(table, "dbo") if "." in table else (None, table)
-        old_relation = f"{relation}__drt_old"
-        if len(old_relation) > 128:
-            raise ValueError("SQL Server replace-swap old table name exceeds 128 characters.")
-        return f"{schema}.{old_relation}" if schema else old_relation
-
-    def _complete_swap(self, conn: Any, cur: Any, table: str, shadow: str) -> None:
-        """Atomically rename the live and shadow tables with ``sp_rename``.
-
-        ``@newname`` is the unqualified relation name by SQL Server contract;
-        the source object is still bracket-quoted inside the string literal so
-        schema qualification and hostile identifier characters are preserved.
-        """
-        old = self._old_name(table)
-        old_schema, old_relation = _split_table(old, "dbo")
-        cur.execute(
-            "SELECT t.object_id FROM sys.tables AS t "
-            "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
-            "WHERE s.name = %s AND t.name = %s",
-            (old_schema, old_relation),
-        )
-        row = cur.fetchone()
-        if row and row[0] is not None:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            raise ValueError(
-                f"SQL Server replace-swap cannot proceed because old table {old!r} already exists."
-            )
-
-        table_q = bracket_quote_ident(table)
-        shadow_q = bracket_quote_ident(shadow)
-        old_relation = old.rsplit(".", 1)[-1]
-        table_relation = table.rsplit(".", 1)[-1]
-        try:
-            cur.execute(
-                f"EXEC sys.sp_rename @objname = {self._sql_nliteral(table_q)}, "
-                f"@newname = {self._sql_nliteral(old_relation)}, @objtype = N'OBJECT'"
-            )
-            cur.execute(
-                f"EXEC sys.sp_rename @objname = {self._sql_nliteral(shadow_q)}, "
-                f"@newname = {self._sql_nliteral(table_relation)}, @objtype = N'OBJECT'"
-            )
-            # pymssql already has an open transaction with autocommit off.
-            # Do not issue BEGIN TRANSACTION here: a nested BEGIN would leave
-            # one transaction level open after this commit.
-            conn.commit()
-        except Exception:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            raise
-
-        # Cleanup is deliberately a separate commit. A cleanup failure cannot
-        # undo an already committed atomic cutover, matching Postgres/MySQL.
-        cur.execute(self._build_drop_table(old))
-        conn.commit()
-
-    def _lock_swap_tables(self, cur: Any, table: str, shadow: str) -> None:
-        cur.execute(f"SELECT TOP (1) 1 FROM {bracket_quote_ident(table)} WITH (TABLOCKX, HOLDLOCK)")
-        cur.execute(
-            f"SELECT TOP (1) 1 FROM {bracket_quote_ident(shadow)} WITH (TABLOCKX, HOLDLOCK)"
-        )
-
-    def _build_drop_table(self, table: str) -> str:
-        return f"DROP TABLE IF EXISTS {bracket_quote_ident(table)}"

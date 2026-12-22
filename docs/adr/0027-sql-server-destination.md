@@ -2,7 +2,7 @@
 
 > Amendment for issue [#1461](https://github.com/drt-hub/drt/issues/1461): SQL
 > Server now supports `sync.mode: replace` with `replace_strategy: truncate`
-> and a plain-table `replace_strategy: swap`. Mirror remains deferred. The
+> only; `replace_strategy: swap` remains unsupported. Mirror remains deferred. The
 > implementation and SQL Server 2022 container tests are in
 > `drt/destinations/sqlserver.py` and
 > `tests/integration/local_sql/test_sqlserver_destination_smoke.py`.
@@ -76,8 +76,9 @@ and cleanup (`drt/destinations/sql_base.py:142-185`, `:588-600`). Its normal
 load path validates records and mirror scope, calls `prepare_table()`, opens a
 dialect connection, dispatches to dialect hooks, accumulates mirror keys, and
 always closes the cursor and connection (`drt/destinations/sql_base.py:602-688`).
-`finalize_sync()` performs replace-swap completion or the mirror delete pass and
-resets state even when finalization fails (`drt/destinations/sql_base.py:734-836`).
+`finalize_sync()` performs the mirror delete pass and resets state even when
+finalization fails (`drt/destinations/sql_base.py:734-836`). SQL Server's
+truncate replace has no destructive finalize step.
 The mirror helper deliberately skips deletion when no records were observed
 (`drt/destinations/sql_base.py:838-878`). SQL Server should reuse these seams,
 but a concrete class must not inherit a capability until every hook it declares
@@ -140,7 +141,7 @@ for write SQL. The following vendor behaviors are therefore requirements to
   included unique indexes, collations, and schema metadata as exposed through
   `pymssql`;
 - the 2100-parameter ceiling and any driver-specific placeholder expansion;
-- transactional behavior of `TRUNCATE TABLE`, `DELETE`, DDL, `sp_rename`, and
+- transactional behavior of `TRUNCATE TABLE`, `DELETE`, and DDL, and
   errors that leave a transaction doomed or a response ambiguous;
 - SQL Server, Azure SQL Database, Azure Synapse, and Microsoft Fabric Warehouse
   compatibility for every chosen statement and capability; and
@@ -386,14 +387,13 @@ columns are **verify before implementation**.
 The destination may declare `ModeCapable` only for modes with concrete tests.
 The first-release behavior is:
 
-- `sync.mode: replace` supports `replace_strategy: truncate`, which issues one
-  transactional `TRUNCATE TABLE` and commits each loaded batch independently;
-  a later failure can leave a partial replacement. `replace_strategy: swap`
-  stages a plain target table and uses two quoted `sp_rename` calls in one
-  transaction during `finalize_sync`. Before staging, it refuses any target
-  whose constraints, indexes, defaults, identity, table permissions, triggers,
-  or computed/rowversion columns would be lost. Container tests cover successful
-  cutover, failed-load preservation, metadata refusal, and delete-guard refusal.
+- `sync.mode: replace` supports `replace_strategy: truncate` only. It first
+  checks foreign-key references, security policies, system-versioned metadata,
+  and the `ALTER` permission required by `TRUNCATE TABLE`; inability to verify
+  any check is a refusal before deletion. It issues one transactional
+  `TRUNCATE TABLE` and commits each loaded batch independently, so a later
+  failure can leave a partial replacement. Container tests cover truncate
+  batches and protected-target refusal.
 - `sync.mode: mirror` is rejected in this release. `BaseSqlDestination`
   finalizes mirror on a separate connection, so the SQL Server destination
   cannot safely use a temporary relation, and its current parameterized
@@ -508,7 +508,6 @@ protocol.
 | `UPDATE` then `INSERT` without locking | Simpler, but two writers can race on a missing key. The destination must prove the locking/isolation pattern; an unlocked version is rejected. |
 | Row-by-row autocommit | Easier attribution, but it breaks batch atomicity and increases the ambiguous-commit surface. Batch-first writes with row-by-row replay only after a failure preserve the normal atomic path. |
 | `TRUNCATE` for every replace | Potentially fast, but foreign-key, identity, trigger, permission, and transaction semantics are **verify before implementation**. Use only after container tests; otherwise use the conservative transactional delete path. |
-| `sp_rename` shadow swap | Implemented only for plain tables after live verification of quoted renames, transaction rollback, table locks, and guard refusal. Tables with metadata that `SELECT INTO` would lose are rejected before staging. |
 | Temp-table/TVP bulk upsert immediately | Could reduce round trips, but temp connection lifetime, TVP support, permissions, generated-column handling, and the 2100-parameter interaction are **verify before implementation**. Start with a correctness path and add set-based staging only with tests. |
 | Claim Synapse/Fabric/Azure SQL compatibility from TDS similarity | Protocol similarity does not prove statement, transaction, DDL, MERGE, or driver behavior. These targets are explicitly not verified. |
 
@@ -570,7 +569,7 @@ The destination must fail closed when an unsupported capability is requested:
 | 2. Insert and keyed write core | Implement parameterized insert and transaction-scoped `UPDATE`-then-`INSERT`; reject duplicate/null keys; implement parameter budget, batch rollback with row-by-row replay, row errors, rollback, and delivery-unknown handling. | Unit driver doubles plus SQL Server container prove commit/rollback, row attribution, duplicate handling, 2100-boundary splits, and concurrent-key behavior. |
 | 3. Managed tables and types | Implement catalog introspection, conservative mappings, identity/rowversion/computed exclusion/error rules, `manage_table`, and dry-run/plan DDL reporting. | ADR 0016 matrix passes against a real container; no destructive schema changes; reset state is proven on all exits. |
 | 4. Query and plan/diff | Implement `QueryableDestination`, keyed target read-back, query.py fetch paths, diff limitations, and plan coverage. | `drt test`, dry-run diff, plan, and exact-replay read-only tests show no writes/DDL. |
-| 5. Replace and mirror | Prove transactional truncate and plain-table `sp_rename` swap; keep mirror deferred until bounded finalization staging and delete guards are independently proven. | Container tests cover truncate batches, swap cutover/failure, metadata refusal, delete guards, and restart cleanup. |
+| 5. Replace and mirror | Prove transactional truncate with a fail-closed preflight; keep swap and mirror deferred until independently proven. | Container tests cover truncate batches and refusal of foreign-key, security-policy, temporal, and permission-protected targets. |
 | 6. Backfill and hooks | Add `WindowedBackfillCapable` only for the verified integer-key subset. Add destination hooks only if ADR 0022's executor contract is implemented. | Backfill allowlist and key-equality tests pass; hooks remain rejected unless fully verified. |
 | 7. Documentation and drift | Add connector docs, plan coverage, README/skill inventory entries, local smoke wiring, and any generated indexes if introduced. | `scripts/check_drift.sh`, docs tests, full unit suite, and local SQL smoke pass; no cloud smoke is added. |
 
@@ -580,7 +579,7 @@ The destination must fail closed when an unsupported capability is requested:
 |---|---|---|---|
 | Unit | Config validation, lazy import, quoting, type mapping, parameter budgeting, SQL construction, row-error indexing, retry classification, capability gates, and no-secret serialization. | No network, no cloud. | Required. |
 | Driver-double contract | Simulated batch rollback/replay, commit/rollback, 2100-boundary, generated-column metadata, duplicate-key, connection failure, and ambiguous-commit paths. | No network, no cloud. | Required but insufficient alone for SQL validity. |
-| Local SQL Server container | Real `pymssql` connection, SQL auth, insert/merge, locking, transactions, types, managed DDL, replace/mirror, plan read-back, and cleanup. | Docker only; no cloud spend. Add to `tests/integration/local_sql` and gate with `require_docker()`. | Required before claiming the corresponding capability. |
+| Local SQL Server container | Real `pymssql` connection, SQL auth, insert/merge, locking, transactions, types, managed DDL, truncate replace, plan read-back, and cleanup. | Docker only; no cloud spend. Add to `tests/integration/local_sql` and gate with `require_docker()`. | Required before claiming the corresponding capability. |
 | CI | Run unit/driver-double tests in the existing CI SQL-extra install; run the container tier when the runner's Docker daemon is available, otherwise skip with the established local-smoke gate. | Existing CI runner; no new hosted service. | Required wiring. |
 | Live cloud/vendor smoke | Azure SQL Database, Azure Synapse, Fabric Warehouse, or other hosted SQL Server variants. | Prohibited for this non-priority connector under this ADR. | **Not verified; out of scope.** |
 
@@ -614,9 +613,9 @@ Recommended answers for this draft:
 9. **Types:** use declared contracts where available; otherwise conservative
    `datetime2(7)`, `nvarchar(max)` for text/JSON, `bit`, `bigint`, and
    target-declared decimal/UUID types, all verified by container round-trips.
-10. **Replace:** support the proven transactional truncate path and a plain-table
-    `sp_rename` swap; refuse swap when constraints, indexes, defaults, identity,
-    table permissions, triggers, or generated columns would be lost.
+10. **Replace:** support only the proven transactional truncate path, with a
+    fail-closed preflight for foreign keys, security policies, system-versioned
+    tables, and `ALTER` permission.
 11. **Mirror:** require a key and non-empty-source guard; implement a bounded
     server-side anti-join; defer `tracked`/`diff` until independently tested.
 12. **Managed tables:** follow ADR 0016, default off/fail, nullable additions

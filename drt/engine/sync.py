@@ -3949,7 +3949,7 @@ def _run_sync_body(
             new_cursor_value = durable_cursor_value
 
     # Duck-typed end-of-sync hook for non-staged destinations
-    # (e.g. swap-finalize for replace_strategy=swap on Postgres/MySQL/ClickHouse/SQL Server).
+    # (e.g. swap-finalize for replace_strategy=swap on Postgres/MySQL/ClickHouse).
     # The hook is intentionally NOT a Protocol — destinations opt in by simply
     # defining a finalize_sync() method.
     if not is_staged and not dry_run and stream_consumed and not contract_failed:

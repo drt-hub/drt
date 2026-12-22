@@ -36,14 +36,17 @@ metadata before every merge. This constraint check is mandatory even when
 so merge performs this one key-metadata read before writing.
 `mode: insert` is append-only and does not imply idempotency.
 
-The sync-level `mode: replace` is supported with both `replace_strategy: truncate`
-(the default) and `replace_strategy: swap`:
+The sync-level `mode: replace` supports `replace_strategy: truncate` only:
 
 ```yaml
 sync:
   mode: replace
-  replace_strategy: swap      # truncate (default) | swap
+  replace_strategy: truncate  # the only SQL Server strategy
 ```
+
+`replace_strategy: swap` is rejected during sync configuration validation with a
+`not supported yet` error. The SQL Server destination does not stage or rename a
+shadow table.
 
 ### Managed destination tables
 
@@ -86,22 +89,27 @@ to every row. Connection/timeout failures, including `OperationalError`,
 `InterfaceError`, `MSSQLDriverException`, `20003`, `20006`, `20047`, and
 `08S01`, are delivery-unknown and reset the connection.
 
-`replace_strategy: truncate` issues `TRUNCATE TABLE` once, then inserts each batch
-in its own transaction. A later failed or interrupted batch can therefore leave
-an empty or partial replacement, matching the documented multi-batch truncate
-contract on the other SQL destinations. Use `replace_strategy: swap` when the
-original table must remain intact until the complete replacement is ready.
+`replace_strategy: truncate` first performs a read-only preflight. It refuses
+before issuing any destructive statement, naming the reason, when the target is
+referenced by a foreign key, has a security policy, is system-versioned/temporal,
+or the executing principal lacks the `ALTER` permission required by
+`TRUNCATE TABLE`. If the safety or permission metadata cannot be verified, drt
+also refuses; it never falls back silently to `DELETE`.
 
-Swap stages into `<table>__drt_swap` and `finalize_sync` atomically renames the
-live table to `<table>__drt_old` and the shadow to the live name with two quoted
-`sys.sp_rename` calls in one transaction. No explicit `BEGIN TRANSACTION` is
-issued because `pymssql` already owns the open transaction. The target must
-already exist and be a plain table: before staging, drt refuses swap if it would
-lose constraints, indexes, defaults, identity, table permissions, triggers, or
-computed/rowversion columns. In those cases the error names the metadata and
-suggests `replace_strategy: truncate`; the live table is not touched. An
-interrupted run can leave the unpromoted shadow, which is safe to remove
-manually after verifying that no run is still using it.
+After the preflight, drt issues `TRUNCATE TABLE` once and inserts each batch in
+its own transaction. The resulting failure/interruption contract is explicit:
+
+- A preflight refusal leaves the existing table and its rows unchanged.
+- If the first batch fails before its transaction commits, a confirmed rollback
+  leaves the existing table unchanged. If transaction delivery is unknown, the
+  table may contain either the old rows or a partial replacement and must be
+  inspected before replay.
+- Once a batch commits, those rows are durable. A later failed or interrupted
+  run leaves the committed replacement prefix in the table; it does not restore
+  earlier rows. With `on_error: skip`, rows that replay successfully in the
+  failed batch may also be committed, while failed rows are omitted.
+- An interruption never triggers a finalize-time repair or a hidden `DELETE`.
+  Resume deliberately with another replace run after inspecting the table.
 
 Mirror mode, custom destination hooks, and windowed backfill remain unsupported.
 

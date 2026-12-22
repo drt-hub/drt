@@ -1485,6 +1485,11 @@ class SyncConfig(BaseModel):
     def _check_sqlserver_supported_shape(self) -> SyncConfig:
         if not isinstance(self.destination, SQLServerDestinationConfig):
             return self
+        if self.sync.mode == "replace" and self.sync.replace_strategy == "swap":
+            raise ValueError(
+                "SQL Server replace_strategy: swap is not supported yet; use "
+                "replace_strategy: truncate."
+            )
         if self.sync.mode == "mirror":
             raise ValueError(
                 "SQL Server sync.mode: mirror is not supported yet; use append-only "

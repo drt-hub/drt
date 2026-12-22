@@ -14,7 +14,6 @@ import pytest
 from drt.config.models import SQLServerDestinationConfig, SyncOptions
 from drt.destinations.sql_utils import bracket_quote_ident
 from drt.destinations.sqlserver import SQLServerDestination
-from drt.engine.guards import GuardTripped
 
 from .conftest import require_docker, should_skip_sqlserver_startup_failure
 
@@ -223,109 +222,110 @@ def test_sqlserver_replace_truncate_rebuilds_across_batches(sqlserver: Any) -> N
     ]
 
 
-def test_sqlserver_replace_swap_cuts_over_plain_table_and_cleans_shadow(sqlserver: Any) -> None:
-    table = "dbo.drt_sqlserver_replace_swap"
-    _drop(sqlserver, table)
-    _execute(
-        sqlserver,
-        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL, [name] NVARCHAR(50) NULL)",
-    )
-    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99, 'stale')")
-    config = _config(sqlserver, table)
-    options = SyncOptions(mode="replace", replace_strategy="swap")
-    destination = SQLServerDestination()
-
-    assert destination.load([{"id": 1, "name": "one"}], config, options).success == 1
-    assert destination.load([{"id": 2, "name": "two"}], config, options).success == 1
-    destination.finalize_sync(config, options)
-
-    assert _rows(
-        sqlserver, f"SELECT [id], [name] FROM {bracket_quote_ident(table)} ORDER BY [id]"
-    ) == [
-        (1, "one"),
-        (2, "two"),
-    ]
-    assert not _table_exists(sqlserver, f"{table}__drt_swap")
-    assert not _table_exists(sqlserver, f"{table}__drt_old")
-
-
-def test_sqlserver_replace_swap_failed_load_leaves_original_table_intact(sqlserver: Any) -> None:
-    table = "dbo.drt_sqlserver_replace_swap_failure"
-    _drop(sqlserver, table)
-    _execute(
-        sqlserver,
-        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL, [name] NVARCHAR(50) NULL)",
-    )
-    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99, 'original')")
-    config = _config(sqlserver, table)
-    options = SyncOptions(mode="replace", replace_strategy="swap", on_error="fail")
-
-    result = SQLServerDestination().load(
-        [{"id": 1, "name": "new"}, {"id": "not-an-int", "name": "bad"}],
-        config,
-        options,
-    )
-
-    assert result.success == 0
-    assert _rows(sqlserver, f"SELECT [id], [name] FROM {bracket_quote_ident(table)}") == [
-        (99, "original")
-    ]
-    assert not _table_exists(sqlserver, f"{table}__drt_swap")
-
-
-def test_sqlserver_replace_swap_refuses_metadata_without_touching_live_table(
+def test_sqlserver_replace_truncate_refuses_foreign_key_reference_before_delete(
     sqlserver: Any,
 ) -> None:
-    table = "dbo.drt_sqlserver_replace_swap_metadata"
-    _drop(sqlserver, table)
+    parent = "dbo.drt_sqlserver_replace_fk_parent"
+    child = "dbo.drt_sqlserver_replace_fk_child"
+    _drop(sqlserver, child)
+    _drop(sqlserver, parent)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(parent)} ([id] INT NOT NULL PRIMARY KEY)",
+    )
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(child)} ("
+        f"[id] INT NOT NULL, [parent_id] INT NOT NULL, "
+        f"CONSTRAINT [fk_drt_sqlserver_replace] FOREIGN KEY ([parent_id]) "
+        f"REFERENCES {bracket_quote_ident(parent)} ([id]))",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(parent)} VALUES (99)")
+
+    with pytest.raises(ValueError, match="referenced by a foreign key"):
+        SQLServerDestination().load(
+            [{"id": 1}],
+            _config(sqlserver, parent),
+            SyncOptions(mode="replace"),
+        )
+
+    assert _rows(sqlserver, f"SELECT [id] FROM {bracket_quote_ident(parent)}") == [(99,)]
+
+
+def test_sqlserver_replace_truncate_refuses_system_versioned_table_before_delete(
+    sqlserver: Any,
+) -> None:
+    table = "dbo.drt_sqlserver_replace_temporal"
+    history = "dbo.drt_sqlserver_replace_temporal_history"
+    _execute(
+        sqlserver,
+        f"IF OBJECT_ID(N'{table}', N'U') IS NOT NULL "
+        f"BEGIN ALTER TABLE {bracket_quote_ident(table)} SET (SYSTEM_VERSIONING = OFF); "
+        f"DROP TABLE {bracket_quote_ident(table)}; END",
+    )
+    _drop(sqlserver, history)
     _execute(
         sqlserver,
         f"CREATE TABLE {bracket_quote_ident(table)} ("
-        "[id] INT IDENTITY(1,1) NOT NULL PRIMARY KEY, "
-        "[name] NVARCHAR(50) NULL DEFAULT 'original')",
+        "[id] INT NOT NULL PRIMARY KEY, "
+        "[valid_from] DATETIME2 GENERATED ALWAYS AS ROW START NOT NULL "
+        "CONSTRAINT [df_drt_temporal_from] DEFAULT SYSUTCDATETIME(), "
+        "[valid_to] DATETIME2 GENERATED ALWAYS AS ROW END NOT NULL "
+        "CONSTRAINT [df_drt_temporal_to] DEFAULT CONVERT("
+        "DATETIME2, '9999-12-31 23:59:59.9999999'), "
+        "PERIOD FOR SYSTEM_TIME ([valid_from], [valid_to])) "
+        f"WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = {bracket_quote_ident(history)}))",
     )
-    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} ([name]) VALUES ('original')")
-    config = _config(sqlserver, table)
-    options = SyncOptions(mode="replace", replace_strategy="swap")
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} ([id]) VALUES (99)")
 
-    with pytest.raises(ValueError, match="constraints.*indexes.*defaults.*identity"):
-        SQLServerDestination().load([{"name": "new"}], config, options)
+    with pytest.raises(ValueError, match="system-versioned/temporal"):
+        SQLServerDestination().load(
+            [{"id": 1}],
+            _config(sqlserver, table),
+            SyncOptions(mode="replace"),
+        )
 
-    assert _rows(sqlserver, f"SELECT [name] FROM {bracket_quote_ident(table)}") == [("original",)]
-    assert not _table_exists(sqlserver, f"{table}__drt_swap")
+    assert _rows(sqlserver, f"SELECT [id] FROM {bracket_quote_ident(table)}") == [(99,)]
 
 
-def test_sqlserver_replace_swap_delete_guard_preserves_live_table(sqlserver: Any) -> None:
-    table = "dbo.drt_sqlserver_replace_swap_guard"
+def test_sqlserver_replace_truncate_refuses_security_policy_before_delete(
+    sqlserver: Any,
+) -> None:
+    table = "dbo.drt_sqlserver_replace_rls"
+    function = "dbo.drt_sqlserver_replace_rls_predicate"
+    policy = "dbo.drt_sqlserver_replace_rls_policy"
+    _execute(
+        sqlserver,
+        f"IF EXISTS (SELECT 1 FROM sys.security_policies WHERE "
+        f"name = N'{policy.rsplit('.', 1)[1]}') "
+        f"DROP SECURITY POLICY {bracket_quote_ident(policy)}; "
+        f"IF OBJECT_ID(N'{function}', N'IF') IS NOT NULL DROP FUNCTION "
+        f"{bracket_quote_ident(function)};",
+    )
     _drop(sqlserver, table)
+    _execute(sqlserver, f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NOT NULL)")
     _execute(
         sqlserver,
-        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL, [name] NVARCHAR(50) NULL)",
+        f"CREATE FUNCTION {bracket_quote_ident(function)} (@id INT) "
+        "RETURNS TABLE WITH SCHEMABINDING AS "
+        "RETURN SELECT 1 AS fn_securitypredicate_result WHERE @id = @id",
     )
     _execute(
         sqlserver,
-        f"INSERT INTO {bracket_quote_ident(table)} VALUES (1, 'one'), (2, 'two'), (3, 'three')",
+        f"CREATE SECURITY POLICY {bracket_quote_ident(policy)} "
+        f"ADD FILTER PREDICATE {bracket_quote_ident(function)} ([id]) "
+        f"ON {bracket_quote_ident(table)} WITH (STATE = ON)",
     )
-    config = _config(sqlserver, table, upsert_key=["id"])
-    options = SyncOptions(
-        mode="replace",
-        replace_strategy="swap",
-        guards={"max_deletes": 1},  # type: ignore[arg-type]
-    )
-    destination = SQLServerDestination()
-    destination.load([{"id": 1, "name": "one"}], config, options)
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99)")
 
-    with pytest.raises(GuardTripped):
-        destination.finalize_sync(config, options)
+    with pytest.raises(ValueError, match="has a security policy"):
+        SQLServerDestination().load(
+            [{"id": 1}],
+            _config(sqlserver, table),
+            SyncOptions(mode="replace"),
+        )
 
-    assert _rows(
-        sqlserver, f"SELECT [id], [name] FROM {bracket_quote_ident(table)} ORDER BY [id]"
-    ) == [
-        (1, "one"),
-        (2, "two"),
-        (3, "three"),
-    ]
-    assert not _table_exists(sqlserver, f"{table}__drt_swap")
+    assert _rows(sqlserver, f"SELECT [id] FROM {bracket_quote_ident(table)}") == [(99,)]
 
 
 def test_sqlserver_managed_table_appends_nullable_column(sqlserver: Any) -> None:
