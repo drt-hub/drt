@@ -2,6 +2,9 @@
 
 This document is optimized for LLM consumption. It gives you the full context needed to help users configure, debug, and extend drt.
 
+For the generated SQL/warehouse destination capability matrix, including test evidence tiers,
+see [`docs/guides/destination-capability-matrix.md`](../guides/destination-capability-matrix.md).
+
 ## What is drt?
 
 **drt** (data reverse tool) is a CLI tool that syncs data from a data warehouse to external services, declaratively via YAML.
