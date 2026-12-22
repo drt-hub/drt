@@ -308,9 +308,11 @@ class DeltaLakeDestination:
                 "Delta Lake commit delivery is unknown: the commit may have "
                 "succeeded, but its application marker was not observed. "
                 "Inspect the table and replay explicitly if needed.",
-                cause=exc,
+                # delta-rs text can carry resolved storage options, so only the
+                # exception type leaves this function.
+                cause=RuntimeError(type(exc).__name__),
                 attempt=1,
-            ) from exc
+            ) from None
 
     def load(
         self,

@@ -132,6 +132,30 @@ def _convert_arrow_array(
         ) from None
 
 
+def _survives_arrow(original: Any, restored: Any) -> bool:
+    """Whether a nested value read back from Arrow is the value that went in.
+
+    Arrow picks one type per nested field, so ``[2**53 + 1, 0.5]`` silently
+    becomes floats. Comparing the result covers every such promotion.
+    """
+    if original is None or restored is None:
+        return original is None and restored is None
+    if isinstance(original, Mapping):
+        # Arrow adds None for struct fields that only other rows have.
+        return isinstance(restored, Mapping) and all(
+            _survives_arrow(original.get(key), item) for key, item in restored.items()
+        )
+    if isinstance(original, Sequence) and not isinstance(original, (str, bytes, bytearray)):
+        return (
+            isinstance(restored, list)
+            and len(original) == len(restored)
+            and all(_survives_arrow(*pair) for pair in zip(original, restored))
+        )
+    if isinstance(original, (bool, int, float, Decimal)) and type(original) is not type(restored):
+        return False
+    return bool(original == restored) or (original != original and restored != restored)
+
+
 def records_to_arrow_table(
     records: Sequence[Mapping[str, Any]], *, extra: str = "deltalake"
 ) -> Any:
@@ -170,7 +194,13 @@ def records_to_arrow_table(
                 raise ValueError(f"Arrow column {column!r} exceeds decimal256 precision.")
             arrays[column] = _convert_arrow_array(pa, column, values, arrow_type=decimal_type)
         else:
-            arrays[column] = _convert_arrow_array(pa, column, values)
+            array = _convert_arrow_array(pa, column, values)
+            if kind in {"list", "struct"} and not _survives_arrow(values, array.to_pylist()):
+                raise TypeError(
+                    f"Arrow column {column!r} mixes nested value types that Arrow would "
+                    "change; use one type per nested field."
+                )
+            arrays[column] = array
     return pa.table(arrays)
 
 

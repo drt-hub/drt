@@ -419,7 +419,9 @@ providers, but these tests do not prove a writer.
 ### Tier 1 — real local files and engines, no cloud
 
 Run on every PR that touches the writers, with the real `deltalake`, PyArrow,
-PyIceberg, and a real DuckDB/SQL engine where used.
+PyIceberg, and a real DuckDB/SQL engine where used. The table lists what can be
+proven locally, not what has shipped: the first Delta writer covers insert and
+keyed merge into existing tables only, without plan/diff read-back.
 
 | Locally provable | Not locally provable |
 |---|---|

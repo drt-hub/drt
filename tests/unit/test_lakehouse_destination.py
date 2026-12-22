@@ -243,3 +243,31 @@ def test_registry_contains_only_the_working_delta_destination_entry() -> None:
     assert "deltalake" in registry.registered_destination_types()
     assert "iceberg" not in registry.registered_destination_types()
     assert registry._destination_registry["deltalake"][1].__class__.__name__ == "_LazyConnector"
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [[2**53 + 1, 0.5]],
+        [{"n": 2**53 + 1}, {"n": 0.5}],
+        [{"a": [1]}, {"a": [1.5]}],
+    ],
+)
+def test_nested_values_arrow_would_change_are_rejected(values: list[object]) -> None:
+    pytest.importorskip("pyarrow")
+    with pytest.raises(TypeError, match="'payload'") as error:
+        records_to_arrow_table([{"payload": value} for value in values])
+    assert str(2**53 + 1) not in str(error.value)
+
+
+def test_exact_nested_values_are_kept() -> None:
+    pytest.importorskip("pyarrow")
+    values = [
+        {"id": 2**53 + 1, "tags": ["a", None], "score": 0.5},
+        {"id": 1, "extra": {"ok": True}},
+    ]
+    table = records_to_arrow_table([{"payload": value} for value in values])
+    restored = table["payload"].to_pylist()
+    assert restored[0]["id"] == 2**53 + 1
+    assert restored[0]["tags"] == ["a", None]
+    assert restored[1]["extra"] == {"ok": True}

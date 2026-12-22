@@ -346,10 +346,13 @@ class _DeltaRsValidationError(DeltaLakeDestination):
 
 def test_unproven_commit_is_delivery_unknown_and_is_not_retried(tmp_path: Path) -> None:
     location = _table(tmp_path)
-    with pytest.raises(DeliveryUnknownError, match="delivery is unknown"):
+    with pytest.raises(DeliveryUnknownError, match="delivery is unknown") as error:
         _CommitBeforeRaise().load(
             [{"id": 2, "name": "two", "score": 20}], _config(location), _options()
         )
+    # Raw delta-rs text can carry storage options; only the type is kept.
+    assert str(error.value.cause) == "TimeoutError"
+    assert error.value.__cause__ is None
     assert _rows(location) == [{"id": 1, "name": "one", "score": 10}]
 
 
