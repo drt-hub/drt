@@ -510,7 +510,9 @@ class AnthropicAdapter(AiClient):
     ) -> AiProviderError:
         status = response.status_code
         retry_after = parse_retry_after(response.headers.get("retry-after"))
-        if creation and (status in {408, 429} or status >= 500):
+        if creation and status == 429:
+            category = "retryable"  # rejected, so no batch exists (ADR 0028)
+        elif creation and (status == 408 or status >= 500):
             category = "delivery_unknown"
         elif operation in {"status retrieval", "results retrieval"} and (
             status in {408, 429} or status >= 500
@@ -548,6 +550,16 @@ class AnthropicAdapter(AiClient):
                     headers=self._batch_headers(key),
                     content=content,
                 ) as response:
+                    if not response.is_success:
+                        # Errors are classified from the status and headers alone.
+                        return httpx.Response(
+                            response.status_code,
+                            headers={
+                                name: value
+                                for name, value in response.headers.items()
+                                if name.lower() == "retry-after"
+                            },
+                        )
                     response_body = bytearray()
                     for chunk in response.iter_bytes():
                         response_body.extend(chunk)
@@ -558,10 +570,6 @@ class AnthropicAdapter(AiClient):
                                 f"outcome category is {category}.",
                                 request_sent=True,
                                 status_code=response.status_code,
-                                retry_after_seconds=parse_retry_after(
-                                    response.headers.get("retry-after")
-                                    or response.headers.get("Retry-After")
-                                ),
                                 error_code=category,
                             )
                     # The body is already decoded, so its encoding must not be applied again.

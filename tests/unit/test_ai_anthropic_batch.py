@@ -323,14 +323,14 @@ def test_batch_submit_checks_the_cumulative_body_bound_after_each_request() -> N
 
 
 @pytest.mark.parametrize("operation", ["creation", "status", "cancellation"])
-@pytest.mark.parametrize("status", [200, 500])
+@pytest.mark.parametrize("status", [200, 400, 429, 500])
 def test_batch_metadata_response_body_cap_applies_to_success_and_error(
     operation: str, status: int
 ) -> None:
     body = b"private provider body " + b"x" * (1024 * 1024)
 
     def handler(request: httpx.Request) -> httpx.Response:
-        return httpx.Response(status, content=body, request=request)
+        return httpx.Response(status, content=body, headers={"Retry-After": "7"}, request=request)
 
     adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
     with pytest.raises(AiProviderError) as error:
@@ -340,9 +340,13 @@ def test_batch_metadata_response_body_cap_applies_to_success_and_error(
             adapter.retrieve_batch_status("msgbatch_cap")
         else:
             adapter.cancel_batch("msgbatch_cap")
-    assert error.value.error_code == (
-        "delivery_unknown" if operation == "creation" else "invalid_response"
-    )
+    # Only a 200 is subject to the cap; an error keeps the category of its status.
+    creation = {200: "delivery_unknown", 400: "fatal", 429: "retryable", 500: "delivery_unknown"}
+    status_read = {200: "invalid_response", 400: "fatal", 429: "retryable", 500: "retryable"}
+    cancellation = {**status_read, 429: "fatal"}
+    expected = {"creation": creation, "status": status_read, "cancellation": cancellation}
+    assert error.value.error_code == expected[operation][status]
+    assert error.value.retry_after_seconds == (None if status == 200 else 7.0)
     assert error.value.request_sent is True
     assert "private provider body" not in str(error.value)
 
@@ -501,7 +505,7 @@ def test_batch_result_that_violates_the_config_schema_is_invalid_output(tmp_path
         (404, "fatal"),
         (413, "fatal"),
         (408, "delivery_unknown"),
-        (429, "delivery_unknown"),
+        (429, "retryable"),
         (500, "delivery_unknown"),
         (529, "delivery_unknown"),
     ],
