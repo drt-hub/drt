@@ -935,7 +935,7 @@ alerts:
 destination:
   type: duckdb
   database: ./data/warehouse.duckdb  # local file path; in-memory is unsupported
-  table: main.users                  # local table; schema-qualified names are supported
+  table: main.users                  # local table or schema.table; no catalog support
   mode: merge                        # insert (default) | merge
   upsert_key: [id]                   # required for merge; PRIMARY KEY or UNIQUE
   manage_table: true                 # optional managed CREATE/ALTER

@@ -22,6 +22,7 @@ from drt.destinations.duckdb_types import (
     decimal_quantize,
     infer_managed_duckdb_type,
     json_bind,
+    managed_duckdb_type,
     value_fits,
 )
 from drt.destinations.row_errors import RowError, record_preview
@@ -335,11 +336,31 @@ class DuckDBDestination:
         ]
 
     @classmethod
-    def _managed_type_map(cls, records: list[dict[str, Any]], columns: list[str]) -> dict[str, str]:
+    def _managed_type_map(
+        cls,
+        records: list[dict[str, Any]],
+        columns: list[str],
+        source_types: dict[str, str] | None = None,
+    ) -> dict[str, str]:
         inferred: dict[str, str] = {}
         for column in columns:
             values = cls._managed_column_values(records, column)
-            data_type = infer_managed_duckdb_type(values, column)
+            source_type: str | None = None
+            if source_types:
+                source_type = source_types.get(column)
+                if source_type is None:
+                    matches = [
+                        data_type
+                        for name, data_type in source_types.items()
+                        if name.casefold() == column.casefold()
+                    ]
+                    if len(matches) == 1:
+                        source_type = matches[0]
+            # sync.columns types are validated by the config and always map. A name
+            # drt does not know can only be another database's metadata, which must
+            # not block a load that inference can handle.
+            mapped_type = managed_duckdb_type(source_type) if source_type is not None else None
+            data_type = mapped_type or infer_managed_duckdb_type(values, column)
             reason = next(
                 (
                     value_reason
@@ -612,7 +633,9 @@ class DuckDBDestination:
         if dry_run and self._managed_dry_run_created:
             info = [(column, "") for column in self._managed_known_columns.values()]
         elif dry_run and not database_exists:
-            info = []
+            # A dry-run may omit DDL execution, not the destination's file
+            # precondition. Opening a missing path normally creates it.
+            self._require_database_file(database)
         else:
             connection = (
                 self._connect_read_only(config) if dry_run else self._connect_for_write(config)
@@ -653,7 +676,7 @@ class DuckDBDestination:
                     sync_options._managed_table_unavailable_reason = message
                     return TablePreparation(records)
                 raise ValueError(message)
-            inferred = self._managed_type_map(records, columns)
+            inferred = self._managed_type_map(records, columns, sync_options._source_column_types)
             statement = self._managed_create_sql(config, columns, inferred, active_keys)
             ddl.append(statement)
             self._managed_known_columns = normalized_columns
@@ -695,7 +718,7 @@ class DuckDBDestination:
                 f"{config.table!r}; only columns already shared with the table will be loaded."
             )
         elif unseen:
-            inferred = self._managed_type_map(records, unseen)
+            inferred = self._managed_type_map(records, unseen, sync_options._source_column_types)
             ddl = [
                 self._managed_add_column_sql(config, column, inferred[column]) for column in unseen
             ]

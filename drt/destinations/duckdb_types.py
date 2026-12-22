@@ -66,6 +66,57 @@ _NESTED_LEAF_IDS = frozenset(
     type_id for type_id, support in _DUCKDB_TYPE_SUPPORT.items() if support.nested_leaf
 )
 
+# Managed-table declarations use drt's portable contract vocabulary. Source
+# metadata may additionally provide SQL/DuckDB spellings; keeping both here
+# makes CREATE and ALTER use one mapping and one value-fidelity contract.
+_MANAGED_DUCKDB_TYPE_MAP = {
+    "string": "VARCHAR",
+    "text": "VARCHAR",
+    "varchar": "VARCHAR",
+    "char": "VARCHAR",
+    "bpchar": "VARCHAR",
+    "number": "DOUBLE",
+    "double": "DOUBLE",
+    "double precision": "DOUBLE",
+    "float": "DOUBLE",
+    "real": "DOUBLE",
+    "integer": "BIGINT",
+    "int": "BIGINT",
+    "int2": "BIGINT",
+    "int4": "BIGINT",
+    "int8": "BIGINT",
+    "tinyint": "BIGINT",
+    "smallint": "BIGINT",
+    "bigint": "BIGINT",
+    "hugeint": "HUGEINT",
+    "boolean": "BOOLEAN",
+    "bool": "BOOLEAN",
+    "timestamp": "TIMESTAMPTZ",
+    "timestamptz": "TIMESTAMPTZ",
+    "timestamp with time zone": "TIMESTAMPTZ",
+    "timestamp without time zone": "TIMESTAMP",
+    "date": "DATE",
+    "time": "TIME",
+    "json": "JSON",
+    "blob": "BLOB",
+    "binary": "BLOB",
+    "uuid": "UUID",
+}
+
+
+def managed_duckdb_type(source_type: str) -> str | None:
+    """Map a portable or source-metadata type to a managed DuckDB type."""
+    normalized = " ".join(source_type.strip().casefold().split())
+    mapped = _MANAGED_DUCKDB_TYPE_MAP.get(normalized)
+    if mapped is not None:
+        return mapped
+    if normalized.startswith(("decimal(", "numeric(")):
+        return normalized.upper().replace("NUMERIC", "DECIMAL", 1)
+    # Nested types stay unmapped: their text cannot be checked against values, so
+    # the caller infers a type from the values instead.
+    return None
+
+
 # The client refuses wider Python ints for every supported target type.
 _BINDER_INT_MIN = -(2**127)
 _BINDER_INT_MAX = 2**128 - 1

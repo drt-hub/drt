@@ -55,7 +55,9 @@ destination supports opt-in managed `CREATE TABLE` / nullable `ADD COLUMN`
 DDL, but not replace/mirror, backfill or hooks. `drt test`,
 `drt run --dry-run --diff`, and `drt plan` read existing target rows through a
 read-only DuckDB connection; these commands never create the database file or
-write to it. DuckDB destination planning is available for the supported
+write to it. `destination.table` is either `table` or `schema.table`; three-part
+`catalog.schema.table` names are rejected because this local destination has no
+catalog support. DuckDB destination planning is available for the supported
 insert/merge write shapes when the sync has an `upsert_key`.
 
 ### Managed tables and permissions

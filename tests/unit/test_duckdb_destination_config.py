@@ -17,6 +17,15 @@ def test_merge_requires_a_key() -> None:
         )
 
 
+def test_three_part_table_names_are_rejected() -> None:
+    with pytest.raises(ValueError, match=r"table or schema\.table.*catalog\.schema\.table"):
+        DuckDBDestinationConfig(
+            type="duckdb",
+            database="warehouse.duckdb",
+            table="catalog.analytics.users",
+        )
+
+
 @pytest.mark.parametrize(
     "database", ["md:analytics", "motherduck:analytics", "s3://bucket/db.duckdb", "MD:analytics"]
 )

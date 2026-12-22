@@ -38,6 +38,9 @@ cursor metadata when a source exposes it, then the portable `TEXT` fallback. Dec
 mapped through `sync.field_mappings` before destination DDL is built. ClickHouse uses the same
 declarations and source metadata, but has no text fallback: it infers the supported ClickHouse
 type from Python values and refuses an unmappable or all-null column.
+DuckDB maps declared portable types to `VARCHAR`, `DOUBLE`, `BIGINT`, `BOOLEAN`, `TIMESTAMPTZ`,
+`DATE`, or `JSON`; source DuckDB metadata is used before value inference for columns without a
+declaration.
 
 | `sync.columns[].type` | PostgreSQL | MySQL | ClickHouse |
 |---|---|---|---|
@@ -110,6 +113,10 @@ For DuckDB, all CREATE/ALTER statements for one preparation are one committed DD
 The row load is a separate transaction, so a load failure can leave the fully prepared schema in
 place, but the run remains failed and cannot be reported as a successful delivery. A DDL failure
 rolls back the complete DDL transaction and the table is not reported as created.
+
+DuckDB destination names are limited to `table` or `schema.table`; `catalog.schema.table` is not
+supported. A missing DuckDB database file is a precondition failure for load, dry-run, and plan;
+none of those paths creates the file.
 
 ## Dry runs and plans
 

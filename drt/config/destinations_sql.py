@@ -56,6 +56,11 @@ class DuckDBDestinationConfig(DescribableConfig):
                 "DuckDB destination supports local file paths only; MotherDuck support "
                 "lands after live verification (ADR 0026 PR 7)."
             )
+        if len(self.table.split(".")) > 2:
+            raise ValueError(
+                "DuckDB destination.table must be a table or schema.table; "
+                "catalog.schema.table is not supported."
+            )
         if self.mode == "merge" and not self.upsert_key:
             raise ValueError("DuckDB destination mode 'merge' requires a non-empty upsert_key.")
         if self.upsert_key is not None and not self.upsert_key:
