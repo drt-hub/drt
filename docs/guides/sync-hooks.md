@@ -4,8 +4,10 @@
 after the sync watermark/model/query tags are resolved and before extraction.
 `post_load` is executed once, on a fresh connection to the configured
 destination, after destination finalizers and guards but before diff/state and
-watermark promotion. Both phases execute only on the normal write path of
-`drt run`; `drt run --dry-run` records them as skipped and does not execute SQL.
+watermark promotion. Both phases execute on the normal write path of `drt run`,
+or through MCP/`drt serve` when the server owner explicitly enables hooks;
+`drt run --dry-run` and server dry-runs record them as skipped and do not
+execute SQL.
 Statements run in order, do not retry internally, and use the configured
 per-statement timeout (default `5m`, maximum `1h`). A failure or timeout fails
 `pre_extract` before extraction and does not advance state or the watermark. A
@@ -37,11 +39,13 @@ project hooks. Use `drt run` without `--full-refresh`; reset the watermark
 explicitly first if you need to.
 
 Configured `sync.hooks` are rejected before extraction through `drt build`,
-`drt plan`, `drt apply`, `drt serve`, MCP `run_sync`, Airflow/Prefect,
-Dagster resources/assets/sensors, `drt retry`, and direct library calls. These
-entry points report `sync.hooks are not supported through <entry point> yet
-(ADR 0022 PR 4)`; they do not silently skip hooks. The shared invocation runner
-in PR 4 will widen execution beyond `drt run`.
+`drt plan`, `drt apply`, Airflow/Prefect, Dagster resources/assets/sensors,
+`drt retry`, and direct library calls. MCP and `drt serve` also reject them
+unless their server process was started with the server-owner `--allow-hooks`
+setting. These entry points report `sync.hooks are not supported through
+<entry point> yet (ADR 0022 PR 4)`; they do not silently skip hooks. The MCP
+and serve opt-ins use the shared invocation runner; the setting is never a
+client/request argument.
 
 `on_run_start` and `on_run_end` remain rejected as not executed yet. `post_load`
 is supported for PostgreSQL and for registered plugin destinations that declare

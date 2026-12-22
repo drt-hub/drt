@@ -702,6 +702,8 @@ def serve(
     hmac_tolerance: int = 300,
     oidc_audience: str | None = None,
     oidc_email: str | None = None,
+    allow_hooks: bool = False,
+    allow_ai_execution: bool = False,
 ) -> None:
     """Start the webhook server (blocking).
 
@@ -751,6 +753,8 @@ def serve(
             dry_run=dry_run,
             state_manager=state_manager,
             hook_entry_point="drt serve",
+            allow_hooks=allow_hooks,
+            allow_ai_execution=allow_ai_execution,
         )
 
     def sync_exists(name: str) -> bool:

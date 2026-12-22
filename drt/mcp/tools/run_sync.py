@@ -14,6 +14,9 @@ import time
 from datetime import datetime, timezone
 from typing import TYPE_CHECKING, Any
 
+from drt._identifiers import new_run_id
+from drt.engine.invocation import SyncInvocationContext, run_sync_once
+
 if TYPE_CHECKING:
     from drt.mcp._context import McpContext
 
@@ -35,6 +38,9 @@ def run_sync(
     approved_by: str | None = None,
     backfill_start: str | None = None,
     backfill_end: str | None = None,
+    *,
+    allow_hooks: bool = False,
+    allow_ai_execution: bool = False,
 ) -> dict[str, Any]:
     from pydantic import ValidationError
 
@@ -43,9 +49,7 @@ def run_sync(
     from drt.config.credentials import load_profile, resolve_profile_paths
     from drt.config.parser import format_validation_error
     from drt.config.parser import project_vars as resolve_project_vars
-    from drt.engine.observer import CompositeObserver, DlqObserver, StatePersistingObserver
     from drt.engine.sync import ensure_sync_hooks_allowed
-    from drt.engine.sync import run_sync as engine_run_sync
     from drt.mcp._context import ManifestPathError, resolve_manifest_path_for_context
     from drt.state.factory import build_state_bundle
 
@@ -113,7 +117,12 @@ def run_sync(
     from drt.ai import ensure_ai_execution_allowed
 
     try:
-        ensure_ai_execution_allowed(sync, dry_run=dry_run, entrypoint="mcp")
+        ensure_ai_execution_allowed(
+            sync,
+            dry_run=dry_run,
+            entrypoint="run" if allow_ai_execution or dry_run else "mcp",
+            execution_enabled=allow_ai_execution and not dry_run,
+        )
     except ValueError as exc:
         return {"error": str(exc)}
     if range_override and sync.sync.backfill is None:
@@ -168,7 +177,7 @@ def run_sync(
     try:
         ensure_sync_hooks_allowed(
             sync,
-            allow_hooks=False,
+            allow_hooks=allow_hooks,
             entry_point="MCP run_sync",
             project=project,
             source_type=getattr(profile, "type", ""),
@@ -181,7 +190,6 @@ def run_sync(
     except ValueError as exc:
         return {"error": str(exc)}
     source = _get_source(profile)
-    dest = _get_destination(sync)
     bundle = build_state_bundle(project, ctx.project_dir)
     state_mgr = bundle.state
     watermark_storage = get_watermark_storage(sync, ctx.project_dir)
@@ -199,53 +207,62 @@ def run_sync(
             watermark_storage.delete(sync_name)
         state_mgr.reset(sync_name)
 
-    checkpoint_observer = StatePersistingObserver(state_mgr, watermark_storage)
-    observers: list[Any] = [checkpoint_observer]
-    if sync.sync.dlq is not None and sync.sync.dlq.enabled:
-        observers.append(DlqObserver(bundle.dlq, max_records=sync.sync.dlq.max_records))
     started_at = datetime.now(timezone.utc).isoformat()
     t0 = time.monotonic()
+    invocation_context = SyncInvocationContext(
+        source=source,
+        state_mgr=state_mgr,
+        history_mgr=(
+            bundle.history if sync.sync.backfill is not None and project.history.enabled else None
+        ),
+        dlq_store=bundle.dlq,
+        history_retention_days=project.history.retention_days,
+        json_mode=True,
+        dry_run=dry_run,
+        verbose=False,
+        quiet=True,
+        log_json=False,
+        cursor_value=(cursor_value if sync.sync.mode == "incremental" else None),
+        full_refresh=full_refresh,
+        compute_diff=compute_diff,
+        diff_limit=diff_limit,
+        diff_fields=parsed_diff_fields,
+        extract_limit=limit,
+        vars=resolved_vars,
+        project_vars=project.vars,
+        query_tagging=project.query_tagging,
+        run_id=new_run_id(),
+        idempotency_ledger=bundle.ledger,
+        ai_cache=getattr(bundle, "ai_cache", None),
+        audit_trail=bundle.audit_trail,
+        audit_fields=project.state.audit_trail.fields,
+        audit_retain_days=project.state.audit_trail.retain_days or 30,
+        force_guards=force_guards,
+        project_dir=ctx.project_dir,
+        allow_hooks=allow_hooks,
+        hook_entry_point="MCP run_sync",
+        allow_ai_execution=allow_ai_execution,
+        ai_entry_point="run",
+        project=project,
+        allow_backfill_execution=True,
+        backfill_start=backfill_start,
+        backfill_end=backfill_end,
+    )
     try:
-        result = engine_run_sync(
+        result = run_sync_once(
             sync,
-            source,
-            dest,
+            invocation_context,
             profile,
-            ctx.project_dir,
-            dry_run,
-            state_mgr,
-            observer=CompositeObserver(observers, checkpoint_observer=checkpoint_observer),
-            watermark_storage=watermark_storage,
-            cursor_value_override=(cursor_value if sync.sync.mode == "incremental" else None),
-            history_manager=(
-                bundle.history
-                if sync.sync.backfill is not None and project.history.enabled
-                else None
-            ),
-            history_retention_days=project.history.retention_days,
-            compute_diff=compute_diff,
-            diff_limit=diff_limit,
-            diff_fields=parsed_diff_fields,
-            extract_limit=limit,
-            vars=resolved_vars,
-            project_vars=project.vars,
-            project=project,
-            idempotency_ledger=bundle.ledger,
-            audit_trail=bundle.audit_trail,
-            audit_fields=project.state.audit_trail.fields,
-            audit_retain_days=project.state.audit_trail.retain_days or 30,
-            force_guards=force_guards,
-            full_refresh=full_refresh,
-            hook_entry_point="MCP run_sync",
-            allow_backfill_execution=True,
-            backfill_start=backfill_start,
-            backfill_end=backfill_end,
+            destination_factory=_get_destination,
+            watermark_factory=get_watermark_storage,
         )
     except Exception as exc:
         from drt.engine.guards import GuardTripped, guards_outcome_of
-        from drt.engine.sync import backfill_failure_metadata
+        from drt.engine.sync import backfill_failure_metadata, hook_failure_metadata
+        from drt.sources.base import SqlHookExecutionError
 
         failure_metadata = backfill_failure_metadata(exc)
+        hook_metadata = hook_failure_metadata(exc)
         if isinstance(exc, ValueError) and str(exc).startswith("Unknown --diff-fields"):
             return {
                 "sync_name": sync_name,
@@ -254,6 +271,22 @@ def run_sync(
                 "failed": 1,
                 "errors": [str(exc)],
             }
+        if hook_metadata is not None or isinstance(exc, SqlHookExecutionError):
+            hook_failure_response: dict[str, Any] = {
+                "sync_name": sync_name,
+                "dry_run": dry_run,
+                "success": int(hook_metadata.get("rows_synced", 0)) if hook_metadata else 0,
+                "failed": int(hook_metadata.get("rows_failed", 0)) if hook_metadata else 1,
+                "errors": [str(exc)],
+            }
+            if hook_metadata is not None:
+                hook_failure_response.update(
+                    {
+                        "hook_outcomes": hook_metadata.get("hook_outcomes", []),
+                        "warnings": hook_metadata.get("warnings", []),
+                    }
+                )
+            return hook_failure_response
         if not isinstance(exc, GuardTripped) and failure_metadata is None:
             raise
         failure_response: dict[str, Any] = {
@@ -278,6 +311,8 @@ def run_sync(
     }
     if result.ddl:
         response["ddl"] = result.ddl
+    if result.hook_outcomes:
+        response["hook_outcomes"] = [dict(outcome) for outcome in result.hook_outcomes]
     if sync.sync.ai is not None:
         response["ai_rows"] = result.ai_rows
         response["ai_input_tokens_estimate"] = result.ai_input_tokens_estimate

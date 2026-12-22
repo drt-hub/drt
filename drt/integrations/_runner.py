@@ -9,6 +9,9 @@ from __future__ import annotations
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from drt._identifiers import new_run_id
+from drt.engine.invocation import SyncInvocationContext, get_watermark_storage, run_sync_once
+
 if TYPE_CHECKING:
     from drt.config.sync_options import SyncConfig
     from drt.state.manager import StateStore
@@ -21,26 +24,7 @@ def _watermark_storage(sync: SyncConfig, project_dir: Path) -> Any:
     than imported so this module stays free of the CLI's ``typer`` import
     graph, per the module docstring.
     """
-    from drt.state.watermark import (
-        BigQueryWatermarkStorage,
-        GCSWatermarkStorage,
-        LocalWatermarkStorage,
-    )
-
-    wm = sync.sync.watermark
-    if wm is None:
-        return None
-    if wm.storage == "local":
-        return LocalWatermarkStorage(project_dir)
-    elif wm.storage == "gcs":
-        assert wm.bucket is not None
-        assert wm.key is not None
-        return GCSWatermarkStorage(bucket=wm.bucket, key=wm.key)
-    elif wm.storage == "bigquery":
-        assert wm.project is not None
-        assert wm.dataset is not None
-        return BigQueryWatermarkStorage(project=wm.project, dataset=wm.dataset)
-    return None
+    return get_watermark_storage(sync, project_dir)
 
 
 def run_drt_sync(
@@ -50,6 +34,9 @@ def run_drt_sync(
     profile: str | None = None,
     state_manager: StateStore | None = None,
     hook_entry_point: str = "Airflow/Prefect",
+    *,
+    allow_hooks: bool = False,
+    allow_ai_execution: bool = False,
 ) -> dict[str, Any]:
     """Run a drt sync and return the result as a dict.
 
@@ -80,7 +67,14 @@ def run_drt_sync(
     pdir = Path(project_dir).resolve()
     with secrets_project_dir(pdir):
         return _run_drt_sync_scoped(
-            sync_name, pdir, dry_run, profile, state_manager, hook_entry_point
+            sync_name,
+            pdir,
+            dry_run,
+            profile,
+            state_manager,
+            hook_entry_point,
+            allow_hooks,
+            allow_ai_execution,
         )
 
 
@@ -91,14 +85,15 @@ def _run_drt_sync_scoped(
     profile: str | None,
     state_manager: StateStore | None,
     hook_entry_point: str,
+    allow_hooks: bool,
+    allow_ai_execution: bool,
 ) -> dict[str, Any]:
     from pydantic import ValidationError
 
-    from drt.cli.main import _get_destination, _get_source, _resolve_profile_name
+    from drt.cli.main import _get_source, _resolve_profile_name
     from drt.config.credentials import load_profile
     from drt.config.parser import format_validation_error, load_project, load_syncs
-    from drt.engine.observer import CompositeObserver, DlqObserver, StatePersistingObserver
-    from drt.engine.sync import run_sync
+    from drt.engine.sync import ensure_sync_hooks_allowed
     from drt.state.factory import build_state_bundle
 
     try:
@@ -116,47 +111,60 @@ def _run_drt_sync_scoped(
     sync = matched[0]
     from drt.ai import ensure_ai_execution_allowed
 
-    ensure_ai_execution_allowed(sync, dry_run=dry_run, entrypoint="serve")
+    ensure_ai_execution_allowed(
+        sync,
+        dry_run=dry_run,
+        entrypoint="run" if allow_ai_execution or hook_entry_point == "drt serve" else "serve",
+        execution_enabled=allow_ai_execution and not dry_run,
+    )
     from drt.config.hooks import ensure_hook_configuration
 
     ensure_hook_configuration(project, [sync], source_type=prof.type)
+    ensure_sync_hooks_allowed(
+        sync,
+        allow_hooks=allow_hooks,
+        entry_point=hook_entry_point,
+        project=project,
+        source_type=prof.type,
+    )
     source = _get_source(prof)
-    dest = _get_destination(sync)
     # Always build the bundle — even when the caller supplies their own
     # state_manager (shared-instance case, see the docstring) — so the DLQ
     # store below is available either way; only .state is overridden.
     bundle = build_state_bundle(project, pdir)
     state_mgr = state_manager if state_manager is not None else bundle.state
-    wm_storage = _watermark_storage(sync, pdir)
-
-    observers: list[Any] = [StatePersistingObserver(state_mgr, wm_storage)]
-    if not dry_run and sync.sync.dlq is not None and sync.sync.dlq.enabled:
-        observers.append(DlqObserver(bundle.dlq, max_records=sync.sync.dlq.max_records))
-
-    result = run_sync(
-        sync,
-        source,
-        dest,
-        prof,
-        pdir,
-        dry_run,
-        state_mgr,
-        watermark_storage=wm_storage,
-        observer=CompositeObserver(observers),
-        project_vars=project.vars,
-        project=project,
-        history_manager=bundle.history if project.history.enabled else None,
+    invocation_context = SyncInvocationContext(
+        source=source,
+        state_mgr=state_mgr,
+        history_mgr=bundle.history if project.history.enabled else None,
+        dlq_store=bundle.dlq,
         history_retention_days=project.history.retention_days,
+        json_mode=True,
+        dry_run=dry_run,
+        verbose=False,
+        quiet=True,
+        log_json=False,
+        cursor_value=None,
+        project_vars=project.vars,
+        query_tagging=project.query_tagging,
+        run_id=new_run_id(),
         idempotency_ledger=bundle.ledger,
+        ai_cache=bundle.ai_cache,
         audit_trail=bundle.audit_trail,
         audit_fields=project.state.audit_trail.fields,
         audit_retain_days=project.state.audit_trail.retain_days or 30,
+        project_dir=pdir,
+        allow_hooks=allow_hooks,
         hook_entry_point=hook_entry_point,
+        allow_ai_execution=allow_ai_execution,
+        ai_entry_point="run" if hook_entry_point == "drt serve" else "serve",
+        project=project,
     )
+    result = run_sync_once(sync, invocation_context, prof, watermark_factory=_watermark_storage)
 
     status = "success" if result.failed == 0 else "partial" if result.success > 0 else "failed"
 
-    return {
+    response: dict[str, Any] = {
         "sync_name": sync_name,
         "status": status,
         "rows_synced": result.success,
@@ -165,3 +173,9 @@ def _run_drt_sync_scoped(
         "dry_run": dry_run,
         "errors": result.errors[:10],
     }
+    if result.hook_outcomes:
+        response["hook_outcomes"] = [dict(outcome) for outcome in result.hook_outcomes]
+    if sync.sync.ai is not None:
+        response["ai_rows"] = result.ai_rows
+        response["ai_input_tokens_estimate"] = result.ai_input_tokens_estimate
+    return response

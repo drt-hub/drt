@@ -189,9 +189,10 @@ def ensure_ai_execution_allowed(
     """Allow only the implemented realtime ``drt run`` execution path.
 
     ``run_sync()`` is a library API and therefore remains fail-closed by
-    default.  The CLI explicitly opts into this gate after selecting the
-    ordinary ``drt run`` entry point; MCP, serve, plan/apply, retry, test and
-    build do not.
+    default. The CLI explicitly opts into this gate after selecting the
+    ordinary ``drt run`` entry point. MCP and serve may use the same gate only
+    when their server owner enables the process-level setting; plan/apply,
+    retry, test, build and orchestrator integrations remain fail-closed.
     """
     ai = getattr(getattr(sync, "sync", None), "ai", None)
     # A few extension-facing tests use lightweight MagicMock sync doubles;

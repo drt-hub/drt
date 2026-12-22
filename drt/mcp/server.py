@@ -64,8 +64,18 @@ from drt.mcp.tools.test_profile import test_profile as _test_profile
 from drt.mcp.tools.validate import validate as _validate
 
 
-def create_server(project_dir: Path | None = None) -> Any:
-    """Create and return a configured FastMCP server instance."""
+def create_server(
+    project_dir: Path | None = None,
+    *,
+    allow_hooks: bool = False,
+    allow_ai_execution: bool = False,
+) -> Any:
+    """Create a configured MCP server.
+
+    ``allow_hooks`` and ``allow_ai_execution`` are server-owner settings, not
+    MCP tool arguments.  Both default to false so connecting a client cannot
+    enable SQL hooks or paid provider calls by itself.
+    """
     try:
         from fastmcp import FastMCP
     except ImportError as e:
@@ -243,6 +253,8 @@ def create_server(project_dir: Path | None = None) -> Any:
             approved_by=approved_by,
             backfill_start=backfill_start,
             backfill_end=backfill_end,
+            allow_hooks=allow_hooks,
+            allow_ai_execution=allow_ai_execution,
         )
 
     @scoped_tool(annotations={"readOnlyHint": False, "destructiveHint": False})
@@ -788,7 +800,7 @@ def create_server(project_dir: Path | None = None) -> Any:
     return mcp
 
 
-def run() -> None:
-    """Entry point for `drt mcp run`."""
-    server = create_server()
+def run(*, allow_hooks: bool = False, allow_ai_execution: bool = False) -> None:
+    """Entry point for `drt mcp run` with server-owner execution settings."""
+    server = create_server(allow_hooks=allow_hooks, allow_ai_execution=allow_ai_execution)
     server.run()

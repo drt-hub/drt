@@ -1,0 +1,267 @@
+"""ADR 0022 PR 4 first-slice parity across realtime entry points."""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+from typing import Any
+
+import pytest
+import yaml
+
+from drt.ai import AiOutcome, FakeAiClient
+from drt.config.credentials import load_profile
+from drt.config.parser import load_project, load_syncs
+from drt.integrations._runner import run_drt_sync
+from drt.mcp._context import McpContext
+from drt.mcp.tools.run_sync import run_sync as mcp_run_sync
+from drt.state.factory import build_state_bundle
+
+
+def _write_project(
+    tmp_path: Path, *, with_ai: bool = True, with_hooks: bool = True
+) -> tuple[Path, Path]:
+    tmp_path.mkdir(parents=True, exist_ok=True)
+    database = tmp_path / "source.sqlite"
+    with sqlite3.connect(database) as connection:
+        connection.execute("CREATE TABLE users (id INTEGER, name TEXT)")
+        connection.execute("INSERT INTO users VALUES (1, 'Ada')")
+
+    (tmp_path / "profiles.yml").write_text(
+        yaml.safe_dump({"default": {"type": "sqlite", "database": str(database)}})
+    )
+    (tmp_path / "drt_project.yml").write_text(
+        yaml.safe_dump({"name": "parity", "version": "1", "profile": "default"})
+    )
+    sync = {
+        "name": "users",
+        "model": "SELECT id, name FROM users ORDER BY id",
+        "destination": {
+            "type": "file",
+            "path": str(tmp_path / "output.jsonl"),
+            "format": "jsonl",
+        },
+        "sync": {
+            "batch_size": 10,
+        },
+    }
+    if with_hooks:
+        sync["sync"]["hooks"] = {
+            "pre_extract": [
+                {"sql": "CREATE TABLE hook_log (marker TEXT)"},
+                {"sql": "INSERT INTO hook_log VALUES ('pre_extract')"},
+            ]
+        }
+    if with_ai:
+        sync["sync"]["ai"] = {
+            "provider": "anthropic",
+            "mode": "realtime",
+            "model": "test-model",
+            "prompt": "Classify {{ row.name }}",
+            "output_schema": {
+                "type": "object",
+                "properties": {"label": {"type": "string"}},
+                "required": ["label"],
+            },
+        }
+    (tmp_path / "syncs").mkdir()
+    (tmp_path / "syncs" / "users.yml").write_text(yaml.safe_dump(sync))
+    return tmp_path, database
+
+
+def _fake_client() -> FakeAiClient:
+    return FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"}))
+
+
+def _source_hook_log(database: Path) -> list[str]:
+    with sqlite3.connect(database) as connection:
+        try:
+            return [row[0] for row in connection.execute("SELECT marker FROM hook_log")]
+        except sqlite3.OperationalError:
+            return []
+
+
+def _run_cli(project_dir: Path, client: FakeAiClient) -> dict[str, Any]:
+    from drt.cli.commands.run import _run_one, _RunContext
+
+    project = load_project(project_dir)
+    sync = load_syncs(project_dir)[0]
+    profile = load_profile("default", config_dir=project_dir)
+    bundle = build_state_bundle(project, project_dir)
+    context = _RunContext(
+        source=__import__("drt.sources.sqlite", fromlist=["SQLiteSource"]).SQLiteSource(),
+        state_mgr=bundle.state,
+        history_mgr=bundle.history,
+        dlq_store=bundle.dlq,
+        history_retention_days=project.history.retention_days,
+        json_mode=True,
+        dry_run=False,
+        verbose=False,
+        quiet=True,
+        log_json=False,
+        cursor_value=None,
+        project_dir=project_dir,
+        project_vars=project.vars,
+        query_tagging=project.query_tagging,
+        run_id="cli-parity",
+        ai_cache=bundle.ai_cache,
+        ai_client=client,
+        allow_hooks=True,
+        hook_entry_point="drt run",
+        allow_ai_execution=True,
+        ai_entry_point="run",
+        project=project,
+    )
+    _name, entry, had_error = _run_one(sync, context, profile)
+    assert not had_error
+    return entry
+
+
+def _run_mcp(
+    project_dir: Path, client: FakeAiClient, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, Any]:
+    # The client is injected at the shared engine seam; it is not an MCP tool
+    # argument and therefore cannot be supplied by a remote caller.
+    from drt.engine import sync as sync_module
+
+    monkeypatch.setattr(sync_module, "get_ai_client", lambda _config: client)
+    return mcp_run_sync(
+        McpContext(project_dir),
+        "users",
+        allow_hooks=True,
+        allow_ai_execution=True,
+    )
+
+
+def _run_serve(
+    project_dir: Path, client: FakeAiClient, monkeypatch: pytest.MonkeyPatch
+) -> dict[str, Any]:
+    from drt.engine import sync as sync_module
+
+    monkeypatch.setattr(sync_module, "get_ai_client", lambda _config: client)
+    return run_drt_sync(
+        "users",
+        project_dir=str(project_dir),
+        hook_entry_point="drt serve",
+        allow_hooks=True,
+        allow_ai_execution=True,
+    )
+
+
+def test_cli_mcp_serve_share_hook_ai_order_and_state(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    results: list[dict[str, Any]] = []
+    logs: list[list[str]] = []
+    states: list[str | None] = []
+
+    for name in ("cli", "mcp", "serve"):
+        project_dir, database = _write_project(tmp_path / name)
+        monkeypatch.setattr(
+            "drt.config.credentials._config_dir",
+            lambda override=None, project_dir=project_dir: project_dir,
+        )
+        client = _fake_client()
+        # CLI receives the client directly; MCP/serve use the same server-side
+        # fake at the engine factory seam.
+        result = (
+            _run_cli(project_dir, client)
+            if name == "cli"
+            else _run_mcp(project_dir, client, monkeypatch)
+            if name == "mcp"
+            else _run_serve(project_dir, client, monkeypatch)
+        )
+        results.append(result)
+        logs.append(_source_hook_log(database))
+        from drt.state.manager import StateManager
+
+        state = StateManager(project_dir).get_last_sync("users")
+        states.append(state.status if state is not None else None)
+        assert client.generated == 1
+
+    for result in results:
+        assert result.get("success", result.get("rows_synced")) == 1
+        assert result.get("failed", result.get("rows_failed")) == 0
+        assert result["hook_outcomes"] == [
+            {"phase": "pre_extract", "index": 1, "status": "success"},
+            {"phase": "pre_extract", "index": 2, "status": "success"},
+        ]
+    assert logs == [["pre_extract"], ["pre_extract"], ["pre_extract"]]
+    assert [result["ai_rows"] for result in results] == [1, 1, 1]
+    assert states == ["success", "success", "success"]
+
+
+@pytest.mark.parametrize("entrypoint", ["mcp", "serve"])
+def test_server_entry_points_default_off_for_hooks_and_ai(
+    tmp_path: Path, entrypoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir, database = _write_project(tmp_path / entrypoint, with_ai=False)
+    monkeypatch.setattr(
+        "drt.config.credentials._config_dir",
+        lambda override=None, project_dir=project_dir: project_dir,
+    )
+    if entrypoint == "mcp":
+        result = mcp_run_sync(McpContext(project_dir), "users")
+    else:
+        with pytest.raises(ValueError, match="sync\\.hooks are not supported"):
+            run_drt_sync("users", project_dir=str(project_dir), hook_entry_point="drt serve")
+        result = {"error": "sync.hooks are not supported"}
+    assert "error" in result
+    assert "not executed" in result["error"] or "not supported" in result["error"]
+    assert _source_hook_log(database) == []
+
+
+@pytest.mark.parametrize("entrypoint", ["mcp", "serve"])
+def test_server_entry_points_default_off_for_ai(
+    tmp_path: Path, entrypoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir, _database = _write_project(tmp_path / entrypoint, with_hooks=False)
+    monkeypatch.setattr(
+        "drt.config.credentials._config_dir",
+        lambda override=None, project_dir=project_dir: project_dir,
+    )
+    if entrypoint == "mcp":
+        result = mcp_run_sync(McpContext(project_dir), "users")
+        assert "sync.ai is not executed" in result["error"]
+    else:
+        with pytest.raises(ValueError, match=r"sync\.ai is not executed"):
+            run_drt_sync("users", project_dir=str(project_dir), hook_entry_point="drt serve")
+
+
+@pytest.mark.parametrize("entrypoint", ["mcp", "serve"])
+def test_enabled_server_dry_run_skips_hooks_and_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entrypoint: str
+) -> None:
+    project_dir, database = _write_project(tmp_path / entrypoint)
+    monkeypatch.setattr(
+        "drt.config.credentials._config_dir",
+        lambda override=None, project_dir=project_dir: project_dir,
+    )
+    client = _fake_client()
+    from drt.engine import sync as sync_module
+
+    monkeypatch.setattr(sync_module, "get_ai_client", lambda _config: client)
+    if entrypoint == "mcp":
+        result = mcp_run_sync(
+            McpContext(project_dir),
+            "users",
+            dry_run=True,
+            allow_hooks=True,
+            allow_ai_execution=True,
+        )
+    else:
+        result = run_drt_sync(
+            "users",
+            project_dir=str(project_dir),
+            dry_run=True,
+            hook_entry_point="drt serve",
+            allow_hooks=True,
+            allow_ai_execution=True,
+        )
+    assert result["dry_run"] is True
+    assert result["hook_outcomes"] == [
+        {"phase": "pre_extract", "index": 1, "status": "skipped"},
+        {"phase": "pre_extract", "index": 2, "status": "skipped"},
+    ]
+    assert client.generated == 0
+    assert _source_hook_log(database) == []
