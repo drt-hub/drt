@@ -3013,6 +3013,7 @@ def _run_sync_body(
     ai_safe_cursor_value: str | None = last_cursor_value
     ai_cache_seen: set[str] = set()
     ai_preflight_cache_skipped: list[int] = []
+    staged_finalize_ran = False
     window_upsert_key = (
         getattr(sync.destination, "upsert_key", None) if window_bounds is not None else None
     )
@@ -3479,39 +3480,14 @@ def _run_sync_body(
                     if ai_watermark_ceiling is not None:
                         new_cursor_value = ai_safe_cursor_value
                 if ai_cancelled_indices:
-                    first_cancelled_index = min(ai_cancelled_indices)
-                    first_cancelled_cursor = batch_cursor_values[first_cancelled_index]
-                    if first_cancelled_cursor is None:
-                        safe_cursor_value = last_cursor_value
-                    else:
-                        first_cancelled_value = _stringify_cursor_value(first_cancelled_cursor)
-                        safe_cursor_value = (
-                            cursor_value_before_batch
-                            if cursor_value_before_batch is not None
-                            and _cursor_gt(first_cancelled_value, cursor_value_before_batch)
-                            else last_cursor_value
-                        )
-                        for index in range(first_cancelled_index):
-                            cursor = batch_cursor_values[index]
-                            if cursor is None:
-                                continue
-                            candidate = _stringify_cursor_value(cursor)
-                            if not _cursor_gt(first_cancelled_value, candidate):
-                                continue
-                            if safe_cursor_value is None or _cursor_gt(
-                                candidate, safe_cursor_value
-                            ):
-                                safe_cursor_value = candidate
-                    if (
-                        ai_watermark_ceiling is not None
-                        and ai_safe_cursor_value is not None
-                        and (
-                            safe_cursor_value is None
-                            or _cursor_gt(safe_cursor_value, ai_safe_cursor_value)
-                        )
-                    ):
-                        safe_cursor_value = ai_safe_cursor_value
-                    new_cursor_value = safe_cursor_value
+                    # Cancellation makes the run incomplete. Extraction is
+                    # not guaranteed to be ordered by cursor_field, so neither
+                    # the first cancelled index nor any cursor observed in this
+                    # batch can prove that every lower cursor was delivered.
+                    # Revert to the durable watermark from before this run,
+                    # especially when --cursor-value supplied a one-run
+                    # extraction override.
+                    new_cursor_value = durable_cursor_value
                     ai_batch_interrupted = True
                     stream_consumed = False
                     total_result.interrupted = True
@@ -3881,6 +3857,7 @@ def _run_sync_body(
         and (staged_count > 0 or window_bounds is not None)
     ):
         assert isinstance(destination, StagedDestination)
+        staged_finalize_ran = True
         with _stage_ctx("destination"):
             finalize_result = destination.finalize(sync.destination, sync.sync)
         if window_bounds is not None and finalize_result.total != staged_count:
@@ -4021,6 +3998,15 @@ def _run_sync_body(
                 total_result.row_errors.extend(getattr(finalize_result, "row_errors", []))
                 if finalize_result.failed > 0:
                     total_result._stream_consumed = False
+
+    # stage() only buffers. If an interruption stopped extraction before the
+    # staged destination's finalize(), none of the buffered rows has a durable
+    # delivery outcome, so the run must not advance its watermark. This covers
+    # both cooperative shutdown between batches and AI cancellation inside a
+    # batch; the latter deliberately uses the same run-start rollback as the
+    # ordinary AI path above.
+    if is_staged and not dry_run and staged_count > 0 and not staged_finalize_ran:
+        new_cursor_value = durable_cursor_value
 
     if sync.sync._forced_guard_trips:
         total_result.guards = {
