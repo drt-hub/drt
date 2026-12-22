@@ -89,3 +89,10 @@ def test_normalize_bigquery_label_truncates_to_63_chars() -> None:
 
 def test_normalize_bigquery_label_leaves_valid_input_untouched() -> None:
     assert normalize_bigquery_label("users_to_hubspot-v2") == "users_to_hubspot-v2"
+
+
+def test_disabled_tagging_accepts_extra_keys_that_are_never_emitted() -> None:
+    config = QueryTaggingConfig(enabled=False, extra={"cost center/team": "growth"})
+    assert config.extra == {"cost center/team": "growth"}
+    with pytest.raises(ValueError, match="query_tagging.extra keys"):
+        QueryTaggingConfig(extra={"cost center/team": "growth"})

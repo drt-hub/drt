@@ -966,6 +966,26 @@ class TestDatabricksHistoryOptionalColumns:
         probes = [s for s, _ in conn.cursor.return_value.statements if "information_schema" in s]
         assert len(probes) == 1
 
+    def test_information_schema_probe_retries_deadlock_then_succeeds(self) -> None:
+        conn = MagicMock()
+        cur = conn.cursor.return_value
+        cur.fetchall.return_value = [("guards",)]
+        calls = 0
+
+        def execute(sql: Any, params: Any = None) -> None:
+            nonlocal calls
+            calls += 1
+            if "information_schema.columns" in str(sql) and calls == 1:
+                raise Exception("Deadlock found when trying to get lock")
+
+        cur.execute.side_effect = execute
+        store = DatabricksWarehouseHistoryStore(_profile())
+        with patch("drt.destinations.retry.time.sleep") as sleep:
+            assert store._optional_columns(conn, allow_alter=False) == ("guards",)
+
+        assert calls == 2
+        assert [call.args[0] for call in sleep.call_args_list] == [0.1]
+
 
 class _MissingBoundaryError(Exception):
     """Databricks SQL unresolved-column error (SQLSTATE 42703) for cursor_boundary."""

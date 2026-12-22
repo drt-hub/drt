@@ -355,7 +355,7 @@ def test_post_load_runs_after_finalize_and_keeps_non_hook_tags_unchanged(
     observer.on_sync_completed.assert_called_once()
 
 
-def test_post_load_preserves_custom_sync_run_id_tag(
+def test_post_load_engine_sync_run_id_wins_over_extra_tag(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("drt.engine.sync.new_run_id", lambda: "query-run")
@@ -381,8 +381,8 @@ def test_post_load_preserves_custom_sync_run_id_tag(
     }
     assert source.query_tags == expected_tags
     assert destination.load_query_tags == expected_tags
-    assert destination.query_tags == expected_tags
-    assert result.sync_run_id != expected_tags["sync_run_id"]
+    assert result.sync_run_id != "custom-sync-run"
+    assert destination.query_tags == {**expected_tags, "sync_run_id": result.sync_run_id}
 
 
 def test_post_load_failure_carries_partial_counts_and_does_not_promote_state(

@@ -66,9 +66,9 @@ Snowflake, and Databricks additionally get warehouse-native tagging (BigQuery jo
 Snowflake session `QUERY_TAG`, Databricks `query_tags`), so `INFORMATION_SCHEMA.JOBS` /
 `QUERY_HISTORY` queries can attribute warehouse spend per sync without grepping SQL text.
 `sync_run_id` is therefore not emitted on extract, destination load/finalizer, or `pre_extract`
-paths by default. `extra` is merged with drt's base payload and wins on key collisions, including
-a custom `sync_run_id` on `post_load`; `run_id` is the query-attribution id and
-`sync_run_id` is otherwise the engine's per-sync execution id. Set `query_tagging.enabled: false`
+paths by default. `extra` is merged with drt's base payload and wins on key collisions, except
+that `post_load` always carries the engine's own `sync_run_id`; `run_id` is the query-attribution
+id and `sync_run_id` is the per-sync execution id. Keys must match `[A-Za-z0-9_.-]{1,64}`. Set `query_tagging.enabled: false`
 to turn it off entirely.
 
 ### Project vars (#783)
