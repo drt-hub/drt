@@ -53,6 +53,9 @@ Each batch commits separately, so readers can see a partly loaded table while th
 sync runs. With `on_error: skip`, rows that fail are missing from the table until a
 later run succeeds, and the run reports them as failed.
 
+A model that returns no rows leaves the table as it is, like `mode: replace` on every
+other destination.
+
 ### Managed destination tables
 
 `manage_table` and `on_schema_change` follow the shared managed-table contract: a missing table
