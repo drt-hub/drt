@@ -420,7 +420,8 @@ class DuckDBDestination:
             cur,
             """SELECT schema_name, table_name
             FROM duckdb_tables()
-            WHERE lower(schema_name) = lower(?) AND lower(table_name) = lower(?)""",
+            WHERE database_name = current_database()
+              AND lower(schema_name) = lower(?) AND lower(table_name) = lower(?)""",
             sync_options,
             [schema, table],
         )
@@ -446,12 +447,35 @@ class DuckDBDestination:
             cur,
             """SELECT column_name, data_type
             FROM duckdb_columns()
-            WHERE lower(schema_name) = lower(?) AND lower(table_name) = lower(?)
+            WHERE database_name = current_database()
+              AND lower(schema_name) = lower(?) AND lower(table_name) = lower(?)
             ORDER BY column_index""",
             sync_options,
             [schema, table],
         )
         return [(str(name), str(data_type).upper()) for name, data_type in cur.fetchall()]
+
+    def _catalog_required_columns(
+        self,
+        cur: Any,
+        schema: str,
+        table: str,
+        sync_options: SyncOptions,
+    ) -> list[tuple[str, bool, Any]]:
+        """Return target columns that require an input value."""
+        self._execute(
+            cur,
+            """SELECT column_name, is_nullable, column_default
+            FROM duckdb_columns()
+            WHERE database_name = current_database()
+              AND lower(schema_name) = lower(?) AND lower(table_name) = lower(?)
+            ORDER BY column_index""",
+            sync_options,
+            [schema, table],
+        )
+        return [
+            (str(name), bool(is_nullable), default) for name, is_nullable, default in cur.fetchall()
+        ]
 
     def _managed_filter_columns(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if self._managed_allowed_columns is None:
@@ -482,6 +506,69 @@ class DuckDBDestination:
                         f"DuckDB destination column {column!r} has type {data_type}; {reason}; "
                         "cast the value in the model SQL"
                     )
+
+    @classmethod
+    def _managed_known_value_errors(
+        cls,
+        records: list[dict[str, Any]],
+        info: list[tuple[str, str]],
+    ) -> dict[int, ValueError]:
+        """Return known-type preview errors by row, matching the load path."""
+        errors: dict[int, ValueError] = {}
+        for index, record in enumerate(records):
+            for column, data_type in info:
+                if not data_type:
+                    continue
+                value = next(
+                    (item for name, item in record.items() if name.casefold() == column.casefold()),
+                    None,
+                )
+                reason = value_fits(data_type, value)
+                if reason is not None:
+                    errors[index] = ValueError(
+                        f"DuckDB destination column {column!r} has type {data_type}; {reason}; "
+                        "cast the value in the model SQL"
+                    )
+                    break
+        return errors
+
+    @classmethod
+    def _managed_preview_values(
+        cls,
+        records: list[dict[str, Any]],
+        info: list[tuple[str, str]],
+        on_error: str,
+    ) -> list[dict[str, Any]]:
+        errors = cls._managed_known_value_errors(records, info)
+        if not errors:
+            return records
+        if on_error == "fail":
+            raise errors[min(errors)]
+        return [record for index, record in enumerate(records) if index not in errors]
+
+    @classmethod
+    def _managed_validate_required_columns(
+        cls,
+        records: list[dict[str, Any]],
+        required_columns: list[str],
+        table: str,
+    ) -> None:
+        """Require every non-defaulted NOT NULL target column in every row."""
+        missing = sorted(
+            {
+                column
+                for record in records
+                for column in required_columns
+                if cls._managed_normalize_identifier(column)
+                not in {cls._managed_normalize_identifier(key) for key in record}
+            }
+        )
+        if missing:
+            raise ValueError(
+                f"Destination table {table!r} has required column(s) {missing} missing from "
+                "one or more source records. Make them nullable, add a default, or include "
+                "them in every record; drt will not drop or weaken columns."
+            )
 
     def prepare_table(
         self,
@@ -514,7 +601,9 @@ class DuckDBDestination:
                         (column, self._managed_known_types.get(normalized, ""))
                         for normalized, column in self._managed_known_columns.items()
                     ]
-                    self._managed_validate_known_values(records, simulated_info)
+                    records = self._managed_preview_values(
+                        records, simulated_info, sync_options.on_error
+                    )
                 return TablePreparation(self._managed_filter_columns(records))
 
         database = _database_key(config.database)
@@ -531,6 +620,12 @@ class DuckDBDestination:
             cur = connection.cursor()
             try:
                 info = self._managed_table_info(cur, config, sync_options)
+                if info and config.mode == "merge":
+                    # Constraint and required-column validation must happen
+                    # before any ALTER is prepared or applied. The same
+                    # validator runs again from load() when no managed prep is
+                    # involved, so merge writes retain one source of truth.
+                    self._validate_merge_target(cur, config, sync_options, records=records)
             finally:
                 cur.close()
                 if dry_run:
@@ -578,7 +673,8 @@ class DuckDBDestination:
             self._managed_known_types = {
                 self._managed_normalize_identifier(column): data_type for column, data_type in info
             }
-        self._managed_validate_known_values(records, info)
+        if dry_run:
+            records = self._managed_preview_values(records, info, sync_options.on_error)
         unseen = [
             column
             for column in columns
@@ -631,7 +727,17 @@ class DuckDBDestination:
             self._execute(cur, "BEGIN", sync_options)
             for statement in statements:
                 self._execute(cur, statement, sync_options)
-            self._execute(cur, "COMMIT", sync_options)
+            try:
+                self._execute(cur, "COMMIT", sync_options)
+            except Exception as commit_exc:
+                # The catalog change may have committed even though the
+                # client did not receive the COMMIT result. Preserve the
+                # attempted DDL for history and use the same delivery-unknown
+                # path as row loads.
+                sync_options._executed_ddl.extend(statements)
+                self._raise_delivery_unknown(config, sync_options, commit_exc)
+        except DuckDBDestinationError:
+            raise
         except Exception:
             try:
                 self._execute(cur, "ROLLBACK", sync_options)
@@ -653,6 +759,8 @@ class DuckDBDestination:
         cur: Any,
         config: DuckDBDestinationConfig,
         sync_options: SyncOptions,
+        *,
+        records: list[dict[str, Any]] | None = None,
     ) -> None:
         if self._table_columns is not None:
             return
@@ -694,7 +802,9 @@ class DuckDBDestination:
         self._execute(
             cur,
             "SELECT constraint_type, constraint_column_names "
-            "FROM duckdb_constraints() WHERE schema_name = ? AND table_name = ?",
+            "FROM duckdb_constraints() "
+            "WHERE database_name = current_database() "
+            "AND schema_name = ? AND table_name = ?",
             sync_options,
             [actual_schema, actual_table],
         )
@@ -702,6 +812,16 @@ class DuckDBDestination:
         _require_matching_merge_constraint(
             config.upsert_key, key_columns, config.table, constraints
         )
+        if records is not None:
+            required = self._catalog_required_columns(
+                cur, actual_schema, actual_table, sync_options
+            )
+            required_columns = [
+                column
+                for column, is_nullable, default in required
+                if not is_nullable and default is None
+            ]
+            self._managed_validate_required_columns(records, required_columns, config.table)
         self._table_columns = columns
         self._table_types = relation_types or types
         self._upsert_key = key_columns

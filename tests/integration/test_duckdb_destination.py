@@ -2651,13 +2651,15 @@ def test_initial_rollback_failure_is_delivery_unknown_and_resets_connection(
             "execute",
             "SELECT schema_name, table_name\n"
             "            FROM duckdb_tables()\n"
-            "            WHERE lower(schema_name) = lower(?) AND lower(table_name) = lower(?)",
+            "            WHERE database_name = current_database()\n"
+            "              AND lower(schema_name) = lower(?) AND lower(table_name) = lower(?)",
         ),
         (
             "execute",
             "SELECT column_name, data_type\n"
             "            FROM duckdb_columns()\n"
-            "            WHERE lower(schema_name) = lower(?) AND lower(table_name) = lower(?)\n"
+            "            WHERE database_name = current_database()\n"
+            "              AND lower(schema_name) = lower(?) AND lower(table_name) = lower(?)\n"
             "            ORDER BY column_index",
         ),
         ("execute", 'SELECT * FROM "main"."users" LIMIT 0'),
@@ -2717,13 +2719,15 @@ def test_diagnostic_rollback_failure_is_delivery_unknown_and_resets_connection(
             "execute",
             "SELECT schema_name, table_name\n"
             "            FROM duckdb_tables()\n"
-            "            WHERE lower(schema_name) = lower(?) AND lower(table_name) = lower(?)",
+            "            WHERE database_name = current_database()\n"
+            "              AND lower(schema_name) = lower(?) AND lower(table_name) = lower(?)",
         ),
         (
             "execute",
             "SELECT column_name, data_type\n"
             "            FROM duckdb_columns()\n"
-            "            WHERE lower(schema_name) = lower(?) AND lower(table_name) = lower(?)\n"
+            "            WHERE database_name = current_database()\n"
+            "              AND lower(schema_name) = lower(?) AND lower(table_name) = lower(?)\n"
             "            ORDER BY column_index",
         ),
         ("execute", 'SELECT * FROM "main"."users" LIMIT 0'),
@@ -3128,6 +3132,218 @@ def test_managed_duckdb_load_failure_does_not_report_created_table_as_success(
     assert result.success == 0
     assert result.failed == 1
     assert _rows(path, "SELECT count(*) FROM users") == [(0,)]
+
+
+@pytest.mark.parametrize(
+    ("ddl", "message"),
+    [
+        (
+            "CREATE TABLE users (id INTEGER, value INTEGER)",
+            "must match a PRIMARY KEY or UNIQUE constraint",
+        ),
+        (
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, required VARCHAR NOT NULL, value INTEGER)",
+            "required column",
+        ),
+    ],
+)
+def test_managed_merge_preflights_target_before_alter(
+    tmp_path: Path, ddl: str, message: str
+) -> None:
+    path = tmp_path / "managed-merge-preflight.duckdb"
+    _seed(path, ddl)
+    config = DuckDBDestinationConfig(
+        type="duckdb",
+        database=str(path),
+        table="users",
+        mode="merge",
+        upsert_key=["id"],
+        manage_table=True,
+        on_schema_change="append_new_columns",
+    )
+    destination = DuckDBDestination()
+    options = _options()
+    try:
+        with pytest.raises(ValueError, match=message):
+            destination.prepare_table(
+                [{"id": 1, "value": 2, "new_column": 3}],
+                config,
+                options,
+                dry_run=False,
+            )
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert _rows(
+        path,
+        "SELECT count(*) FROM duckdb_columns() "
+        "WHERE database_name = current_database() AND table_name = 'users' "
+        "AND column_name = 'new_column'",
+    ) == [(0,)]
+
+
+def test_managed_ddl_commit_failure_is_delivery_unknown_and_records_attempted_ddl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "managed-ddl-commit.duckdb"
+    duckdb.connect(str(path)).close()
+    real_connection = duckdb.connect(str(path))
+
+    def fail_after_commit(query: str) -> None:
+        if "COMMIT" in query.upper():
+            raise RuntimeError("DDL commit transport failed after persistence")
+
+    destination = DuckDBDestination()
+    _destination_with_proxy(
+        destination,
+        path,
+        real_connection,
+        monkeypatch,
+        on_execute_after=fail_after_commit,
+    )
+    config = DuckDBDestinationConfig(
+        type="duckdb",
+        database=str(path),
+        table="users",
+        manage_table=True,
+        on_schema_change="append_new_columns",
+    )
+    options = _options()
+    try:
+        with pytest.raises(DuckDBDestinationError, match="delivery is unknown"):
+            destination.prepare_table([{"id": 1}], config, options, dry_run=False)
+        assert destination._connection is None
+        assert len(options._executed_ddl) == 1
+        assert options._executed_ddl[0].startswith('CREATE TABLE IF NOT EXISTS "users"')
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert _rows(path, "SELECT count(*) FROM users") == [(0,)]
+
+
+def test_managed_ddl_failure_before_commit_rolls_back_and_records_nothing(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "managed-ddl-rollback.duckdb"
+    duckdb.connect(str(path)).close()
+    config = _config(path)
+    destination = DuckDBDestination()
+    options = _options()
+    try:
+        with pytest.raises(duckdb.CatalogException):
+            destination._managed_apply_ddl(
+                [
+                    'CREATE TABLE "users" (id INTEGER)',
+                    'CREATE TABLE "users" (id INTEGER)',
+                ],
+                config,
+                options,
+            )
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert options._executed_ddl == []
+    assert _rows(
+        path,
+        "SELECT count(*) FROM duckdb_tables() "
+        "WHERE database_name = current_database() AND table_name = 'users'",
+    ) == [(0,)]
+
+
+def test_managed_known_value_errors_remain_per_row_when_new_column_is_added(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "managed-row-values.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    config = DuckDBDestinationConfig(
+        type="duckdb",
+        database=str(path),
+        table="users",
+        manage_table=True,
+        on_schema_change="append_new_columns",
+    )
+    destination = DuckDBDestination()
+    options = _options("skip")
+    try:
+        result = destination.load(
+            [{"id": 1, "name": "ok", "score": 10}, {"id": "bad", "name": "skip", "score": 20}],
+            config,
+            options,
+        )
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert (result.success, result.failed) == (1, 1)
+    assert _rows(path, "SELECT id, name, score FROM users") == [(1, "ok", 10)]
+
+
+@pytest.mark.parametrize("on_error", ["skip", "fail"])
+def test_managed_dry_run_known_value_check_follows_on_error(tmp_path: Path, on_error: str) -> None:
+    path = tmp_path / f"managed-dry-value-{on_error}.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER, name VARCHAR)")
+    config = DuckDBDestinationConfig(
+        type="duckdb",
+        database=str(path),
+        table="users",
+        manage_table=True,
+        on_schema_change="fail",
+    )
+    destination = DuckDBDestination()
+    options = _options(on_error)
+    try:
+        if on_error == "fail":
+            with pytest.raises(ValueError, match="column 'id'.*INTEGER"):
+                destination.prepare_table(
+                    [{"id": 1, "name": "ok"}, {"id": "bad", "name": "skip"}],
+                    config,
+                    options,
+                    dry_run=True,
+                )
+        else:
+            preparation = destination.prepare_table(
+                [{"id": 1, "name": "ok"}, {"id": "bad", "name": "skip"}],
+                config,
+                options,
+                dry_run=True,
+            )
+            assert preparation.records == [{"id": 1, "name": "ok"}]
+    finally:
+        destination.reset_write_state(config, options)
+
+
+def test_managed_catalog_lookups_ignore_attached_database_with_same_table(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "catalog-main.duckdb"
+    attached = tmp_path / "catalog-attached.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    _seed(attached, "CREATE TABLE users (id INTEGER, name VARCHAR)")
+    connection = duckdb.connect(str(path))
+    connection.execute(f"ATTACH '{attached}' AS attached_db")
+    destination = DuckDBDestination()
+    monkeypatch.setattr(
+        destination,
+        "_driver",
+        lambda: SimpleNamespace(connect=lambda _database: connection),
+    )
+    config = DuckDBDestinationConfig(
+        type="duckdb",
+        database=str(path),
+        table="users",
+        mode="merge",
+        upsert_key=["id"],
+        manage_table=True,
+        on_schema_change="fail",
+    )
+    options = _options()
+    try:
+        result = destination.load([{"id": 1, "name": "main"}], config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert result.success == 1
+    assert _rows(path, "SELECT id, name FROM users") == [(1, "main")]
+    assert _rows(attached, "SELECT id, name FROM users") == []
 
 
 @pytest.mark.parametrize("mode", ["insert", "merge"])

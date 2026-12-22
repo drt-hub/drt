@@ -140,6 +140,14 @@ reproducible.
 - The pre-load check requires access to `information_schema.columns`; MySQL upserts also read
   `information_schema.statistics`.
 
+These bullets apply to the server-backed SQL destinations. DuckDB local files
+have no roles or grants: read, write, `CREATE`, and `ALTER` are controlled by
+the operating system's permissions on the `.duckdb` file and its containing
+directory. DuckDB checks its own catalog table functions — `duckdb_tables()`,
+`duckdb_columns()`, and `duckdb_constraints()` — scoped to
+`database_name = current_database()`; it does not use `information_schema` or
+SQL grants.
+
 Grant only the operation selected by the config. A role without DDL privileges can keep using a
 pre-provisioned table with neither key, or enable drift checking with `manage_table: false` and
 `on_schema_change: fail` / `ignore` for PostgreSQL, MySQL, and ClickHouse, while retaining only metadata-read and data-write grants. DDL
