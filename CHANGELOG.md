@@ -70,6 +70,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Display-only diff field selection** ([#471](https://github.com/drt-hub/drt/issues/471)): `drt run --dry-run --diff --diff-fields id,score,updated_at` and the MCP `drt_run_sync(diff_fields=...)` preview only the listed columns (with key columns always included) in text and JSON. Comparison still uses all columns, unknown names fail with a content-free available-column error, and the selection is never persisted.
+- **Proposed [ADR 0031](docs/adr/0031-delta-iceberg-athena-writers.md) for Delta Lake / Iceberg destinations and Athena** ([#1403](https://github.com/drt-hub/drt/issues/1403)): documents direct `deltalake` and PyIceberg writer feasibility, local filesystem and SQLite-catalog evidence tiers, commit ambiguity and ADR 0023 retry safety, mode and plan/diff boundaries, and an optional Iceberg-only Athena path with explicit per-query cost and AWS-account requirements. No runtime connector or configuration is added by this ADR.
 - **Static AI context blocks** (ADR 0028, fourth amendment PR 3): `sync.ai.context`
   accepts an ordered list of uniquely named literal `text` or project-relative
   `file` blocks. Blocks are framed as provider system content for every AI
@@ -101,6 +103,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ([#1426](https://github.com/drt-hub/drt/issues/1426)).
 ### Added
 
+- **Per-row AI text next to categorical fields** (ADR 0028 fourth amendment,
+  sections 3 and 5 row 5): the AI-step guide now documents enum categories
+  beside short explanations, provider-specific nullable/optional schema rules,
+  and the real destination behavior for nested `row.ai` output. The runnable
+  `examples/ai_enrich_dry_run` example now validates a `segment` plus
+  `explanation` schema and makes the deferred run-level narrative boundary
+  explicit.
 - **ADR 0028 third-amendment PR 1 — Anthropic batch configuration seam**: accepts
   `sync.ai.mode: batch` with bounded `batch.max_requests` and duration-validated
   `batch.poll_interval`, defines the additive batch-capable AI client protocol,
@@ -132,6 +141,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Local DuckDB destination** ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md)): `type: duckdb` writes to pre-created local DuckDB tables with parameterized transactional `insert` or keyed `merge` batches. MotherDuck URIs, managed tables, advanced modes and destination planning remain later slices.
 
 ### Fixed
+
+- **Databricks metadata probes retry transient service errors** ([#1479](https://github.com/drt-hub/drt/issues/1479)): read-only `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW TBLPROPERTIES`, `DESCRIBE HISTORY`, and `information_schema` probes now use a small bounded retry with deadlock-message classification. Databricks 401/403 responses remain non-retryable, and DDL/DML statements are never replayed.
 
 - **MCP manifest paths stay inside the project** ([#1386](https://github.com/drt-hub/drt/issues/1386)): `drt_validate` and `drt_get_manifest` now reject absolute paths, parent-directory escapes, and file or directory symlinks that resolve outside the MCP server's canonical `project_dir`. The same boundary is applied to the manifest option on the other MCP plan/run paths; rejected inputs return structured, content-free errors. CLI `--manifest-path` behavior is unchanged.
 

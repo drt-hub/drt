@@ -252,6 +252,10 @@ in an orchestrator.
 See the [generated docs site guide](docs/guides/docs-site.md) for the HTML,
 single-object `--inline`, safe-label, run-history and large-catalog modes.
 
+See the generated [destination capability matrix](docs/guides/destination-capability-matrix.md)
+for write modes, read-back, managed tables, hooks, state backends, and test evidence by
+SQL/warehouse destination.
+
 Generate a Mermaid DAG from your local `drt_project.yml` and `syncs/*.yml` files:
 
 ```bash

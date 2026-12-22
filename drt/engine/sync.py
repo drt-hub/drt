@@ -1301,6 +1301,7 @@ def run_sync(
     ai_cache: AiCacheStore | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
+    diff_fields: list[str] | None = None,
 ) -> SyncResult:
     """Run a single sync: extract from source, load to destination.
 
@@ -1330,6 +1331,8 @@ def run_sync(
             and populate ``SyncResult.diff``. Ignored when ``dry_run=False``.
         diff_limit: Cap on how many records appear in each diff category
             (added / updated / deleted / sample). Default 20.
+        diff_fields: Optional positive display-only field list for the diff
+            preview. Comparison still uses every column.
         observer: Event sink for logging, state persistence, OTel spans,
             etc. Defaults to ``NullObserver`` — the engine becomes silent
             and does not persist state unless a real observer is passed.
@@ -1678,6 +1681,7 @@ def run_sync(
                     ai_cache=ai_cache,
                     ai_preview=ai_preview,
                     allow_ai_execution=allow_ai_execution,
+                    diff_fields=diff_fields,
                 )
             except BaseException as exc:
                 raised = exc
@@ -2058,6 +2062,7 @@ def _run_backfill_body(
     stop_event: threading.Event | None,
     compute_diff: bool,
     diff_limit: int,
+    diff_fields: list[str] | None,
     started_at: str,
     t0: float,
     total_result: SyncResult,
@@ -2279,6 +2284,7 @@ def _run_backfill_body(
                     stop_event=stop_event,
                     compute_diff=False,
                     diff_limit=diff_limit,
+                    diff_fields=None,
                     started_at=started_at,
                     t0=window_started_at,
                     total_result=window_result,
@@ -2660,6 +2666,7 @@ def _run_sync_body(
     stop_event: threading.Event | None,
     compute_diff: bool,
     diff_limit: int,
+    diff_fields: list[str] | None,
     started_at: str,
     t0: float,
     total_result: SyncResult,
@@ -4173,7 +4180,11 @@ def _run_sync_body(
         from drt.engine.diff import compute_diff as _compute_diff
 
         total_result.diff = _compute_diff(
-            dry_run_records, sync.destination, sync.sync, limit=diff_limit
+            dry_run_records,
+            sync.destination,
+            sync.sync,
+            limit=diff_limit,
+            diff_fields=diff_fields,
         )
         # Deliberately not a SyncResult field: row values must never leak into
         # normal JSON/run-results serialization. The planner reads and encrypts
