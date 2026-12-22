@@ -112,8 +112,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   retention, scalar cursor validation, and operator-only
   `submission_unknown` reconciliation are covered without changing the frozen
   state protocol. Reconciliation only confirms an accepted provider batch or
-  marks it never submitted/expired; it never submits anything and has no CLI
-  surface in this PR. Batch execution and provider calls remain fail-closed.
+  marks it never submitted/expired; accepted recovery restores the original
+  polling window, while recycling an expired record with a known provider batch
+  requires an explicit terminal-provider confirmation recorded in the audit
+  trail. It never submits anything and has no CLI surface in this PR. Batch
+  execution and provider calls remain fail-closed.
 - **Per-row AI text next to categorical fields** (ADR 0028 fourth amendment,
   sections 3 and 5 row 5): the AI-step guide now documents enum categories
   beside short explanations, provider-specific nullable/optional schema rules,

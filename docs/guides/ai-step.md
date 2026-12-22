@@ -40,6 +40,11 @@ than a cursor collection.
 sidecar. The operator may confirm that the provider accepted the batch (and
 must supply its provider batch ID), or confirm that it was never submitted;
 the latter moves the record to `expired` so normal cleanup/recycle can proceed.
+Accepted reconciliation restores the original record lifetime from the
+reconciliation time. An expired record that still has a provider batch ID may
+only be cleaned up/recycled with `provider_batch_terminal=True`, after the
+operator has confirmed that provider batch is terminal; that confirmation is
+recorded in the cleanup audit event.
 Both choices require bounded, non-empty actor and reason references, use a
 compare-and-swap fencing token, and write an audit event. Actor and reason
 references are limited to 256 characters. Reconciliation never submits a

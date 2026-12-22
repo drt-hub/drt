@@ -315,8 +315,15 @@ def test_stale_lease_can_be_reclaimed_but_active_lease_refuses_second_owner(
     assert reclaimed.lease.expires_at == "2026-12-20T00:00:21+00:00"
 
 
-def test_expired_batch_is_terminal_until_explicitly_cleaned_up(tmp_path: Path) -> None:
-    store = LocalAiBatchStore(tmp_path)
+@pytest.mark.parametrize("store_factory", ["local", "object"])
+def test_expired_batch_is_terminal_until_explicitly_cleaned_up(
+    tmp_path: Path, store_factory: str
+) -> None:
+    store = (
+        LocalAiBatchStore(tmp_path)
+        if store_factory == "local"
+        else ObjectStoreAiBatchStore(MemoryObjectClient(), prefix="team")
+    )
     record = replace(_record(), expires_at="2026-12-20T00:00:01+00:00")
     store.create_prepared(record)
     start = datetime(2026, 12, 20, tzinfo=timezone.utc)
@@ -364,9 +371,16 @@ def test_expired_batch_is_terminal_until_explicitly_cleaned_up(tmp_path: Path) -
     with pytest.raises(AiBatchInvalidTransitionError, match="expired"):
         store.create_prepared(_record("run-2"))
 
-    cleaned = store.cleanup("enrich", config_fingerprint="fp-1")
+    before_cleanup = store.get("enrich", config_fingerprint="fp-1")
+    assert before_cleanup == expired
+    with pytest.raises(AiBatchInvalidTransitionError, match="provider_batch_terminal=True"):
+        store.cleanup("enrich", config_fingerprint="fp-1")
+    assert store.get("enrich", config_fingerprint="fp-1") == before_cleanup
+
+    cleaned = store.cleanup("enrich", config_fingerprint="fp-1", provider_batch_terminal=True)
     assert cleaned.state == "expired"
     assert cleaned.custom_id_manifest == {}
+    assert cleaned.audit_trail[-1].reason == "provider_batch_terminal=True"
     recycled = store.create_prepared(_record("run-2"))
     assert recycled.run_id == "run-2"
     assert recycled.last_applied_run_id is None
@@ -374,6 +388,103 @@ def test_expired_batch_is_terminal_until_explicitly_cleaned_up(tmp_path: Path) -
     assert recycled.audit_trail[-1].run_id == "run-1"
     assert recycled.audit_trail[-1].batch_id == "batch-1"
     assert recycled.audit_trail[-1].last_applied_run_id is None
+
+
+@pytest.mark.parametrize("store_factory", ["local", "object"])
+def test_claimed_prepared_record_cannot_skip_submitting(tmp_path: Path, store_factory: str) -> None:
+    store = (
+        LocalAiBatchStore(tmp_path)
+        if store_factory == "local"
+        else ObjectStoreAiBatchStore(MemoryObjectClient(), prefix="team")
+    )
+    store.create_prepared(_record())
+    prepared = store.get("enrich", config_fingerprint="fp-1")
+    assert prepared is not None
+    claimed = store.claim(
+        "enrich",
+        owner="worker",
+        lease_seconds=60,
+        config_fingerprint="fp-1",
+        fencing_token=prepared.fencing_token,
+    )
+
+    with pytest.raises(AiBatchInvalidTransitionError, match="prepared"):
+        store.transition(
+            "enrich",
+            to_state="accepted",
+            owner=_lease_owner(claimed),
+            config_fingerprint="fp-1",
+            fencing_token=claimed.fencing_token,
+            batch_id="provider-batch-1",
+        )
+    assert store.get("enrich", config_fingerprint="fp-1") == claimed
+
+
+@pytest.mark.parametrize("store_factory", ["local", "object"])
+def test_accepted_reconciliation_restores_original_polling_window(
+    tmp_path: Path, store_factory: str
+) -> None:
+    store = (
+        LocalAiBatchStore(tmp_path)
+        if store_factory == "local"
+        else ObjectStoreAiBatchStore(MemoryObjectClient(), prefix="team")
+    )
+    store.create_prepared(
+        replace(
+            _record(),
+            created_at="2026-12-01T00:00:00+00:00",
+            expires_at="2026-12-04T00:00:00+00:00",
+        )
+    )
+    prepared = store.get("enrich", config_fingerprint="fp-1")
+    assert prepared is not None
+    claimed = store.claim(
+        "enrich",
+        owner="worker",
+        lease_seconds=60,
+        config_fingerprint="fp-1",
+        fencing_token=prepared.fencing_token,
+        now=datetime(2026, 12, 1, tzinfo=timezone.utc),
+    )
+    submitting = store.transition(
+        "enrich",
+        to_state="submitting",
+        owner=_lease_owner(claimed),
+        config_fingerprint="fp-1",
+        fencing_token=claimed.fencing_token,
+        now=datetime(2026, 12, 1, tzinfo=timezone.utc),
+    )
+    unknown = store.transition(
+        "enrich",
+        to_state="submission_unknown",
+        owner=_lease_owner(submitting),
+        config_fingerprint="fp-1",
+        fencing_token=submitting.fencing_token,
+        now=datetime(2026, 12, 1, tzinfo=timezone.utc),
+    )
+
+    resolved = store.reconcile_submission_unknown(
+        "enrich",
+        resolution="accepted",
+        actor="operator/alice",
+        reason="verified in provider console",
+        config_fingerprint="fp-1",
+        fencing_token=unknown.fencing_token,
+        provider_batch_id="msgbatch_recovered",
+        now=datetime(2026, 12, 10, tzinfo=timezone.utc),
+    )
+
+    assert resolved.expires_at == "2026-12-13T00:00:00+00:00"
+    assert resolved.audit_trail[-1].expires_at == resolved.expires_at
+    polled = store.claim(
+        "enrich",
+        owner="poller",
+        lease_seconds=60,
+        config_fingerprint="fp-1",
+        fencing_token=resolved.fencing_token,
+        now=datetime(2026, 12, 12, tzinfo=timezone.utc),
+    )
+    assert polled.state == "accepted"
 
 
 @pytest.mark.parametrize(

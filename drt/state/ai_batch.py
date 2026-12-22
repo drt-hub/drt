@@ -309,7 +309,13 @@ class AiBatchStore(Protocol):
         now: datetime | None = None,
     ) -> AiBatchRecord: ...
 
-    def cleanup(self, sync_name: str, *, config_fingerprint: str) -> AiBatchRecord: ...
+    def cleanup(
+        self,
+        sync_name: str,
+        *,
+        config_fingerprint: str,
+        provider_batch_terminal: bool = False,
+    ) -> AiBatchRecord: ...
 
 
 def _utc_now(now: datetime | None = None) -> datetime:
@@ -903,6 +909,7 @@ def _replace_record(
     batch_id: str | None = None,
     lease: AiBatchLease | None = None,
     now: datetime,
+    expires_at: str | None = None,
     manifest: dict[str, AiBatchManifestEntry] | None = None,
     fencing_token: int | None = None,
     last_applied_run_id: str | None = None,
@@ -922,7 +929,7 @@ def _replace_record(
         config_fingerprint=record.config_fingerprint,
         state=state or record.state,
         created_at=record.created_at,
-        expires_at=record.expires_at,
+        expires_at=record.expires_at if expires_at is None else expires_at,
         custom_id_manifest=manifest if manifest is not None else record.custom_id_manifest,
         custom_id_secret=record.custom_id_secret,
         fencing_token=record.fencing_token if fencing_token is None else fencing_token,
@@ -975,7 +982,9 @@ def _audit_entry(record: AiBatchRecord) -> AiBatchAuditEntry:
     )
 
 
-def _cleanup_audit_entry(record: AiBatchRecord, timestamp: datetime) -> AiBatchAuditEntry:
+def _cleanup_audit_entry(
+    record: AiBatchRecord, timestamp: datetime, *, reason: str | None = None
+) -> AiBatchAuditEntry:
     """Record scrubbing without changing the terminal generation snapshot."""
     state: Literal["applied", "expired"]
     if record.state == "applied":
@@ -999,6 +1008,7 @@ def _cleanup_audit_entry(record: AiBatchRecord, timestamp: datetime) -> AiBatchA
         last_applied_identity_digest=record.last_applied_identity_digest,
         event="cleanup",
         event_at=_timestamp(timestamp),
+        reason=reason,
     )
 
 
@@ -1010,13 +1020,14 @@ def _reconciliation_audit_entry(
     reason: str,
     batch_id: str | None,
     timestamp: datetime,
+    expires_at: str | None = None,
 ) -> AiBatchAuditEntry:
     return AiBatchAuditEntry(
         generation=record.fencing_token,
         run_id=record.run_id,
         state="accepted" if resolution == "accepted" else "expired",
         created_at=record.created_at,
-        expires_at=record.expires_at,
+        expires_at=record.expires_at if expires_at is None else expires_at,
         updated_at=_timestamp(timestamp),
         batch_id=batch_id,
         last_applied_run_id=record.last_applied_run_id,
@@ -1066,6 +1077,21 @@ class _BatchStoreMixin:
                 raise AiBatchAlreadyExistsError(
                     f"sync '{record.sync_name}' already has a batch recovery record"
                 )
+            if (
+                current is not None
+                and current.state == "expired"
+                and current.batch_id is not None
+                and not any(
+                    entry.event == "cleanup"
+                    and entry.reason == "provider_batch_terminal=True"
+                    and entry.generation == current.fencing_token
+                    for entry in current.audit_trail
+                )
+            ):
+                raise AiBatchInvalidTransitionError(
+                    "expired batch has provider batch_id; confirm that provider batch is "
+                    "terminal, then call cleanup(provider_batch_terminal=True)"
+                )
             if current is not None and current.state == "expired" and current.custom_id_manifest:
                 raise AiBatchInvalidTransitionError(
                     "expired batch recovery records require explicit cleanup"
@@ -1097,6 +1123,12 @@ class _BatchStoreMixin:
         fencing_token: int,
         now: datetime | None = None,
     ) -> AiBatchRecord:
+        """Claim a record for one worker.
+
+        The caller must persist a ``submitting`` transition before making the
+        provider create request. This claim only grants the lease; it is not
+        permission to submit directly from ``prepared``.
+        """
         if (
             not isinstance(owner, str)
             or not owner
@@ -1313,12 +1345,19 @@ class _BatchStoreMixin:
                 raise AiBatchInvalidTransitionError(
                     "submission_unknown reconciliation is only valid for that state"
                 )
+            restored_expires_at: str | None = None
+            if resolution == "accepted":
+                original_duration = _parse_timestamp(
+                    current.expires_at, "expires_at"
+                ) - _parse_timestamp(current.created_at, "created_at")
+                restored_expires_at = _timestamp(timestamp + original_duration)
             updated = _replace_record(
                 current,
                 state="accepted" if resolution == "accepted" else "expired",
                 batch_id=checked_batch_id,
                 lease=None,
                 now=timestamp,
+                expires_at=restored_expires_at,
                 audit_trail=_bounded_audit_trail(
                     current.audit_trail
                     + (
@@ -1329,6 +1368,7 @@ class _BatchStoreMixin:
                             reason=checked_reason,
                             batch_id=checked_batch_id,
                             timestamp=timestamp,
+                            expires_at=restored_expires_at,
                         ),
                     )
                 ),
@@ -1337,7 +1377,13 @@ class _BatchStoreMixin:
 
         return self._atomic_update(sync_name, reconcile)
 
-    def cleanup(self, sync_name: str, *, config_fingerprint: str) -> AiBatchRecord:
+    def cleanup(
+        self,
+        sync_name: str,
+        *,
+        config_fingerprint: str,
+        provider_batch_terminal: bool = False,
+    ) -> AiBatchRecord:
         """Scrub the recovery manifest after terminal application.
 
         The object-store primitive intentionally has no unconditional delete;
@@ -1355,13 +1401,33 @@ class _BatchStoreMixin:
                 raise AiBatchInvalidTransitionError(
                     "only an applied or expired batch can be cleaned up"
                 )
+            if (
+                current.state == "expired"
+                and current.batch_id is not None
+                and not provider_batch_terminal
+            ):
+                raise AiBatchInvalidTransitionError(
+                    "expired batch has provider batch_id; confirm that provider batch is "
+                    "terminal, then retry with provider_batch_terminal=True"
+                )
             updated = _replace_record(
                 current,
                 now=timestamp,
                 manifest={},
                 lease=None,
                 audit_trail=_bounded_audit_trail(
-                    current.audit_trail + (_cleanup_audit_entry(current, timestamp),)
+                    current.audit_trail
+                    + (
+                        _cleanup_audit_entry(
+                            current,
+                            timestamp,
+                            reason=(
+                                "provider_batch_terminal=True"
+                                if current.state == "expired" and current.batch_id is not None
+                                else None
+                            ),
+                        ),
+                    )
                 ),
                 update_timestamp=False,
             )
