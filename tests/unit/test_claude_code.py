@@ -906,6 +906,51 @@ def test_claude_code_config_validators_cover_provider_boundaries(
             )
 
 
+@pytest.mark.parametrize("shared", [True, False])
+def test_run_cleanup_cancels_only_a_client_the_run_created(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shared: bool
+) -> None:
+    """Another sync may be using a client that the caller passed in."""
+    cancels: list[ClaudeCodeAdapter] = []
+
+    class _Counting(ClaudeCodeAdapter):
+        def cancel(self) -> None:
+            cancels.append(self)
+            super().cancel()
+
+    binary, _ = _binary(tmp_path, monkeypatch)
+    sync = SyncConfig.model_validate(
+        {
+            "name": "claude-owner",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "sync": {
+                "batch_size": 1,
+                "ai": {
+                    "provider": "claude_code",
+                    "enabled": True,
+                    "acknowledge_experimental": True,
+                    "binary": binary,
+                    "prompt": "{{ row.name }}",
+                    "output_schema": {"type": "object"},
+                },
+            },
+        }
+    )
+    monkeypatch.setattr("drt.engine.sync.get_ai_client", lambda _config: _Counting())
+    result = run_sync(
+        sync,
+        _Source(),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=_Counting() if shared else None,
+        allow_ai_execution=True,
+    )
+    assert result.failed == 0
+    assert len(cancels) == (0 if shared else 1)
+
+
 def test_claude_code_kill_switch_uses_normal_sync_cleanup(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

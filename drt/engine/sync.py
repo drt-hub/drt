@@ -1736,7 +1736,8 @@ def run_sync(
             run_span.set_status(build_status(ok=True))
             return result
     finally:
-        cancel_ai = getattr(run_ai_client, "cancel", None)
+        # A client passed in by the caller may be serving another sync right now.
+        cancel_ai = getattr(run_ai_client, "cancel", None) if ai_client is None else None
         if callable(cancel_ai):
             cancel_ai()
         duration_s = round(time.perf_counter() - t0, 3)
