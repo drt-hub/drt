@@ -668,14 +668,19 @@ def test_claude_code_keyboard_interrupt_leaves_no_process_and_starts_no_more(
         os.kill(os.getpid(), signal.SIGINT)
 
     interrupter = threading.Thread(target=interrupt_once_running, daemon=True)
+    # Tests of the graceful-shutdown handler can leave their own SIGINT handler behind.
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
     interrupter.start()
-    with pytest.raises(KeyboardInterrupt):
-        _execute_ai_batch(
-            [{"name": "Ada"}, {"name": "Grace"}, {"name": "Lin"}],
-            _config(binary, timeout="60s"),
-            ClaudeCodeAdapter(),
-            SyncOptions(),
-        )
+    try:
+        with pytest.raises(KeyboardInterrupt):
+            _execute_ai_batch(
+                [{"name": "Ada"}, {"name": "Grace"}, {"name": "Lin"}],
+                _config(binary, timeout="60s"),
+                ClaudeCodeAdapter(),
+                SyncOptions(),
+            )
+    finally:
+        signal.signal(signal.SIGINT, previous)
     interrupter.join(timeout=5)
     _assert_gone(pids)
     time.sleep(1)  # long enough for a leftover worker to launch the next row
