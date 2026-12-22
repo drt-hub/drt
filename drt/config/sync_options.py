@@ -1490,11 +1490,6 @@ class SyncConfig(BaseModel):
                 "SQL Server sync.mode: mirror is not supported yet; use append-only "
                 "insert or merge."
             )
-        if self.sync.mode == "replace":
-            raise ValueError(
-                "SQL Server sync.mode: replace is not supported yet; use destination.mode: "
-                "merge or insert."
-            )
         return self
 
     @model_validator(mode="after")

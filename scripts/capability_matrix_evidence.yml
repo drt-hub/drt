@@ -56,7 +56,7 @@ destinations:
       - tests/unit/test_plan_coverage.py
       - tests/integration/local_sql/test_sqlserver_destination_smoke.py
     notes:
-      - The config validator rejects destination-managed DDL and advanced replace/mirror modes.
+      - Replace truncate and plain-table swap are supported; mirror remains unsupported. Swap refuses tables whose constraints, indexes, defaults, identity, permissions, triggers, or generated columns would be lost.
   clickhouse:
     evidence_tier: real local container
     tests:

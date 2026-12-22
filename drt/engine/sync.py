@@ -349,7 +349,8 @@ def _check_mode_supported(mode: str, destination: Destination | StagedDestinatio
             f"Supported here: "
             f"{', '.join(sorted(supported)) or 'full / incremental / upsert only'}. "
             "replace / mirror currently ship on the Postgres, MySQL, Snowflake, "
-            "Databricks, ClickHouse, and BigQuery destinations (#1042/#1055)."
+            "Databricks, ClickHouse, BigQuery, and SQL Server (replace only) "
+            "destinations (#1042/#1055/#1461)."
         )
 
 
@@ -3948,7 +3949,7 @@ def _run_sync_body(
             new_cursor_value = durable_cursor_value
 
     # Duck-typed end-of-sync hook for non-staged destinations
-    # (e.g. swap-finalize for replace_strategy=swap on Postgres/MySQL/ClickHouse).
+    # (e.g. swap-finalize for replace_strategy=swap on Postgres/MySQL/ClickHouse/SQL Server).
     # The hook is intentionally NOT a Protocol — destinations opt in by simply
     # defining a finalize_sync() method.
     if not is_staged and not dry_run and stream_consumed and not contract_failed:

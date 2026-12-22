@@ -343,9 +343,10 @@ same-sync runs must not overlap.
 - Set `sync.mode: replace`
 - `upsert_key` is not required (no conflict resolution needed)
 - Useful for junction/mapping tables where deleted source rows must be removed from destination
-- Supported by Postgres, MySQL, ClickHouse, Snowflake, Databricks, and BigQuery.
-  SQL Server rejects replace until it can atomically combine the destructive
-  delete with all batches.
+- Supported by Postgres, MySQL, ClickHouse, Snowflake, Databricks, BigQuery, and
+  SQL Server. SQL Server's truncate strategy commits batches independently;
+  its swap strategy keeps the original table until finalize-time cutover and is
+  limited to plain tables whose metadata would not be lost.
 - `replace_strategy: swap` uses a staging/shadow table for an atomic cutover
   on supported warehouse destinations.
 

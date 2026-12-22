@@ -1141,16 +1141,87 @@ def test_fail_rolls_back_and_marks_the_batch(mock_connect: MagicMock) -> None:
 def test_capabilities_are_explicit() -> None:
     destination = SQLServerDestination()
     assert isinstance(destination, ModeCapable)
-    assert destination.supported_modes() == frozenset()
+    assert destination.supported_modes() == frozenset({"replace"})
     assert isinstance(destination, QueryableDestination)
     assert SQLServerDestination._rows_per_statement(3) == 666
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_replace_truncate_runs_once_across_batches(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    mock_connect.return_value = conn
+    destination = SQLServerDestination()
+    config = _config()
+    options = SyncOptions(mode="replace")
+
+    first = destination.load([{"id": 1}], config, options)
+    second = destination.load([{"id": 2}], config, options)
+
+    assert (first.success, second.success) == (1, 1)
+    statements = [str(call.args[0]) for call in cur.execute.call_args_list]
+    assert sum(statement.startswith("TRUNCATE TABLE") for statement in statements) == 1
+    assert sum(statement.startswith("INSERT INTO [dbo].[users]") for statement in statements) == 2
+    assert conn.commit.call_count == 2
+
+
+def test_replace_swap_refuses_metadata_that_select_into_would_lose() -> None:
+    destination = SQLServerDestination()
+    conn, cur = _connection()
+    cur.fetchone.side_effect = [(1,), (42, 1, 1, 1, 1, 1, 1, 1)]
+
+    with pytest.raises(
+        ValueError, match="constraints, indexes, defaults, identity, table permissions"
+    ):
+        destination._load_replace_swap(
+            conn,
+            cur,
+            [{"id": 1}],
+            ["id"],
+            "ignored",
+            SyncOptions(mode="replace", replace_strategy="swap"),
+            _config(),
+        )
+
+    assert not any("SELECT TOP" in str(call.args[0]) for call in cur.execute.call_args_list)
+    assert not destination._swap_shadow_created
+
+
+def test_replace_swap_uses_quoted_sp_rename_without_begin_transaction() -> None:
+    destination = SQLServerDestination()
+    load_conn, load_cur = _connection()
+    load_cur.fetchone.side_effect = [(1,), (42, 0, 0, 0, 0, 0, 0, 0)]
+    load_cur.fetchall.return_value = []
+    config = _config(table="dbo.weird]name")
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+    destination._load_replace_swap(
+        load_conn,
+        load_cur,
+        [{"id": 1}],
+        ["id"],
+        "ignored",
+        options,
+        config,
+    )
+
+    finalize_conn, finalize_cur = _connection()
+    finalize_cur.fetchone.return_value = (None,)
+    with patch.object(destination, "_dialect_connect", return_value=finalize_conn):
+        destination.finalize_sync(config, options)
+
+    statements = [str(call.args[0]) for call in finalize_cur.execute.call_args_list]
+    rename_statements = [statement for statement in statements if "sp_rename" in statement]
+    assert len(rename_statements) == 2
+    assert "N'[dbo].[weird]]name]'" in rename_statements[0]
+    assert "@newname = N'weird]name__drt_old'" in rename_statements[0]
+    assert "N'[dbo].[weird]]name__drt_swap]'" in rename_statements[1]
+    assert not any("BEGIN TRANSACTION" in statement.upper() for statement in statements)
+    assert not destination._swap_shadow_created
 
 
 @pytest.mark.parametrize(
     ("mode", "replace_strategy", "message"),
     [
         ("mirror", "truncate", "mirror mode is not supported"),
-        ("replace", "truncate", "replace is not supported yet; use destination.mode"),
     ],
 )
 @patch.object(SQLServerDestination, "_connect")
@@ -1170,11 +1241,6 @@ def test_unsupported_modes_fail_before_connect(
     ("mode", "replace_strategy", "message"),
     [
         ("mirror", "truncate", "sync.mode: mirror is not supported yet"),
-        (
-            "replace",
-            "truncate",
-            "sync.mode: replace is not supported yet; use destination.mode: merge or insert",
-        ),
     ],
 )
 def test_unsupported_modes_are_rejected_by_sync_config(
@@ -1762,25 +1828,14 @@ def test_skip_empty_merge_batch_commits_without_statements() -> None:
     conn.commit.assert_called_once()
 
 
-def test_unsupported_replace_and_swap_paths() -> None:
+def test_replace_and_swap_helpers_are_implemented() -> None:
     destination = SQLServerDestination()
     conn, cur = _connection()
-    with pytest.raises(ValueError, match="replace is not supported yet"):
-        destination._load_replace(
-            conn, cur, [{"id": 1}], ["id"], "ignored", SyncOptions(), _config()
-        )
-    cur.execute.assert_not_called()
     assert destination._supports_runtime_delete_guards() is True
-    for method, args in (
-        (destination._load_replace_swap, ()),
-        (destination._shadow_name, ("dbo.users",)),
-        (destination._build_swap_delete_count, ("target", "shadow", ["id"])),
-        (destination._complete_swap, ()),
-        (destination._lock_swap_tables, ()),
-        (destination._build_drop_table, ("shadow",)),
-    ):
-        with pytest.raises(ValueError, match="swap"):
-            method(*args)
+    assert destination._shadow_name("dbo.users") == "dbo.users__drt_swap"
+    assert destination._old_name("dbo.users") == "dbo.users__drt_old"
+    assert destination._build_drop_table("dbo.shadow") == "DROP TABLE IF EXISTS [dbo].[shadow]"
+    assert "NOT EXISTS" in destination._build_swap_delete_count("dbo.target", "dbo.shadow", ["id"])
 
 
 @patch.object(SQLServerDestination, "_connect")

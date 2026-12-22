@@ -833,7 +833,7 @@ class BaseSqlDestination:
         - ``mode=mirror`` (#340): delegate to ``_finalize_mirror`` and reset
           mirror state so a re-run starts fresh.
         - ``mode=replace, replace_strategy=swap``: complete the staged replace
-          through ``_complete_swap``. PostgreSQL/MySQL rename tables,
+          through ``_complete_swap``. PostgreSQL/MySQL/SQL Server rename tables,
           Snowflake uses ``SWAP WITH``, and Databricks uses ``INSERT
           OVERWRITE``.
 
@@ -1468,7 +1468,7 @@ class BaseSqlDestination:
         """Complete a staged replace and reset swap state at the dialect's
         recovery-safe point.
 
-        PostgreSQL/MySQL rename ``table`` to a transient old name and
+        PostgreSQL/MySQL/SQL Server rename ``table`` to a transient old name and
         ``shadow`` over it; Databricks overwrites ``table`` from ``shadow``;
         Snowflake exchanges the two table objects. Implementations own commit
         boundaries and cleanup DDL. Snowflake additionally resets state inside

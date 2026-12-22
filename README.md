@@ -421,7 +421,7 @@ Copy the files from `.claude/commands/` into your drt project's `.claude/command
 | Google Sheets           | ✅ v0.4   | `pip install drt-core[sheets]`     | Service Account Keyfile           |
 | PostgreSQL (upsert)     | ✅ v0.4   | `pip install drt-core[postgres]`   | Password (env var)                |
 | MySQL (upsert)          | ✅ v0.4   | `pip install drt-core[mysql]`      | Password (env var)                |
-| [SQL Server (upsert)](docs/connectors/sqlserver.md) | ✅ v1.5 | `pip install drt-core[sqlserver]` | SQL username + password (env var) |
+| [SQL Server (insert / merge / replace)](docs/connectors/sqlserver.md) | ✅ v1.5 | `pip install drt-core[sqlserver]` | SQL username + password (env var) |
 | ClickHouse              | ✅ v0.5   | `pip install drt-core[clickhouse]` | Password (env var)                |
 | Parquet file            | ✅ v0.5   | `pip install drt-core[parquet]`    | File path                         |
 | Amazon S3               | ✅ v0.7.9 | `pip install drt-core[s3]`         | AWS credential chain / env vars   |

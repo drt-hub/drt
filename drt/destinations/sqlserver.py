@@ -30,9 +30,6 @@ _MIRROR_UNSUPPORTED_REASON = (
     "SQL Server mirror mode is not supported in this release: bounded mirror "
     "finalization staging has not been implemented."
 )
-_REPLACE_UNSUPPORTED_REASON = (
-    "SQL Server sync.mode: replace is not supported yet; use destination.mode: merge or insert."
-)
 
 # These are the SQL Server errors that can be attributed to one input row.
 # pymssql exposes the server error number as ``exc.args[0]``.  Keep this
@@ -109,10 +106,12 @@ class SQLServerDestination(BaseSqlDestination):
         self._managed_generated_columns.clear()
         self._managed_generated_column_reasons.clear()
         self._managed_database_case_insensitive = None
+        self._replace_truncated = False
+        self._reset_swap_state()
 
     def supported_modes(self) -> frozenset[str]:
-        """SQL Server declares no advanced mode until atomic paths are available."""
-        return frozenset()
+        """SQL Server supports replace, but not mirror."""
+        return frozenset({"replace"})
 
     def get_table_name(self, config: DestinationConfig) -> str:
         assert isinstance(config, SQLServerDestinationConfig)
@@ -151,8 +150,6 @@ class SQLServerDestination(BaseSqlDestination):
         mode = str(sync_options.mode)
         if mode == "mirror":
             raise ValueError(_MIRROR_UNSUPPORTED_REASON)
-        if mode == "replace":
-            raise ValueError(_REPLACE_UNSUPPORTED_REASON)
         if mode not in {"full", "incremental", "upsert", "replace"}:
             raise ValueError(
                 f"SQL Server sync.mode: {mode} is not supported yet; use full, "
@@ -819,12 +816,14 @@ class SQLServerDestination(BaseSqlDestination):
         base_index: int,
         config: SQLServerDestinationConfig,
         schema: dict[str, str] | None,
+        table: str | None = None,
     ) -> None:
         """Replay an insert batch as one transaction per row after batch rollback."""
         committed = 0
+        target = table or self._table_name(config)
         for index, record in enumerate(records):
             columns = list(record)
-            statement = self._build_insert_sql(self._table_name(config), columns)
+            statement = self._build_insert_sql(target, columns)
             try:
                 values = tuple(
                     _serialize_config_value(
@@ -844,6 +843,51 @@ class SQLServerDestination(BaseSqlDestination):
             self._commit_or_raise_delivery_unknown(conn)
             committed += 1
             result.success += 1
+
+    def _write_replace_batch_skip(
+        self,
+        conn: Any,
+        cur: Any,
+        records: list[dict[str, Any]],
+        result: SyncResult,
+        config: SQLServerDestinationConfig,
+        schema: dict[str, str] | None,
+        table: str,
+        restore_after_rollback: Any,
+    ) -> None:
+        """Batch-first replace writes with SQL Server's row-replay fallback.
+
+        SQL Server can roll back the whole transaction after one statement
+        failure, so replace cannot use the Postgres/MySQL SAVEPOINT loop. The
+        restore callback re-establishes the destructive first step (TRUNCATE or
+        the shadow table) before replaying rows one transaction at a time.
+        """
+        success_before = result.success
+        failed_before = result.failed
+        row_errors_before = len(result.row_errors)
+        try:
+            for run_columns, run_records in self._contiguous_signature_runs(records):
+                statement = self._build_insert_sql(table, run_columns)
+                for record in run_records:
+                    values = tuple(
+                        _serialize_config_value(
+                            self._managed_record_value(record, column), column, config, schema
+                        )
+                        for column in run_columns
+                    )
+                    cur.execute(statement, values)
+                    result.success += 1
+        except Exception as exc:
+            if self._is_delivery_unknown(exc):
+                self._raise_delivery_unknown(conn, exc)
+            if not self._is_skippable_row_error(exc):
+                self._raise_batch_error(conn, exc)
+            self._rollback_replay_row_or_raise(conn)
+            restore_after_rollback()
+            self._reset_batch_result(result, success_before, failed_before, row_errors_before)
+            self._replay_insert_rows(conn, cur, records, result, 0, config, schema, table)
+            return
+        self._commit_or_raise_delivery_unknown(conn)
 
     def _replay_merge_rows(
         self,
@@ -1071,8 +1115,60 @@ class SQLServerDestination(BaseSqlDestination):
         sync_options: SyncOptions,
         config: SQLServerDestinationConfig,
     ) -> SyncResult:
-        del conn, cur, records, columns, table, sync_options, config
-        raise ValueError(_REPLACE_UNSUPPORTED_REASON)
+        del columns, table
+        target = self._table_name(config)
+        self._validate_writable_columns(cur, records, config)
+        truncated_this_call = False
+        if not self._replace_truncated:
+            cur.execute(f"TRUNCATE TABLE {bracket_quote_ident(target)}")
+            self._replace_truncated = True
+            truncated_this_call = True
+
+        result = SyncResult()
+        schema = self._resolve_schema(config)
+        if sync_options.on_error == "skip":
+
+            def restore_after_rollback() -> None:
+                if truncated_this_call:
+                    # SQL Server rolls the TRUNCATE back with the failed batch.
+                    # Re-issue it before the row-by-row replay, otherwise the
+                    # replay would append to the old generation.
+                    cur.execute(f"TRUNCATE TABLE {bracket_quote_ident(target)}")
+
+            self._write_replace_batch_skip(
+                conn,
+                cur,
+                records,
+                result,
+                config,
+                schema,
+                target,
+                restore_after_rollback,
+            )
+            return result
+
+        offset = 0
+        for run_columns, run_records in self._contiguous_signature_runs(records):
+            completed = self._write_rows(
+                conn,
+                cur,
+                run_records,
+                run_columns,
+                self._build_insert_sql(target, run_columns),
+                run_columns,
+                result,
+                offset,
+                schema=schema,
+                config=config,
+                batch_records=records,
+            )
+            if not completed:
+                if truncated_this_call:
+                    self._replace_truncated = False
+                return result
+            offset += len(run_records)
+        self._commit_or_raise_delivery_unknown(conn)
+        return result
 
     def _load_insert_records(
         self,
@@ -1110,11 +1206,147 @@ class SQLServerDestination(BaseSqlDestination):
         self._commit_or_raise_delivery_unknown(conn)
         return result
 
-    def _load_replace_swap(self, *args: Any, **kwargs: Any) -> SyncResult:
-        raise ValueError("SQL Server destination does not support replace_strategy: swap.")
+    @staticmethod
+    def _replace_swap_metadata_query() -> str:
+        """Return metadata needed to prove a SELECT-INTO shadow is safe."""
+        return (
+            "SELECT t.object_id, "
+            "CASE WHEN EXISTS ("
+            "SELECT 1 FROM sys.key_constraints AS kc "
+            "WHERE kc.parent_object_id = t.object_id "
+            "UNION ALL SELECT 1 FROM sys.check_constraints AS cc "
+            "WHERE cc.parent_object_id = t.object_id "
+            "UNION ALL SELECT 1 FROM sys.foreign_keys AS fk "
+            "WHERE fk.parent_object_id = t.object_id OR fk.referenced_object_id = t.object_id"
+            ") THEN 1 ELSE 0 END, "
+            "CASE WHEN EXISTS (SELECT 1 FROM sys.indexes AS i "
+            "WHERE i.object_id = t.object_id AND i.index_id > 0) THEN 1 ELSE 0 END, "
+            "CASE WHEN EXISTS (SELECT 1 FROM sys.default_constraints AS dc "
+            "WHERE dc.parent_object_id = t.object_id) THEN 1 ELSE 0 END, "
+            "CASE WHEN EXISTS (SELECT 1 FROM sys.columns AS c "
+            "WHERE c.object_id = t.object_id AND c.is_identity = 1) THEN 1 ELSE 0 END, "
+            "CASE WHEN EXISTS (SELECT 1 FROM sys.database_permissions AS dp "
+            "WHERE dp.major_id = t.object_id) THEN 1 ELSE 0 END, "
+            "CASE WHEN EXISTS (SELECT 1 FROM sys.triggers AS tr "
+            "WHERE tr.parent_id = t.object_id) THEN 1 ELSE 0 END, "
+            "CASE WHEN EXISTS (SELECT 1 FROM sys.columns AS c "
+            "JOIN sys.types AS ty ON ty.user_type_id = c.user_type_id "
+            "WHERE c.object_id = t.object_id AND (c.is_computed = 1 "
+            "OR ty.name IN ('timestamp', 'rowversion'))) THEN 1 ELSE 0 END "
+            "FROM sys.tables AS t JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+            "WHERE s.name = %s AND t.name = %s"
+        )
+
+    def _validate_replace_swap_metadata(self, cur: Any, config: SQLServerDestinationConfig) -> None:
+        schema, table = _split_table(config.table, config.schema_)
+        cur.execute(self._replace_swap_metadata_query(), (schema, table))
+        row = cur.fetchone()
+        if not row or row[0] is None:
+            raise ValueError(
+                f"SQL Server replace_strategy: swap requires an existing target table "
+                f"{self._table_name(config)!r}."
+            )
+        labels = (
+            "constraints",
+            "indexes",
+            "defaults",
+            "identity",
+            "table permissions",
+            "triggers",
+            "computed/rowversion columns",
+        )
+        lost = [label for label, present in zip(labels, row[1:], strict=True) if bool(present)]
+        if lost:
+            joined = ", ".join(lost)
+            raise ValueError(
+                f"SQL Server replace_strategy: swap would lose {joined} on "
+                f"{self._table_name(config)!r}; use replace_strategy: truncate or pre-provision "
+                "a plain table without those objects."
+            )
+
+    def _load_replace_swap(
+        self,
+        conn: Any,
+        cur: Any,
+        records: list[dict[str, Any]],
+        columns: list[str],
+        table: str,
+        sync_options: SyncOptions,
+        config: SQLServerDestinationConfig,
+    ) -> SyncResult:
+        del columns, table
+        target = self._table_name(config)
+        shadow = self._shadow_name(target)
+        shadow_preexisted = self._swap_shadow_created
+        self._validate_writable_columns(cur, records, config)
+        if not self._swap_shadow_created:
+            self._validate_replace_swap_metadata(cur, config)
+            cur.execute(f"DROP TABLE IF EXISTS {bracket_quote_ident(shadow)}")
+            cur.execute(
+                f"SELECT TOP (0) * INTO {bracket_quote_ident(shadow)} "
+                f"FROM {bracket_quote_ident(target)}"
+            )
+            self._swap_shadow_created = True
+            self._swap_table = target
+
+        result = SyncResult()
+        schema = self._resolve_schema(config)
+        if sync_options.on_error == "skip":
+
+            def restore_after_rollback() -> None:
+                if not shadow_preexisted:
+                    cur.execute(f"DROP TABLE IF EXISTS {bracket_quote_ident(shadow)}")
+                    cur.execute(
+                        f"SELECT TOP (0) * INTO {bracket_quote_ident(shadow)} "
+                        f"FROM {bracket_quote_ident(target)}"
+                    )
+
+            self._write_replace_batch_skip(
+                conn,
+                cur,
+                records,
+                result,
+                config,
+                schema,
+                shadow,
+                restore_after_rollback,
+            )
+            return result
+
+        offset = 0
+        for run_columns, run_records in self._contiguous_signature_runs(records):
+            completed = self._write_rows(
+                conn,
+                cur,
+                run_records,
+                run_columns,
+                self._build_insert_sql(shadow, run_columns),
+                run_columns,
+                result,
+                offset,
+                schema=schema,
+                config=config,
+                batch_records=records,
+            )
+            if not completed:
+                cleanup_cur = conn.cursor()
+                try:
+                    cleanup_cur.execute(f"DROP TABLE IF EXISTS {bracket_quote_ident(shadow)}")
+                    self._commit_or_raise_delivery_unknown(conn)
+                finally:
+                    cleanup_cur.close()
+                self._reset_swap_state()
+                return result
+            offset += len(run_records)
+        self._commit_or_raise_delivery_unknown(conn)
+        return result
 
     def _shadow_name(self, table: str) -> str:
-        raise ValueError("SQL Server destination does not support replace_strategy: swap.")
+        schema, relation = _split_table(table, "dbo") if "." in table else (None, table)
+        shadow_relation = f"{relation}__drt_swap"
+        if len(shadow_relation) > 128:
+            raise ValueError("SQL Server replace-swap shadow table name exceeds 128 characters.")
+        return f"{schema}.{shadow_relation}" if schema else shadow_relation
 
     def _build_mirror_delete(
         self,
@@ -1493,13 +1725,88 @@ class SQLServerDestination(BaseSqlDestination):
         return True
 
     def _build_swap_delete_count(self, table: str, shadow: str, upsert_cols: list[str]) -> Any:
-        raise ValueError("SQL Server destination does not support replace_strategy: swap.")
+        equality = " AND ".join(
+            "(l.{column} = s.{column} OR (l.{column} IS NULL AND s.{column} IS NULL))".format(
+                column=bracket_quote_ident_part(column)
+            )
+            for column in upsert_cols
+        )
+        return (
+            f"SELECT COUNT(*) FROM {bracket_quote_ident(table)} AS l "
+            f"WHERE NOT EXISTS (SELECT 1 FROM {bracket_quote_ident(shadow)} AS s "
+            f"WHERE {equality})"
+        )
 
-    def _complete_swap(self, *args: Any, **kwargs: Any) -> None:
-        raise ValueError("SQL Server destination does not support replace_strategy: swap.")
+    @staticmethod
+    def _sql_nliteral(value: str) -> str:
+        return "N'" + value.replace("'", "''") + "'"
 
-    def _lock_swap_tables(self, *args: Any, **kwargs: Any) -> None:
-        raise ValueError("SQL Server destination does not support replace_strategy: swap.")
+    def _old_name(self, table: str) -> str:
+        schema, relation = _split_table(table, "dbo") if "." in table else (None, table)
+        old_relation = f"{relation}__drt_old"
+        if len(old_relation) > 128:
+            raise ValueError("SQL Server replace-swap old table name exceeds 128 characters.")
+        return f"{schema}.{old_relation}" if schema else old_relation
+
+    def _complete_swap(self, conn: Any, cur: Any, table: str, shadow: str) -> None:
+        """Atomically rename the live and shadow tables with ``sp_rename``.
+
+        ``@newname`` is the unqualified relation name by SQL Server contract;
+        the source object is still bracket-quoted inside the string literal so
+        schema qualification and hostile identifier characters are preserved.
+        """
+        old = self._old_name(table)
+        old_schema, old_relation = _split_table(old, "dbo")
+        cur.execute(
+            "SELECT t.object_id FROM sys.tables AS t "
+            "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+            "WHERE s.name = %s AND t.name = %s",
+            (old_schema, old_relation),
+        )
+        row = cur.fetchone()
+        if row and row[0] is not None:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise ValueError(
+                f"SQL Server replace-swap cannot proceed because old table {old!r} already exists."
+            )
+
+        table_q = bracket_quote_ident(table)
+        shadow_q = bracket_quote_ident(shadow)
+        old_relation = old.rsplit(".", 1)[-1]
+        table_relation = table.rsplit(".", 1)[-1]
+        try:
+            cur.execute(
+                f"EXEC sys.sp_rename @objname = {self._sql_nliteral(table_q)}, "
+                f"@newname = {self._sql_nliteral(old_relation)}, @objtype = N'OBJECT'"
+            )
+            cur.execute(
+                f"EXEC sys.sp_rename @objname = {self._sql_nliteral(shadow_q)}, "
+                f"@newname = {self._sql_nliteral(table_relation)}, @objtype = N'OBJECT'"
+            )
+            # pymssql already has an open transaction with autocommit off.
+            # Do not issue BEGIN TRANSACTION here: a nested BEGIN would leave
+            # one transaction level open after this commit.
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+            raise
+
+        # Cleanup is deliberately a separate commit. A cleanup failure cannot
+        # undo an already committed atomic cutover, matching Postgres/MySQL.
+        cur.execute(self._build_drop_table(old))
+        conn.commit()
+
+    def _lock_swap_tables(self, cur: Any, table: str, shadow: str) -> None:
+        cur.execute(f"SELECT TOP (1) 1 FROM {bracket_quote_ident(table)} WITH (TABLOCKX, HOLDLOCK)")
+        cur.execute(
+            f"SELECT TOP (1) 1 FROM {bracket_quote_ident(shadow)} WITH (TABLOCKX, HOLDLOCK)"
+        )
 
     def _build_drop_table(self, table: str) -> str:
-        raise ValueError(f"SQL Server destination does not support swap cleanup for {table!r}.")
+        return f"DROP TABLE IF EXISTS {bracket_quote_ident(table)}"

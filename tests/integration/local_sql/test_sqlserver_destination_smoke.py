@@ -14,6 +14,7 @@ import pytest
 from drt.config.models import SQLServerDestinationConfig, SyncOptions
 from drt.destinations.sql_utils import bracket_quote_ident
 from drt.destinations.sqlserver import SQLServerDestination
+from drt.engine.guards import GuardTripped
 
 from .conftest import require_docker, should_skip_sqlserver_startup_failure
 
@@ -147,6 +148,19 @@ def _drop(container: Any, table: str) -> None:
     _execute(container, f"DROP TABLE IF EXISTS {bracket_quote_ident(table)}")
 
 
+def _table_exists(container: Any, table: str) -> bool:
+    schema, relation = table.split(".", 1)
+    return bool(
+        _rows(
+            container,
+            "SELECT COUNT(*) FROM sys.tables AS t "
+            "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+            "WHERE s.name = %s AND t.name = %s",
+            (schema, relation),
+        )[0][0]
+    )
+
+
 def test_sqlserver_managed_table_create_and_type_mapping(sqlserver: Any) -> None:
     table = "dbo.drt_sqlserver_managed_create"
     _drop(sqlserver, table)
@@ -184,6 +198,134 @@ def test_sqlserver_managed_table_create_and_type_mapping(sqlserver: Any) -> None
         ("amount", "decimal", 17),
         ("active", "bit", 1),
     ]
+
+
+def test_sqlserver_replace_truncate_rebuilds_across_batches(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_replace_truncate"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL, [name] NVARCHAR(50) NULL)",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99, 'stale')")
+    config = _config(sqlserver, table)
+    options = SyncOptions(mode="replace", replace_strategy="truncate")
+    destination = SQLServerDestination()
+
+    assert destination.load([{"id": 1, "name": "one"}], config, options).success == 1
+    assert destination.load([{"id": 2, "name": "two"}], config, options).success == 1
+
+    assert _rows(
+        sqlserver, f"SELECT [id], [name] FROM {bracket_quote_ident(table)} ORDER BY [id]"
+    ) == [
+        (1, "one"),
+        (2, "two"),
+    ]
+
+
+def test_sqlserver_replace_swap_cuts_over_plain_table_and_cleans_shadow(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_replace_swap"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL, [name] NVARCHAR(50) NULL)",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99, 'stale')")
+    config = _config(sqlserver, table)
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+    destination = SQLServerDestination()
+
+    assert destination.load([{"id": 1, "name": "one"}], config, options).success == 1
+    assert destination.load([{"id": 2, "name": "two"}], config, options).success == 1
+    destination.finalize_sync(config, options)
+
+    assert _rows(
+        sqlserver, f"SELECT [id], [name] FROM {bracket_quote_ident(table)} ORDER BY [id]"
+    ) == [
+        (1, "one"),
+        (2, "two"),
+    ]
+    assert not _table_exists(sqlserver, f"{table}__drt_swap")
+    assert not _table_exists(sqlserver, f"{table}__drt_old")
+
+
+def test_sqlserver_replace_swap_failed_load_leaves_original_table_intact(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_replace_swap_failure"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL, [name] NVARCHAR(50) NULL)",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99, 'original')")
+    config = _config(sqlserver, table)
+    options = SyncOptions(mode="replace", replace_strategy="swap", on_error="fail")
+
+    result = SQLServerDestination().load(
+        [{"id": 1, "name": "new"}, {"id": "not-an-int", "name": "bad"}],
+        config,
+        options,
+    )
+
+    assert result.success == 0
+    assert _rows(sqlserver, f"SELECT [id], [name] FROM {bracket_quote_ident(table)}") == [
+        (99, "original")
+    ]
+    assert not _table_exists(sqlserver, f"{table}__drt_swap")
+
+
+def test_sqlserver_replace_swap_refuses_metadata_without_touching_live_table(
+    sqlserver: Any,
+) -> None:
+    table = "dbo.drt_sqlserver_replace_swap_metadata"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ("
+        "[id] INT IDENTITY(1,1) NOT NULL PRIMARY KEY, "
+        "[name] NVARCHAR(50) NULL DEFAULT 'original')",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} ([name]) VALUES ('original')")
+    config = _config(sqlserver, table)
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+
+    with pytest.raises(ValueError, match="constraints.*indexes.*defaults.*identity"):
+        SQLServerDestination().load([{"name": "new"}], config, options)
+
+    assert _rows(sqlserver, f"SELECT [name] FROM {bracket_quote_ident(table)}") == [("original",)]
+    assert not _table_exists(sqlserver, f"{table}__drt_swap")
+
+
+def test_sqlserver_replace_swap_delete_guard_preserves_live_table(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_replace_swap_guard"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL, [name] NVARCHAR(50) NULL)",
+    )
+    _execute(
+        sqlserver,
+        f"INSERT INTO {bracket_quote_ident(table)} VALUES (1, 'one'), (2, 'two'), (3, 'three')",
+    )
+    config = _config(sqlserver, table, upsert_key=["id"])
+    options = SyncOptions(
+        mode="replace",
+        replace_strategy="swap",
+        guards={"max_deletes": 1},  # type: ignore[arg-type]
+    )
+    destination = SQLServerDestination()
+    destination.load([{"id": 1, "name": "one"}], config, options)
+
+    with pytest.raises(GuardTripped):
+        destination.finalize_sync(config, options)
+
+    assert _rows(
+        sqlserver, f"SELECT [id], [name] FROM {bracket_quote_ident(table)} ORDER BY [id]"
+    ) == [
+        (1, "one"),
+        (2, "two"),
+        (3, "three"),
+    ]
+    assert not _table_exists(sqlserver, f"{table}__drt_swap")
 
 
 def test_sqlserver_managed_table_appends_nullable_column(sqlserver: Any) -> None:

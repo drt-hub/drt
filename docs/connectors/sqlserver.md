@@ -36,6 +36,15 @@ metadata before every merge. This constraint check is mandatory even when
 so merge performs this one key-metadata read before writing.
 `mode: insert` is append-only and does not imply idempotency.
 
+The sync-level `mode: replace` is supported with both `replace_strategy: truncate`
+(the default) and `replace_strategy: swap`:
+
+```yaml
+sync:
+  mode: replace
+  replace_strategy: swap      # truncate (default) | swap
+```
+
 ### Managed destination tables
 
 `manage_table` and `on_schema_change` follow the shared managed-table contract: a missing table
@@ -51,8 +60,8 @@ model output. SQL Server identifiers are matched case-insensitively, while key-v
 checks also respect the target column collation.
 
 `drt run --dry-run` and `drt plan` show managed `CREATE TABLE` / `ALTER TABLE` statements without
-executing them. SQL Server remains partial plan coverage because replace/mirror and full target
-diff support are not implemented.
+executing them. SQL Server remains partial plan coverage because mirror and full target diff
+support are not implemented.
 
 With `on_error: skip`, SQL Server writes the batch in one transaction first. If
 one row fails, the batch is rolled back and replayed row by row, with one
@@ -77,13 +86,24 @@ to every row. Connection/timeout failures, including `OperationalError`,
 `InterfaceError`, `MSSQLDriverException`, `20003`, `20006`, `20047`, and
 `08S01`, are delivery-unknown and reset the connection.
 
-`sync.mode: replace` is not supported yet: the destination opens a separate
-transaction for each batch, so a destructive `DELETE` cannot be committed
-atomically with all later inserts. Use destination `mode: merge` or `insert`.
-Mirror mode, `replace_strategy: swap` and other staging strategies, custom
-destination hooks, and windowed backfill are not supported yet; configuration is
-rejected before any write. See the managed destination tables section below for
-the supported `manage_table` / `on_schema_change` path.
+`replace_strategy: truncate` issues `TRUNCATE TABLE` once, then inserts each batch
+in its own transaction. A later failed or interrupted batch can therefore leave
+an empty or partial replacement, matching the documented multi-batch truncate
+contract on the other SQL destinations. Use `replace_strategy: swap` when the
+original table must remain intact until the complete replacement is ready.
+
+Swap stages into `<table>__drt_swap` and `finalize_sync` atomically renames the
+live table to `<table>__drt_old` and the shadow to the live name with two quoted
+`sys.sp_rename` calls in one transaction. No explicit `BEGIN TRANSACTION` is
+issued because `pymssql` already owns the open transaction. The target must
+already exist and be a plain table: before staging, drt refuses swap if it would
+lose constraints, indexes, defaults, identity, table permissions, triggers, or
+computed/rowversion columns. In those cases the error names the metadata and
+suggests `replace_strategy: truncate`; the live table is not touched. An
+interrupted run can leave the unpromoted shadow, which is safe to remove
+manually after verifying that no run is still using it.
+
+Mirror mode, custom destination hooks, and windowed backfill remain unsupported.
 
 The connector reserves a conservative 2,000 bound-value budget. Complex Python
 dict/list values are encoded as canonical JSON text; SQL Server has no native

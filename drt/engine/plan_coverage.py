@@ -79,8 +79,8 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     "sqlserver": PlanCoverage(
         "partial",
         "Append-only insert and merge can be planned; managed-table CREATE/ALTER statements "
-        "are previewed without execution. Replace, mirror, and replace staging are not "
-        "supported yet. Merge diffs use exact-match-only "
+        "are previewed without execution. Replace is supported, but mirror is not, and swap "
+        "staging is not represented by target read-back. Merge diffs use exact-match-only "
         "key comparisons for string keys; SQL Server collation-equivalent keys are not "
         "identified in the dry-run diff.",
     ),
