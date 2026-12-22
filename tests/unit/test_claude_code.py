@@ -378,13 +378,24 @@ def test_claude_code_uses_required_flags_when_optional_flags_are_absent(
     assert "--model" not in record["argv"]
 
 
-def test_claude_code_rejects_configured_model_when_model_flag_is_absent(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize(
+    ("options", "flag"),
+    [
+        ({"model": "claude-sonnet"}, "--model"),
+        ({"effort": "low"}, "--effort"),
+        ({"max_budget_usd": 0.05}, "--max-budget-usd"),
+    ],
+)
+def test_claude_code_rejects_configured_options_the_binary_lacks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, options: dict[str, Any], flag: str
 ) -> None:
+    """Dropping one silently would run without the requested model or spend limit."""
     binary, record_path = _binary(tmp_path, monkeypatch, "minimal_help")
 
-    with pytest.raises(RuntimeError, match="does not support --model"):
-        ClaudeCodeAdapter().generate(_request(binary, model="claude-sonnet"))
+    with pytest.raises(RuntimeError, match=f"does not support {flag}"):
+        ClaudeCodeAdapter().ensure_available(_config(binary, **options))
+    with pytest.raises(RuntimeError, match=f"does not support {flag}"):
+        ClaudeCodeAdapter().generate(_request(binary, **options))
 
     assert not record_path.exists()
 

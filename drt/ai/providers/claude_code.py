@@ -644,7 +644,12 @@ class ClaudeCodeAdapter(AiClient):
         if config.binary is None:  # pragma: no cover - config validation owns this invariant
             raise RuntimeError("sync.ai.binary is required for provider 'claude_code'.")
         self._ensure_binary_version(config.binary, config.env_passthrough)
-        self._require_model_support(config.model, config.binary)
+        self._require_option_support(
+            config.binary,
+            model=config.model,
+            effort=config.effort,
+            max_budget_usd=config.max_budget_usd,
+        )
 
     def _ensure_binary_version(
         self, binary: str, extra_names: list[str] | None = None
@@ -738,12 +743,21 @@ class ClaudeCodeAdapter(AiClient):
     def startup_warning(self) -> str:
         return CLAUDE_CODE_STARTUP_WARNING
 
-    def _require_model_support(self, model: str | None, binary: str) -> None:
-        if model and "--model" not in self._supported_flags.get(binary, frozenset()):
-            raise RuntimeError(
-                "sync.ai.model is configured, but the installed Claude Code binary does not "
-                "support --model; refusing to run with a different model."
-            )
+    def _require_option_support(
+        self, binary: str, *, model: Any, effort: Any, max_budget_usd: Any
+    ) -> None:
+        """Refuse a configured option the CLI cannot honour, before any model call."""
+        supported = self._supported_flags.get(binary, frozenset())
+        for name, value, flag in (
+            ("model", model or None, "--model"),
+            ("effort", effort, "--effort"),
+            ("max_budget_usd", max_budget_usd, "--max-budget-usd"),
+        ):
+            if value is not None and flag not in supported:
+                raise RuntimeError(
+                    f"sync.ai.{name} is configured, but the installed Claude Code binary does "
+                    f"not support {flag}; upgrade it or remove the setting."
+                )
 
     @staticmethod
     def _argv(request: AiRequest, supported_flags: frozenset[str] | None = None) -> list[str]:
@@ -831,7 +845,12 @@ class ClaudeCodeAdapter(AiClient):
             binary,
             request.provider_options.get("env_passthrough", []),
         )
-        self._require_model_support(request.model, binary)
+        self._require_option_support(
+            binary,
+            model=request.model,
+            effort=request.provider_options.get("effort"),
+            max_budget_usd=request.provider_options.get("max_budget_usd"),
+        )
 
         process: subprocess.Popen[bytes] | None = None
         child_output: _BoundedChildOutput | None = None
@@ -857,7 +876,12 @@ class ClaudeCodeAdapter(AiClient):
                             binary,
                             request.provider_options.get("env_passthrough", []),
                         )
-                        self._require_model_support(request.model, binary)
+                        self._require_option_support(
+                            binary,
+                            model=request.model,
+                            effort=request.provider_options.get("effort"),
+                            max_budget_usd=request.provider_options.get("max_budget_usd"),
+                        )
                         argv = self._argv(request, self._supported_flags.get(binary))
                         launch_path = launch_runtime["path"]
                         if not isinstance(launch_path, str):
