@@ -34,7 +34,7 @@ from drt.destinations.duckdb_types import (
     decimal_parts,
     decimal_plain,
     decimal_quantize,
-    is_nested_container_type,
+    duckdb_diff_kind,
     nested_type_contains_unsupported_scalar,
     value_fits,
 )
@@ -367,50 +367,12 @@ def _changed_fields_for_config(
 
 def _duckdb_diff_kind(column_type: str) -> str | None:
     """Return the exact-comparison family for a DuckDB type, if supported."""
-    normalized = " ".join(column_type.upper().split())
-    if is_nested_container_type(normalized):
-        return None
-    base = normalized.split("(", 1)[0].strip()
-    if base in {
-        "TINYINT",
-        "SMALLINT",
-        "INTEGER",
-        "BIGINT",
-        "HUGEINT",
-        "UTINYINT",
-        "USMALLINT",
-        "UINTEGER",
-        "UBIGINT",
-    }:
-        return "integer"
-    if base in {"VARCHAR", "CHAR", "BPCHAR", "TEXT", "STRING"}:
-        return "varchar"
-    if base == "BOOLEAN":
-        return "boolean"
-    if base in {"DECIMAL", "NUMERIC"}:
-        return "decimal"
-    if base in {"DOUBLE", "DOUBLE PRECISION"}:
-        return "double"
-    if base in {"FLOAT", "REAL"}:
-        return "real"
-    if base == "DATE":
-        return "date"
-    if base == "TIME":
-        return "time"
-    if base == "TIMESTAMP":
-        return "timestamp"
-    if base in {"TIMESTAMP WITH TIME ZONE", "TIMESTAMPTZ"}:
-        return "timestamptz"
-    if base == "UUID":
-        return "uuid"
-    if base == "BLOB":
-        return "blob"
-    return None
+    return duckdb_diff_kind(column_type)
 
 
 _DUCKDB_EXACT_DIFF_MESSAGE = (
     "DuckDB diff is unavailable for this column: exact round-trip comparison supports "
-    "integer, DECIMAL, DOUBLE, exact REAL, VARCHAR, BOOLEAN, DATE, TIME, UUID, BLOB, "
+    "integer, DECIMAL, DOUBLE, exact REAL, VARCHAR/ENUM, BOOLEAN, DATE, TIME, UUID, BLOB, "
     "naive TIMESTAMP, and TIMESTAMPTZ instants; "
     "type coercion is not attempted"
 )

@@ -86,32 +86,13 @@ def execute_test_query(config: DestinationConfig, query: str) -> int:
     return dest.execute_test_query(config, query)
 
 
-_DUCKDB_DIFF_KEY_TYPES = {
-    "TINYINT",
-    "SMALLINT",
-    "INTEGER",
-    "BIGINT",
-    "HUGEINT",
-    "UTINYINT",
-    "USMALLINT",
-    "UINTEGER",
-    "UBIGINT",
-    "BOOLEAN",
-    "DECIMAL",
-    "NUMERIC",
-    "DATE",
-    "TIME",
-    "TIMESTAMP",
-    "TIMESTAMP WITH TIME ZONE",
-    "TIMESTAMPTZ",
-    "UUID",
-    "BLOB",
-}
-
-
 def _duckdb_diff_key_type_error(column: str, column_type: str) -> str | None:
     """Return a clear validation error for a key the diff cannot compare exactly."""
-    from drt.destinations.duckdb_types import is_nested_container_type
+    from drt.destinations.duckdb_types import (
+        duckdb_diff_kind,
+        duckdb_key_type_supported,
+        is_nested_container_type,
+    )
 
     normalized = " ".join(column_type.upper().split())
     if is_nested_container_type(normalized):
@@ -122,8 +103,13 @@ def _duckdb_diff_key_type_error(column: str, column_type: str) -> str | None:
     base = normalized.split("(", 1)[0].strip()
     if base == "JSON":
         return None
-    if base in _DUCKDB_DIFF_KEY_TYPES:
+    if duckdb_key_type_supported(column_type):
         return None
+    if duckdb_diff_kind(column_type) == "varchar":
+        return (
+            f"DuckDB destination read-back key column {column!r} has unsupported "
+            f"{column_type} type; VARCHAR key columns are not supported by diff or plan."
+        )
     if base in {"VARCHAR", "CHAR", "BPCHAR", "TEXT", "STRING"}:
         return (
             f"DuckDB destination read-back key column {column!r} has unsupported "

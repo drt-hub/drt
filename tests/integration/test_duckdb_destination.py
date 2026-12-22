@@ -33,6 +33,8 @@ from drt.destinations.duckdb_types import (  # noqa: E402
     decimal_parts,
     decimal_plain,
     decimal_quantize,
+    duckdb_diff_kind,
+    duckdb_key_type_supported,
     is_nested_container_type,
     is_supported_duckdb_type,
     json_bind,
@@ -128,7 +130,6 @@ def test_every_duckdb_catalog_type_id_is_fail_closed(type_name: str) -> None:
         "integer",
         "bigint",
         "hugeint",
-        "bignum",
         "utinyint",
         "usmallint",
         "uinteger",
@@ -151,10 +152,65 @@ def test_every_duckdb_catalog_type_id_is_fail_closed(type_name: str) -> None:
         "struct",
         "list",
         "map",
-        "union",
         "array",
     }
     assert is_supported_duckdb_type(type_object) is expected
+
+
+def test_duckdb_support_table_matches_catalog_write_and_diff_contract() -> None:
+    """Catalog types use the shared table, with one exact value per supported scalar."""
+    representatives = {
+        "tinyint": 1,
+        "smallint": 1,
+        "integer": 1,
+        "bigint": 1,
+        "hugeint": 1,
+        "utinyint": 1,
+        "usmallint": 1,
+        "uinteger": 1,
+        "ubigint": 1,
+        "uhugeint": 1,
+        "boolean": True,
+        "varchar": "value",
+        "blob": b"value",
+        "uuid": uuid.UUID("12345678-1234-5678-1234-567812345678"),
+        "float": 0.5,
+        "double": 0.5,
+        "enum": "value",
+        "decimal": Decimal("1.23"),
+        "date": dt.date(2026, 1, 1),
+        "time": dt.time(1, 2, 3),
+        "timestamp": dt.datetime(2026, 1, 1),
+        "timestamp with time zone": dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc),
+    }
+    conn = duckdb.connect()
+    try:
+        for type_name in _duckdb_type_names():
+            type_object = _duckdb_type_object(conn, type_name)
+            write_supported = is_supported_duckdb_type(type_object)
+            diff_supported = duckdb_diff_kind(type_object) is not None
+            if type_name in {"bignum", "union", "varint"}:
+                assert not write_supported
+                assert not diff_supported
+            elif str(type_object.id).lower() in representatives:
+                value = representatives[str(type_object.id).lower()]
+                if str(type_object).upper() == "JSON":
+                    assert write_supported and not diff_supported
+                    continue
+                assert write_supported == diff_supported
+                assert value_fits(type_object, value) is None
+                round_tripped = conn.execute(f"SELECT ?::{type_object}", [value]).fetchone()[0]
+                assert round_tripped == value
+            elif str(type_object.id).lower() in {"list", "array", "map", "struct"}:
+                assert write_supported
+                assert not diff_supported
+            else:
+                assert write_supported == diff_supported
+    finally:
+        conn.close()
+
+    assert duckdb_key_type_supported("UHUGEINT")
+    assert not duckdb_key_type_supported("ENUM('sad', 'happy')")
 
 
 class _CursorProxy:
@@ -538,7 +594,6 @@ def test_merge_decimal_float_is_a_row_error_before_key_normalization(tmp_path: P
         ("STRUCT(amount DECIMAL(10, 2), ratio DOUBLE)", {"amount": 1, "ratio": 0.1}),
         ("DECIMAL(10, 2)[]", [0.1]),
         ("MAP(DECIMAL(10, 2), INTEGER)", {0.1: 1}),
-        ("UNION(amount DECIMAL(10, 2), label VARCHAR)", 1),
     ],
 )
 def test_nested_decimal_float_and_mixed_types_are_row_errors(
@@ -598,7 +653,6 @@ def test_nested_decimals_are_rejected_before_list_or_struct_binding(
         ("DOUBLE[]", [0.1, 0.2]),
         ("MAP(VARCHAR, DOUBLE)", {"x": 0.1}),
         ("INTEGER[2]", [1, 2]),
-        ("UNION(number INTEGER, label VARCHAR)", 1),
     ],
 )
 def test_nested_non_decimal_temporal_types_still_write(
@@ -623,7 +677,6 @@ def test_nested_non_decimal_temporal_types_still_write(
         ("STRUCT(event_ts TIMESTAMP)", {"event_ts": dt.datetime(2026, 1, 1)}),
         ("DATE[]", [dt.date(2026, 1, 1)]),
         ("MAP(VARCHAR, TIMESTAMPTZ)", {"x": dt.datetime(2026, 1, 1, tzinfo=dt.timezone.utc)}),
-        ("UNION(event_ts TIMESTAMP, label VARCHAR)", dt.datetime(2026, 1, 1)),
     ],
 )
 def test_nested_temporal_types_are_row_errors(tmp_path: Path, column_type: str, value: Any) -> None:
@@ -652,6 +705,8 @@ def test_nested_temporal_types_are_row_errors(tmp_path: Path, column_type: str, 
         ("TIMETZ", dt.time(12, tzinfo=dt.timezone.utc)),
         ("TIME_NS", dt.time(12)),
         ("INTERVAL", dt.timedelta(days=1)),
+        ("BIGNUM", 1),
+        ("UNION(number INTEGER, label VARCHAR)", 1),
     ],
 )
 def test_unlisted_duckdb_type_ids_are_row_errors(
@@ -1942,6 +1997,23 @@ def test_compute_diff_duckdb_uuid_key_compares_uuid_values(tmp_path: Path) -> No
     assert diff.updated == []
 
 
+def test_duckdb_uhugeint_writes_and_is_allowed_as_a_key(tmp_path: Path) -> None:
+    path = tmp_path / "uhugeint-key.duckdb"
+    _seed(path, "CREATE TABLE users (id UHUGEINT UNIQUE, name VARCHAR)")
+    config = _config(path, table="users", mode="merge", key=["id"])
+    value = 2**127 + 1
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([{"id": value, "name": "Ada"}], config, _options())
+    finally:
+        destination.reset_write_state(config, _options())
+
+    assert result.failed == 0
+    assert validate_read_back_keys(config, ["id"]) == ["id"]
+    diff = compute_diff([{"id": value, "name": "Ada"}], config, _options())
+    assert diff.supported and diff.updated == []
+
+
 @pytest.mark.parametrize(
     ("column_type", "sql_value", "source_value"),
     [
@@ -2116,7 +2188,7 @@ def test_compute_diff_duckdb_replace_reports_physical_deletes(tmp_path: Path) ->
     assert result.delete_reason == "replace"
 
 
-def test_compute_diff_duckdb_unknown_catalog_type_is_unavailable(tmp_path: Path) -> None:
+def test_compute_diff_duckdb_enum_is_exact_string_type(tmp_path: Path) -> None:
     path = tmp_path / "enum-diff.duckdb"
     _seed(
         path,
@@ -2128,8 +2200,22 @@ def test_compute_diff_duckdb_unknown_catalog_type_is_unavailable(tmp_path: Path)
 
     result = compute_diff([{"id": 1, "mood": "happy"}], config, _options())
 
-    assert not result.supported
-    assert "ENUM" in (result.fallback_reason or "")
+    assert result.supported
+    assert result.updated == []
+
+
+def test_duckdb_enum_rejects_values_outside_declared_labels(tmp_path: Path) -> None:
+    path = tmp_path / "enum-write.duckdb"
+    _seed(path, "CREATE TYPE mood AS ENUM ('sad', 'happy'); CREATE TABLE users (mood mood)")
+    config = _config(path, table="users")
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([{"mood": "angry"}], config, _options("skip"))
+    finally:
+        destination.reset_write_state(config, _options("skip"))
+
+    assert result.failed == 1
+    assert "ENUM value is not one of its declared labels" in result.row_errors[0].error_message
 
 
 @pytest.mark.parametrize(
@@ -2854,10 +2940,6 @@ def test_load_rejects_missing_database_without_creating_it(tmp_path: Path) -> No
         ("DOUBLE", 2**128),
         ("DOUBLE", 2**129),
         ("DOUBLE", -(2**127)),
-        ("BIGNUM", 2**128 - 1),
-        ("BIGNUM", 10**100),
-        ("BIGNUM", -(2**127)),
-        ("BIGNUM", -(2**127) - 1),
     ],
 )
 def test_value_fits_agrees_with_the_real_binder_for_wide_integers(

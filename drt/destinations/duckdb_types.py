@@ -7,58 +7,66 @@ import json
 import re
 import struct
 import uuid
+from dataclasses import dataclass
 from decimal import Decimal, localcontext
 from numbers import Integral, Real
 from typing import Any
 
 _NESTED_CONTAINER_IDS = frozenset({"struct", "list", "map", "union", "array"})
-_EXACT_SCALAR_IDS = frozenset({"decimal", "date", "time", "timestamp", "timestamp with time zone"})
-_PASS_THROUGH_SCALAR_IDS = frozenset(
-    {
-        "tinyint",
-        "smallint",
-        "integer",
-        "bigint",
-        "hugeint",
-        "bignum",
-        "utinyint",
-        "usmallint",
-        "uinteger",
-        "ubigint",
-        "uhugeint",
-        "boolean",
-        "varchar",
-        "blob",
-        "uuid",
-        "float",
-        "double",
-        # DuckDB exposes JSON as a VARCHAR-compatible logical type in its
-        # Python type object, so ``varchar`` above is the JSON object id too.
-        "json",
-        "enum",
-    }
-)
+
+
+@dataclass(frozen=True)
+class _DuckDBTypeSupport:
+    """The single support record for one DuckDB logical type id."""
+
+    write: bool
+    diff_kind: str | None = None
+    nested_leaf: bool = False
+    keyed_read: bool = False
+    container: bool = False
+
+
+# Keep all DuckDB type decisions here.  The rendered type text is only an
+# aliasing layer below: DuckDBPyType.id is the authority whenever it exists.
+_DUCKDB_TYPE_SUPPORT: dict[str, _DuckDBTypeSupport] = {
+    "tinyint": _DuckDBTypeSupport(True, "integer", True, True),
+    "smallint": _DuckDBTypeSupport(True, "integer", True, True),
+    "integer": _DuckDBTypeSupport(True, "integer", True, True),
+    "bigint": _DuckDBTypeSupport(True, "integer", True, True),
+    "hugeint": _DuckDBTypeSupport(True, "integer", True, True),
+    "utinyint": _DuckDBTypeSupport(True, "integer", True, True),
+    "usmallint": _DuckDBTypeSupport(True, "integer", True, True),
+    "uinteger": _DuckDBTypeSupport(True, "integer", True, True),
+    "ubigint": _DuckDBTypeSupport(True, "integer", True, True),
+    "uhugeint": _DuckDBTypeSupport(True, "integer", True, True),
+    "decimal": _DuckDBTypeSupport(True, "decimal", False, True),
+    "date": _DuckDBTypeSupport(True, "date", False, True),
+    "time": _DuckDBTypeSupport(True, "time", False, True),
+    "timestamp": _DuckDBTypeSupport(True, "timestamp", False, True),
+    "timestamp with time zone": _DuckDBTypeSupport(True, "timestamptz", False, True),
+    "boolean": _DuckDBTypeSupport(True, "boolean", True, True),
+    "varchar": _DuckDBTypeSupport(True, "varchar", True),
+    "blob": _DuckDBTypeSupport(True, "blob", True, True),
+    "uuid": _DuckDBTypeSupport(True, "uuid", True, True),
+    "float": _DuckDBTypeSupport(True, "real", False),
+    "double": _DuckDBTypeSupport(True, "double", True),
+    "enum": _DuckDBTypeSupport(True, "varchar", True),
+    # DuckDB exposes JSON as a VARCHAR-compatible logical type object.  Its
+    # rendered name keeps it write-supported but it remains outside exact diff.
+    "json": _DuckDBTypeSupport(True),
+    "struct": _DuckDBTypeSupport(True, container=True),
+    "list": _DuckDBTypeSupport(True, container=True),
+    "array": _DuckDBTypeSupport(True, container=True),
+    "map": _DuckDBTypeSupport(True, container=True),
+    "bignum": _DuckDBTypeSupport(False),
+    "union": _DuckDBTypeSupport(False, container=True),
+}
 
 _NESTED_LEAF_IDS = frozenset(
-    {
-        "tinyint",
-        "smallint",
-        "integer",
-        "bigint",
-        "hugeint",
-        "bignum",
-        "utinyint",
-        "usmallint",
-        "uinteger",
-        "ubigint",
-        "uhugeint",
-        "boolean",
-        "varchar",
-        "double",
-    }
+    type_id for type_id, support in _DUCKDB_TYPE_SUPPORT.items() if support.nested_leaf
 )
 
-# The client refuses wider Python ints for every target type, BIGNUM and DOUBLE included.
+# The client refuses wider Python ints for every supported target type.
 _BINDER_INT_MIN = -(2**127)
 _BINDER_INT_MAX = 2**128 - 1
 _INTEGER_BOUNDS = {
@@ -75,7 +83,7 @@ _INTEGER_BOUNDS = {
 }
 
 
-def is_nested_container_type(column_type: str) -> bool:
+def is_nested_container_type(column_type: Any) -> bool:
     """Return whether a DuckDB catalog type is a nested container."""
     type_id = getattr(column_type, "id", None)
     if type_id is not None:
@@ -101,10 +109,37 @@ def _children(column_type: Any) -> list[Any] | None:
     return [child_type for _child_name, child_type in children if _type_id(child_type) is not None]
 
 
+def _enum_labels(column_type: Any) -> frozenset[str] | None:
+    if _type_id(column_type) != "enum":
+        if isinstance(column_type, str) and _scalar_type_id(column_type) == "enum":
+            labels = re.findall(r"'((?:''|[^'])*)'", column_type)
+            return frozenset(label.replace("''", "'") for label in labels)
+        return None
+    try:
+        children = column_type.children
+    except (AttributeError, TypeError, ValueError):
+        return None
+    for child_name, values in children:
+        if str(child_name).lower() == "values" and isinstance(values, (list, tuple)):
+            return frozenset(str(value) for value in values)
+    return None
+
+
+def _support_for_type(column_type: Any) -> _DuckDBTypeSupport | None:
+    return _DUCKDB_TYPE_SUPPORT.get(_scalar_type_id(column_type) or "")
+
+
 def _nested_type_is_supported(column_type: Any) -> bool:
     type_id = _type_id(column_type)
     if type_id not in _NESTED_CONTAINER_IDS:
-        return type_id in _NESTED_LEAF_IDS and not _is_json_type(column_type)
+        support = _support_for_type(column_type)
+        if support is None or not support.write or not support.nested_leaf:
+            return False
+        return type_id != "enum" or _enum_labels(column_type) is not None
+
+    support = _support_for_type(column_type)
+    if support is None or not support.write or not support.container or type_id == "union":
+        return False
 
     children = _children(column_type)
     if children is None:
@@ -119,17 +154,21 @@ def is_supported_duckdb_type(column_type: Any) -> bool:
     the rendered type name.  Unknown scalar ids fail closed, and nested values
     are accepted only when every typed leaf is a pass-through scalar.
     """
-    type_id = _type_id(column_type)
-    if type_id in _EXACT_SCALAR_IDS or type_id in _PASS_THROUGH_SCALAR_IDS:
-        return True
-    if type_id in _NESTED_CONTAINER_IDS:
+    support = _support_for_type(column_type)
+    if support is None or not support.write:
+        return False
+    if support.container:
         return _nested_type_is_supported(column_type)
-    return False
+    return _scalar_type_id(column_type) != "enum" or _enum_labels(column_type) is not None
 
 
 def nested_type_contains_unsupported_scalar(column_type: Any) -> bool:
     """Return whether a nested DuckDB type is not safe to bind."""
-    return is_nested_container_type(column_type) and not is_supported_duckdb_type(column_type)
+    return (
+        is_nested_container_type(column_type)
+        and _type_id(column_type) != "union"
+        and not is_supported_duckdb_type(column_type)
+    )
 
 
 def _normalized_type_text(declared_type: Any) -> str:
@@ -158,6 +197,22 @@ def _scalar_type_id(declared_type: Any) -> str | None:
         "TEXT": "varchar",
         "STRING": "varchar",
     }.get(base, base.casefold())
+
+
+def duckdb_diff_kind(column_type: Any) -> str | None:
+    """Return the exact-comparison family from the shared support table."""
+    if is_nested_container_type(column_type) or _is_json_type(column_type):
+        return None
+    support = _support_for_type(column_type)
+    return support.diff_kind if support is not None else None
+
+
+def duckdb_key_type_supported(column_type: Any) -> bool:
+    """Return whether a DuckDB type is allowed in a keyed read-back."""
+    if is_nested_container_type(column_type) or _is_json_type(column_type):
+        return False
+    support = _support_for_type(column_type)
+    return support is not None and support.keyed_read
 
 
 def _float32_is_exact(value: float | int) -> bool:
@@ -209,9 +264,19 @@ def _nested_value_fits(declared_type: Any, value: Any) -> str | None:
         return None
     type_id = _type_id(declared_type)
     if type_id not in _NESTED_CONTAINER_IDS:
-        if type_id not in _NESTED_LEAF_IDS or _is_json_type(declared_type):
+        support = _support_for_type(declared_type)
+        if (
+            support is None
+            or not support.write
+            or not support.nested_leaf
+            or _is_json_type(declared_type)
+        ):
             return "nested DECIMAL/temporal values are not supported yet"
         return value_fits(declared_type, value)
+
+    support = _support_for_type(declared_type)
+    if support is None or not support.write or not support.container or type_id == "union":
+        return "this DuckDB type is not supported yet"
 
     children = _children(declared_type)
     if not children:
@@ -251,22 +316,7 @@ def _nested_value_fits(declared_type: Any, value: Any) -> str | None:
                 return reason
         return None
     if type_id == "union":
-        union_children = (
-            children[1:] if not getattr(declared_type, "children", [])[0][0] else children
-        )
-        if any(
-            _type_id(child) not in _NESTED_LEAF_IDS or _is_json_type(child)
-            for child in union_children
-        ):
-            return "nested DECIMAL/temporal values are not supported yet"
-        return next(
-            (
-                reason
-                for child in union_children
-                if (reason := _nested_value_fits(child, value)) is None
-            ),
-            "nested DECIMAL/temporal values are not supported yet",
-        )
+        return "this DuckDB type is not supported yet"
     return "nested DECIMAL/temporal values are not supported yet"
 
 
@@ -367,7 +417,8 @@ def value_fits(declared_type: Any, value: Any) -> str | None:
         return _nested_value_fits(declared_type, value)
 
     type_id = _scalar_type_id(declared_type)
-    if type_id is None:
+    support = _support_for_type(declared_type)
+    if type_id is None or support is None or not support.write:
         return "this DuckDB type is not supported yet"
     if _is_json_type(declared_type):
         return _json_value_fits(value)
@@ -381,8 +432,13 @@ def value_fits(declared_type: Any, value: Any) -> str | None:
         if not lower <= value <= upper:
             return f"{str(declared_type).upper()} value is outside its declared range"
         return None
-    if type_id == "bignum":
-        return None if type(value) is int else "BIGNUM accepts only Python int values"
+    if type_id == "enum":
+        if type(value) is not str:
+            return "ENUM accepts only Python str values"
+        labels = _enum_labels(declared_type)
+        if labels is None or value not in labels:
+            return "ENUM value is not one of its declared labels"
+        return None
     if type_id == "double":
         if type(value) is float:
             return None
