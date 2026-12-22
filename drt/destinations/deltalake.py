@@ -31,6 +31,11 @@ def require_deltalake() -> Any:
     return deltalake
 
 
+def _quote_merge_identifier(column: str) -> str:
+    """Quote a Delta merge identifier using delta-rs SQL syntax."""
+    return f"`{column.replace('`', '``')}`"
+
+
 class DeltaLakeDestination:
     """Write batches to an existing Delta table with commit-aware semantics.
 
@@ -197,24 +202,32 @@ class DeltaLakeDestination:
         *,
         merge_schema: bool,
     ) -> None:
+        update_columns = [column for column in source.column_names if column not in key_columns]
+        insert_updates = {
+            _quote_merge_identifier(column): f"source.{_quote_merge_identifier(column)}"
+            for column in source.column_names
+        }
         predicate = " AND ".join(
             f'target."{column.replace(chr(34), chr(34) * 2)}" = '
             f'source."{column.replace(chr(34), chr(34) * 2)}"'
             for column in key_columns
         )
-        (
-            table.merge(
-                source,
-                predicate,
-                source_alias="source",
-                target_alias="target",
-                merge_schema=merge_schema,
-                commit_properties=self._commit_properties(metadata),
-            )
-            .when_matched_update_all()
-            .when_not_matched_insert_all()
-            .execute()
+        merger = table.merge(
+            source,
+            predicate,
+            source_alias="source",
+            target_alias="target",
+            merge_schema=merge_schema,
+            commit_properties=self._commit_properties(metadata),
         )
+        if update_columns:
+            merger = merger.when_matched_update(
+                updates={
+                    _quote_merge_identifier(column): f"source.{_quote_merge_identifier(column)}"
+                    for column in update_columns
+                }
+            )
+        merger.when_not_matched_insert(updates=insert_updates).execute()
 
     @staticmethod
     def _marker_committed(

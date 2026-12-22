@@ -41,11 +41,12 @@ def _options() -> SyncOptions:
 
 
 def _config(location: str, mode: str = "insert", **kwargs: Any) -> DeltaLakeDestinationConfig:
+    upsert_key = kwargs.pop("upsert_key", ["id"] if mode == "merge" else None)
     return DeltaLakeDestinationConfig(
         type="deltalake",
         location=location,
         mode=mode,
-        upsert_key=["id"] if mode == "merge" else None,
+        upsert_key=upsert_key,
         **kwargs,
     )
 
@@ -138,6 +139,62 @@ def test_merge_does_not_overwrite_omitted_target_columns_with_null(tmp_path: Pat
     )
 
     assert _rows(location) == [{"id": 1, "name": "updated", "score": 10}]
+
+
+def test_sparse_merge_preserves_omitted_columns_when_adding_a_new_column(
+    tmp_path: Path,
+) -> None:
+    location = _table(tmp_path)
+
+    DeltaLakeDestination().load(
+        [{"id": 1, "name": "updated", "country": "JP"}],
+        _config(location, mode="merge", schema_mode="merge"),
+        _options(),
+    )
+
+    assert _rows(location) == [{"id": 1, "name": "updated", "score": 10, "country": "JP"}]
+
+
+def test_merge_quotes_column_names_in_explicit_mappings(tmp_path: Path) -> None:
+    location = tmp_path / "users"
+    deltalake.write_deltalake(
+        location,
+        pa.Table.from_pylist(
+            [{"record id": 1, "first name": "one", "select": "old", "keep value": 10}]
+        ),
+    )
+
+    DeltaLakeDestination().load(
+        [{"record id": 1, "first name": "updated", "select": "new"}],
+        _config(
+            str(location),
+            mode="merge",
+            upsert_key=["record id"],
+        ),
+        _options(),
+    )
+
+    assert _rows(str(location)) == [
+        {"record id": 1, "first name": "updated", "select": "new", "keep value": 10}
+    ]
+
+
+def test_merge_with_key_only_batch_inserts_new_keys_and_leaves_matches_unchanged(
+    tmp_path: Path,
+) -> None:
+    location = _table(tmp_path)
+
+    result = DeltaLakeDestination().load(
+        [{"id": 1}, {"id": 2}],
+        _config(location, mode="merge"),
+        _options(),
+    )
+
+    assert result.success == 2
+    assert sorted(_rows(location), key=lambda row: row["id"]) == [
+        {"id": 1, "name": "one", "score": 10},
+        {"id": 2, "name": None, "score": None},
+    ]
 
 
 @pytest.mark.parametrize(

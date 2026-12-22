@@ -125,6 +125,8 @@ class _LakehouseDestinationConfig(DescribableConfig):
 class DeltaLakeDestinationConfig(_LakehouseDestinationConfig):
     """Direct Delta Lake destination configuration."""
 
+    model_config = ConfigDict(extra="forbid", hide_input_in_errors=True)
+
     type: Literal["deltalake"]
     location: str = Field(min_length=1)
     table: str | None = Field(default=None, min_length=1)

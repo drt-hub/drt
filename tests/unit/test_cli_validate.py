@@ -171,6 +171,30 @@ def test_cli_validate_invalid_sync_shows_errors(
     assert result.exit_code == 1
 
 
+def test_cli_validate_does_not_echo_deltalake_storage_options_literal(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = "delta-canary-secret-validate-6f4c2e"
+    sync = {
+        "name": "bad-delta",
+        "model": "SELECT 1",
+        "destination": {
+            "type": "deltalake",
+            "location": "/tmp/t",
+            "mode": "merge",
+            "storage_options": {"AWS_SECRET_ACCESS_KEY": secret},
+        },
+    }
+    _write_sync(tmp_path / "syncs", "bad-delta", sync)
+    monkeypatch.chdir(tmp_path)
+
+    result = runner.invoke(app, ["validate"])
+
+    assert result.exit_code == 1
+    assert secret not in result.output
+    assert "input_value" not in result.output
+
+
 def test_cli_validate_rejects_unsafe_windowed_backfill_destination(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

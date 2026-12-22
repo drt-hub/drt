@@ -37,6 +37,20 @@ def test_config_requires_explicit_mode_and_merge_key() -> None:
         DeltaLakeDestinationConfig(type="deltalake", location="/tmp/t", mode="merge")
 
 
+def test_config_validation_does_not_echo_storage_options_literals() -> None:
+    secret = "delta-canary-secret-6f4c2e"
+    with pytest.raises(ValueError) as error:
+        DeltaLakeDestinationConfig(
+            type="deltalake",
+            location="/tmp/t",
+            mode="merge",
+            storage_options={"AWS_SECRET_ACCESS_KEY": secret},
+        )
+
+    assert secret not in str(error.value)
+    assert "input_value" not in str(error.value)
+
+
 def test_config_accepts_only_insert_or_merge() -> None:
     config = DeltaLakeDestinationConfig(
         type="deltalake", location="/tmp/t", mode="merge", upsert_key=["id"]
