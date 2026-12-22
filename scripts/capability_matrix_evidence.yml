@@ -1,0 +1,203 @@
+destination_exclusions:
+  not_a_warehouse_destination:
+    reason: Not a SQL/warehouse destination; excluded from the table capability matrix.
+    patterns:
+      - airtable
+      - amplitude
+      - azure_blob
+      - discord
+      - email_smtp
+      - file
+      - gcs
+      - github_actions
+      - google_ads
+      - google_sheets
+      - hubspot
+      - intercom
+      - jira
+      - kafka
+      - klaviyo
+      - linear
+      - meta_conversions
+      - mixpanel
+      - notion
+      - parquet
+      - pipedrive
+      - rest_api
+      - s3
+      - salesforce_bulk
+      - sendgrid
+      - slack
+      - sqs
+      - staged_upload
+      - teams
+      - twilio
+      - zendesk
+  document_api_destination:
+    reason: Document API destination; it has no comparable SQL/warehouse table-write semantics.
+    patterns:
+      - elasticsearch
+
+destinations:
+  duckdb:
+    evidence_tier: real local engine
+    tests:
+      - tests/unit/test_mode_capability.py
+      - tests/unit/test_plan_coverage.py
+      - tests/unit/test_duckdb_destination_config.py
+      - tests/integration/test_duckdb_destination.py
+      - tests/integration/test_duckdb_e2e.py
+    notes:
+      - Destination tables are pre-created; destination-managed DDL is not implemented.
+  sqlserver:
+    evidence_tier: real local container
+    tests:
+      - tests/unit/test_sqlserver_destination.py
+      - tests/unit/test_plan_coverage.py
+      - tests/integration/local_sql/test_sqlserver_destination_smoke.py
+    notes:
+      - The config validator rejects destination-managed DDL and advanced replace/mirror modes.
+  clickhouse:
+    evidence_tier: real local container
+    tests:
+      - tests/unit/test_clickhouse_destination.py
+      - tests/unit/test_clickhouse_managed_destination_tables.py
+      - tests/unit/test_plan_coverage.py
+      - tests/integration/local_sql/test_clickhouse_managed_destination_tables_smoke.py
+      - tests/integration/local_sql/test_clickhouse_managed_schema_ignore_smoke.py
+      - tests/integration/local_sql/test_clickhouse_runtime_guards_smoke.py
+      - tests/integration/local_sql/test_mirror_diff_strategy_smoke.py
+    notes:
+      - Managed-table schema evolution is dialect-specific; mirror and replace are not managed-table modes.
+  postgres:
+    evidence_tier: real local container
+    tests:
+      - tests/unit/test_postgres_destination_hooks.py
+      - tests/unit/test_postgres_mirror_mode.py
+      - tests/unit/test_postgres_destination.py
+      - tests/unit/test_backfill_destinations.py
+      - tests/unit/test_destination_contract.py
+      - tests/unit/test_destination_hooks.py
+      - tests/unit/test_destination_query.py
+      - tests/unit/test_destination_serializer.py
+      - tests/unit/test_destinations.py
+      - tests/unit/test_managed_destination_tables.py
+      - tests/unit/test_runtime_guards_sql.py
+      - tests/unit/test_plan_coverage.py
+      - tests/integration/local_sql/test_postgres_destination_hooks_smoke.py
+      - tests/integration/local_sql/test_audit_trail_smoke.py
+      - tests/integration/local_sql/test_diff_incremental_smoke.py
+      - tests/integration/local_sql/test_heterogeneous_batch_smoke.py
+      - tests/integration/local_sql/test_idempotency_ledger_smoke.py
+      - tests/integration/local_sql/test_managed_destination_tables_smoke.py
+      - tests/integration/local_sql/test_managed_table_primitive_smoke.py
+      - tests/integration/local_sql/test_mirror_diff_strategy_smoke.py
+      - tests/integration/local_sql/test_write_policy_smoke.py
+      - tests/integration/local_sql/test_plan_apply_smoke.py
+      - tests/integration/local_sql/test_postgres_scope_probe_smoke.py
+      - tests/integration/local_sql/test_review_demo_smoke.py
+      - tests/integration/local_sql/test_runtime_guards_smoke.py
+      - tests/integration/local_sql/test_skip_rollback_dataloss_smoke.py
+      - tests/integration/local_sql/test_tracked_mirror_no_ddl_smoke.py
+      - tests/integration/local_sql/test_warehouse_state_backend_smoke.py
+      - tests/integration/local_sql/__init__.py
+      - tests/integration/local_sql/conftest.py
+    notes:
+      - PostgreSQL is the only destination with the post_load SQL-hook capability.
+  mysql:
+    evidence_tier: real local container
+    tests:
+      - tests/unit/test_mysql_destination.py
+      - tests/unit/test_plan_coverage.py
+      - tests/unit/test_runtime_guards_sql.py
+      - tests/integration/local_sql/test_mysql_column_case_smoke.py
+      - tests/integration/local_sql/test_mysql_hooks_smoke.py
+      - tests/integration/local_sql/test_managed_destination_tables_smoke.py
+      - tests/integration/local_sql/test_write_policy_smoke.py
+      - tests/integration/local_sql/test_mysql_match_policy_smoke.py
+      - tests/integration/local_sql/test_plan_apply_smoke.py
+      - tests/integration/local_sql/test_runtime_guards_smoke.py
+      - tests/integration/local_sql/test_skip_rollback_dataloss_smoke.py
+      - tests/integration/local_sql/test_tracked_mirror_no_ddl_smoke.py
+      - tests/integration/local_sql/test_warehouse_state_backend_smoke.py
+  snowflake:
+    evidence_tier: live cloud smoke
+    tests:
+      - tests/unit/test_snowflake.py
+      - tests/unit/test_snowflake_destination.py
+      - tests/unit/test_runtime_guards_snowflake.py
+      - tests/unit/test_state_warehouse_snowflake.py
+      - tests/unit/test_plan_coverage.py
+      - tests/integration/dwh/test_snowflake_smoke.py
+      - tests/integration/dwh/test_snowflake_backfill_smoke.py
+      - tests/integration/dwh/test_snowflake_diff_incremental_smoke.py
+      - tests/integration/dwh/test_snowflake_managed_table_smoke.py
+      - tests/integration/dwh/test_snowflake_plan_apply_fidelity_smoke.py
+      - tests/integration/dwh/test_snowflake_runtime_guards_smoke.py
+      - tests/integration/dwh/test_snowflake_warehouse_state_smoke.py
+      - tests/integration/dwh/test_snowflake_write_policy_smoke.py
+    notes:
+      - No destination manage_table field; managed-table primitives are source-side only.
+  databricks:
+    evidence_tier: live cloud smoke
+    tests:
+      - tests/unit/test_databricks_destination.py
+      - tests/unit/test_runtime_guards_databricks.py
+      - tests/unit/test_state_warehouse_databricks.py
+      - tests/unit/test_plan_coverage.py
+      - tests/integration/dwh/test_databricks_smoke.py
+      - tests/integration/dwh/test_databricks_backfill_smoke.py
+      - tests/integration/dwh/test_databricks_diff_incremental_smoke.py
+      - tests/integration/dwh/test_databricks_managed_table_smoke.py
+      - tests/integration/dwh/test_databricks_mirror_diff_smoke.py
+      - tests/integration/dwh/test_databricks_plan_apply_fidelity_smoke.py
+      - tests/integration/dwh/test_databricks_runtime_guards_smoke.py
+      - tests/integration/dwh/test_databricks_warehouse_state_smoke.py
+      - tests/integration/dwh/test_databricks_write_policy_smoke.py
+    notes:
+      - No destination manage_table field; managed-table primitives are source-side only.
+  bigquery:
+    evidence_tier: live cloud smoke
+    cells:
+      replace: truncate / swap (base tables only)
+    symbol_checks:
+      - module: drt.destinations.bigquery
+        symbol: BigQueryDestination._validate_sync_options
+    tests:
+      - tests/unit/test_bigquery_destination.py
+      - tests/unit/test_runtime_guards_bigquery.py
+      - tests/unit/test_state_warehouse_bigquery.py
+      - tests/unit/test_plan_coverage.py
+      - tests/integration/dwh/test_bigquery_smoke.py
+      - tests/integration/dwh/test_bigquery_backfill_smoke.py
+      - tests/integration/dwh/test_bigquery_diff_incremental_smoke.py
+      - tests/integration/dwh/test_bigquery_managed_table_smoke.py
+      - tests/integration/dwh/test_bigquery_mirror_diff_smoke.py
+      - tests/integration/dwh/test_bigquery_replace_mirror_smoke.py
+      - tests/integration/dwh/test_bigquery_runtime_guards_smoke.py
+      - tests/integration/dwh/test_bigquery_sparse_merge_smoke.py
+      - tests/integration/dwh/test_bigquery_warehouse_state_smoke.py
+      - tests/integration/dwh/test_bigquery_write_policy_smoke.py
+    notes:
+      - No destination manage_table field; managed-table primitives are source-side only.
+      - Replace swap is supported only for base tables; partition-decorated targets such as `table$20261005` must use truncate.
+
+excluded_tests:
+  tests/unit/test_airtable_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/unit/test_amplitude_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/unit/test_azure_blob_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/unit/test_elasticsearch_destination.py: Document API destination is excluded from this matrix.
+  tests/unit/test_file_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/unit/test_gcs_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/unit/test_jira_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/unit/test_kafka_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/unit/test_klaviyo_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/unit/test_linear_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/unit/test_meta_conversions_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/unit/test_mixpanel_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/unit/test_parquet_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/unit/test_pipedrive_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/unit/test_s3_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/unit/test_sqs_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/unit/test_teams_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/unit/test_zendesk_destination.py: Non-warehouse destination is excluded from this matrix.
