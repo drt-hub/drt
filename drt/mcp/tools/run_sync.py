@@ -120,7 +120,7 @@ def run_sync(
         ensure_ai_execution_allowed(
             sync,
             dry_run=dry_run,
-            entrypoint="run" if allow_ai_execution or dry_run else "mcp",
+            entrypoint="run" if allow_ai_execution else "mcp",
             execution_enabled=allow_ai_execution and not dry_run,
         )
     except ValueError as exc:
@@ -242,7 +242,7 @@ def run_sync(
         allow_hooks=allow_hooks,
         hook_entry_point="MCP run_sync",
         allow_ai_execution=allow_ai_execution,
-        ai_entry_point="run",
+        ai_entry_point="run" if allow_ai_execution else "mcp",
         project=project,
         allow_backfill_execution=True,
         backfill_start=backfill_start,

@@ -222,7 +222,7 @@ drt mcp run   # starts stdio MCP server
 | Tool | Description |
 |------|-------------|
 | `drt_list_syncs` | Returns all sync definitions (name, model, destination type, mode) |
-| `drt_run_sync(sync_name, dry_run=False)` | Runs a sync; returns success/failed counts and errors. Configured SQL hooks and realtime AI require the MCP server to be started with the server-owner `--allow-hooks`/`--allow-ai-execution` flags; clients cannot enable them per call. Dry-run executes neither. |
+| `drt_run_sync(sync_name, dry_run=False)` | Runs a sync; returns success/failed counts and errors. Configured SQL hooks and realtime AI require the MCP server to be started with the server-owner `--allow-hooks`/`--allow-ai-execution` flags; clients cannot enable them per call. Dry-run skips hooks; with the AI setting enabled, it may call the provider's token-count endpoint for rendered prompts but never generates model output. |
 | `drt_run_test(sync_name=None, unit=False)` | Runs destination tests, or offline `unit_tests` when `unit=True` |
 | `drt_get_status(sync_name=None)` | Returns last run result(s); omit sync_name for all |
 | `drt_state_show(sync_name=None)` | Returns stored watermark and last-run state |

@@ -7,7 +7,9 @@ under `row.ai`. `mode: batch` is currently a fail-closed seam for the future
 Anthropic Message Batches implementation: `drt run` rejects it before source
 extraction or any provider call. `drt plan`/`drt apply`, MCP execution, `drt serve`,
 `drt retry`, `drt test`/`drt build`, and library/orchestrator execution remain
-fail-closed; they never call the model. `skip_unchanged` requires `sync.ai.key`
+fail-closed; MCP and HTTP dry runs may be enabled by the server owner to call
+the provider's token-count endpoint, but they never call generation.
+`skip_unchanged` requires `sync.ai.key`
 or the destination's `upsert_key`; drt never hashes the whole row.
 
 ```yaml

@@ -467,7 +467,10 @@ is rejected because MySQL has no server-side statement timeout for DML.
 `drt serve` use the same runner only when the server owner starts them with
 `--allow-hooks` and/or `--allow-ai-execution`; those are server settings, not
 MCP request fields, and both default to off. Airflow, Prefect, and dagster-drt
-remain fail-closed. Dry-run never executes hooks or calls an AI provider.
+remain fail-closed. Dry-run never executes hooks. With the server-owner
+`--allow-ai-execution` setting, an AI dry-run may call the provider's token-count
+endpoint for rendered prompts but never generates model output; without that
+setting, `sync.ai` is rejected before source extraction.
 
 ### Write policy (`sync.write_policy`, #1238)
 

@@ -25,7 +25,9 @@ The last two options are process settings, not webhook fields. A caller cannot
 turn them on per request. They are deliberately off by default because hooks
 run SQL and AI execution may incur provider charges. Airflow, Prefect and
 dagster-drt remain fail-closed for these features. Dry-run requests never run
-hooks or call an AI provider.
+hooks. With `--allow-ai-execution`, an AI dry run may call the provider's
+token-count endpoint for rendered prompts, but never generates model output;
+without the setting, `sync.ai` is rejected before source extraction.
 
 ```bash
 export DRT_WEBHOOK_TOKEN="$(openssl rand -hex 32)"

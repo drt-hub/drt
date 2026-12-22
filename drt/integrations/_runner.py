@@ -114,7 +114,7 @@ def _run_drt_sync_scoped(
     ensure_ai_execution_allowed(
         sync,
         dry_run=dry_run,
-        entrypoint="run" if allow_ai_execution or hook_entry_point == "drt serve" else "serve",
+        entrypoint="run" if allow_ai_execution else "serve",
         execution_enabled=allow_ai_execution and not dry_run,
     )
     from drt.config.hooks import ensure_hook_configuration
@@ -157,7 +157,7 @@ def _run_drt_sync_scoped(
         allow_hooks=allow_hooks,
         hook_entry_point=hook_entry_point,
         allow_ai_execution=allow_ai_execution,
-        ai_entry_point="run" if hook_entry_point == "drt serve" else "serve",
+        ai_entry_point="run" if allow_ai_execution else "serve",
         project=project,
     )
     result = run_sync_once(sync, invocation_context, prof, watermark_factory=_watermark_storage)

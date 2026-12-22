@@ -73,6 +73,16 @@ def _fake_client() -> FakeAiClient:
     return FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"}))
 
 
+class _ExplodingAiClient(FakeAiClient):
+    def estimate_tokens(self, request: Any) -> int:
+        del request
+        raise AssertionError("token counting must be gated")
+
+    def generate(self, request: Any) -> AiOutcome:
+        del request
+        raise AssertionError("generation must be gated")
+
+
 def _source_hook_log(database: Path) -> list[str]:
     with sqlite3.connect(database) as connection:
         try:
@@ -265,3 +275,61 @@ def test_enabled_server_dry_run_skips_hooks_and_provider(
     ]
     assert client.generated == 0
     assert _source_hook_log(database) == []
+
+
+@pytest.mark.parametrize("entrypoint", ["mcp", "serve"])
+def test_server_dry_run_ai_is_rejected_before_provider_without_owner_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entrypoint: str
+) -> None:
+    project_dir, _database = _write_project(tmp_path / entrypoint, with_hooks=False)
+    monkeypatch.setattr(
+        "drt.config.credentials._config_dir",
+        lambda override=None, project_dir=project_dir: project_dir,
+    )
+    client = _ExplodingAiClient()
+    from drt.engine import sync as sync_module
+
+    monkeypatch.setattr(sync_module, "get_ai_client", lambda _config: client)
+    if entrypoint == "mcp":
+        result = mcp_run_sync(McpContext(project_dir), "users", dry_run=True)
+        assert "sync.ai is not executed" in result["error"]
+    else:
+        with pytest.raises(ValueError, match=r"sync\.ai is not executed"):
+            run_drt_sync(
+                "users",
+                project_dir=str(project_dir),
+                dry_run=True,
+                hook_entry_point="drt serve",
+            )
+    assert client.requests == []
+    assert client.generated == 0
+
+
+@pytest.mark.parametrize("entrypoint", ["mcp", "serve"])
+def test_server_owner_enabled_dry_run_counts_tokens_without_generation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entrypoint: str
+) -> None:
+    project_dir, _database = _write_project(tmp_path / entrypoint, with_hooks=False)
+    monkeypatch.setattr(
+        "drt.config.credentials._config_dir",
+        lambda override=None, project_dir=project_dir: project_dir,
+    )
+    client = _fake_client()
+    from drt.engine import sync as sync_module
+
+    monkeypatch.setattr(sync_module, "get_ai_client", lambda _config: client)
+    if entrypoint == "mcp":
+        result = mcp_run_sync(
+            McpContext(project_dir), "users", dry_run=True, allow_ai_execution=True
+        )
+    else:
+        result = run_drt_sync(
+            "users",
+            project_dir=str(project_dir),
+            dry_run=True,
+            hook_entry_point="drt serve",
+            allow_ai_execution=True,
+        )
+    assert result["dry_run"] is True
+    assert result["ai_input_tokens_estimate"] == 7
+    assert client.generated == 0

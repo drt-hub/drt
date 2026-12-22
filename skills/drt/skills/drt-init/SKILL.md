@@ -137,4 +137,7 @@ MCP `drt_run_sync`, and `drt serve`. MCP and serve require server-owner
 process flags (`--allow-hooks` and/or `--allow-ai-execution`); those flags are
 not request arguments and default to off. Never ask a client to provide an
 opt-in in the MCP payload. Airflow, Prefect and dagster-drt remain fail-closed,
-and dry-run never executes hooks or calls an AI provider.
+and dry-run never executes hooks. With `--allow-ai-execution`, an AI dry-run may
+call the provider's token-count endpoint for rendered prompts but never
+generates model output; without that setting, `sync.ai` is rejected before
+source extraction.

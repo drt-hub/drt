@@ -13,7 +13,6 @@ deliberately not implemented here (ADR 0022 PR 4 first slice).
 from __future__ import annotations
 
 import threading
-import types
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -143,30 +142,6 @@ def build_observer(sync: SyncConfig, ctx: SyncInvocationContext, wm_storage: Any
     return CompositeObserver(observers, checkpoint_observer=checkpoint_observer)
 
 
-def _without_invocation_frames(exc: BaseException) -> types.TracebackType | None:
-    """Keep shared-service frames out of CLI's legacy stage heuristic."""
-    frames: list[types.TracebackType] = []
-    current = exc.__traceback__
-    while current is not None:
-        if not current.tb_frame.f_code.co_filename.endswith("engine/invocation.py"):
-            frames.append(current)
-        current = current.tb_next
-    rebuilt: types.TracebackType | None = None
-    has_pipeline_frame = any(
-        "/drt/" in frame.tb_frame.f_code.co_filename
-        and not frame.tb_frame.f_code.co_filename.endswith("engine/invocation.py")
-        for frame in frames
-    )
-    if not has_pipeline_frame:
-        try:
-            setattr(exc, "_drt_invocation_no_stage", True)
-        except Exception:
-            pass
-    for frame in reversed(frames):
-        rebuilt = types.TracebackType(rebuilt, frame.tb_frame, frame.tb_lasti, frame.tb_lineno)
-    return rebuilt
-
-
 def run_sync_once(
     sync: SyncConfig,
     ctx: SyncInvocationContext,
@@ -202,51 +177,48 @@ def run_sync_once(
     if not ctx.run_id:
         ctx.run_id = new_run_id()
 
-    try:
-        return run_sync(
-            sync,
-            ctx.source,
-            destination,
-            profile,
-            ctx.project_dir,
-            ctx.dry_run,
-            ctx.state_mgr,
-            watermark_storage=watermark_storage,
-            cursor_value_override=(ctx.cursor_value if sync.sync.mode == "incremental" else None),
-            history_manager=ctx.history_mgr,
-            history_retention_days=ctx.history_retention_days,
-            stop_event=ctx.stop_event,
-            compute_diff=ctx.compute_diff,
-            diff_limit=ctx.diff_limit,
-            diff_fields=ctx.diff_fields,
-            observer=observer,
-            extract_limit=ctx.extract_limit,
-            vars=ctx.vars,
-            project_vars=ctx.project_vars,
-            project=ctx.project,
-            query_tagging=ctx.query_tagging,
-            run_id=ctx.run_id,
-            idempotency_ledger=ctx.idempotency_ledger,
-            ai_client=ctx.ai_client,
-            ai_cache=ctx.ai_cache,
-            audit_trail=ctx.audit_trail,
-            audit_fields=ctx.audit_fields,
-            audit_retain_days=ctx.audit_retain_days,
-            force_guards=ctx.force_guards,
-            reviewed_forced_guards=ctx.reviewed_forced_guards,
-            reviewed_guard_deletes=ctx.reviewed_guard_deletes,
-            reviewed_guard_baseline=ctx.reviewed_guard_baseline,
-            plan_id=ctx.plan_id,
-            approved_by=ctx.approved_by,
-            exact=ctx.exact,
-            full_refresh=ctx.full_refresh,
-            allow_hooks=ctx.allow_hooks,
-            hook_entry_point=ctx.hook_entry_point,
-            allow_backfill_execution=ctx.allow_backfill_execution,
-            backfill_start=ctx.backfill_start if sync.sync.backfill is not None else None,
-            backfill_end=ctx.backfill_end if sync.sync.backfill is not None else None,
-            ai_preview=ctx.verbose,
-            allow_ai_execution=ctx.allow_ai_execution and not ctx.dry_run,
-        )
-    except BaseException as exc:
-        raise exc.with_traceback(_without_invocation_frames(exc)) from None
+    return run_sync(
+        sync,
+        ctx.source,
+        destination,
+        profile,
+        ctx.project_dir,
+        ctx.dry_run,
+        ctx.state_mgr,
+        watermark_storage=watermark_storage,
+        cursor_value_override=(ctx.cursor_value if sync.sync.mode == "incremental" else None),
+        history_manager=ctx.history_mgr,
+        history_retention_days=ctx.history_retention_days,
+        stop_event=ctx.stop_event,
+        compute_diff=ctx.compute_diff,
+        diff_limit=ctx.diff_limit,
+        diff_fields=ctx.diff_fields,
+        observer=observer,
+        extract_limit=ctx.extract_limit,
+        vars=ctx.vars,
+        project_vars=ctx.project_vars,
+        project=ctx.project,
+        query_tagging=ctx.query_tagging,
+        run_id=ctx.run_id,
+        idempotency_ledger=ctx.idempotency_ledger,
+        ai_client=ctx.ai_client,
+        ai_cache=ctx.ai_cache,
+        audit_trail=ctx.audit_trail,
+        audit_fields=ctx.audit_fields,
+        audit_retain_days=ctx.audit_retain_days,
+        force_guards=ctx.force_guards,
+        reviewed_forced_guards=ctx.reviewed_forced_guards,
+        reviewed_guard_deletes=ctx.reviewed_guard_deletes,
+        reviewed_guard_baseline=ctx.reviewed_guard_baseline,
+        plan_id=ctx.plan_id,
+        approved_by=ctx.approved_by,
+        exact=ctx.exact,
+        full_refresh=ctx.full_refresh,
+        allow_hooks=ctx.allow_hooks,
+        hook_entry_point=ctx.hook_entry_point,
+        allow_backfill_execution=ctx.allow_backfill_execution,
+        backfill_start=ctx.backfill_start if sync.sync.backfill is not None else None,
+        backfill_end=ctx.backfill_end if sync.sync.backfill is not None else None,
+        ai_preview=ctx.verbose,
+        allow_ai_execution=ctx.allow_ai_execution and not ctx.dry_run,
+    )
