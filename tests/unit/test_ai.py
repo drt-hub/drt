@@ -3761,3 +3761,83 @@ def test_fake_client_exposes_provider_neutral_outcomes() -> None:
     client.report_usage(AiUsage(input_tokens=2))
     assert client.reported_usage == [AiUsage(input_tokens=2)]
     assert client.generate(request).kind == "refusal"
+
+
+@pytest.mark.parametrize(
+    ("staged", "stop_on", "delivered", "cursor"),
+    [
+        (True, 1, [], "0"),  # more rows to read: nothing uploaded, everything replayed
+        (True, 2, [1, 2], "2"),  # last row in flight: extraction is complete, so it is delivered
+        (False, 1, [1], "1"),  # completed batch: the ordinary between-batch shutdown contract
+    ],
+)
+def test_shutdown_during_an_in_flight_call_keeps_the_paid_result(
+    tmp_path: Path, staged: bool, stop_on: int, delivered: list[int], cursor: str
+) -> None:
+    from drt.engine.observer import StatePersistingObserver
+    from drt.state.manager import LocalStateManager, SyncState
+
+    stop_event = threading.Event()
+    received: list[int] = []
+
+    class _InFlightClient(FakeAiClient):
+        def generate(self, request: AiRequest) -> AiOutcome:
+            if int(request.prompt) == stop_on:
+                stop_event.set()
+            return AiOutcome("success", output={})
+
+    class _Staged:
+        def __init__(self) -> None:
+            self.buffer: list[int] = []
+
+        def reset_write_state(self, config: Any, sync_options: Any) -> None:
+            self.buffer.clear()
+
+        def stage(self, records: list[dict[str, Any]], config: Any, sync_options: Any) -> None:
+            self.buffer.extend(row["id"] for row in records)
+
+        def finalize(self, config: Any, sync_options: Any) -> SyncResult:
+            received.extend(self.buffer)
+            return SyncResult(success=len(self.buffer))
+
+    class _Direct(_Destination):
+        def load(self, records: list[dict[str, Any]], config: Any, sync_options: Any) -> SyncResult:
+            received.extend(row["id"] for row in records)
+            return SyncResult(success=len(records))
+
+    sync = _sync(**_ai(batch_size=1, concurrency=1, prompt="{{ row.id }}"))
+    sync = sync.model_copy(
+        update={
+            "sync": sync.sync.model_copy(
+                update={"mode": "incremental", "cursor_field": "updated_at"}
+            )
+        }
+    )
+    state = LocalStateManager(tmp_path)
+    state.save_sync(
+        SyncState(
+            sync_name=sync.name,
+            last_run_at="2026-01-01T00:00:00Z",
+            records_synced=0,
+            status="success",
+            last_cursor_value="0",
+        )
+    )
+
+    result = run_sync(
+        sync,
+        _Source([{"id": 1, "updated_at": 1}, {"id": 2, "updated_at": 2}]),
+        _Staged() if staged else _Direct(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        state_manager=state,
+        observer=StatePersistingObserver(state, None),
+        stop_event=stop_event,
+        ai_client=_InFlightClient(),
+        allow_ai_execution=True,
+    )
+
+    assert result.interrupted is True
+    assert received == delivered
+    saved = state.get_last_sync(sync.name)
+    assert saved is not None and saved.last_cursor_value == cursor

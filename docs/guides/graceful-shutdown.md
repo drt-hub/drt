@@ -9,7 +9,7 @@ In containerized and orchestrated environments (Docker, Kubernetes, Airflow, ECS
 When `drt run` receives `SIGTERM` or `SIGINT`:
 
 1. **Finish the current batch.** The signal sets a `stop_event`; the engine checks it between batches. Whatever rows are mid-flight in the current batch complete normally.
-2. **Persist state.** Successful non-staged records are saved. Their watermark advances to the highest cursor value seen across completed batches. Staged destinations skip `finalize()` on an interrupted run, so buffered rows are not checkpointed and the durable pre-run watermark is retained.
+2. **Persist state.** Successful non-staged records are saved. Their watermark advances to the highest cursor value seen across completed batches. drt does not add an `ORDER BY`, so order an incremental model by its `cursor_field`: otherwise a row with a lower cursor in a batch that was not read yet is skipped by the next run. Staged destinations skip `finalize()` on an interrupted run, so buffered rows are not checkpointed and the durable pre-run watermark is retained.
 3. **Exit with a POSIX-conventional code:**
    - `SIGINT` (Ctrl+C): exit code **130** (`128 + 2`)
    - `SIGTERM` (orchestrator stop): exit code **143** (`128 + 15`)
