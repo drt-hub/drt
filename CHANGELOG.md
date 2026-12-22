@@ -108,8 +108,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   S3 state backends. Prepared/submitting/accepted/in-progress/ended/applied
   transitions, blocking `submission_unknown`, opaque custom-ID manifests,
   post-mask snapshots, config fingerprints, leases, crash-resume reads,
-  corruption blocking, and manifest scrubbing are covered without changing the
-  frozen state protocol. Batch execution and provider calls remain fail-closed.
+  corruption blocking, manifest scrubbing, schema version 1, bounded audit
+  retention, scalar cursor validation, and operator-only
+  `submission_unknown` reconciliation are covered without changing the frozen
+  state protocol. Reconciliation only confirms an accepted provider batch or
+  marks it never submitted/expired; it never submits anything and has no CLI
+  surface in this PR. Batch execution and provider calls remain fail-closed.
 - **Per-row AI text next to categorical fields** (ADR 0028 fourth amendment,
   sections 3 and 5 row 5): the AI-step guide now documents enum categories
   beside short explanations, provider-specific nullable/optional schema rules,

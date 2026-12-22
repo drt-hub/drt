@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
@@ -13,6 +15,8 @@ import pytest
 
 from drt.state._objectstore import ObjectPreconditionError, ObjectStoreAiBatchStore
 from drt.state.ai_batch import (
+    _MAX_AUDIT_ENTRIES,
+    _MAX_CURSOR_STRING_LENGTH,
     AiBatchAlreadyExistsError,
     AiBatchCorruptError,
     AiBatchFingerprintMismatchError,
@@ -86,6 +90,33 @@ def _stores(tmp_path: Path):
 def _lease_owner(record: AiBatchRecord) -> str:
     assert record.lease is not None
     return record.lease.owner
+
+
+def _to_submission_unknown(store) -> AiBatchRecord:
+    store.create_prepared(_record())
+    prepared = store.get("enrich", config_fingerprint="fp-1")
+    assert prepared is not None
+    claimed = store.claim(
+        "enrich",
+        owner="worker",
+        lease_seconds=60,
+        config_fingerprint="fp-1",
+        fencing_token=prepared.fencing_token,
+    )
+    submitting = store.transition(
+        "enrich",
+        to_state="submitting",
+        owner=_lease_owner(claimed),
+        config_fingerprint="fp-1",
+        fencing_token=claimed.fencing_token,
+    )
+    return store.transition(
+        "enrich",
+        to_state="submission_unknown",
+        owner=_lease_owner(submitting),
+        config_fingerprint="fp-1",
+        fencing_token=submitting.fencing_token,
+    )
 
 
 @pytest.mark.parametrize("store_factory", ["local", "object"])
@@ -589,7 +620,8 @@ def test_applied_record_is_reusable_and_retains_pruning_audit(tmp_path: Path) ->
         )
     assert claimed.last_applied_run_id == "run-1"
     assert claimed.last_applied_batch_id == "batch-1"
-    assert claimed.last_applied_identity_hashes == ("sha256:" + "b" * 64,)
+    assert claimed.last_applied_identity_count == 1
+    assert claimed.last_applied_identity_digest.startswith("sha256:")
 
     next_run = replace(
         _record("run-2"),
@@ -645,7 +677,8 @@ def test_cleanup_scrubs_manifest_without_rewriting_terminal_audit(
     assert cleaned.last_applied_run_id == terminal.last_applied_run_id
     assert cleaned.last_applied_at == terminal.last_applied_at
     assert cleaned.last_applied_batch_id == terminal.last_applied_batch_id
-    assert cleaned.last_applied_identity_hashes == terminal.last_applied_identity_hashes
+    assert cleaned.last_applied_identity_count == terminal.last_applied_identity_count
+    assert cleaned.last_applied_identity_digest == terminal.last_applied_identity_digest
     assert cleaned.audit_trail[:-1] == terminal.audit_trail
     cleanup_event = cleaned.audit_trail[-1]
     assert cleanup_event.event == "cleanup"
@@ -683,6 +716,158 @@ def test_submission_unknown_cannot_be_reused_by_create_prepared(tmp_path: Path) 
     with pytest.raises(AiBatchAlreadyExistsError):
         store.create_prepared(_record("run-2"))
     assert unknown.state == "submission_unknown"
+
+
+@pytest.mark.parametrize("store_factory", ["local", "object"])
+@pytest.mark.parametrize("resolution", ["accepted", "never_submitted"])
+def test_submission_unknown_reconciliation_is_operator_only_and_shared(
+    tmp_path: Path, store_factory: str, resolution: str
+) -> None:
+    store = (
+        LocalAiBatchStore(tmp_path)
+        if store_factory == "local"
+        else ObjectStoreAiBatchStore(MemoryObjectClient(), prefix="team")
+    )
+    unknown = _to_submission_unknown(store)
+
+    with pytest.raises(AiBatchLeaseError, match="stale"):
+        store.reconcile_submission_unknown(
+            "enrich",
+            resolution="accepted" if resolution == "accepted" else "never_submitted",
+            actor="operator/alice",
+            reason="stale decision",
+            config_fingerprint="fp-1",
+            fencing_token=unknown.fencing_token - 1,
+            provider_batch_id="msgbatch_recovered" if resolution == "accepted" else None,
+        )
+
+    resolved = store.reconcile_submission_unknown(
+        "enrich",
+        resolution="accepted" if resolution == "accepted" else "never_submitted",
+        actor="operator/alice",
+        reason="verified in provider console",
+        config_fingerprint="fp-1",
+        fencing_token=unknown.fencing_token,
+        provider_batch_id="msgbatch_recovered" if resolution == "accepted" else None,
+    )
+    assert resolved.state == ("accepted" if resolution == "accepted" else "expired")
+    assert resolved.batch_id == ("msgbatch_recovered" if resolution == "accepted" else None)
+    assert resolved.audit_trail[-1].event == "reconciliation"
+    assert resolved.audit_trail[-1].actor == "operator/alice"
+    assert resolved.audit_trail[-1].reason == "verified in provider console"
+    assert resolved.custom_id_manifest
+
+    with pytest.raises(AiBatchInvalidTransitionError, match="only valid"):
+        store.reconcile_submission_unknown(
+            "enrich",
+            resolution="never_submitted",
+            actor="operator/alice",
+            reason="second decision",
+            config_fingerprint="fp-1",
+            fencing_token=resolved.fencing_token,
+        )
+    if resolution == "never_submitted":
+        cleaned = store.cleanup("enrich", config_fingerprint="fp-1")
+        assert cleaned.state == "expired"
+        assert cleaned.custom_id_manifest == {}
+        assert store.create_prepared(_record("run-2")).run_id == "run-2"
+
+
+def test_submission_unknown_reconciliation_requires_bounded_references_and_batch_id(
+    tmp_path: Path,
+) -> None:
+    store = LocalAiBatchStore(tmp_path)
+    unknown = _to_submission_unknown(store)
+    common = {
+        "config_fingerprint": "fp-1",
+        "fencing_token": unknown.fencing_token,
+    }
+    with pytest.raises(AiBatchInvalidTransitionError, match="actor"):
+        store.reconcile_submission_unknown(
+            "enrich", resolution="never_submitted", actor=" ", reason="reason", **common
+        )
+    with pytest.raises(AiBatchInvalidTransitionError, match="reason"):
+        store.reconcile_submission_unknown(
+            "enrich", resolution="never_submitted", actor="operator", reason="", **common
+        )
+    with pytest.raises(AiBatchInvalidTransitionError, match="provider batch ID"):
+        store.reconcile_submission_unknown(
+            "enrich", resolution="accepted", actor="operator", reason="reason", **common
+        )
+    with pytest.raises(AiBatchInvalidTransitionError, match="only valid"):
+        store.reconcile_submission_unknown(
+            "enrich",
+            resolution="never_submitted",
+            actor="operator",
+            reason="reason",
+            provider_batch_id="must-not-be-supplied",
+            **common,
+        )
+
+
+def test_submission_unknown_reconciliation_is_rejected_from_other_states(tmp_path: Path) -> None:
+    store = LocalAiBatchStore(tmp_path)
+    store.create_prepared(_record())
+    prepared = store.get("enrich", config_fingerprint="fp-1")
+    assert prepared is not None
+    with pytest.raises(AiBatchInvalidTransitionError, match="only valid"):
+        store.reconcile_submission_unknown(
+            "enrich",
+            resolution="never_submitted",
+            actor="operator",
+            reason="not unknown",
+            config_fingerprint="fp-1",
+            fencing_token=prepared.fencing_token,
+        )
+
+
+def test_audit_trail_and_identity_summary_remain_bounded_over_generations(tmp_path: Path) -> None:
+    store = LocalAiBatchStore(tmp_path)
+    for generation in range(_MAX_AUDIT_ENTRIES + 5):
+        record = _record(f"run-{generation}")
+        store.create_prepared(record)
+        prepared = store.get("enrich", config_fingerprint="fp-1")
+        assert prepared is not None
+        current = store.claim(
+            "enrich",
+            owner="worker",
+            lease_seconds=60,
+            config_fingerprint="fp-1",
+            fencing_token=prepared.fencing_token,
+        )
+        for state in ("submitting", "accepted", "in_progress", "ended", "applied"):
+            current = store.transition(
+                "enrich",
+                to_state=state,  # type: ignore[arg-type]
+                owner=_lease_owner(current),
+                config_fingerprint="fp-1",
+                fencing_token=current.fencing_token,
+                batch_id=f"batch-{generation}" if state == "accepted" else None,
+            )
+    assert len(current.audit_trail) == _MAX_AUDIT_ENTRIES
+    assert current.last_applied_identity_count == 1
+    assert current.last_applied_identity_digest.startswith("sha256:")
+    saved = json.loads((tmp_path / ".drt/state/ai-batch/enrich.json").read_text())
+    assert "last_applied_identity_hashes" not in json.dumps(saved)
+    assert len(saved["audit_trail"]) == _MAX_AUDIT_ENTRIES
+
+
+def test_schema_version_is_required_and_unknown_versions_fail_closed(tmp_path: Path) -> None:
+    store = LocalAiBatchStore(tmp_path)
+    store.create_prepared(_record())
+    path = tmp_path / ".drt/state/ai-batch/enrich.json"
+    saved = json.loads(path.read_text())
+    del saved["schema_version"]
+    path.write_text(json.dumps(saved))
+    with pytest.raises(AiBatchCorruptError, match="missing schema_version") as missing:
+        store.get("enrich")
+    assert "customer_id" not in str(missing.value)
+
+    saved["schema_version"] = {"secret": "must not echo"}
+    path.write_text(json.dumps(saved))
+    with pytest.raises(AiBatchCorruptError, match="schema_version") as unknown:
+        store.get("enrich")
+    assert "must not echo" not in str(unknown.value)
 
 
 def test_fingerprint_mismatch_is_a_hard_recovery_failure(tmp_path: Path) -> None:
@@ -896,7 +1081,7 @@ def test_record_json_rejects_invalid_audit_shapes(tmp_path: Path) -> None:
     path = tmp_path / ".drt/state/ai-batch/enrich.json"
     saved = json.loads(path.read_text())
 
-    saved["last_applied_identity_hashes"] = "not-a-list"
+    saved["last_applied_identity_count"] = "not-an-int"
     path.write_text(json.dumps(saved))
     with pytest.raises(AiBatchCorruptError, match="identity audit"):
         store.get("enrich")
@@ -981,7 +1166,7 @@ def test_record_validation_rejects_fencing_contract_and_audit_shapes(tmp_path: P
         replace(_record(), fencing_token=True),  # type: ignore[arg-type]
         replace(_record(), last_applied_run_id=""),
         replace(_record(), last_applied_at="not-a-time"),
-        replace(_record(), last_applied_identity_hashes=("raw-id",)),
+        replace(_record(), last_applied_identity_count=-1),
         replace(
             _record(),
             custom_id_manifest={
@@ -1012,8 +1197,31 @@ def test_post_mask_rows_and_cursors_reject_non_json_types(
     label, value = unsupported
     row = {"nested": value} if label != "tuple" else {}
     cursor = value if label == "tuple" else None
-    with pytest.raises(AiBatchCorruptError, match="unsupported|JSON-safe"):
+    with pytest.raises(AiBatchCorruptError, match="unsupported|JSON-safe|bounded string"):
         LocalAiBatchStore(tmp_path).create_prepared(_record_with_entry(row, cursor=cursor))
+
+
+@pytest.mark.parametrize(
+    "cursor",
+    [
+        True,
+        False,
+        ["two", "values"],
+        {"low": 1, "high": 2},
+        math.nan,
+        math.inf,
+        "x" * (_MAX_CURSOR_STRING_LENGTH + 1),
+    ],
+)
+def test_cursor_is_only_a_bounded_watermark_scalar(tmp_path: Path, cursor: object) -> None:
+    with pytest.raises(AiBatchCorruptError, match="cursor"):
+        LocalAiBatchStore(tmp_path).create_prepared(_record_with_entry({}, cursor=cursor))
+
+
+@pytest.mark.parametrize("cursor", [None, "watermark", 42, 1.25])
+def test_cursor_accepts_watermark_scalar_types(tmp_path: Path, cursor: object) -> None:
+    created = LocalAiBatchStore(tmp_path).create_prepared(_record_with_entry({}, cursor=cursor))
+    assert next(iter(created.custom_id_manifest.values())).cursor == cursor
 
 
 def test_epoch_alias_and_naive_timestamps_are_normalized(tmp_path: Path) -> None:
@@ -1127,6 +1335,7 @@ def test_json_shapes_and_path_identity_are_strict(tmp_path: Path) -> None:
     path = tmp_path / ".drt/state/ai-batch/enrich.json"
     path.parent.mkdir(parents=True)
     base = {
+        "schema_version": 1,
         "sync_name": "enrich",
         "run_id": "run-1",
         "config_fingerprint": "fp-1",
@@ -1142,7 +1351,8 @@ def test_json_shapes_and_path_identity_are_strict(tmp_path: Path) -> None:
         "last_applied_run_id": None,
         "last_applied_at": None,
         "last_applied_batch_id": None,
-        "last_applied_identity_hashes": [],
+        "last_applied_identity_count": 0,
+        "last_applied_identity_digest": "sha256:" + hashlib.sha256(b"").hexdigest(),
         "audit_trail": [],
     }
     for value in ([], {**base, "custom_id_manifest": []}):

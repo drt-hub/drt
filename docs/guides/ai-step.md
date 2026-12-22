@@ -28,6 +28,24 @@ backends remain unsupported because their sidecar compare-and-swap guarantees
 are not established. Batch execution and provider calls remain fail-closed
 until the later adapter and engine PRs land.
 
+The sidecar JSON has `schema_version: 1`; a missing or unknown version is a
+content-free, fail-closed error and there are no migrations. Its audit trail is
+limited to 8 entries. Applied-row identity history is stored as an identity
+count plus a SHA-256 digest, never as a per-row hash list. Manifest cursors are
+only `null`, a string of at most 1024 characters, an integer, or a finite
+floating-point value; a two-value window must use explicit typed fields rather
+than a cursor collection.
+
+`submission_unknown` has an operator-only reconciliation capability in the
+sidecar. The operator may confirm that the provider accepted the batch (and
+must supply its provider batch ID), or confirm that it was never submitted;
+the latter moves the record to `expired` so normal cleanup/recycle can proceed.
+Both choices require bounded, non-empty actor and reason references, use a
+compare-and-swap fencing token, and write an audit event. Actor and reason
+references are limited to 256 characters. Reconciliation never submits a
+batch and is rejected from every other state. It is not exposed by a CLI in
+this PR.
+
 ```yaml
 sync:
   mask:
