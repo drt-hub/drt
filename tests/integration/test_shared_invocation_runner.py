@@ -12,10 +12,25 @@ import yaml
 from drt.ai import AiOutcome, FakeAiClient
 from drt.config.credentials import load_profile
 from drt.config.parser import load_project, load_syncs
-from drt.integrations._runner import run_drt_sync
+from drt.integrations._runner import run_drt_sync, run_served_sync
 from drt.mcp._context import McpContext
 from drt.mcp.tools.run_sync import run_sync as mcp_run_sync
 from drt.state.factory import build_state_bundle
+
+
+def _serve(
+    project_dir: Path, *, dry_run: bool = False, hooks: bool = False, ai: bool = False
+) -> dict[str, Any]:
+    """Call the path `drt serve` uses, with the owner flags off unless given."""
+    return run_served_sync(
+        "users",
+        str(project_dir),
+        dry_run,
+        None,
+        None,
+        allow_hooks=hooks,
+        allow_ai_execution=ai,
+    )
 
 
 def _write_project(
@@ -149,13 +164,7 @@ def _run_serve(
     from drt.engine import sync as sync_module
 
     monkeypatch.setattr(sync_module, "get_ai_client", lambda _config: client)
-    return run_drt_sync(
-        "users",
-        project_dir=str(project_dir),
-        hook_entry_point="drt serve",
-        allow_hooks=True,
-        allow_ai_execution=True,
-    )
+    return _serve(project_dir, hooks=True, ai=True)
 
 
 def test_cli_mcp_serve_share_hook_ai_order_and_state(
@@ -214,7 +223,7 @@ def test_server_entry_points_default_off_for_hooks_and_ai(
         result = mcp_run_sync(McpContext(project_dir), "users")
     else:
         with pytest.raises(ValueError, match="sync\\.hooks are not supported"):
-            run_drt_sync("users", project_dir=str(project_dir), hook_entry_point="drt serve")
+            _serve(project_dir)
         result = {"error": "sync.hooks are not supported"}
     assert "error" in result
     assert "not executed" in result["error"] or "not supported" in result["error"]
@@ -235,7 +244,7 @@ def test_server_entry_points_default_off_for_ai(
         assert "sync.ai is not executed" in result["error"]
     else:
         with pytest.raises(ValueError, match=r"sync\.ai is not executed"):
-            run_drt_sync("users", project_dir=str(project_dir), hook_entry_point="drt serve")
+            _serve(project_dir)
 
 
 @pytest.mark.parametrize("entrypoint", ["mcp", "serve"])
@@ -260,14 +269,7 @@ def test_enabled_server_dry_run_skips_hooks_and_provider(
             allow_ai_execution=True,
         )
     else:
-        result = run_drt_sync(
-            "users",
-            project_dir=str(project_dir),
-            dry_run=True,
-            hook_entry_point="drt serve",
-            allow_hooks=True,
-            allow_ai_execution=True,
-        )
+        result = _serve(project_dir, dry_run=True, hooks=True, ai=True)
     assert result["dry_run"] is True
     assert result["hook_outcomes"] == [
         {"phase": "pre_extract", "index": 1, "status": "skipped"},
@@ -295,12 +297,7 @@ def test_server_dry_run_ai_is_rejected_before_provider_without_owner_opt_in(
         assert "sync.ai is not executed" in result["error"]
     else:
         with pytest.raises(ValueError, match=r"sync\.ai is not executed"):
-            run_drt_sync(
-                "users",
-                project_dir=str(project_dir),
-                dry_run=True,
-                hook_entry_point="drt serve",
-            )
+            _serve(project_dir, dry_run=True)
     assert client.requests == []
     assert client.generated == 0
 
@@ -323,13 +320,13 @@ def test_server_owner_enabled_dry_run_counts_tokens_without_generation(
             McpContext(project_dir), "users", dry_run=True, allow_ai_execution=True
         )
     else:
-        result = run_drt_sync(
-            "users",
-            project_dir=str(project_dir),
-            dry_run=True,
-            hook_entry_point="drt serve",
-            allow_ai_execution=True,
-        )
+        result = _serve(project_dir, dry_run=True, ai=True)
     assert result["dry_run"] is True
     assert result["ai_input_tokens_estimate"] == 7
     assert client.generated == 0
+
+
+@pytest.mark.parametrize("flag", ["allow_hooks", "allow_ai_execution"])
+def test_orchestrator_api_has_no_way_to_opt_in(tmp_path: Path, flag: str) -> None:
+    with pytest.raises(TypeError, match=flag):
+        run_drt_sync("users", project_dir=str(tmp_path), **{flag: True})

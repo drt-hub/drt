@@ -34,14 +34,13 @@ def run_drt_sync(
     profile: str | None = None,
     state_manager: StateStore | None = None,
     hook_entry_point: str = "Airflow/Prefect",
-    *,
-    allow_hooks: bool = False,
-    allow_ai_execution: bool = False,
 ) -> dict[str, Any]:
     """Run a drt sync and return the result as a dict.
 
     Designed to be called from orchestrator tasks (Airflow PythonOperator,
-    Prefect @task, etc.). Returns a dict suitable for result passing.
+    Prefect @task, etc.). Returns a dict suitable for result passing. SQL hooks
+    and the ``ai`` step are always refused here: these callers have no
+    server-owner setting that could approve them.
 
     Args:
         sync_name: Name of the sync to run.
@@ -62,6 +61,55 @@ def run_drt_sync(
     Raises:
         ValueError: If sync_name is not found.
     """
+    return _run_in_project(
+        sync_name,
+        project_dir,
+        dry_run,
+        profile,
+        state_manager,
+        hook_entry_point,
+        allow_hooks=False,
+        allow_ai_execution=False,
+    )
+
+
+def run_served_sync(
+    sync_name: str,
+    project_dir: str,
+    dry_run: bool,
+    profile: str | None,
+    state_manager: StateStore | None,
+    *,
+    allow_hooks: bool,
+    allow_ai_execution: bool,
+) -> dict[str, Any]:
+    """Run one sync for ``drt serve`` with the flags its owner started it with.
+
+    Not part of the orchestrator API, and not re-exported by the wrappers.
+    """
+    return _run_in_project(
+        sync_name,
+        project_dir,
+        dry_run,
+        profile,
+        state_manager,
+        "drt serve",
+        allow_hooks=allow_hooks,
+        allow_ai_execution=allow_ai_execution,
+    )
+
+
+def _run_in_project(
+    sync_name: str,
+    project_dir: str,
+    dry_run: bool,
+    profile: str | None,
+    state_manager: StateStore | None,
+    hook_entry_point: str,
+    *,
+    allow_hooks: bool,
+    allow_ai_execution: bool,
+) -> dict[str, Any]:
     from drt.config.credentials import secrets_project_dir
 
     pdir = Path(project_dir).resolve()
