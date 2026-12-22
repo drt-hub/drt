@@ -6,6 +6,7 @@ import hashlib
 import io
 import json
 import os
+import signal
 import sys
 import threading
 import time
@@ -614,6 +615,124 @@ def test_claude_code_timeout_kills_the_process_group(
             time.sleep(0.05)
         else:
             pytest.fail(f"timeout left the fake Claude {pid_name} alive")
+
+
+def _wait_for_fake_pids(record_path: Path) -> list[int]:
+    for _ in range(200):
+        try:
+            record = json.loads(record_path.read_text(encoding="utf-8"))
+            return [record["child_pid"], record["grandchild_pid"]]
+        except (FileNotFoundError, json.JSONDecodeError, KeyError):
+            time.sleep(0.05)
+    raise AssertionError("the fake claude never started")
+
+
+def _assert_gone(pids: list[int]) -> None:
+    for pid in pids:
+        for _ in range(60):
+            try:
+                os.kill(pid, 0)
+            except ProcessLookupError:
+                break
+            time.sleep(0.05)
+        else:
+            os.kill(pid, signal.SIGKILL)
+            pytest.fail(f"fake claude process {pid} outlived the call")
+
+
+def test_claude_code_cancel_kills_the_running_process_group(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, record_path = _binary(tmp_path, monkeypatch, "timeout")
+    adapter = ClaudeCodeAdapter()
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(adapter.generate, _request(binary, timeout="60s"))
+        pids = _wait_for_fake_pids(record_path)
+        adapter.cancel()
+        adapter.cancel()  # idempotent
+        outcome = future.result(timeout=10)
+    assert outcome.kind == "delivery_unknown"
+    _assert_gone(pids)
+
+
+def test_claude_code_keyboard_interrupt_leaves_no_process_and_starts_no_more(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.engine.sync import _execute_ai_batch
+
+    binary, record_path = _binary(tmp_path, monkeypatch, "timeout")
+    pids: list[int] = []
+
+    def interrupt_once_running() -> None:
+        pids.extend(_wait_for_fake_pids(record_path))
+        os.kill(os.getpid(), signal.SIGINT)
+
+    interrupter = threading.Thread(target=interrupt_once_running, daemon=True)
+    interrupter.start()
+    with pytest.raises(KeyboardInterrupt):
+        _execute_ai_batch(
+            [{"name": "Ada"}, {"name": "Grace"}, {"name": "Lin"}],
+            _config(binary, timeout="60s"),
+            ClaudeCodeAdapter(),
+            SyncOptions(),
+        )
+    interrupter.join(timeout=5)
+    _assert_gone(pids)
+    time.sleep(1)  # long enough for a leftover worker to launch the next row
+    assert record_path.with_suffix(".calls").read_text(encoding="utf-8") == "1"
+
+
+def test_claude_code_shutdown_while_queued_cancels_without_starting(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    import drt.ai.providers.claude_code as provider
+
+    binary, record_path = _binary(tmp_path, monkeypatch)
+    shutdown = threading.Event()
+    provider._CLAUDE_CODE_PROCESS_LIMIT.acquire()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            future = executor.submit(
+                ClaudeCodeAdapter().generate_with_shutdown, _request(binary), shutdown
+            )
+            time.sleep(0.3)
+            assert not future.done()
+            shutdown.set()
+            outcome = future.result(timeout=10)
+    finally:
+        provider._CLAUDE_CODE_PROCESS_LIMIT.release()
+    assert outcome.error_category == "cancelled"
+    assert not record_path.with_suffix(".calls").exists()
+
+
+def test_claude_code_shutdown_keeps_the_running_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.engine.sync import _execute_ai_batch
+
+    binary, _ = _binary(tmp_path, monkeypatch, "overlap")
+    shutdown = threading.Event()
+
+    def stop_once_running() -> None:
+        for _ in range(400):
+            if (tmp_path / "active").exists():
+                break
+            time.sleep(0.01)
+        shutdown.set()
+
+    stopper = threading.Thread(target=stop_once_running, daemon=True)
+    stopper.start()
+    successes, failures, cancelled = _execute_ai_batch(
+        [{"name": "Ada"}, {"name": "Grace"}, {"name": "Lin"}],
+        _config(binary, concurrency=2),
+        ClaudeCodeAdapter(),
+        SyncOptions(),
+        shutdown_event=shutdown,
+    )
+    stopper.join(timeout=5)
+    assert len(successes) == 1
+    assert failures == []
+    assert len(cancelled) == 2
 
 
 def test_claude_code_engine_bound_is_one_process(

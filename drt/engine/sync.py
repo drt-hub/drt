@@ -1099,7 +1099,16 @@ def _execute_ai_batch(
     stopped_after_failure = False
     cancelled_indices: list[int] = []
     for _ in requests:
-        kind, payload = result_queue.get()
+        try:
+            kind, payload = result_queue.get()
+        except BaseException:
+            # Ctrl-C lands here. Stop the workers first: otherwise they would take
+            # the next row and start a new paid call after cancel() returned.
+            stop_event.set()
+            cancel = getattr(adapter, "cancel", None)
+            if callable(cancel):
+                cancel()
+            raise
         if kind == "error":
             stop_event.set()
             cancel = getattr(adapter, "cancel", None)
