@@ -148,7 +148,10 @@ def test_every_duckdb_catalog_type_id_is_fail_closed(type_name: str) -> None:
         "timestamp",
         "timestamp with time zone",
     }
-    expected = type_id in supported_scalars or type_id in {
+    # _duckdb_type_object builds these with supported children. Any other container
+    # in the catalog, such as PARQUET_VARIANT (a STRUCT of BLOBs), stays rejected.
+    expected = type_id in supported_scalars or type_name in {
+        "row",
         "struct",
         "list",
         "map",
@@ -202,7 +205,8 @@ def test_duckdb_support_table_matches_catalog_write_and_diff_contract() -> None:
                 round_tripped = conn.execute(f"SELECT ?::{type_object}", [value]).fetchone()[0]
                 assert round_tripped == value
             elif str(type_object.id).lower() in {"list", "array", "map", "struct"}:
-                assert write_supported
+                # PARQUET_VARIANT is a STRUCT of BLOBs, which are not supported leaves.
+                assert write_supported is (type_name != "parquet_variant")
                 assert not diff_supported
             else:
                 assert write_supported == diff_supported
@@ -2962,3 +2966,65 @@ def test_value_fits_agrees_with_the_real_binder_for_wide_integers(
             assert int(conn.execute("SELECT x FROM t").fetchone()[0]) == value
     finally:
         conn.close()
+
+
+@pytest.mark.parametrize(
+    ("type_sql", "value", "reason"),
+    [
+        ("INTEGER[]", (1, 2), "accept only list"),
+        ("INTEGER[2]", [1], "wrong length"),
+        ("INTEGER[]", [1, 1.5], "only Python int"),
+        ("BLOB[]", [b"x"], "not supported"),
+        ("UUID[]", [uuid.UUID(int=1)], "not supported"),
+        ("DECIMAL(4,2)[]", [Decimal("1.25")], "not supported"),
+        ("STRUCT(a INTEGER)", [1], "accept only dict"),
+        ("STRUCT(a INTEGER)", {"b": 1}, "match declared fields"),
+        ("STRUCT(a INTEGER)", {"a": "x"}, "only Python int"),
+        ("MAP(VARCHAR, INTEGER)", [1], "accept only dict"),
+        ("MAP(VARCHAR, INTEGER)", {"a": "x"}, "only Python int"),
+        ("UNION(a INTEGER, b VARCHAR)", 1, "not supported"),
+        ("ENUM('sad', 'happy')", "angry", None),
+        ("JSON", {"a": object()}, "does not accept object"),
+        ("JSON", [Decimal("NaN")], "must be finite"),
+        ("FLOAT", 0.1, "exactly representable"),
+        ("DOUBLE", 2**63 + 1, "exactly representable"),
+        ("DECIMAL(4,2)", Decimal("1.255"), "refusing DuckDB DECIMAL rounding"),
+        ("DECIMAL(4,2)", Decimal("Infinity"), "refusing DuckDB DECIMAL rounding"),
+    ],
+)
+def test_values_duckdb_would_change_or_misread_are_rejected(
+    type_sql: str, value: Any, reason: str | None
+) -> None:
+    conn = duckdb.connect()
+    try:
+        declared = conn.execute(f"SELECT NULL::{type_sql}").description[0][1]
+    finally:
+        conn.close()
+    actual = value_fits(declared, value)
+    assert actual is not None
+    if reason is not None:
+        assert reason in actual
+
+
+@pytest.mark.parametrize(
+    ("type_sql", "value"),
+    [
+        ("INTEGER[2]", [1, None]),
+        ("STRUCT(a INTEGER, b VARCHAR[])", {"a": 1, "b": ["x"]}),
+        ("MAP(VARCHAR, INTEGER)", {"a": 1}),
+        ("ENUM('sad', 'it''s')", "it's"),
+        ("ENUM('sad', 'happy')[]", ["happy"]),
+        ("FLOAT", float("inf")),
+    ],
+)
+def test_accepted_nested_and_enum_values_round_trip(type_sql: str, value: Any) -> None:
+    conn = duckdb.connect()
+    try:
+        conn.execute(f"CREATE TABLE t (x {type_sql})")
+        declared = conn.execute("SELECT x FROM t").description[0][1]
+        assert value_fits(declared, value) is None
+        conn.execute("INSERT INTO t VALUES (?)", [value])
+        stored = conn.execute("SELECT x FROM t").fetchone()[0]
+    finally:
+        conn.close()
+    assert (list(stored) if isinstance(stored, tuple) else stored) == value
