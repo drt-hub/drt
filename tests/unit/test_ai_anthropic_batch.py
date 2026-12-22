@@ -3,8 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
-import stat
 import tempfile
 from typing import Any
 
@@ -19,8 +17,13 @@ from drt.ai import (
     AnthropicAdapter,
     get_ai_client,
 )
-from drt.ai.providers import anthropic as anthropic_provider
 from drt.config.ai import AiConfig
+from drt.state.ai_batch import (
+    AiBatchManifestEntry,
+    AiBatchRecord,
+    LocalAiBatchStore,
+    make_custom_id,
+)
 
 _KEY_ENV = "TEST_ANTHROPIC_BATCH_KEY"
 _SCHEMA = {
@@ -112,7 +115,8 @@ def test_batch_create_poll_stream_and_cancel_use_pinned_http_contract() -> None:
     results = list(
         adapter.stream_batch_results(
             handle.batch_id,
-            {"row_a": _SCHEMA, "row_b": _SCHEMA},
+            {"row_a", "row_b"},
+            _SCHEMA,
         )
     )
     assert [result.custom_id for result in results] == ["row_b", "row_a"]
@@ -179,7 +183,7 @@ def test_batch_results_reject_duplicate_unknown_and_missing_ids(
     adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
     adapter.submit_batch([("row_a", _request()), ("row_b", _request())])
     with pytest.raises(ValueError, match=message):
-        list(adapter.stream_batch_results("msgbatch_ids", {"row_a": _SCHEMA, "row_b": _SCHEMA}))
+        list(adapter.stream_batch_results("msgbatch_ids", {"row_a", "row_b"}, _SCHEMA))
 
 
 @pytest.mark.parametrize("result_type", ["expired", "canceled"])
@@ -194,7 +198,7 @@ def test_batch_terminal_non_success_results_are_delivery_unknown(result_type: st
 
     adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
     adapter.submit_batch([("row_a", _request())])
-    outcome = next(adapter.stream_batch_results("msgbatch_terminal", {"row_a": _SCHEMA})).outcome
+    outcome = next(adapter.stream_batch_results("msgbatch_terminal", {"row_a"}, _SCHEMA)).outcome
     assert outcome.kind == "delivery_unknown"
     assert outcome.error_category == f"batch_{result_type}"
 
@@ -287,8 +291,103 @@ def test_batch_results_can_be_read_by_a_fresh_adapter_from_the_persisted_manifes
     submitter.submit_batch([("row_a", _request())])
 
     reader = AnthropicAdapter(transport=transport, api_key_env=_KEY_ENV)
-    results = list(reader.stream_batch_results("msgbatch_fresh", {"row_a": _SCHEMA}))
+    results = list(reader.stream_batch_results("msgbatch_fresh", {"row_a"}, _SCHEMA))
     assert results[0].outcome.output == {"label": "fresh"}
+
+
+def test_batch_results_use_reloaded_local_sidecar_keys_and_config_schema(tmp_path: Any) -> None:
+    custom_id = make_custom_id("run-1", 0, "sidecar-secret")
+    record = AiBatchRecord(
+        sync_name="enrich",
+        run_id="run-1",
+        config_fingerprint="fp-1",
+        state="prepared",
+        created_at="2026-12-20T00:00:00+00:00",
+        expires_at="2026-12-23T00:00:00+00:00",
+        custom_id_manifest={
+            custom_id: AiBatchManifestEntry(
+                custom_id=custom_id,
+                post_mask_row={"customer_id": "a" * 64},
+                cursor=None,
+                identity_hash="sha256:" + "b" * 64,
+            )
+        },
+        custom_id_secret="sidecar-secret",
+    )
+    LocalAiBatchStore(tmp_path).create_prepared(record)
+    reloaded = LocalAiBatchStore(tmp_path).get("enrich", config_fingerprint="fp-1")
+    assert reloaded is not None
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text=json.dumps(
+                {
+                    "custom_id": custom_id,
+                    "result": {
+                        "type": "succeeded",
+                        "message": _success_message("not-an-integer"),
+                    },
+                }
+            ),
+            request=request,
+        )
+
+    # The schema comes from the validated config, while the IDs come from the
+    # reloaded durable sidecar rather than an adapter-local cache.
+    results = list(
+        AnthropicAdapter(
+            transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV
+        ).stream_batch_results("msgbatch_reloaded", reloaded.custom_id_manifest.keys(), _SCHEMA)
+    )
+    assert results[0].custom_id == custom_id
+    assert results[0].outcome.kind == "success"
+
+
+def test_batch_result_that_violates_the_config_schema_is_invalid_output(tmp_path: Any) -> None:
+    custom_id = make_custom_id("run-1", 0, "sidecar-secret")
+    record = AiBatchRecord(
+        sync_name="enrich",
+        run_id="run-1",
+        config_fingerprint="fp-1",
+        state="prepared",
+        created_at="2026-12-20T00:00:00+00:00",
+        expires_at="2026-12-23T00:00:00+00:00",
+        custom_id_manifest={
+            custom_id: AiBatchManifestEntry(
+                custom_id, {"customer_id": "a" * 64}, None, "sha256:" + "b" * 64
+            )
+        },
+        custom_id_secret="sidecar-secret",
+    )
+    LocalAiBatchStore(tmp_path).create_prepared(record)
+    reloaded = LocalAiBatchStore(tmp_path).get("enrich", config_fingerprint="fp-1")
+    assert reloaded is not None
+
+    invalid_schema_message = _success_message("valid string")
+    invalid_schema_message["content"] = [{"type": "text", "text": json.dumps({"label": 42})}]
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            text=json.dumps(
+                {
+                    "custom_id": custom_id,
+                    "result": {"type": "succeeded", "message": invalid_schema_message},
+                }
+            ),
+            request=request,
+        )
+
+    result = next(
+        AnthropicAdapter(
+            transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV
+        ).stream_batch_results(
+            "msgbatch_invalid_output", reloaded.custom_id_manifest.keys(), _SCHEMA
+        )
+    )
+    assert result.outcome.kind == "invalid_output"
+    assert result.outcome.error_category == "invalid_output"
 
 
 @pytest.mark.parametrize(
@@ -337,6 +436,117 @@ def test_batch_creation_transport_fault_matrix(
     assert error.value.request_sent is request_sent
 
 
+@pytest.mark.parametrize("operation", ["status", "results", "cancel"])
+@pytest.mark.parametrize(
+    "transport_error", [httpx.ConnectError("connect"), httpx.ReadError("read")]
+)
+def test_non_creation_transport_faults_are_retryable(
+    operation: str, transport_error: httpx.HTTPError
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise transport_error
+
+    adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
+    with pytest.raises(AiProviderError) as error:
+        if operation == "status":
+            adapter.retrieve_batch_status("msgbatch_fault")
+        elif operation == "results":
+            list(adapter.stream_batch_results("msgbatch_fault", {"row_a"}, _SCHEMA))
+        else:
+            adapter.cancel_batch("msgbatch_fault")
+    assert error.value.error_code == "retryable"
+
+
+@pytest.mark.parametrize("operation", ["status", "results"])
+@pytest.mark.parametrize(
+    ("status", "category"),
+    [(408, "retryable"), (429, "retryable"), (500, "retryable"), (529, "retryable")],
+)
+def test_status_and_results_http_faults_are_retryable(
+    operation: str, status: int, category: str
+) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, request=request)
+
+    adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
+    with pytest.raises(AiProviderError) as error:
+        if operation == "status":
+            adapter.retrieve_batch_status("msgbatch_fault")
+        else:
+            list(adapter.stream_batch_results("msgbatch_fault", {"row_a"}, _SCHEMA))
+    assert error.value.error_code == category
+
+
+@pytest.mark.parametrize("operation", ["status", "results"])
+@pytest.mark.parametrize("status", [400, 401, 403, 404, 413])
+def test_status_and_results_client_faults_are_fatal(operation: str, status: int) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, request=request)
+
+    adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
+    with pytest.raises(AiProviderError) as error:
+        if operation == "status":
+            adapter.retrieve_batch_status("msgbatch_fault")
+        else:
+            list(adapter.stream_batch_results("msgbatch_fault", {"row_a"}, _SCHEMA))
+    assert error.value.error_code == "fatal"
+
+
+@pytest.mark.parametrize("status", [408, 429, 400, 401, 403, 404])
+def test_cancel_faults_are_fatal_except_server_errors(status: int) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, request=request)
+
+    adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
+    with pytest.raises(AiProviderError) as error:
+        adapter.cancel_batch("msgbatch_fault")
+    assert error.value.error_code == "fatal"
+
+
+@pytest.mark.parametrize("status", [500, 529])
+def test_cancel_server_faults_are_retryable(status: int) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(status, request=request)
+
+    adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
+    with pytest.raises(AiProviderError) as error:
+        adapter.cancel_batch("msgbatch_fault")
+    assert error.value.error_code == "retryable"
+
+
+def test_batch_results_total_byte_limit_yields_nothing_and_leaves_no_file(
+    tmp_path: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(200, content=b"x" * 11, request=request)
+
+    adapter = AnthropicAdapter(
+        transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV, max_result_bytes=10
+    )
+    with pytest.raises(ValueError, match="total byte limit; no results were yielded"):
+        list(adapter.stream_batch_results("msgbatch_total_bound", {"row_a"}, _SCHEMA))
+    assert list(tmp_path.iterdir()) == []
+
+
+def test_batch_result_limit_is_positive_and_cannot_exceed_the_default() -> None:
+    with pytest.raises(ValueError, match="max_result_bytes"):
+        AnthropicAdapter(max_result_bytes=0)
+    with pytest.raises(ValueError, match="max_result_bytes"):
+        AnthropicAdapter(max_result_bytes=257 * 1024 * 1024)
+
+
+def test_non_http_batch_transport_failure_is_retryable_for_reads() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        raise RuntimeError("private provider detail")
+
+    adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
+    with pytest.raises(AiProviderError) as error:
+        adapter.retrieve_batch_status("msgbatch_runtime_failure")
+    assert error.value.error_code == "retryable"
+
+
 class _ChunkedStream(httpx.SyncByteStream):
     def __init__(self, chunks: list[bytes]) -> None:
         self._chunks = chunks
@@ -371,26 +581,18 @@ def test_batch_results_spool_until_complete_and_cleanup_on_malformed_stream(
 
     adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
     with pytest.raises(ValueError, match="invalid JSONL"):
-        next(adapter.stream_batch_results("msgbatch_spool", {"row_a": _SCHEMA}))
+        next(adapter.stream_batch_results("msgbatch_spool", {"row_a"}, _SCHEMA))
     assert list(tmp_path.iterdir()) == []
 
-    results = list(adapter.stream_batch_results("msgbatch_spool", {"row_a": _SCHEMA}))
+    results = list(adapter.stream_batch_results("msgbatch_spool", {"row_a"}, _SCHEMA))
     assert results[0].custom_id == "row_a"
     assert list(tmp_path.iterdir()) == []
 
 
-def test_batch_result_spool_is_private_and_result_lines_are_bounded(
+def test_batch_result_spool_is_anonymous_and_result_lines_are_bounded(
     tmp_path: Any, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
-    modes: list[int] = []
-    real_unlink = os.unlink
-
-    def inspect_and_unlink(path: str) -> None:
-        modes.append(stat.S_IMODE(os.stat(path).st_mode))
-        real_unlink(path)
-
-    monkeypatch.setattr(anthropic_provider.os, "unlink", inspect_and_unlink)
 
     def handler(request: httpx.Request) -> httpx.Response:
         return httpx.Response(200, content=b"x" * 65 + b"\n", request=request)
@@ -399,8 +601,7 @@ def test_batch_result_spool_is_private_and_result_lines_are_bounded(
         transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV, max_body_bytes=64
     )
     with pytest.raises(ValueError, match="line exceeds"):
-        list(adapter.stream_batch_results("msgbatch_bound", {"row_a": _SCHEMA}))
-    assert modes == [0o600]
+        list(adapter.stream_batch_results("msgbatch_bound", {"row_a"}, _SCHEMA))
     assert list(tmp_path.iterdir()) == []
 
 
@@ -410,7 +611,7 @@ def test_batch_results_http_error_is_retryable() -> None:
 
     adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
     with pytest.raises(AiProviderError) as error:
-        list(adapter.stream_batch_results("msgbatch_http_error", {"row_a": _SCHEMA}))
+        list(adapter.stream_batch_results("msgbatch_http_error", {"row_a"}, _SCHEMA))
     assert error.value.error_code == "retryable"
 
 
@@ -423,7 +624,7 @@ def test_batch_results_unknown_result_type_is_delivery_unknown() -> None:
         )
 
     adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
-    result = next(adapter.stream_batch_results("msgbatch_unknown", {"row_a": _SCHEMA}))
+    result = next(adapter.stream_batch_results("msgbatch_unknown", {"row_a"}, _SCHEMA))
     assert result.outcome == AiOutcome("delivery_unknown", error_category="batch_unknown_result")
 
 
@@ -441,26 +642,29 @@ def test_batch_results_stream_transport_error_is_retryable() -> None:
 
     adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
     with pytest.raises(AiProviderError) as error:
-        list(adapter.stream_batch_results("msgbatch_stream_error", {"row_a": _SCHEMA}))
+        list(adapter.stream_batch_results("msgbatch_stream_error", {"row_a"}, _SCHEMA))
     assert error.value.error_code == "retryable"
 
 
 @pytest.mark.parametrize(
-    "manifest",
+    ("custom_ids", "schema", "message"),
     [
-        {},
-        {"bad id": _SCHEMA},
-        {"row_a": []},
-        {"row_a": {"output_schema": []}},
+        (set(), _SCHEMA, "non-empty custom-id manifest"),
+        ({"bad id"}, _SCHEMA, "invalid custom_id"),
+        (["row_a", "row_a"], _SCHEMA, "duplicate custom_id"),
+        ({"row_a"}, [], "one output schema"),
+        ({"row_a"}, {"type": "not-a-schema"}, "valid output schema"),
     ],
 )
-def test_batch_results_reject_invalid_persisted_manifests(manifest: Any) -> None:
+def test_batch_results_reject_invalid_result_contract(
+    custom_ids: Any, schema: Any, message: str
+) -> None:
     adapter = AnthropicAdapter(
         transport=httpx.MockTransport(lambda request: httpx.Response(200, request=request)),
         api_key_env=_KEY_ENV,
     )
-    with pytest.raises(ValueError, match="manifest"):
-        list(adapter.stream_batch_results("msgbatch_manifest", manifest))
+    with pytest.raises(ValueError, match=message):
+        list(adapter.stream_batch_results("msgbatch_manifest", custom_ids, schema))
 
 
 @pytest.mark.parametrize("line", [b"\xff\n", b"\xff"])
@@ -470,4 +674,4 @@ def test_batch_results_reject_invalid_utf8(line: bytes) -> None:
 
     adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
     with pytest.raises(ValueError, match="invalid UTF-8"):
-        list(adapter.stream_batch_results("msgbatch_utf8", {"row_a": _SCHEMA}))
+        list(adapter.stream_batch_results("msgbatch_utf8", {"row_a"}, _SCHEMA))

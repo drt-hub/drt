@@ -352,6 +352,8 @@ sync:                       # optional: all fields have defaults
     batch:                    # only with mode: batch; adapter exists, engine execution is not wired
       max_requests: 10000     # positive, <= 100000; operator bound
       poll_interval: 60s      # positive duration; status-poll interval
+    # AnthropicAdapter bounds one streamed results response at 256 MiB total
+    # by default; max_result_bytes may lower that adapter-level limit.
     auth: {api_key_env: ANTHROPIC_API_KEY}  # Gemini defaults to GEMINI_API_KEY; OpenAI to OPENAI_API_KEY
     base_url: https://llm.example.test/v1  # required for openai_compatible
     allow_private_hosts: false             # compatible endpoints only; explicit private/local opt-in

@@ -581,6 +581,11 @@ normal sync into a 100,000-request submission. `poll_interval` controls status
 polling only and is not a provider processing-time promise. The exact Pydantic
 names and duration type may follow the repository's existing config helpers.
 
+The Anthropic adapter also caps one streamed results response at 256 MiB total
+by default. `max_result_bytes` is an adapter-level bound that can only lower
+that constant; result rows are spooled in an anonymous temporary file and are
+not yielded unless the complete response fits the bound and validates.
+
 Batch-only fields stay inside `sync.ai.batch`. Provider-neutral engine code
 must depend on an additive optional capability, such as a
 `BatchCapableAiClient` protocol, with operations equivalent to:
