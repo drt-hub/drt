@@ -75,6 +75,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   identity, keyed merge reruns, `skip_unchanged`, and the current dry-run and
   run-level-narrative limits. Adds a runnable DuckDB example; no engine behavior
   changes.
+- **Display-only diff field selection** ([#471](https://github.com/drt-hub/drt/issues/471)): `drt run --dry-run --diff --diff-fields id,score,updated_at` and the MCP `drt_run_sync(diff_fields=...)` preview only the listed columns (with key columns always included) in text and JSON. Comparison still uses all columns, unknown names fail with a content-free available-column error, and the selection is never persisted.
 - **Proposed [ADR 0031](docs/adr/0031-delta-iceberg-athena-writers.md) for Delta Lake / Iceberg destinations and Athena** ([#1403](https://github.com/drt-hub/drt/issues/1403)): documents direct `deltalake` and PyIceberg writer feasibility, local filesystem and SQLite-catalog evidence tiers, commit ambiguity and ADR 0023 retry safety, mode and plan/diff boundaries, and an optional Iceberg-only Athena path with explicit per-query cost and AWS-account requirements. No runtime connector or configuration is added by this ADR.
 - **Static AI context blocks** (ADR 0028, fourth amendment PR 3): `sync.ai.context`
   accepts an ordered list of uniquely named literal `text` or project-relative
