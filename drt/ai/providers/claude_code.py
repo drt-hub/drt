@@ -998,7 +998,7 @@ class ClaudeCodeAdapter(AiClient):
                     request_sent=True,
                     status_code=status,
                 )
-            if status == 429 or status == 408:
+            if status == 429:  # rejected before any work; other 4xx raised above
                 return served(AiOutcome("retryable", usage=usage, error_category="provider_error"))
             if isinstance(status, int) and status >= 500:
                 return served(
