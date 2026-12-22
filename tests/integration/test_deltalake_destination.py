@@ -7,6 +7,7 @@ library. They do not replace write semantics with mocks.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timezone
 from pathlib import Path
 from threading import Barrier
 from typing import Any
@@ -18,6 +19,7 @@ deltalake = pytest.importorskip("deltalake")
 from deltalake.exceptions import SchemaMismatchError  # noqa: E402
 
 from drt.config.credentials import BigQueryProfile  # noqa: E402
+from drt.config.destinations_lakehouse import delta_location_label  # noqa: E402
 from drt.config.models import DeltaLakeDestinationConfig, SyncConfig, SyncOptions  # noqa: E402
 from drt.destinations.base import SyncResult  # noqa: E402
 from drt.destinations.deltalake import DeltaLakeDestination  # noqa: E402
@@ -75,6 +77,25 @@ def test_insert_replays_are_not_silently_skipped_by_batch_number(tmp_path: Path)
 
     assert first.success == second.success == 1
     assert len(_rows(location)) == 3
+
+
+def test_commit_metadata_uses_table_name_or_location_hash(tmp_path: Path) -> None:
+    location = _table(tmp_path)
+    destination = DeltaLakeDestination()
+
+    destination.load([{"id": 2, "name": "two", "score": 20}], _config(location), _options())
+    hashed_entry = deltalake.DeltaTable(location).history(limit=1)[0]
+    assert hashed_entry["drt.destination"] == delta_location_label(location)
+    assert location not in hashed_entry["drt.destination"]
+
+    destination.load(
+        [{"id": 3, "name": "three", "score": 30}],
+        _config(location, table="users"),
+        _options(),
+    )
+    named_entry = deltalake.DeltaTable(location).history(limit=1)[0]
+    assert named_entry["drt.destination"] == "users"
+    assert location not in named_entry["drt.destination"]
 
 
 def test_merge_replays_a_rollback_value_in_a_later_run(tmp_path: Path) -> None:
@@ -161,6 +182,41 @@ def test_schema_type_mismatch_is_rejected_without_a_delta_commit(tmp_path: Path)
             _options(),
         )
     assert _rows(location) == [{"id": 1, "name": "one", "score": 10}]
+    assert deltalake.DeltaTable(location).history() == before_history
+
+
+def test_nested_timestamp_validation_rejects_mixed_timezones_before_delta_write(
+    tmp_path: Path,
+) -> None:
+    location = _table(
+        tmp_path,
+        values=[
+            {
+                "id": 1,
+                "payload": [{"seen_at": datetime(2026, 1, 1, tzinfo=timezone.utc)}],
+            }
+        ],
+    )
+    before_history = deltalake.DeltaTable(location).history()
+
+    with pytest.raises(TypeError, match="inconsistent timestamp timezone information") as error:
+        DeltaLakeDestination().load(
+            [
+                {
+                    "id": 2,
+                    "payload": [
+                        {"seen_at": datetime(2026, 1, 1)},
+                        {"seen_at": datetime(2026, 1, 1, tzinfo=timezone.utc)},
+                    ],
+                }
+            ],
+            _config(location),
+            _options(),
+        )
+
+    assert str(error.value) == (
+        "Arrow column 'payload' contains inconsistent timestamp timezone information."
+    )
     assert deltalake.DeltaTable(location).history() == before_history
 
 

@@ -8,7 +8,7 @@ pip install drt-core[deltalake]
 
 drt loads the Delta table with the [`deltalake`](https://pypi.org/project/deltalake/) (delta-rs) bindings into Arrow, registers it in an in-memory DuckDB, and runs your model SQL against it — so column selection and incremental cursor filters work like any other source.
 
-The destination uses the same delta-rs bindings and supports append (`mode: insert`) and keyed upsert (`mode: merge`) against an existing table. Each `load()` attaches a fresh UUID and run id as Delta commit custom metadata. That marker is checked only after an exception: a failed commit is accepted only when the exact marker can be read back; otherwise drt raises delivery-unknown and never blindly retries the mutation. Replaying identical rows is a new write, not a marker no-op.
+The destination uses the same delta-rs bindings and supports append (`mode: insert`) and keyed upsert (`mode: merge`) against an existing table. Each `load()` attaches a fresh UUID and run id as Delta commit custom metadata. That marker is checked only after an exception: a failed commit is accepted only when the exact marker can be read back; otherwise drt raises delivery-unknown and never blindly retries the mutation. Replaying an insert after delivery-unknown can append duplicate rows because Delta append has no drt idempotency key; prefer `mode: merge` with `upsert_key` when replay safety matters.
 
 ## Profile (`~/.drt/profiles.yml`)
 

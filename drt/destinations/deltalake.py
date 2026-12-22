@@ -7,6 +7,7 @@ from dataclasses import replace
 from typing import Any
 
 from drt.config.credentials import resolve_env_dict
+from drt.config.destinations_lakehouse import delta_location_label
 from drt.config.models import DeltaLakeDestinationConfig, DestinationConfig, SyncOptions
 from drt.destinations._lakehouse import (
     LakehouseBatchMetadata,
@@ -57,7 +58,7 @@ class DeltaLakeDestination:
 
     @staticmethod
     def _destination_name(config: DeltaLakeDestinationConfig) -> str:
-        return config.table or config.location
+        return config.table or delta_location_label(config.location)
 
     def _metadata(
         self,

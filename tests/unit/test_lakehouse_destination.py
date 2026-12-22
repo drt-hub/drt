@@ -3,13 +3,14 @@
 from __future__ import annotations
 
 import sys
-from datetime import date, datetime, timezone
+from datetime import date, datetime, timedelta, timezone
 from decimal import Decimal
 from types import ModuleType
 from typing import Any
 
 import pytest
 
+from drt.config.destinations_lakehouse import delta_location_label
 from drt.config.models import DeltaLakeDestinationConfig, SyncConfig
 from drt.connectors import registry
 from drt.destinations._lakehouse import (
@@ -72,6 +73,31 @@ def test_config_rejects_bad_keys_and_describes_delta_table() -> None:
         ).describe()
         == "deltalake (users)"
     )
+    location = "s3://bucket/private-table"
+    assert DeltaLakeDestinationConfig(
+        type="deltalake", location=location, mode="insert"
+    ).describe() == (f"deltalake ({delta_location_label(location)})")
+
+
+@pytest.mark.parametrize(
+    "location",
+    [
+        "s3://user:password@bucket/table",
+        "s3://bucket/table?AWS_SECRET_ACCESS_KEY=not-for-output",
+        "s3://bucket/table?X-Amz-Signature=not-for-output",
+    ],
+)
+def test_config_rejects_credential_bearing_locations_without_echoing_them(location: str) -> None:
+    with pytest.raises(ValueError) as error:
+        DeltaLakeDestinationConfig(type="deltalake", location=location, mode="insert")
+    assert "Delta Lake location must not contain userinfo" in str(error.value)
+    assert location not in str(error.value)
+
+    with pytest.raises(ValueError) as nested_error:
+        SyncConfig.model_validate(
+            _sync({"type": "deltalake", "location": location, "mode": "insert"})
+        )
+    assert location not in str(nested_error.value)
 
 
 @pytest.mark.parametrize(
@@ -119,7 +145,9 @@ def test_arrow_supports_exact_scalar_and_nested_families() -> None:
         ]
     )
     assert table.column_names == ["date", "binary", "items", "struct"]
-    with pytest.raises(TypeError, match="cannot be represented exactly"):
+    with pytest.raises(
+        TypeError, match=r"conversion failed: ArrowInvalid|conversion failed: ArrowTypeError"
+    ):
         records_to_arrow_table([{"value": object()}])
     assert str(records_to_arrow_table([{"all_null": None}]).schema.field("all_null").type) == "null"
 
@@ -139,14 +167,33 @@ def test_arrow_decimal_conversion_preserves_exact_values() -> None:
         records_to_arrow_table([{"amount": Decimal("1.23")}, {"amount": 1.2}])
 
 
-def test_arrow_rejects_aware_and_naive_timestamp_mismatch() -> None:
-    with pytest.raises(TypeError, match="aware and naive"):
-        records_to_arrow_table(
-            [
-                {"seen_at": datetime(2026, 1, 1)},
-                {"seen_at": datetime(2026, 1, 1, tzinfo=timezone.utc)},
-            ]
-        )
+@pytest.mark.parametrize(
+    "records",
+    [
+        [
+            {"payload": [{"seen_at": datetime(2026, 1, 1)}]},
+            {"payload": [{"seen_at": datetime(2026, 1, 1, tzinfo=timezone.utc)}]},
+        ],
+        [
+            {"payload": {"seen_at": datetime(2026, 1, 1, tzinfo=timezone.utc)}},
+            {"payload": {"seen_at": datetime(2026, 1, 1, tzinfo=timezone(timedelta(hours=1)))}},
+        ],
+        [
+            {"payload": {datetime(2026, 1, 1): "naive key"}},
+            {"payload": {datetime(2026, 1, 1, tzinfo=timezone.utc): "aware key"}},
+        ],
+    ],
+)
+def test_arrow_rejects_nested_timestamp_timezone_mismatch(records: list[dict[str, Any]]) -> None:
+    with pytest.raises(TypeError, match="inconsistent timestamp timezone information"):
+        records_to_arrow_table(records)
+
+
+def test_arrow_conversion_error_is_content_free_and_not_chained() -> None:
+    with pytest.raises(TypeError, match=r"Arrow column 'value' conversion failed: \w+") as error:
+        records_to_arrow_table([{"value": object()}])
+    assert "object at" not in str(error.value)
+    assert error.value.__cause__ is None
 
 
 def test_batch_metadata_is_deterministic() -> None:

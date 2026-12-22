@@ -2,16 +2,71 @@
 
 from __future__ import annotations
 
+import hashlib
+import re
 from collections.abc import Mapping
 from typing import Any, Literal
+from urllib.parse import parse_qsl, urlsplit
 
-from pydantic import ConfigDict, Field, model_validator
+from pydantic import ConfigDict, Field, ValidationError, model_validator
+from pydantic_core import InitErrorDetails, PydanticCustomError
 
 from drt.config.base import DescribableConfig
 
 _UNSUPPORTED_FIELDS = frozenset(
     {"manage_table", "on_schema_change", "match_policy", "fill_empty", "hooks", "athena"}
 )
+_CREDENTIAL_QUERY_PARTS = (
+    "accesskey",
+    "apikey",
+    "auth",
+    "credential",
+    "password",
+    "passwd",
+    "secret",
+    "sessiontoken",
+    "sig",
+    "signature",
+    "token",
+)
+
+
+def delta_location_label(location: str) -> str:
+    """Return a stable, non-reversible label for a Delta location."""
+    return hashlib.sha256(location.encode("utf-8")).hexdigest()[:16]
+
+
+def _location_contains_credentials(location: str) -> bool:
+    try:
+        parsed = urlsplit(location)
+        has_userinfo = parsed.username is not None or parsed.password is not None
+        query_keys = (key for key, _ in parse_qsl(parsed.query, keep_blank_values=True))
+    except ValueError:
+        # Keep malformed locations content-free. Delta-rs will provide the
+        # actual location error if it is otherwise safe to attempt the open.
+        return True
+
+    if has_userinfo:
+        return True
+    for key in query_keys:
+        normalized = re.sub(r"[^a-z0-9]", "", key.lower())
+        if any(part in normalized for part in _CREDENTIAL_QUERY_PARTS):
+            return True
+    return False
+
+
+def _unsafe_location_error() -> ValidationError:
+    message = "Delta Lake location must not contain userinfo or credential-like query parameters."
+    return ValidationError.from_exception_data(
+        "DeltaLakeDestinationConfig",
+        [
+            InitErrorDetails(
+                type=PydanticCustomError("value_error", message),
+                loc=(),
+                input=None,
+            )
+        ],
+    )
 
 
 class _LakehouseDestinationConfig(DescribableConfig):
@@ -75,5 +130,14 @@ class DeltaLakeDestinationConfig(_LakehouseDestinationConfig):
     table: str | None = Field(default=None, min_length=1)
     storage_options: dict[str, str] = Field(default_factory=dict)
 
+    def __init__(self, **data: Any) -> None:
+        # Build the validation error with a null input. Pydantic's normal
+        # nested error would otherwise include the complete mapping, which
+        # could contain a credential-bearing URI.
+        location = data.get("location")
+        if isinstance(location, str) and _location_contains_credentials(location):
+            raise _unsafe_location_error()
+        super().__init__(**data)
+
     def _describe_detail(self) -> str:
-        return self.table or self.location
+        return self.table or delta_location_label(self.location)

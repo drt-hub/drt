@@ -50,7 +50,7 @@ def _decimal_shape(value: Decimal) -> tuple[int, int]:
     sign, digits, exponent = value.as_tuple()
     del sign
     if not isinstance(exponent, int):
-        raise ValueError(f"Decimal value {value!r} must be finite.")
+        raise ValueError("Decimal value must be finite.")
     if not digits:
         digits = (0,)
     scale = max(-exponent, 0)
@@ -62,7 +62,42 @@ def _timestamp_is_aware(value: datetime) -> bool:
     return value.tzinfo is not None and value.utcoffset() is not None
 
 
+def _timestamp_signatures(value: Any) -> list[tuple[bool, str | None]]:
+    """Collect timestamp timezone information from nested Arrow input values."""
+    if isinstance(value, datetime):
+        aware = _timestamp_is_aware(value)
+        return [(aware, str(value.tzinfo) if aware else None)]
+    if isinstance(value, Mapping):
+        signatures: list[tuple[bool, str | None]] = []
+        for key, item in value.items():
+            signatures.extend(_timestamp_signatures(key))
+            signatures.extend(_timestamp_signatures(item))
+        return signatures
+    if isinstance(value, Sequence) and not isinstance(value, (str, bytes, bytearray)):
+        signatures = []
+        for item in value:
+            signatures.extend(_timestamp_signatures(item))
+        return signatures
+    return []
+
+
+def _validate_nested_timestamps(column: str, values: list[Any]) -> None:
+    signatures = [signature for value in values for signature in _timestamp_signatures(value)]
+    if not signatures:
+        return
+    if len({aware for aware, _ in signatures}) != 1:
+        raise TypeError(
+            f"Arrow column {column!r} contains inconsistent timestamp timezone information."
+        )
+    timezones = {timezone for aware, timezone in signatures if aware}
+    if len(timezones) > 1:
+        raise TypeError(
+            f"Arrow column {column!r} contains inconsistent timestamp timezone information."
+        )
+
+
 def _validate_column_values(column: str, values: list[Any]) -> str:
+    _validate_nested_timestamps(column, values)
     present = [value for value in values if value is not None]
     if not present:
         return "null"
@@ -79,10 +114,22 @@ def _validate_column_values(column: str, values: list[Any]) -> str:
         aware = {_timestamp_is_aware(value) for value in present}
         if len(aware) != 1:
             raise TypeError(
-                f"Arrow column {column!r} mixes timezone-aware and naive timestamps; "
-                "use one timestamp kind for the whole batch."
+                f"Arrow column {column!r} contains inconsistent timestamp timezone information."
             )
     return kind
+
+
+def _convert_arrow_array(
+    pa: Any, column: str, values: list[Any], *, arrow_type: Any | None = None
+) -> Any:
+    try:
+        if arrow_type is None:
+            return pa.array(values)
+        return pa.array(values, type=arrow_type)
+    except Exception as exc:
+        raise TypeError(
+            f"Arrow column {column!r} conversion failed: {type(exc).__name__}"
+        ) from None
 
 
 def records_to_arrow_table(
@@ -120,18 +167,10 @@ def records_to_arrow_table(
                 else None
             )
             if decimal_type is None:
-                raise ValueError(
-                    f"Arrow column {column!r} has decimal precision {precision}; "
-                    "values beyond decimal256 precision are not supported."
-                )
-            arrays[column] = pa.array(values, type=decimal_type)
+                raise ValueError(f"Arrow column {column!r} exceeds decimal256 precision.")
+            arrays[column] = _convert_arrow_array(pa, column, values, arrow_type=decimal_type)
         else:
-            try:
-                arrays[column] = pa.array(values)
-            except (TypeError, ValueError, OverflowError) as exc:
-                raise TypeError(
-                    f"Arrow column {column!r} cannot be represented exactly: {exc}"
-                ) from exc
+            arrays[column] = _convert_arrow_array(pa, column, values)
     return pa.table(arrays)
 
 
