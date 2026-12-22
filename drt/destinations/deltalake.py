@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import replace
 from typing import Any
 
@@ -14,6 +15,8 @@ from drt.destinations._lakehouse import (
 )
 from drt.destinations.base import SyncResult
 from drt.destinations.retry import DeliveryUnknownError
+
+_MARKER_HISTORY_LIMIT = 10_000
 
 
 def require_deltalake() -> Any:
@@ -47,10 +50,10 @@ class DeltaLakeDestination:
         except Exception as exc:
             if type(exc).__name__ == "TableNotFoundError":
                 raise ValueError(
-                    "Delta Lake destination requires an existing table at "
-                    f"{config.location!r}; managed tables are not supported."
-                ) from exc
-            raise
+                    "Delta Lake destination requires an existing table; managed "
+                    "tables are not supported."
+                ) from None
+            raise RuntimeError("Delta Lake table could not be opened.") from None
 
     @staticmethod
     def _destination_name(config: DeltaLakeDestinationConfig) -> str:
@@ -65,40 +68,26 @@ class DeltaLakeDestination:
     ) -> LakehouseBatchMetadata:
         sync_name = getattr(sync_options, "_sync_name", None) or "unnamed"
         destination = self._destination_name(config)
-        app_id = f"drt/default/{sync_name}/{destination}"
-        current_version = table.transaction_version(app_id)
-
-        # The content hash is independent of the logical version.  A repeated
-        # call for the same engine-assigned logical batch can reuse its marker;
-        # otherwise allocate a fresh version so an intentional later append of
-        # identical rows is not mistaken for a retry of an earlier batch.
-        probe = build_batch_metadata(
+        marker = uuid.uuid4().hex
+        query_tags = getattr(sync_options, "_query_tags", None) or {}
+        run_id = query_tags.get("run_id") or marker
+        metadata = build_batch_metadata(
             project="default",
             sync_name=sync_name,
             destination=destination,
-            run_id=None,
+            run_id=run_id,
             batch_number=1,
             records=records,
         )
-        requested_version = getattr(sync_options, "_lakehouse_batch_number", None)
-        if requested_version is not None:
-            for entry in table.history():
-                if (
-                    entry.get("drt.app_id") == app_id
-                    and str(entry.get("drt.batch_version")) == str(requested_version)
-                    and entry.get("drt.content_hash") == probe.content_hash
-                ):
-                    return replace(
-                        probe,
-                        app_id=app_id,
-                        version=requested_version,
-                        batch_number=requested_version,
-                    )
-        version = max(
-            requested_version or 1,
-            1 if current_version is None else current_version + 1,
+        # This marker is deliberately commit metadata, not a Delta application
+        # transaction.  A fresh load must always reach the writer; the marker
+        # is consulted only after that writer raises.
+        return replace(
+            metadata,
+            app_id=f"drt/delta/{marker}",
+            version=1,
+            batch_number=1,
         )
-        return replace(probe, app_id=app_id, version=version, batch_number=version)
 
     @staticmethod
     def _validate_keys(records: list[dict[str, Any]], key_columns: list[str]) -> None:
@@ -116,7 +105,7 @@ class DeltaLakeDestination:
                 key = tuple(values)
                 if key in seen:
                     raise ValueError(
-                        f"Delta Lake merge source contains duplicate upsert_key {key!r}; "
+                        "Delta Lake merge source contains duplicate upsert keys; "
                         "source keys must be unique within a batch."
                     )
                 seen.add(key)
@@ -126,10 +115,16 @@ class DeltaLakeDestination:
                 ) from exc
 
     @staticmethod
-    def _aligned_table(source: Any, target: Any, schema_mode: str) -> tuple[Any, bool]:
-        """Return source columns in target order, with explicit nulls for gaps."""
+    def _aligned_table(
+        source: Any,
+        target: Any,
+        schema_mode: str,
+        *,
+        preserve_source_columns: bool = False,
+    ) -> tuple[Any, bool]:
+        """Validate types and align columns without reading target data files."""
         pa = require_pyarrow()
-        target_schema = target.to_pyarrow_table().schema
+        target_schema = target.schema().to_arrow()
         target_fields = {field.name: field for field in target_schema}
         source_fields = {field.name: field for field in source.schema}
         new_columns = [name for name in source.column_names if name not in target_fields]
@@ -141,7 +136,11 @@ class DeltaLakeDestination:
             )
 
         arrays: dict[str, Any] = {}
-        ordered_names = [field.name for field in target_schema] + new_columns
+        ordered_names = (
+            list(source.column_names)
+            if preserve_source_columns
+            else [field.name for field in target_schema] + new_columns
+        )
         for name in ordered_names:
             if name in source_fields:
                 source_field = source_fields[name]
@@ -157,7 +156,7 @@ class DeltaLakeDestination:
                     arrays[name] = pa.nulls(len(source), type=target_field.type)
                 else:
                     arrays[name] = source[name]
-            else:
+            elif not preserve_source_columns:
                 arrays[name] = pa.nulls(len(source), type=target_fields[name].type)
         return pa.table(arrays), bool(new_columns)
 
@@ -166,12 +165,10 @@ class DeltaLakeDestination:
         deltalake = require_deltalake()
         return deltalake.CommitProperties(
             custom_metadata=metadata.commit_properties,
-            # The marker makes an identical retry a no-op.  delta-rs commit
-            # retries are disabled so this call never hides an ambiguous state.
+            # Delta-rs commit retries are disabled so this call never hides an
+            # ambiguous state. The unique marker is custom metadata rather
+            # than an app transaction, which avoids unbounded txn-id growth.
             max_commit_retries=0,
-            app_transactions=[
-                deltalake.Transaction(metadata.app_id, metadata.version),
-            ],
         )
 
     def _before_commit(self, table: Any, metadata: LakehouseBatchMetadata) -> None:
@@ -196,6 +193,8 @@ class DeltaLakeDestination:
         source: Any,
         metadata: LakehouseBatchMetadata,
         key_columns: list[str],
+        *,
+        merge_schema: bool,
     ) -> None:
         predicate = " AND ".join(
             f'target."{column.replace(chr(34), chr(34) * 2)}" = '
@@ -208,7 +207,7 @@ class DeltaLakeDestination:
                 predicate,
                 source_alias="source",
                 target_alias="target",
-                merge_schema=True,
+                merge_schema=merge_schema,
                 commit_properties=self._commit_properties(metadata),
             )
             .when_matched_update_all()
@@ -225,14 +224,37 @@ class DeltaLakeDestination:
             config.location,
             storage_options=resolve_env_dict(config.storage_options) or None,
         )
-        if fresh.transaction_version(metadata.app_id) is None:
-            return False
         return any(
             entry.get("drt.app_id") == metadata.app_id
-            and str(entry.get("drt.batch_version")) == str(metadata.version)
+            and entry.get("drt.run_id") == metadata.run_id
             and entry.get("drt.content_hash") == metadata.content_hash
-            for entry in fresh.history()
+            for entry in fresh.history(limit=_MARKER_HISTORY_LIMIT)
         )
+
+    @staticmethod
+    def _is_definite_precommit_failure(exc: Exception) -> bool:
+        return type(exc).__name__ in {
+            "CommitFailedError",
+            "SchemaMismatchError",
+            "TableNotFoundError",
+            # delta-rs uses Python ValueError/TypeError for some write-time
+            # schema and validation checks that happen before commit.
+            "TypeError",
+            "ValueError",
+        }
+
+    @staticmethod
+    def _ordinary_failure(exc: Exception) -> Exception:
+        kind = type(exc).__name__
+        if kind == "CommitFailedError":
+            return RuntimeError("Delta Lake commit conflict occurred before commit.")
+        if kind == "SchemaMismatchError":
+            return ValueError("Delta Lake schema validation failed before commit.")
+        if kind == "TableNotFoundError":
+            return ValueError("Delta Lake table was not found before commit.")
+        if kind in {"TypeError", "ValueError"}:
+            return type(exc)("Delta Lake validation failed before commit.")
+        raise AssertionError(f"unexpected pre-commit failure classification: {kind}")
 
     def _commit_once(
         self,
@@ -249,8 +271,16 @@ class DeltaLakeDestination:
                 self._commit_insert(table, source, metadata, new_columns=new_columns)
             else:
                 assert config.upsert_key is not None
-                self._commit_merge(table, source, metadata, config.upsert_key)
+                self._commit_merge(
+                    table,
+                    source,
+                    metadata,
+                    config.upsert_key,
+                    merge_schema=config.schema_mode == "merge" and new_columns,
+                )
         except Exception as exc:
+            if self._is_definite_precommit_failure(exc):
+                raise self._ordinary_failure(exc) from None
             # A lost response can happen after the Delta log is committed. A
             # fresh marker read is the only condition under which success is
             # safe; otherwise never replay this batch automatically.
@@ -281,12 +311,21 @@ class DeltaLakeDestination:
         source = records_to_arrow_table(records)
         if config.mode == "merge":
             assert config.upsert_key is not None
+            column_sets = {frozenset(record) for record in records}
+            if len(column_sets) != 1:
+                raise ValueError(
+                    "Delta Lake merge batches must use the same source columns "
+                    "in every row; heterogeneous rows are not supported."
+                )
             self._validate_keys(records, config.upsert_key)
         table = self._load_table(config)
-        source, new_columns = self._aligned_table(source, table, config.schema_mode)
+        source, new_columns = self._aligned_table(
+            source,
+            table,
+            config.schema_mode,
+            preserve_source_columns=config.mode == "merge",
+        )
         metadata = self._metadata(table, records, config, sync_options)
-        if self._marker_committed(config, metadata):
-            return SyncResult(success=len(records))
         self._commit_once(
             table,
             source,

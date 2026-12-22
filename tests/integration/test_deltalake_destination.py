@@ -15,11 +15,14 @@ import pyarrow as pa
 import pytest
 
 deltalake = pytest.importorskip("deltalake")
+from deltalake.exceptions import SchemaMismatchError  # noqa: E402
 
-from drt.config.models import DeltaLakeDestinationConfig, SyncOptions  # noqa: E402
+from drt.config.credentials import BigQueryProfile  # noqa: E402
+from drt.config.models import DeltaLakeDestinationConfig, SyncConfig, SyncOptions  # noqa: E402
 from drt.destinations.base import SyncResult  # noqa: E402
 from drt.destinations.deltalake import DeltaLakeDestination  # noqa: E402
 from drt.destinations.retry import DeliveryUnknownError  # noqa: E402
+from drt.engine.sync import run_sync  # noqa: E402
 
 
 def _table(tmp_path: Path, *, values: list[dict[str, Any]] | None = None) -> str:
@@ -49,26 +52,44 @@ def _rows(location: str) -> list[dict[str, Any]]:
     return deltalake.DeltaTable(location).to_pyarrow_table().to_pylist()
 
 
-def test_insert_appends_and_replaying_the_same_logical_batch_is_a_marker_noop(
-    tmp_path: Path,
-) -> None:
+def test_insert_replays_are_not_silently_skipped_by_batch_number(tmp_path: Path) -> None:
+    location = _table(tmp_path)
+    records = [{"id": 2, "name": "two", "score": 20}]
+
+    class Source:
+        def extract(
+            self, query: str, config: Any, *, query_tags: dict[str, str] | None = None
+        ) -> Any:
+            del query, config, query_tags
+            yield from records
+
+    sync = SyncConfig(
+        name="users_to_delta",
+        model="SELECT id, name, score FROM users",
+        destination=_config(location),
+        sync=SyncOptions(batch_size=1),
+    )
+    profile = BigQueryProfile(type="bigquery", project="test", dataset="test")
+    first = run_sync(sync, Source(), DeltaLakeDestination(), profile, tmp_path)
+    second = run_sync(sync, Source(), DeltaLakeDestination(), profile, tmp_path)
+
+    assert first.success == second.success == 1
+    assert len(_rows(location)) == 3
+
+
+def test_merge_replays_a_rollback_value_in_a_later_run(tmp_path: Path) -> None:
     location = _table(tmp_path)
     destination = DeltaLakeDestination()
-    records = [{"id": 2, "name": "two", "score": 20}]
-    options = _options()
-    options._lakehouse_batch_number = 1
 
-    first = destination.load(records, _config(location), options)
-    history_after_first = deltalake.DeltaTable(location).history()
-    second = destination.load(records, _config(location), options)
+    for value in [1, 2, 1]:
+        options = _options()
+        destination.load(
+            [{"id": 1, "name": "one", "score": value}],
+            _config(location, mode="merge"),
+            options,
+        )
 
-    assert isinstance(first, SyncResult)
-    assert first.success == second.success == 1
-    assert sorted(_rows(location), key=lambda row: row["id"]) == [
-        {"id": 1, "name": "one", "score": 10},
-        {"id": 2, "name": "two", "score": 20},
-    ]
-    assert len(deltalake.DeltaTable(location).history()) == len(history_after_first)
+    assert _rows(location) == [{"id": 1, "name": "one", "score": 1}]
 
 
 def test_merge_updates_and_inserts_using_the_real_delta_merge_engine(tmp_path: Path) -> None:
@@ -86,6 +107,18 @@ def test_merge_updates_and_inserts_using_the_real_delta_merge_engine(tmp_path: P
     ]
 
 
+def test_merge_does_not_overwrite_omitted_target_columns_with_null(tmp_path: Path) -> None:
+    location = _table(tmp_path)
+
+    DeltaLakeDestination().load(
+        [{"id": 1, "name": "updated"}],
+        _config(location, mode="merge"),
+        _options(),
+    )
+
+    assert _rows(location) == [{"id": 1, "name": "updated", "score": 10}]
+
+
 @pytest.mark.parametrize(
     "records, message",
     [
@@ -98,9 +131,24 @@ def test_merge_rejects_duplicate_and_null_source_keys_before_writing(
 ) -> None:
     location = _table(tmp_path)
     before = _rows(location)
-    with pytest.raises(ValueError, match=message):
+    with pytest.raises(ValueError, match=message) as error:
         DeltaLakeDestination().load(records, _config(location, mode="merge"), _options())
+    if message == "duplicate":
+        assert "2" not in str(error.value)
     assert _rows(location) == before
+
+
+def test_merge_rejects_heterogeneous_rows_before_writing(tmp_path: Path) -> None:
+    location = _table(tmp_path)
+
+    with pytest.raises(ValueError, match="same source columns"):
+        DeltaLakeDestination().load(
+            [{"id": 1, "name": "updated"}, {"id": 2, "score": 20}],
+            _config(location, mode="merge"),
+            _options(),
+        )
+
+    assert _rows(location) == [{"id": 1, "name": "one", "score": 10}]
 
 
 def test_schema_type_mismatch_is_rejected_without_a_delta_commit(tmp_path: Path) -> None:
@@ -138,6 +186,26 @@ def test_empty_batch_does_not_import_or_commit_again(tmp_path: Path) -> None:
     assert deltalake.DeltaTable(location).history() == before
 
 
+def test_alignment_reads_delta_schema_without_reading_data_files(tmp_path: Path) -> None:
+    location = _table(tmp_path)
+    table = deltalake.DeltaTable(location)
+    for uri in table.file_uris():
+        Path(uri).unlink()
+
+    result = DeltaLakeDestination().load(
+        [{"id": 2, "name": "two", "score": 20}],
+        _config(location),
+        _options(),
+    )
+
+    assert result.success == 1
+    assert deltalake.DeltaTable(location).schema().to_arrow().names == [
+        "id",
+        "name",
+        "score",
+    ]
+
+
 class _CommitThenRaise(DeltaLakeDestination):
     def _commit_insert(self, table: Any, source: Any, metadata: Any, *, new_columns: bool) -> None:
         super()._commit_insert(table, source, metadata, new_columns=new_columns)
@@ -158,6 +226,11 @@ class _CommitBeforeRaise(DeltaLakeDestination):
         raise TimeoutError("failure before the commit call")
 
 
+class _DeltaRsValidationError(DeltaLakeDestination):
+    def _commit_insert(self, table: Any, source: Any, metadata: Any, *, new_columns: bool) -> None:
+        raise SchemaMismatchError("storage_options={'AWS_SECRET_ACCESS_KEY': 'not-for-output'}")
+
+
 def test_unproven_commit_is_delivery_unknown_and_is_not_retried(tmp_path: Path) -> None:
     location = _table(tmp_path)
     with pytest.raises(DeliveryUnknownError, match="delivery is unknown"):
@@ -165,6 +238,18 @@ def test_unproven_commit_is_delivery_unknown_and_is_not_retried(tmp_path: Path) 
             [{"id": 2, "name": "two", "score": 20}], _config(location), _options()
         )
     assert _rows(location) == [{"id": 1, "name": "one", "score": 10}]
+
+
+def test_delta_rs_validation_errors_are_safe_ordinary_failures(tmp_path: Path) -> None:
+    location = _table(tmp_path)
+
+    with pytest.raises(ValueError) as error:
+        _DeltaRsValidationError().load(
+            [{"id": 2, "name": "two", "score": 20}], _config(location), _options()
+        )
+
+    assert str(error.value) == "Delta Lake schema validation failed before commit."
+    assert "AWS_SECRET_ACCESS_KEY" not in str(error.value)
 
 
 class _BarrierMerge(DeltaLakeDestination):
@@ -193,9 +278,10 @@ def test_concurrent_merge_conflict_does_not_blindly_retry_or_clobber(tmp_path: P
         for future in futures:
             try:
                 outcomes.append(future.result())
-            except DeliveryUnknownError as exc:
+            except Exception as exc:
                 outcomes.append(exc)
 
     assert sum(isinstance(outcome, SyncResult) for outcome in outcomes) == 1
-    assert sum(isinstance(outcome, DeliveryUnknownError) for outcome in outcomes) == 1
+    assert sum(isinstance(outcome, RuntimeError) for outcome in outcomes) == 1
+    assert not any(isinstance(outcome, DeliveryUnknownError) for outcome in outcomes)
     assert len(_rows(location)) == 2

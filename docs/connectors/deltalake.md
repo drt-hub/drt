@@ -8,7 +8,7 @@ pip install drt-core[deltalake]
 
 drt loads the Delta table with the [`deltalake`](https://pypi.org/project/deltalake/) (delta-rs) bindings into Arrow, registers it in an in-memory DuckDB, and runs your model SQL against it — so column selection and incremental cursor filters work like any other source.
 
-The destination uses the same delta-rs bindings and supports append (`mode: insert`) and keyed upsert (`mode: merge`) against an existing table. It carries a deterministic Delta application transaction marker in each commit. A failed commit is accepted only when that exact marker can be read back; otherwise drt raises delivery-unknown and never blindly retries the mutation.
+The destination uses the same delta-rs bindings and supports append (`mode: insert`) and keyed upsert (`mode: merge`) against an existing table. Each `load()` attaches a fresh UUID and run id as Delta commit custom metadata. That marker is checked only after an exception: a failed commit is accepted only when the exact marker can be read back; otherwise drt raises delivery-unknown and never blindly retries the mutation. Replaying identical rows is a new write, not a marker no-op.
 
 ## Profile (`~/.drt/profiles.yml`)
 
@@ -61,7 +61,8 @@ destination:
 `location` must already contain a Delta table. `schema_mode: fail` rejects new
 columns; `schema_mode: merge` adds nullable columns and never changes or drops
 existing types. Merge source keys must be present, non-null, and unique within
-the batch. `replace`, `mirror`, managed tables, hooks, match policies,
+the batch. A merge updates only columns present in the batch; rows in one merge
+batch must have the same column set. `replace`, `mirror`, managed tables, hooks, match policies,
 `fill_empty`, and plan/read-back are not supported and are rejected or marked
 unavailable at config/plan time. Local tests do not prove object-store locking,
 consistency, or cloud credential behavior.

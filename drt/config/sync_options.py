@@ -646,11 +646,6 @@ class SyncOptions(BaseModel):
     # state in the destination-side ``_drt_synced_keys`` table.
     _sync_name: str | None = PrivateAttr(default=None)
 
-    # Logical batch number for destinations that attach an application commit
-    # marker. The engine sets this immediately before each destination load;
-    # it is deliberately private so YAML cannot manufacture a replay marker.
-    _lakehouse_batch_number: int | None = PrivateAttr(default=None)
-
     # Query-tagging payload (#768), injected by the engine at run time (not a
     # YAML field, and not set by ``_inject_sync_name`` below — unlike the sync
     # name, this needs a fresh run_id per execution, not just per parse).
