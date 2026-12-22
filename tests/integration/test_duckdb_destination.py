@@ -3666,3 +3666,58 @@ def test_managed_nested_metadata_uses_the_inferred_type() -> None:
         )
         == inferred
     )
+
+
+@pytest.mark.parametrize("mode", ["insert", "merge"])
+@pytest.mark.parametrize("table_exists", [False, True])
+def test_managed_dry_run_checks_values_in_later_batches_that_add_columns(
+    tmp_path: Path, mode: str, table_exists: bool
+) -> None:
+    """A preview must drop the same rows as the load, whichever batch adds a column."""
+    path = tmp_path / "later-batches.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id BIGINT PRIMARY KEY, amount BIGINT)" if table_exists else "SELECT 1",
+    )
+    config = DuckDBDestinationConfig(
+        type="duckdb",
+        database=str(path),
+        table="users",
+        mode=mode,
+        upsert_key=["id"] if mode == "merge" else None,
+        manage_table=True,
+        on_schema_change="append_new_columns",
+    )
+    batches = [
+        [{"id": 1, "amount": 10, "a": "x"}],
+        [{"id": 2, "amount": "not a number", "b": "y"}, {"id": 3, "amount": 30, "b": "y"}],
+        [{"id": 4, "amount": 1.5, "c": "z"}, {"id": 5, "amount": 50, "c": "z"}],
+    ]
+
+    options = _options("skip")
+    destination = DuckDBDestination()
+    previewed: list[int] = []
+    preview_ddl: list[str] = []
+    try:
+        for batch in batches:
+            preparation = destination.prepare_table(batch, config, options, dry_run=True)
+            previewed += [record["id"] for record in preparation.records]
+            preview_ddl += preparation.ddl
+    finally:
+        destination.reset_write_state(config, options)
+
+    options = _options("skip")
+    destination = DuckDBDestination()
+    try:
+        for batch in batches:
+            destination.load(batch, config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    conn = duckdb.connect(str(path), read_only=True)
+    try:
+        delivered = [row[0] for row in conn.execute("SELECT id FROM users ORDER BY id").fetchall()]
+    finally:
+        conn.close()
+    assert previewed == delivered == [1, 3, 5]
+    assert preview_ddl == options._executed_ddl

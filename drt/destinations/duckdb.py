@@ -631,7 +631,11 @@ class DuckDBDestination:
         database_exists = Path(database).exists()
         info: list[tuple[str, str]]
         if dry_run and self._managed_dry_run_created:
-            info = [(column, "") for column in self._managed_known_columns.values()]
+            # Keep the known types, so a later batch's values are checked here too.
+            info = [
+                (column, self._managed_known_types.get(normalized, ""))
+                for normalized, column in self._managed_known_columns.items()
+            ]
         elif dry_run and not database_exists:
             # A dry-run may omit DDL execution, not the destination's file
             # precondition. Opening a missing path normally creates it.
