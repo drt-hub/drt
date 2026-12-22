@@ -1146,6 +1146,96 @@ def test_capabilities_are_explicit() -> None:
     assert SQLServerDestination._rows_per_statement(3) == 666
 
 
+class _TransactionalTable:
+    """Just enough of a table to show what a rollback brings back."""
+
+    def __init__(self, bad_ids: set[int], *, on_insert: Exception) -> None:
+        self.committed: list[int] = [99]
+        self.working: list[int] = [99]
+        self.bad_ids = bad_ids
+        self.on_insert = on_insert
+
+    def execute(self, statement: str, params: Any = None) -> None:
+        if statement.startswith("TRUNCATE TABLE"):
+            self.working = []
+        elif statement.startswith("INSERT INTO [dbo].[users]"):
+            if params[0] in self.bad_ids:
+                raise self.on_insert
+            self.working.append(params[0])
+
+    def commit(self) -> None:
+        self.committed = list(self.working)
+
+    def rollback(self) -> None:
+        self.working = list(self.committed)
+
+
+def _transactional(mock_connect: MagicMock, table: _TransactionalTable) -> None:
+    conn, cur = _connection()
+    cur.execute.side_effect = table.execute
+    conn.commit.side_effect = table.commit
+    conn.rollback.side_effect = table.rollback
+    mock_connect.return_value = conn
+
+
+@pytest.mark.parametrize("bad_ids", [{0}, {1}, {2}, {0, 1, 2}])
+@patch.object(SQLServerDestination, "_connect")
+def test_replace_skip_never_keeps_old_rows(mock_connect: MagicMock, bad_ids: set[int]) -> None:
+    table = _TransactionalTable(bad_ids, on_insert=DataError(245, "conversion failed"))
+    _transactional(mock_connect, table)
+
+    result = SQLServerDestination().load(
+        [{"id": index} for index in range(3)],
+        _config(),
+        SyncOptions(mode="replace", on_error="skip"),
+    )
+
+    assert table.committed == [index for index in range(3) if index not in bad_ids]
+    assert (result.success, result.failed) == (3 - len(bad_ids), len(bad_ids))
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_replace_skip_without_errors_replaces_every_row(mock_connect: MagicMock) -> None:
+    table = _TransactionalTable(set(), on_insert=DataError(245, "unused"))
+    _transactional(mock_connect, table)
+    result = SQLServerDestination().load(
+        [{"id": 1}, {"id": 2}], _config(), SyncOptions(mode="replace", on_error="skip")
+    )
+    assert table.committed == [1, 2]
+    assert result.success == 2
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_replace_failure_that_is_not_about_a_row_keeps_the_old_rows(
+    mock_connect: MagicMock,
+) -> None:
+    table = _TransactionalTable({2}, on_insert=OperationalError(1205, "deadlock victim"))
+    _transactional(mock_connect, table)
+    rows = [{"id": 1}, {"id": 2}]
+
+    with pytest.raises(SQLServerBatchError):
+        SQLServerDestination().load(rows, _config(), SyncOptions(mode="replace", on_error="skip"))
+    assert table.committed == [99]
+
+    result = SQLServerDestination().load(
+        rows, _config(), SyncOptions(mode="replace", on_error="fail")
+    )
+    assert (result.success, result.failed) == (0, 2)
+    assert table.committed == [99]
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_replace_truncates_again_after_a_failed_first_batch(mock_connect: MagicMock) -> None:
+    table = _TransactionalTable({1}, on_insert=DataError(245, "conversion failed"))
+    _transactional(mock_connect, table)
+    destination = SQLServerDestination()
+    options = SyncOptions(mode="replace", on_error="fail")
+    assert destination.load([{"id": 1}], _config(), options).failed == 1
+    assert table.committed == [99]
+    assert destination.load([{"id": 2}], _config(), options).success == 1
+    assert table.committed == [2]
+
+
 @patch.object(SQLServerDestination, "_connect")
 def test_replace_truncate_runs_once_across_batches(mock_connect: MagicMock) -> None:
     conn, cur = _connection()

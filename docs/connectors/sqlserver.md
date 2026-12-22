@@ -107,7 +107,9 @@ its own transaction. The resulting failure/interruption contract is explicit:
 - Once a batch commits, those rows are durable. A later failed or interrupted
   run leaves the committed replacement prefix in the table; it does not restore
   earlier rows. With `on_error: skip`, rows that replay successfully in the
-  failed batch may also be committed, while failed rows are omitted.
+  failed batch may also be committed, while failed rows are omitted. The old
+  rows are gone even if every new row fails, and an interruption during this
+  row-by-row retry can leave the table empty or partly filled.
 - An interruption never triggers a finalize-time repair or a hidden `DELETE`.
   Resume deliberately with another replace run after inspecting the table.
 

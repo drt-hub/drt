@@ -1137,9 +1137,12 @@ class SQLServerDestination(BaseSqlDestination):
                 if truncated_this_call:
                     # SQL Server rolls the TRUNCATE back with the failed batch.
                     # Re-issue it before the row-by-row replay, otherwise the
-                    # replay would append to the old generation.
+                    # replay would append to the old generation. Commit it on its
+                    # own: each replayed row is a transaction, and a failing first
+                    # row would otherwise roll the TRUNCATE back again.
                     self._validate_replace_truncate(cur, config)
                     cur.execute(f"TRUNCATE TABLE {bracket_quote_ident(target)}")
+                    self._commit_or_raise_delivery_unknown(conn)
 
             self._write_replace_batch_skip(
                 conn,

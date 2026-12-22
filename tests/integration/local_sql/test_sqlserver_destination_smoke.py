@@ -864,3 +864,46 @@ def test_sqlserver_metadata_lookups_handle_schema_qualified_target(sqlserver: An
 
     assert result.success == 1
     assert _rows(sqlserver, f"SELECT [id], [value] FROM [{schema}].[users]") == [(11, 42)]
+
+
+@pytest.mark.parametrize("bad_index", [0, 1, 2])
+def test_sqlserver_replace_skip_never_mixes_old_and_new_rows(
+    sqlserver: Any, bad_index: int
+) -> None:
+    table = "dbo.drt_sqlserver_replace_skip"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NOT NULL, [name] NVARCHAR(3) NULL)",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99, N'old')")
+    rows = [{"id": index, "name": "ok"} for index in range(3)]
+    rows[bad_index]["name"] = "much too long"
+
+    result = SQLServerDestination().load(
+        rows, _config(sqlserver, table), SyncOptions(mode="replace", on_error="skip")
+    )
+
+    assert (result.success, result.failed) == (2, 1)
+    kept = [(index,) for index in range(3) if index != bad_index]
+    assert _rows(sqlserver, f"SELECT [id] FROM {bracket_quote_ident(table)} ORDER BY [id]") == kept
+
+
+def test_sqlserver_replace_fail_in_first_batch_keeps_the_old_rows(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_replace_fail"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NOT NULL, [name] NVARCHAR(3) NULL)",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99, N'old')")
+
+    result = SQLServerDestination().load(
+        [{"id": 1, "name": "ok"}, {"id": 2, "name": "much too long"}],
+        _config(sqlserver, table),
+        SyncOptions(mode="replace", on_error="fail"),
+    )
+
+    # The whole batch rolls back, the TRUNCATE included.
+    assert (result.success, result.failed) == (0, 2)
+    assert _rows(sqlserver, f"SELECT [id] FROM {bracket_quote_ident(table)}") == [(99,)]
