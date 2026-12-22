@@ -491,8 +491,8 @@ protocol.
 - Automatic `IDENTITY_INSERT`, writes to rowversion/computed columns, or
   inferred precision/scale that can silently lose data.
 - Cross-database or four-part targets, cross-server writes, or distributed
-  transactions. Swap remains limited to the plain-table metadata contract
-  above; it does not claim Azure SQL, Synapse, or Fabric behavior.
+  transactions. No claim about Azure SQL, Synapse, or Fabric behavior.
+- `replace_strategy: swap`.
 - SQL Server as a warehouse state/history/DLQ backend. Destination support and
   state-backend support are separate capabilities in this repository.
 - Destination-side arbitrary hooks in the first release.

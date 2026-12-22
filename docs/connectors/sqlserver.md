@@ -46,7 +46,12 @@ sync:
 
 `replace_strategy: swap` is rejected during sync configuration validation with a
 `not supported yet` error. The SQL Server destination does not stage or rename a
-shadow table.
+shadow table. `manage_table` and `on_schema_change` are also rejected with
+`mode: replace`.
+
+Each batch commits separately, so readers can see a partly loaded table while the
+sync runs. With `on_error: skip`, rows that fail are missing from the table until a
+later run succeeds, and the run reports them as failed.
 
 ### Managed destination tables
 

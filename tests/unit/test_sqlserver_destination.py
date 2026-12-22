@@ -1358,6 +1358,21 @@ def test_unsupported_modes_are_rejected_by_sync_config(
         )
 
 
+@pytest.mark.parametrize(
+    "managed", [{"manage_table": True}, {"on_schema_change": "append_new_columns"}]
+)
+def test_replace_rejects_managed_tables(managed: dict[str, Any]) -> None:
+    """Managed DDL would commit before the replace safety check can refuse."""
+    destination = {**_config().model_dump(by_alias=True, exclude_unset=True), **managed}
+    with pytest.raises(ValidationError, match="not supported with sync.mode: replace yet"):
+        SyncConfig(
+            name="sqlserver_sync",
+            model="select 1",
+            destination=destination,
+            sync=SyncOptions(mode="replace"),
+        )
+
+
 def test_table_helpers_and_key_only_sql() -> None:
     config = _config(table="users")
     destination = SQLServerDestination()

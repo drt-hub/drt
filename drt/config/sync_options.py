@@ -1490,6 +1490,14 @@ class SyncConfig(BaseModel):
                 "SQL Server replace_strategy: swap is not supported yet; use "
                 "replace_strategy: truncate."
             )
+        if self.sync.mode == "replace" and (
+            self.destination.manage_table or "on_schema_change" in self.destination.model_fields_set
+        ):
+            # Managed DDL commits before the replace safety check could refuse.
+            raise ValueError(
+                "SQL Server managed tables (manage_table or on_schema_change) are not "
+                "supported with sync.mode: replace yet; create or alter the table separately."
+            )
         if self.sync.mode == "mirror":
             raise ValueError(
                 "SQL Server sync.mode: mirror is not supported yet; use append-only "
