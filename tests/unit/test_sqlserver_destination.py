@@ -332,6 +332,14 @@ def test_sqlserver_managed_append_executes_nullable_alter(mock_connect: MagicMoc
     assert describe_calls == 2
 
 
+def test_sqlserver_declared_type_wins_over_metadata_that_differs_only_by_case() -> None:
+    # Same merge order as the engine: metadata first, then declarations.
+    merged = {**{"ID": "string", "Note": "string"}, **{"id": "integer"}}
+    destination = SQLServerDestination()
+    assert destination._managed_source_type("ID", merged) == "integer"
+    assert destination._managed_source_type("note", merged) == "string"
+
+
 @patch.object(SQLServerDestination, "_connect")
 def test_sqlserver_managed_ddl_stays_recorded_when_commit_outcome_is_unknown(
     mock_connect: MagicMock,

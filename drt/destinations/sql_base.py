@@ -585,7 +585,9 @@ class BaseSqlDestination:
     def _managed_source_type(self, column: str, source_types: dict[str, str]) -> str | None:
         """Resolve source metadata using the destination's identifier rules."""
         normalized = self._managed_normalize_identifier(column)
-        for source_name, source_type in source_types.items():
+        # The engine puts declared types after source metadata, so on a name that
+        # differs only by case the last match is the declaration, which wins.
+        for source_name, source_type in reversed(list(source_types.items())):
             if self._managed_normalize_identifier(source_name) == normalized:
                 return source_type
         return None

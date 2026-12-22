@@ -82,7 +82,7 @@ Server's variable-length-key warning.
 
 `append_new_columns` always adds nullable columns. PostgreSQL, MySQL, ClickHouse, and SQL Server `ignore`
 removes unshared columns from every batch in the run, emits a warning, and does not type-check
-those ignored columns. A non-null destination column with no default must still be
+those ignored columns; SQL Server still type-checks the shared ones. A non-null destination column with no default must still be
 present in the source under every policy.
 
 ClickHouse is conservative about values when it must infer a DDL type without a declaration or
