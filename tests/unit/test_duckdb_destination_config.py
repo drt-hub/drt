@@ -77,3 +77,16 @@ def test_fill_empty_is_rejected_for_duckdb() -> None:
                 "sync": {"write_policy": "fill_empty"},
             }
         )
+
+
+@pytest.mark.parametrize("policy", ["fail", "ignore", "append_new_columns"])
+def test_managed_table_policy_is_accepted(policy: str) -> None:
+    config = DuckDBDestinationConfig(
+        type="duckdb",
+        database="warehouse.duckdb",
+        table="analytics.users",
+        manage_table=True,
+        on_schema_change=policy,  # type: ignore[arg-type]
+    )
+    assert config.manage_table is True
+    assert config.on_schema_change == policy

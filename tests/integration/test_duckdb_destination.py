@@ -2813,3 +2813,171 @@ def test_load_rejects_missing_database_without_creating_it(tmp_path: Path) -> No
         destination.load([{"id": 1}], config, _options())
 
     assert not path.exists()
+
+
+def test_managed_duckdb_dry_run_previews_quoted_create_without_creating_file(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "not-created.duckdb"
+    config = DuckDBDestinationConfig(
+        type="duckdb",
+        database=str(path),
+        table='analytics.weird"name',
+        mode="merge",
+        upsert_key=["ID"],
+        manage_table=True,
+        on_schema_change="append_new_columns",
+    )
+    options = _options()
+    options._planning = True
+    destination = DuckDBDestination()
+
+    preparation = destination.prepare_table(
+        [{"id": 1, "value": "東京"}, {"id": 2, "value": "x"}],
+        config,
+        options,
+        dry_run=True,
+    )
+
+    assert not path.exists()
+    assert preparation.ddl == [
+        'CREATE TABLE IF NOT EXISTS "analytics"."weird""name" '
+        '("id" BIGINT NOT NULL, "value" VARCHAR, PRIMARY KEY ("id"))'
+    ]
+
+
+def test_managed_duckdb_infers_all_rows_and_creates_unique_merge_key(tmp_path: Path) -> None:
+    path = tmp_path / "managed.duckdb"
+    _seed(path, "CREATE SCHEMA analytics")
+    config = DuckDBDestinationConfig(
+        type="duckdb",
+        database=str(path),
+        table="analytics.users",
+        mode="merge",
+        upsert_key=["id"],
+        manage_table=True,
+        on_schema_change="append_new_columns",
+    )
+    options = _options()
+    destination = DuckDBDestination()
+    records = [
+        {"id": 1, "amount": Decimal("1.20")},
+        {"id": 2, "amount": Decimal("12.345")},
+    ]
+    try:
+        preparation = destination.prepare_table(records, config, options, dry_run=False)
+        result = destination.load(records, config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert preparation.ddl == [
+        'CREATE TABLE IF NOT EXISTS "analytics"."users" '
+        '("id" BIGINT NOT NULL, "amount" DECIMAL(5, 3), PRIMARY KEY ("id"))'
+    ]
+    assert result.success == 2
+    assert _rows(path, 'SELECT id, amount FROM "analytics"."users" ORDER BY id') == [
+        (1, Decimal("1.200")),
+        (2, Decimal("12.345")),
+    ]
+
+
+def test_managed_duckdb_all_null_column_fails_before_ddl(tmp_path: Path) -> None:
+    path = tmp_path / "all-null.duckdb"
+    _seed(path, "CREATE SCHEMA analytics")
+    config = DuckDBDestinationConfig(
+        type="duckdb",
+        database=str(path),
+        table="analytics.users",
+        manage_table=True,
+        on_schema_change="append_new_columns",
+    )
+    with pytest.raises(ValueError, match="NULL in every row.*infer its type"):
+        DuckDBDestination().prepare_table(
+            [{"id": 1, "unknown": None}, {"id": 2, "unknown": None}],
+            config,
+            _options(),
+            dry_run=False,
+        )
+    assert _rows(
+        path,
+        "SELECT count(*) FROM information_schema.tables "
+        "WHERE table_schema = 'analytics' AND table_name = 'users'",
+    ) == [(0,)]
+
+
+@pytest.mark.parametrize("policy", ["fail", "ignore", "append_new_columns"])
+def test_managed_duckdb_schema_change_policies_use_real_file(tmp_path: Path, policy: str) -> None:
+    path = tmp_path / f"schema-{policy}.duckdb"
+    _seed(path, "CREATE TABLE users (id BIGINT PRIMARY KEY, name VARCHAR)")
+    config = DuckDBDestinationConfig(
+        type="duckdb",
+        database=str(path),
+        table="users",
+        mode="merge",
+        upsert_key=["id"],
+        manage_table=True,
+        on_schema_change=policy,  # type: ignore[arg-type]
+    )
+    destination = DuckDBDestination()
+    options = _options()
+    try:
+        if policy == "fail":
+            with pytest.raises(ValueError, match="new column.*score"):
+                destination.prepare_table(
+                    [{"id": 1, "name": "a", "score": 10}],
+                    config,
+                    options,
+                    dry_run=False,
+                )
+            return
+
+        preparation = destination.prepare_table(
+            [{"id": 1, "name": "a", "score": 10}],
+            config,
+            options,
+            dry_run=False,
+        )
+        result = destination.load([{"id": 1, "name": "a", "score": 10}], config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    if policy == "ignore":
+        assert preparation.ddl == []
+        assert preparation.warnings and "Ignoring new source column" in preparation.warnings[0]
+        assert _rows(path, "SELECT id, name FROM users") == [(1, "a")]
+        assert _rows(
+            path,
+            "SELECT count(*) FROM information_schema.columns "
+            "WHERE table_name = 'users' AND column_name = 'score'",
+        ) == [(0,)]
+    else:
+        assert preparation.ddl == ['ALTER TABLE "users" ADD COLUMN "score" BIGINT']
+        assert result.success == 1
+        assert _rows(path, "SELECT id, name, score FROM users") == [(1, "a", 10)]
+
+
+def test_managed_duckdb_load_failure_does_not_report_created_table_as_success(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "load-failure.duckdb"
+    duckdb.connect(str(path)).close()
+    config = DuckDBDestinationConfig(
+        type="duckdb",
+        database=str(path),
+        table="users",
+        mode="merge",
+        upsert_key=["id"],
+        manage_table=True,
+        on_schema_change="fail",
+    )
+    destination = DuckDBDestination()
+    options = _options()
+    try:
+        destination.prepare_table([{"id": 1, "name": 100}], config, options, dry_run=False)
+        result = destination.load([{"id": 2, "name": "not-an-integer"}], config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert result.success == 0
+    assert result.failed == 1
+    assert _rows(path, "SELECT count(*) FROM users") == [(0,)]

@@ -1,13 +1,13 @@
 # Managed destination tables
 
-PostgreSQL, MySQL, and ClickHouse destinations can opt into a pre-load schema check and narrowly managed DDL
+PostgreSQL, MySQL, ClickHouse, and local DuckDB destinations can opt into a pre-load schema check and narrowly managed DDL
 ([#760](https://github.com/drt-hub/drt/issues/760),
 [ADR 0016](../adr/0016-managed-destination-tables.md)). This first release can create a missing
 table or append nullable columns. It never drops, renames, or changes the type of a column.
 
 ```yaml
 destination:
-  type: postgres                 # postgres, mysql, or clickhouse
+  type: postgres                 # postgres, mysql, clickhouse, or duckdb
   table: public.users_enriched
   upsert_key: [id]
   manage_table: true             # strict boolean; default false
@@ -18,14 +18,14 @@ The first check runs after drt has a destination-facing batch and has applied fi
 masking, computed fields, and metadata columns, but before that batch is written. drt remembers
 the observed column set for the run. If a later batch introduces a key, drt re-introspects and
 applies the same `fail`, `ignore`, or `append_new_columns` policy before writing that batch for
-PostgreSQL, MySQL, and ClickHouse.
+PostgreSQL, MySQL, ClickHouse, and DuckDB.
 Existing configs that declare neither key keep the previous path byte-for-byte: no new schema
 probe or DDL. Set `on_schema_change` explicitly when you want drift checking on a pre-provisioned
 table without granting CREATE permission.
 
 ## Behaviour
 
-| Destination state | `fail` | `ignore` (PostgreSQL/MySQL) | `append_new_columns` |
+| Destination state | `fail` | `ignore` (PostgreSQL/MySQL/ClickHouse/DuckDB) | `append_new_columns` |
 |---|---|---|---|
 | Table missing, `manage_table: true` | Create it | Create it | Create it |
 | Table missing, `manage_table: false` | Error naming the table | Same | Same |
@@ -63,7 +63,7 @@ character length, decimal precision/scale, or timestamp timezone semantics. Pre-
 types carefully: the database remains responsible for rejecting overflow, rounding, truncation, or
 timezone-loss cases that pass the family check.
 
-`append_new_columns` always adds nullable columns. PostgreSQL, MySQL, and ClickHouse `ignore`
+`append_new_columns` always adds nullable columns. PostgreSQL, MySQL, ClickHouse, and DuckDB `ignore`
 removes unshared columns from every batch in the run, emits a warning, and does not type-check
 those ignored columns. A non-null destination column with no default must still be
 present in the source under every policy.
@@ -93,6 +93,23 @@ partial updates. Every source record must therefore include every destination co
 nullable or defaulted columns; otherwise an omitted value can replace a destination-only value
 with its default during a merge. Sparse records fail before INSERT. Use a complete model output or
 migrate to a write path with explicit partial-update semantics.
+
+### DuckDB-specific inference and transaction boundary
+
+DuckDB managed DDL uses the actual values from every row in the first destination batch, not just
+the first row. `bool`, bounded integers, `DOUBLE`, exact `DECIMAL(precision, scale)`, temporal
+values, UUID, `BLOB`, `VARCHAR`, and JSON values map through the DuckDB type-fidelity contract in
+`drt/destinations/duckdb_types.py`. Mixed scalar families, unsupported values, integer overflow,
+lossy decimal shapes, and all-NULL columns fail with an actionable error; drt never silently
+widen or round a managed value. DuckDB identifiers are quoted component-by-component and
+resolved case-insensitively, including schema-qualified tables. A created merge table gets a
+primary key over `upsert_key`; an existing merge table must already have an exactly matching
+PRIMARY KEY or UNIQUE constraint.
+
+For DuckDB, all CREATE/ALTER statements for one preparation are one committed DDL transaction.
+The row load is a separate transaction, so a load failure can leave the fully prepared schema in
+place, but the run remains failed and cannot be reported as a successful delivery. A DDL failure
+rolls back the complete DDL transaction and the table is not reported as created.
 
 ## Dry runs and plans
 
@@ -138,4 +155,6 @@ redaction.
   not performed.
 - DDL is not atomic with the load. drt executes compatible ClickHouse DDL before writing rows; a
   later load failure leaves the created table or appended nullable columns in place. ClickHouse
-  `CREATE TABLE shadow AS live` preserves the managed engine during replace swaps.
+  `CREATE TABLE shadow AS live` preserves the managed engine during replace swaps. DuckDB's DDL
+  transaction is atomic across its own CREATE/ALTER statements, but deliberately separate from
+  the load transaction for the same committed-schema/failed-load boundary.

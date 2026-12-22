@@ -48,7 +48,7 @@ destinations:
       - tests/integration/test_duckdb_destination.py
       - tests/integration/test_duckdb_e2e.py
     notes:
-      - Destination tables are pre-created; destination-managed DDL is not implemented.
+      - Managed CREATE/ALTER is covered against real local DuckDB files; replace, mirror, fill_empty, match_policy, and MotherDuck remain rejected.
   sqlserver:
     evidence_tier: real local container
     tests:

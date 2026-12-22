@@ -37,6 +37,97 @@ _PASS_THROUGH_SCALAR_IDS = frozenset(
 )
 
 
+def _integer_digits(value: Decimal) -> int:
+    if value.is_zero():
+        return 1
+    return max(value.adjusted() + 1, 0)
+
+
+def _decimal_shape(values: list[Decimal], column: str) -> tuple[int, int]:
+    """Return the exact DECIMAL shape needed for all values in a batch."""
+    if any(not value.is_finite() for value in values):
+        raise ValueError(
+            f"DuckDB managed column {column!r} contains a non-finite DECIMAL value; "
+            "cast it to a supported finite type before loading."
+        )
+    scale = max(max(-int(value.as_tuple().exponent), 0) for value in values)
+    precision = max(_integer_digits(value) + scale for value in values)
+    if precision > 38:
+        raise ValueError(
+            f"DuckDB managed column {column!r} needs DECIMAL({precision}, {scale}), "
+            "but DuckDB DECIMAL precision is limited to 38; cast it explicitly to a "
+            "supported type rather than allowing rounding."
+        )
+    return max(precision, 1), scale
+
+
+def infer_managed_duckdb_type(values: list[Any], column: str) -> str:
+    """Infer an exact DuckDB type from every value in one destination batch.
+
+    This is deliberately conservative.  Managed DDL is a durable schema choice,
+    so mixed scalar families and values outside the driver's exact integer/
+    decimal limits fail instead of being coerced to a wider or lossy type.
+    """
+    present = [value for value in values if value is not None]
+    if not present:
+        raise ValueError(
+            f"DuckDB managed column {column!r} is NULL in every row of the first batch; "
+            "declare a non-NULL value or cast the model output so drt can infer its type."
+        )
+
+    kinds = {"bool" if isinstance(value, bool) else type(value).__name__ for value in present}
+    if kinds == {"bool"}:
+        return "BOOLEAN"
+    if kinds <= {"int"}:
+        minimum = min(present)
+        maximum = max(present)
+        if minimum < -(2**127) or maximum > 2**127 - 1:
+            if any(abs(value).bit_length() > 128 for value in present):
+                raise ValueError(
+                    f"DuckDB managed column {column!r} contains an integer outside the "
+                    "Python adapter's exact 128-bit binding range; cast it explicitly."
+                )
+            return "BIGNUM"
+        if minimum >= -(2**63) and maximum <= 2**63 - 1:
+            return "BIGINT"
+        return "HUGEINT"
+    if kinds <= {"float"}:
+        return "DOUBLE"
+    if kinds <= {"int", "Decimal"}:
+        decimals = [Decimal(value) for value in present]
+        precision, scale = _decimal_shape(decimals, column)
+        return f"DECIMAL({precision}, {scale})"
+    if kinds == {"str"}:
+        return "VARCHAR"
+    if kinds == {"bytes"}:
+        return "BLOB"
+    if kinds == {"UUID"}:
+        return "UUID"
+    if kinds == {"date"}:
+        return "DATE"
+    if kinds == {"datetime"}:
+        aware = {value.utcoffset() is not None for value in present}
+        if len(aware) != 1:
+            raise ValueError(
+                f"DuckDB managed column {column!r} mixes timezone-aware and naive datetimes; "
+                "cast the model output to one timestamp kind."
+            )
+        return "TIMESTAMPTZ" if True in aware else "TIMESTAMP"
+    if kinds == {"time"}:
+        if any(value.utcoffset() is not None for value in present):
+            raise ValueError(
+                f"DuckDB managed column {column!r} contains timezone-aware TIME values; "
+                "DuckDB managed inference supports timezone-naive TIME only."
+            )
+        return "TIME"
+    if kinds <= {"dict", "list"}:
+        return "JSON"
+    raise ValueError(
+        f"DuckDB managed column {column!r} has mixed or unsupported Python value types "
+        f"{sorted(kinds)!r}; cast the model output to one exact DuckDB-supported type."
+    )
+
+
 def is_nested_container_type(column_type: str) -> bool:
     """Return whether a DuckDB catalog type is a nested container."""
     type_id = getattr(column_type, "id", None)
