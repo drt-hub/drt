@@ -85,7 +85,7 @@ def test_commit_metadata_uses_table_name_or_location_hash(tmp_path: Path) -> Non
     destination = DeltaLakeDestination()
 
     destination.load([{"id": 2, "name": "two", "score": 20}], _config(location), _options())
-    hashed_entry = deltalake.DeltaTable(location).history(limit=1)[0]
+    hashed_entry = list(deltalake.DeltaTable(location).history(limit=1))[0]
     assert hashed_entry["drt.destination"] == delta_location_label(location)
     assert location not in hashed_entry["drt.destination"]
 
@@ -94,7 +94,7 @@ def test_commit_metadata_uses_table_name_or_location_hash(tmp_path: Path) -> Non
         _config(location, table="users"),
         _options(),
     )
-    named_entry = deltalake.DeltaTable(location).history(limit=1)[0]
+    named_entry = list(deltalake.DeltaTable(location).history(limit=1))[0]
     assert named_entry["drt.destination"] == "users"
     assert location not in named_entry["drt.destination"]
 
@@ -231,7 +231,7 @@ def test_merge_rejects_heterogeneous_rows_before_writing(tmp_path: Path) -> None
 
 def test_schema_type_mismatch_is_rejected_without_a_delta_commit(tmp_path: Path) -> None:
     location = _table(tmp_path)
-    before_history = deltalake.DeltaTable(location).history()
+    before_history = list(deltalake.DeltaTable(location).history())
     with pytest.raises(TypeError, match="type mismatch"):
         DeltaLakeDestination().load(
             [{"id": "not-an-int", "name": "bad", "score": 1}],
@@ -239,7 +239,7 @@ def test_schema_type_mismatch_is_rejected_without_a_delta_commit(tmp_path: Path)
             _options(),
         )
     assert _rows(location) == [{"id": 1, "name": "one", "score": 10}]
-    assert deltalake.DeltaTable(location).history() == before_history
+    assert list(deltalake.DeltaTable(location).history()) == before_history
 
 
 def test_nested_timestamp_validation_rejects_mixed_timezones_before_delta_write(
@@ -254,7 +254,7 @@ def test_nested_timestamp_validation_rejects_mixed_timezones_before_delta_write(
             }
         ],
     )
-    before_history = deltalake.DeltaTable(location).history()
+    before_history = list(deltalake.DeltaTable(location).history())
 
     with pytest.raises(TypeError, match="inconsistent timestamp timezone information") as error:
         DeltaLakeDestination().load(
@@ -274,7 +274,7 @@ def test_nested_timestamp_validation_rejects_mixed_timezones_before_delta_write(
     assert str(error.value) == (
         "Arrow column 'payload' contains inconsistent timestamp timezone information."
     )
-    assert deltalake.DeltaTable(location).history() == before_history
+    assert list(deltalake.DeltaTable(location).history()) == before_history
 
 
 def test_schema_mode_merge_adds_a_nullable_column(tmp_path: Path) -> None:
@@ -293,10 +293,10 @@ def test_schema_mode_merge_adds_a_nullable_column(tmp_path: Path) -> None:
 
 def test_empty_batch_does_not_import_or_commit_again(tmp_path: Path) -> None:
     location = _table(tmp_path)
-    before = deltalake.DeltaTable(location).history()
+    before = list(deltalake.DeltaTable(location).history())
     result = DeltaLakeDestination().load([], _config(location), _options())
     assert result == SyncResult()
-    assert deltalake.DeltaTable(location).history() == before
+    assert list(deltalake.DeltaTable(location).history()) == before
 
 
 def test_alignment_reads_delta_schema_without_reading_data_files(tmp_path: Path) -> None:
