@@ -621,9 +621,10 @@ class ClaudeCodeAdapter(AiClient):
     def classify_error(self, error: BaseException, *, request_sent: bool) -> AiErrorKind:
         if isinstance(error, AiProviderError):
             status = error.status_code
-            if status == 429 or status == 408:
+            if status == 429:
                 return "retryable"
-            if isinstance(status, int) and status >= 500:
+            # A 408 does not prove that the request did no work, like a 5xx.
+            if status == 408 or (isinstance(status, int) and status >= 500):
                 return "delivery_unknown" if error.request_sent or request_sent else "retryable"
             if isinstance(status, int) and 400 <= status < 500:
                 return "fatal"
@@ -992,15 +993,15 @@ class ClaudeCodeAdapter(AiClient):
         if payload.get("is_error") is True:
             status = payload.get("api_error_status")
             subtype = payload.get("subtype")
-            if isinstance(status, int) and 400 <= status < 500 and status != 429:
+            if isinstance(status, int) and 400 <= status < 500 and status not in (408, 429):
                 raise AiProviderError(
                     "Claude Code reported a fatal provider error.",
                     request_sent=True,
                     status_code=status,
                 )
-            if status == 429:  # rejected before any work; other 4xx raised above
+            if status == 429:  # rejected before any work
                 return served(AiOutcome("retryable", usage=usage, error_category="provider_error"))
-            if isinstance(status, int) and status >= 500:
+            if status == 408 or (isinstance(status, int) and status >= 500):
                 return served(
                     AiOutcome("delivery_unknown", usage=usage, error_category="provider_error")
                 )

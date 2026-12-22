@@ -193,6 +193,17 @@ elif mode == "provider_error_5xx":
             }
         )
     )
+elif mode == "provider_error_408":
+    print(
+        json.dumps(
+            {
+                "is_error": True,
+                "subtype": "success",
+                "stop_reason": "api_error",
+                "api_error_status": 408,
+            }
+        )
+    )
 elif mode == "fatal_provider_error":
     print(
         json.dumps(
@@ -1776,7 +1787,7 @@ def test_claude_code_request_validation_and_classification_branches(
         adapter.classify_error(
             AiProviderError("timeout", request_sent=True, status_code=408), request_sent=True
         )
-        == "retryable"
+        == "delivery_unknown"
     )
     assert (
         adapter.classify_error(
