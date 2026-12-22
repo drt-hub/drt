@@ -27,10 +27,9 @@ with duckdb.connect(str(data_dir / "source.duckdb")) as connection:
     )
 
 with duckdb.connect(str(data_dir / "narrative.duckdb")) as connection:
-    connection.execute("DROP TABLE IF EXISTS weekly_narratives")
     connection.execute(
         """
-        CREATE TABLE weekly_narratives (
+        CREATE TABLE IF NOT EXISTS weekly_narratives (
             report_week DATE PRIMARY KEY,
             total_events BIGINT,
             successful_events BIGINT,

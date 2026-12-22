@@ -51,3 +51,20 @@ def test_ai_table_narrative_rollup_does_not_cross_a_calendar_week_gap(
         None,
         None,
     )
+
+
+def test_reseeding_keeps_generated_narratives(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    duckdb = pytest.importorskip("duckdb")
+    monkeypatch.chdir(tmp_path)
+    runpy.run_path(str(EXAMPLE / "seed.py"), run_name="__main__")
+    with duckdb.connect("data/narrative.duckdb") as connection:
+        connection.execute(
+            "INSERT INTO weekly_narratives (report_week, ai) VALUES ('2026-12-21', '{}')"
+        )
+
+    runpy.run_path(str(EXAMPLE / "seed.py"), run_name="__main__")
+
+    with duckdb.connect("data/narrative.duckdb", read_only=True) as connection:
+        assert connection.execute("SELECT count(*) FROM weekly_narratives").fetchone() == (1,)

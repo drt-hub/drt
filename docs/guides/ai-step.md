@@ -450,6 +450,9 @@ FROM weekly_table_rollup
 WHERE report_week = (SELECT max(report_week) FROM weekly_table_rollup)
 ```
 
+Every selected column is sent to the provider, including during `--dry-run`,
+which calls its token-counting endpoint. Select only figures you may share.
+
 The sync can then use a keyed merge so the same period is updated on a rerun:
 
 ```yaml

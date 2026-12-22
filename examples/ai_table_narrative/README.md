@@ -26,7 +26,15 @@ python seed.py
 env HOME="$PWD/.demo-home" drt validate
 ```
 
-The safe preview is:
+`seed.py` resets the demo events each time but keeps narratives that were
+already generated.
+
+**What leaves your machine:** both the preview and the real run send every
+column of the rollup row to the provider. The `SELECT` list in
+`weekly_table_rollup.sql` is the allowlist, so keep it to figures you may share,
+and check the provider's data-retention terms before using real metrics.
+
+Preview without generating text or writing to the destination:
 
 ```bash
 env HOME="$PWD/.demo-home" drt run --dry-run --verbose
