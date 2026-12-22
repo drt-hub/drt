@@ -70,6 +70,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Interrupted staged syncs are replayed instead of partly uploaded** ([#1482](https://github.com/drt-hub/drt/pull/1482)): when a graceful shutdown stops a sync to a staged destination (`staged_upload`, `salesforce_bulk`) between batches, drt no longer uploads the rows buffered so far. The watermark stays where it was before the run, and the next run sends those rows. Up to v1.4.2, the buffered part was uploaded and the watermark advanced to it.
 - **Display-only diff field selection** ([#471](https://github.com/drt-hub/drt/issues/471)): `drt run --dry-run --diff --diff-fields id,score,updated_at` and the MCP `drt_run_sync(diff_fields=...)` preview only the listed columns (with key columns always included) in text and JSON. Comparison still uses all columns, unknown names fail with a content-free available-column error, and the selection is never persisted.
 - **Proposed [ADR 0031](docs/adr/0031-delta-iceberg-athena-writers.md) for Delta Lake / Iceberg destinations and Athena** ([#1403](https://github.com/drt-hub/drt/issues/1403)): documents direct `deltalake` and PyIceberg writer feasibility, local filesystem and SQLite-catalog evidence tiers, commit ambiguity and ADR 0023 retry safety, mode and plan/diff boundaries, and an optional Iceberg-only Athena path with explicit per-query cost and AWS-account requirements. No runtime connector or configuration is added by this ADR.
 - **Static AI context blocks** (ADR 0028, fourth amendment PR 3): `sync.ai.context`
@@ -139,8 +140,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Local DuckDB destination** ([ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md)): `type: duckdb` writes to pre-created local DuckDB tables with parameterized transactional `insert` or keyed `merge` batches. MotherDuck URIs, managed tables, advanced modes and destination planning remain later slices.
 
 ### Fixed
-
-- **Interrupted staged syncs no longer lose rows** ([#1482](https://github.com/drt-hub/drt/pull/1482)): when a graceful shutdown stopped an incremental sync to a staged destination (`staged_upload`, `salesforce_bulk`) between batches, the watermark advanced past rows that were only buffered and never uploaded, so the next run skipped them. The watermark now stays where it was before the run, and the next run sends those rows. This also affected released versions, with or without `sync.ai`.
 
 - **Databricks metadata probes retry transient service errors** ([#1479](https://github.com/drt-hub/drt/issues/1479)): read-only `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW TBLPROPERTIES`, `DESCRIBE HISTORY`, and `information_schema` probes now use a small bounded retry with deadlock-message classification. Databricks 401/403 responses remain non-retryable, and DDL/DML statements are never replayed.
 
