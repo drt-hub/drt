@@ -529,6 +529,14 @@ class ClaudeCodeAdapter(AiClient):
         default_factory=dict, init=False, repr=False
     )
 
+    def __post_init__(self) -> None:
+        if os.name != "posix":
+            # Cancelling needs process groups to stop what the CLI started.
+            raise ValueError(
+                "sync.ai provider 'claude_code' supports macOS and Linux only; on Windows "
+                "drt cannot stop every process the CLI starts. Run drt in WSL instead."
+            )
+
     def cancel(self) -> None:
         """Cancel this adapter's active and queued calls.
 

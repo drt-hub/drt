@@ -276,7 +276,8 @@ The adapter follows Anthropic's [structured outputs](https://platform.claude.com
 
 ## `claude_code` provider (experimental)
 
-The `claude_code` provider is an explicit, experimental opt-in. It runs the
+The `claude_code` provider is an explicit, experimental opt-in for macOS and
+Linux (on Windows, run drt in WSL). It runs the
 unmodified `claude` executable installed and signed in by the operator, once
 per row, from a fresh empty temporary working directory. It deliberately does
 not set `CLAUDE_CONFIG_DIR`: a new config directory has no subscription login,

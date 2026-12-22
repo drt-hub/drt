@@ -1868,3 +1868,14 @@ def test_claude_code_rejects_non_object_output_and_bad_request_schema(
     assert invalid_schema.kind == "invalid_output"
     assert invalid_schema.error_category == "invalid_output"
     assert invalid_schema.usage is not None
+
+
+def test_provider_refuses_windows_before_starting_anything(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Without process groups, a cancelled run could leave a paid request running."""
+    from types import SimpleNamespace
+
+    from drt.ai.providers import claude_code
+
+    monkeypatch.setattr(claude_code, "os", SimpleNamespace(name="nt"))
+    with pytest.raises(ValueError, match="macOS and Linux only"):
+        ClaudeCodeAdapter()
