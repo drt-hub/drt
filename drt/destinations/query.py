@@ -18,6 +18,24 @@ from drt.connectors.registry import get_destination
 from drt.destinations.base import QueryableDestination
 from drt.destinations.sql_utils import double_quote_ident, double_quote_ident_part
 
+# ``QueryableDestination`` covers validation queries, not the keyed read-back
+# used by ``drt run --dry-run --diff`` and ``drt plan``. Keep this allowlist
+# beside the actual ``fetch_rows_by_keys`` dispatch so documentation cannot
+# mistake ClickHouse's full-scan fallback for keyed read-back.
+_KEYED_READBACK_CONFIG_TYPES = (
+    PostgresDestinationConfig,
+    MySQLDestinationConfig,
+    SnowflakeDestinationConfig,
+    DatabricksDestinationConfig,
+    DuckDBDestinationConfig,
+    SQLServerDestinationConfig,
+)
+
+
+def supports_keyed_readback(config: DestinationConfig) -> bool:
+    """Return whether the dry-run diff path can fetch rows by key."""
+    return isinstance(config, _KEYED_READBACK_CONFIG_TYPES)
+
 
 def _queryable_destination(config: DestinationConfig) -> QueryableDestination | None:
     """Return the destination instance for ``config`` if it implements

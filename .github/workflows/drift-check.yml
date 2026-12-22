@@ -53,6 +53,19 @@ on:
       - 'drt/config/models.py'
       - 'scripts/gen_plan_coverage.py'
       - 'docs/guides/plan-coverage.md'
+      - 'scripts/gen_capability_matrix.py'
+      - 'scripts/capability_matrix_evidence.yml'
+      - 'docs/guides/destination-capability-matrix.md'
+      # The matrix derives from connector implementations, source capability
+      # Protocols, hook configuration, and warehouse-state backends.
+      - 'drt/destinations/**'
+      - 'drt/sources/**'
+      - 'drt/state/factory.py'
+      - 'drt/state/warehouse*.py'
+      - 'drt/config/hooks.py'
+      - 'drt/config/destinations_sql.py'
+      - 'tests/integration/**'
+      - 'tests/unit/**'
       - 'scripts/drift_baseline.txt'
   schedule:
     # Monday 01:00 UTC — offset from contributors-audit (00:30) and the
