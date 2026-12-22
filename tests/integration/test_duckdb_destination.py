@@ -85,12 +85,16 @@ def _rows(path: Path, query: str):
 def _duckdb_type_names() -> list[str]:
     conn = duckdb.connect()
     try:
-        return [
-            str(type_name)
-            for (type_name,) in conn.execute(
-                "SELECT DISTINCT type_name FROM duckdb_types() ORDER BY type_name"
-            ).fetchall()
-        ]
+        # The catalog can list one type in two spellings, and not in every process.
+        # xdist workers must collect identical ids, so fold the case.
+        return sorted(
+            {
+                str(type_name).lower()
+                for (type_name,) in conn.execute(
+                    "SELECT DISTINCT type_name FROM duckdb_types()"
+                ).fetchall()
+            }
+        )
     finally:
         conn.close()
 
@@ -2841,3 +2845,38 @@ def test_load_rejects_missing_database_without_creating_it(tmp_path: Path) -> No
         destination.load([{"id": 1}], config, _options())
 
     assert not path.exists()
+
+
+@pytest.mark.parametrize(
+    ("type_name", "value"),
+    [
+        ("DOUBLE", 2**127),
+        ("DOUBLE", 2**128),
+        ("DOUBLE", 2**129),
+        ("DOUBLE", -(2**127)),
+        ("BIGNUM", 2**128 - 1),
+        ("BIGNUM", 10**100),
+        ("BIGNUM", -(2**127)),
+        ("BIGNUM", -(2**127) - 1),
+    ],
+)
+def test_value_fits_agrees_with_the_real_binder_for_wide_integers(
+    type_name: str, value: int
+) -> None:
+    conn = duckdb.connect()
+    try:
+        try:
+            conn.execute(f"CREATE TABLE t (x {type_name})")
+        except duckdb.Error:
+            pytest.skip(f"{type_name} is not available in this DuckDB version")
+        declared = conn.execute("SELECT x FROM t").description[0][1]
+        try:
+            conn.execute("INSERT INTO t VALUES (?)", [value])
+            bound = True
+        except duckdb.InvalidInputException:
+            bound = False
+        assert (value_fits(declared, value) is None) is bound
+        if bound:
+            assert int(conn.execute("SELECT x FROM t").fetchone()[0]) == value
+    finally:
+        conn.close()

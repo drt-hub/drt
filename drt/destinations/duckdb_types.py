@@ -58,6 +58,9 @@ _NESTED_LEAF_IDS = frozenset(
     }
 )
 
+# The client refuses wider Python ints for every target type, BIGNUM and DOUBLE included.
+_BINDER_INT_MIN = -(2**127)
+_BINDER_INT_MAX = 2**128 - 1
 _INTEGER_BOUNDS = {
     "tinyint": (-(2**7), 2**7 - 1),
     "smallint": (-(2**15), 2**15 - 1),
@@ -369,6 +372,8 @@ def value_fits(declared_type: Any, value: Any) -> str | None:
     if _is_json_type(declared_type):
         return _json_value_fits(value)
 
+    if type(value) is int and not _BINDER_INT_MIN <= value <= _BINDER_INT_MAX:
+        return "integer is outside the 128-bit range DuckDB's Python client can bind"
     if type_id in _INTEGER_BOUNDS:
         if type(value) is not int:
             return f"{str(declared_type).upper()} accepts only Python int values"
