@@ -272,6 +272,8 @@ def get_ai_client(config: AiConfig) -> AiClient:
     if config.provider == "anthropic":
         from drt.ai.providers.anthropic import AnthropicAdapter
 
+        if config.auth is None:
+            raise ValueError("sync.ai.auth is required for provider 'anthropic'.")
         max_requests = (
             config.batch.max_requests if config.mode == "batch" and config.batch else 1000
         )
