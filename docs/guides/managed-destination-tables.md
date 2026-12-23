@@ -1,13 +1,13 @@
 # Managed destination tables
 
-PostgreSQL, MySQL, ClickHouse, and local DuckDB destinations can opt into a pre-load schema check and narrowly managed DDL
+PostgreSQL, MySQL, ClickHouse, SQL Server, and local DuckDB destinations can opt into a pre-load schema check and narrowly managed DDL
 ([#760](https://github.com/drt-hub/drt/issues/760),
 [ADR 0016](../adr/0016-managed-destination-tables.md)). This first release can create a missing
 table or append nullable columns. It never drops, renames, or changes the type of a column.
 
 ```yaml
 destination:
-  type: postgres                 # postgres, mysql, clickhouse, or duckdb
+  type: postgres                 # postgres, mysql, clickhouse, sqlserver, or duckdb
   table: public.users_enriched
   upsert_key: [id]
   manage_table: true             # strict boolean; default false
@@ -18,14 +18,14 @@ The first check runs after drt has a destination-facing batch and has applied fi
 masking, computed fields, and metadata columns, but before that batch is written. drt remembers
 the observed column set for the run. If a later batch introduces a key, drt re-introspects and
 applies the same `fail`, `ignore`, or `append_new_columns` policy before writing that batch for
-PostgreSQL, MySQL, ClickHouse, and DuckDB.
+PostgreSQL, MySQL, ClickHouse, SQL Server, and DuckDB.
 Existing configs that declare neither key keep the previous path byte-for-byte: no new schema
 probe or DDL. Set `on_schema_change` explicitly when you want drift checking on a pre-provisioned
 table without granting CREATE permission.
 
 ## Behaviour
 
-| Destination state | `fail` | `ignore` (PostgreSQL/MySQL/ClickHouse/DuckDB) | `append_new_columns` |
+| Destination state | `fail` | `ignore` (all managed SQL destinations) | `append_new_columns` |
 |---|---|---|---|
 | Table missing, `manage_table: true` | Create it | Create it | Create it |
 | Table missing, `manage_table: false` | Error naming the table | Same | Same |
@@ -33,28 +33,34 @@ table without granting CREATE permission.
 | Destination column absent from source | Allowed when nullable or defaulted; otherwise error | Same | Same |
 | Incompatible type, when source metadata is available | Error with migration guidance | Error for shared columns; ignored new columns are not checked | Error with migration guidance |
 
-PostgreSQL and MySQL creation/appends use declared `sync.columns` types when present, then source
-cursor metadata when a source exposes it, then the portable `TEXT` fallback. Declarations are
-mapped through `sync.field_mappings` before destination DDL is built. ClickHouse uses the same
-declarations and source metadata, but has no text fallback: it infers the supported ClickHouse
-type from Python values and refuses an unmappable or all-null column.
+PostgreSQL, MySQL, and SQL Server creation/appends use declared `sync.columns` types when present,
+then source cursor metadata when a source exposes it, then a portable fallback. Declarations are
+mapped through `sync.field_mappings` before destination DDL is built. SQL Server uses
+`NVARCHAR(MAX)` as its fallback and maps JSON to canonical JSON text without claiming a native
+JSON type. ClickHouse uses the same declarations and source metadata, but has no text fallback:
+it infers the supported ClickHouse type from Python values and refuses an unmappable or all-null
+column.
 DuckDB maps declared portable types to `VARCHAR`, `DOUBLE`, `BIGINT`, `BOOLEAN`, `TIMESTAMPTZ`,
 `DATE`, or `JSON`; source DuckDB metadata is used before value inference for columns without a
 declaration.
 
-| `sync.columns[].type` | PostgreSQL | MySQL | ClickHouse |
-|---|---|---|---|
-| `string` | `TEXT` | `TEXT` | `Nullable(String)` |
-| `number` | `NUMERIC` | `DECIMAL(65, 30)` | `Nullable(Float64)` |
-| `integer` | `BIGINT` | `BIGINT` | `Nullable(Int64)` |
-| `boolean` | `BOOLEAN` | `BOOLEAN` | `Nullable(Bool)` |
-| `timestamp` | `TIMESTAMPTZ` | `DATETIME(6)` | `Nullable(DateTime64(6))` |
-| `date` | `DATE` | `DATE` | `Nullable(Date)` |
-| `json` | `JSONB` | `JSON` | `Nullable(String)` |
+| `sync.columns[].type` | PostgreSQL | MySQL | ClickHouse | SQL Server |
+|---|---|---|---|---|
+| `string` | `TEXT` | `TEXT` | `Nullable(String)` | `NVARCHAR(MAX)` |
+| `number` | `NUMERIC` | `DECIMAL(65, 30)` | `Nullable(Float64)` | `DECIMAL(38, 18)` |
+| `integer` | `BIGINT` | `BIGINT` | `Nullable(Int64)` | `BIGINT` |
+| `boolean` | `BOOLEAN` | `BOOLEAN` | `Nullable(Bool)` | `BIT` |
+| `timestamp` | `TIMESTAMPTZ` | `DATETIME(6)` | `Nullable(DateTime64(6))` | `DATETIME2(7)` |
+| `date` | `DATE` | `DATE` | `Nullable(Date)` | `DATE` |
+| `json` | `JSONB` | `JSON` | `Nullable(String)` | `NVARCHAR(MAX)` |
 
 A MySQL string or fallback `upsert_key` uses `VARCHAR(255)` because MySQL cannot make an
-unrestricted `TEXT` column a primary key. (SQL Server destinations reject `manage_table` and
-`on_schema_change` for now.) A newly created table gets a primary key from
+unrestricted `TEXT` column a primary key. SQL Server string, JSON, and fallback keys use
+`NVARCHAR(450)` because SQL Server cannot index `NVARCHAR(MAX)`. SQL Server managed tables require
+a case-insensitive target database collation; drt probes `N'a' = N'A' COLLATE DATABASE_DEFAULT`
+once per run and rejects a case-sensitive database before any managed DDL. Within that supported
+boundary, SQL Server matches identifiers case-insensitively and verifies an existing merge table's exact, unfiltered PRIMARY KEY or UNIQUE
+index. A newly created table gets a primary key from
 `upsert_key`, so PostgreSQL `ON CONFLICT` and MySQL `ON DUPLICATE KEY` remain usable. For an
 existing MySQL table, drt verifies before writing that one PRIMARY or UNIQUE index covers exactly
 the configured `upsert_key` columns. PostgreSQL continues to rely on `ON CONFLICT` to report a
@@ -64,11 +70,22 @@ Type compatibility is deliberately a coarse family check. It compares text, inte
 boolean, timestamp, date, JSON, binary, and array families; it does **not** compare integer width,
 character length, decimal precision/scale, or timestamp timezone semantics. Pre-provision narrower
 types carefully: the database remains responsible for rejecting overflow, rounding, truncation, or
-timezone-loss cases that pass the family check.
+timezone-loss cases that pass the family check. SQL Server additionally allows standard conversion
+targets such as `uniqueidentifier`, `money`, and `smallmoney` when the source family is convertible;
+the write remains authoritative and only known unsafe pairs are rejected during reconciliation.
 
-`append_new_columns` always adds nullable columns. PostgreSQL, MySQL, ClickHouse, and DuckDB `ignore`
+If two runs create the same missing SQL Server table at the same moment, one of them can fail
+before writing any rows; run it again.
+
+When SQL Server generates a primary key from `upsert_key`, drt sums the declared key widths before
+emitting `CREATE TABLE`. A generated clustered key over 900 bytes is rejected in both preview and
+execution with guidance to pre-create the table. `NVARCHAR(450)` already consumes the full
+900-byte allowance; drt does not create a nonclustered alternative and does not rely on SQL
+Server's variable-length-key warning.
+
+`append_new_columns` always adds nullable columns. PostgreSQL, MySQL, ClickHouse, SQL Server, and DuckDB `ignore`
 removes unshared columns from every batch in the run, emits a warning, and does not type-check
-those ignored columns. A non-null destination column with no default must still be
+those ignored columns; SQL Server still type-checks the shared ones. A non-null destination column with no default must still be
 present in the source under every policy.
 
 ClickHouse is conservative about values when it must infer a DDL type without a declaration or
@@ -144,8 +161,9 @@ reproducible.
 
 - Table creation requires `CREATE` on the target schema/database.
 - Appending columns requires `ALTER` on the target table.
-- The pre-load check requires access to `information_schema.columns`; MySQL upserts also read
-  `information_schema.statistics`.
+- The pre-load check requires access to `information_schema.columns` (or SQL Server's `sys`
+  catalog); MySQL upserts also read `information_schema.statistics`, and SQL Server merges read
+  primary/unique index metadata from `sys.indexes`.
 
 These bullets apply to the server-backed SQL destinations. DuckDB local files
 have no roles or grants: read, write, `CREATE`, and `ALTER` are controlled by
@@ -157,7 +175,7 @@ SQL grants.
 
 Grant only the operation selected by the config. A role without DDL privileges can keep using a
 pre-provisioned table with neither key, or enable drift checking with `manage_table: false` and
-`on_schema_change: fail` / `ignore` for PostgreSQL, MySQL, and ClickHouse, while retaining only metadata-read and data-write grants. DDL
+  `on_schema_change: fail` / `ignore` for PostgreSQL, MySQL, ClickHouse, and SQL Server, while retaining only metadata-read and data-write grants. DDL
 permission failures stop before the affected batch is written and name the missing `CREATE` or
 `ALTER` privilege. Other DDL failures retain the database error after best-effort credential
 redaction.
@@ -169,7 +187,9 @@ redaction.
 - Column drops, renames, type migrations, and constraint/index management on existing tables are
   not performed.
 - DDL is not atomic with the load. drt executes compatible ClickHouse DDL before writing rows; a
-  later load failure leaves the created table or appended nullable columns in place. ClickHouse
+  later load failure leaves the created table or appended nullable columns in place. SQL Server
+  runs all reconciliation `CREATE`/`ALTER` statements for one batch in one explicit transaction,
+  commits once before the write, and rolls the whole reconciliation back on failure. ClickHouse
   `CREATE TABLE shadow AS live` preserves the managed engine during replace swaps. DuckDB's DDL
   transaction is atomic across its own CREATE/ALTER statements, but deliberately separate from
   the load transaction for the same committed-schema/failed-load boundary.

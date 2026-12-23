@@ -35,6 +35,10 @@ def test_init_defaults() -> None:
     assert d._swap_shadow_created is False
 
 
+def test_managed_ignore_type_check_is_opt_in_by_dialect() -> None:
+    assert BaseSqlDestination()._managed_check_shared_types_on_ignore() is False
+
+
 # ---------------------------------------------------------------------------
 # _validate_mirror_scope (#687)
 # ---------------------------------------------------------------------------

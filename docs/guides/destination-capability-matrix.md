@@ -17,7 +17,7 @@ This matrix covers registered SQL and warehouse destinations with comparable tab
 | `mysql` | insert / merge | truncate / swap | destination, tracked, diff; scope | yes (fail, ignore, append_new_columns) | full plan + keyed dry-run read-back | no | no |
 | `postgres` | insert / merge | truncate / swap | destination, tracked, diff; scope | yes (fail, ignore, append_new_columns) | full plan + keyed dry-run read-back | yes (source ManagedTableCapable + SnapshotDiffSource) | yes (state / history / DLQ) |
 | `snowflake` | insert / merge | truncate / swap | destination, tracked, diff; scope | no | full plan + keyed dry-run read-back | yes (source ManagedTableCapable + SnapshotDiffSource) | yes (state / history / DLQ) |
-| `sqlserver` | insert / merge | — | — | no (rejected by config) | partial (Append-only insert and merge can be planned; replace, mirror, managed DDL, and replace staging are not supported yet. Merge diffs use exact-match-only key comparisons for string keys; SQL Server collation-equivalent keys are not identified in the dry-run diff.); keyed dry-run read-back | no | no |
+| `sqlserver` | insert / merge | — | — | yes (fail, ignore, append_new_columns) | partial (Append-only insert and merge can be planned; managed-table CREATE/ALTER statements are previewed without execution. Replace, mirror, and replace staging are not supported yet. Merge diffs use exact-match-only key comparisons for string keys; SQL Server collation-equivalent keys are not identified in the dry-run diff.); keyed dry-run read-back | no | no |
 
 ## Cross-cutting capabilities
 

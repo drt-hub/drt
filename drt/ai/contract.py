@@ -68,6 +68,8 @@ class AiProviderError(RuntimeError):
 class AiUsage:
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_write_input_tokens: int | None = None
+    cache_read_input_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -79,6 +81,8 @@ class AiOutcome:
     error_category: str | None = None
     retry_after_seconds: float | None = None
     attempts: int = 1
+    response_model: str | None = None
+    response_id: str | None = None
 
 
 @dataclass(frozen=True)
