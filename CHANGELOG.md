@@ -70,6 +70,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Realtime AI metadata-only OTel spans** (ADR 0028, fourth amendment PR 4):
+  each uncached provider generation call emits one safe child span under
+  `drt.sync.run`, with centralized provider mappings, bounded outcomes/errors,
+  provider-reported usage metadata, and no prompt, output, row, key, URL,
+  header, provider-body, or raw exception content. Tracing is isolated from
+  sync outcomes and remains a no-op when OTel is unavailable; batch lifecycle
+  and content tracing remain deferred.
 - **A sync stopped by `SIGTERM` or Ctrl+C no longer skips unread rows for good** ([#1482](https://github.com/drt-hub/drt/pull/1482)): when an incremental sync was stopped between batches, the watermark advanced to the highest cursor already sent. drt does not add an `ORDER BY`, so unread rows with a lower cursor were never sent by later runs. The watermark now stays where it was before the run, the same rule as `on_error: fail`. The next run sends the already delivered rows again: this matters for destinations that append or send messages. Affects v1.4.2 and earlier.
 - **Interrupted staged syncs are replayed instead of partly uploaded** ([#1482](https://github.com/drt-hub/drt/pull/1482)): when a graceful shutdown stops a sync to a staged destination (`staged_upload`, `salesforce_bulk`) between batches, drt no longer uploads the rows buffered so far. The watermark stays where it was before the run, and the next run sends those rows. Up to v1.4.2, the buffered part was uploaded and the watermark advanced to it.
 - **Display-only diff field selection** ([#471](https://github.com/drt-hub/drt/issues/471)): `drt run --dry-run --diff --diff-fields id,score,updated_at` and the MCP `drt_run_sync(diff_fields=...)` preview only the listed columns (with key columns always included) in text and JSON. Comparison still uses all columns, unknown names fail with a content-free available-column error, and the selection is never persisted.
