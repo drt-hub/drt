@@ -40,10 +40,10 @@ class AiRequest:
     max_output_tokens: int = 1024
     prompt_cache: bool = False
     api_key_env: str = "ANTHROPIC_API_KEY"
-    provider_options: dict[str, Any] = field(default_factory=dict)
     base_url: str | None = None
     provider: str = "anthropic"
     allow_private_hosts: bool = False
+    provider_options: dict[str, Any] = field(default_factory=dict)
 
 
 class AiProviderError(RuntimeError):
