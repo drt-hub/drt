@@ -65,9 +65,16 @@ def _usage(body: dict[str, Any]) -> AiUsage:
     usage = body.get("usage")
     if not isinstance(usage, dict):
         return AiUsage()
+    prompt_details = usage.get("prompt_tokens_details")
+    cached_tokens = (
+        _safe_int(prompt_details.get("cached_tokens"))
+        if isinstance(prompt_details, dict) and "cached_tokens" in prompt_details
+        else None
+    )
     return AiUsage(
         input_tokens=_safe_int(usage.get("prompt_tokens", usage.get("input_tokens", 0))),
         output_tokens=_safe_int(usage.get("completion_tokens", usage.get("output_tokens", 0))),
+        cache_read_input_tokens=cached_tokens,
     )
 
 
@@ -435,40 +442,60 @@ class OpenAIAdapter(AiClient):
             return AiOutcome("invalid_output", error_category="invalid_output")
         if not isinstance(body, dict):
             return AiOutcome("invalid_output", error_category="invalid_output")
+        response_model = body.get("model") if isinstance(body.get("model"), str) else None
+        response_id = body.get("id") if isinstance(body.get("id"), str) else None
+
+        def finish(outcome: AiOutcome) -> AiOutcome:
+            return AiOutcome(
+                kind=outcome.kind,
+                output=outcome.output,
+                usage=outcome.usage,
+                stop_reason=outcome.stop_reason,
+                error_category=outcome.error_category,
+                retry_after_seconds=outcome.retry_after_seconds,
+                attempts=outcome.attempts,
+                response_model=response_model,
+                response_id=response_id,
+            )
+
         usage = _usage(body)
         choices = body.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
+            return finish(AiOutcome("invalid_output", usage=usage, error_category="invalid_output"))
         choice = choices[0]
         message = choice.get("message")
         if not isinstance(message, dict):
-            return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
+            return finish(AiOutcome("invalid_output", usage=usage, error_category="invalid_output"))
         if "refusal" in message and message["refusal"] is not None:
-            return AiOutcome(
-                "refusal", usage=usage, stop_reason="refusal", error_category="refusal"
+            return finish(
+                AiOutcome("refusal", usage=usage, stop_reason="refusal", error_category="refusal")
             )
         finish_reason = choice.get("finish_reason")
         if finish_reason in {"length", "content_filter"}:
-            return AiOutcome(
-                "invalid_output",
-                usage=usage,
-                stop_reason=finish_reason,
-                error_category="invalid_output",
+            return finish(
+                AiOutcome(
+                    "invalid_output",
+                    usage=usage,
+                    stop_reason=finish_reason,
+                    error_category="invalid_output",
+                )
             )
         if finish_reason != "stop":
-            return AiOutcome(
-                "invalid_output",
-                usage=usage,
-                stop_reason=finish_reason if isinstance(finish_reason, str) else None,
-                error_category="invalid_output",
+            return finish(
+                AiOutcome(
+                    "invalid_output",
+                    usage=usage,
+                    stop_reason=finish_reason if isinstance(finish_reason, str) else None,
+                    error_category="invalid_output",
+                )
             )
         content = message.get("content")
         if not isinstance(content, str):
-            return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
+            return finish(AiOutcome("invalid_output", usage=usage, error_category="invalid_output"))
         try:
             output = parse_ai_output(content)
         except (TypeError, ValueError, json.JSONDecodeError):
-            return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
+            return finish(AiOutcome("invalid_output", usage=usage, error_category="invalid_output"))
         if not isinstance(output, dict) or not Draft202012Validator(output_schema).is_valid(output):
-            return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
-        return AiOutcome("success", output=output, usage=usage, stop_reason="stop")
+            return finish(AiOutcome("invalid_output", usage=usage, error_category="invalid_output"))
+        return finish(AiOutcome("success", output=output, usage=usage, stop_reason="stop"))

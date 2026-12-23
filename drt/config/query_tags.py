@@ -24,7 +24,7 @@ from __future__ import annotations
 import re
 import uuid
 
-_COMMENT_UNSAFE = re.compile(r"\*/|;|[\r\n]")
+_COMMENT_UNSAFE = re.compile(r"\*/|/\*|;|[\r\n]")
 
 
 def new_run_id() -> str:
@@ -53,6 +53,17 @@ def build_query_tags(sync_name: str, run_id: str, extra: dict[str, str]) -> dict
     return {"app": "drt", "sync": sync_name, "run_id": run_id, **extra}
 
 
+def _comment_safe(text: str) -> str:
+    """Remove comment delimiters, ``;`` and newlines until none are left.
+
+    One pass is not enough: removing ``;`` from ``*;/`` creates a new ``*/``.
+    ``/*`` goes too, because PostgreSQL and SQL Server nest block comments.
+    """
+    while (cleaned := _COMMENT_UNSAFE.sub("", text)) != text:
+        text = cleaned
+    return text
+
+
 def render_comment_header(tags: dict[str, str]) -> str:
     """``/* drt sync=... run_id=... key=val ... */`` — universal SQL fallback.
 
@@ -60,13 +71,12 @@ def render_comment_header(tags: dict[str, str]) -> str:
     sources register against) accepts a leading block comment ahead of a
     statement, so this needs no per-connector support to be useful.
 
-    Values are stripped of ``*/``, semicolons, and newlines before rendering: they come
-    from project config (sync names, ``query_tagging.extra``) rather than
-    request-time user input, so this is corruption-proofing against a stray
-    character breaking the comment open into live SQL, not an injection
-    defense against an adversarial value.
+    The rendered keys and values are cleaned together, so nothing can close the
+    comment early. They come from project config (sync names,
+    ``query_tagging.extra``) rather than request-time user input, so this is
+    corruption-proofing, not an injection defense against an adversarial value.
     """
-    parts = " ".join(f"{k}={_COMMENT_UNSAFE.sub('', v)}" for k, v in tags.items())
+    parts = _comment_safe(" ".join(f"{k}={v}" for k, v in tags.items()))
     return f"/* drt {parts} */"
 
 
