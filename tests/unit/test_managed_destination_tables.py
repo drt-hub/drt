@@ -140,10 +140,10 @@ def test_source_type_families_are_conservative(type_name: str, family: str) -> N
 
 @pytest.mark.parametrize("key", ["manage_table", "on_schema_change"])
 def test_unsupported_destination_rejects_reserved_keys(key: str) -> None:
-    destination = {"type": "slack", "webhook_url_env": "SLACK_WEBHOOK", key: True}
+    destination = {"type": "rest_api", "url": "https://example.test", key: True}
     if key == "on_schema_change":
         destination[key] = "ignore"
-    with pytest.raises(ValidationError, match="supported only for postgres, mysql, and clickhouse"):
+    with pytest.raises(ValidationError, match="supported only for postgres, mysql, clickhouse"):
         SyncConfig.model_validate(
             {"name": "users", "model": "select 1", "destination": destination}
         )

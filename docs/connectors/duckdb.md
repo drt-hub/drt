@@ -51,12 +51,34 @@ Relative destination paths resolve against the project directory. Empty and
 `:memory:` databases are rejected because each load opens a fresh connection.
 `md:`, `motherduck:` and `scheme://` database URIs are rejected; MotherDuck
 support lands only after the live verification planned in ADR 0026 PR 7. The
-destination does not yet implement managed tables, replace/mirror, backfill or
-hooks, and it does not create the target table. `drt test`,
+destination supports opt-in managed `CREATE TABLE` / nullable `ADD COLUMN`
+DDL, but not replace/mirror, backfill or hooks. `drt test`,
 `drt run --dry-run --diff`, and `drt plan` read existing target rows through a
 read-only DuckDB connection; these commands never create the database file or
-write to it. DuckDB destination planning is available for the supported
+write to it. `destination.table` is either `table` or `schema.table`; three-part
+`catalog.schema.table` names are rejected because this local destination has no
+catalog support. DuckDB destination planning is available for the supported
 insert/merge write shapes when the sync has an `upsert_key`.
+
+A preview checks each value against its column type. It does not predict rows that the
+load rejects for a duplicate `upsert_key` within a batch or a NULL in a `NOT NULL`
+column; the load reports those as failed.
+
+### Managed tables and permissions
+
+DuckDB's local-file destination has no server-side roles, grants, or privilege
+catalog. Read, write, and managed-table `CREATE` / `ALTER` access are ordinary
+file-system permissions on the `.duckdb` file (and its containing directory).
+The process running drt must be able to read and write that path; no SQL grant
+setup is required or available.
+
+Managed-table introspection uses DuckDB's catalog table functions directly:
+`duckdb_tables()` resolves the target relation, `duckdb_columns()` reads column
+types, nullability, and defaults, and `duckdb_constraints()` verifies the
+configured merge key matches an existing `PRIMARY KEY` or `UNIQUE` constraint.
+Each lookup is restricted with `database_name = current_database()` so an
+attached database containing the same schema and table cannot satisfy the
+check. drt does not use `information_schema` for DuckDB catalog checks.
 
 ## Type-fidelity contract
 

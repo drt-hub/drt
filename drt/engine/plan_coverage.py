@@ -88,7 +88,8 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
         "available",
         "Read-only keyed target rows make plans available for DuckDB's supported "
         "destination modes (`insert` and `merge`) and sync modes (`full`, "
-        "`incremental`, and `upsert`); `replace` and `mirror` are not implemented yet.",
+        "`incremental`, and `upsert`); managed CREATE/ALTER DDL is previewed without "
+        "execution; `replace` and `mirror` are not implemented yet.",
     ),
     "clickhouse": PlanCoverage(
         "available",

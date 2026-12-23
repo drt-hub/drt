@@ -40,7 +40,7 @@ Debug a failing drt sync.
 - **Cause**: Sending too fast for the destination's limits.
 - **Fix**: Lower `sync.rate_limit.requests_per_second`. HubSpot max: 9 req/s. GitHub Actions: 5 req/s.
 - **Also**: Add retry config — 429 is retryable by default; in v0.7+ you can also set a per-destination retry override.
-- **Recover the rows that still failed**: enable the dead letter queue (`sync.dlq.enabled: true` + `on_error: skip`, v0.7.9+) so per-record failures persist to `.drt/dlq/<sync>.jsonl` instead of being dropped, then `drt retry <sync>` re-sends just those once the limit clears. `drt status` shows the queue depth.
+- **Recover the rows that still failed**: enable the dead letter queue (`sync.dlq.enabled: true` + `on_error: skip`, v0.7.9+) so per-record failures persist to `.drt/dlq/<sync>.jsonl` instead of being dropped, then `drt retry <sync>` re-sends just those once the limit clears. `sync.mode: replace` is refused (v1.4.3+), because a replay would empty the table and load only the failed rows: use `drt run --select <sync>`, then `drt retry <sync> --clear`. `drt status` shows the queue depth.
 - **Staged Upload**: when one vendor quota spans multiple hosts, or separate accounts share one host, set `destination.rate_limit_key` to the real stable quota identity; this public YAML field overrides the host-derived key (`rate_limit_key_override` is internal, not YAML).
 
 ### Delivery unknown after a create
@@ -76,7 +76,7 @@ Debug a failing drt sync.
 ### `on_error: fail` stopping early
 - **Cause**: Default behavior for some destinations — first failure stops the sync.
 - **Fix**: Change to `on_error: skip` to continue past failures and see the full error count via `drt run --verbose` or `drt status`.
-- **Recover the failures**: pair `on_error: skip` with `sync.dlq.enabled: true` (v0.7.9+) so the skipped records land in `.drt/dlq/<sync>.jsonl`; `drt retry <sync>` replays just them after you fix the root cause. To re-run whole syncs that failed (not individual records), use `drt run --failed` (#773). See `docs/guides/dead-letter-queue.md`.
+- **Recover the failures**: pair `on_error: skip` with `sync.dlq.enabled: true` (v0.7.9+) so the skipped records land in `.drt/dlq/<sync>.jsonl`; `drt retry <sync>` replays just them after you fix the root cause. `sync.mode: replace` is refused (v1.4.3+), because a replay would empty the table and load only the failed rows: use `drt run --select <sync>`, then `drt retry <sync> --clear`. To re-run whole syncs that failed (not individual records), use `drt run --failed` (#773). See `docs/guides/dead-letter-queue.md`.
 
 ### Profile not found
 - **Cause**: `~/.drt/profiles.yml` missing or profile name mismatch.

@@ -1423,10 +1423,16 @@ class SyncConfig(BaseModel):
             {"manage_table", "on_schema_change", "version_column"} & destination.keys()
         )
         destination_type = destination.get("type")
-        if reserved and destination_type not in {"postgres", "mysql", "clickhouse", "sqlserver"}:
+        if reserved and destination_type not in {
+            "postgres",
+            "mysql",
+            "clickhouse",
+            "sqlserver",
+            "duckdb",
+        }:
             keys = ", ".join(reserved)
             raise ValueError(
-                f"destination key(s) {keys} are supported only for postgres, mysql, and clickhouse "
+                f"destination key(s) {keys} are supported only for postgres, mysql, clickhouse, "
                 "for built-in managed-table destinations; remove them for destination "
                 f"type {destination_type!r}."
             )
