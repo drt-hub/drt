@@ -273,7 +273,8 @@ model ID and schema behavior it actually verifies.
   intermediate Claude.ai credentials or session tokens.”
 
   Shared or unattended automation must use `provider: anthropic` or an API-key
-  / cloud-provider setup. OAuth is for ordinary individual use; Team and
+  / cloud-provider setup. MCP and `drt serve` therefore refuse `claude_code`
+  even when the server owner passes `--allow-ai-execution`. OAuth is for ordinary individual use; Team and
   Enterprise use is governed by Commercial Terms. Operators must confirm with
   their organisation that CI use is covered. drt never reads, stores, or
   modifies credentials. For CI, the operator may run `claude setup-token` and
@@ -1157,6 +1158,7 @@ The default attribute allowlist is:
 | --- | --- |
 | `gen_ai.operation.name` | `chat` or `generate_content` |
 | `gen_ai.provider.name` | Verified provider identity only; do not infer the actual backend from an API-compatible shape |
+| `drt.ai.provider` | Declared provider kind for an OpenAI-compatible endpoint; `openai_compatible` is not a verified backend identity |
 | `gen_ai.request.model` | Configured model ID |
 | `gen_ai.response.model` | Provider-reported model, when available |
 | `server.address` / `server.port` | Provider host and port only; never a URL with credentials, query, or row data |

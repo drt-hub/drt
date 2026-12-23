@@ -123,9 +123,16 @@ def _build_sdk_client(sdk: Any, key: str, api_key_env: str) -> Any:
 
 def _usage(response: Any) -> AiUsage:
     usage = getattr(response, "usage", None)
+
+    def nonnegative_int(name: str) -> int | None:
+        value = getattr(usage, name, None)
+        return value if type(value) is int and value >= 0 else None
+
     return AiUsage(
         input_tokens=max(0, int(getattr(usage, "input_tokens", 0))),
         output_tokens=max(0, int(getattr(usage, "output_tokens", 0))),
+        cache_write_input_tokens=nonnegative_int("cache_creation_input_tokens"),
+        cache_read_input_tokens=nonnegative_int("cache_read_input_tokens"),
     )
 
 
@@ -227,10 +234,16 @@ class AnthropicAdapter(AiClient):
             raise
         except Exception as exc:  # noqa: BLE001 - provider text is secret-bearing
             request_sent = not _pre_send_connection_failure(exc)
+            status_code = getattr(exc, "status_code", None)
+            hint = (
+                f" HTTP {status_code}: check the configured API key and its permissions."
+                if status_code in (401, 403)
+                else ""
+            )
             raise AiProviderError(
-                "Anthropic input token counting failed; refusing to spend model tokens.",
+                "Anthropic input token counting failed; refusing to spend model tokens." + hint,
                 request_sent=request_sent,
-                status_code=getattr(exc, "status_code", None),
+                status_code=status_code,
                 retry_after_seconds=_retry_after_seconds(exc),
             ) from None
         count = getattr(response, "input_tokens", None)
@@ -296,9 +309,18 @@ class AnthropicAdapter(AiClient):
 
         stop_reason = getattr(response, "stop_reason", None)
         usage = _usage(response)
+        response_model = getattr(response, "model", None)
+        response_id = getattr(response, "id", None)
+        response_model = response_model if isinstance(response_model, str) else None
+        response_id = response_id if isinstance(response_id, str) else None
         if stop_reason == "refusal":
             return AiOutcome(
-                "refusal", usage=usage, stop_reason=stop_reason, error_category="refusal"
+                "refusal",
+                usage=usage,
+                stop_reason=stop_reason,
+                error_category="refusal",
+                response_model=response_model,
+                response_id=response_id,
             )
         if stop_reason in {"max_tokens", "model_context_window_exceeded"}:
             return AiOutcome(
@@ -306,6 +328,8 @@ class AnthropicAdapter(AiClient):
                 usage=usage,
                 stop_reason=stop_reason,
                 error_category="invalid_output",
+                response_model=response_model,
+                response_id=response_id,
             )
         if stop_reason != "end_turn":
             return AiOutcome(
@@ -313,19 +337,46 @@ class AnthropicAdapter(AiClient):
                 usage=usage,
                 stop_reason=str(stop_reason) if stop_reason is not None else None,
                 error_category="invalid_output",
+                response_model=response_model,
+                response_id=response_id,
             )
         text = _text_content(response)
         if text is None:
-            return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
+            return AiOutcome(
+                "invalid_output",
+                usage=usage,
+                error_category="invalid_output",
+                response_model=response_model,
+                response_id=response_id,
+            )
         try:
             output = parse_ai_output(text)
         except (TypeError, ValueError):
-            return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
+            return AiOutcome(
+                "invalid_output",
+                usage=usage,
+                error_category="invalid_output",
+                response_model=response_model,
+                response_id=response_id,
+            )
         if not isinstance(output, dict) or not Draft202012Validator(request.output_schema).is_valid(
             output
         ):
-            return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
-        return AiOutcome("success", output=output, usage=usage, stop_reason=stop_reason)
+            return AiOutcome(
+                "invalid_output",
+                usage=usage,
+                error_category="invalid_output",
+                response_model=response_model,
+                response_id=response_id,
+            )
+        return AiOutcome(
+            "success",
+            output=output,
+            usage=usage,
+            stop_reason=stop_reason,
+            response_model=response_model,
+            response_id=response_id,
+        )
 
     def _client_for_request(self, request: AiRequest) -> Any:
         if self.client is not None:

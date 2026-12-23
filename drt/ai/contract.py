@@ -69,6 +69,8 @@ class AiProviderError(RuntimeError):
 class AiUsage:
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_write_input_tokens: int | None = None
+    cache_read_input_tokens: int | None = None
     # Providers may expose a client-side estimate.  It is never a billing
     # assertion and is intentionally not rendered into logs or run results.
     total_cost_usd: float | None = None
@@ -83,6 +85,8 @@ class AiOutcome:
     error_category: str | None = None
     retry_after_seconds: float | None = None
     attempts: int = 1
+    response_model: str | None = None
+    response_id: str | None = None
     # Provider adapters may return the runtime identity that actually served
     # the request.  The engine uses this for provider-specific cache writes;
     # it is intentionally not part of outcome equality or the generic wire
@@ -204,9 +208,10 @@ def ensure_ai_execution_allowed(
     """Allow only the implemented realtime ``drt run`` execution path.
 
     ``run_sync()`` is a library API and therefore remains fail-closed by
-    default.  The CLI explicitly opts into this gate after selecting the
-    ordinary ``drt run`` entry point; MCP, serve, plan/apply, retry, test and
-    build do not.
+    default. The CLI explicitly opts into this gate after selecting the
+    ordinary ``drt run`` entry point. MCP and serve may use the same gate only
+    when their server owner enables the process-level setting; plan/apply,
+    retry, test, build and orchestrator integrations remain fail-closed.
     """
     ai = getattr(getattr(sync, "sync", None), "ai", None)
     # A few extension-facing tests use lightweight MagicMock sync doubles;
@@ -230,6 +235,20 @@ def ensure_ai_execution_allowed(
         "sync.ai is not executed yet by this entry point; realtime AI execution is only "
         "available through the `drt run` command."
     )
+
+
+def ensure_ai_provider_allowed_on_server(sync: SyncConfig, *, entrypoint: str) -> None:
+    """Refuse ``claude_code`` on a server, even with ``--allow-ai-execution``.
+
+    That provider spends the operator's own Claude login. A server's callers are
+    not that person, and unattended automation must use an API key (ADR 0028).
+    """
+    ai = getattr(getattr(sync, "sync", None), "ai", None)
+    if isinstance(ai, AiConfig) and ai.provider == "claude_code":
+        raise ValueError(
+            f"sync.ai provider 'claude_code' runs only through `drt run`, not {entrypoint}. "
+            "Use an API-key provider such as 'anthropic' for a server."
+        )
 
 
 def redact_prompt_preview(prompt: str, *, max_chars: int = 500) -> str:

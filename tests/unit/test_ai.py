@@ -3688,6 +3688,39 @@ def test_ai_token_counting_uses_the_limiter_and_retry_policy(
     assert adapter.calls == limiter.calls == 2
 
 
+@pytest.mark.parametrize("failure", ["import", "setup", "fatal"])
+def test_ai_token_estimation_marks_provider_failures(failure: str) -> None:
+    from drt.engine.sync import _estimate_ai_tokens_with_policy
+
+    class _Limiter:
+        def acquire(self) -> None:
+            return None
+
+    class _Adapter:
+        def estimate_tokens(self, request: AiRequest) -> int:
+            del request
+            if failure == "import":
+                raise ImportError("provider import canary")
+            if failure == "setup":
+                raise RuntimeError("provider setup canary")
+            raise AiProviderError("provider fatal canary", request_sent=True, status_code=400)
+
+        def classify_error(self, error: BaseException, *, request_sent: bool) -> str:
+            assert isinstance(error, AiProviderError)
+            assert request_sent is True
+            return "fatal"
+
+    retry = SimpleNamespace(
+        max_attempts=1,
+        initial_backoff=0,
+        backoff_multiplier=2,
+        max_backoff=0,
+    )
+    with pytest.raises((ImportError, RuntimeError, AiProviderError)) as raised:
+        _estimate_ai_tokens_with_policy(_Adapter(), AiRequest("m", "p", {}), retry, _Limiter())
+    assert getattr(raised.value, "_drt_ai_provider_exception", False) is True
+
+
 def test_ai_execution_guards_are_enforced_against_the_generation_extraction(
     tmp_path: Path,
 ) -> None:
@@ -3812,7 +3845,7 @@ def test_fake_client_exposes_provider_neutral_outcomes() -> None:
     [
         (True, 1, [], "0"),  # more rows to read: nothing uploaded, everything replayed
         (True, 2, [1, 2], "2"),  # last row in flight: extraction is complete, so it is delivered
-        (False, 1, [1], "1"),  # completed batch: the ordinary between-batch shutdown contract
+        (False, 1, [1], "0"),  # delivered, but unread rows may hold a lower cursor
     ],
 )
 def test_shutdown_during_an_in_flight_call_keeps_the_paid_result(

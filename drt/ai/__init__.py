@@ -14,6 +14,7 @@ from drt.ai.contract import (
     BatchCapableAiClient,
     FakeAiClient,
     ensure_ai_execution_allowed,
+    ensure_ai_provider_allowed_on_server,
     get_ai_client,
     redact_prompt_preview,
 )
@@ -40,6 +41,7 @@ __all__ = [
     "OpenAIAdapter",
     "FakeAiClient",
     "ensure_ai_execution_allowed",
+    "ensure_ai_provider_allowed_on_server",
     "get_ai_client",
     "redact_prompt_preview",
 ]

@@ -2294,6 +2294,57 @@ class TestGracefulShutdown:
         assert result.success == 5
         assert result.interrupted is True
 
+    def test_interrupted_unordered_source_loses_no_rows(self, tmp_path: Path) -> None:
+        """The unread rows hold lower cursors than the batch already delivered."""
+        from drt.state.manager import StateManager
+
+        class _CursorSource:
+            def __init__(self) -> None:
+                self.floor = 0
+
+            def extract(
+                self, query: str, config: ProfileConfig, **_kwargs: object
+            ) -> Iterator[dict]:
+                for cursor in (3, 1, 2):
+                    if cursor > self.floor:
+                        yield {"id": cursor, "updated_at": cursor}
+
+            def test_connection(self, config: ProfileConfig) -> bool:
+                return True
+
+        sync = _make_sync(batch_size=1)
+        sync = sync.model_copy(
+            update={
+                "sync": sync.sync.model_copy(
+                    update={"mode": "incremental", "cursor_field": "updated_at"}
+                )
+            }
+        )
+        state = StateManager(tmp_path)
+        source = _CursorSource()
+        stop_event = threading.Event()
+        delivered: list[int] = []
+
+        for dest in (_StopAfterBatchDestination(1, stop_event), FakeDestination()):
+            saved = state.get_last_sync(sync.name)
+            source.floor = int((saved and saved.last_cursor_value) or 0)
+            run_sync(
+                sync,
+                source,
+                dest,
+                _make_profile(),
+                tmp_path,
+                state_manager=state,
+                observer=StatePersistingObserver(state, None),
+                stop_event=stop_event,
+            )
+            delivered += [row["id"] for call in dest.calls for row in call]
+            stop_event.clear()
+
+        assert set(delivered) == {1, 2, 3}
+        saved = state.get_last_sync(sync.name)
+        assert saved is not None and saved.last_cursor_value == "3"
+
     def test_stop_event_none_default_no_behavior_change(self, tmp_path: Path) -> None:
         """Backward compat: stop_event default (None) must not change behavior."""
         rows = [{"id": i} for i in range(7)]
