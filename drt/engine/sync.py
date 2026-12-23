@@ -3091,10 +3091,12 @@ def _run_sync_body(
             ai_batch_interrupted = False
             batch_pre_metadata_records: list[dict[str, Any] | None] = [None] * len(record_batch)
             # Cooperative shutdown — break before processing this batch.
-            # Existing batches are already finalized; partial state save below
-            # stays consistent because the loop body never starts on this batch.
+            # Extraction is not ordered by cursor_field, so this unread batch may
+            # hold a lower cursor than one already delivered. Same run-start
+            # rollback as on_error: fail below (#1083): re-send, never lose rows.
             if stop_event is not None and stop_event.is_set():
                 stream_consumed = False
+                new_cursor_value = durable_cursor_value
                 total_result.interrupted = True
                 sync.sync._interrupted = True
                 observer.on_interrupted(sync.name, batches_processed)

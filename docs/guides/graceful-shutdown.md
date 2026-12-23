@@ -9,7 +9,7 @@ In containerized and orchestrated environments (Docker, Kubernetes, Airflow, ECS
 When `drt run` receives `SIGTERM` or `SIGINT`:
 
 1. **Finish the current batch.** The signal sets a `stop_event`; the engine checks it between batches. Whatever rows are mid-flight in the current batch complete normally.
-2. **Persist state.** Successful non-staged records are saved. Their watermark advances to the highest cursor value seen across completed batches. drt does not add an `ORDER BY`, so order an incremental model by its `cursor_field`: otherwise a row with a lower cursor in a batch that was not read yet is skipped by the next run. Staged destinations skip `finalize()` on an interrupted run, so buffered rows are not checkpointed and the durable pre-run watermark is retained.
+2. **Persist state.** Successful non-staged records are counted and saved. If rows were still unread, the watermark stays where it was before the run: drt does not add an `ORDER BY`, so an unread row can have a lower cursor than one already delivered. The next run sends the delivered rows again, so use an upsert or another replay-safe destination where duplicates matter. Staged destinations skip `finalize()` on an interrupted run, so buffered rows are replayed too.
 3. **Exit with a POSIX-conventional code:**
    - `SIGINT` (Ctrl+C): exit code **130** (`128 + 2`)
    - `SIGTERM` (orchestrator stop): exit code **143** (`128 + 15`)
@@ -42,7 +42,7 @@ When the pod is evicted or the job is deleted, kubelet sends `SIGTERM`, drt fini
 
 ## Airflow / Prefect
 
-Both orchestrators send `SIGTERM` on task cancellation. drt's exit code 143 is recognized as a non-zero exit by both, so the task is marked failed and can be retried — the next run resumes from the durable watermark retained before an interrupted staged run, or the partial watermark persisted by a non-staged run.
+Both orchestrators send `SIGTERM` on task cancellation. drt's exit code 143 is recognized as a non-zero exit by both, so the task is marked failed and can be retried — the next run starts from the watermark that was saved before the interrupted run.
 
 ## Verifying behavior locally
 

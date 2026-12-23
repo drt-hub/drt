@@ -3768,7 +3768,7 @@ def test_fake_client_exposes_provider_neutral_outcomes() -> None:
     [
         (True, 1, [], "0"),  # more rows to read: nothing uploaded, everything replayed
         (True, 2, [1, 2], "2"),  # last row in flight: extraction is complete, so it is delivered
-        (False, 1, [1], "1"),  # completed batch: the ordinary between-batch shutdown contract
+        (False, 1, [1], "0"),  # delivered, but unread rows may hold a lower cursor
     ],
 )
 def test_shutdown_during_an_in_flight_call_keeps_the_paid_result(
