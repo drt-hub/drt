@@ -18,6 +18,7 @@ from __future__ import annotations
 import datetime as dt
 import math
 from dataclasses import dataclass, field
+from decimal import Decimal
 from typing import Any
 
 from drt.config.models import (
@@ -29,7 +30,16 @@ from drt.config.models import (
     SyncOptions,
 )
 from drt.destinations._mirror_state import decode_key, diff_keys
+from drt.destinations.duckdb_types import (
+    decimal_parts,
+    decimal_plain,
+    decimal_quantize,
+    duckdb_diff_kind,
+    nested_type_contains_unsupported_scalar,
+    value_fits,
+)
 from drt.destinations.query import (
+    DuckDBReadBackUnavailable,
     fetch_all_keys,
     fetch_rows,
     fetch_rows_by_keys,
@@ -357,34 +367,13 @@ def _changed_fields_for_config(
 
 def _duckdb_diff_kind(column_type: str) -> str | None:
     """Return the exact-comparison family for a DuckDB type, if supported."""
-    normalized = " ".join(column_type.upper().split())
-    base = normalized.split("(", 1)[0].strip()
-    if base in {
-        "TINYINT",
-        "SMALLINT",
-        "INTEGER",
-        "BIGINT",
-        "HUGEINT",
-        "UTINYINT",
-        "USMALLINT",
-        "UINTEGER",
-        "UBIGINT",
-    }:
-        return "integer"
-    if base in {"VARCHAR", "CHAR", "BPCHAR", "TEXT", "STRING"}:
-        return "varchar"
-    if base == "BOOLEAN":
-        return "boolean"
-    if base == "DATE":
-        return "date"
-    if base == "TIMESTAMP":
-        return "timestamp"
-    return None
+    return duckdb_diff_kind(column_type)
 
 
 _DUCKDB_EXACT_DIFF_MESSAGE = (
     "DuckDB diff is unavailable for this column: exact round-trip comparison supports "
-    "integer, VARCHAR, BOOLEAN, DATE, and naive TIMESTAMP values; "
+    "integer, DECIMAL, DOUBLE, exact REAL, VARCHAR/ENUM, BOOLEAN, DATE, TIME, UUID, BLOB, "
+    "naive TIMESTAMP, and TIMESTAMPTZ instants; "
     "type coercion is not attempted"
 )
 
@@ -397,42 +386,70 @@ def _duckdb_type_for(column_types: dict[str, str], column: str) -> str | None:
     )
 
 
+def _duckdb_decimal_scale(column_type: str) -> int | None:
+    parts = decimal_parts(column_type)
+    return parts[1] if parts is not None else None
+
+
 def _duckdb_compare_value(value: Any, column_type: str) -> Any:
-    """Use only stable read-back representations; never emulate a DuckDB cast."""
+    """Normalize only representations proven by the real DuckDB round-trip tests."""
+    kind = _duckdb_diff_kind(column_type)
+    if kind == "decimal":
+        if _duckdb_decimal_scale(column_type) is not None and type(value) is Decimal:
+            return decimal_quantize(value, column_type)
+    if kind == "timestamptz" and isinstance(value, dt.datetime) and value.tzinfo is not None:
+        return value.astimezone(dt.timezone.utc)
     return value
 
 
 def _duckdb_source_value_error(
-    records: list[dict[str, Any]], column_types: dict[str, str]
+    records: list[dict[str, Any]],
+    column_types: dict[str, str],
+    column_type_objects: dict[str, Any] | None = None,
 ) -> str | None:
     """Reject source values that DuckDB would cast instead of round-tripping."""
     for record in records:
         for column, value in record.items():
-            if value is None:
-                continue
             column_type = _duckdb_type_for(column_types, column)
             if column_type is None:
                 return f"{_DUCKDB_EXACT_DIFF_MESSAGE}; column {column!r} has unknown type"
-            kind = _duckdb_diff_kind(column_type)
-            exact_by_kind = {
-                "integer": type(value) is int,
-                "varchar": isinstance(value, str),
-                "boolean": type(value) is bool,
-                "date": type(value) is dt.date,
-                "timestamp": isinstance(value, dt.datetime) and value.tzinfo is None,
-            }
-            exact = exact_by_kind.get(kind, False) if kind is not None else False
-            if not exact:
+            type_object = next(
+                (
+                    type_object
+                    for name, type_object in (column_type_objects or {}).items()
+                    if name.lower() == column.lower()
+                ),
+                None,
+            )
+            reason = value_fits(type_object or column_type, value)
+            if reason is not None:
                 return (
                     f"{_DUCKDB_EXACT_DIFF_MESSAGE}; source column {column!r} has value type "
-                    f"{type(value).__name__}, which is not an exact {column_type} round-trip"
+                    f"{type(value).__name__}, which is not an exact {column_type} round-trip: "
+                    f"{reason}"
                 )
     return None
 
 
-def _duckdb_unsupported_type_error(column_types: dict[str, str]) -> str | None:
+def _duckdb_unsupported_type_error(
+    column_types: dict[str, str],
+    column_type_objects: dict[str, Any] | None = None,
+    records: list[dict[str, Any]] | None = None,
+) -> str | None:
     """Return a clear unavailable reason for the first non-exact target type."""
     for column, column_type in column_types.items():
+        if records is not None and all(
+            next((value for name, value in record.items() if name.lower() == column.lower()), None)
+            is None
+            for record in records
+        ):
+            continue
+        type_object = (column_type_objects or {}).get(column)
+        if type_object is not None and nested_type_contains_unsupported_scalar(type_object):
+            return (
+                f"{_DUCKDB_EXACT_DIFF_MESSAGE}; column {column!r} has nested type "
+                f"{column_type}; nested DECIMAL/temporal values are not supported yet"
+            )
         if _duckdb_diff_kind(column_type) is None:
             return f"{_DUCKDB_EXACT_DIFF_MESSAGE}; column {column!r} has type {column_type}"
     return None
@@ -441,10 +458,18 @@ def _duckdb_unsupported_type_error(column_types: dict[str, str]) -> str | None:
 def _duckdb_key(
     record: dict[str, Any], key_columns: list[str], column_types: dict[str, str]
 ) -> tuple[Any, ...]:
-    return tuple(
-        _duckdb_compare_value(record.get(column), _duckdb_type_for(column_types, column) or "")
-        for column in key_columns
-    )
+    values: list[Any] = []
+    for column in key_columns:
+        value = record.get(column)
+        column_type = _duckdb_type_for(column_types, column)
+        if column_type is not None:
+            value = _duckdb_compare_value(value, column_type)
+        elif type(value) is Decimal:
+            # The keyed read happens before DuckDB returns catalog metadata.
+            # Expand exponent notation so the adapter cannot bind 1E+2 as 1.
+            value = decimal_plain(value)
+        values.append(value)
+    return tuple(values)
 
 
 def _full_scan_relation(config: DestinationConfig, table: str) -> str:
@@ -899,7 +924,10 @@ def compute_diff(
     # keyed fetch can never see — so that path keeps the full ``SELECT *`` scan.
     source_keys: set[tuple[Any, ...]] = set()
     for record, key_columns in zip(records, source_key_columns):
-        source_keys.add(tuple(record.get(column) for column in key_columns))
+        if isinstance(config, DuckDBDestinationConfig):
+            source_keys.add(_duckdb_key(record, key_columns, {}))
+        else:
+            source_keys.add(tuple(record.get(column) for column in key_columns))
 
     # keyed fetch is sound only when ``deleted`` is not the source-key
     # complement (mode != "replace") and there are records to key on (we read
@@ -948,6 +976,13 @@ def compute_diff(
             relation = _full_scan_relation(config, table)
             select_query = f"SELECT * FROM {relation}"  # noqa: S608 — trusted config
             dest_rows = fetch_rows(config, select_query, columns=[], field_hint=field_hint)
+    except DuckDBReadBackUnavailable as e:
+        return DiffResult(
+            total_source_rows=len(records),
+            total_destination_rows=None,
+            supported=False,
+            fallback_reason=str(e),
+        )
     except Exception as e:
         if isinstance(config, DuckDBDestinationConfig):
             # DuckDB documents that TIMESTAMPTZ fetches need the optional pytz
@@ -978,8 +1013,11 @@ def compute_diff(
         )
 
     column_types = dict(getattr(dest_rows, "column_types", {}))
+    column_type_objects = dict(getattr(dest_rows, "column_type_objects", {}))
     if isinstance(config, DuckDBDestinationConfig):
-        unsupported_type = _duckdb_unsupported_type_error(column_types)
+        unsupported_type = _duckdb_unsupported_type_error(
+            column_types, column_type_objects, records
+        )
         if unsupported_type:
             return DiffResult(
                 total_source_rows=len(records),
@@ -989,7 +1027,7 @@ def compute_diff(
                 display_fields=display_fields,
                 resolved_key_columns=resolved_key_columns or display_key_columns,
             )
-        source_type_error = _duckdb_source_value_error(records, column_types)
+        source_type_error = _duckdb_source_value_error(records, column_types, column_type_objects)
         if source_type_error:
             return DiffResult(
                 total_source_rows=len(records),

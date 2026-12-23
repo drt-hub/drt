@@ -56,4 +56,9 @@ def record_preview(record: dict[str, Any]) -> str:
     full record — which may hold PII — is never logged. Shared by the
     destinations that previously each defined an identical ``_record_preview``.
     """
-    return json.dumps(record, default=str)[:200]
+    try:
+        return json.dumps(record, default=str)[:200]
+    except TypeError:
+        # ``default`` does not apply to mapping keys. Fall back to the stable
+        # repr so a malformed key cannot replace the original row error.
+        return str(record)[:200]

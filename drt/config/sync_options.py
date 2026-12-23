@@ -1423,10 +1423,16 @@ class SyncConfig(BaseModel):
             {"manage_table", "on_schema_change", "version_column"} & destination.keys()
         )
         destination_type = destination.get("type")
-        if reserved and destination_type not in {"postgres", "mysql", "clickhouse", "sqlserver"}:
+        if reserved and destination_type not in {
+            "postgres",
+            "mysql",
+            "clickhouse",
+            "sqlserver",
+            "duckdb",
+        }:
             keys = ", ".join(reserved)
             raise ValueError(
-                f"destination key(s) {keys} are supported only for postgres, mysql, and clickhouse "
+                f"destination key(s) {keys} are supported only for postgres, mysql, clickhouse, "
                 "for built-in managed-table destinations; remove them for destination "
                 f"type {destination_type!r}."
             )
@@ -1485,15 +1491,23 @@ class SyncConfig(BaseModel):
     def _check_sqlserver_supported_shape(self) -> SyncConfig:
         if not isinstance(self.destination, SQLServerDestinationConfig):
             return self
+        if self.sync.mode == "replace" and self.sync.replace_strategy == "swap":
+            raise ValueError(
+                "SQL Server replace_strategy: swap is not supported yet; use "
+                "replace_strategy: truncate."
+            )
+        if self.sync.mode == "replace" and (
+            self.destination.manage_table or "on_schema_change" in self.destination.model_fields_set
+        ):
+            # Managed DDL commits before the replace safety check could refuse.
+            raise ValueError(
+                "SQL Server managed tables (manage_table or on_schema_change) are not "
+                "supported with sync.mode: replace yet; create or alter the table separately."
+            )
         if self.sync.mode == "mirror":
             raise ValueError(
                 "SQL Server sync.mode: mirror is not supported yet; use append-only "
                 "insert or merge."
-            )
-        if self.sync.mode == "replace":
-            raise ValueError(
-                "SQL Server sync.mode: replace is not supported yet; use destination.mode: "
-                "merge or insert."
             )
         return self
 

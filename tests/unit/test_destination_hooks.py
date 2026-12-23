@@ -8,6 +8,7 @@ from unittest.mock import MagicMock
 import pytest
 
 from drt.cli.errors import Stage, infer_stage
+from drt.config.base import QueryTaggingConfig
 from drt.config.credentials import SQLiteProfile
 from drt.config.models import MySQLDestinationConfig, PostgresDestinationConfig, SyncConfig
 from drt.destinations.base import SyncResult
@@ -185,9 +186,26 @@ def test_mysql_destination_connect_forwards_timeouts(monkeypatch: pytest.MonkeyP
 class _Source:
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         self.rows = rows
+        self.query_tags: Any = None
+        self.hook_query_tags: Any = None
 
     def extract(self, _query: str, _profile: Any, *, query_tags: Any = None):
+        self.query_tags = query_tags
         yield from self.rows
+
+    def execute_hook(
+        self,
+        statements: list[HookExecutionStatement],
+        profile: Any,
+        context: Any,
+        query_tags: Any,
+    ) -> list[HookStatementOutcome]:
+        del profile, context
+        self.hook_query_tags = query_tags
+        return [
+            HookStatementOutcome("pre_extract", index, "success", 0.01)
+            for index, _ in enumerate(statements, 1)
+        ]
 
 
 class _Destination:
@@ -202,9 +220,12 @@ class _Destination:
         self.fail_hook = fail_hook
         self.fail_load = fail_load
         self.hook_mode = hook_mode
+        self.query_tags: Any = None
+        self.load_query_tags: Any = None
 
     def load(self, records: list[dict[str, Any]], config: Any, sync_options: Any) -> SyncResult:
-        del config, sync_options
+        del config
+        self.load_query_tags = sync_options._query_tags
         self.events.append("load")
         if self.fail_load:
             return SyncResult(failed=len(records))
@@ -229,7 +250,8 @@ class _Destination:
         context: Any,
         query_tags: Any,
     ) -> list[HookStatementOutcome]:
-        del config, context, query_tags
+        del config, context
+        self.query_tags = query_tags
         self.events.append("post_load")
         if self.hook_mode == "generic_error":
             raise RuntimeError("driver echoed SELECT secret_password FROM credentials")
@@ -294,13 +316,22 @@ def _sync(
     )
 
 
-def test_post_load_runs_after_finalize_and_before_state_promotion(tmp_path: Path) -> None:
+def test_post_load_runs_after_finalize_and_keeps_non_hook_tags_unchanged(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("drt.engine.sync.new_run_id", lambda: "query-run")
     destination = _Destination()
+    source = _Source([{"id": 1, "updated_at": "2026-12-10T00:00:00+00:00"}])
     observer = MagicMock(spec=NullObserver)
 
     result = run_sync(
-        _sync(),
-        _Source([{"id": 1, "updated_at": "2026-12-10T00:00:00+00:00"}]),  # type: ignore[arg-type]
+        _sync(
+            hooks={
+                "pre_extract": [{"sql": "SELECT 1"}],
+                "post_load": [{"sql": "SELECT '{{ rows_synced }}'"}],
+            }
+        ),
+        source,  # type: ignore[arg-type]
         destination,  # type: ignore[arg-type]
         SQLiteProfile(type="sqlite", database=":memory:"),
         tmp_path,
@@ -310,9 +341,48 @@ def test_post_load_runs_after_finalize_and_before_state_promotion(tmp_path: Path
     )
 
     assert result.success == 1
-    assert result.hook_outcomes == [{"phase": "post_load", "index": 1, "status": "success"}]
+    assert result.hook_outcomes == [
+        {"phase": "pre_extract", "index": 1, "status": "success"},
+        {"phase": "post_load", "index": 1, "status": "success"},
+    ]
     assert destination.events == ["load", "finalize", "post_load"]
+    expected_tags = {"app": "drt", "sync": "destination_hook", "run_id": "query-run"}
+    assert source.query_tags == expected_tags
+    assert destination.load_query_tags == expected_tags
+    assert source.hook_query_tags == expected_tags
+    assert destination.query_tags == {**expected_tags, "sync_run_id": result.sync_run_id}
+    assert destination.query_tags["sync_run_id"] == result.sync_run_id
     observer.on_sync_completed.assert_called_once()
+
+
+def test_post_load_engine_sync_run_id_wins_over_extra_tag(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("drt.engine.sync.new_run_id", lambda: "query-run")
+    destination = _Destination()
+    source = _Source([{"id": 1, "updated_at": "2026-12-10T00:00:00+00:00"}])
+
+    result = run_sync(
+        _sync(),
+        source,  # type: ignore[arg-type]
+        destination,  # type: ignore[arg-type]
+        SQLiteProfile(type="sqlite", database=":memory:"),
+        tmp_path,
+        query_tagging=QueryTaggingConfig(extra={"sync_run_id": "custom-sync-run"}),
+        allow_hooks=True,
+        hook_entry_point="test",
+    )
+
+    expected_tags = {
+        "app": "drt",
+        "sync": "destination_hook",
+        "run_id": "query-run",
+        "sync_run_id": "custom-sync-run",
+    }
+    assert source.query_tags == expected_tags
+    assert destination.load_query_tags == expected_tags
+    assert result.sync_run_id != "custom-sync-run"
+    assert destination.query_tags == {**expected_tags, "sync_run_id": result.sync_run_id}
 
 
 def test_post_load_failure_carries_partial_counts_and_does_not_promote_state(

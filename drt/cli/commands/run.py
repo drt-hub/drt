@@ -35,7 +35,6 @@ import signal
 import sys
 import threading
 import time
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -46,16 +45,8 @@ import typer
 from drt import __version__
 
 if TYPE_CHECKING:
-    from drt.config.base import QueryTaggingConfig
     from drt.config.models import SyncConfig
     from drt.config.profiles import ProfileConfigLike
-    from drt.destinations.base import Destination  # noqa: F401 — _RunContext field
-    from drt.sources.base import Source
-    from drt.state.ai import AiCacheStore
-    from drt.state.audit_trail import ComplianceAuditTrail
-    from drt.state.dlq import DlqBackend
-    from drt.state.history import HistoryStore
-    from drt.state.idempotency import IdempotencyLedger
     from drt.state.manager import StateStore
 
 
@@ -86,6 +77,7 @@ from drt.cli.output import (
     print_sync_result,
     print_sync_start,
 )
+from drt.engine.invocation import SyncInvocationContext, build_observer, run_sync_once
 
 
 class LogFormat(str, Enum):
@@ -107,88 +99,20 @@ from drt.cli._logging import _configure_json_logging  # noqa: E402
 # ---------------------------------------------------------------------------
 
 
-@dataclass
-class _RunContext:
-    """Shared context for executing a single sync within ``run()``."""
+def _force_exit(signum: int) -> None:
+    """Hard-exit after the shutdown grace period, leaving no paid AI call behind."""
+    # Only loaded when a sync uses that provider; never import it from here.
+    claude_code = sys.modules.get("drt.ai.providers.claude_code")
+    try:
+        if claude_code is not None:
+            claude_code.kill_running_children()
+    finally:
+        os._exit(_exit_code_for_signal(signum))
 
-    source: Source
-    state_mgr: StateStore
-    history_mgr: HistoryStore | None
-    dlq_store: DlqBackend
-    history_retention_days: int
-    json_mode: bool
-    dry_run: bool
-    verbose: bool
-    quiet: bool
-    log_json: bool
-    cursor_value: str | None
-    # ADR 0021 section 5: range overrides for the one selected sync.backfill. Only
-    # ever set when run() validated exactly one selected backfill sync.
-    backfill_start: str | None = None
-    backfill_end: str | None = None
-    # Cooperative shutdown flag — set by SIGTERM/SIGINT handler in run().
-    # Each engine call checks this between batches and exits gracefully.
-    stop_event: threading.Event | None = None
-    # Explicit signal to the engine so sync.backfill can refuse the temporary
-    # pre-slice-4 full-refresh combination before extraction.
-    full_refresh: bool = False
-    # Diff preview (#413) — when both dry_run and compute_diff are True,
-    # the engine populates result.diff for the renderer to display.
-    compute_diff: bool = False
-    diff_limit: int = 20
-    diff_fields: list[str] | None = None
-    # Sampling (#774) — cap extraction at N rows per sync; watermarks frozen.
-    extract_limit: int | None = None
-    # Project vars (#783) — resolved `vars:` + DRT_VAR_* + --vars, for var()
-    # in model SQL. The YAML side is applied at load_syncs time.
-    vars: dict[str, Any] | None = None
-    # Checked-in project vars only, kept separate from invocation overrides for
-    # hook rendering (ADR 0022).
-    project_vars: dict[str, Any] | None = None
-    # Query tagging (#768) — drt_project.yml's query_tagging: block, passed
-    # straight through to run_sync().
-    query_tagging: QueryTaggingConfig | None = None
-    # Invocation-level correlation id (#762) — one per `drt run` process,
-    # generated once by run() and threaded through every sync it executes.
-    # Always a real value in production; the "" default only exists because
-    # a dataclass field can't be required once a preceding field (above) has
-    # a default — every real construction site sets it explicitly.
-    # See drt._identifiers.
-    run_id: str = ""
-    # Warehouse-backed idempotency ledger (#1099) — None unless
-    # state.backend: warehouse and state.idempotency: true.
-    idempotency_ledger: IdempotencyLedger | None = None
-    ai_cache: AiCacheStore | None = None
-    # Compliance audit trail (#1100) — None unless state.backend: warehouse
-    # and state.audit_trail.enabled: true; fields/retain_days come straight
-    # from state.audit_trail, project-wide (not per-sync like the ledger).
-    audit_trail: ComplianceAuditTrail | None = None
-    audit_fields: list[str] | None = None
-    audit_retain_days: int = 30
-    # Explicit operator override for run-time delete guards (#1218).
-    force_guards: bool = False
-    # ``drt apply`` narrows that override to the reviewed plan. Ordinary
-    # ``drt run`` leaves these unset and keeps force-all run-time semantics.
-    reviewed_forced_guards: set[str] | None = None
-    reviewed_guard_deletes: int | None = None
-    reviewed_guard_baseline: int | None = None
-    # Plan/apply lineage (#1222): set only by ``drt apply``, recorded on the
-    # history entry. Ordinary ``drt run`` leaves both unset.
-    plan_id: str | None = None
-    approved_by: str | None = None
-    # Exact replay (#1221): omit from ordinary apply/run artifacts and history.
-    exact: bool | None = None
-    # Where the project lives. ``drt run`` is always invoked from it; the MCP
-    # server may not be, so ``drt apply`` passes it explicitly.
-    project_dir: Path = Path(".")
-    # Fail-closed engine opt-in. Only the `drt run` command sets this true;
-    # build/apply and other `_run_one` reusers retain the false default.
-    allow_backfill_execution: bool = False
-    # ADR 0022 PR 2: only the normal `drt run` write path may execute hooks.
-    allow_hooks: bool = False
-    hook_entry_point: str = "library"
-    # Loaded project, used by the engine's pre-extraction fail-closed hook gate.
-    project: Any | None = None
+
+# Backwards-compatible CLI name.  The actual context is shared with MCP and
+# serve so the preparation and safety flags cannot drift between entry points.
+_RunContext = SyncInvocationContext
 
 
 def _build_observer(sync: SyncConfig, ctx: _RunContext, wm_storage: Any) -> Any:
@@ -202,24 +126,7 @@ def _build_observer(sync: SyncConfig, ctx: _RunContext, wm_storage: Any) -> Any:
     runs, since nothing is actually sent, and exact replay, since persisting
     a failed row would write the decrypted payload back to durable storage.
     """
-    from drt.engine.observer import (
-        CompositeObserver,
-        DlqObserver,
-        LoggingObserver,
-        StatePersistingObserver,
-        registered_extra_observers,
-    )
-
-    checkpoint_observer = StatePersistingObserver(ctx.state_mgr, wm_storage)
-    observers: list[Any] = [LoggingObserver(), checkpoint_observer]
-    if not ctx.dry_run and not ctx.exact and sync.sync.dlq is not None and sync.sync.dlq.enabled:
-        observers.append(DlqObserver(ctx.dlq_store, max_records=sync.sync.dlq.max_records))
-    # Enterprise extension point (#299, ADR 0008) — an audit-log observer
-    # registered via drt.engine.observer.register_extra_observer sees
-    # every sync_started/sync_completed this run fires, same as the
-    # built-in observers above. Empty by default (no OSS behavior change).
-    observers.extend(registered_extra_observers())
-    return CompositeObserver(observers, checkpoint_observer=checkpoint_observer)
+    return build_observer(sync, ctx, wm_storage)
 
 
 def _run_one(
@@ -229,8 +136,6 @@ def _run_one(
 ) -> tuple[str, dict[str, object], bool]:
     """Execute a single sync and return (name, result_dict, had_error)."""
     from drt import telemetry
-    from drt.engine.sync import run_sync
-    from drt.security import PermissionAction, get_permission_checker
 
     t0 = time.monotonic()
     started_at = datetime.now(timezone.utc).isoformat()  # for #784 degraded-alert context
@@ -240,86 +145,41 @@ def _run_one(
     return_value: tuple[str, dict[str, object], bool]
     try:
         try:
-            from drt.ai import ensure_ai_execution_allowed
+            prepared_destination: list[Any] = []
 
-            ensure_ai_execution_allowed(
-                sync,
-                dry_run=ctx.dry_run,
-                entrypoint="run",
-                execution_enabled=not ctx.dry_run,
-            )
-            # Enterprise extension point (#298, ADR 0008) — no-op under the OSS
-            # default (AllowAllPermissionChecker); raises PermissionDeniedError if
-            # an Enterprise checker is registered and denies this sync.
-            get_permission_checker().check(PermissionAction.RUN, sync.name)
+            def destination_factory(selected_sync: SyncConfig) -> Any:
+                destination = get_destination(selected_sync)
+                prepared_destination.append(destination)
+                return destination
 
-            # Setup (destination/watermark-storage/observer construction) is
-            # inside this try too (#778 review) -- previously a failure here
-            # (e.g. a destination's __init__ validating a config value)
-            # propagated out of _run_one entirely uncaught, skipping this
-            # sync's entry rather than recording it as a structured failure.
-            # None of these three are referenced below by the failure branch,
-            # only by the success path, so widening the try changes nothing
-            # about what a run_sync() failure itself reports.
-            dest = get_destination(sync)
-            wm_storage = get_watermark_storage(sync, ctx.project_dir)
-            observer = _build_observer(sync, ctx, wm_storage)
             if not ctx.json_mode and not ctx.dry_run and not ctx.quiet:
                 print_sync_start(sync.name, ctx.dry_run)
             if ctx.log_json:
                 logging.info("sync_started", extra={"sync": sync.name})
 
-            result = run_sync(
+            result = run_sync_once(
                 sync,
-                ctx.source,
-                dest,
+                ctx,
                 profile,
-                ctx.project_dir,
-                ctx.dry_run,
-                ctx.state_mgr,
-                watermark_storage=wm_storage,
-                cursor_value_override=(
-                    ctx.cursor_value if sync.sync.mode == "incremental" else None
-                ),
-                history_manager=ctx.history_mgr,
-                history_retention_days=ctx.history_retention_days,
-                stop_event=ctx.stop_event,
-                compute_diff=ctx.compute_diff,
-                diff_limit=ctx.diff_limit,
-                diff_fields=ctx.diff_fields,
-                observer=observer,
-                extract_limit=ctx.extract_limit,
-                vars=ctx.vars,
-                project_vars=ctx.project_vars,
-                project=ctx.project,
-                query_tagging=ctx.query_tagging,
-                run_id=ctx.run_id,
-                idempotency_ledger=ctx.idempotency_ledger,
-                ai_cache=ctx.ai_cache,
-                audit_trail=ctx.audit_trail,
-                audit_fields=ctx.audit_fields,
-                audit_retain_days=ctx.audit_retain_days,
-                force_guards=ctx.force_guards,
-                reviewed_forced_guards=ctx.reviewed_forced_guards,
-                reviewed_guard_deletes=ctx.reviewed_guard_deletes,
-                reviewed_guard_baseline=ctx.reviewed_guard_baseline,
-                plan_id=ctx.plan_id,
-                approved_by=ctx.approved_by,
-                exact=ctx.exact,
-                full_refresh=ctx.full_refresh,
-                allow_hooks=ctx.allow_hooks,
-                hook_entry_point=ctx.hook_entry_point,
-                allow_backfill_execution=ctx.allow_backfill_execution,
-                backfill_start=ctx.backfill_start if sync.sync.backfill is not None else None,
-                backfill_end=ctx.backfill_end if sync.sync.backfill is not None else None,
-                ai_preview=ctx.verbose,
-                allow_ai_execution=not ctx.dry_run,
+                destination_factory=destination_factory,
+                watermark_factory=get_watermark_storage,
             )
+            dest = prepared_destination[0]
         except Exception as e:
-            from drt.cli.errors import format_error, render_to_console
+            from drt.cli.errors import FormattedError, Stage, format_error, render_to_console
 
             elapsed = round(time.monotonic() - t0, 2)
-            fe = format_error(sync.name, e)
+            fe = (
+                FormattedError(
+                    sync_name=sync.name,
+                    stage=Stage.UNKNOWN,
+                    error_type=type(e).__name__,
+                    message=str(e),
+                    suggestion=None,
+                )
+                if getattr(e, "_drt_invocation_no_stage", False)
+                else format_error(sync.name, e)
+            )
             entry: dict[str, object] = {
                 "name": sync.name,
                 "status": "failed",
@@ -1415,7 +1275,7 @@ def run(
                     f"Finishing current batch — force-exit in 30s.[/yellow]"
                 )
             # Watchdog: if shutdown takes > 30s, hard-exit.
-            timer = threading.Timer(30.0, lambda: os._exit(_exit_code_for_signal(signum)))
+            timer = threading.Timer(30.0, _force_exit, args=(signum,))
             timer.daemon = True
             timer.start()
             force_timer["t"] = timer
@@ -1456,6 +1316,8 @@ def run(
             force_guards=force_guards,
             allow_hooks=True,
             hook_entry_point="drt run",
+            allow_ai_execution=True,
+            ai_entry_point="run",
             allow_backfill_execution=True,
             project=project,
         )

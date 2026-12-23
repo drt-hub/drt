@@ -18,6 +18,8 @@ destination:
   table: activation.users
   mode: merge                 # insert | merge
   upsert_key: [user_id]       # required for merge
+  manage_table: true          # optional; create/reconcile the table before loading
+  on_schema_change: append_new_columns  # fail | ignore | append_new_columns
 ```
 
 `table` is a one- or two-part database-local name. Unqualified names use
@@ -33,6 +35,44 @@ metadata before every merge. This constraint check is mandatory even when
 `introspect_schema: false` (that setting only disables type/schema inspection),
 so merge performs this one key-metadata read before writing.
 `mode: insert` is append-only and does not imply idempotency.
+
+The sync-level `mode: replace` supports `replace_strategy: truncate` only:
+
+```yaml
+sync:
+  mode: replace
+  replace_strategy: truncate  # the only SQL Server strategy
+```
+
+`replace_strategy: swap` is rejected during sync configuration validation with a
+`not supported yet` error. The SQL Server destination does not stage or rename a
+shadow table. `manage_table` and `on_schema_change` are also rejected with
+`mode: replace`.
+
+Each batch commits separately, so readers can see a partly loaded table while the
+sync runs. With `on_error: skip`, rows that fail are missing from the table until a
+later run succeeds, and the run reports them as failed.
+
+A model that returns no rows leaves the table as it is, like `mode: replace` on every
+other destination.
+
+### Managed destination tables
+
+`manage_table` and `on_schema_change` follow the shared managed-table contract: a missing table
+is created only when `manage_table: true`, and `append_new_columns` adds nullable columns with
+`ALTER TABLE ... ADD`. drt never drops, renames, retypes, or changes constraints. SQL Server uses
+bracket-quoted, schema-qualified DDL; declared `sync.columns` types take precedence over source
+cursor metadata, with a conservative `NVARCHAR(MAX)` fallback. String, JSON, and fallback key
+columns are bounded to `NVARCHAR(450)` so a generated PRIMARY KEY remains indexable. Existing
+`mode: merge` tables must already have an exact, unfiltered PRIMARY KEY or UNIQUE index covering
+`upsert_key`; drt verifies it but never creates or changes it. Identity, computed, rowversion, and
+temporal generated columns are treated as destination-generated and cannot be supplied by the
+model output. SQL Server identifiers are matched case-insensitively, while key-value duplicate
+checks also respect the target column collation.
+
+`drt run --dry-run` and `drt plan` show managed `CREATE TABLE` / `ALTER TABLE` statements without
+executing them. SQL Server remains partial plan coverage because mirror and full target diff
+support are not implemented.
 
 With `on_error: skip`, SQL Server writes the batch in one transaction first. If
 one row fails, the batch is rolled back and replayed row by row, with one
@@ -57,12 +97,31 @@ to every row. Connection/timeout failures, including `OperationalError`,
 `InterfaceError`, `MSSQLDriverException`, `20003`, `20006`, `20047`, and
 `08S01`, are delivery-unknown and reset the connection.
 
-`sync.mode: replace` is not supported yet: the destination opens a separate
-transaction for each batch, so a destructive `DELETE` cannot be committed
-atomically with all later inserts. Use destination `mode: merge` or `insert`.
-Mirror mode, `replace_strategy: swap` and other staging strategies, managed DDL
-(`manage_table` / `on_schema_change`), custom destination hooks, and windowed
-backfill are also not supported yet; configuration is rejected before any write.
+`replace_strategy: truncate` first performs a read-only preflight. It refuses
+before issuing any destructive statement, naming the reason, when the target is
+referenced by a foreign key, has a security policy, is system-versioned/temporal,
+or the executing principal lacks the `ALTER` permission required by
+`TRUNCATE TABLE`. If the safety or permission metadata cannot be verified, drt
+also refuses; it never falls back silently to `DELETE`.
+
+After the preflight, drt issues `TRUNCATE TABLE` once and inserts each batch in
+its own transaction. The resulting failure/interruption contract is explicit:
+
+- A preflight refusal leaves the existing table and its rows unchanged.
+- If the first batch fails before its transaction commits, a confirmed rollback
+  leaves the existing table unchanged. If transaction delivery is unknown, the
+  table may contain either the old rows or a partial replacement and must be
+  inspected before replay.
+- Once a batch commits, those rows are durable. A later failed or interrupted
+  run leaves the committed replacement prefix in the table; it does not restore
+  earlier rows. With `on_error: skip`, rows that replay successfully in the
+  failed batch may also be committed, while failed rows are omitted. The old
+  rows are gone even if every new row fails, and an interruption during this
+  row-by-row retry can leave the table empty or partly filled.
+- An interruption never triggers a finalize-time repair or a hidden `DELETE`.
+  Resume deliberately with another replace run after inspecting the table.
+
+Mirror mode, custom destination hooks, and windowed backfill remain unsupported.
 
 The connector reserves a conservative 2,000 bound-value budget. Complex Python
 dict/list values are encoded as canonical JSON text; SQL Server has no native

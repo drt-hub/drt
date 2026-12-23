@@ -14,10 +14,12 @@ from drt.ai.contract import (
     BatchCapableAiClient,
     FakeAiClient,
     ensure_ai_execution_allowed,
+    ensure_ai_provider_allowed_on_server,
     get_ai_client,
     redact_prompt_preview,
 )
 from drt.ai.providers.anthropic import AnthropicAdapter
+from drt.ai.providers.claude_code import ClaudeCodeAdapter
 from drt.ai.providers.gemini import GeminiAdapter
 from drt.ai.providers.openai import OpenAIAdapter
 
@@ -34,10 +36,12 @@ __all__ = [
     "AiUsage",
     "BatchCapableAiClient",
     "AnthropicAdapter",
+    "ClaudeCodeAdapter",
     "GeminiAdapter",
     "OpenAIAdapter",
     "FakeAiClient",
     "ensure_ai_execution_allowed",
+    "ensure_ai_provider_allowed_on_server",
     "get_ai_client",
     "redact_prompt_preview",
 ]

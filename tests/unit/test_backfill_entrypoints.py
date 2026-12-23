@@ -37,14 +37,11 @@ def test_every_production_run_sync_caller_is_enumerated_and_fail_closed() -> Non
     assert _engine_calls() == {
         # plan/apply preview: never executes windows
         "drt/cli/_plan_runner.py": None,
-        # Airflow/Prefect and drt serve share this runner: refused
-        "drt/integrations/_runner.py": None,
+        # Shared CLI/MCP/serve invocation seam: only callers that explicitly
+        # enable backfill execution may execute backfill windows.
+        "drt/engine/invocation.py": "ctx.allow_backfill_execution",
         # drt test's offline unit-test runner: refused if it ever sees backfill
         "drt/engine/unit_test_runner.py": None,
-        # MCP is the one non-CLI execution entry point allowed in slice 3
-        "drt/mcp/tools/run_sync.py": "True",
-        # `_RunContext` selects CLI run vs build/apply below
-        "drt/cli/commands/run.py": "ctx.allow_backfill_execution",
         # Dagster resource/assets/legacy assets (and sensor-triggered runs): refused
         "integrations/dagster-drt/dagster_drt/resource.py": None,
         "integrations/dagster-drt/dagster_drt/assets.py": None,

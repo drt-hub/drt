@@ -160,11 +160,12 @@ def _postgres_prepare_rejects_statement(exc: BaseException, sql: str) -> bool:
 
 
 def _validate_postgres_hook_statement(sql: str, *, original_sql: str | None = None) -> None:
-    """Apply local checks to the exact SQL sent and its untagged statement.
+    """Apply local checks to the exact tagged SQL sent and its raw statement.
 
     PostgreSQL query tags are a leading comment, so statement classification
-    uses the untagged SQL while the semicolon/shape guard also covers the final
-    tagged text passed to the driver.
+    uses the raw SQL while the semicolon/shape guard also covers the final
+    tagged text passed to the driver. Both are checked because the tagged text
+    is the actual hook statement sent inside PREPARE.
     """
     statement_sql = sql if original_sql is None else original_sql
     try:

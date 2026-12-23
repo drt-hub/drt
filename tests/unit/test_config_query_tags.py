@@ -4,6 +4,9 @@ from __future__ import annotations
 
 import re
 
+import pytest
+
+from drt.config.base import QueryTaggingConfig
 from drt.config.query_tags import (
     build_query_tags,
     new_run_id,
@@ -55,6 +58,29 @@ def test_render_comment_header_strips_newlines() -> None:
     header = render_comment_header({"sync": "a\nb\rc"})
     assert "\n" not in header
     assert "\r" not in header
+
+
+def test_render_comment_header_preserves_quotes() -> None:
+    header = render_comment_header({"sync": "a'b\"c"})
+
+    assert "a'b\"c" in header
+
+
+@pytest.mark.parametrize("text", ["*;/", "**//", "*\n/", "*/", "/*", "/;*", "*/;*/"])
+@pytest.mark.parametrize("in_key", [True, False])
+def test_render_comment_header_is_one_comment_for_any_key_or_value(text: str, in_key: bool) -> None:
+    tags = {f"team{text}x": "growth"} if in_key else {"team": f"a{text}x"}
+    header = render_comment_header(tags)
+
+    assert header.startswith("/* drt ") and header.endswith(" */")
+    assert not re.search(r"\*/|/\*|;|[\r\n]", header[2:-2])
+
+
+def test_existing_extra_keys_with_spaces_or_slashes_still_work() -> None:
+    config = QueryTaggingConfig(extra={"cost center/team": "growth"})
+    header = render_comment_header(build_query_tags("s", "r", config.extra))
+
+    assert header == "/* drt app=drt sync=s run_id=r cost center/team=growth */"
 
 
 def test_normalize_bigquery_label_lowercases_and_substitutes() -> None:

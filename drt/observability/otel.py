@@ -11,7 +11,9 @@ import atexit
 import importlib
 import logging
 import os
+import sys
 import threading
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Literal, cast
@@ -203,6 +205,107 @@ def _warn_once(message: str) -> None:
         _STATE.warned = True
 
 
+def warn_observability(message: str) -> None:
+    """Emit one bounded warning for best-effort observability failures."""
+    try:
+        _warn_once(message)
+    except Exception:
+        # Logging must never become part of a sync's failure surface.
+        return None
+
+
+class _SafeSpan:
+    """Span facade whose instrumentation methods cannot affect a sync."""
+
+    def __init__(self, span: Any = None) -> None:
+        self._span = span
+
+    def set_attribute(self, key: str, value: Any) -> None:
+        if self._span is None:
+            return
+        try:
+            self._span.set_attribute(key, value)
+        except Exception:
+            warn_observability("OTel span attribute write failed; continuing without tracing.")
+
+    def add_event(self, name: str, attributes: dict[str, Any] | None = None) -> None:
+        if self._span is None:
+            return
+        try:
+            self._span.add_event(name, attributes=attributes)
+        except Exception:
+            warn_observability("OTel span event write failed; continuing without tracing.")
+
+    def record_exception(self, exception: BaseException) -> None:
+        if self._span is None:
+            return
+        try:
+            self._span.record_exception(exception)
+        except Exception:
+            warn_observability("OTel exception recording failed; continuing without tracing.")
+
+    def set_status(self, status: Any) -> None:
+        if self._span is None:
+            return
+        try:
+            self._span.set_status(status)
+        except Exception:
+            warn_observability("OTel span status update failed; continuing without tracing.")
+
+    def end(self) -> None:
+        if self._span is None:
+            return
+        try:
+            self._span.end()
+        except Exception:
+            warn_observability("OTel span finalization failed; continuing without tracing.")
+
+
+@contextmanager
+def safe_start_as_current_span(
+    tracer: Any,
+    name: str,
+    *,
+    context: Any = None,
+    **kwargs: Any,
+) -> Any:
+    """Start a span without allowing tracer/exporter failures to escape."""
+    manager: Any = None
+    entered = False
+    span = _SafeSpan()
+    try:
+        start_kwargs = dict(kwargs)
+        if context is not None:
+            start_kwargs["context"] = context
+        manager = tracer.start_as_current_span(name, **start_kwargs)
+        span = _SafeSpan(manager.__enter__())
+        entered = True
+    except Exception:
+        warn_observability("OTel span creation failed; continuing without tracing.")
+        manager = None
+
+    try:
+        yield span
+    finally:
+        if manager is not None and entered:
+            try:
+                # Do not let a tracer context manager suppress the sync's real
+                # exception, and do not let its cleanup error mask it either.
+                manager.__exit__(*sys.exc_info())
+            except Exception:
+                warn_observability("OTel span cleanup failed; continuing without tracing.")
+
+
+def safe_start_span(tracer: Any, name: str, *, context: Any = None) -> _SafeSpan:
+    """Start a non-current span through the same failure-isolated facade."""
+    try:
+        kwargs = {} if context is None else {"context": context}
+        return _SafeSpan(tracer.start_span(name, **kwargs))
+    except Exception:
+        warn_observability("OTel span creation failed; continuing without tracing.")
+        return _SafeSpan()
+
+
 def _initialize_if_needed() -> None:
     if _STATE.initialized:
         return
@@ -339,7 +442,12 @@ def get_tracer() -> Tracer:
     Subsequent calls reuse the initialized provider.
     """
 
-    _initialize_if_needed()
+    try:
+        _initialize_if_needed()
+    except Exception:
+        warn_observability("OTel initialization failed; falling back to no-op tracing.")
+        _STATE.tracer, _STATE.meter = _load_noop_tracer_and_meter()
+        _STATE.initialized = True
     if _STATE.tracer is not None:
         return _STATE.tracer
     # defensive: should not happen — every code path in _initialize_if_needed()
@@ -357,7 +465,12 @@ def get_meter() -> Meter:
     Subsequent calls reuse the initialized provider.
     """
 
-    _initialize_if_needed()
+    try:
+        _initialize_if_needed()
+    except Exception:
+        warn_observability("OTel initialization failed; falling back to no-op metrics.")
+        _STATE.tracer, _STATE.meter = _load_noop_tracer_and_meter()
+        _STATE.initialized = True
     if _STATE.meter is not None:
         return _STATE.meter
     # defensive: should not happen — every code path in _initialize_if_needed()
