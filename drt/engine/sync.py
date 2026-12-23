@@ -113,6 +113,20 @@ from drt.engine.resolver import (
     resolve_windowed_model_ref,
 )
 from drt.observability import build_status, get_tracer
+from drt.observability.ai_spans import (
+    capture_current_context,
+    generation_span,
+    mark_ai_provider_exception,
+    sanitized_description,
+    sanitized_exception,
+    set_generation_error,
+    set_generation_result,
+)
+from drt.observability.otel import (
+    safe_start_as_current_span,
+    safe_start_span,
+    warn_observability,
+)
 from drt.sources.base import (
     HookExecutionStatement,
     HookStatementOutcome,
@@ -622,12 +636,14 @@ def _estimate_ai_tokens_with_policy(
         error: BaseException
         try:
             return adapter.estimate_tokens(request)
-        except ImportError:
+        except ImportError as exc:
+            mark_ai_provider_exception(exc)
             raise
         except RuntimeError as exc:
             # Setup errors are actionable and must not be retried. Provider
             # operation errors carry request metadata and are retryable here.
             if not hasattr(exc, "request_sent"):
+                mark_ai_provider_exception(exc)
                 raise
             error = exc
         except Exception as exc:  # noqa: BLE001 - adapters may be test doubles
@@ -635,6 +651,7 @@ def _estimate_ai_tokens_with_policy(
         request_sent = bool(getattr(error, "request_sent", False))
         kind = adapter.classify_error(error, request_sent=request_sent)
         if kind != "retryable" or attempts >= max_attempts:
+            mark_ai_provider_exception(error)
             raise error
         if (
             delay := _retry_delay(
@@ -846,6 +863,8 @@ def _generate_ai_with_policy(
             error_category=outcome.error_category,
             retry_after_seconds=outcome.retry_after_seconds,
             attempts=attempts,
+            response_model=outcome.response_model,
+            response_id=outcome.response_id,
         )
         if outcome.kind != "retryable" or attempts >= max_attempts:
             return outcome
@@ -864,6 +883,14 @@ def _generate_ai_with_policy(
 _AI_CANCELLATION_GRACE_SECONDS = 1.0
 
 
+def _set_span_status_best_effort(span: Any, *, ok: bool, description: str = "") -> None:
+    """Set a span status without changing the sync's outcome."""
+    try:
+        span.set_status(build_status(ok=ok, description=description))
+    except Exception:
+        warn_observability("OTel span status update failed; continuing without tracing.")
+
+
 def _execute_ai_batch(
     record_batch: list[dict[str, Any]],
     config: Any,
@@ -880,8 +907,15 @@ def _execute_ai_batch(
     cache_seen: set[str] | None = None,
     prompt_template: str | None = None,
     prompt_source: dict[str, Any] | None = None,
-) -> tuple[list[dict[str, Any]], list[tuple[int, dict[str, Any], AiOutcome]]]:
-    """Enrich a bounded batch concurrently, preserving input order."""
+    ai_parent_context: Any = None,
+    shutdown_event: threading.Event | None = None,
+) -> tuple[list[dict[str, Any]], list[tuple[int, dict[str, Any], AiOutcome]], list[int]]:
+    """Enrich a bounded batch concurrently, preserving input order.
+
+    The third return value contains original row indices cancelled before a
+    provider call was made.  They are intentionally separate from failures:
+    cancellation is replayable work, not a DLQ outcome.
+    """
     requests: list[tuple[int, dict[str, Any], AiRequest]] = []
     request_by_index: dict[int, AiRequest] = {}
     cached_successes: list[tuple[int, dict[str, Any]]] = []
@@ -889,6 +923,9 @@ def _execute_ai_batch(
     effective_prompt = prompt_template if prompt_template is not None else config.prompt
     assert effective_prompt is not None
     limiter = _ai_limiter(config, sync_options)
+    ai_parent_context = (
+        ai_parent_context if ai_parent_context is not None else capture_current_context()
+    )
     estimates: list[int] = []
     stop_event = threading.Event()
     for index, record in enumerate(record_batch):
@@ -942,12 +979,20 @@ def _execute_ai_batch(
         item: tuple[int, dict[str, Any], AiRequest],
     ) -> tuple[int, dict[str, Any], AiOutcome]:
         index, record, request = item
-        if stop_event.is_set():
+        if stop_event.is_set() or (shutdown_event is not None and shutdown_event.is_set()):
             return index, record, AiOutcome("delivery_unknown", error_category="cancelled")
         try:
-            outcome = _generate_ai_with_policy(
-                adapter, request, sync_options.retry, limiter, stop_event
-            )
+            with generation_span(request, ai_parent_context) as span:
+                try:
+                    outcome = _generate_ai_with_policy(
+                        adapter, request, sync_options.retry, limiter, stop_event
+                    )
+                except BaseException as error:
+                    mark_ai_provider_exception(error)
+                    set_generation_error(span, error)
+                    stop_event.set()
+                    raise
+                set_generation_result(span, outcome, provider=request.provider)
         except BaseException:
             stop_event.set()
             raise
@@ -988,6 +1033,7 @@ def _execute_ai_batch(
         worker_thread.start()
 
     stopped_after_failure = False
+    cancelled_indices: list[int] = []
     for _ in requests:
         kind, payload = result_queue.get()
         if kind == "error":
@@ -1000,6 +1046,7 @@ def _execute_ai_batch(
                 worker_thread.join(max(0.0, deadline - time.monotonic()))
             raise payload
         if payload[2].error_category == "cancelled":
+            cancelled_indices.append(payload[0])
             continue
         completed.append(payload)
         if (
@@ -1053,7 +1100,7 @@ def _execute_ai_batch(
         else:
             failures.append((index, record, outcome))
     successes = [successes_by_index[index] for index in sorted(successes_by_index)]
-    return successes, failures
+    return successes, failures, sorted(cancelled_indices)
 
 
 class _stage_ctx:
@@ -1500,7 +1547,8 @@ def run_sync(
         # second time by the context manager's __exit__. This also makes the
         # real-OTel and no-op paths behave identically (the no-op span's
         # __exit__ records nothing).
-        with tracer.start_as_current_span(
+        with safe_start_as_current_span(
+            tracer,
             "drt.sync.run",
             record_exception=False,
             set_status_on_exception=False,
@@ -1513,6 +1561,7 @@ def run_sync(
             run_span.set_attribute("sync.run_id", sync_run_id)
             if run_id is not None:
                 run_span.set_attribute("run.id", run_id)
+            run_ai_parent_context = capture_current_context()
             try:
                 body: Callable[..., SyncResult] = (
                     partial(
@@ -1557,6 +1606,7 @@ def run_sync(
                     ai_cache=ai_cache,
                     ai_preview=ai_preview,
                     allow_ai_execution=allow_ai_execution,
+                    ai_parent_context=run_ai_parent_context,
                     diff_fields=diff_fields,
                 )
             except BaseException as exc:
@@ -1564,10 +1614,14 @@ def run_sync(
                 if backfill is not None:
                     _attach_backfill_failure_metadata(exc, total_result)
                 _mark_post_load_replay_warning(exc, total_result, observer, sync.name)
-                run_span.record_exception(exc)
-                run_span.set_status(build_status(ok=False, description=str(exc)))
+                run_span.record_exception(sanitized_exception(exc))
+                _set_span_status_best_effort(
+                    run_span,
+                    ok=False,
+                    description=sanitized_description(exc),
+                )
                 raise
-            run_span.set_status(build_status(ok=True))
+            _set_span_status_best_effort(run_span, ok=True)
             return result
     finally:
         duration_s = round(time.perf_counter() - t0, 3)
@@ -1958,6 +2012,7 @@ def _run_backfill_body(
     ai_cache: AiCacheStore | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
+    ai_parent_context: Any = None,
 ) -> SyncResult:
     """Plan and execute ADR 0021 windows sequentially around the existing body."""
     del cursor_value_override, compute_diff, extract_limit, exact
@@ -2086,7 +2141,8 @@ def _run_backfill_body(
                 sync_run_id=total_result.sync_run_id,
                 dry_run=True,
             )
-            with tracer.start_as_current_span(
+            with safe_start_as_current_span(
+                tracer,
                 "drt.sync.backfill.window",
                 record_exception=False,
                 set_status_on_exception=False,
@@ -2095,7 +2151,7 @@ def _run_backfill_body(
                 _set_backfill_window_span_attributes(
                     window_span, index=index, low=low, high=high, result=window_result
                 )
-                window_span.set_status(build_status(ok=True))
+                _set_span_status_best_effort(window_span, ok=True)
                 _window_event(
                     observer,
                     "window_completed",
@@ -2141,7 +2197,8 @@ def _run_backfill_body(
             sync_run_id=total_result.sync_run_id,
             dry_run=dry_run,
         )
-        with tracer.start_as_current_span(
+        with safe_start_as_current_span(
+            tracer,
             "drt.sync.backfill.window",
             record_exception=False,
             set_status_on_exception=False,
@@ -2180,6 +2237,7 @@ def _run_backfill_body(
                     ai_cache=ai_cache,
                     ai_preview=ai_preview,
                     allow_ai_execution=allow_ai_execution,
+                    ai_parent_context=ai_parent_context,
                 )
             except BaseException as exc:
                 _accumulate_result(total_result, window_result)
@@ -2200,7 +2258,7 @@ def _run_backfill_body(
                 _set_backfill_window_span_attributes(
                     window_span, index=index, low=low, high=high, result=window_result
                 )
-                window_span.set_status(build_status(ok=False))
+                _set_span_status_best_effort(window_span, ok=False)
                 _window_event(observer, "window_failed", sync.name, index, low, high, exc)
                 _flush_uncheckpointed_window(observer, sync.name, total_result, original_error=exc)
                 raise
@@ -2228,7 +2286,7 @@ def _run_backfill_body(
             )
             if not window_succeeded:
                 _mark_failed_backfill_window(summary, index, low, high)
-                window_span.set_status(build_status(ok=False))
+                _set_span_status_best_effort(window_span, ok=False)
                 _window_event(observer, "window_failed", sync.name, index, low, high, None)
                 _flush_uncheckpointed_window(observer, sync.name, total_result, original_error=None)
                 break
@@ -2263,13 +2321,13 @@ def _run_backfill_body(
                 detail["status"] = "failed"
                 detail["checkpoint"] = "failed"
                 _mark_failed_backfill_window(summary, index, low, high)
-                window_span.set_status(build_status(ok=False))
+                _set_span_status_best_effort(window_span, ok=False)
                 _window_event(observer, "window_failed", sync.name, index, low, high, exc)
                 raise
             detail["checkpoint"] = "written"
             summary["final_checkpoint"] = final_checkpoint
             summary["windows_completed"] = int(summary["windows_completed"]) + 1
-            window_span.set_status(build_status(ok=True))
+            _set_span_status_best_effort(window_span, ok=True)
             _window_event(observer, "window_completed", sync.name, index, low, high, window_result)
 
     total_result.duration_seconds = round(time.perf_counter() - t0, 3)
@@ -2474,10 +2532,15 @@ def _run_post_load_hook(
             raise SqlHookExecutionError(outcome) from None
         rendered.append(HookExecutionStatement(sql, statement.timeout_seconds))
 
+    post_tags = query_tags
+    if query_tags is not None and result.sync_run_id is not None:
+        # The engine's execution id wins over a configured extra tag of the same
+        # name: a mislabelled id would break joins to history and audit rows.
+        post_tags = {**query_tags, "sync_run_id": result.sync_run_id}
+
     try:
-        outcomes = destination.execute_hook(
-            rendered, sync.destination, {"phase": phase}, query_tags
-        )
+        hook_context = {"phase": phase}
+        outcomes = destination.execute_hook(rendered, sync.destination, hook_context, post_tags)
     except SqlHookExecutionError as exc:
         safe_outcome = _sanitize_hook_exception_outcome(exc, phase=phase, index=1)
         _record_hook_outcome(result, observer, sync.name, safe_outcome)
@@ -2564,6 +2627,7 @@ def _run_sync_body(
     ai_cache: AiCacheStore | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
+    ai_parent_context: Any = None,
 ) -> SyncResult:
     """Inner body of run_sync. Mutates `total_result` in place so the outer
     finally-block can read partial results when an exception propagates.
@@ -2996,7 +3060,7 @@ def _run_sync_body(
     # span is ended (and rows_extracted recorded) on every exit path —
     # clean completion, on_error=fail break, stop_event, or a raised
     # source/destination error.
-    extract_span = tracer.start_span("drt.sync.extract")
+    extract_span = safe_start_span(tracer, "drt.sync.extract")
     stream_consumed = True
     window_key_digests: set[bytes] = set()
     window_key_row_ordinal = 0
@@ -3006,6 +3070,7 @@ def _run_sync_body(
     ai_safe_cursor_value: str | None = last_cursor_value
     ai_cache_seen: set[str] = set()
     ai_preflight_cache_skipped: list[int] = []
+    staged_finalize_ran = False
     window_upsert_key = (
         getattr(sync.destination, "upsert_key", None) if window_bounds is not None else None
     )
@@ -3080,12 +3145,15 @@ def _run_sync_body(
                 row.get(cursor_field) if cursor_field is not None else None for row in record_batch
             ]
             cursor_value_before_batch = new_cursor_value
+            ai_batch_interrupted = False
             batch_pre_metadata_records: list[dict[str, Any] | None] = [None] * len(record_batch)
             # Cooperative shutdown — break before processing this batch.
-            # Existing batches are already finalized; partial state save below
-            # stays consistent because the loop body never starts on this batch.
+            # Extraction is not ordered by cursor_field, so this unread batch may
+            # hold a lower cursor than one already delivered. Same run-start
+            # rollback as on_error: fail below (#1083): re-send, never lose rows.
             if stop_event is not None and stop_event.is_set():
                 stream_consumed = False
+                new_cursor_value = durable_cursor_value
                 total_result.interrupted = True
                 sync.sync._interrupted = True
                 observer.on_interrupted(sync.name, batches_processed)
@@ -3315,7 +3383,7 @@ def _run_sync_body(
                 ai_input_records = [dict(record) for record in record_batch]
                 ai_cache_candidates: list[tuple[dict[str, Any], str, AiCacheEntry]] = []
                 ai_cache_skipped: list[int] = []
-                ai_successes, ai_failures = _execute_ai_batch(
+                ai_successes, ai_failures, ai_cancelled_indices = _execute_ai_batch(
                     ai_input_records,
                     ai_config,
                     ai_adapter,
@@ -3330,6 +3398,8 @@ def _run_sync_body(
                     cache_seen=ai_cache_seen,
                     prompt_template=ai_prompt_template,
                     prompt_source=ai_prompt_source,
+                    shutdown_event=stop_event,
+                    ai_parent_context=ai_parent_context,
                 )
                 total_result.ai_rows_skipped_unchanged += len(ai_cache_skipped)
                 cache_entries_by_record = {
@@ -3431,9 +3501,12 @@ def _run_sync_body(
                                 ai_safe_cursor_value = candidate
                         new_cursor_value = ai_safe_cursor_value
 
+                cancelled_indices = set(ai_cancelled_indices)
                 failed_indices = {failed_index for failed_index, _, _ in ai_failures}
                 successful_original_indices = [
-                    index for index in range(len(record_batch)) if index not in failed_indices
+                    index
+                    for index in range(len(record_batch))
+                    if index not in failed_indices and index not in cancelled_indices
                 ]
                 record_batch = ai_successes
                 batch_ai_cache_entries = [
@@ -3466,7 +3539,23 @@ def _run_sync_body(
                             ai_safe_cursor_value = candidate
                     if ai_watermark_ceiling is not None:
                         new_cursor_value = ai_safe_cursor_value
+                if ai_cancelled_indices:
+                    # Cancellation makes the run incomplete. Extraction is
+                    # not guaranteed to be ordered by cursor_field, so neither
+                    # the first cancelled index nor any cursor observed in this
+                    # batch can prove that every lower cursor was delivered.
+                    # Revert to the durable watermark from before this run,
+                    # especially when --cursor-value supplied a one-run
+                    # extraction override.
+                    new_cursor_value = durable_cursor_value
+                    ai_batch_interrupted = True
+                    stream_consumed = False
+                    total_result.interrupted = True
+                    sync.sync._interrupted = True
+                    observer.on_interrupted(sync.name, batches_processed)
                 if not record_batch:
+                    if ai_batch_interrupted:
+                        break
                     continue
 
             # Opt-in engine metadata columns (#762). Applied last — after
@@ -3607,6 +3696,8 @@ def _run_sync_body(
                 total_result.skipped += batch_len_before - len(record_batch)
                 total_result.skipped_duplicate += batch_len_before - len(record_batch)
                 if not record_batch:
+                    if ai_batch_interrupted:
+                        break
                     continue
 
             if is_staged:
@@ -3624,7 +3715,7 @@ def _run_sync_body(
                 # Per-batch load span (child of drt.sync.run). Only the
                 # ``destination.load()`` path is wrapped — staged destinations use
                 # stage()/finalize() and are out of scope for this span (#619).
-                with tracer.start_as_current_span("drt.sync.load") as load_span:
+                with safe_start_as_current_span(tracer, "drt.sync.load") as load_span:
                     load_span.set_attribute("batch_index", load_batch_index)
                     load_span.set_attribute("batch_size", len(record_batch))
                     with _stage_ctx("destination"):
@@ -3799,6 +3890,8 @@ def _run_sync_body(
                 break
 
             batches_processed += 1
+            if ai_batch_interrupted:
+                break
     finally:
         total_result._stream_consumed = stream_consumed
         extract_span.set_attribute("extract.rows_extracted", total_result.rows_extracted)
@@ -3824,6 +3917,7 @@ def _run_sync_body(
         and (staged_count > 0 or window_bounds is not None)
     ):
         assert isinstance(destination, StagedDestination)
+        staged_finalize_ran = True
         with _stage_ctx("destination"):
             finalize_result = destination.finalize(sync.destination, sync.sync)
         if window_bounds is not None and finalize_result.total != staged_count:
@@ -3964,6 +4058,15 @@ def _run_sync_body(
                 total_result.row_errors.extend(getattr(finalize_result, "row_errors", []))
                 if finalize_result.failed > 0:
                     total_result._stream_consumed = False
+
+    # stage() only buffers. If an interruption stopped extraction before the
+    # staged destination's finalize(), none of the buffered rows has a durable
+    # delivery outcome, so the run must not advance its watermark. This covers
+    # both cooperative shutdown between batches and AI cancellation inside a
+    # batch; the latter deliberately uses the same run-start rollback as the
+    # ordinary AI path above.
+    if is_staged and not dry_run and staged_count > 0 and not staged_finalize_ran:
+        new_cursor_value = durable_cursor_value
 
     if sync.sync._forced_guard_trips:
         total_result.guards = {

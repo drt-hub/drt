@@ -52,13 +52,24 @@ State backend selection is documented in `docs/guides/remote-state.md`; it is in
 
 ### Query tagging (#768)
 
-Every extract query gets a leading `/* drt app=drt sync=<name> run_id=<id> ... */` SQL comment
-by default — the universal fallback every dialect understands. BigQuery, Snowflake, and
-Databricks additionally get warehouse-native tagging (BigQuery job `labels`, Snowflake session
-`QUERY_TAG`, Databricks `query_tags`), so `INFORMATION_SCHEMA.JOBS` / `QUERY_HISTORY` queries can
-attribute warehouse spend per sync without grepping SQL text. `extra` keys are merged into every
-tag payload alongside drt's own `app` / `sync` / `run_id` — set `query_tagging.enabled: false` to
-turn it off entirely.
+When enabled, the base payload is `app=drt`, `sync=<name>`, `run_id=<id>`, and the configured
+`extra` keys. The paths add tags as follows:
+
+| Path | Tags added to the base payload |
+| --- | --- |
+| Source extract and destination load/finalizer queries | none |
+| `pre_extract` hook SQL | `hook_phase=pre_extract` |
+| `post_load` hook SQL | `sync_run_id=<engine execution id>`, `hook_phase=post_load` |
+
+The universal fallback is a leading SQL comment that every dialect understands. BigQuery,
+Snowflake, and Databricks additionally get warehouse-native tagging (BigQuery job `labels`,
+Snowflake session `QUERY_TAG`, Databricks `query_tags`), so `INFORMATION_SCHEMA.JOBS` /
+`QUERY_HISTORY` queries can attribute warehouse spend per sync without grepping SQL text.
+`sync_run_id` is therefore not emitted on extract, destination load/finalizer, or `pre_extract`
+paths by default. `extra` is merged with drt's base payload and wins on key collisions, except
+that `post_load` always carries the engine's own `sync_run_id`; `run_id` is the query-attribution
+id and `sync_run_id` is the per-sync execution id. Set `query_tagging.enabled: false`
+to turn it off entirely.
 
 ### Project vars (#783)
 
