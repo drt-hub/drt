@@ -33,6 +33,19 @@ from drt.state.ai_batch import (
 _SECRET = "s" * 64
 
 
+class _FrozenDatetime(datetime):
+    @classmethod
+    def now(cls, tz: object = None) -> datetime:
+        return datetime(2026, 12, 20, 0, 0, 1, tzinfo=timezone.utc)
+
+
+@pytest.fixture(autouse=True)
+def _frozen_store_clock(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Records below use fixed dates, so the store's default clock must be fixed too."""
+    monkeypatch.setattr("drt.state.ai_batch.datetime", _FrozenDatetime)
+    monkeypatch.setattr("drt.state._objectstore.datetime", _FrozenDatetime)
+
+
 def _custom_id(sync_run_id: str, batch_ordinal: int) -> str:
     return make_custom_id(sync_run_id, batch_ordinal, _SECRET)
 
@@ -1440,7 +1453,7 @@ def test_missing_records_and_transition_guards_fail_closed(tmp_path: Path) -> No
             owner=_lease_owner(claimed),
             config_fingerprint="fp-1",
             fencing_token=claimed.fencing_token,
-            now=datetime.now(timezone.utc) + timedelta(seconds=2),
+            now=_FrozenDatetime.now(timezone.utc) + timedelta(seconds=2),
         )
 
 
