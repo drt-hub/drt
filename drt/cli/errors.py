@@ -59,6 +59,11 @@ class FormattedError:
 
 def classify_filename(filename: str) -> Stage:
     """Map a source filename to its pipeline stage. Pure function for tests."""
+    # The shared invocation wrapper is plumbing, not a pipeline stage. Keep
+    # its frame in the original traceback and ignore it here instead of
+    # rebuilding the traceback at the call site.
+    if filename.endswith(f"{os.sep}drt{os.sep}engine{os.sep}invocation.py"):
+        return Stage.UNKNOWN
     for fragment, stage in _PATH_TO_STAGE:
         if fragment in filename:
             return stage

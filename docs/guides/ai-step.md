@@ -5,9 +5,12 @@ batch execution is not implemented yet**. A realtime run renders the post-mask
 prompt, calls the configured provider per row, and merges the structured result
 under `row.ai`. `mode: batch` is currently a fail-closed seam for the future
 Anthropic Message Batches implementation: `drt run` rejects it before source
-extraction or any provider call. `drt plan`/`drt apply`, MCP execution, `drt serve`,
+extraction or any provider call. MCP and `drt serve` refuse syncs with `sync.ai` unless the
+server owner started them with `--allow-ai-execution`; with that flag, runs call
+the provider and dry runs call only its token-count endpoint. `drt plan`/`drt apply`,
 `drt retry`, `drt test`/`drt build`, and library/orchestrator execution remain
-fail-closed; they never call the model. `skip_unchanged` requires `sync.ai.key`
+fail-closed.
+`skip_unchanged` requires `sync.ai.key`
 or the destination's `upsert_key`; drt never hashes the whole row.
 
 ```yaml
