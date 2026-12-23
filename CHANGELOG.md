@@ -140,6 +140,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`drt retry` could empty a `mode: replace` table**: replaying the Dead Letter Queue of a
+  `sync.mode: replace` sync truncated the table again, so only the replayed rows remained. With
+  `replace_strategy: swap` it reported success and dropped the queued rows without delivering
+  them. `drt retry` and the MCP `drt_retry` tool now refuse these syncs, as
+  [ADR 0030](docs/adr/0030-finalize-only-after-success.md) specifies. Released versions up to
+  1.4.2 are affected: rerun the sync instead of retrying it. `--clear` still works.
+
 - **Databricks metadata probes retry transient service errors** ([#1479](https://github.com/drt-hub/drt/issues/1479)): read-only `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW TBLPROPERTIES`, `DESCRIBE HISTORY`, and `information_schema` probes now use a small bounded retry with deadlock-message classification. Databricks 401/403 responses remain non-retryable, and DDL/DML statements are never replayed.
 
 - **MCP manifest paths stay inside the project** ([#1386](https://github.com/drt-hub/drt/issues/1386)): `drt_validate` and `drt_get_manifest` now reject absolute paths, parent-directory escapes, and file or directory symlinks that resolve outside the MCP server's canonical `project_dir`. The same boundary is applied to the manifest option on the other MCP plan/run paths; rejected inputs return structured, content-free errors. CLI `--manifest-path` behavior is unchanged.
