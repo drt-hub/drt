@@ -1947,6 +1947,681 @@ def test_ai_skip_clamps_to_lowest_failed_cursor_across_batches(tmp_path: Path) -
     assert state.last_cursor_value == "2025-12-31"
 
 
+def test_ai_failure_in_earlier_batch_then_shutdown_keeps_failure_bound(tmp_path: Path) -> None:
+    from drt.engine.observer import StatePersistingObserver
+    from drt.state.manager import StateManager, SyncState
+
+    class _FailureThenShutdownClient(FakeAiClient):
+        def generate(self, request: AiRequest) -> AiOutcome:
+            row_id = int(request.prompt)
+            if row_id == 2:
+                return AiOutcome("refusal")
+            if row_id == 4:
+                return AiOutcome("delivery_unknown", error_category="cancelled")
+            return AiOutcome("success", output={})
+
+    sync = _sync(**_ai(batch_size=2, concurrency=1, prompt="{{ row.id }}"))
+    sync = sync.model_copy(
+        update={
+            "sync": sync.sync.model_copy(
+                update={
+                    "mode": "incremental",
+                    "cursor_field": "updated_at",
+                    "on_error": "skip",
+                }
+            )
+        }
+    )
+    state_manager = StateManager(tmp_path)
+    state_manager.save_sync(
+        SyncState(
+            sync_name=sync.name,
+            last_run_at="2026-01-01T00:00:00Z",
+            records_synced=0,
+            status="success",
+            last_cursor_value="0",
+        )
+    )
+    destination = _Destination()
+
+    result = run_sync(
+        sync,
+        _Source(
+            [
+                {"id": 1, "updated_at": 1},
+                {"id": 2, "updated_at": 2},
+                {"id": 3, "updated_at": 3},
+                {"id": 4, "updated_at": 4},
+            ]
+        ),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        state_manager=state_manager,
+        observer=StatePersistingObserver(state_manager, None),
+        ai_client=_FailureThenShutdownClient(),
+        allow_ai_execution=True,
+    )
+
+    assert result.interrupted is True
+    assert result.failed == 1
+    assert [row["id"] for call in destination.calls for row in call] == [1, 3]
+    state = state_manager.get_last_sync(sync.name)
+    assert state is not None
+    assert state.last_cursor_value == "0"
+
+
+@pytest.mark.parametrize("failure_id", [2, 4])
+def test_ai_failure_and_shutdown_in_one_batch_reverts_to_durable_cursor(
+    tmp_path: Path, failure_id: int
+) -> None:
+    from drt.engine.observer import StatePersistingObserver
+    from drt.state.manager import StateManager, SyncState
+
+    class _FailureAndShutdownClient(FakeAiClient):
+        def generate(self, request: AiRequest) -> AiOutcome:
+            row_id = int(request.prompt)
+            if row_id == failure_id:
+                return AiOutcome("refusal")
+            if row_id == 3:
+                return AiOutcome("delivery_unknown", error_category="cancelled")
+            return AiOutcome("success", output={})
+
+    sync = _sync(**_ai(batch_size=4, concurrency=1, prompt="{{ row.id }}"))
+    sync = sync.model_copy(
+        update={
+            "sync": sync.sync.model_copy(
+                update={
+                    "mode": "incremental",
+                    "cursor_field": "updated_at",
+                    "on_error": "skip",
+                }
+            )
+        }
+    )
+    state_manager = StateManager(tmp_path)
+    state_manager.save_sync(
+        SyncState(
+            sync_name=sync.name,
+            last_run_at="2026-01-01T00:00:00Z",
+            records_synced=0,
+            status="success",
+            last_cursor_value="0",
+        )
+    )
+    destination = _Destination()
+
+    result = run_sync(
+        sync,
+        _Source([{"id": index, "updated_at": index} for index in range(1, 5)]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        state_manager=state_manager,
+        observer=StatePersistingObserver(state_manager, None),
+        ai_client=_FailureAndShutdownClient(),
+        allow_ai_execution=True,
+    )
+
+    assert result.interrupted is True
+    assert result.failed == 1
+    state = state_manager.get_last_sync(sync.name)
+    assert state is not None
+    assert state.last_cursor_value == "0"
+
+
+def test_ai_shutdown_and_destination_failure_keep_cancelled_row_replayable(
+    tmp_path: Path,
+) -> None:
+    from drt.destinations.row_errors import RowError
+    from drt.engine.observer import CompositeObserver, DlqObserver, StatePersistingObserver
+    from drt.state.dlq import LocalDlqStore
+    from drt.state.manager import StateManager, SyncState
+
+    class _ShutdownClient(FakeAiClient):
+        def generate(self, request: AiRequest) -> AiOutcome:
+            if int(request.prompt) == 2:
+                return AiOutcome("delivery_unknown", error_category="cancelled")
+            return AiOutcome("success", output={})
+
+    class _DestinationFailure(_Destination):
+        def load(
+            self,
+            records: list[dict[str, Any]],
+            config: DestinationConfig,
+            sync_options: SyncOptions,
+        ) -> SyncResult:
+            del config, sync_options
+            self.calls.append(records)
+            failed_index = next(index for index, row in enumerate(records) if row["id"] == 3)
+            return SyncResult(
+                success=len(records) - 1,
+                failed=1,
+                row_errors=[
+                    RowError(
+                        batch_index=failed_index,
+                        record_preview="row=3",
+                        http_status=None,
+                        error_message="destination failed",
+                    )
+                ],
+            )
+
+    sync = _sync(**_ai(batch_size=3, concurrency=1, prompt="{{ row.id }}"))
+    sync = sync.model_copy(
+        update={
+            "sync": sync.sync.model_copy(
+                update={
+                    "mode": "incremental",
+                    "cursor_field": "updated_at",
+                    "on_error": "skip",
+                }
+            )
+        }
+    )
+    state_manager = StateManager(tmp_path)
+    state_manager.save_sync(
+        SyncState(
+            sync_name=sync.name,
+            last_run_at="2026-01-01T00:00:00Z",
+            records_synced=0,
+            status="success",
+            last_cursor_value="0",
+        )
+    )
+    dlq = LocalDlqStore(tmp_path)
+    observer = CompositeObserver([StatePersistingObserver(state_manager, None), DlqObserver(dlq)])
+    destination = _DestinationFailure()
+
+    result = run_sync(
+        sync,
+        _Source([{"id": index, "updated_at": index} for index in range(1, 4)]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        state_manager=state_manager,
+        observer=observer,
+        ai_client=_ShutdownClient(),
+        allow_ai_execution=True,
+    )
+
+    assert result.interrupted is True
+    assert result.failed == 1
+    assert [row["id"] for call in destination.calls for row in call] == [1, 3]
+    dead_letters = dlq.read(sync.name)
+    assert [letter.record["id"] for letter in dead_letters] == [3]
+    state = state_manager.get_last_sync(sync.name)
+    assert state is not None
+    assert state.last_cursor_value == "0"
+
+
+@pytest.mark.parametrize("concurrency", [1, 2])
+@pytest.mark.parametrize("on_error", ["skip", "fail"])
+def test_ai_shutdown_between_rows_replays_cancelled_rows(
+    tmp_path: Path, concurrency: int, on_error: str
+) -> None:
+    """A provider cancellation inside one AI batch must not advance past it."""
+    from drt.engine.observer import CompositeObserver, DlqObserver, StatePersistingObserver
+    from drt.state.dlq import LocalDlqStore
+    from drt.state.manager import LocalStateManager, SyncState
+
+    stop_event = threading.Event()
+
+    class _ShutdownClient(FakeAiClient):
+        def generate(self, request: AiRequest) -> AiOutcome:
+            row_id = int(request.prompt)
+            if row_id == 1:
+                stop_event.set()
+                return AiOutcome("success", output={})
+            assert stop_event.is_set()
+            return AiOutcome("delivery_unknown", error_category="cancelled")
+
+    class _ReplaySource(_Source):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.runs = [
+                [
+                    {"id": 1, "updated_at": 1},
+                    {"id": 2, "updated_at": 2},
+                ],
+                [{"id": 2, "updated_at": 2}],
+            ]
+
+        def extract(
+            self,
+            query: str,
+            config: BigQueryProfile,
+            *,
+            query_tags: dict[str, str] | None = None,
+        ) -> Iterator[dict[str, Any]]:
+            del query, config, query_tags
+            run_index = min((self.extract_calls // 2), len(self.runs) - 1)
+            self.extract_calls += 1
+            yield from self.runs[run_index]
+
+    sync = _sync(
+        **_ai(
+            batch_size=2,
+            concurrency=concurrency,
+            prompt="{{ row.id }}",
+        )
+    )
+    sync = sync.model_copy(
+        update={
+            "sync": sync.sync.model_copy(
+                update={
+                    "mode": "incremental",
+                    "cursor_field": "updated_at",
+                    "on_error": on_error,
+                }
+            )
+        }
+    )
+    state = LocalStateManager(tmp_path)
+    state.save_sync(
+        SyncState(
+            sync_name=sync.name,
+            last_run_at="2026-01-01T00:00:00Z",
+            records_synced=0,
+            status="success",
+            last_cursor_value="0",
+        )
+    )
+    dlq = LocalDlqStore(tmp_path)
+    observer = CompositeObserver([StatePersistingObserver(state, None), DlqObserver(dlq)])
+    source = _ReplaySource()
+    destination = _Destination()
+
+    first = run_sync(
+        sync,
+        source,
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        state_manager=state,
+        observer=observer,
+        stop_event=stop_event,
+        ai_client=_ShutdownClient(),
+        allow_ai_execution=True,
+    )
+
+    assert first.interrupted is True
+    assert (first.success, first.failed, first.skipped) == (1, 0, 0)
+    assert [row["id"] for call in destination.calls for row in call] == [1]
+    assert dlq.read(sync.name) == []
+    saved = state.get_last_sync(sync.name)
+    assert saved is not None
+    assert saved.status == "partial"
+    assert saved.last_cursor_value == "0"
+
+    stop_event.clear()
+    second = run_sync(
+        sync,
+        source,
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        state_manager=state,
+        observer=observer,
+        stop_event=stop_event,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={})),
+        allow_ai_execution=True,
+    )
+
+    assert second.interrupted is False
+    assert (second.success, second.failed, second.skipped) == (1, 0, 0)
+    assert [row["id"] for call in destination.calls for row in call] == [1, 2]
+    saved = state.get_last_sync(sync.name)
+    assert saved is not None and saved.last_cursor_value == "2"
+
+
+def test_ai_shutdown_unordered_cancelled_cursors_revert_to_durable_cursor(
+    tmp_path: Path,
+) -> None:
+    from drt.engine.observer import CompositeObserver, DlqObserver, StatePersistingObserver
+    from drt.state.dlq import LocalDlqStore
+    from drt.state.manager import LocalStateManager, SyncState
+
+    stop_event = threading.Event()
+
+    class _ShutdownClient(FakeAiClient):
+        def generate(self, request: AiRequest) -> AiOutcome:
+            row_id = int(request.prompt)
+            if row_id in {1, 2}:
+                return AiOutcome("success", output={})
+            if row_id == 3:
+                stop_event.set()
+            return AiOutcome("delivery_unknown", error_category="cancelled")
+
+    class _TieSource(_Source):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.runs = [
+                [
+                    {"id": 1, "updated_at": 20},
+                    {"id": 2, "updated_at": 30},
+                    {"id": 3, "updated_at": 40},
+                    # This cancelled row is later in the batch but has a
+                    # lower cursor. Extraction order is not a cursor order.
+                    {"id": 4, "updated_at": 5},
+                ],
+                [
+                    {"id": 1, "updated_at": 20},
+                    {"id": 2, "updated_at": 30},
+                    {"id": 3, "updated_at": 40},
+                    {"id": 4, "updated_at": 5},
+                ],
+            ]
+
+        def extract(
+            self,
+            query: str,
+            config: BigQueryProfile,
+            *,
+            query_tags: dict[str, str] | None = None,
+        ) -> Iterator[dict[str, Any]]:
+            del query, config, query_tags
+            run_index = min((self.extract_calls // 2), len(self.runs) - 1)
+            self.extract_calls += 1
+            yield from self.runs[run_index]
+
+    sync = _sync(
+        **_ai(
+            batch_size=2,
+            concurrency=1,
+            prompt="{{ row.id }}",
+        )
+    )
+    sync = sync.model_copy(
+        update={
+            "sync": sync.sync.model_copy(
+                update={
+                    "mode": "incremental",
+                    "cursor_field": "updated_at",
+                    "on_error": "skip",
+                }
+            )
+        }
+    )
+    state = LocalStateManager(tmp_path)
+    state.save_sync(
+        SyncState(
+            sync_name=sync.name,
+            last_run_at="2026-01-01T00:00:00Z",
+            records_synced=0,
+            status="success",
+            last_cursor_value="0",
+        )
+    )
+    dlq = LocalDlqStore(tmp_path)
+    observer = CompositeObserver([StatePersistingObserver(state, None), DlqObserver(dlq)])
+    source = _TieSource()
+    destination = _Destination()
+
+    first = run_sync(
+        sync,
+        source,
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        state_manager=state,
+        observer=observer,
+        stop_event=stop_event,
+        ai_client=_ShutdownClient(),
+        allow_ai_execution=True,
+    )
+
+    assert first.interrupted is True
+    assert (first.success, first.failed, first.skipped) == (2, 0, 0)
+    assert [row["id"] for call in destination.calls for row in call] == [1, 2]
+    assert dlq.read(sync.name) == []
+    saved = state.get_last_sync(sync.name)
+    assert saved is not None and saved.last_cursor_value == "0"
+
+    stop_event.clear()
+    run_sync(
+        sync,
+        source,
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        state_manager=state,
+        observer=observer,
+        stop_event=stop_event,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={})),
+        allow_ai_execution=True,
+    )
+
+    assert [row["id"] for call in destination.calls for row in call] == [1, 2, 1, 2, 3, 4]
+    saved = state.get_last_sync(sync.name)
+    assert saved is not None and saved.last_cursor_value == "40"
+
+
+def test_ai_shutdown_with_cursor_override_persists_durable_cursor(tmp_path: Path) -> None:
+    from drt.engine.observer import StatePersistingObserver
+    from drt.state.manager import LocalStateManager, SyncState
+
+    stop_event = threading.Event()
+
+    class _CancelledClient(FakeAiClient):
+        def generate(self, request: AiRequest) -> AiOutcome:
+            if int(request.prompt) == 2:
+                stop_event.set()
+                return AiOutcome("delivery_unknown", error_category="cancelled")
+            return AiOutcome("success", output={})
+
+    sync = _sync(**_ai(batch_size=2, concurrency=1, prompt="{{ row.id }}"))
+    sync = sync.model_copy(
+        update={
+            "sync": sync.sync.model_copy(
+                update={"mode": "incremental", "cursor_field": "updated_at"}
+            )
+        }
+    )
+    state = LocalStateManager(tmp_path)
+    state.save_sync(
+        SyncState(
+            sync_name=sync.name,
+            last_run_at="2026-01-01T00:00:00Z",
+            records_synced=0,
+            status="success",
+            last_cursor_value="5",
+        )
+    )
+
+    result = run_sync(
+        sync,
+        _Source([{"id": 1, "updated_at": 11}, {"id": 2, "updated_at": 12}]),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        state_manager=state,
+        observer=StatePersistingObserver(state, None),
+        cursor_value_override="10",
+        stop_event=stop_event,
+        ai_client=_CancelledClient(),
+        allow_ai_execution=True,
+    )
+
+    assert result.interrupted is True
+    saved = state.get_last_sync(sync.name)
+    assert saved is not None and saved.last_cursor_value == "5"
+
+
+def test_ai_shutdown_does_not_write_staged_skip_unchanged_cache(tmp_path: Path) -> None:
+    from drt.engine.observer import StatePersistingObserver
+    from drt.state.ai import LocalAiCacheStore
+    from drt.state.manager import LocalStateManager, SyncState
+
+    stop_event = threading.Event()
+
+    class _InterruptibleStagedDestination:
+        def __init__(self) -> None:
+            self.records: list[dict[str, Any]] = []
+            self.finalize_calls = 0
+
+        def stage(
+            self,
+            records: list[dict[str, Any]],
+            config: DestinationConfig,
+            sync_options: SyncOptions,
+        ) -> None:
+            del config, sync_options
+            self.records.extend(records)
+
+        def finalize(self, config: DestinationConfig, sync_options: SyncOptions) -> SyncResult:
+            del config, sync_options
+            self.finalize_calls += 1
+            return SyncResult(success=len(self.records))
+
+    class _ShutdownClient(FakeAiClient):
+        def generate(self, request: AiRequest) -> AiOutcome:
+            if int(request.prompt) == 2:
+                stop_event.set()
+                return AiOutcome("delivery_unknown", error_category="cancelled")
+            return AiOutcome("success", output={"label": "ok"})
+
+    sync = _sync(
+        **_ai(
+            batch_size=1,
+            skip_unchanged=True,
+            key="id",
+            prompt="{{ row.id }}",
+        )
+    )
+    sync = sync.model_copy(
+        update={
+            "sync": sync.sync.model_copy(
+                update={"mode": "incremental", "cursor_field": "updated_at"}
+            )
+        }
+    )
+    state = LocalStateManager(tmp_path)
+    state.save_sync(
+        SyncState(
+            sync_name=sync.name,
+            last_run_at="2026-01-01T00:00:00Z",
+            records_synced=0,
+            status="success",
+            last_cursor_value="0",
+        )
+    )
+    destination = _InterruptibleStagedDestination()
+
+    result = run_sync(
+        sync,
+        _Source([{"id": 1, "updated_at": 1}, {"id": 2, "updated_at": 2}]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        state_manager=state,
+        observer=StatePersistingObserver(state, None),
+        ai_cache=LocalAiCacheStore(tmp_path),
+        stop_event=stop_event,
+        ai_client=_ShutdownClient(),
+        allow_ai_execution=True,
+    )
+
+    assert result.interrupted is True
+    assert result.failed == 0
+    assert destination.finalize_calls == 0
+    assert [row["id"] for row in destination.records] == [1]
+    saved = state.get_last_sync(sync.name)
+    assert saved is not None and saved.last_cursor_value == "0"
+    assert not (tmp_path / ".drt/state/ai/enrich.json").exists()
+
+
+def test_ai_shutdown_cancelled_row_without_cursor_replays_next_run(tmp_path: Path) -> None:
+    from drt.engine.observer import CompositeObserver, DlqObserver, StatePersistingObserver
+    from drt.state.dlq import LocalDlqStore
+    from drt.state.manager import LocalStateManager, SyncState
+
+    stop_event = threading.Event()
+
+    class _CancelledClient(FakeAiClient):
+        def generate(self, request: AiRequest) -> AiOutcome:
+            del request
+            stop_event.set()
+            return AiOutcome("delivery_unknown", error_category="cancelled")
+
+    class _ReplaySource(_Source):
+        def __init__(self) -> None:
+            super().__init__([])
+            self.runs = [[{"id": 1}], [{"id": 2, "updated_at": 1}]]
+
+        def extract(
+            self,
+            query: str,
+            config: BigQueryProfile,
+            *,
+            query_tags: dict[str, str] | None = None,
+        ) -> Iterator[dict[str, Any]]:
+            del query, config, query_tags
+            run_index = min((self.extract_calls // 2), len(self.runs) - 1)
+            self.extract_calls += 1
+            yield from self.runs[run_index]
+
+    sync = _sync(batch_size=1, **_ai(prompt="{{ row.id }}"))
+    sync = sync.model_copy(
+        update={
+            "sync": sync.sync.model_copy(
+                update={"mode": "incremental", "cursor_field": "updated_at"}
+            )
+        }
+    )
+    state = LocalStateManager(tmp_path)
+    state.save_sync(
+        SyncState(
+            sync_name=sync.name,
+            last_run_at="2026-01-01T00:00:00Z",
+            records_synced=0,
+            status="success",
+            last_cursor_value="0",
+        )
+    )
+    dlq = LocalDlqStore(tmp_path)
+    observer = CompositeObserver([StatePersistingObserver(state, None), DlqObserver(dlq)])
+    source = _ReplaySource()
+    destination = _Destination()
+
+    first = run_sync(
+        sync,
+        source,
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        state_manager=state,
+        observer=observer,
+        stop_event=stop_event,
+        ai_client=_CancelledClient(),
+        allow_ai_execution=True,
+    )
+
+    assert first.interrupted is True
+    assert destination.calls == []
+    assert dlq.read(sync.name) == []
+    saved = state.get_last_sync(sync.name)
+    assert saved is not None and saved.last_cursor_value == "0"
+
+    stop_event.clear()
+    run_sync(
+        sync,
+        source,
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        state_manager=state,
+        observer=observer,
+        stop_event=stop_event,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={})),
+        allow_ai_execution=True,
+    )
+
+    assert [row["id"] for call in destination.calls for row in call] == [2]
+    saved = state.get_last_sync(sync.name)
+    assert saved is not None and saved.last_cursor_value == "1"
+
+
 def test_ai_fatal_error_stops_concurrent_calls_and_later_batches(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -3038,10 +3713,11 @@ def test_ai_execution_is_bounded_and_preserves_row_order() -> None:
     sync_options = sync.sync.model_copy(
         update={"rate_limit": RateLimitConfig(requests_per_second=0)}
     )
-    successes, failures = _execute_ai_batch(
+    successes, failures, cancelled = _execute_ai_batch(
         [{"id": index} for index in range(4)], config, adapter, sync_options
     )
     assert failures == []
+    assert cancelled == []
     assert [row["id"] for row in successes] == [0, 1, 2, 3]
     assert adapter.maximum == 2
 
@@ -3085,3 +3761,83 @@ def test_fake_client_exposes_provider_neutral_outcomes() -> None:
     client.report_usage(AiUsage(input_tokens=2))
     assert client.reported_usage == [AiUsage(input_tokens=2)]
     assert client.generate(request).kind == "refusal"
+
+
+@pytest.mark.parametrize(
+    ("staged", "stop_on", "delivered", "cursor"),
+    [
+        (True, 1, [], "0"),  # more rows to read: nothing uploaded, everything replayed
+        (True, 2, [1, 2], "2"),  # last row in flight: extraction is complete, so it is delivered
+        (False, 1, [1], "0"),  # delivered, but unread rows may hold a lower cursor
+    ],
+)
+def test_shutdown_during_an_in_flight_call_keeps_the_paid_result(
+    tmp_path: Path, staged: bool, stop_on: int, delivered: list[int], cursor: str
+) -> None:
+    from drt.engine.observer import StatePersistingObserver
+    from drt.state.manager import LocalStateManager, SyncState
+
+    stop_event = threading.Event()
+    received: list[int] = []
+
+    class _InFlightClient(FakeAiClient):
+        def generate(self, request: AiRequest) -> AiOutcome:
+            if int(request.prompt) == stop_on:
+                stop_event.set()
+            return AiOutcome("success", output={})
+
+    class _Staged:
+        def __init__(self) -> None:
+            self.buffer: list[int] = []
+
+        def reset_write_state(self, config: Any, sync_options: Any) -> None:
+            self.buffer.clear()
+
+        def stage(self, records: list[dict[str, Any]], config: Any, sync_options: Any) -> None:
+            self.buffer.extend(row["id"] for row in records)
+
+        def finalize(self, config: Any, sync_options: Any) -> SyncResult:
+            received.extend(self.buffer)
+            return SyncResult(success=len(self.buffer))
+
+    class _Direct(_Destination):
+        def load(self, records: list[dict[str, Any]], config: Any, sync_options: Any) -> SyncResult:
+            received.extend(row["id"] for row in records)
+            return SyncResult(success=len(records))
+
+    sync = _sync(**_ai(batch_size=1, concurrency=1, prompt="{{ row.id }}"))
+    sync = sync.model_copy(
+        update={
+            "sync": sync.sync.model_copy(
+                update={"mode": "incremental", "cursor_field": "updated_at"}
+            )
+        }
+    )
+    state = LocalStateManager(tmp_path)
+    state.save_sync(
+        SyncState(
+            sync_name=sync.name,
+            last_run_at="2026-01-01T00:00:00Z",
+            records_synced=0,
+            status="success",
+            last_cursor_value="0",
+        )
+    )
+
+    result = run_sync(
+        sync,
+        _Source([{"id": 1, "updated_at": 1}, {"id": 2, "updated_at": 2}]),
+        _Staged() if staged else _Direct(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        state_manager=state,
+        observer=StatePersistingObserver(state, None),
+        stop_event=stop_event,
+        ai_client=_InFlightClient(),
+        allow_ai_execution=True,
+    )
+
+    assert result.interrupted is True
+    assert received == delivered
+    saved = state.get_last_sync(sync.name)
+    assert saved is not None and saved.last_cursor_value == cursor
