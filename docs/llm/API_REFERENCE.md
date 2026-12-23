@@ -548,7 +548,7 @@ validation error. Guide: `docs/guides/column-contracts.md`.
 
 ### Managed destination tables (`manage_table` / `on_schema_change` / `version_column`, v1.3, #760)
 
-PostgreSQL, MySQL, ClickHouse, and SQL Server destinations (other destinations reject the keys at validation):
+PostgreSQL, MySQL, ClickHouse, SQL Server, and DuckDB destinations (other destinations reject the keys at validation):
 
 ```yaml
 destination:
@@ -561,12 +561,13 @@ destination:
   # version_column: updated_at
 ```
 
-Checked after the first batch (and per batch) before the write. Created columns take their type from
+With `manage_table: false`, the destination table must already exist. With `manage_table: true`,
+drt creates a missing table. Checked after the first batch (and per batch) before the write. Created columns take their type from
 the declared `columns:` (else `TEXT`); added columns are nullable; drt never drops, renames or
 retypes. `drt plan` and `--dry-run` report the DDL without running it; executed DDL is recorded in
 run history. Guide: `docs/guides/managed-destination-tables.md`.
 
-PostgreSQL, MySQL, ClickHouse, and SQL Server managed tables support all three schema-change policies.
+PostgreSQL, MySQL, ClickHouse, SQL Server, and DuckDB managed tables support all three schema-change policies.
 With `ignore`, new source columns are warned about, omitted from the write, and not type-checked.
 SQL Server uses bracket-quoted T-SQL, maps portable types to `BIGINT`, `DECIMAL(38, 18)`, `BIT`,
 `DATETIME2(7)`, `DATE`, and `NVARCHAR(MAX)`, and bounds string/JSON/fallback key columns to
