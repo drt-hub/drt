@@ -68,6 +68,8 @@ class AiProviderError(RuntimeError):
 class AiUsage:
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_write_input_tokens: int | None = None
+    cache_read_input_tokens: int | None = None
 
 
 @dataclass(frozen=True)
@@ -79,6 +81,8 @@ class AiOutcome:
     error_category: str | None = None
     retry_after_seconds: float | None = None
     attempts: int = 1
+    response_model: str | None = None
+    response_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -189,9 +193,10 @@ def ensure_ai_execution_allowed(
     """Allow only the implemented realtime ``drt run`` execution path.
 
     ``run_sync()`` is a library API and therefore remains fail-closed by
-    default.  The CLI explicitly opts into this gate after selecting the
-    ordinary ``drt run`` entry point; MCP, serve, plan/apply, retry, test and
-    build do not.
+    default. The CLI explicitly opts into this gate after selecting the
+    ordinary ``drt run`` entry point. MCP and serve may use the same gate only
+    when their server owner enables the process-level setting; plan/apply,
+    retry, test, build and orchestrator integrations remain fail-closed.
     """
     ai = getattr(getattr(sync, "sync", None), "ai", None)
     # A few extension-facing tests use lightweight MagicMock sync doubles;

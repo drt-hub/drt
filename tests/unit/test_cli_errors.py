@@ -41,6 +41,10 @@ def test_classify_filename(filename: str, expected: Stage) -> None:
     assert classify_filename(filename) == expected
 
 
+def test_classify_filename_ignores_shared_invocation_plumbing() -> None:
+    assert classify_filename(_p("repo", "drt", "engine", "invocation.py")) is Stage.UNKNOWN
+
+
 # ---------------------------------------------------------------------------
 # infer_stage (traceback walk via real raises from drt modules)
 # ---------------------------------------------------------------------------

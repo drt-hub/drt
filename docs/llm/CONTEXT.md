@@ -24,7 +24,7 @@ dlt (load into DWH) → dbt (transform) → drt (activate out of DWH)
 - `sync.ai` supports Anthropic realtime enrichment on `drt run`; `drt run --dry-run` renders prompts and estimates input tokens without generating model output, with `max_rows` and `max_input_tokens` guards.
 - `sync.hooks.pre_extract` runs ordered SQL before extraction on the normal `drt run` path for supported SQL sources.
 - DuckDB supports a local, pre-created destination table with keyed `merge`.
-- SQL Server supports a keyed destination `merge` using env-var credentials and a matching PRIMARY KEY or UNIQUE constraint.
+- SQL Server supports a keyed destination `merge` using env-var credentials and a matching PRIMARY KEY or UNIQUE constraint, plus opt-in managed tables with `manage_table` / `on_schema_change`.
 
 ## What drt is NOT
 
@@ -194,8 +194,12 @@ drt destinations                  # list available destination connectors
 drt plugins list                  # list installed entry-point plugins and load failures (#297/#997)
 drt status                        # show recent sync results
 drt status --output json          # JSON output for status
-drt mcp run                       # start MCP server (requires drt-core[mcp])
+drt mcp run                       # start MCP server (requires drt-core[mcp]); hooks/AI are off by default
+drt mcp run --allow-hooks         # server-owner opt-in for configured SQL hooks; not an MCP tool argument
+drt mcp run --allow-ai-execution  # server-owner opt-in for configured realtime AI calls; not an MCP tool argument
 drt serve --port 8080             # HTTP webhook endpoint — POST /sync/<name> answers 202 + run id (poll GET /runs/<id>, or ?wait=true for the result); same-sync triggers coalesce, different syncs run concurrently, nothing accepted is dropped (#854). Auth: --auth none|bearer|hmac|oidc, applied to every route except GET /health (GET /runs/<id> included; under hmac a POST signs its raw body while a GET signs the request path under a derived key, so a signature is bound to one run id and cannot be replayed as a POST, #936)
+drt serve --allow-hooks          # server-owner opt-in for configured SQL hooks; off by default
+drt serve --allow-ai-execution   # server-owner opt-in for configured realtime AI calls; off by default
 drt serve --auth oidc --oidc-audience <aud> --oidc-email <email>  # OIDC JWT verification for Pub/Sub push (#903) — needs drt-core[serve-oidc]; verifies signature against Google's rotating public keys, requires email_verified:true for --oidc-email, fails closed (401) if the extra isn't installed. Google-specific: no --oidc-issuer override, since verify_oauth2_token only ever fetches Google's own certs
 drt docs generate                 # static docs site to target/docs/ (html; also --format mermaid|json|dbt-exposures). dbt-exposures prints deterministic ref()-only dbt exposure YAML to stdout (#781). Destination labels are docs-safe by default (#696): object identity (table/channel/sheet/bucket) stays, endpoints/hosts/phones/emails do not
 drt docs generate --full-labels   # verbatim describe() labels + unredacted error text + runs[].approved_by — trusted/internal hosting only (#696/#698/#1222)
@@ -218,7 +222,7 @@ drt mcp run   # starts stdio MCP server
 | Tool | Description |
 |------|-------------|
 | `drt_list_syncs` | Returns all sync definitions (name, model, destination type, mode) |
-| `drt_run_sync(sync_name, dry_run=False)` | Runs a sync; returns success/failed counts and errors |
+| `drt_run_sync(sync_name, dry_run=False)` | Runs a sync; returns success/failed counts and errors. Configured SQL hooks and realtime AI require the MCP server to be started with the server-owner `--allow-hooks`/`--allow-ai-execution` flags; clients cannot enable them per call. Dry-run skips hooks; with the AI setting enabled, it may call the provider's token-count endpoint for rendered prompts but never generates model output. |
 | `drt_run_test(sync_name=None, unit=False)` | Runs destination tests, or offline `unit_tests` when `unit=True` |
 | `drt_get_status(sync_name=None)` | Returns last run result(s); omit sync_name for all |
 | `drt_state_show(sync_name=None)` | Returns stored watermark and last-run state |

@@ -78,8 +78,9 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     "databricks": _SQL_READ,
     "sqlserver": PlanCoverage(
         "partial",
-        "Append-only insert and merge can be planned; replace, mirror, managed DDL, "
-        "and replace staging are not supported yet. Merge diffs use exact-match-only "
+        "Append-only insert and merge can be planned; managed-table CREATE/ALTER statements "
+        "are previewed without execution. Replace, mirror, and replace staging are not "
+        "supported yet. Merge diffs use exact-match-only "
         "key comparisons for string keys; SQL Server collation-equivalent keys are not "
         "identified in the dry-run diff.",
     ),

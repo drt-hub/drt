@@ -5,9 +5,12 @@ batch execution is not implemented yet**. A realtime run renders the post-mask
 prompt, calls the configured provider per row, and merges the structured result
 under `row.ai`. `mode: batch` is currently a fail-closed seam for the future
 Anthropic Message Batches implementation: `drt run` rejects it before source
-extraction or any provider call. `drt plan`/`drt apply`, MCP execution, `drt serve`,
+extraction or any provider call. MCP and `drt serve` refuse syncs with `sync.ai` unless the
+server owner started them with `--allow-ai-execution`; with that flag, runs call
+the provider and dry runs call only its token-count endpoint. `drt plan`/`drt apply`,
 `drt retry`, `drt test`/`drt build`, and library/orchestrator execution remain
-fail-closed; they never call the model. `skip_unchanged` requires `sync.ai.key`
+fail-closed.
+`skip_unchanged` requires `sync.ai.key`
 or the destination's `upsert_key`; drt never hashes the whole row.
 
 ```yaml
@@ -218,6 +221,24 @@ After a complete failure-free run, entries for identities no longer present in
 the source are pruned. `cache_ttl` defaults to no expiry and accepts values
 such as `7d` or `1 hour`.
 
+### OpenTelemetry metadata spans
+
+When OpenTelemetry tracing is configured, each realtime provider generation
+call emits one child span beneath `drt.sync.run`: `chat <model>` for Anthropic,
+OpenAI and verified OpenAI-compatible providers, or
+`generate_content <model>` for Gemini. The span follows the logical generation
+call, not individual HTTP retries. A valid `skip_unchanged` cache hit emits no
+generation span because no provider call occurs.
+
+AI spans are metadata-only. They contain the ADR 0028 allowlist for operation,
+verified provider identity, request/response model metadata, provider host and
+port, JSON output type, max output tokens, bounded finish/error metadata,
+provider-reported usage, and the bounded `drt.ai.outcome`. They never contain
+prompts or context, `row.ai`, customer keys or key hashes, headers, full URLs,
+provider bodies, or raw exception text. Span/exporter failures are isolated and
+cannot change retries, destination writes, DLQ behavior, cache writes, or
+watermarks. Content tracing and batch lifecycle spans are not enabled.
+
 The sidecar contains model output, which may be sensitive. Protect and retain
 it according to the configured state backend's security and retention policy;
 it is never written to the destination, plan payload, logs, run results, or
@@ -242,6 +263,14 @@ first refusal, invalid output, or delivery-unknown result stops the run before
 the next batch, finalization, or sync-state/watermark persistence. Under
 `on_error: skip`, the failed row goes to the DLQ and the watermark is capped at
 that row's position for the rest of the run.
+
+If graceful shutdown cancels AI rows, the run restores the durable watermark
+from before the run rather than inferring a safe value from row order. Confirmed
+non-staged deliveries remain successful, but they are sent through the
+destination again on the next run; `skip_unchanged` can avoid model spend for
+those rows only when their destination confirmation already wrote the AI
+sidecar. A staged destination does not finalize interrupted buffers, so its
+rows are not checkpointed and are not added to that sidecar.
 
 A fatal provider error also sets a shared stop flag: workers do not start new
 provider calls after the flag is set. HTTP calls already in flight cannot be
