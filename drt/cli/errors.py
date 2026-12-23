@@ -184,21 +184,25 @@ def render_to_console(fe: FormattedError) -> None:
     # Local import so this module stays importable without rich (rare in
     # this repo, but it keeps coupling tight) and so JSON-mode callers
     # who never invoke this function don't pull rich either.
+    from rich.markup import escape
     from rich.panel import Panel
 
     from drt.cli.output import console
 
+    # Exception text is data, not markup: unescaped, ``drt-core[ai]`` loses its
+    # extra name and a stray closing tag makes rendering itself fail.
+
     lines: list[str] = [
         f"[bold]Stage:[/bold] {fe.stage.value}",
-        f"[bold red]{fe.error_type}:[/bold red] {fe.message}",
+        f"[bold red]{escape(fe.error_type)}:[/bold red] {escape(fe.message)}",
     ]
     if fe.suggestion:
-        lines.extend(["", f"[bold yellow]Suggestion:[/bold yellow] {fe.suggestion}"])
+        lines.extend(["", f"[bold yellow]Suggestion:[/bold yellow] {escape(fe.suggestion)}"])
 
     console.print(
         Panel(
             "\n".join(lines),
-            title=f"[bold red]Sync failed:[/bold red] {fe.sync_name}",
+            title=f"[bold red]Sync failed:[/bold red] {escape(fe.sync_name)}",
             border_style="red",
             expand=False,
         )

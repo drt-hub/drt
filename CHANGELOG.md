@@ -162,6 +162,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`drt run` error panels no longer drop bracketed text**: install hints such as `pip install 'drt-core[ai]'` were shown as `pip install 'drt-core'`, because exception text was rendered as Rich markup.
+- **A rejected Anthropic API key now says so**: the token-count preflight reports HTTP 401/403 and points at the configured key, instead of only "token counting failed".
 - **Post-load hook query attribution** ([#1445](https://github.com/drt-hub/drt/issues/1445)): `post_load` hook statements now receive the base query-tag payload plus the engine's per-sync `sync_run_id`, which a `query_tagging.extra` key of the same name cannot override (extract and write queries do not carry `sync_run_id`). Tag keys and values are both sanitised before being rendered into SQL comments (up to v1.4.2, keys were not, and a value such as `*;/` could still close the comment), and PostgreSQL's final-statement guard validates the tagged text so attribution cannot weaken its multi-statement protection.
 - **`drt retry` could empty a `mode: replace` table**: replaying the Dead Letter Queue of a
   `sync.mode: replace` sync truncated the table again, so only the replayed rows remained. With

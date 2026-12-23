@@ -355,6 +355,24 @@ def test_render_to_console_does_not_crash() -> None:
     render_to_console(fe)  # writes to project console; no return value
 
 
+def test_render_to_console_keeps_brackets_in_exception_text() -> None:
+    from drt.cli.errors import render_to_console
+    from drt.cli.output import console
+
+    fe = FormattedError(
+        sync_name="my_sync",
+        stage=Stage.ENGINE,
+        error_type="ImportError",
+        message="pip install 'drt-core[ai]' [/unmatched]",
+        suggestion="uv add 'drt-core[ai]'",
+    )
+    with console.capture() as capture:
+        render_to_console(fe)
+    text = capture.get()
+    assert "pip install 'drt-core[ai]' [/unmatched]" in text
+    assert "uv add 'drt-core[ai]'" in text
+
+
 def test_render_to_console_omits_suggestion_when_none() -> None:
     """Smoke test: no suggestion line for engine / unknown stages."""
     from drt.cli.errors import render_to_console
