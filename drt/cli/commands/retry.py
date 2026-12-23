@@ -31,6 +31,10 @@ if TYPE_CHECKING:
     from drt.state.idempotency import IdempotencyLedger
 
 
+class RetryNotSupportedError(ValueError):
+    """The sync's configuration has no safe Dead Letter Queue replay."""
+
+
 def _chunks(items: list[DeadLetter], size: int) -> list[list[DeadLetter]]:
     size = max(1, size)
     return [items[i : i + size] for i in range(0, len(items), size)]
@@ -147,6 +151,18 @@ def _replay_dead_letters(
             "status": "cleared",
         }
 
+    if sync.sync.mode == "replace":
+        # #1486: the queue is a subset of the source. A fresh destination would
+        # truncate the target again before its first batch (deleting every row the
+        # run delivered), or fill a swap shadow that a retry never cuts over.
+        raise RetryNotSupportedError(
+            f"drt retry does not support sync.mode: replace (sync '{sync.name}', "
+            f"{len(entries)} queued record(s)). Replaying only the queued records would "
+            "empty the table first, or never reach it with replace_strategy: swap. Fix the "
+            f"cause and run `drt run --select {sync.name}` instead, which reloads every row, "
+            f"then discard the queue with `drt retry {sync.name} --clear`."
+        )
+
     to_retry = entries if limit is None else entries[:limit]
     untouched = [] if limit is None else entries[limit:]
 
@@ -197,13 +213,12 @@ def _replay_dead_letters(
 
     # Idempotency ledger + compliance audit log (#1099/#1100 via #1118).
     # Mirrors run_sync()'s own exclusion (drt/engine/sync.py): a staged
-    # destination's or swap-mode replace's per-call "success" isn't a
-    # trustworthy delivery signal until finalize()/the shadow-table cutover,
-    # so neither feature applies to those destination shapes here either —
-    # applying them where the engine itself refuses would be an asymmetry
-    # baked into audit rows that's much harder to unwind later.
-    _swap_mode = sync.sync.mode == "replace" and sync.sync.replace_strategy == "swap"
-    ledger_audit_applicable = not isinstance(dest, StagedDestination) and not _swap_mode
+    # destination's per-call "success" isn't a trustworthy delivery signal until
+    # finalize(), so neither feature applies here either — applying them where
+    # the engine itself refuses would be an asymmetry baked into audit rows
+    # that's much harder to unwind later. (Swap-mode replace, the engine's other
+    # exclusion, was refused above.)
+    ledger_audit_applicable = not isinstance(dest, StagedDestination)
     idempotency_ledger: IdempotencyLedger | None = (
         bundle.ledger if ledger_audit_applicable else None
     )
@@ -633,13 +648,17 @@ def retry(
     # same fallback every other state/DLQ surface (MCP's
     # load_project_for_state()) already gives a directory that only has
     # syncs/ + .drt/dlq/ with no project file.
-    summary = replay_dead_letters(
-        sync,
-        limit=limit,
-        dry_run=dry_run,
-        clear=clear,
-        project_dir=Path("."),
-    )
+    try:
+        summary = replay_dead_letters(
+            sync,
+            limit=limit,
+            dry_run=dry_run,
+            clear=clear,
+            project_dir=Path("."),
+        )
+    except RetryNotSupportedError as exc:
+        print_error(str(exc))
+        raise typer.Exit(1) from exc
     status = summary["status"]
 
     if status == "empty":

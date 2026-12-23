@@ -89,6 +89,11 @@ fallback can resend a confirmed success on a later retry, but it will not
 silently delete a row that was never sent. Zendesk users and organizations
 provide per-record unattempted attribution.
 
+`drt retry` refuses a sync with `sync.mode: replace`, including with `--dry-run`. The
+queue holds only the failed rows, and a replay would empty the table before writing
+them. Fix the cause, run `drt run --select <sync>` to reload every row, then discard the
+queue with `drt retry <sync> --clear`.
+
 ## Backoff timing
 
 For `initial_backoff: 1.0`, `backoff_multiplier: 2.0`, `max_backoff: 60.0`:

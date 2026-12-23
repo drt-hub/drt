@@ -68,6 +68,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [1.4.3] - 2026-12-23
+
+Patch release cut from v1.4.2 with two data-loss fixes; nothing else on `main` since v1.4.2 is included. Both change behaviour in the cases described below.
+
+### Fixed
+
+- **`drt retry` no longer destroys data on `sync.mode: replace`** ([#1486](https://github.com/drt-hub/drt/pull/1486)): the Dead Letter Queue holds only the failed rows. Replaying it emptied the table first and deleted every row the run had delivered or, with `replace_strategy: swap`, removed the queued rows without ever delivering them. The command exited 0 in both cases. `drt retry` and MCP `drt_retry` now refuse these syncs, including with `--dry-run`. Run `drt run --select <sync>` to reload every row, then discard the queue with `drt retry <sync> --clear`.
+- **A sync stopped by `SIGTERM` or Ctrl+C no longer skips unread rows for good** ([#1482](https://github.com/drt-hub/drt/pull/1482)): when an incremental sync was stopped between batches, the watermark advanced to the highest cursor already sent. drt does not add an `ORDER BY`, so unread rows with a lower cursor were never sent by later runs. The watermark now stays where it was before the run, the same rule as `on_error: fail`. The next run sends the already delivered rows again: this matters for destinations that append or send messages.
+
 ## [1.4.2] - 2026-12-16
 
 Patch release cut from v1.4.1 with a single fix; nothing else on `main` since v1.4.1 is included. Drop-in upgrade from v1.4.1.
