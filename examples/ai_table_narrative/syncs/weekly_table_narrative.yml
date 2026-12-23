@@ -1,0 +1,39 @@
+name: weekly_table_narrative
+description: Aggregate a whole table in SQL and add one explanation to the latest week
+model: ref('weekly_table_rollup')
+
+destination:
+  type: duckdb
+  database: ./data/narrative.duckdb
+  table: weekly_narratives
+  mode: merge
+  upsert_key: [report_week]
+
+sync:
+  mode: full
+  batch_size: 1
+  on_error: fail
+  ai:
+    provider: anthropic
+    mode: realtime
+    model: claude-sonnet-5-5
+    key: report_week
+    skip_unchanged: true
+    cache_ttl: 7d
+    prompt: >-
+      Write one concise explanation of this week's table metrics. The numeric
+      fields are authoritative SQL outputs. Do not invent, recalculate, or
+      change any number. Return prose only. Metrics: {{ row | tojson_safe }}
+    output_schema:
+      type: object
+      properties:
+        explanation:
+          type: string
+          description: One concise prose explanation of the aggregate metrics.
+      required: [explanation]
+      additionalProperties: false
+    max_rows: 1
+    max_input_tokens: 2000
+    max_output_tokens: 160
+    auth:
+      api_key_env: ANTHROPIC_API_KEY

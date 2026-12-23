@@ -65,9 +65,16 @@ def _usage(body: dict[str, Any]) -> AiUsage:
     usage = body.get("usage")
     if not isinstance(usage, dict):
         return AiUsage()
+    prompt_details = usage.get("prompt_tokens_details")
+    cached_tokens = (
+        _safe_int(prompt_details.get("cached_tokens"))
+        if isinstance(prompt_details, dict) and "cached_tokens" in prompt_details
+        else None
+    )
     return AiUsage(
         input_tokens=_safe_int(usage.get("prompt_tokens", usage.get("input_tokens", 0))),
         output_tokens=_safe_int(usage.get("completion_tokens", usage.get("output_tokens", 0))),
+        cache_read_input_tokens=cached_tokens,
     )
 
 
@@ -155,13 +162,16 @@ class OpenAIAdapter(AiClient):
 
     def render_request(self, config: AiConfig, prompt: str) -> AiRequest:
         self._validate_config(config)
+        if config.model is None or config.auth is None:  # validated above; narrow for mypy
+            raise ValueError("sync.ai.model and sync.ai.auth are required for OpenAI providers.")
+        auth = config.auth
         return AiRequest(
             model=config.model,
             prompt=prompt,
             output_schema=self.output_schema(config),
             system_prompt=context_preamble(config),
             max_output_tokens=config.max_output_tokens,
-            api_key_env=config.auth.api_key_env,
+            api_key_env=auth.api_key_env,
             base_url=self._base_url(config),
             provider=config.provider,
             allow_private_hosts=config.allow_private_hosts,
@@ -279,15 +289,23 @@ class OpenAIAdapter(AiClient):
     def ensure_available(self, config: AiConfig) -> None:
         """Validate capability, endpoint and just-in-time credential presence."""
         self._validate_config(config)
-        if not os.environ.get(config.auth.api_key_env):
+        if config.auth is None:  # validated above; narrow for mypy
+            raise ValueError("sync.ai.auth is required for OpenAI providers.")
+        auth = config.auth
+        if not os.environ.get(auth.api_key_env):
             raise RuntimeError(
                 f"AI provider '{config.provider}' could not find the API key in "
-                f"{config.auth.api_key_env}; set that environment variable."
+                f"{auth.api_key_env}; set that environment variable."
             )
 
     def _validate_config(self, config: AiConfig) -> None:
         if config.provider not in {"openai", "openai_compatible"}:
             raise ValueError(f"OpenAI adapter cannot serve provider {config.provider!r}.")
+        if config.model is None:
+            raise ValueError("sync.ai.model is required for OpenAI providers.")
+        auth = config.auth
+        if auth is None:
+            raise ValueError("sync.ai.auth is required for OpenAI providers.")
         if config.provider == "openai_compatible":
             if not config.base_url:
                 raise ValueError("sync.ai.base_url is required for provider openai_compatible.")
@@ -298,7 +316,7 @@ class OpenAIAdapter(AiClient):
                     "OpenAI-compatible endpoint strict structured-output capability is not "
                     "verified; set compatible_profile.strict_json_schema: true."
                 )
-            if config.auth.api_key_env == "OPENAI_API_KEY":
+            if auth.api_key_env == "OPENAI_API_KEY":
                 raise ValueError(
                     "OpenAI-compatible providers must use an explicit auth environment "
                     "variable other than OPENAI_API_KEY."
@@ -435,40 +453,60 @@ class OpenAIAdapter(AiClient):
             return AiOutcome("invalid_output", error_category="invalid_output")
         if not isinstance(body, dict):
             return AiOutcome("invalid_output", error_category="invalid_output")
+        response_model = body.get("model") if isinstance(body.get("model"), str) else None
+        response_id = body.get("id") if isinstance(body.get("id"), str) else None
+
+        def finish(outcome: AiOutcome) -> AiOutcome:
+            return AiOutcome(
+                kind=outcome.kind,
+                output=outcome.output,
+                usage=outcome.usage,
+                stop_reason=outcome.stop_reason,
+                error_category=outcome.error_category,
+                retry_after_seconds=outcome.retry_after_seconds,
+                attempts=outcome.attempts,
+                response_model=response_model,
+                response_id=response_id,
+            )
+
         usage = _usage(body)
         choices = body.get("choices")
         if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
-            return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
+            return finish(AiOutcome("invalid_output", usage=usage, error_category="invalid_output"))
         choice = choices[0]
         message = choice.get("message")
         if not isinstance(message, dict):
-            return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
+            return finish(AiOutcome("invalid_output", usage=usage, error_category="invalid_output"))
         if "refusal" in message and message["refusal"] is not None:
-            return AiOutcome(
-                "refusal", usage=usage, stop_reason="refusal", error_category="refusal"
+            return finish(
+                AiOutcome("refusal", usage=usage, stop_reason="refusal", error_category="refusal")
             )
         finish_reason = choice.get("finish_reason")
         if finish_reason in {"length", "content_filter"}:
-            return AiOutcome(
-                "invalid_output",
-                usage=usage,
-                stop_reason=finish_reason,
-                error_category="invalid_output",
+            return finish(
+                AiOutcome(
+                    "invalid_output",
+                    usage=usage,
+                    stop_reason=finish_reason,
+                    error_category="invalid_output",
+                )
             )
         if finish_reason != "stop":
-            return AiOutcome(
-                "invalid_output",
-                usage=usage,
-                stop_reason=finish_reason if isinstance(finish_reason, str) else None,
-                error_category="invalid_output",
+            return finish(
+                AiOutcome(
+                    "invalid_output",
+                    usage=usage,
+                    stop_reason=finish_reason if isinstance(finish_reason, str) else None,
+                    error_category="invalid_output",
+                )
             )
         content = message.get("content")
         if not isinstance(content, str):
-            return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
+            return finish(AiOutcome("invalid_output", usage=usage, error_category="invalid_output"))
         try:
             output = parse_ai_output(content)
         except (TypeError, ValueError, json.JSONDecodeError):
-            return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
+            return finish(AiOutcome("invalid_output", usage=usage, error_category="invalid_output"))
         if not isinstance(output, dict) or not Draft202012Validator(output_schema).is_valid(output):
-            return AiOutcome("invalid_output", usage=usage, error_category="invalid_output")
-        return AiOutcome("success", output=output, usage=usage, stop_reason="stop")
+            return finish(AiOutcome("invalid_output", usage=usage, error_category="invalid_output"))
+        return finish(AiOutcome("success", output=output, usage=usage, stop_reason="stop"))

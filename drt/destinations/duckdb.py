@@ -16,7 +16,15 @@ from pathlib import Path
 from typing import Any, NoReturn
 
 from drt.config.models import DestinationConfig, DuckDBDestinationConfig, SyncOptions
-from drt.destinations.base import SyncResult
+from drt.destinations.base import SyncResult, TablePreparation
+from drt.destinations.duckdb_types import (
+    decimal_parts,
+    decimal_quantize,
+    infer_managed_duckdb_type,
+    json_bind,
+    managed_duckdb_type,
+    value_fits,
+)
 from drt.destinations.row_errors import RowError, record_preview
 from drt.destinations.sql_utils import double_quote_ident, double_quote_ident_part, tag_query
 
@@ -62,19 +70,8 @@ def _looks_locked(exc: Exception) -> bool:
 
 
 def _json_bind(value: Any) -> Any:
-    """Bind Python JSON-shaped values as the text DuckDB stores.
-
-    Strings are already serialized JSON text in the writer contract; ``None``
-    remains SQL NULL.  Numeric, boolean, and Decimal scalars need explicit
-    serialization so diff comparisons use the same representation as the
-    writer. Decimal is rendered as a JSON number without going through float,
-    preserving its value and making the representation deterministic.
-    """
-    if isinstance(value, Decimal):
-        return format(value, "f")
-    if isinstance(value, (dict, list, bool, int, float)):
-        return json.dumps(value, ensure_ascii=False, default=str)
-    return value
+    """Compatibility wrapper for the exact JSON serializer."""
+    return json_bind(value)
 
 
 def _table_parts(table: str) -> tuple[str, str]:
@@ -114,8 +111,13 @@ class DuckDBDestination:
         self._database: str | None = None
         self._path_lock: threading.Lock | None = None
         self._table_columns: list[str] | None = None
-        self._table_types: dict[str, str] | None = None
+        self._table_types: dict[str, Any] | None = None
         self._upsert_key: list[str] | None = None
+        self._managed_table_checked = False
+        self._managed_known_columns: dict[str, str] = {}
+        self._managed_known_types: dict[str, str] = {}
+        self._managed_allowed_columns: set[str] | None = None
+        self._managed_dry_run_created = False
 
     @staticmethod
     def _driver() -> Any:
@@ -227,18 +229,24 @@ class DuckDBDestination:
         """
         if self._table_types is not None:
             return
+        resolved = self._resolve_catalog_table(cur, config, sync_options)
+        if resolved is None:
+            return
+        actual_schema, actual_table = resolved
+        info = self._catalog_column_info(cur, actual_schema, actual_table, sync_options)
+        catalog_types = {str(name): str(column_type).upper() for name, column_type in info}
         self._execute(
             cur,
-            "SELECT name, type FROM pragma_table_info(?) ORDER BY cid",
+            f"SELECT * FROM {self._quoted_relation(actual_schema, actual_table)} LIMIT 0",
             sync_options,
-            [config.table],
         )
-        info = cur.fetchall()
-        if info:
-            self._table_types = {str(name): str(column_type).upper() for name, column_type in info}
+        description = cur.description or []
+        self._table_types = {
+            str(item[0]): item[1] for item in description if len(item) > 1
+        } or catalog_types
 
     def _bind_value(self, column: str, value: Any) -> Any:
-        """Serialize a value only when its target column is DuckDB JSON."""
+        """Validate scalar fidelity and serialize only DuckDB JSON."""
         column_type = None
         if self._table_types is not None:
             column_type = self._table_types.get(column)
@@ -250,48 +258,570 @@ class DuckDBDestination:
                 ]
                 if len(matches) == 1:
                     column_type = matches[0]
-        return _json_bind(value) if column_type == "JSON" else value
+        if column_type is not None:
+            type_text = str(column_type).upper()
+            reason = value_fits(column_type, value)
+            if reason is not None:
+                raise ValueError(
+                    f"DuckDB destination column {column!r} has type {type_text}; {reason}; "
+                    "cast the value in the model SQL"
+                )
+        else:
+            type_text = ""
+        if type_text.split("(", 1)[0].strip() == "JSON":
+            return _json_bind(value)
+        is_decimal = column_type is not None and decimal_parts(column_type) is not None
+        if type(value) is not Decimal or not is_decimal:
+            return value
+        return decimal_quantize(value, column_type)
+
+    @staticmethod
+    def _managed_normalize_identifier(identifier: str) -> str:
+        """DuckDB resolves ordinary quoted identifiers case-insensitively."""
+        return identifier.casefold()
+
+    @classmethod
+    def _managed_source_columns(cls, records: list[dict[str, Any]]) -> list[str]:
+        columns: list[str] = []
+        collisions: dict[str, list[str]] = {}
+        names: dict[str, str] = {}
+        for record in records:
+            for column in record:
+                normalized = cls._managed_normalize_identifier(column)
+                previous = names.get(normalized)
+                if previous is None:
+                    names[normalized] = column
+                    columns.append(column)
+                elif previous != column:
+                    collisions.setdefault(normalized, [previous]).append(column)
+        if collisions:
+            values = sorted({name for group in collisions.values() for name in group})
+            raise ValueError(
+                f"Source column names {values!r} collide under DuckDB's case-insensitive "
+                "identifier rules. Rename them before loading."
+            )
+        return columns
+
+    @classmethod
+    def _managed_key_columns(cls, keys: list[str], columns: list[str]) -> list[str]:
+        resolved: list[str] = []
+        for key in keys:
+            matches = [
+                column
+                for column in columns
+                if cls._managed_normalize_identifier(column)
+                == cls._managed_normalize_identifier(key)
+            ]
+            if not matches:
+                raise ValueError(
+                    f"DuckDB destination upsert_key column {key!r} is absent from the source "
+                    "batch; refusing managed-table DDL before any write."
+                )
+            if len(matches) > 1:
+                raise ValueError(
+                    f"DuckDB destination upsert_key column {key!r} is ambiguous in the source "
+                    f"batch: {matches!r}."
+                )
+            resolved.append(matches[0])
+        if len({cls._managed_normalize_identifier(column) for column in resolved}) != len(resolved):
+            raise ValueError(f"DuckDB destination upsert_key {keys!r} contains duplicate columns.")
+        return resolved
+
+    @staticmethod
+    def _managed_column_values(records: list[dict[str, Any]], column: str) -> list[Any]:
+        normalized = column.casefold()
+        return [
+            next((value for name, value in record.items() if name.casefold() == normalized), None)
+            for record in records
+        ]
+
+    @classmethod
+    def _managed_type_map(
+        cls,
+        records: list[dict[str, Any]],
+        columns: list[str],
+        source_types: dict[str, str] | None = None,
+    ) -> dict[str, str]:
+        inferred: dict[str, str] = {}
+        for column in columns:
+            values = cls._managed_column_values(records, column)
+            source_type: str | None = None
+            if source_types:
+                source_type = source_types.get(column)
+                if source_type is None:
+                    matches = [
+                        data_type
+                        for name, data_type in source_types.items()
+                        if name.casefold() == column.casefold()
+                    ]
+                    if len(matches) == 1:
+                        source_type = matches[0]
+            # sync.columns types are validated by the config and always map. A name
+            # drt does not know can only be another database's metadata, which must
+            # not block a load that inference can handle.
+            mapped_type = managed_duckdb_type(source_type) if source_type is not None else None
+            if mapped_type == "DOUBLE" and any(isinstance(value, Decimal) for value in values):
+                # A portable ``number`` may arrive as Decimal, which DOUBLE would round.
+                mapped_type = None
+            data_type = mapped_type or infer_managed_duckdb_type(values, column)
+            reason = next(
+                (
+                    value_reason
+                    for value in values
+                    if (value_reason := value_fits(data_type, value))
+                ),
+                None,
+            )
+            if reason is not None:
+                raise ValueError(
+                    f"DuckDB managed column {column!r} inferred unsupported type {data_type}; "
+                    f"{reason}. Cast the model output to a supported type."
+                )
+            inferred[column] = data_type
+        return inferred
+
+    @classmethod
+    def _managed_create_sql(
+        cls,
+        config: DuckDBDestinationConfig,
+        columns: list[str],
+        types: dict[str, str],
+        keys: list[str],
+    ) -> str:
+        key_names = {cls._managed_normalize_identifier(column) for column in keys}
+        definitions = [
+            f"{double_quote_ident_part(column)} {types[column]}"
+            f"{' NOT NULL' if cls._managed_normalize_identifier(column) in key_names else ''}"
+            for column in columns
+        ]
+        if keys:
+            definitions.append(
+                "PRIMARY KEY ("
+                + ", ".join(double_quote_ident_part(column) for column in keys)
+                + ")"
+            )
+        return (
+            f"CREATE TABLE IF NOT EXISTS {double_quote_ident(config.table)} "
+            f"({', '.join(definitions)})"
+        )
+
+    @staticmethod
+    def _managed_add_column_sql(
+        config: DuckDBDestinationConfig, column: str, data_type: str
+    ) -> str:
+        return (
+            f"ALTER TABLE {double_quote_ident(config.table)} ADD COLUMN "
+            f"{double_quote_ident_part(column)} {data_type}"
+        )
+
+    def _managed_table_info(
+        self, cur: Any, config: DuckDBDestinationConfig, sync_options: SyncOptions
+    ) -> list[tuple[str, str]]:
+        resolved = self._resolve_catalog_table(cur, config, sync_options)
+        if resolved is None:
+            return []
+        return self._catalog_column_info(cur, *resolved, sync_options)
+
+    @staticmethod
+    def _quoted_relation(schema: str, table: str) -> str:
+        return f"{double_quote_ident_part(schema)}.{double_quote_ident_part(table)}"
+
+    def _resolve_catalog_table(
+        self,
+        cur: Any,
+        config: DuckDBDestinationConfig,
+        sync_options: SyncOptions,
+    ) -> tuple[str, str] | None:
+        """Resolve a target once, using catalog schema/table values separately.
+
+        Passing the complete ``schema.table`` string to ``pragma_table_info``
+        is ambiguous for qualified names and fails for names containing quotes.
+        The catalog lookup keeps those concerns separate and returns DuckDB's
+        actual spellings for all later introspection and SQL generation.
+        """
+        schema, table = _table_parts(config.table)
+        self._execute(
+            cur,
+            """SELECT schema_name, table_name
+            FROM duckdb_tables()
+            WHERE database_name = current_database()
+              AND lower(schema_name) = lower(?) AND lower(table_name) = lower(?)""",
+            sync_options,
+            [schema, table],
+        )
+        matches = cur.fetchall()
+        if not matches:
+            return None
+        if len(matches) != 1:
+            raise ValueError(
+                f"DuckDB destination table {config.table!r} could not be resolved in the "
+                "DuckDB catalog."
+            )
+        match = matches[0]
+        return str(match[0]), str(match[1])
+
+    def _catalog_column_info(
+        self,
+        cur: Any,
+        schema: str,
+        table: str,
+        sync_options: SyncOptions,
+    ) -> list[tuple[str, str]]:
+        self._execute(
+            cur,
+            """SELECT column_name, data_type
+            FROM duckdb_columns()
+            WHERE database_name = current_database()
+              AND lower(schema_name) = lower(?) AND lower(table_name) = lower(?)
+            ORDER BY column_index""",
+            sync_options,
+            [schema, table],
+        )
+        return [(str(name), str(data_type).upper()) for name, data_type in cur.fetchall()]
+
+    def _catalog_required_columns(
+        self,
+        cur: Any,
+        schema: str,
+        table: str,
+        sync_options: SyncOptions,
+    ) -> list[tuple[str, bool, Any]]:
+        """Return target columns that require an input value."""
+        self._execute(
+            cur,
+            """SELECT column_name, is_nullable, column_default
+            FROM duckdb_columns()
+            WHERE database_name = current_database()
+              AND lower(schema_name) = lower(?) AND lower(table_name) = lower(?)
+            ORDER BY column_index""",
+            sync_options,
+            [schema, table],
+        )
+        return [
+            (str(name), bool(is_nullable), default) for name, is_nullable, default in cur.fetchall()
+        ]
+
+    def _managed_filter_columns(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if self._managed_allowed_columns is None:
+            return records
+        return [
+            {
+                name: value
+                for name, value in record.items()
+                if self._managed_normalize_identifier(name) in self._managed_allowed_columns
+            }
+            for record in records
+        ]
+
+    @classmethod
+    def _managed_validate_known_values(
+        cls,
+        records: list[dict[str, Any]],
+        info: list[tuple[str, str]],
+    ) -> None:
+        """Reject lossy values before DuckDB gets a chance to coerce them."""
+        for column, data_type in info:
+            if not data_type:
+                continue
+            for value in cls._managed_column_values(records, column):
+                reason = value_fits(data_type, value)
+                if reason is not None:
+                    raise ValueError(
+                        f"DuckDB destination column {column!r} has type {data_type}; {reason}; "
+                        "cast the value in the model SQL"
+                    )
+
+    @classmethod
+    def _managed_known_value_errors(
+        cls,
+        records: list[dict[str, Any]],
+        info: list[tuple[str, str]],
+    ) -> dict[int, ValueError]:
+        """Return known-type preview errors by row, matching the load path."""
+        errors: dict[int, ValueError] = {}
+        for index, record in enumerate(records):
+            for column, data_type in info:
+                if not data_type:
+                    continue
+                value = next(
+                    (item for name, item in record.items() if name.casefold() == column.casefold()),
+                    None,
+                )
+                reason = value_fits(data_type, value)
+                if reason is not None:
+                    errors[index] = ValueError(
+                        f"DuckDB destination column {column!r} has type {data_type}; {reason}; "
+                        "cast the value in the model SQL"
+                    )
+                    break
+        return errors
+
+    @classmethod
+    def _managed_preview_values(
+        cls,
+        records: list[dict[str, Any]],
+        info: list[tuple[str, str]],
+        on_error: str,
+    ) -> list[dict[str, Any]]:
+        errors = cls._managed_known_value_errors(records, info)
+        if not errors:
+            return records
+        if on_error == "fail":
+            raise errors[min(errors)]
+        return [record for index, record in enumerate(records) if index not in errors]
+
+    @classmethod
+    def _managed_validate_required_columns(
+        cls,
+        records: list[dict[str, Any]],
+        required_columns: list[str],
+        table: str,
+    ) -> None:
+        """Require every non-defaulted NOT NULL target column in every row."""
+        missing = sorted(
+            {
+                column
+                for record in records
+                for column in required_columns
+                if cls._managed_normalize_identifier(column)
+                not in {cls._managed_normalize_identifier(key) for key in record}
+            }
+        )
+        if missing:
+            raise ValueError(
+                f"Destination table {table!r} has required column(s) {missing} missing from "
+                "one or more source records. Make them nullable, add a default, or include "
+                "them in every record; drt will not drop or weaken columns."
+            )
+
+    def prepare_table(
+        self,
+        records: list[dict[str, Any]],
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+        *,
+        dry_run: bool,
+    ) -> TablePreparation:
+        """Preview or atomically apply managed DuckDB CREATE/ALTER DDL.
+
+        DDL is committed in one transaction before the existing per-batch load
+        transaction starts. Therefore a DDL failure rolls back all schema work;
+        a later load failure leaves the fully committed schema in place but the
+        run is failed and cannot be reported as a successful delivery.
+        """
+        assert isinstance(config, DuckDBDestinationConfig)
+        configured = set(getattr(config, "model_fields_set", set()))
+        if not records or not ("manage_table" in configured or "on_schema_change" in configured):
+            return TablePreparation(records)
+
+        columns = self._managed_source_columns(records)
+        if self._managed_table_checked:
+            if not any(
+                self._managed_normalize_identifier(column) not in self._managed_known_columns
+                for column in columns
+            ):
+                if dry_run:
+                    simulated_info = [
+                        (column, self._managed_known_types.get(normalized, ""))
+                        for normalized, column in self._managed_known_columns.items()
+                    ]
+                    records = self._managed_preview_values(
+                        records, simulated_info, sync_options.on_error
+                    )
+                return TablePreparation(self._managed_filter_columns(records))
+
+        database = _database_key(config.database)
+        database_exists = Path(database).exists()
+        info: list[tuple[str, str]]
+        if dry_run and self._managed_dry_run_created:
+            # Keep the known types, so a later batch's values are checked here too.
+            info = [
+                (column, self._managed_known_types.get(normalized, ""))
+                for normalized, column in self._managed_known_columns.items()
+            ]
+        elif dry_run and not database_exists:
+            # A dry-run may omit DDL execution, not the destination's file
+            # precondition. Opening a missing path normally creates it.
+            self._require_database_file(database)
+        else:
+            connection = (
+                self._connect_read_only(config) if dry_run else self._connect_for_write(config)
+            )
+            cur = connection.cursor()
+            try:
+                info = self._managed_table_info(cur, config, sync_options)
+                if info and config.mode == "merge":
+                    # Constraint and required-column validation must happen
+                    # before any ALTER is prepared or applied. The same
+                    # validator runs again from load() when no managed prep is
+                    # involved, so merge writes retain one source of truth.
+                    self._validate_merge_target(cur, config, sync_options, records=records)
+                elif info:
+                    resolved = self._resolve_catalog_table(cur, config, sync_options)
+                    if resolved is not None:
+                        required = self._catalog_required_columns(cur, *resolved, sync_options)
+                        self._managed_validate_required_columns(
+                            records,
+                            [
+                                column
+                                for column, is_nullable, default in required
+                                if not is_nullable and default is None
+                            ],
+                            config.table,
+                        )
+            finally:
+                cur.close()
+                if dry_run:
+                    connection.close()
+
+        ddl: list[str] = []
+        warnings: list[str] = []
+        normalized_columns = {
+            self._managed_normalize_identifier(column): column for column in columns
+        }
+        active_keys = (
+            self._managed_key_columns(list(config.upsert_key or []), columns)
+            if config.mode == "merge"
+            else []
+        )
+
+        if not info:
+            sync_options._managed_table_missing = True
+            if not config.manage_table:
+                message = (
+                    f"Destination table {config.table!r} does not exist. Create it first, "
+                    "or set destination.manage_table: true to let drt create it."
+                )
+                if sync_options._planning:
+                    sync_options._managed_table_unavailable_reason = message
+                    return TablePreparation(records)
+                raise ValueError(message)
+            inferred = self._managed_type_map(records, columns, sync_options._source_column_types)
+            statement = self._managed_create_sql(config, columns, inferred, active_keys)
+            ddl.append(statement)
+            self._managed_known_columns = normalized_columns
+            self._managed_known_types = {
+                self._managed_normalize_identifier(column): data_type
+                for column, data_type in inferred.items()
+            }
+            self._managed_dry_run_created = dry_run
+            self._managed_table_checked = True
+            if not dry_run:
+                self._managed_apply_ddl([statement], config, sync_options)
+            return TablePreparation(records, ddl=ddl, warnings=warnings)
+
+        catalog = {self._managed_normalize_identifier(name): name for name, _ in info}
+        self._managed_known_columns = dict(catalog)
+        if any(data_type for _column, data_type in info):
+            self._managed_known_types = {
+                self._managed_normalize_identifier(column): data_type for column, data_type in info
+            }
+        if dry_run:
+            records = self._managed_preview_values(records, info, sync_options.on_error)
+        unseen = [
+            column
+            for column in columns
+            if self._managed_normalize_identifier(column) not in catalog
+        ]
+        sync_options._managed_new_columns.update(unseen)
+        if unseen and config.on_schema_change == "fail":
+            raise ValueError(
+                f"Source has new column(s) {sorted(unseen)!r} not present in destination "
+                f"table {config.table!r}. Set destination.on_schema_change to ignore or "
+                "append_new_columns, or migrate the table manually. drt never drops, renames, "
+                "or retypes columns."
+            )
+        if unseen and config.on_schema_change == "ignore":
+            self._managed_allowed_columns = set(catalog)
+            warnings.append(
+                f"Ignoring new source column(s) {sorted(unseen)!r} for destination table "
+                f"{config.table!r}; only columns already shared with the table will be loaded."
+            )
+        elif unseen:
+            # Choose types from the rows that can load, in a preview and a real run
+            # alike. The load itself still reports each row it rejects.
+            loadable = self._managed_preview_values(records, info, "skip") or records
+            inferred = self._managed_type_map(loadable, unseen, sync_options._source_column_types)
+            ddl = [
+                self._managed_add_column_sql(config, column, inferred[column]) for column in unseen
+            ]
+            if not dry_run:
+                self._managed_apply_ddl(ddl, config, sync_options)
+            catalog.update(
+                {self._managed_normalize_identifier(column): column for column in unseen}
+            )
+            if dry_run:
+                # The catalog is immutable during a plan/dry-run. Carry the
+                # simulated schema forward so a later batch sees this ALTER as
+                # already applied and the preview matches the real run.
+                self._managed_dry_run_created = True
+            self._managed_known_types.update(
+                {self._managed_normalize_identifier(column): inferred[column] for column in unseen}
+            )
+            self._managed_known_columns = catalog
+        self._managed_table_checked = True
+        return TablePreparation(self._managed_filter_columns(records), ddl=ddl, warnings=warnings)
+
+    def _managed_apply_ddl(
+        self, statements: list[str], config: DuckDBDestinationConfig, sync_options: SyncOptions
+    ) -> None:
+        if not statements:
+            return
+        connection = self._connect_for_write(config)
+        cur = connection.cursor()
+        try:
+            self._execute(cur, "BEGIN", sync_options)
+            for statement in statements:
+                self._execute(cur, statement, sync_options)
+            try:
+                self._execute(cur, "COMMIT", sync_options)
+            except Exception as commit_exc:
+                # The catalog change may have committed even though the
+                # client did not receive the COMMIT result. Preserve the
+                # attempted DDL for history and use the same delivery-unknown
+                # path as row loads.
+                sync_options._executed_ddl.extend(statements)
+                self._raise_delivery_unknown(config, sync_options, commit_exc)
+        except DuckDBDestinationError:
+            raise
+        except Exception:
+            try:
+                self._execute(cur, "ROLLBACK", sync_options)
+            except Exception:
+                pass
+            raise
+        finally:
+            cur.close()
+        # A later batch in the same sync may have added columns. Never let the
+        # first batch's catalog cache make that batch fall back to DuckDB's
+        # implicit casts or omit the newly created columns.
+        self._table_columns = None
+        self._table_types = None
+        self._upsert_key = None
+        sync_options._executed_ddl.extend(statements)
 
     def _validate_merge_target(
         self,
         cur: Any,
         config: DuckDBDestinationConfig,
         sync_options: SyncOptions,
+        *,
+        records: list[dict[str, Any]] | None = None,
     ) -> None:
         if self._table_columns is not None:
             return
 
-        self._execute(
-            cur,
-            "SELECT name, type FROM pragma_table_info(?) ORDER BY cid",
-            sync_options,
-            [config.table],
-        )
-        info = cur.fetchall()
-        if not info:
+        resolved = self._resolve_catalog_table(cur, config, sync_options)
+        if resolved is None:
             raise ValueError(
                 f"DuckDB destination table {config.table!r} does not exist; managed tables "
-                "are not implemented in this slice, so create the table first."
+                "require destination.manage_table: true, so create the table first or enable "
+                "managed tables."
             )
+        actual_schema, actual_table = resolved
+        info = self._catalog_column_info(cur, actual_schema, actual_table, sync_options)
         columns = [str(name) for name, _type in info]
         types = {str(name): str(column_type).upper() for name, column_type in info}
-
-        schema, table = _table_parts(config.table)
-        self._execute(
-            cur,
-            """SELECT schema_name, table_name
-            FROM duckdb_tables()
-            WHERE lower(schema_name) = lower(?) AND lower(table_name) = lower(?)""",
-            sync_options,
-            [schema, table],
-        )
-        table_matches = cur.fetchall()
-        if len(table_matches) != 1:
-            raise ValueError(
-                f"DuckDB destination table {config.table!r} could not be resolved in the "
-                "DuckDB catalog."
-            )
-        actual_schema, actual_table = (str(value) for value in table_matches[0])
 
         key_columns: list[str] = []
         for key in config.upsert_key or []:
@@ -309,8 +839,18 @@ class DuckDBDestination:
 
         self._execute(
             cur,
+            f"SELECT * FROM {self._quoted_relation(actual_schema, actual_table)} LIMIT 0",
+            sync_options,
+        )
+        description = cur.description or []
+        relation_types = {str(item[0]): item[1] for item in description if len(item) > 1}
+
+        self._execute(
+            cur,
             "SELECT constraint_type, constraint_column_names "
-            "FROM duckdb_constraints() WHERE schema_name = ? AND table_name = ?",
+            "FROM duckdb_constraints() "
+            "WHERE database_name = current_database() "
+            "AND schema_name = ? AND table_name = ?",
             sync_options,
             [actual_schema, actual_table],
         )
@@ -318,8 +858,18 @@ class DuckDBDestination:
         _require_matching_merge_constraint(
             config.upsert_key, key_columns, config.table, constraints
         )
+        if records is not None:
+            required = self._catalog_required_columns(
+                cur, actual_schema, actual_table, sync_options
+            )
+            required_columns = [
+                column
+                for column, is_nullable, default in required
+                if not is_nullable and default is None
+            ]
+            self._managed_validate_required_columns(records, required_columns, config.table)
         self._table_columns = columns
-        self._table_types = types
+        self._table_types = relation_types or types
         self._upsert_key = key_columns
 
     @staticmethod
@@ -434,6 +984,59 @@ class DuckDBDestination:
                 http_status=None,
                 error_message=str(exc),
             )
+        )
+
+    def _preflight_value_errors(self, records: list[dict[str, Any]]) -> dict[int, ValueError]:
+        """Reject values DuckDB would silently round or stringify."""
+        errors: dict[int, ValueError] = {}
+        for index, record in enumerate(records):
+            for column, value in record.items():
+                try:
+                    self._bind_value(column, value)
+                except (ArithmeticError, TypeError, ValueError) as error:
+                    errors[index] = ValueError(str(error))
+                    break
+        return errors
+
+    def _remove_invalid_rows(
+        self,
+        result: SyncResult,
+        records: list[dict[str, Any]],
+        record_indexes: list[int],
+        invalid_rows: dict[int, ValueError],
+        on_error: str,
+    ) -> tuple[list[dict[str, Any]], list[int]] | None:
+        if not invalid_rows:
+            return records, record_indexes
+        if on_error == "fail":
+            first_index = min(invalid_rows)
+            for position in range(first_index):
+                self._record_error(
+                    result,
+                    record_indexes[position],
+                    records[position],
+                    RuntimeError("batch aborted: transaction rolled back after an earlier failure"),
+                )
+            self._record_error(
+                result,
+                record_indexes[first_index],
+                records[first_index],
+                invalid_rows[first_index],
+            )
+            result.unattempted.extend(record_indexes[first_index + 1 :])
+            result.skipped += len(records) - first_index - 1
+            return None
+
+        for index, row_error in invalid_rows.items():
+            self._record_error(result, record_indexes[index], records[index], row_error)
+        invalid_indexes = set(invalid_rows)
+        return (
+            [record for index, record in enumerate(records) if index not in invalid_indexes],
+            [
+                index
+                for position, index in enumerate(record_indexes)
+                if position not in invalid_indexes
+            ],
         )
 
     def _diagnose_failure(
@@ -560,7 +1163,15 @@ class DuckDBDestination:
     ) -> SyncResult:
         assert isinstance(config, DuckDBDestinationConfig)
         self._require_database_file(_database_key(config.database))
-        result = SyncResult()
+        if not records:
+            return SyncResult()
+
+        managed_fields = set(getattr(config, "model_fields_set", set()))
+        preparation = TablePreparation(records)
+        if {"manage_table", "on_schema_change"} & managed_fields:
+            preparation = self.prepare_table(records, config, sync_options, dry_run=False)
+            records = preparation.records
+        result = SyncResult(ddl=list(preparation.ddl), warnings=list(preparation.warnings))
         if not records:
             return result
 
@@ -603,6 +1214,9 @@ class DuckDBDestination:
                             )
                             break
 
+                for index, row_error in self._preflight_value_errors(canonical_records).items():
+                    invalid_rows.setdefault(index, row_error)
+
                 seen_keys: set[tuple[Any, ...]] = set()
                 for index, record in enumerate(canonical_records):
                     if index in invalid_rows:
@@ -614,39 +1228,29 @@ class DuckDBDestination:
                         seen_keys.add(key)
 
                 records = canonical_records
-                if invalid_rows:
-                    if sync_options.on_error == "fail":
-                        first_index = min(invalid_rows)
-                        for index in range(first_index):
-                            self._record_error(
-                                result,
-                                index,
-                                records[index],
-                                RuntimeError(
-                                    "batch aborted: transaction rolled back "
-                                    "after an earlier failure"
-                                ),
-                            )
-                        self._record_error(
-                            result, first_index, records[first_index], invalid_rows[first_index]
-                        )
-                        result.unattempted.extend(range(first_index + 1, len(records)))
-                        result.skipped += len(records) - first_index - 1
-                        return result
-
-                    for index, row_error in invalid_rows.items():
-                        self._record_error(result, index, records[index], row_error)
-                    invalid_indexes = set(invalid_rows)
-                    record_indexes = [
-                        index for index in record_indexes if index not in invalid_indexes
-                    ]
-                    records = [
-                        record
-                        for index, record in enumerate(records)
-                        if index not in invalid_indexes
-                    ]
+                filtered = self._remove_invalid_rows(
+                    result,
+                    records,
+                    record_indexes,
+                    invalid_rows,
+                    sync_options.on_error,
+                )
+                if filtered is None:
+                    return result
+                records, record_indexes = filtered
             else:
                 self._introspect_column_types(cur, config, sync_options)
+                invalid_rows = self._preflight_value_errors(records)
+                filtered = self._remove_invalid_rows(
+                    result,
+                    records,
+                    record_indexes,
+                    invalid_rows,
+                    sync_options.on_error,
+                )
+                if filtered is None:
+                    return result
+                records, record_indexes = filtered
 
             if not records:
                 return result
@@ -705,6 +1309,11 @@ class DuckDBDestination:
         self._table_columns = None
         self._table_types = None
         self._upsert_key = None
+        self._managed_table_checked = False
+        self._managed_known_columns = {}
+        self._managed_known_types = {}
+        self._managed_allowed_columns = None
+        self._managed_dry_run_created = False
         path_lock = self._path_lock
         self._path_lock = None
         if connection is not None:

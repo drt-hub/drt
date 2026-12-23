@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import ipaddress
+import json
+import re
 from typing import Any, Literal
 from urllib.parse import urlsplit
 
@@ -24,11 +26,30 @@ from drt.config.ai_prompt import (
     _normalise_relative_path,
     context_text_info,
 )
-from drt.config.duration import parse_duration
+from drt.config.duration import DURATION_JSON_PATTERN, parse_duration
 from drt.templates.renderer import validate_sandboxed_template_syntax
 
+MAX_CLAUDE_CODE_SCHEMA_BYTES = 64 * 1024
+_ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+_SECRET_ENV_NAME_RE = re.compile(
+    r"(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH)|^(?:AWS|ANTHROPIC|OPENAI|GOOGLE|DRT)_",
+    re.IGNORECASE,
+)
+_ALLOWED_ENV_PASSTHROUGH = frozenset(
+    {
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "MY_CLAUDE_ENDPOINT",
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "NO_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "no_proxy",
+    }
+)
 _PROVIDER_DEFAULT_API_KEY_ENVS = {
     "anthropic": "ANTHROPIC_API_KEY",
+    "gemini": "GEMINI_API_KEY",
     "openai": "OPENAI_API_KEY",
 }
 _OPENAI_BASE_URL = "https://api.openai.com/v1"
@@ -187,9 +208,11 @@ class AiConfig(BaseModel):
         },
     )
 
-    provider: Literal["anthropic", "gemini", "openai", "openai_compatible"] = "anthropic"
+    provider: Literal["anthropic", "gemini", "openai", "openai_compatible", "claude_code"] = (
+        "anthropic"
+    )
     mode: Literal["realtime", "batch"] = "realtime"
-    model: str = Field(min_length=1)
+    model: str | None = Field(default=None, min_length=1)
     base_url: str | None = None
     allow_private_hosts: bool = False
     compatible_profile: AiCompatibleProfileConfig | None = None
@@ -205,7 +228,16 @@ class AiConfig(BaseModel):
     prompt_cache: bool = False
     concurrency: int = Field(default=4, gt=0, le=32)
     max_output_tokens: int = Field(default=1024, gt=0)
-    auth: AiAuthConfig = Field(default_factory=AiAuthConfig)
+    # Claude Code does not use an API-key auth field. Anthropic and Gemini
+    # receive their provider-specific default in the provider validator below.
+    auth: AiAuthConfig | None = None
+    enabled: bool | None = None
+    acknowledge_experimental: bool | None = None
+    binary: str | None = Field(default=None, min_length=1)
+    effort: Literal["low", "medium", "high", "max"] | None = None
+    max_budget_usd: float | None = Field(default=None, gt=0)
+    timeout: str | None = Field(default=None, pattern=DURATION_JSON_PATTERN)
+    env_passthrough: list[str] = Field(default_factory=list)
     batch: AiBatchConfig | None = None
     _prompt_file_info: PromptFileInfo | None = PrivateAttr(default=None)
     _context_info: tuple[ContextBlockInfo, ...] = PrivateAttr(default=())
@@ -297,6 +329,34 @@ class AiConfig(BaseModel):
             parse_duration(value, field_name="sync.ai.cache_ttl")
         return value
 
+    @field_validator("timeout")
+    @classmethod
+    def _validate_timeout(cls, value: str | None) -> str | None:
+        if value is not None:
+            parse_duration(value, field_name="sync.ai.timeout")
+        return value
+
+    @field_validator("env_passthrough")
+    @classmethod
+    def _validate_env_passthrough(cls, value: list[str]) -> list[str]:
+        if any(not _ENV_NAME_RE.fullmatch(name) for name in value):
+            raise ValueError(
+                "sync.ai.env_passthrough must contain valid environment variable names."
+            )
+        if len(value) != len(set(value)):
+            raise ValueError("sync.ai.env_passthrough must not contain duplicate names.")
+        for name in value:
+            if _SECRET_ENV_NAME_RE.search(name) and name not in _ALLOWED_ENV_PASSTHROUGH:
+                raise ValueError(
+                    "sync.ai.env_passthrough must not contain credential-like environment "
+                    "variable names."
+                )
+            if name not in _ALLOWED_ENV_PASSTHROUGH:
+                raise ValueError(
+                    "sync.ai.env_passthrough contains a name outside the documented safe allowlist."
+                )
+        return value
+
     @model_validator(mode="after")
     def _validate_provider_config(self) -> AiConfig:
         if self.mode == "batch":
@@ -306,6 +366,72 @@ class AiConfig(BaseModel):
                 self.batch = AiBatchConfig()
         elif self.batch is not None:
             raise ValueError("sync.ai.batch is valid only when sync.ai.mode is 'batch'.")
+
+        claude_fields = {
+            "enabled",
+            "acknowledge_experimental",
+            "binary",
+            "effort",
+            "max_budget_usd",
+            "timeout",
+            "env_passthrough",
+        }
+        if self.provider == "claude_code":
+            if (
+                self.base_url is not None
+                or self.allow_private_hosts
+                or self.compatible_profile is not None
+            ):
+                raise ValueError(
+                    "sync.ai.base_url, sync.ai.allow_private_hosts, and "
+                    "sync.ai.compatible_profile are not valid for provider claude_code."
+                )
+            if self.enabled is not True:
+                raise ValueError("sync.ai.enabled must be true for provider 'claude_code'.")
+            if self.acknowledge_experimental is not True:
+                raise ValueError(
+                    "sync.ai.acknowledge_experimental must be true for provider 'claude_code'."
+                )
+            if self.binary is None:
+                raise ValueError("sync.ai.binary is required for provider 'claude_code'.")
+            if "concurrency" not in self.model_fields_set:
+                self.concurrency = 1
+            elif self.concurrency > 4:
+                raise ValueError(
+                    "sync.ai.concurrency must be at most 4 for provider 'claude_code'."
+                )
+            schema_bytes = len(
+                json.dumps(
+                    self.output_schema,
+                    sort_keys=True,
+                    separators=(",", ":"),
+                    ensure_ascii=False,
+                ).encode("utf-8")
+            )
+            if schema_bytes > MAX_CLAUDE_CODE_SCHEMA_BYTES:
+                raise ValueError(
+                    "sync.ai.output_schema is too large for Claude Code's inline --json-schema "
+                    f"argument (maximum {MAX_CLAUDE_CODE_SCHEMA_BYTES // 1024} KiB)."
+                )
+            if "auth" in self.model_fields_set:
+                raise ValueError("sync.ai.auth is only valid when provider is 'anthropic'.")
+            if "prompt_cache" in self.model_fields_set:
+                raise ValueError("sync.ai.prompt_cache is only valid when provider is 'anthropic'.")
+            if "max_output_tokens" in self.model_fields_set:
+                raise ValueError(
+                    "sync.ai.max_output_tokens is only valid when provider is 'anthropic'."
+                )
+            self.auth = None
+            return self
+
+        used = claude_fields & self.model_fields_set
+        if used:
+            names = ", ".join(sorted(used))
+            raise ValueError(f"sync.ai.{names} is only valid when provider is 'claude_code'.")
+        if self.model is None:
+            raise ValueError(f"sync.ai.model is required for provider '{self.provider}'.")
+        if self.auth is None:
+            raise ValueError(f"sync.ai.auth is required for provider '{self.provider}'.")
 
         if self.provider in {"anthropic", "gemini"}:
             if (
@@ -357,6 +483,8 @@ class AiConfig(BaseModel):
     @model_validator(mode="after")
     def _provider_default_auth(self) -> AiConfig:
         """Apply provider defaults and keep compatible credentials explicit."""
+        if self.auth is None:
+            return self
         if self.provider == "openai_compatible" and not self.auth.model_fields_set:
             raise ValueError("sync.ai.auth.api_key_env is required for provider openai_compatible.")
         default_api_key_env = {

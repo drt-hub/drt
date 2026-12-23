@@ -2,13 +2,19 @@
 
 Status: **realtime executes for `drt run`; batch configuration is accepted but
 batch execution is not implemented yet**. A realtime run renders the post-mask
-prompt, calls the configured provider per row, and merges the structured result
+prompt, calls the configured Anthropic, Google Gemini, OpenAI, OpenAI-compatible,
+or experimental Claude Code provider per row, and merges the structured result
 under `row.ai`. `mode: batch` is currently a fail-closed seam for the future
 Anthropic Message Batches implementation: `drt run` rejects it before source
-extraction or any provider call. `drt plan`/`drt apply`, MCP execution, `drt serve`,
+extraction or any provider call. MCP and `drt serve` refuse syncs with `sync.ai` unless the
+server owner started them with `--allow-ai-execution`; with that flag, runs call
+the provider and dry runs call only its token-count endpoint. The `claude_code`
+provider is refused there even with the flag, because it spends the operator's
+own Claude login; it runs only through `drt run`. `drt plan`/`drt apply`,
 `drt retry`, `drt test`/`drt build`, and library/orchestrator execution remain
 fail-closed; they never call the model. `skip_unchanged` requires `sync.ai.key`
-or the destination's `upsert_key`; drt never hashes the whole row.
+or the destination's `upsert_key`; drt never hashes the whole row and uses the
+configured state's atomic AI sidecar.
 
 The durable PR 2 sidecar is an additive recovery capability, separate from the
 `skip_unchanged` cache and the frozen state protocol. It stores one atomic,
@@ -134,7 +140,7 @@ sidecar-capable state backend (local, GCS, or S3), rejects replace/mirror and
 append-only destinations, and is never allowed with `drt apply --exact`.
 top-level `ai` row namespace cannot be used by declared columns, mappings, or
 keys. `skip_unchanged: true` requires `sync.ai.key` or a destination
-`upsert_key`; its durable sidecar is described below.
+`upsert_key`; its durable sidecar behavior is described below.
 `sync.ai` cannot be combined with `sync.mode: replace` or `sync.mode: mirror`:
 those modes can change or delete destination rows before a failed AI row is
 known. An incremental sync also cannot use an append-only
@@ -259,6 +265,24 @@ After a complete failure-free run, entries for identities no longer present in
 the source are pruned. `cache_ttl` defaults to no expiry and accepts values
 such as `7d` or `1 hour`.
 
+### OpenTelemetry metadata spans
+
+When OpenTelemetry tracing is configured, each realtime provider generation
+call emits one child span beneath `drt.sync.run`: `chat <model>` for Anthropic,
+OpenAI and verified OpenAI-compatible providers, or
+`generate_content <model>` for Gemini. The span follows the logical generation
+call, not individual HTTP retries. A valid `skip_unchanged` cache hit emits no
+generation span because no provider call occurs.
+
+AI spans are metadata-only. They contain the ADR 0028 allowlist for operation,
+verified provider identity, request/response model metadata, provider host and
+port, JSON output type, max output tokens, bounded finish/error metadata,
+provider-reported usage, and the bounded `drt.ai.outcome`. They never contain
+prompts or context, `row.ai`, customer keys or key hashes, headers, full URLs,
+provider bodies, or raw exception text. Span/exporter failures are isolated and
+cannot change retries, destination writes, DLQ behavior, cache writes, or
+watermarks. Content tracing and batch lifecycle spans are not enabled.
+
 The sidecar contains model output, which may be sensitive. Protect and retain
 it according to the configured state backend's security and retention policy;
 it is never written to the destination, plan payload, logs, run results, or
@@ -282,7 +306,25 @@ are run-level fatal errors, not row-level DLQs. Under `on_error: fail`, the
 first refusal, invalid output, or delivery-unknown result stops the run before
 the next batch, finalization, or sync-state/watermark persistence. Under
 `on_error: skip`, the failed row goes to the DLQ and the watermark is capped at
-that row's position for the rest of the run.
+that row's position for the rest of the run. Prompts and credentials are not
+put in the DLQ, but the failed row itself, after `sync.mask`, is stored there
+for retry; mask sensitive columns accordingly.
+
+If graceful shutdown cancels AI rows, the run restores the durable watermark
+from before the run rather than inferring a safe value from row order. Confirmed
+non-staged deliveries remain successful, but they are sent through the
+destination again on the next run; `skip_unchanged` can avoid model spend for
+those rows only when their destination confirmation already wrote the AI
+sidecar. A staged destination does not finalize interrupted buffers, so its
+rows are not checkpointed and are not added to that sidecar.
+
+If graceful shutdown cancels AI rows, the run restores the durable watermark
+from before the run rather than inferring a safe value from row order. Confirmed
+non-staged deliveries remain successful, but they are sent through the
+destination again on the next run; `skip_unchanged` can avoid model spend for
+those rows only when their destination confirmation already wrote the AI
+sidecar. A staged destination does not finalize interrupted buffers, so its
+rows are not checkpointed and are not added to that sidecar.
 
 A fatal provider error also sets a shared stop flag: workers do not start new
 provider calls after the flag is set. HTTP calls already in flight cannot be
@@ -303,6 +345,190 @@ run-results, alerts, or DLQ entries.
 
 The adapter follows Anthropic's [structured outputs](https://platform.claude.com/docs/en/build-with-claude/structured-outputs), [token counting](https://platform.claude.com/docs/en/api/beta/messages/count_tokens), [prompt caching](https://platform.claude.com/docs/en/build-with-claude/prompt-caching), and [stop-reason](https://platform.claude.com/docs/en/build-with-claude/handling-stop-reasons) documentation. The SDK's [retry configuration](https://platform.claude.com/docs/en/cli-sdks-libraries/sdks/python) is set to `max_retries=0`.
 
+## `claude_code` provider (experimental)
+
+The `claude_code` provider is an explicit, experimental opt-in for macOS and
+Linux (on Windows, run drt in WSL). It runs the
+unmodified `claude` executable installed and signed in by the operator, once
+per row, from a fresh empty temporary working directory. It deliberately does
+not set `CLAUDE_CONFIG_DIR`: a new config directory has no subscription login,
+because Claude Code login is keyed to the normal config directory (including
+the macOS keychain / `~/.claude/.credentials.json`). `--setting-sources project`
+then limits settings discovery to the empty project directory, so user and
+local customizations are not loaded while the normal subscription login remains
+usable.
+
+The invocation is `-p` with `--output-format json --json-schema <schema>` and
+the required CLI isolation flags `--setting-sources project`,
+`--strict-mcp-config`, `--disable-slash-commands`, `--tools ""`,
+`--no-session-persistence`, `--max-turns 1`, and
+`--permission-mode dontAsk`. drt sets
+`CLAUDE_CODE_SKIP_PROMPT_HISTORY=1` as an additional session-history guard.
+The provider checks `claude --version` and `claude --help` before the first
+model request and refuses a binary that does not document every required flag
+with `claude binary too old: upgrade`. The provider is serialized to one child
+process at a time; `sync.ai.concurrency` defaults to 1 for this provider and
+cannot exceed 4. This limit is local to one drt process; it does not coordinate
+separate drt processes that share the same Claude login. Those processes can
+collide while refreshing the login. Schedule runs so they do not overlap.
+
+`--bare` is intentionally not used: Claude Code's headless documentation says
+that bare mode does not use a claude.ai subscription login. The empty cwd and
+selected setting source are containment measures, not an OS-level security
+boundary; managed policy and environment-level behavior remain outside drt's
+control.
+
+The official documentation relied on here is quoted and linked for auditability:
+
+> “loads only managed settings and `--settings`.”
+>
+> “Use `""` to disable all” and “The flag doesn’t affect MCP tools.”
+>
+> “Disable all skills and commands for this session.”
+>
+> “Skip the MCP servers configured in places such as `.mcp.json`,
+> `~/.claude.json`, or a plugin.”
+>
+> “Disable session persistence so sessions are not saved to disk and cannot be
+> resumed.”
+>
+> “The `CLAUDE_CODE_SKIP_PROMPT_HISTORY` environment variable does the same in
+> any mode.”
+>
+> “In this mode, Claude Code doesn’t use your claude.ai login” (about
+> `--bare`).
+
+Sources: [headless mode](https://code.claude.com/docs/en/headless) and the
+[CLI reference](https://code.claude.com/docs/en/cli-reference). These links
+are authoritative for the quoted behavior. drt does not send an empty
+`CLAUDE_CONFIG_DIR`, `--settings`, or `--mcp-config`, and does not claim to
+disable telemetry because no documented telemetry-disable variable was found.
+The child explicitly sets `CLAUDE_CODE_SKIP_PROMPT_HISTORY=1`; it is not
+inherited from the parent.
+
+```yaml
+sync:
+  ai:
+    provider: claude_code
+    mode: realtime
+    enabled: true
+    acknowledge_experimental: true
+    binary: /usr/local/bin/claude
+    model: claude-sonnet       # optional
+    effort: low                # optional
+    max_budget_usd: 0.05       # optional client-side budget hint
+    timeout: 120s              # optional; drt's process timeout
+    env_passthrough:           # optional; additional named variables to pass
+      - MY_CLAUDE_ENDPOINT
+      # CI only: set this after `claude setup-token`.
+      # - CLAUDE_CODE_OAUTH_TOKEN
+    prompt: 'Classify this customer: {{ row | tojson_safe }}'
+    output_schema:
+      type: object
+      properties: {segment: {type: string}}
+      required: [segment]
+```
+
+This is a compliance boundary: drt never reads, stores, forwards, or asks for
+Claude credentials or session tokens, never offers a login flow, and does not
+put credential values, prompts, output, or stderr in logs, the DLQ, or
+`run_results.json`. drt never creates, copies, reads, stores, or modifies
+Claude credential files; it simply starts Claude Code with the operator's
+existing login environment. The child receives only an allowlist of runtime
+variables: standard process variables, locale/terminal/proxy/TLS settings, and
+explicitly requested safe names. `ANTHROPIC_API_KEY` and
+`ANTHROPIC_AUTH_TOKEN` are never forwarded, even if a caller tries to name
+them, because they override subscription authentication. Proxy variables
+containing URL userinfo (for example,
+`http://user:password@proxy.example`) are omitted by default. If that proxy
+credential is intentionally required, list the exact variable in
+`env_passthrough` to opt it in; this passes the parent value unchanged. The
+`env_passthrough` setting passes names, not authored values. Unrelated parent
+secrets are not passed to the child.
+
+The only provider-specific credential variable accepted by `env_passthrough`
+is the exact name `CLAUDE_CODE_OAUTH_TOKEN`. For CI, the documented operator
+flow is `claude setup-token`, followed by making that operator-owned token
+available to the job under `CLAUDE_CODE_OAUTH_TOKEN` and listing that name in
+the config. drt only forwards the existing value; it never reads, stores,
+logs, or validates the token. The exact-name exception is intentional despite
+the normal credential-like-name rejection. Other accepted names are
+`MY_CLAUDE_ENDPOINT`, `HTTP_PROXY`, `HTTPS_PROXY`, `NO_PROXY`, and their
+lowercase proxy spellings. A subscription login remains usable because the
+normal Claude config directory is not replaced.
+
+The [Anthropic legal and compliance page](https://code.claude.com/docs/en/legal-and-compliance)
+states that OAuth authentication is for ordinary individual use by purchasers
+of Claude subscription plans; Team and Enterprise use is governed by
+Commercial Terms. Before using this provider in CI, the operator must confirm
+with their organisation that the intended use is covered by the applicable
+Commercial Terms and internal policy. Shared or unattended automation should
+otherwise use the `anthropic` provider or an API-key/cloud-provider setup.
+A launch failure proven to happen before the child process starts may retry.
+Invalid CLI flags are reported by Claude Code on stderr before the run starts;
+drt recognizes the usage/unknown option shape as a fatal pre-send configuration
+error and never retries it. Once a child has started, another exit or timeout is
+delivery-unknown and is never automatically replayed. Child stdout is capped at
+8 MiB and stderr is retained only in a small bounded buffer for classification;
+exceeding the stdout cap kills the process group and reports `invalid_output`.
+If Claude Code reports `another Claude Code process is refreshing the login`,
+the child has already launched, so drt records a row-level DLQ outcome with
+category `login_refresh_conflict` and does not retry it automatically. Keep the
+provider's default `sync.ai.concurrency: 1`; this protects only concurrent
+children within the current drt process. Resolve any competing process and
+only then start a new run if the failed row should be attempted again.
+`total_cost_usd`, when reported by Claude Code, is retained only as a
+client-side estimate, not as a billing fact.
+
+The inline `--json-schema` argument is limited to 64 KiB after UTF-8 encoding.
+Claude Code's headless documentation documents the inline JSON option but no
+schema-file alternative, so larger schemas are rejected during config
+validation.
+
+For JSON results, only `is_error: true` together with the documented
+`stop_reason: refusal` is treated as a model refusal. Other error results are
+kept content-free and classified from documented status/subtype fields: known
+HTTP retry classes can retry, known client errors are fatal, and unclassified
+post-launch errors remain delivery-unknown. The headless page does not fully
+describe every error payload; the provider follows the fuller official Python
+Agent SDK result-field reference where available.
+
+`enabled: false` is rejected, and setting
+`DRT_DISABLE_CLAUDE_CODE_PROVIDER` disables the provider with a clear error.
+Each run emits one experimental-provider startup warning, not one warning per
+row. Operators remain responsible for their own sign-in, organisation
+approval, and applicable Anthropic terms and policies.
+
+### `skip_unchanged`
+
+When enabled, drt hashes the post-mask rendered prompt together with the
+provider, model, output schema, and model-relevant AI configuration. The hash
+and the validated `row.ai` result are stored in a sync-scoped `ai` sidecar of
+the configured state backend. Local state uses `.drt/state/ai/<sync>.json`;
+GCS and S3 use an equivalent conditional object. Sidecar writes are atomic.
+Warehouse state backends and any backend without this atomic capability refuse
+the option.
+
+A matching entry reuses its cached `row.ai` values and still sends the row
+through the normal destination pipeline. Cache hits do not consume `max_rows`
+or `max_input_tokens`, and stale, corrupt, or fingerprint-mismatched entries
+are treated as misses. `cache_ttl` defaults to no expiry and accepts values
+such as `7d` or `1 hour`. Entries are written only after validated model output
+and destination acceptance; a complete failure-free run prunes identities no
+longer present in the source. The sidecar is cleared by `drt state reset`.
+
+The Claude Code fingerprint includes forwarded environment names and the values
+of non-secret endpoint-like variables such as `MY_CLAUDE_ENDPOINT` and proxy
+settings. Credentials, tokens, credential-bearing endpoint values, and the
+Claude login account are excluded. Therefore, switching the Claude account or
+organisation, or changing a forwarded token, can still reuse cached output
+produced under the previous account. To force fresh calls, clear that sync's AI
+sidecar with `drt state reset <sync>` (local state is
+`.drt/state/ai/<sync>.json`), or change a fingerprinted field such as the prompt
+or model.
+
+The sidecar may contain sensitive model output. It is never written to the
+destination, plans, logs, run results, or DLQ.
 ## Text next to categorical fields
 
 AI output is per row. The provider returns one JSON object, and drt merges that
@@ -472,6 +698,91 @@ The runnable [AI enrichment example](../../examples/ai_enrich_dry_run/) uses
 the required `segment` + `explanation` schema and writes the resulting nested
 record to JSONL. It is a dry-run-safe way to validate the configuration before
 connecting a real provider or destination.
+
+## One narrative for a whole table
+
+For a table-level narrative, make the aggregation an ordinary SQL or dbt
+model, then use the normal per-row `sync.ai` step on its single output row. The
+SQL model owns the numbers; the model owns only the prose. A useful shape is a
+stable period key plus counts, shares, and explicit week-over-week deltas:
+
+```sql
+SELECT
+    report_week,
+    total_events,
+    success_share,
+    total_events_wow_delta,
+    success_share_wow_delta
+FROM weekly_table_rollup
+WHERE report_week = (SELECT max(report_week) FROM weekly_table_rollup)
+```
+
+Every selected column is sent to the provider, including during `--dry-run`,
+which calls its token-counting endpoint. Select only figures you may share.
+
+The sync can then use a keyed merge so the same period is updated on a rerun:
+
+```yaml
+name: weekly_table_narrative
+model: ref('weekly_table_rollup')
+
+destination:
+  type: duckdb
+  database: ./data/narrative.duckdb
+  table: weekly_narratives
+  mode: merge
+  upsert_key: [report_week]
+
+sync:
+  mode: full
+  ai:
+    provider: anthropic
+    mode: realtime
+    model: claude-sonnet-5-5
+    key: report_week
+    skip_unchanged: true
+    prompt: >-
+      Write one concise explanation of this week's table metrics. The numeric
+      fields are authoritative SQL outputs: {{ row | tojson_safe }}
+      Do not invent, recalculate, or change any number. Return prose only.
+    output_schema:
+      type: object
+      properties:
+        explanation: {type: string}
+      required: [explanation]
+      additionalProperties: false
+```
+
+`sync.ai.key` makes `report_week` the durable AI identity, while the
+destination `upsert_key` makes it the delivery identity. `skip_unchanged`
+reuses the cached prose when the post-mask prompt and model configuration are
+unchanged; if any metric changes, the rendered prompt changes and the cache is
+missed. The cached output is still sent through the merge, so the SQL numbers
+can be updated without duplicating the period row. The local, GCS, and S3
+state backends support this atomic AI sidecar; a warehouse state backend does
+not.
+
+The current output is the top-level SQL columns next to the reserved `ai`
+object, for example `total_events` beside `ai.explanation`. `sync.ai` cannot
+flatten its nested result into a dedicated SQL text column: `field_mappings`
+and `computed_fields` run before AI. Configure the destination's JSON column
+appropriately (DuckDB infers this from a pre-created `JSON` column; PostgreSQL
+uses `json_columns: [ai]`).
+
+`drt run --dry-run` renders and counts prompts without generating or writing,
+but it still calls the configured provider's token-counting endpoint for every
+uncached row. Therefore this example, like the existing
+[AI dry-run example](../../examples/ai_enrich_dry_run/), needs the provider's
+API key for a non-empty preview with the current code. It makes no generation
+request; `drt validate` remains completely local. A real run needs the key and
+writes one prose result per aggregate row.
+
+This recipe does not make the numbers trustworthy merely by putting them in
+the prompt. The model can still misstate a number in its explanation, so keep
+the SQL fields as the source of truth and treat the prose as a lossy summary.
+There is also no built-in run-level narrative over an arbitrary collection of
+rows. ADR 0028's fourth amendment explicitly defers that separate aggregation,
+budgeting, caching, and delivery lifecycle.
 
 This feature does not produce a narrative for the run as a whole. A run-level
 narrative over many rows is **not supported**: it would require a defined
