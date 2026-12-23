@@ -669,6 +669,7 @@ def create_server(project_dir: Path | None = None) -> Any:
         Re-sends queued records (stored post-mapping, so they replay verbatim),
         drops the ones that now succeed, and writes the rest back with a bumped
         attempt count.
+        Refuses ``sync.mode: replace``: rerun the sync instead.
 
         Args:
             sync_name: Sync whose DLQ to replay.

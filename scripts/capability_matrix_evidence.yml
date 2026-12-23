@@ -201,3 +201,4 @@ excluded_tests:
   tests/unit/test_sqs_destination.py: Non-warehouse destination is excluded from this matrix.
   tests/unit/test_teams_destination.py: Non-warehouse destination is excluded from this matrix.
   tests/unit/test_zendesk_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/integration/local_sql/test_retry_replace_smoke.py: Proves a drt retry refusal, not a destination capability.
