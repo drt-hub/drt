@@ -68,6 +68,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **SQL Server managed destination tables** ([#1461](https://github.com/drt-hub/drt/issues/1461), v1.5.4 plan item 1): `manage_table` and `on_schema_change` now support bracket-quoted SQL Server `CREATE TABLE` / nullable `ALTER TABLE ADD` reconciliation, stable source-order DDL, one-transaction-per-batch reconciliation, case-insensitive catalog matching with an early case-sensitive-database rejection, SQL Server-safe standard conversion targets (`uniqueidentifier`, `money`, and `smallmoney`), generated-column protection, generated-primary-key width checks against the 900-byte clustered-key limit, and existing merge-key index verification. Dry runs and plans preview the DDL without executing it; drt never drops, renames, retypes, changes constraints, or invents a nonclustered key alternative.
+
 ### Changed
 
 - **Realtime AI metadata-only OTel spans** (ADR 0028, fourth amendment PR 4):
