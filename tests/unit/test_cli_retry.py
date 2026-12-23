@@ -1280,43 +1280,51 @@ def test_retry_staged_destination_excludes_ledger_and_audit(
     assert audit_trail.logged == []
 
 
-def test_retry_swap_mode_replace_excludes_ledger_and_audit(
-    ledger_audit_project: Path, monkeypatch: pytest.MonkeyPatch
+def _make_replace_sync(project: Path, strategy: str) -> None:
+    path = project / "syncs" / "post_users.yml"
+    raw = yaml.safe_load(path.read_text())
+    raw["sync"] = {
+        "mode": "replace",
+        "replace_strategy": strategy,
+        "batch_size": 2,
+        "dlq": {"enabled": True},
+    }
+    path.write_text(yaml.dump(raw))
+
+
+@pytest.mark.parametrize("strategy", ["truncate", "swap"])
+@pytest.mark.parametrize("args", [[], ["--limit", "1"], ["--dry-run"]])
+def test_retry_refuses_replace_and_keeps_the_queue(
+    project: Path, monkeypatch: pytest.MonkeyPatch, strategy: str, args: list[str]
 ) -> None:
-    """Mirrors run_sync()'s own _swap_mode exclusion: mode: replace with
-    replace_strategy: swap reports batch success against a shadow table
-    before the real cutover, so neither feature applies here either — even
-    though this destination isn't a StagedDestination."""
-    (ledger_audit_project / "syncs" / "post_users.yml").write_text(
-        yaml.dump(
-            {
-                "name": "post_users",
-                "model": "ref('users')",
-                "destination": {"type": "rest_api", "url": "https://example.com"},
-                "sync": {
-                    "batch_size": 2,
-                    "dlq": {"enabled": True},
-                    "idempotency_key": "{{ row['id'] }}",
-                    "mode": "replace",
-                    "replace_strategy": "swap",
-                },
-            }
-        )
-    )
-    store = _seed_ledger_audit(ledger_audit_project, [1, 2])
-    dest = _FakeDestination(fail_ids=set())
-    _patch_dest(monkeypatch, dest)
-    ledger = _FakeLedger()
-    audit_trail = _FakeAuditTrail()
-    _patch_state_bundle(monkeypatch, store, ledger, audit_trail)
+    """ADR 0030: replaying a subset would truncate the delivered rows, or fill a
+    swap shadow that is never cut over while the queue is emptied."""
+    _make_replace_sync(project, strategy)
+    store = _seed(project, [1, 2, 3])
+    before = store.read("post_users")
+    get_destination = MagicMock()
+    monkeypatch.setattr(helpers, "get_destination", get_destination)
 
+    result = runner.invoke(app, ["retry", "post_users", *args])
+
+    assert result.exit_code == 1
+    message = " ".join(result.output.split())
+    assert "does not support sync.mode: replace" in message
+    assert "drt run --select post_users" in message
+    assert store.read("post_users") == before
+    get_destination.assert_not_called()
+
+
+def test_retry_replace_with_empty_queue_or_clear_still_works(project: Path) -> None:
+    _make_replace_sync(project, "truncate")
     result = runner.invoke(app, ["retry", "post_users"])
-
     assert result.exit_code == 0, result.output
-    assert "2 succeeded, 0 still failing" in result.output
-    assert ledger.checked == []
-    assert ledger.marked == []
-    assert audit_trail.logged == []
+    assert "is empty" in result.output
+
+    store = _seed(project, [1, 2])
+    result = runner.invoke(app, ["retry", "post_users", "--clear"])
+    assert result.exit_code == 0, result.output
+    assert store.depth("post_users") == 0
 
 
 def test_retry_without_ledger_or_audit_is_unaffected(

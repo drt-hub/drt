@@ -23,8 +23,8 @@ dlt (load into DWH) → dbt (transform) → drt (activate out of DWH)
 
 - `sync.ai` supports Anthropic realtime enrichment on `drt run`; `drt run --dry-run` renders prompts and estimates input tokens without generating model output, with `max_rows` and `max_input_tokens` guards.
 - `sync.hooks.pre_extract` runs ordered SQL before extraction on the normal `drt run` path for supported SQL sources.
-- DuckDB supports a local, pre-created destination table with keyed `merge`.
-- SQL Server supports a keyed destination `merge` using env-var credentials and a matching PRIMARY KEY or UNIQUE constraint.
+- DuckDB supports a local destination with `insert` or keyed `merge`, plus opt-in managed tables with `manage_table` / `on_schema_change`.
+- SQL Server supports a keyed destination `merge` using env-var credentials and a matching PRIMARY KEY or UNIQUE constraint, plus opt-in managed tables with `manage_table` / `on_schema_change`.
 
 ## What drt is NOT
 
@@ -81,7 +81,7 @@ my-project/
 | Source | Extra | Notes |
 |--------|-------|-------|
 | BigQuery | `drt-core[bigquery]` | Uses ADC or keyfile. Supports `location` and `managed_schema` |
-| DuckDB | `drt-core[duckdb]` | Local `.duckdb` source file; destination supports pre-created tables with `insert` or keyed `merge` |
+| DuckDB | `drt-core[duckdb]` | Local `.duckdb` source file; destination supports `insert`, keyed `merge`, and optional managed tables |
 | SQLite | (core) | Built-in `sqlite3`, no extra dependencies. Local `.sqlite` files or `:memory:` |
 | PostgreSQL | `drt-core[postgres]` | Supports `managed_schema` for drt-owned bookkeeping tables |
 | Redshift | `drt-core[redshift]` | PostgreSQL wire protocol via psycopg2. Supports `schema` (search_path). Port defaults to 5439. |
@@ -119,7 +119,7 @@ default:
 | PostgreSQL (upsert) | `postgres` | INSERT ... ON CONFLICT DO UPDATE. Requires `drt-core[postgres]` |
 | MySQL (upsert) | `mysql` | INSERT ... ON DUPLICATE KEY UPDATE. Requires `drt-core[mysql]` |
 | SQL Server (upsert) | `sqlserver` | Transaction-scoped keyed merge. Requires `drt-core[sqlserver]` and a PRIMARY KEY or UNIQUE constraint on `upsert_key` |
-| DuckDB (local) | `duckdb` | Local pre-created table with `insert` or keyed `merge`. Requires `drt-core[duckdb]` |
+| DuckDB (local) | `duckdb` | Local table with `insert` or keyed `merge`; managed tables are optional. Requires `drt-core[duckdb]` |
 | ClickHouse | `clickhouse` | HTTP client via clickhouse-connect. Requires `drt-core[clickhouse]` |
 | Parquet file | `parquet` | Local Parquet files. Requires `drt-core[parquet]` |
 | CSV/JSON/JSONL file | `file` | Local files, no extra dependencies |
@@ -194,8 +194,12 @@ drt destinations                  # list available destination connectors
 drt plugins list                  # list installed entry-point plugins and load failures (#297/#997)
 drt status                        # show recent sync results
 drt status --output json          # JSON output for status
-drt mcp run                       # start MCP server (requires drt-core[mcp])
+drt mcp run                       # start MCP server (requires drt-core[mcp]); hooks/AI are off by default
+drt mcp run --allow-hooks         # server-owner opt-in for configured SQL hooks; not an MCP tool argument
+drt mcp run --allow-ai-execution  # server-owner opt-in for configured realtime AI calls; not an MCP tool argument
 drt serve --port 8080             # HTTP webhook endpoint — POST /sync/<name> answers 202 + run id (poll GET /runs/<id>, or ?wait=true for the result); same-sync triggers coalesce, different syncs run concurrently, nothing accepted is dropped (#854). Auth: --auth none|bearer|hmac|oidc, applied to every route except GET /health (GET /runs/<id> included; under hmac a POST signs its raw body while a GET signs the request path under a derived key, so a signature is bound to one run id and cannot be replayed as a POST, #936)
+drt serve --allow-hooks          # server-owner opt-in for configured SQL hooks; off by default
+drt serve --allow-ai-execution   # server-owner opt-in for configured realtime AI calls; off by default
 drt serve --auth oidc --oidc-audience <aud> --oidc-email <email>  # OIDC JWT verification for Pub/Sub push (#903) — needs drt-core[serve-oidc]; verifies signature against Google's rotating public keys, requires email_verified:true for --oidc-email, fails closed (401) if the extra isn't installed. Google-specific: no --oidc-issuer override, since verify_oauth2_token only ever fetches Google's own certs
 drt docs generate                 # static docs site to target/docs/ (html; also --format mermaid|json|dbt-exposures). dbt-exposures prints deterministic ref()-only dbt exposure YAML to stdout (#781). Destination labels are docs-safe by default (#696): object identity (table/channel/sheet/bucket) stays, endpoints/hosts/phones/emails do not
 drt docs generate --full-labels   # verbatim describe() labels + unredacted error text + runs[].approved_by — trusted/internal hosting only (#696/#698/#1222)
@@ -218,20 +222,20 @@ drt mcp run   # starts stdio MCP server
 | Tool | Description |
 |------|-------------|
 | `drt_list_syncs` | Returns all sync definitions (name, model, destination type, mode) |
-| `drt_run_sync(sync_name, dry_run=False)` | Runs a sync; returns success/failed counts and errors |
-| `drt_run_test(sync_name=None, unit=False)` | Runs destination tests, or offline `unit_tests` when `unit=True` |
-| `drt_get_status(sync_name=None)` | Returns last run result(s); omit sync_name for all |
-| `drt_state_show(sync_name=None)` | Returns stored watermark and last-run state |
+| `drt_run_sync(sync_name, dry_run=False)` | Runs a sync; returns success/failed counts and errors. Configured SQL hooks and realtime AI require the MCP server to be started with the server-owner `--allow-hooks`/`--allow-ai-execution` flags; clients cannot enable them per call. Dry-run skips hooks; with the AI setting enabled, it may call the provider's token-count endpoint for rendered prompts but never generates model output. |
+| `drt_run_test(sync_name=None, unit=False)` | Runs destination tests, or offline `unit_tests` when `unit=True`; runtime values and raw errors are removed from the response |
+| `drt_get_status(sync_name=None)` | Returns last run result(s); cursor values and raw errors are redacted |
+| `drt_state_show(sync_name=None)` | Returns last-run state without the stored cursor value |
 | `drt_state_reset(...)` | Explicitly resets watermark, run, and/or tracked-mirror state |
 | `drt_plan(sync_name, redact_keys=False, max_entries=100)` | Read-only change set (keys, actions, counts, tripped guards) + `plan_id`; never row values |
 | `drt_apply(plan_id, approved_by, ...)` | Applies a plan fetched with `drt_plan` only if recomputing it matches; `approved_by` is mandatory; call only after a human approved |
-| `drt_get_history(sync_name=None, limit=20)` | Returns past execution entries |
+| `drt_get_history(sync_name=None, limit=20)` | Returns past execution entries with cursor values removed and errors reduced to runtime categories |
 | `drt_validate()` | Validates all sync YAMLs; returns valid list and errors dict. `manifest_path`, when supplied, must resolve to a file inside the MCP project. |
 | `drt_get_schema(schema_type="sync")` | Returns JSON Schema for "sync" or "project" config |
 | `drt_list_connectors()` | Lists all available sources and destinations |
 | `drt_dlq(sync_name=None)` | Inspects failed records persisted for replay |
 | `drt_retry(sync_name, ...)` | Replays or clears a sync's DLQ |
-| `drt_get_manifest(...)` | Returns the machine-readable docs/lineage manifest. An absolute, parent-escaping, or symlink-escaping `manifest_path` returns a structured content-free error. |
+| `drt_get_manifest(...)` | Returns the machine-readable docs/lineage manifest. Runtime cursor values and error text stay redacted, even with `full_labels`; unsafe paths return a structured content-free error. |
 | `drt_list_profiles()` | Lists credential profile names and source types without secrets |
 | `drt_test_profile(name)` | Tests a source profile connection |
 | `drt_doctor()` | Returns structured environment diagnostics |
@@ -343,11 +347,10 @@ same-sync runs must not overlap.
 - Set `sync.mode: replace`
 - `upsert_key` is not required (no conflict resolution needed)
 - Useful for junction/mapping tables where deleted source rows must be removed from destination
-- Supported by Postgres, MySQL, ClickHouse, Snowflake, Databricks, and BigQuery.
-  SQL Server rejects replace until it can atomically combine the destructive
-  delete with all batches.
+- Supported by Postgres, MySQL, ClickHouse, Snowflake, Databricks, BigQuery, and
+  SQL Server. SQL Server's truncate strategy commits batches independently.
 - `replace_strategy: swap` uses a staging/shadow table for an atomic cutover
-  on supported warehouse destinations.
+  on supported warehouse destinations. SQL Server does not support it.
 
 **Mirror mode** (#340 — v0.7.7): Upsert every source row, then DELETE destination rows whose `upsert_key` tuple was not observed in the source — application-side differential delete. Lighter than `replace` (no TRUNCATE / re-insert), heavier than `upsert` (extra DELETE pass).
 - Set `sync.mode: mirror`

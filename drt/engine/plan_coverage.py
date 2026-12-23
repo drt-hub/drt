@@ -78,8 +78,9 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     "databricks": _SQL_READ,
     "sqlserver": PlanCoverage(
         "partial",
-        "Append-only insert and merge can be planned; replace, mirror, managed DDL, "
-        "and replace staging are not supported yet. Merge diffs use exact-match-only "
+        "Append-only insert and merge can be planned; managed-table CREATE/ALTER statements "
+        "are previewed without execution. Truncate replace is supported, but mirror is not. "
+        "Merge diffs use exact-match-only "
         "key comparisons for string keys; SQL Server collation-equivalent keys are not "
         "identified in the dry-run diff.",
     ),
@@ -87,7 +88,8 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
         "available",
         "Read-only keyed target rows make plans available for DuckDB's supported "
         "destination modes (`insert` and `merge`) and sync modes (`full`, "
-        "`incremental`, and `upsert`); `replace` and `mirror` are not implemented yet.",
+        "`incremental`, and `upsert`); managed CREATE/ALTER DDL is previewed without "
+        "execution; `replace` and `mirror` are not implemented yet.",
     ),
     "deltalake": PlanCoverage(
         "unavailable",

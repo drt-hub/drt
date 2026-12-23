@@ -30,9 +30,6 @@ _MIRROR_UNSUPPORTED_REASON = (
     "SQL Server mirror mode is not supported in this release: bounded mirror "
     "finalization staging has not been implemented."
 )
-_REPLACE_UNSUPPORTED_REASON = (
-    "SQL Server sync.mode: replace is not supported yet; use destination.mode: merge or insert."
-)
 
 # These are the SQL Server errors that can be attributed to one input row.
 # pymssql exposes the server error number as ``exc.args[0]``.  Keep this
@@ -97,6 +94,8 @@ class SQLServerDestination(BaseSqlDestination):
     def __init__(self) -> None:
         super().__init__()
         self._managed_generated_columns: set[str] = set()
+        self._managed_generated_column_reasons: dict[str, str] = {}
+        self._managed_database_case_insensitive: bool | None = None
 
     def reset_write_state(
         self,
@@ -105,10 +104,13 @@ class SQLServerDestination(BaseSqlDestination):
     ) -> None:
         super().reset_write_state(config, sync_options)
         self._managed_generated_columns.clear()
+        self._managed_generated_column_reasons.clear()
+        self._managed_database_case_insensitive = None
+        self._replace_truncated = False
 
     def supported_modes(self) -> frozenset[str]:
-        """SQL Server declares no advanced mode until atomic paths are available."""
-        return frozenset()
+        """SQL Server supports replace, but not mirror."""
+        return frozenset({"replace"})
 
     def get_table_name(self, config: DestinationConfig) -> str:
         assert isinstance(config, SQLServerDestinationConfig)
@@ -143,11 +145,15 @@ class SQLServerDestination(BaseSqlDestination):
         sync_options: SyncOptions,
     ) -> SyncResult:
         assert isinstance(config, SQLServerDestinationConfig)
+        self._managed_validate_source_column_names(records)
         mode = str(sync_options.mode)
         if mode == "mirror":
             raise ValueError(_MIRROR_UNSUPPORTED_REASON)
-        if mode == "replace":
-            raise ValueError(_REPLACE_UNSUPPORTED_REASON)
+        if mode == "replace" and sync_options.replace_strategy == "swap":
+            raise ValueError(
+                "SQL Server replace_strategy: swap is not supported yet; use "
+                "replace_strategy: truncate."
+            )
         if mode not in {"full", "incremental", "upsert", "replace"}:
             raise ValueError(
                 f"SQL Server sync.mode: {mode} is not supported yet; use full, "
@@ -157,7 +163,10 @@ class SQLServerDestination(BaseSqlDestination):
             assert config.upsert_key
             seen: set[tuple[Any, ...]] = set()
             for index, record in enumerate(records):
-                key = tuple(record.get(column) for column in config.upsert_key)
+                key = tuple(
+                    record.get(self._managed_record_column(record, column) or column)
+                    for column in config.upsert_key
+                )
                 if any(value is None for value in key):
                     raise ValueError(
                         f"SQL Server upsert_key values must be non-NULL (record {index})."
@@ -229,7 +238,10 @@ class SQLServerDestination(BaseSqlDestination):
 
         seen: set[tuple[Any, ...]] = set()
         for index, record in enumerate(records):
-            key = tuple(normalize(record[column], column) for column in config.upsert_key)
+            key = tuple(
+                normalize(self._managed_record_value(record, column), column)
+                for column in config.upsert_key
+            )
             if key in seen:
                 raise ValueError(
                     "SQL Server upsert_key values must be unique within a batch "
@@ -250,7 +262,6 @@ class SQLServerDestination(BaseSqlDestination):
             "AND c.column_id = ic.column_id "
             "WHERE s.name = %s AND t.name = %s "
             "AND i.is_unique = 1 "
-            "AND (i.is_primary_key = 1 OR i.is_unique_constraint = 1) "
             "AND i.is_disabled = 0 AND i.has_filter = 0 "
             "ORDER BY i.name, ic.key_ordinal"
         )
@@ -331,6 +342,22 @@ class SQLServerDestination(BaseSqlDestination):
             message = message.decode(errors="replace")
         return "invalid column name" in str(message).casefold()
 
+    def _generated_always_type_supported(self, cur: Any, *, context: str) -> bool:
+        """Reuse the write path's version probe and legacy catalog fallback."""
+        try:
+            cur.execute(self._generated_always_type_support_query())
+            support_row = cur.fetchone()
+            support_value = support_row[0] if support_row else None
+            if support_value not in (0, 1):
+                raise RuntimeError("SQL Server generated-always support probe was inconclusive")
+            return bool(support_value)
+        except Exception as exc:
+            if not self._is_missing_generated_always_type_error(exc):
+                raise ValueError(
+                    f"SQL Server cannot verify {context} for the target table; refusing to write."
+                ) from exc
+            return False
+
     def _validate_writable_columns(
         self,
         cur: Any,
@@ -339,20 +366,9 @@ class SQLServerDestination(BaseSqlDestination):
     ) -> None:
         """Reject source fields SQL Server generates instead of accepting writes."""
         schema, table = _split_table(config.table, config.schema_)
-        try:
-            cur.execute(self._generated_always_type_support_query())
-            support_row = cur.fetchone()
-            support_value = support_row[0] if support_row else None
-            if support_value not in (0, 1):
-                raise RuntimeError("SQL Server generated-always support probe was inconclusive")
-            include_generated_always_type = bool(support_value)
-        except Exception as exc:
-            if not self._is_missing_generated_always_type_error(exc):
-                raise ValueError(
-                    f"SQL Server cannot verify writable columns for {self._table_name(config)!r}; "
-                    "refusing to write."
-                ) from exc
-            include_generated_always_type = False
+        include_generated_always_type = self._generated_always_type_supported(
+            cur, context=f"writable columns for {self._table_name(config)!r}"
+        )
 
         try:
             cur.execute(
@@ -672,7 +688,11 @@ class SQLServerDestination(BaseSqlDestination):
         if config.mode == "merge" or sync_options.mode == "mirror":
             assert config.upsert_key
             missing = [
-                key for key in config.upsert_key if not all(key in record for record in records)
+                key
+                for key in config.upsert_key
+                if not all(
+                    self._managed_record_column(record, key) is not None for record in records
+                )
             ]
             if missing:
                 raise ValueError(f"upsert_key columns missing from the model output: {missing}")
@@ -710,7 +730,14 @@ class SQLServerDestination(BaseSqlDestination):
                 )
             else:
                 assert config.upsert_key
-                missing = [key for key in config.upsert_key if key not in run_columns]
+                run_column_names = {
+                    self._managed_normalize_identifier(column) for column in run_columns
+                }
+                missing = [
+                    key
+                    for key in config.upsert_key
+                    if self._managed_normalize_identifier(key) not in run_column_names
+                ]
                 if missing:
                     raise ValueError(f"upsert_key columns missing from the model output: {missing}")
                 completed = self._write_merge_rows(
@@ -759,11 +786,15 @@ class SQLServerDestination(BaseSqlDestination):
     ) -> None:
         assert config.upsert_key
         key_values = tuple(
-            _serialize_config_value(record[column], column, config, schema)
+            _serialize_config_value(
+                self._managed_record_value(record, column), column, config, schema
+            )
             for column in config.upsert_key
         )
         update_values = tuple(
-            _serialize_config_value(record[column], column, config, schema)
+            _serialize_config_value(
+                self._managed_record_value(record, column), column, config, schema
+            )
             for column in update_columns
         )
         cur.execute(update_sql, update_values + key_values)
@@ -773,7 +804,9 @@ class SQLServerDestination(BaseSqlDestination):
             cur.execute(
                 insert_sql,
                 tuple(
-                    _serialize_config_value(record[column], column, config, schema)
+                    _serialize_config_value(
+                        self._managed_record_value(record, column), column, config, schema
+                    )
                     for column in columns
                 ),
             )
@@ -787,15 +820,19 @@ class SQLServerDestination(BaseSqlDestination):
         base_index: int,
         config: SQLServerDestinationConfig,
         schema: dict[str, str] | None,
+        table: str | None = None,
     ) -> None:
         """Replay an insert batch as one transaction per row after batch rollback."""
         committed = 0
+        target = table or self._table_name(config)
         for index, record in enumerate(records):
             columns = list(record)
-            statement = self._build_insert_sql(self._table_name(config), columns)
+            statement = self._build_insert_sql(target, columns)
             try:
                 values = tuple(
-                    _serialize_config_value(record[column], column, config, schema)
+                    _serialize_config_value(
+                        self._managed_record_value(record, column), column, config, schema
+                    )
                     for column in columns
                 )
                 cur.execute(statement, values)
@@ -810,6 +847,51 @@ class SQLServerDestination(BaseSqlDestination):
             self._commit_or_raise_delivery_unknown(conn)
             committed += 1
             result.success += 1
+
+    def _write_replace_batch_skip(
+        self,
+        conn: Any,
+        cur: Any,
+        records: list[dict[str, Any]],
+        result: SyncResult,
+        config: SQLServerDestinationConfig,
+        schema: dict[str, str] | None,
+        table: str,
+        restore_after_rollback: Any,
+    ) -> None:
+        """Batch-first replace writes with SQL Server's row-replay fallback.
+
+        SQL Server can roll back the whole transaction after one statement
+        failure, so replace cannot use the Postgres/MySQL SAVEPOINT loop. The
+        restore callback re-establishes the destructive first step (TRUNCATE or
+        the shadow table) before replaying rows one transaction at a time.
+        """
+        success_before = result.success
+        failed_before = result.failed
+        row_errors_before = len(result.row_errors)
+        try:
+            for run_columns, run_records in self._contiguous_signature_runs(records):
+                statement = self._build_insert_sql(table, run_columns)
+                for record in run_records:
+                    values = tuple(
+                        _serialize_config_value(
+                            self._managed_record_value(record, column), column, config, schema
+                        )
+                        for column in run_columns
+                    )
+                    cur.execute(statement, values)
+                    result.success += 1
+        except Exception as exc:
+            if self._is_delivery_unknown(exc):
+                self._raise_delivery_unknown(conn, exc)
+            if not self._is_skippable_row_error(exc):
+                self._raise_batch_error(conn, exc)
+            self._rollback_replay_row_or_raise(conn)
+            restore_after_rollback()
+            self._reset_batch_result(result, success_before, failed_before, row_errors_before)
+            self._replay_insert_rows(conn, cur, records, result, 0, config, schema, table)
+            return
+        self._commit_or_raise_delivery_unknown(conn)
 
     def _replay_merge_rows(
         self,
@@ -826,7 +908,12 @@ class SQLServerDestination(BaseSqlDestination):
         committed = 0
         for index, record in enumerate(records):
             columns = list(record)
-            update_columns = [column for column in columns if column not in config.upsert_key]
+            key_names = {self._managed_normalize_identifier(column) for column in config.upsert_key}
+            update_columns = [
+                column
+                for column in columns
+                if self._managed_normalize_identifier(column) not in key_names
+            ]
             update_sql = self._build_update_sql(
                 self._table_name(config), update_columns, config.upsert_key
             )
@@ -873,7 +960,9 @@ class SQLServerDestination(BaseSqlDestination):
                 statement = self._build_insert_sql(self._table_name(config), run_columns)
                 for record in run_records:
                     values = tuple(
-                        _serialize_config_value(record[column], column, config, schema)
+                        _serialize_config_value(
+                            self._managed_record_value(record, column), column, config, schema
+                        )
                         for column in run_columns
                     )
                     cur.execute(statement, values)
@@ -906,8 +995,13 @@ class SQLServerDestination(BaseSqlDestination):
         row_errors_before = len(result.row_errors)
         try:
             for run_columns, run_records in self._contiguous_signature_runs(records):
+                key_names = {
+                    self._managed_normalize_identifier(column) for column in config.upsert_key
+                }
                 update_columns = [
-                    column for column in run_columns if column not in config.upsert_key
+                    column
+                    for column in run_columns
+                    if self._managed_normalize_identifier(column) not in key_names
                 ]
                 update_sql = self._build_update_sql(
                     self._table_name(config), update_columns, config.upsert_key
@@ -954,7 +1048,9 @@ class SQLServerDestination(BaseSqlDestination):
         for index, record in enumerate(records):
             try:
                 values = tuple(
-                    _serialize_config_value(record[column], column, config, schema)
+                    _serialize_config_value(
+                        self._managed_record_value(record, column), column, config, schema
+                    )
                     for column in value_columns
                 )
                 cur.execute(statement, values)
@@ -981,7 +1077,12 @@ class SQLServerDestination(BaseSqlDestination):
         batch_records: list[dict[str, Any]],
     ) -> bool:
         assert config.upsert_key
-        update_columns = [column for column in columns if column not in config.upsert_key]
+        key_names = {self._managed_normalize_identifier(column) for column in config.upsert_key}
+        update_columns = [
+            column
+            for column in columns
+            if self._managed_normalize_identifier(column) not in key_names
+        ]
         update_sql = self._build_update_sql(
             self._table_name(config), update_columns, config.upsert_key
         )
@@ -1018,8 +1119,65 @@ class SQLServerDestination(BaseSqlDestination):
         sync_options: SyncOptions,
         config: SQLServerDestinationConfig,
     ) -> SyncResult:
-        del conn, cur, records, columns, table, sync_options, config
-        raise ValueError(_REPLACE_UNSUPPORTED_REASON)
+        del columns, table
+        target = self._table_name(config)
+        self._validate_writable_columns(cur, records, config)
+        truncated_this_call = False
+        if not self._replace_truncated:
+            self._validate_replace_truncate(cur, config)
+            cur.execute(f"TRUNCATE TABLE {bracket_quote_ident(target)}")
+            self._replace_truncated = True
+            truncated_this_call = True
+
+        result = SyncResult()
+        schema = self._resolve_schema(config)
+        if sync_options.on_error == "skip":
+
+            def restore_after_rollback() -> None:
+                if truncated_this_call:
+                    # SQL Server rolls the TRUNCATE back with the failed batch.
+                    # Re-issue it before the row-by-row replay, otherwise the
+                    # replay would append to the old generation. Commit it on its
+                    # own: each replayed row is a transaction, and a failing first
+                    # row would otherwise roll the TRUNCATE back again.
+                    self._validate_replace_truncate(cur, config)
+                    cur.execute(f"TRUNCATE TABLE {bracket_quote_ident(target)}")
+                    self._commit_or_raise_delivery_unknown(conn)
+
+            self._write_replace_batch_skip(
+                conn,
+                cur,
+                records,
+                result,
+                config,
+                schema,
+                target,
+                restore_after_rollback,
+            )
+            return result
+
+        offset = 0
+        for run_columns, run_records in self._contiguous_signature_runs(records):
+            completed = self._write_rows(
+                conn,
+                cur,
+                run_records,
+                run_columns,
+                self._build_insert_sql(target, run_columns),
+                run_columns,
+                result,
+                offset,
+                schema=schema,
+                config=config,
+                batch_records=records,
+            )
+            if not completed:
+                if truncated_this_call:
+                    self._replace_truncated = False
+                return result
+            offset += len(run_records)
+        self._commit_or_raise_delivery_unknown(conn)
+        return result
 
     def _load_insert_records(
         self,
@@ -1057,11 +1215,67 @@ class SQLServerDestination(BaseSqlDestination):
         self._commit_or_raise_delivery_unknown(conn)
         return result
 
-    def _load_replace_swap(self, *args: Any, **kwargs: Any) -> SyncResult:
-        raise ValueError("SQL Server destination does not support replace_strategy: swap.")
+    @staticmethod
+    def _replace_truncate_preflight_query() -> str:
+        """Return the metadata needed before SQL Server TRUNCATE TABLE."""
+        return (
+            "SELECT t.object_id, "
+            "CASE WHEN EXISTS ("
+            "SELECT 1 FROM sys.foreign_keys AS fk "
+            "WHERE fk.referenced_object_id = t.object_id"
+            ") THEN 1 ELSE 0 END, "
+            "CASE WHEN EXISTS (SELECT 1 FROM sys.security_predicates AS sp "
+            "WHERE sp.target_object_id = t.object_id) THEN 1 ELSE 0 END, "
+            "CASE WHEN t.temporal_type <> 0 THEN 1 ELSE 0 END, "
+            "HAS_PERMS_BY_NAME(QUOTENAME(s.name) + N'.' + QUOTENAME(t.name), 'OBJECT', 'ALTER') "
+            "FROM sys.tables AS t JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+            "WHERE s.name = %s AND t.name = %s"
+        )
 
-    def _shadow_name(self, table: str) -> str:
-        raise ValueError("SQL Server destination does not support replace_strategy: swap.")
+    def _validate_replace_truncate(self, cur: Any, config: SQLServerDestinationConfig) -> None:
+        """Refuse a destructive replace unless TRUNCATE is safe and authorized."""
+        schema, table = _split_table(config.table, config.schema_)
+        try:
+            cur.execute(self._replace_truncate_preflight_query(), (schema, table))
+            row = cur.fetchone()
+        except Exception as exc:
+            raise ValueError(
+                f"SQL Server cannot verify whether TRUNCATE TABLE is safe and permitted "
+                f"for {self._table_name(config)!r}; refusing before deleting anything."
+            ) from exc
+
+        if not row or row[0] is None:
+            raise ValueError(
+                f"SQL Server TRUNCATE TABLE refused: target table {self._table_name(config)!r} "
+                "does not exist; refusing before deleting anything."
+            )
+        if len(row) < 5:
+            raise ValueError(
+                f"SQL Server cannot verify TRUNCATE TABLE safety metadata for "
+                f"{self._table_name(config)!r}; refusing before deleting anything."
+            )
+        reasons = (
+            (row[1], "the table is referenced by a foreign key"),
+            (row[2], "the table has a security policy"),
+            (row[3], "the table is system-versioned/temporal"),
+        )
+        for present, reason in reasons:
+            if bool(present):
+                raise ValueError(
+                    f"SQL Server TRUNCATE TABLE refused for {self._table_name(config)!r}: "
+                    f"{reason}; refusing before deleting anything."
+                )
+        permission = row[4]
+        if permission != 1:
+            reason = (
+                "missing ALTER permission required by TRUNCATE TABLE"
+                if permission == 0
+                else "could not verify ALTER permission required by TRUNCATE TABLE"
+            )
+            raise ValueError(
+                f"SQL Server TRUNCATE TABLE refused for {self._table_name(config)!r}: "
+                f"{reason}; refusing before deleting anything."
+            )
 
     def _build_mirror_delete(
         self,
@@ -1135,39 +1349,119 @@ class SQLServerDestination(BaseSqlDestination):
     def _supports_runtime_delete_guards(self) -> bool:
         return True
 
+    @staticmethod
+    def _managed_database_collation_query() -> str:
+        return "SELECT CASE WHEN N'a' = N'A' COLLATE DATABASE_DEFAULT THEN 1 ELSE 0 END"
+
+    def _managed_validate_database_collation(self, cur: Any) -> None:
+        """Managed identifier matching is supported only on CI databases."""
+        if self._managed_database_case_insensitive is None:
+            try:
+                cur.execute(self._managed_database_collation_query())
+                row = cur.fetchone()
+                value = row[0] if row else None
+            except Exception as exc:
+                raise ValueError(
+                    "SQL Server cannot determine the target database collation for managed "
+                    "tables; refusing schema reconciliation."
+                ) from exc
+            if value not in (0, 1):
+                raise ValueError(
+                    "SQL Server could not determine whether the target database collation is "
+                    "case-insensitive; refusing schema reconciliation."
+                )
+            self._managed_database_case_insensitive = bool(value)
+        if not self._managed_database_case_insensitive:
+            raise ValueError(
+                "SQL Server managed tables require a case-insensitive database collation; "
+                "the target database is case-sensitive. Pre-create/use a case-insensitive "
+                "database before enabling manage_table or on_schema_change."
+            )
+
+    @staticmethod
+    def _managed_describe_query(*, include_generated_always_type: bool = True) -> str:
+        generated_always_type = ", c.generated_always_type" if include_generated_always_type else ""
+        generated_always_predicate = (
+            " OR c.generated_always_type <> 0" if include_generated_always_type else ""
+        )
+        return (
+            "SELECT c.name, ty.name, c.is_nullable, "
+            "CASE WHEN dc.object_id IS NOT NULL OR c.is_identity = 1 "
+            f"OR c.is_computed = 1{generated_always_predicate} "
+            "OR ty.name IN ('timestamp', 'rowversion') THEN 1 ELSE 0 END, "
+            f"c.is_identity, c.is_computed{generated_always_type} "
+            "FROM sys.columns AS c "
+            "JOIN sys.tables AS t ON t.object_id = c.object_id "
+            "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+            "JOIN sys.types AS ty ON ty.user_type_id = c.user_type_id "
+            "LEFT JOIN sys.default_constraints AS dc "
+            "ON dc.parent_object_id = c.object_id AND dc.parent_column_id = c.column_id "
+            "WHERE s.name = %s AND t.name = %s ORDER BY c.column_id"
+        )
+
     def _managed_describe_table(
         self, cur: Any, config: SQLServerDestinationConfig
     ) -> list[DestinationTableColumn]:
+        self._managed_validate_database_collation(cur)
         schema, table = _split_table(config.table, config.schema_)
+        include_generated_always_type = self._generated_always_type_supported(
+            cur, context="managed column metadata"
+        )
         cur.execute(
-            "SELECT c.column_name, c.data_type, c.is_nullable, c.column_default, "
-            "COLUMNPROPERTY(OBJECT_ID(c.table_schema + '.' + c.table_name), "
-            "c.column_name, 'IsIdentity'), "
-            "COLUMNPROPERTY(OBJECT_ID(c.table_schema + '.' + c.table_name), "
-            "c.column_name, 'IsComputed') "
-            "FROM INFORMATION_SCHEMA.COLUMNS AS c WHERE c.table_schema = %s "
-            "AND c.table_name = %s ORDER BY c.ordinal_position",
+            self._managed_describe_query(
+                include_generated_always_type=include_generated_always_type
+            ),
             (schema, table),
         )
         result: list[DestinationTableColumn] = []
         generated_columns: set[str] = set()
+        generated_column_reasons: dict[str, str] = {}
         for row in cur.fetchall():
             data_type = str(row[1]).lower()
-            generated = bool(row[4]) or bool(row[5]) or data_type in {"timestamp", "rowversion"}
-            if generated:
-                generated_columns.add(str(row[0]).casefold())
+            reason: str | None = None
+            if len(row) > 4 and bool(row[4]):
+                reason = "identity"
+            elif len(row) > 5 and bool(row[5]):
+                reason = "computed"
+            elif include_generated_always_type and len(row) > 6 and bool(row[6]):
+                reason = "generated always"
+            elif data_type in {"timestamp", "rowversion"}:
+                reason = "rowversion/timestamp"
+            generated = reason is not None
+            if reason is not None:
+                normalized = str(row[0]).casefold()
+                generated_columns.add(normalized)
+                generated_column_reasons[normalized] = reason
             result.append(
                 DestinationTableColumn(
                     name=str(row[0]),
                     data_type=str(row[1]),
-                    nullable=str(row[2]).upper() == "YES",
-                    has_default=row[3] is not None or generated,
+                    nullable=(
+                        bool(row[2])
+                        if isinstance(row[2], (bool, int))
+                        else str(row[2]).upper() == "YES"
+                    ),
+                    has_default=bool(row[3]) or generated,
                 )
             )
         self._managed_generated_columns = generated_columns
+        self._managed_generated_column_reasons = generated_column_reasons
         return result
 
     def _filter_managed_columns(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        supplied = {key.casefold(): key for record in records for key in record}
+        blocked = [
+            (supplied[column], self._managed_generated_column_reasons.get(column, "non-writable"))
+            for column in self._managed_generated_columns
+            if column in supplied
+        ]
+        if blocked:
+            details = ", ".join(f"{column!r} ({reason})" for column, reason in blocked)
+            raise ValueError(
+                f"SQL Server managed destination table has non-writable column(s) in the "
+                f"model output: {details}. Omit these columns from the record; drt does not "
+                "enable identity writes or write computed/generated columns."
+            )
         records = super()._filter_managed_columns(records)
         if not self._managed_generated_columns:
             return records
@@ -1180,35 +1474,29 @@ class SQLServerDestination(BaseSqlDestination):
             for record in records
         ]
 
+    def _managed_check_shared_types_on_ignore(self) -> bool:
+        """Reject coercion of shared source columns under ``ignore``."""
+        return True
+
     def _managed_validate_upsert_constraint(
         self, cur: Any, config: SQLServerDestinationConfig, upsert_keys: list[str]
     ) -> None:
-        if not upsert_keys:
+        if config.mode != "merge" or not upsert_keys:
             return
         schema, table = _split_table(config.table, config.schema_)
-        cur.execute(
-            "SELECT kc.name, col.name, ic.key_ordinal, col.is_nullable, ty.name "
-            "FROM sys.key_constraints AS kc "
-            "JOIN sys.tables AS t ON t.object_id = kc.parent_object_id "
-            "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
-            "JOIN sys.index_columns AS ic ON ic.object_id = t.object_id "
-            "AND ic.index_id = kc.unique_index_id "
-            "JOIN sys.columns AS col ON col.object_id = t.object_id "
-            "AND col.column_id = ic.column_id "
-            "JOIN sys.types AS ty ON ty.user_type_id = col.user_type_id "
-            "WHERE s.name = %s AND t.name = %s ORDER BY kc.name, ic.key_ordinal",
-            (schema, table),
-        )
+        cur.execute(self._merge_constraint_query(), (schema, table))
         indexes: dict[str, list[str]] = {}
         for row in cur.fetchall():
             indexes.setdefault(str(row[0]), []).append(str(row[1]))
         wanted = {key.casefold() for key in upsert_keys}
         if not any(
-            {column.casefold() for column in values} == wanted for values in indexes.values()
+            len(values) == len(wanted) and {column.casefold() for column in values} == wanted
+            for values in indexes.values()
         ):
             raise ValueError(
-                f"Destination table {self._table_name(config)!r} must have a full PRIMARY KEY "
-                f"or UNIQUE constraint exactly covering destination.upsert_key {upsert_keys}."
+                f"Destination table {self._table_name(config)!r} must have a PRIMARY KEY or "
+                f"UNIQUE index exactly covering destination.upsert_key {upsert_keys}; drt "
+                "never adds or changes constraints on an existing table."
             )
 
     @staticmethod
@@ -1216,21 +1504,99 @@ class SQLServerDestination(BaseSqlDestination):
         return identifier.casefold()
 
     @staticmethod
+    def _managed_types_compatible(source_type: str, destination_type: str) -> bool:
+        source_family = _sql_type_family(source_type)
+        normalized_destination = destination_type.strip().lower().replace("_", " ")
+        destination_base = normalized_destination.split("(", 1)[0].split()[0]
+        # SQL Server has standard conversion targets whose catalog names are
+        # more specific than drt's portable families. Keep those conversions
+        # authoritative to the write itself instead of rejecting them during
+        # reconciliation.
+        if destination_base in {"money", "smallmoney"}:
+            destination_family = "number"
+        elif destination_base in {
+            "datetime",
+            "datetime2",
+            "smalldatetime",
+            "datetimeoffset",
+        }:
+            destination_family = "timestamp"
+        elif destination_base == "time":
+            # A timestamp written here would silently lose its date.
+            return source_family == "time"
+        elif destination_base == "uniqueidentifier":
+            return source_family == "text"
+        else:
+            destination_family = _sql_type_family(destination_type)
+        if source_family in {"json", "array"} and destination_family == "text":
+            return True
+        return (
+            source_family == destination_family
+            or (source_family == "integer" and destination_family == "number")
+            or (source_family == "date" and destination_family == "timestamp")
+            or (source_family == "array" and destination_family == "json")
+        )
+
+    @staticmethod
+    def _managed_sqlserver_key_width(source_type: str | None) -> int:
+        """Return the declared clustered-key width for a generated column."""
+        family = _sql_type_family(source_type or "")
+        return {
+            "integer": 8,  # BIGINT
+            "number": 17,  # DECIMAL(38, 18)
+            "boolean": 1,  # BIT
+            "timestamp": 8,  # DATETIME2(7)
+            "date": 3,  # DATE
+            # NVARCHAR(450) is the bounded text/key fallback.  MAX types are
+            # not valid clustered-key columns, so make them fail the same
+            # actionable width check rather than relying on CREATE's warning.
+            "text": 900,
+            "json": 900,
+            "array": 900,
+            "binary": 901,
+        }.get(family, 900)
+
+    def _managed_validate_generated_key_width(
+        self,
+        config: SQLServerDestinationConfig,
+        columns: list[str],
+        source_types: dict[str, str],
+        upsert_keys: list[str],
+    ) -> None:
+        if not upsert_keys:
+            return
+        names_by_case = {column.casefold(): column for column in columns}
+        widths = [
+            self._managed_sqlserver_key_width(
+                self._managed_source_type(names_by_case.get(key.casefold(), key), source_types)
+            )
+            for key in upsert_keys
+        ]
+        total_width = sum(widths)
+        if total_width > 900:
+            raise ValueError(
+                f"Generated SQL Server PRIMARY KEY for {self._table_name(config)!r} has a "
+                f"declared width of {total_width} bytes, exceeding SQL Server's 900-byte "
+                "clustered-key limit. Pre-create the table with a suitable key definition; "
+                "drt does not create a nonclustered alternative."
+            )
+
+    @staticmethod
     def _managed_sqlserver_type(source_type: str | None, *, key: bool = False) -> str:
         family = _sql_type_family(source_type or "")
-        if key and family == "text":
-            return "nvarchar(450)"
+        if key and family in {"", "text", "json", "array"}:
+            return "NVARCHAR(450)"
         return {
-            "integer": "bigint",
-            "number": "decimal(38, 18)",
-            "boolean": "bit",
-            "timestamp": "datetime2(7)",
-            "date": "date",
-            "json": "nvarchar(max)",
-            "binary": "varbinary(max)",
-            "array": "nvarchar(max)",
-            "text": "nvarchar(max)",
-        }.get(family, "nvarchar(450)" if key else "nvarchar(max)")
+            "integer": "BIGINT",
+            "number": "DECIMAL(38, 18)",
+            "boolean": "BIT",
+            "timestamp": "DATETIME2(7)",
+            "date": "DATE",
+            "json": "NVARCHAR(MAX)",
+            "binary": "VARBINARY(MAX)",
+            "array": "NVARCHAR(MAX)",
+            "text": "NVARCHAR(MAX)",
+        }.get(family, "NVARCHAR(450)" if key else "NVARCHAR(MAX)")
 
     def _managed_build_create_table(
         self,
@@ -1239,18 +1605,27 @@ class SQLServerDestination(BaseSqlDestination):
         source_types: dict[str, str],
         upsert_keys: list[str],
     ) -> str:
+        self._managed_validate_generated_key_width(config, columns, source_types, upsert_keys)
         key_names = {key.casefold() for key in upsert_keys}
         definitions: list[str] = []
         for column in columns:
             data_type = self._managed_sqlserver_type(
-                source_types.get(column), key=column.casefold() in key_names
+                self._managed_source_type(column, source_types), key=column.casefold() in key_names
             )
             nullability = " NOT NULL" if column.casefold() in key_names else " NULL"
             definitions.append(f"{bracket_quote_ident_part(column)} {data_type}{nullability}")
         if upsert_keys:
-            keys = ", ".join(bracket_quote_ident_part(key) for key in upsert_keys)
+            names_by_case = {column.casefold(): column for column in columns}
+            keys = ", ".join(
+                bracket_quote_ident_part(names_by_case.get(key.casefold(), key))
+                for key in upsert_keys
+            )
             definitions.append(f"PRIMARY KEY ({keys})")
-        return f"CREATE TABLE {self._table_ident(config)} ({', '.join(definitions)})"
+        qualified_literal = self._table_name(config).replace("'", "''")
+        return (
+            f"IF OBJECT_ID(N'{qualified_literal}', N'U') IS NULL BEGIN "
+            f"CREATE TABLE {self._table_ident(config)} ({', '.join(definitions)}) END"
+        )
 
     def _managed_build_add_column(
         self, config: SQLServerDestinationConfig, column: str, source_type: str | None
@@ -1260,14 +1635,22 @@ class SQLServerDestination(BaseSqlDestination):
             f"{bracket_quote_ident_part(column)} {self._managed_sqlserver_type(source_type)} NULL"
         )
 
-    def _build_swap_delete_count(self, table: str, shadow: str, upsert_cols: list[str]) -> Any:
-        raise ValueError("SQL Server destination does not support replace_strategy: swap.")
+    @staticmethod
+    def _managed_is_duplicate_column_error(exc: Exception) -> bool:
+        return SQLServerDestination._error_number(exc) == 2705
 
-    def _complete_swap(self, *args: Any, **kwargs: Any) -> None:
-        raise ValueError("SQL Server destination does not support replace_strategy: swap.")
+    @staticmethod
+    def _managed_is_permission_error(exc: Exception) -> bool:
+        return isinstance(exc, PermissionError) or SQLServerDestination._error_number(exc) in {
+            229,
+            262,
+            15151,
+            15247,
+            2760,
+        }
 
-    def _lock_swap_tables(self, *args: Any, **kwargs: Any) -> None:
-        raise ValueError("SQL Server destination does not support replace_strategy: swap.")
-
-    def _build_drop_table(self, table: str) -> str:
-        raise ValueError(f"SQL Server destination does not support swap cleanup for {table!r}.")
+    def _managed_ddl_transactional(self) -> bool:
+        # pymssql already holds an open transaction when autocommit is off. An
+        # explicit BEGIN would nest it, and one commit() would then leave the DDL
+        # uncommitted.
+        return True

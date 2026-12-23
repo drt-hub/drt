@@ -702,6 +702,8 @@ def serve(
     hmac_tolerance: int = 300,
     oidc_audience: str | None = None,
     oidc_email: str | None = None,
+    allow_hooks: bool = False,
+    allow_ai_execution: bool = False,
 ) -> None:
     """Start the webhook server (blocking).
 
@@ -743,14 +745,16 @@ def serve(
         state_manager = build_state_bundle(project, project_path).state
 
     def runner(sync_name: str, dry_run: bool) -> dict[str, Any]:
-        from drt.integrations._runner import run_drt_sync
+        from drt.integrations._runner import run_served_sync
 
-        return run_drt_sync(
+        return run_served_sync(
             sync_name=sync_name,
             project_dir=str(project_path),
             dry_run=dry_run,
+            profile=None,
             state_manager=state_manager,
-            hook_entry_point="drt serve",
+            allow_hooks=allow_hooks,
+            allow_ai_execution=allow_ai_execution,
         )
 
     def sync_exists(name: str) -> bool:

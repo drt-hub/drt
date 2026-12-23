@@ -203,7 +203,7 @@ def print_sync_result(sync_name: str, result: SyncResult, elapsed: float) -> Non
     if len(result.errors) > 5:
         console.print(f"  [red]  … and {len(result.errors) - 5} more errors[/red]")
     for statement in getattr(result, "ddl", []):
-        console.print(f"  [dim]DDL executed:[/dim] {statement}", markup=False)
+        console.print(f"  [dim]DDL executed:[/dim] {escape(statement)}")
 
 
 def print_ddl_preview(statements: list[str]) -> None:

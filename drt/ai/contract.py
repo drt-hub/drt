@@ -43,6 +43,7 @@ class AiRequest:
     base_url: str | None = None
     provider: str = "anthropic"
     allow_private_hosts: bool = False
+    provider_options: dict[str, Any] = field(default_factory=dict)
 
 
 class AiProviderError(RuntimeError):
@@ -68,6 +69,11 @@ class AiProviderError(RuntimeError):
 class AiUsage:
     input_tokens: int = 0
     output_tokens: int = 0
+    cache_write_input_tokens: int | None = None
+    cache_read_input_tokens: int | None = None
+    # Providers may expose a client-side estimate.  It is never a billing
+    # assertion and is intentionally not rendered into logs or run results.
+    total_cost_usd: float | None = None
 
 
 @dataclass(frozen=True)
@@ -79,6 +85,19 @@ class AiOutcome:
     error_category: str | None = None
     retry_after_seconds: float | None = None
     attempts: int = 1
+    response_model: str | None = None
+    response_id: str | None = None
+    # Provider adapters may return the runtime identity that actually served
+    # the request.  The engine uses this for provider-specific cache writes;
+    # it is intentionally not part of outcome equality or the generic wire
+    # contract.
+    runtime_fingerprint: dict[str, str | int | None] | None = field(
+        default=None, compare=False, repr=False
+    )
+    # A provider may successfully serve a response whose runtime identity was
+    # not stable for the whole call. Such output remains usable for this run,
+    # but must not be persisted as a reusable cache entry.
+    cacheable: bool = True
 
 
 @dataclass(frozen=True)
@@ -150,7 +169,7 @@ class FakeAiClient:
     def render_request(self, config: AiConfig, prompt: str) -> AiRequest:
         system_prompt = context_preamble(config)
         request = AiRequest(
-            config.model,
+            config.model or "",
             prompt,
             self.output_schema(config),
             system_prompt=system_prompt,
@@ -189,9 +208,10 @@ def ensure_ai_execution_allowed(
     """Allow only the implemented realtime ``drt run`` execution path.
 
     ``run_sync()`` is a library API and therefore remains fail-closed by
-    default.  The CLI explicitly opts into this gate after selecting the
-    ordinary ``drt run`` entry point; MCP, serve, plan/apply, retry, test and
-    build do not.
+    default. The CLI explicitly opts into this gate after selecting the
+    ordinary ``drt run`` entry point. MCP and serve may use the same gate only
+    when their server owner enables the process-level setting; plan/apply,
+    retry, test, build and orchestrator integrations remain fail-closed.
     """
     ai = getattr(getattr(sync, "sync", None), "ai", None)
     # A few extension-facing tests use lightweight MagicMock sync doubles;
@@ -217,6 +237,20 @@ def ensure_ai_execution_allowed(
     )
 
 
+def ensure_ai_provider_allowed_on_server(sync: SyncConfig, *, entrypoint: str) -> None:
+    """Refuse ``claude_code`` on a server, even with ``--allow-ai-execution``.
+
+    That provider spends the operator's own Claude login. A server's callers are
+    not that person, and unattended automation must use an API key (ADR 0028).
+    """
+    ai = getattr(getattr(sync, "sync", None), "ai", None)
+    if isinstance(ai, AiConfig) and ai.provider == "claude_code":
+        raise ValueError(
+            f"sync.ai provider 'claude_code' runs only through `drt run`, not {entrypoint}. "
+            "Use an API-key provider such as 'anthropic' for a server."
+        )
+
+
 def redact_prompt_preview(prompt: str, *, max_chars: int = 500) -> str:
     """Return a bounded, redacted, explicitly requested local preview."""
     preview = redact_error_text(prompt)
@@ -233,8 +267,12 @@ def get_ai_client(config: AiConfig) -> AiClient:
         from drt.ai.providers.gemini import GeminiAdapter
 
         return GeminiAdapter()
-    if config.provider != "anthropic":  # defensive for callers bypassing Pydantic
-        raise ValueError(f"Unsupported AI provider: {config.provider}")
-    from drt.ai.providers.anthropic import AnthropicAdapter
+    if config.provider == "anthropic":
+        from drt.ai.providers.anthropic import AnthropicAdapter
 
-    return AnthropicAdapter()
+        return AnthropicAdapter()
+    if config.provider == "claude_code":
+        from drt.ai.providers.claude_code import ClaudeCodeAdapter
+
+        return ClaudeCodeAdapter()
+    raise ValueError(f"Unsupported AI provider: {config.provider}")
