@@ -401,12 +401,18 @@ The first-release behavior is:
   unsupported until conditional update semantics, NULL/empty-string behavior,
   generated columns, and row counts are tested on SQL Server.
 
-### 7. Keep managed DDL out of the first release; add query read-back and plan coverage separately
+### 7. Managed DDL follows ADR 0016; query read-back and plan coverage remain separate
 
-`manage_table` and `on_schema_change` are not supported yet and are rejected at
-configuration validation. SQL Server requires operators to create and migrate
-the destination table themselves. A merge target must already have a full,
-non-null primary/unique key matching `upsert_key`.
+As of the v1.5.4 plan item for issue #1461, `manage_table` and `on_schema_change`
+follow ADR 0016 for SQL Server. Managed creation and nullable additions use
+bracket-quoted, schema-qualified T-SQL; declared portable types take precedence,
+source cursor metadata is the next fallback, and `NVARCHAR(MAX)` is the final
+fallback. String/JSON/fallback key columns are bounded to `NVARCHAR(450)`.
+Existing merge targets must still have a full, exact primary/unique key matching
+`upsert_key`; drt verifies but never changes that constraint. Identity, computed,
+rowversion, and temporal generated columns are excluded from managed writes.
+The shared SQL base commits DDL before loading and records executed statements.
+Dry-run and plan paths return the DDL without executing it.
 
 Implement `QueryableDestination` for `drt test`, then add SQL Server cases to
 the destination read paths used by true diff and failure-row sampling. A
@@ -540,7 +546,7 @@ The destination must fail closed when an unsupported capability is requested:
 - `replace` fails unless `ModeCapable` declares the requested value; SQL Server
   deliberately does not declare `mirror` until bounded finalization staging is
   implemented;
-- `manage_table`/`on_schema_change` are rejected as not supported yet;
+- `manage_table`/`on_schema_change` use the ADR 0016 managed-table capability;
 - `drt plan` reports unavailable/degraded coverage when read-back is not
   implemented; and
 - Azure SQL/Synapse/Fabric Warehouse are documented as **not verified**, not as

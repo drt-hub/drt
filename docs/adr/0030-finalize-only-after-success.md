@@ -120,6 +120,10 @@ subset trigger truncate, swap, or mirror deletion. Existing DLQ
 reconciliation remains fresh-read, identity-based reconciliation
 (drt/state/dlq.py:339-355).
 
+**Implementation note (2026-12-23):** `drt retry` now refuses `sync.mode: replace`.
+It still accepts mirror: a replay calls only `load()`, which upserts the queued rows,
+and never the finalizer that deletes. Refusing mirror as well remains open.
+
 Windowed backfill applies the rule per window: commit/complete, then flush the
 DLQ and checkpoint the window; an interrupted, failed, or finalizer-failed
 window aborts and remains resumable. This matches ADR 0021's existing ordering

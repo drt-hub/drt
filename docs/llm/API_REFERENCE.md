@@ -52,13 +52,24 @@ State backend selection is documented in `docs/guides/remote-state.md`; it is in
 
 ### Query tagging (#768)
 
-Every extract query gets a leading `/* drt app=drt sync=<name> run_id=<id> ... */` SQL comment
-by default — the universal fallback every dialect understands. BigQuery, Snowflake, and
-Databricks additionally get warehouse-native tagging (BigQuery job `labels`, Snowflake session
-`QUERY_TAG`, Databricks `query_tags`), so `INFORMATION_SCHEMA.JOBS` / `QUERY_HISTORY` queries can
-attribute warehouse spend per sync without grepping SQL text. `extra` keys are merged into every
-tag payload alongside drt's own `app` / `sync` / `run_id` — set `query_tagging.enabled: false` to
-turn it off entirely.
+When enabled, the base payload is `app=drt`, `sync=<name>`, `run_id=<id>`, and the configured
+`extra` keys. The paths add tags as follows:
+
+| Path | Tags added to the base payload |
+| --- | --- |
+| Source extract and destination load/finalizer queries | none |
+| `pre_extract` hook SQL | `hook_phase=pre_extract` |
+| `post_load` hook SQL | `sync_run_id=<engine execution id>`, `hook_phase=post_load` |
+
+The universal fallback is a leading SQL comment that every dialect understands. BigQuery,
+Snowflake, and Databricks additionally get warehouse-native tagging (BigQuery job `labels`,
+Snowflake session `QUERY_TAG`, Databricks `query_tags`), so `INFORMATION_SCHEMA.JOBS` /
+`QUERY_HISTORY` queries can attribute warehouse spend per sync without grepping SQL text.
+`sync_run_id` is therefore not emitted on extract, destination load/finalizer, or `pre_extract`
+paths by default. `extra` is merged with drt's base payload and wins on key collisions, except
+that `post_load` always carries the engine's own `sync_run_id`; `run_id` is the query-attribution
+id and `sync_run_id` is the per-sync execution id. Set `query_tagging.enabled: false`
+to turn it off entirely.
 
 ### Project vars (#783)
 
@@ -530,7 +541,7 @@ validation error. Guide: `docs/guides/column-contracts.md`.
 
 ### Managed destination tables (`manage_table` / `on_schema_change` / `version_column`, v1.3, #760)
 
-PostgreSQL, MySQL, and ClickHouse destinations (other destinations reject the keys at validation):
+PostgreSQL, MySQL, ClickHouse, and SQL Server destinations (other destinations reject the keys at validation):
 
 ```yaml
 destination:
@@ -548,8 +559,12 @@ the declared `columns:` (else `TEXT`); added columns are nullable; drt never dro
 retypes. `drt plan` and `--dry-run` report the DDL without running it; executed DDL is recorded in
 run history. Guide: `docs/guides/managed-destination-tables.md`.
 
-PostgreSQL, MySQL, and ClickHouse managed tables support all three schema-change policies.
+PostgreSQL, MySQL, ClickHouse, and SQL Server managed tables support all three schema-change policies.
 With `ignore`, new source columns are warned about, omitted from the write, and not type-checked.
+SQL Server uses bracket-quoted T-SQL, maps portable types to `BIGINT`, `DECIMAL(38, 18)`, `BIT`,
+`DATETIME2(7)`, `DATE`, and `NVARCHAR(MAX)`, and bounds string/JSON/fallback key columns to
+`NVARCHAR(450)` for indexability. Existing merge tables must already have an exact PRIMARY KEY or
+UNIQUE index on `upsert_key`; drt never changes constraints or drops/retypes columns.
 
 ### Catalog metadata (`meta:`, v1.3, #1226)
 
