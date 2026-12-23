@@ -1,5 +1,23 @@
 # ADR 0022 — Pre/post-sync hooks and run-level hooks
 
+## Status amendment — 2026-12-22 (PR 4 first slice)
+
+PR 4's first slice extracts the CLI per-sync preparation into the shared
+invocation runner and uses it for CLI `drt run`, MCP `drt_run_sync`, and
+`drt serve`. The runner preserves the CLI ordering and guards: allocate the
+invocation id, prepare the destination/watermark/observers, perform the AI and
+permission preflight, then let `run_sync()` execute `pre_extract`, extraction,
+load/finalization/guards, `post_load`, and state persistence. Dry-run remains
+hook-free and provider-free.
+
+MCP and serve expose hooks and realtime AI only as server-owner settings
+(`drt mcp run --allow-hooks`, `drt mcp run --allow-ai-execution`, and the
+corresponding `drt serve` flags). The settings are not MCP tool arguments and
+default to off, so a client cannot enable paid AI or SQL hooks. Airflow,
+Prefect, and dagster-drt do not opt in and continue to fail closed when these
+features are configured. Project `on_run_start`/`on_run_end` hooks remain
+unexecuted.
+
 ## Status amendment — 2026-12-11 (PR 3a scope narrowed)
 
 PR 3 slice 3a implements destination `post_load` hooks only for the
