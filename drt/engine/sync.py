@@ -907,8 +907,14 @@ def _execute_ai_batch(
     prompt_template: str | None = None,
     prompt_source: dict[str, Any] | None = None,
     ai_parent_context: Any = None,
-) -> tuple[list[dict[str, Any]], list[tuple[int, dict[str, Any], AiOutcome]]]:
-    """Enrich a bounded batch concurrently, preserving input order."""
+    shutdown_event: threading.Event | None = None,
+) -> tuple[list[dict[str, Any]], list[tuple[int, dict[str, Any], AiOutcome]], list[int]]:
+    """Enrich a bounded batch concurrently, preserving input order.
+
+    The third return value contains original row indices cancelled before a
+    provider call was made.  They are intentionally separate from failures:
+    cancellation is replayable work, not a DLQ outcome.
+    """
     requests: list[tuple[int, dict[str, Any], AiRequest]] = []
     request_by_index: dict[int, AiRequest] = {}
     cached_successes: list[tuple[int, dict[str, Any]]] = []
@@ -972,7 +978,7 @@ def _execute_ai_batch(
         item: tuple[int, dict[str, Any], AiRequest],
     ) -> tuple[int, dict[str, Any], AiOutcome]:
         index, record, request = item
-        if stop_event.is_set():
+        if stop_event.is_set() or (shutdown_event is not None and shutdown_event.is_set()):
             return index, record, AiOutcome("delivery_unknown", error_category="cancelled")
         try:
             with generation_span(request, ai_parent_context) as span:
@@ -1026,6 +1032,7 @@ def _execute_ai_batch(
         worker_thread.start()
 
     stopped_after_failure = False
+    cancelled_indices: list[int] = []
     for _ in requests:
         kind, payload = result_queue.get()
         if kind == "error":
@@ -1038,6 +1045,7 @@ def _execute_ai_batch(
                 worker_thread.join(max(0.0, deadline - time.monotonic()))
             raise payload
         if payload[2].error_category == "cancelled":
+            cancelled_indices.append(payload[0])
             continue
         completed.append(payload)
         if (
@@ -1091,7 +1099,7 @@ def _execute_ai_batch(
         else:
             failures.append((index, record, outcome))
     successes = [successes_by_index[index] for index in sorted(successes_by_index)]
-    return successes, failures
+    return successes, failures, sorted(cancelled_indices)
 
 
 class _stage_ctx:
@@ -3056,6 +3064,7 @@ def _run_sync_body(
     ai_safe_cursor_value: str | None = last_cursor_value
     ai_cache_seen: set[str] = set()
     ai_preflight_cache_skipped: list[int] = []
+    staged_finalize_ran = False
     window_upsert_key = (
         getattr(sync.destination, "upsert_key", None) if window_bounds is not None else None
     )
@@ -3130,12 +3139,15 @@ def _run_sync_body(
                 row.get(cursor_field) if cursor_field is not None else None for row in record_batch
             ]
             cursor_value_before_batch = new_cursor_value
+            ai_batch_interrupted = False
             batch_pre_metadata_records: list[dict[str, Any] | None] = [None] * len(record_batch)
             # Cooperative shutdown — break before processing this batch.
-            # Existing batches are already finalized; partial state save below
-            # stays consistent because the loop body never starts on this batch.
+            # Extraction is not ordered by cursor_field, so this unread batch may
+            # hold a lower cursor than one already delivered. Same run-start
+            # rollback as on_error: fail below (#1083): re-send, never lose rows.
             if stop_event is not None and stop_event.is_set():
                 stream_consumed = False
+                new_cursor_value = durable_cursor_value
                 total_result.interrupted = True
                 sync.sync._interrupted = True
                 observer.on_interrupted(sync.name, batches_processed)
@@ -3365,7 +3377,7 @@ def _run_sync_body(
                 ai_input_records = [dict(record) for record in record_batch]
                 ai_cache_candidates: list[tuple[dict[str, Any], str, AiCacheEntry]] = []
                 ai_cache_skipped: list[int] = []
-                ai_successes, ai_failures = _execute_ai_batch(
+                ai_successes, ai_failures, ai_cancelled_indices = _execute_ai_batch(
                     ai_input_records,
                     ai_config,
                     ai_adapter,
@@ -3380,6 +3392,7 @@ def _run_sync_body(
                     cache_seen=ai_cache_seen,
                     prompt_template=ai_prompt_template,
                     prompt_source=ai_prompt_source,
+                    shutdown_event=stop_event,
                     ai_parent_context=ai_parent_context,
                 )
                 total_result.ai_rows_skipped_unchanged += len(ai_cache_skipped)
@@ -3482,9 +3495,12 @@ def _run_sync_body(
                                 ai_safe_cursor_value = candidate
                         new_cursor_value = ai_safe_cursor_value
 
+                cancelled_indices = set(ai_cancelled_indices)
                 failed_indices = {failed_index for failed_index, _, _ in ai_failures}
                 successful_original_indices = [
-                    index for index in range(len(record_batch)) if index not in failed_indices
+                    index
+                    for index in range(len(record_batch))
+                    if index not in failed_indices and index not in cancelled_indices
                 ]
                 record_batch = ai_successes
                 batch_ai_cache_entries = [
@@ -3517,7 +3533,23 @@ def _run_sync_body(
                             ai_safe_cursor_value = candidate
                     if ai_watermark_ceiling is not None:
                         new_cursor_value = ai_safe_cursor_value
+                if ai_cancelled_indices:
+                    # Cancellation makes the run incomplete. Extraction is
+                    # not guaranteed to be ordered by cursor_field, so neither
+                    # the first cancelled index nor any cursor observed in this
+                    # batch can prove that every lower cursor was delivered.
+                    # Revert to the durable watermark from before this run,
+                    # especially when --cursor-value supplied a one-run
+                    # extraction override.
+                    new_cursor_value = durable_cursor_value
+                    ai_batch_interrupted = True
+                    stream_consumed = False
+                    total_result.interrupted = True
+                    sync.sync._interrupted = True
+                    observer.on_interrupted(sync.name, batches_processed)
                 if not record_batch:
+                    if ai_batch_interrupted:
+                        break
                     continue
 
             # Opt-in engine metadata columns (#762). Applied last — after
@@ -3658,6 +3690,8 @@ def _run_sync_body(
                 total_result.skipped += batch_len_before - len(record_batch)
                 total_result.skipped_duplicate += batch_len_before - len(record_batch)
                 if not record_batch:
+                    if ai_batch_interrupted:
+                        break
                     continue
 
             if is_staged:
@@ -3850,6 +3884,8 @@ def _run_sync_body(
                 break
 
             batches_processed += 1
+            if ai_batch_interrupted:
+                break
     finally:
         total_result._stream_consumed = stream_consumed
         extract_span.set_attribute("extract.rows_extracted", total_result.rows_extracted)
@@ -3875,6 +3911,7 @@ def _run_sync_body(
         and (staged_count > 0 or window_bounds is not None)
     ):
         assert isinstance(destination, StagedDestination)
+        staged_finalize_ran = True
         with _stage_ctx("destination"):
             finalize_result = destination.finalize(sync.destination, sync.sync)
         if window_bounds is not None and finalize_result.total != staged_count:
@@ -4015,6 +4052,15 @@ def _run_sync_body(
                 total_result.row_errors.extend(getattr(finalize_result, "row_errors", []))
                 if finalize_result.failed > 0:
                     total_result._stream_consumed = False
+
+    # stage() only buffers. If an interruption stopped extraction before the
+    # staged destination's finalize(), none of the buffered rows has a durable
+    # delivery outcome, so the run must not advance its watermark. This covers
+    # both cooperative shutdown between batches and AI cancellation inside a
+    # batch; the latter deliberately uses the same run-start rollback as the
+    # ordinary AI path above.
+    if is_staged and not dry_run and staged_count > 0 and not staged_finalize_ran:
+        new_cursor_value = durable_cursor_value
 
     if sync.sync._forced_guard_trips:
         total_result.guards = {

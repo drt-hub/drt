@@ -261,6 +261,14 @@ the next batch, finalization, or sync-state/watermark persistence. Under
 `on_error: skip`, the failed row goes to the DLQ and the watermark is capped at
 that row's position for the rest of the run.
 
+If graceful shutdown cancels AI rows, the run restores the durable watermark
+from before the run rather than inferring a safe value from row order. Confirmed
+non-staged deliveries remain successful, but they are sent through the
+destination again on the next run; `skip_unchanged` can avoid model spend for
+those rows only when their destination confirmation already wrote the AI
+sidecar. A staged destination does not finalize interrupted buffers, so its
+rows are not checkpointed and are not added to that sidecar.
+
 A fatal provider error also sets a shared stop flag: workers do not start new
 provider calls after the flag is set. HTTP calls already in flight cannot be
 force-cancelled, so drt ignores their results and waits for at most one second

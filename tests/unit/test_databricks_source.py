@@ -593,6 +593,79 @@ class TestManagedTableCapable:
         (sql,) = conn.cursor.return_value.execute.call_args.args
         assert sql == "SHOW TABLES IN main.custom_schema LIKE '_drt_runs'"
 
+    def test_metadata_probe_retries_deadlock_then_succeeds(self) -> None:
+        conn = self._mock_table_probe_conn(schema_exists=True, table_exists=True)
+        cur = conn.cursor.return_value
+        cur.execute.side_effect = [Exception("Deadlock found when trying to get lock"), None, None]
+
+        with (
+            patch.object(DatabricksSource, "_connect", return_value=conn),
+            patch("drt.destinations.retry.time.sleep") as sleep,
+        ):
+            assert DatabricksSource().managed_table_exists(_profile(catalog="main"), "_drt_runs")
+
+        assert cur.execute.call_count == 3
+        assert [call.args[0] for call in sleep.call_args_list] == [0.1]
+
+    def test_metadata_probe_returns_the_last_transient_error_at_the_bound(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        exc_mod = _install_fake_dbsql_exc(monkeypatch)
+        exc = exc_mod.OperationalError("service unavailable")
+        conn = self._mock_table_probe_conn(schema_exists=True, table_exists=True)
+        conn.cursor.return_value.execute.side_effect = exc
+
+        with (
+            patch.object(DatabricksSource, "_connect", return_value=conn),
+            patch("drt.destinations.retry.time.sleep"),
+            pytest.raises(exc_mod.OperationalError) as raised,
+        ):
+            DatabricksSource().managed_table_exists(_profile(catalog="main"), "_drt_runs")
+
+        assert raised.value is exc
+        assert conn.cursor.return_value.execute.call_count == 3
+
+    @pytest.mark.parametrize("http_code", [401, 403])
+    def test_metadata_probe_does_not_retry_auth_request_error(
+        self, monkeypatch: pytest.MonkeyPatch, http_code: int
+    ) -> None:
+        exc_mod = _install_fake_dbsql_exc(monkeypatch)
+        auth_error = exc_mod.RequestError("authentication failed", {"http-code": http_code})
+        conn = self._mock_table_probe_conn(schema_exists=True, table_exists=True)
+        conn.cursor.return_value.execute.side_effect = auth_error
+
+        with (
+            patch.object(DatabricksSource, "_connect", return_value=conn),
+            patch("drt.destinations.retry.time.sleep") as sleep,
+            pytest.raises(exc_mod.RequestError) as raised,
+        ):
+            DatabricksSource().managed_table_exists(_profile(catalog="main"), "_drt_runs")
+
+        assert raised.value is auth_error
+        assert conn.cursor.return_value.execute.call_count == 1
+        sleep.assert_not_called()
+
+    def test_metadata_retry_does_not_replay_create_ddl(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        exc_mod = _install_fake_dbsql_exc(monkeypatch)
+        ddl_error = exc_mod.OperationalError("service unavailable during CREATE")
+        conn = MagicMock()
+        cur = conn.cursor.return_value
+        cur.fetchall.side_effect = [[], []]
+        cur.execute.side_effect = [None, ddl_error, None]
+
+        with (
+            patch.object(DatabricksSource, "_connect", return_value=conn),
+            patch("drt.destinations.retry.time.sleep"),
+            pytest.raises(exc_mod.OperationalError) as raised,
+        ):
+            DatabricksSource().ensure_managed_schema(_profile(catalog="main"))
+
+        assert raised.value is ddl_error
+        executed = [str(call.args[0]) for call in cur.execute.call_args_list]
+        assert sum(sql.startswith("CREATE SCHEMA") for sql in executed) == 1
+
     def test_managed_table_exists_requires_catalog(self) -> None:
         with pytest.raises(ValueError, match="catalog"):
             DatabricksSource().managed_table_exists(_profile(), "_drt_runs")
