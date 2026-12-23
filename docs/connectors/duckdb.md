@@ -41,8 +41,8 @@ The database file itself must already exist in both cases: drt never creates it,
 a mistyped path fails instead of writing to a new, empty database. To create one:
 `python -c "import duckdb; duckdb.connect('app.duckdb').close()"`.
 
-This first slice supports append-only `insert` and keyed `merge` using parameterized,
-transactional batches:
+The destination supports append-only `insert`, keyed `merge`, and staged local-file
+`replace` using parameterized, transactional batches:
 
 ```yaml
 destination:
@@ -53,12 +53,31 @@ destination:
   upsert_key: [id]            # required for merge; PRIMARY KEY or UNIQUE
 ```
 
+For a full replacement, set `sync.mode: replace` and
+`sync.replace_strategy: truncate`. DuckDB stages every batch in a temporary
+writer-session table, then performs one short target `DELETE` + `INSERT`
+transaction in `finalize_sync`; it never drops, renames, or truncates the target
+while batches are loading. The old rows remain visible until every source batch
+has succeeded. A source failure, `on_error: fail`, cooperative shutdown, crash,
+guard, or contract failure leaves the old table unchanged. `drt retry` refuses
+replace because a DLQ subset is not a full snapshot.
+
+An actually empty source is a no-op, matching PostgreSQL and MySQL: it does not
+empty the target. With `on_error: skip`, valid rows replace the old table and
+failed rows are reported through the normal row-error/DLQ path. A replacement
+with no valid rows therefore leaves an empty target (unless the source itself
+was empty). Constraints, types, defaults, indexes, and views remain attached to
+the existing target object. Staging is temporary to the writer session, so a
+crash cannot leave a persistent staging table; concurrent writers are refused.
+
 Relative destination paths resolve against the project directory. Empty and
 `:memory:` databases are rejected because each load opens a fresh connection.
 `md:`, `motherduck:` and `scheme://` database URIs are rejected; MotherDuck
 support lands only after the live verification planned in ADR 0026 PR 7. The
 destination supports opt-in managed `CREATE TABLE` / nullable `ADD COLUMN`
-DDL, but not replace/mirror, backfill or hooks. `drt test`,
+DDL and staged replace, but not mirror, backfill, hooks, `fill_empty`, or
+non-default `match_policy`. `replace_strategy: swap` is refused because the
+local implementation never renames the target. `drt test`,
 `drt run --dry-run --diff`, and `drt plan` read existing target rows through a
 read-only DuckDB connection; these commands never create the database file or
 write to it. `destination.table` is either `table` or `schema.table`; three-part

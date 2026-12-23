@@ -85,11 +85,13 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
         "identified in the dry-run diff.",
     ),
     "duckdb": PlanCoverage(
-        "available",
+        "partial",
         "Read-only keyed target rows make plans available for DuckDB's supported "
         "destination modes (`insert` and `merge`) and sync modes (`full`, "
-        "`incremental`, and `upsert`); managed CREATE/ALTER DDL is previewed without "
-        "execution; `replace` and `mirror` are not implemented yet.",
+        "`incremental`, `upsert`, and `replace`); managed CREATE/ALTER DDL is previewed "
+        "without execution. Replace previews show the full rebuild's physical delete set; "
+        "a plan without destination.upsert_key is unavailable rather than guessed. Mirror "
+        "remains unsupported.",
     ),
     "clickhouse": PlanCoverage(
         "available",

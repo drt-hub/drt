@@ -88,6 +88,44 @@ def test_fill_empty_is_rejected_for_duckdb() -> None:
         )
 
 
+def _duckdb_sync(**sync_fields: object) -> dict[str, object]:
+    return {
+        "name": "write_users",
+        "model": "SELECT 1",
+        "destination": {
+            "type": "duckdb",
+            "database": "warehouse.duckdb",
+            "table": "users",
+        },
+        "sync": sync_fields,
+    }
+
+
+def test_duckdb_replace_accepts_only_staged_truncate() -> None:
+    config = SyncConfig.model_validate(_duckdb_sync(mode="replace", replace_strategy="truncate"))
+    assert config.sync.mode == "replace"
+    assert config.sync.replace_strategy == "truncate"
+
+    with pytest.raises(ValueError, match="supports replace_strategy: truncate only"):
+        SyncConfig.model_validate(_duckdb_sync(mode="replace", replace_strategy="swap"))
+
+
+@pytest.mark.parametrize(
+    ("sync_fields", "message"),
+    [
+        ({"mode": "mirror"}, "sync.mode: mirror is not supported"),
+        ({"mode": "replace", "match_policy": "update_only"}, "sync.match_policy"),
+        ({"backfill": {"window": "1d", "start": "2026-01-01T00:00:00Z"}}, "backfill"),
+        ({"hooks": {"pre_extract": [{"sql": "SELECT 1"}]}}, "hooks"),
+    ],
+)
+def test_duckdb_replace_unsupported_shapes_are_refused(
+    sync_fields: dict[str, object], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        SyncConfig.model_validate(_duckdb_sync(**sync_fields))
+
+
 @pytest.mark.parametrize("policy", ["fail", "ignore", "append_new_columns"])
 def test_managed_table_policy_is_accepted(policy: str) -> None:
     config = DuckDBDestinationConfig(

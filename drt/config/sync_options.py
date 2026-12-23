@@ -1512,6 +1512,38 @@ class SyncConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _check_duckdb_supported_shape(self) -> SyncConfig:
+        if not isinstance(self.destination, DuckDBDestinationConfig):
+            return self
+        if self.sync.mode == "mirror":
+            raise ValueError(
+                "DuckDB sync.mode: mirror is not supported yet; use sync.mode: replace, "
+                "full, incremental, or upsert."
+            )
+        if self.sync.mode == "replace" and self.sync.replace_strategy != "truncate":
+            raise ValueError(
+                "DuckDB sync.mode: replace supports replace_strategy: truncate only; "
+                "replace_strategy: swap is refused because DuckDB replacement uses a "
+                "session-local staging table and never renames the target."
+            )
+        if self.sync.backfill is not None:
+            raise ValueError(
+                "DuckDB destination does not support sync.backfill yet; use a keyed "
+                "PostgreSQL, MySQL, Snowflake, BigQuery, or Databricks destination."
+            )
+        if self.sync.hooks is not None:
+            raise ValueError(
+                "DuckDB destination hooks are not supported yet; remove sync.hooks or use "
+                "a destination with the SQL hook capability."
+            )
+        if self.sync.match_policy != "upsert":
+            raise ValueError(
+                f"sync.match_policy: {self.sync.match_policy} is not supported by the DuckDB "
+                "destination; use the default match_policy: upsert."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _check_salesforce_bulk_match_policy(self) -> SyncConfig:
         """Validate Salesforce's match-policy/write-operation pairing eagerly."""
         if not isinstance(self.destination, SalesforceBulkDestinationConfig):

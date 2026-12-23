@@ -10,7 +10,6 @@
 |---|---|
 | `clickhouse` | Managed-table CREATE/ALTER statements are previewed for append/upsert-family syncs; ClickHouse supports on_schema_change: fail, ignore, and append_new_columns; managed mirror and replace configurations are rejected. Keyed dry-run reads are not supported; the diff falls back to a full-table scan. |
 | `databricks` | True keyed target diff. |
-| `duckdb` | Read-only keyed target rows make plans available for DuckDB's supported destination modes (`insert` and `merge`) and sync modes (`full`, `incremental`, and `upsert`); managed CREATE/ALTER DDL is previewed without execution; `replace` and `mirror` are not implemented yet. |
 | `mysql` | Managed-table CREATE/ALTER statements are previewed without execution. |
 | `postgres` | Managed-table CREATE/ALTER statements are previewed without execution. |
 | `snowflake` | True keyed target diff. |
@@ -20,6 +19,7 @@
 | Destination | Why |
 |---|---|
 | `bigquery` | Only `mode: insert` (append-only) can be planned. `merge`, mirror and replace need a target read that BigQuery does not implement yet. |
+| `duckdb` | Read-only keyed target rows make plans available for DuckDB's supported destination modes (`insert` and `merge`) and sync modes (`full`, `incremental`, `upsert`, and `replace`); managed CREATE/ALTER DDL is previewed without execution. Replace previews show the full rebuild's physical delete set; a plan without destination.upsert_key is unavailable rather than guessed. Mirror remains unsupported. |
 | `sqlserver` | Append-only insert and merge can be planned; managed-table CREATE/ALTER statements are previewed without execution. Truncate replace is supported, but mirror is not. Merge diffs use exact-match-only key comparisons for string keys; SQL Server collation-equivalent keys are not identified in the dry-run diff. |
 
 ## Planned through bounded API reads

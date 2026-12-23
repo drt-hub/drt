@@ -10,8 +10,11 @@
   [ADR 0023](0023-non-idempotent-create-retries.md) (retry safety).
 
 **Implementation status (2026-12-23):** The local DuckDB destination is shipped
-with `insert`, keyed `merge`, managed tables, read-back, and type-fidelity
-checks. `replace`, `mirror`, backfill, hooks, and MotherDuck remain unsupported.
+with `insert`, keyed `merge`, managed tables, read-back, type-fidelity checks,
+and `sync.mode: replace` with `replace_strategy: truncate`. Replace uses a
+session-local staging table and one final target `DELETE` + `INSERT` transaction;
+the target relation is never dropped or renamed. `mirror`, backfill, hooks,
+non-default `match_policy`, and MotherDuck remain unsupported.
 
 ## Context
 
@@ -243,17 +246,17 @@ and Databricks. The engine's `sync.mode` remains the existing `full`,
   constraint. Do not use `MERGE` in the first implementation unless a
   compatibility test proves it is needed; `ON CONFLICT` keeps the local and
   remote path closer to one tested SQL shape. Composite keys are supported.
-- `sync.mode: replace` is supported only after a real DuckDB test proves the
-  chosen `replace_strategy` semantics. The first slice should support
-  `replace_strategy: truncate` with one explicit transaction and should not
-  advertise atomic swap until DuckDB rename/DDL behavior is verified.
-- `sync.mode: mirror` is supported with a required `upsert_key`. It upserts
-  observed rows and deletes absent keys in finalization. The destination
-  strategy and tracked strategy should be implemented with a per-sync temporary
-  key relation; `mirror.strategy: diff` may consume the engine's exact removed
-  keys when the source provides `SnapshotDiffSource`. An empty source must not
-  delete the target, matching `BaseSqlDestination`'s existing safety state
-  (`drt/destinations/sql_base.py:145-158`).
+- `sync.mode: replace` uses `replace_strategy: truncate` only. DuckDB stages
+  source rows in a temporary table tied to the writer connection, and
+  `finalize_sync` performs one explicit transaction that deletes and reinserts
+  into the existing target relation. The target's constraints, types, defaults,
+  indexes, and dependent views therefore survive. The engine calls finalization
+  only after complete extraction; reset/connection close discards abandoned
+  staging. `replace_strategy: swap` is refused because this implementation never
+  renames the target.
+- `sync.mode: mirror` remains unsupported. It is refused rather than treated as
+  a keyed merge, because DuckDB has no implemented safe delete-finalization
+  contract for this destination slice.
 - `sync.write_policy: fill_empty` is not declared initially. Add it only after
   DuckDB type-aware tests prove NULL/empty-string behavior for scalar and JSON
   columns; otherwise reject it rather than silently overwriting values.
@@ -419,7 +422,7 @@ smoke” means a checked-in real-I/O smoke, not a mock or a unit test.
 | PostgreSQL | Source + destination | Keyed upsert; `replace|mirror` (`postgres.py:146-160`, `:528-530`) | Source snapshot diff; destination plan available and managed DDL preview | Yes, including ledger/audit (`state/factory.py:141-164`) | Yes, keyed upsert | Source + destination hook candidate in ADR 0022 | SQL comment; no native tag in source (`sources/postgres.py:203-204`) | `tests/integration/local_sql/*`; warehouse state and ledger smokes |
 | MySQL | Source + destination | Keyed upsert; `replace|mirror` (`mysql.py:106-117`, `:590`) | No source snapshot diff; destination plan available | No warehouse state backend in factory | Yes, keyed upsert | Source + destination hook candidate in ADR 0022 | SQL comment; source tags unused (`sources/mysql.py:118-118`) | Local SQL smoke suite, including managed/match policy |
 | ClickHouse | Source + destination | `replace|mirror` (`clickhouse.py:92-92`) | No source snapshot diff; destination plan available; mirror diff supported | No warehouse state backend in factory | No destination backfill declaration | Source + destination hook candidate in ADR 0022 | SQL comment via `tag_query`; source tags unused (`sources/clickhouse.py:104-115`) | `tests/integration/local_sql/test_clickhouse_runtime_guards_smoke.py` |
-| DuckDB (local destination managed-table slice) | Source + local-file destination (`duckdb.py`; registry source and destination tables) | Destination `insert|merge`; no replace/mirror yet | No source snapshot diff; destination plan available through read-only keyed target rows and managed DDL preview (`destinations/query.py`, `engine/plan_coverage.py`) | No | Source extraction can participate in backfill query shape; destination backfill not declared | Source hook candidate in ADR 0022; no destination hook | SQL comment only; source and destination have no native tag | `tests/unit/test_duckdb_destination_config.py`, `tests/integration/test_duckdb_destination.py` |
+| DuckDB (local destination managed-table slice) | Source + local-file destination (`duckdb.py`; registry source and destination tables) | Destination `insert|merge`; `replace` with staged `truncate`; mirror unsupported | No source snapshot diff; destination plan available through read-only keyed target rows, physical replace-delete preview, and managed DDL preview (`destinations/query.py`, `engine/plan_coverage.py`) | No | Source extraction can participate in backfill query shape; destination backfill not declared | Source hook candidate in ADR 0022; no destination hook | SQL comment only; source and destination have no native tag | `tests/unit/test_duckdb_destination_config.py`, `tests/integration/test_duckdb_destination.py` |
 | SQLite | Source only (`sqlite.py:23-75`; registry source table) | None | No source snapshot diff; no destination plan | No | Source query shape support | Source hook candidate in ADR 0022; no destination | SQL comment only | Unit/source tests; no warehouse smoke |
 | Redshift | Source only (`redshift.py:30-144`; registry source table) | None | No source snapshot diff implementation | No | Source query shape support | Source hook candidate in ADR 0022; no destination | SQL comment only; source tags unused | No checked-in Redshift live smoke |
 | SQL Server | Source only (`sqlserver.py:26-124`; registry source table) | None | No source snapshot diff implementation | No | Source query shape support | Source hook candidate in ADR 0022; no destination | SQL comment only; source tags unused | No checked-in SQL Server live smoke |
@@ -428,8 +431,8 @@ smoke” means a checked-in real-I/O smoke, not a mock or a unit test.
 
 **Implementation status (2026-12-23):** This table is a historical baseline.
 SQL Server is now also registered as a destination with `insert`, keyed
-`merge`, managed tables, and truncate replacement. The DuckDB row above is the
-pre-shipping description; its managed local destination slice is now shipped.
+`merge`, managed tables, and truncate replacement. DuckDB now also has staged
+truncate replacement; the row above records its current local-file limits.
 
 The proposed DuckDB destination targets the BigQuery/Snowflake/Databricks
 destination tier where local semantics make it sensible: insert/merge,
