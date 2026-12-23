@@ -346,6 +346,7 @@ def test_servers_refuse_claude_code_even_with_owner_opt_in(
         provider="claude_code", enabled=True, acknowledge_experimental=True, binary="/bin/false"
     )
     sync_path.write_text(yaml.safe_dump(sync))
+    monkeypatch.setattr("drt.config.credentials._config_dir", lambda override=None: project_dir)
     monkeypatch.setattr(sync_module, "get_ai_client", lambda _config: _ExplodingAiClient())
 
     if entrypoint == "mcp":
