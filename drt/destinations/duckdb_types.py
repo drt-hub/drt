@@ -66,6 +66,57 @@ _NESTED_LEAF_IDS = frozenset(
     type_id for type_id, support in _DUCKDB_TYPE_SUPPORT.items() if support.nested_leaf
 )
 
+# Managed-table declarations use drt's portable contract vocabulary. Source
+# metadata may additionally provide SQL/DuckDB spellings; keeping both here
+# makes CREATE and ALTER use one mapping and one value-fidelity contract.
+_MANAGED_DUCKDB_TYPE_MAP = {
+    "string": "VARCHAR",
+    "text": "VARCHAR",
+    "varchar": "VARCHAR",
+    "char": "VARCHAR",
+    "bpchar": "VARCHAR",
+    "number": "DOUBLE",
+    "double": "DOUBLE",
+    "double precision": "DOUBLE",
+    "float": "DOUBLE",
+    "real": "DOUBLE",
+    "integer": "BIGINT",
+    "int": "BIGINT",
+    "int2": "BIGINT",
+    "int4": "BIGINT",
+    "int8": "BIGINT",
+    "tinyint": "BIGINT",
+    "smallint": "BIGINT",
+    "bigint": "BIGINT",
+    "hugeint": "HUGEINT",
+    "boolean": "BOOLEAN",
+    "bool": "BOOLEAN",
+    "timestamp": "TIMESTAMPTZ",
+    "timestamptz": "TIMESTAMPTZ",
+    "timestamp with time zone": "TIMESTAMPTZ",
+    "timestamp without time zone": "TIMESTAMP",
+    "date": "DATE",
+    "time": "TIME",
+    "json": "JSON",
+    "blob": "BLOB",
+    "binary": "BLOB",
+    "uuid": "UUID",
+}
+
+
+def managed_duckdb_type(source_type: str) -> str | None:
+    """Map a portable or source-metadata type to a managed DuckDB type."""
+    normalized = " ".join(source_type.strip().casefold().split())
+    mapped = _MANAGED_DUCKDB_TYPE_MAP.get(normalized)
+    if mapped is not None:
+        return mapped
+    if normalized.startswith(("decimal(", "numeric(")):
+        return normalized.upper().replace("NUMERIC", "DECIMAL", 1)
+    # Nested types stay unmapped: their text cannot be checked against values, so
+    # the caller infers a type from the values instead.
+    return None
+
+
 # The client refuses wider Python ints for every supported target type.
 _BINDER_INT_MIN = -(2**127)
 _BINDER_INT_MAX = 2**128 - 1
@@ -81,6 +132,107 @@ _INTEGER_BOUNDS = {
     "ubigint": (0, 2**64 - 1),
     "uhugeint": (0, 2**128 - 1),
 }
+
+
+def _integer_digits(value: Decimal) -> int:
+    if value.is_zero():
+        return 1
+    return max(value.adjusted() + 1, 0)
+
+
+def _decimal_shape(values: list[Decimal], column: str) -> tuple[int, int]:
+    """Return the exact DECIMAL shape needed for all values in a batch."""
+    if any(not value.is_finite() for value in values):
+        raise ValueError(
+            f"DuckDB managed column {column!r} contains a non-finite DECIMAL value; "
+            "cast it to a supported finite type before loading."
+        )
+    scale = max(max(-int(value.as_tuple().exponent), 0) for value in values)
+    precision = max(_integer_digits(value) + scale for value in values)
+    if precision > 38:
+        raise ValueError(
+            f"DuckDB managed column {column!r} needs DECIMAL({precision}, {scale}), "
+            "but DuckDB DECIMAL precision is limited to 38; cast it explicitly to a "
+            "supported type rather than allowing rounding."
+        )
+    return max(precision, 1), scale
+
+
+def infer_managed_duckdb_type(values: list[Any], column: str) -> str:
+    """Infer an exact DuckDB type from every value in one destination batch.
+
+    This is deliberately conservative.  Managed DDL is a durable schema choice,
+    so mixed scalar families and values outside the driver's exact integer/
+    decimal limits fail instead of being coerced to a wider or lossy type.
+    """
+    present = [value for value in values if value is not None]
+    if not present:
+        raise ValueError(
+            f"DuckDB managed column {column!r} is NULL in every row of the first batch; "
+            "declare a non-NULL value or cast the model output so drt can infer its type."
+        )
+
+    def supported(data_type: str) -> str:
+        type_id = _scalar_type_id(data_type)
+        support = _DUCKDB_TYPE_SUPPORT.get(type_id or "")
+        if support is None or not support.write:
+            raise ValueError(
+                f"DuckDB managed column {column!r} inferred unsupported type {data_type}; "
+                "cast the model output to a supported type."
+            )
+        return data_type
+
+    kinds = {"bool" if isinstance(value, bool) else type(value).__name__ for value in present}
+    if kinds == {"bool"}:
+        return supported("BOOLEAN")
+    if kinds <= {"int"}:
+        minimum = min(present)
+        maximum = max(present)
+        if minimum < -(2**127) or maximum > 2**127 - 1:
+            if any(abs(value).bit_length() > 128 for value in present):
+                raise ValueError(
+                    f"DuckDB managed column {column!r} contains an integer outside the "
+                    "Python adapter's exact 128-bit binding range; cast it explicitly."
+                )
+            return supported("BIGNUM")
+        if minimum >= -(2**63) and maximum <= 2**63 - 1:
+            return supported("BIGINT")
+        return supported("HUGEINT")
+    if kinds <= {"float"}:
+        return supported("DOUBLE")
+    if kinds <= {"int", "Decimal"}:
+        decimals = [Decimal(value) for value in present]
+        precision, scale = _decimal_shape(decimals, column)
+        return supported(f"DECIMAL({precision}, {scale})")
+    if kinds == {"str"}:
+        return supported("VARCHAR")
+    if kinds == {"bytes"}:
+        return supported("BLOB")
+    if kinds == {"UUID"}:
+        return supported("UUID")
+    if kinds == {"date"}:
+        return supported("DATE")
+    if kinds == {"datetime"}:
+        aware = {value.utcoffset() is not None for value in present}
+        if len(aware) != 1:
+            raise ValueError(
+                f"DuckDB managed column {column!r} mixes timezone-aware and naive datetimes; "
+                "cast the model output to one timestamp kind."
+            )
+        return supported("TIMESTAMPTZ" if True in aware else "TIMESTAMP")
+    if kinds == {"time"}:
+        if any(value.utcoffset() is not None for value in present):
+            raise ValueError(
+                f"DuckDB managed column {column!r} contains timezone-aware TIME values; "
+                "DuckDB managed inference supports timezone-naive TIME only."
+            )
+        return supported("TIME")
+    if kinds <= {"dict", "list"}:
+        return supported("JSON")
+    raise ValueError(
+        f"DuckDB managed column {column!r} has mixed or unsupported Python value types "
+        f"{sorted(kinds)!r}; cast the model output to one exact DuckDB-supported type."
+    )
 
 
 def is_nested_container_type(column_type: Any) -> bool:

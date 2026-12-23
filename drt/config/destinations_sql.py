@@ -27,7 +27,7 @@ _DUCKDB_MEMORY_DATABASES = {"", ":memory:"}
 
 
 class DuckDBDestinationConfig(DescribableConfig):
-    """Local-file DuckDB destination configuration (ADR 0026, PRs 1-3)."""
+    """Local-file DuckDB destination configuration (ADR 0026)."""
 
     _detail_is_public = True
 
@@ -36,6 +36,8 @@ class DuckDBDestinationConfig(DescribableConfig):
     table: str
     mode: Literal["insert", "merge"] = "insert"
     upsert_key: list[str] | None = None
+    manage_table: StrictBool = False
+    on_schema_change: Literal["fail", "ignore", "append_new_columns"] = "fail"
 
     @model_validator(mode="after")
     def _check_local_database(self) -> DuckDBDestinationConfig:
@@ -53,6 +55,11 @@ class DuckDBDestinationConfig(DescribableConfig):
             raise ValueError(
                 "DuckDB destination supports local file paths only; MotherDuck support "
                 "lands after live verification (ADR 0026 PR 7)."
+            )
+        if len(self.table.split(".")) > 2:
+            raise ValueError(
+                "DuckDB destination.table must be a table or schema.table; "
+                "catalog.schema.table is not supported."
             )
         if self.mode == "merge" and not self.upsert_key:
             raise ValueError("DuckDB destination mode 'merge' requires a non-empty upsert_key.")

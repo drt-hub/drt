@@ -1649,7 +1649,7 @@
       "type": "object"
     },
     "DuckDBDestinationConfig": {
-      "description": "Local-file DuckDB destination configuration (ADR 0026, PRs 1-3).",
+      "description": "Local-file DuckDB destination configuration (ADR 0026).",
       "properties": {
         "type": {
           "const": "duckdb",
@@ -1687,6 +1687,21 @@
           ],
           "default": null,
           "title": "Upsert Key"
+        },
+        "manage_table": {
+          "default": false,
+          "title": "Manage Table",
+          "type": "boolean"
+        },
+        "on_schema_change": {
+          "default": "fail",
+          "enum": [
+            "fail",
+            "ignore",
+            "append_new_columns"
+          ],
+          "title": "On Schema Change",
+          "type": "string"
         }
       },
       "required": [
