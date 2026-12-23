@@ -493,6 +493,9 @@ class AnthropicAdapter(AiClient):
     @staticmethod
     def _batch_headers(key: str) -> dict[str, str]:
         return {
+            # Uncompressed bodies keep the byte limits exact: one small gzip chunk can
+            # inflate about 1000 times before a decoded-size check sees it.
+            "accept-encoding": "identity",
             "x-api-key": key,
             "anthropic-version": _ANTHROPIC_API_VERSION,
             "content-type": "application/json",

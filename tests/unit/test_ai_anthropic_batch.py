@@ -136,6 +136,7 @@ def test_batch_create_poll_stream_and_cancel_use_pinned_http_contract() -> None:
     assert create.url.path == "/v1/messages/batches"
     assert create.headers["anthropic-version"] == "2026-10-21"
     assert create.headers["x-api-key"] == "batch-secret-key"
+    assert create.headers["accept-encoding"] == "identity"
     assert "batch-secret-key" not in str(create.url)
     payload = json.loads(create.content)
     assert [item["custom_id"] for item in payload["requests"]] == ["row_a", "row_b"]
@@ -626,6 +627,7 @@ def test_batch_results_total_byte_limit_yields_nothing_and_leaves_no_file(
     monkeypatch.setattr(tempfile, "tempdir", str(tmp_path))
 
     def handler(request: httpx.Request) -> httpx.Response:
+        assert request.headers["accept-encoding"] == "identity"
         return httpx.Response(200, content=b"x" * 11, request=request)
 
     adapter = AnthropicAdapter(
