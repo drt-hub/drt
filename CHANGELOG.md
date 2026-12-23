@@ -95,8 +95,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   header, provider-body, or raw exception content. Tracing is isolated from
   sync outcomes and remains a no-op when OTel is unavailable; batch lifecycle
   and content tracing remain deferred.
-- **A sync stopped by `SIGTERM` or Ctrl+C no longer skips unread rows for good** ([#1482](https://github.com/drt-hub/drt/pull/1482)): when an incremental sync was stopped between batches, the watermark advanced to the highest cursor already sent. drt does not add an `ORDER BY`, so unread rows with a lower cursor were never sent by later runs. The watermark now stays where it was before the run, the same rule as `on_error: fail`. The next run sends the already delivered rows again: this matters for destinations that append or send messages. Affects v1.4.2 and earlier.
-- **Interrupted staged syncs are replayed instead of partly uploaded** ([#1482](https://github.com/drt-hub/drt/pull/1482)): when a graceful shutdown stops a sync to a staged destination (`staged_upload`, `salesforce_bulk`) between batches, drt no longer uploads the rows buffered so far. The watermark stays where it was before the run, and the next run sends those rows. Up to v1.4.2, the buffered part was uploaded and the watermark advanced to it.
+- **Interrupted staged syncs are replayed instead of partly uploaded** ([#1482](https://github.com/drt-hub/drt/pull/1482)): when a graceful shutdown stops a sync to a staged destination (`staged_upload`, `salesforce_bulk`) between batches, drt no longer uploads the rows buffered so far. The watermark stays where it was before the run, and the next run sends those rows. Up to v1.4.3, the buffered part was uploaded; v1.4.2 and earlier also advanced the watermark to it.
 - **Display-only diff field selection** ([#471](https://github.com/drt-hub/drt/issues/471)): `drt run --dry-run --diff --diff-fields id,score,updated_at` and the MCP `drt_run_sync(diff_fields=...)` preview only the listed columns (with key columns always included) in text and JSON. Comparison still uses all columns, unknown names fail with a content-free available-column error, and the selection is never persisted.
 - **Proposed [ADR 0031](docs/adr/0031-delta-iceberg-athena-writers.md) for Delta Lake / Iceberg destinations and Athena** ([#1403](https://github.com/drt-hub/drt/issues/1403)): documents direct `deltalake` and PyIceberg writer feasibility, local filesystem and SQLite-catalog evidence tiers, commit ambiguity and ADR 0023 retry safety, mode and plan/diff boundaries, and an optional Iceberg-only Athena path with explicit per-query cost and AWS-account requirements. No runtime connector or configuration is added by this ADR.
 - **Static AI context blocks** (ADR 0028, fourth amendment PR 3): `sync.ai.context`
@@ -172,19 +171,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **`drt run` error panels no longer drop bracketed text**: install hints such as `pip install 'drt-core[ai]'` were shown as `pip install 'drt-core'`, because exception text was rendered as Rich markup.
 - **A rejected Anthropic API key now says so**: the token-count preflight reports HTTP 401/403 and points at the configured key, instead of only "token counting failed".
-- **Post-load hook query attribution** ([#1445](https://github.com/drt-hub/drt/issues/1445)): `post_load` hook statements now receive the base query-tag payload plus the engine's per-sync `sync_run_id`, which a `query_tagging.extra` key of the same name cannot override (extract and write queries do not carry `sync_run_id`). Tag keys and values are both sanitised before being rendered into SQL comments (up to v1.4.2, keys were not, and a value such as `*;/` could still close the comment), and PostgreSQL's final-statement guard validates the tagged text so attribution cannot weaken its multi-statement protection.
-- **`drt retry` could empty a `mode: replace` table**: replaying the Dead Letter Queue of a
-  `sync.mode: replace` sync truncated the table again, so only the replayed rows remained. With
-  `replace_strategy: swap` it reported success and dropped the queued rows without delivering
-  them. `drt retry` and the MCP `drt_retry` tool now refuse these syncs, as
-  [ADR 0030](docs/adr/0030-finalize-only-after-success.md) specifies. Released versions up to
-  1.4.2 are affected: rerun the sync instead of retrying it. `--clear` still works.
-
+- **Post-load hook query attribution** ([#1445](https://github.com/drt-hub/drt/issues/1445)): `post_load` hook statements now receive the base query-tag payload plus the engine's per-sync `sync_run_id`, which a `query_tagging.extra` key of the same name cannot override (extract and write queries do not carry `sync_run_id`). Tag keys and values are both sanitised before being rendered into SQL comments (up to v1.4.3, keys were not, and a value such as `*;/` could still close the comment), and PostgreSQL's final-statement guard validates the tagged text so attribution cannot weaken its multi-statement protection.
 - **Databricks metadata probes retry transient service errors** ([#1479](https://github.com/drt-hub/drt/issues/1479)): read-only `SHOW SCHEMAS`, `SHOW TABLES`, `SHOW TBLPROPERTIES`, `DESCRIBE HISTORY`, and `information_schema` probes now use a small bounded retry with deadlock-message classification. Databricks 401/403 responses remain non-retryable, and DDL/DML statements are never replayed.
 
 - **MCP manifest paths stay inside the project** ([#1386](https://github.com/drt-hub/drt/issues/1386)): `drt_validate` and `drt_get_manifest` now reject absolute paths, parent-directory escapes, and file or directory symlinks that resolve outside the MCP server's canonical `project_dir`. The same boundary is applied to the manifest option on the other MCP plan/run paths; rejected inputs return structured, content-free errors. CLI `--manifest-path` behavior is unchanged.
 
 - **MCP test and manifest responses no longer expose runtime record values or exception text** ([#1430](https://github.com/drt-hub/drt/issues/1430)): `drt_run_test` drops test values and categorises execution errors, while `drt_get_manifest` omits embedded state errors by default and continues to honour the explicit `full_labels` opt-in for trusted contexts.
+
+## [1.4.3] - 2026-12-23
+
+Patch release cut from v1.4.2 with two data-loss fixes; nothing else on `main` since v1.4.2 is included. Both change behaviour in the cases described below.
+
+### Fixed
+
+- **`drt retry` no longer destroys data on `sync.mode: replace`** ([#1486](https://github.com/drt-hub/drt/pull/1486)): the Dead Letter Queue holds only the failed rows. Replaying it emptied the table first and deleted every row the run had delivered or, with `replace_strategy: swap`, removed the queued rows without ever delivering them. The command exited 0 in both cases. `drt retry` and MCP `drt_retry` now refuse these syncs, including with `--dry-run`. Run `drt run --select <sync>` to reload every row, then discard the queue with `drt retry <sync> --clear`.
+- **A sync stopped by `SIGTERM` or Ctrl+C no longer skips unread rows for good** ([#1482](https://github.com/drt-hub/drt/pull/1482)): when an incremental sync was stopped between batches, the watermark advanced to the highest cursor already sent. drt does not add an `ORDER BY`, so unread rows with a lower cursor were never sent by later runs. The watermark now stays where it was before the run, the same rule as `on_error: fail`. The next run sends the already delivered rows again: this matters for destinations that append or send messages.
 
 ## [1.4.2] - 2026-12-16
 
