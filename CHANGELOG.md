@@ -72,6 +72,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Whole-table AI narrative example and guide recipe**: documents the supported
+  SQL/dbt aggregate → one `sync.ai` explanation pattern, with `report_week`
+  identity, keyed merge reruns, `skip_unchanged`, and the current dry-run and
+  run-level-narrative limits. Adds a runnable DuckDB example; no engine behavior
+  changes.
 - **Shared invocation preparation for hooks and realtime AI** ([#1431](https://github.com/drt-hub/drt/issues/1431), ADR 0022 PR 4 first slice): `drt run`, MCP `drt_run_sync`, and `drt serve` now use the same per-sync preparation and ordering for configured SQL hooks and realtime AI. MCP and serve require server-owner `--allow-hooks` and/or `--allow-ai-execution` settings, which default to off and are not client-controlled tool arguments. Airflow, Prefect, and dagster-drt remain fail-closed; dry-run never executes hooks, and an AI dry-run with `--allow-ai-execution` may call the provider's token-count endpoint but never generates model output. Project `on_run_start`/`on_run_end` remain unexecuted.
 - **DuckDB type-fidelity validation is shared by writes and plan/diff**: a single
   declared-type compatibility check now rejects integer overflow and Python
