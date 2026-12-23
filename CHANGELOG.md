@@ -123,11 +123,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   implementation uses a conservative 2000-parameter budget and batch rollback with
   row-by-row replay for `on_error: skip`,
   read-only query support, and no guessed TLS/ODBC/Azure-auth surface. `sync.mode: replace`
-  (a multi-batch replace cannot be made atomic yet), managed DDL (`manage_table` /
-  `on_schema_change`), mirror, replace swap/staging strategies, destination hooks, and
-  windowed backfill are not supported yet and fail closed. A real SQL Server container
+  supports `replace_strategy: truncate` only (one `TRUNCATE TABLE`, then one transaction
+  per loaded batch), and not together with managed tables. `replace_strategy: swap`, mirror, destination hooks, and windowed backfill remain
+  unsupported and fail closed. A real SQL Server container
   smoke suite now verifies the write and metadata behavior against SQL Server 2022
-  ([#1426](https://github.com/drt-hub/drt/issues/1426)).
+  ([#1426](https://github.com/drt-hub/drt/issues/1426), [#1461](https://github.com/drt-hub/drt/issues/1461)).
 ### Added
 
 - **Per-row AI text next to categorical fields** (ADR 0028 fourth amendment,

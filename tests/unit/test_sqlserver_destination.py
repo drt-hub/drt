@@ -62,7 +62,7 @@ def _connection() -> tuple[MagicMock, MagicMock]:
     conn = MagicMock()
     cur = conn.cursor.return_value
     cur.rowcount = 1
-    cur.fetchone.return_value = (1,)
+    cur.fetchone.return_value = (1, 0, 0, 0, 1)
     # The same lightweight rows serve the writable-column and unique-key
     # metadata queries used by the normal write path.
     cur.fetchall.return_value = [("id", "id", 0, 0, 0)]
@@ -1144,16 +1144,189 @@ def test_fail_rolls_back_and_marks_the_batch(mock_connect: MagicMock) -> None:
 def test_capabilities_are_explicit() -> None:
     destination = SQLServerDestination()
     assert isinstance(destination, ModeCapable)
-    assert destination.supported_modes() == frozenset()
+    assert destination.supported_modes() == frozenset({"replace"})
     assert isinstance(destination, QueryableDestination)
     assert SQLServerDestination._rows_per_statement(3) == 666
+
+
+class _TransactionalTable:
+    """Just enough of a table to show what a rollback brings back."""
+
+    def __init__(self, bad_ids: set[int], *, on_insert: Exception) -> None:
+        self.committed: list[int] = [99]
+        self.working: list[int] = [99]
+        self.bad_ids = bad_ids
+        self.on_insert = on_insert
+
+    def execute(self, statement: str, params: Any = None) -> None:
+        if statement.startswith("TRUNCATE TABLE"):
+            self.working = []
+        elif statement.startswith("INSERT INTO [dbo].[users]"):
+            if params[0] in self.bad_ids:
+                raise self.on_insert
+            self.working.append(params[0])
+
+    def commit(self) -> None:
+        self.committed = list(self.working)
+
+    def rollback(self) -> None:
+        self.working = list(self.committed)
+
+
+def _transactional(mock_connect: MagicMock, table: _TransactionalTable) -> None:
+    conn, cur = _connection()
+    cur.execute.side_effect = table.execute
+    conn.commit.side_effect = table.commit
+    conn.rollback.side_effect = table.rollback
+    mock_connect.return_value = conn
+
+
+@pytest.mark.parametrize("bad_ids", [{0}, {1}, {2}, {0, 1, 2}])
+@patch.object(SQLServerDestination, "_connect")
+def test_replace_skip_never_keeps_old_rows(mock_connect: MagicMock, bad_ids: set[int]) -> None:
+    table = _TransactionalTable(bad_ids, on_insert=DataError(245, "conversion failed"))
+    _transactional(mock_connect, table)
+
+    result = SQLServerDestination().load(
+        [{"id": index} for index in range(3)],
+        _config(),
+        SyncOptions(mode="replace", on_error="skip"),
+    )
+
+    assert table.committed == [index for index in range(3) if index not in bad_ids]
+    assert (result.success, result.failed) == (3 - len(bad_ids), len(bad_ids))
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_replace_skip_without_errors_replaces_every_row(mock_connect: MagicMock) -> None:
+    table = _TransactionalTable(set(), on_insert=DataError(245, "unused"))
+    _transactional(mock_connect, table)
+    result = SQLServerDestination().load(
+        [{"id": 1}, {"id": 2}], _config(), SyncOptions(mode="replace", on_error="skip")
+    )
+    assert table.committed == [1, 2]
+    assert result.success == 2
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_replace_failure_that_is_not_about_a_row_keeps_the_old_rows(
+    mock_connect: MagicMock,
+) -> None:
+    table = _TransactionalTable({2}, on_insert=OperationalError(1205, "deadlock victim"))
+    _transactional(mock_connect, table)
+    rows = [{"id": 1}, {"id": 2}]
+
+    with pytest.raises(SQLServerBatchError):
+        SQLServerDestination().load(rows, _config(), SyncOptions(mode="replace", on_error="skip"))
+    assert table.committed == [99]
+
+    result = SQLServerDestination().load(
+        rows, _config(), SyncOptions(mode="replace", on_error="fail")
+    )
+    assert (result.success, result.failed) == (0, 2)
+    assert table.committed == [99]
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_replace_truncates_again_after_a_failed_first_batch(mock_connect: MagicMock) -> None:
+    table = _TransactionalTable({1}, on_insert=DataError(245, "conversion failed"))
+    _transactional(mock_connect, table)
+    destination = SQLServerDestination()
+    options = SyncOptions(mode="replace", on_error="fail")
+    assert destination.load([{"id": 1}], _config(), options).failed == 1
+    assert table.committed == [99]
+    assert destination.load([{"id": 2}], _config(), options).success == 1
+    assert table.committed == [2]
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_replace_truncate_runs_once_across_batches(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    mock_connect.return_value = conn
+    destination = SQLServerDestination()
+    config = _config()
+    options = SyncOptions(mode="replace")
+
+    first = destination.load([{"id": 1}], config, options)
+    second = destination.load([{"id": 2}], config, options)
+
+    assert (first.success, second.success) == (1, 1)
+    statements = [str(call.args[0]) for call in cur.execute.call_args_list]
+    assert sum(statement.startswith("TRUNCATE TABLE") for statement in statements) == 1
+    assert sum(statement.startswith("INSERT INTO [dbo].[users]") for statement in statements) == 2
+    assert conn.commit.call_count == 2
+
+
+@pytest.mark.parametrize(
+    ("row", "reason"),
+    [
+        ((1, 1, 0, 0, 1), "referenced by a foreign key"),
+        ((1, 0, 1, 0, 1), "has a security policy"),
+        ((1, 0, 0, 1, 1), "system-versioned/temporal"),
+        ((1, 0, 0, 0, 0), "missing ALTER permission"),
+    ],
+)
+def test_replace_truncate_preflight_names_protection_and_does_not_delete(
+    row: tuple[int, ...], reason: str
+) -> None:
+    destination = SQLServerDestination()
+    conn, cur = _connection()
+    cur.fetchone.return_value = row
+
+    with pytest.raises(ValueError, match=reason):
+        destination._load_replace(
+            conn,
+            cur,
+            [{"id": 1}],
+            ["id"],
+            "ignored",
+            SyncOptions(mode="replace"),
+            _config(),
+        )
+
+    statements = [str(call.args[0]) for call in cur.execute.call_args_list]
+    assert any("HAS_PERMS_BY_NAME" in statement for statement in statements)
+    assert not any(statement.startswith("TRUNCATE TABLE") for statement in statements)
+    assert not any(statement.startswith("INSERT INTO") for statement in statements)
+    conn.commit.assert_not_called()
+
+
+def test_replace_truncate_preflight_rejects_missing_target() -> None:
+    destination = SQLServerDestination()
+    conn, cur = _connection()
+    cur.fetchone.return_value = None
+
+    with pytest.raises(ValueError, match="target table.*does not exist"):
+        destination._validate_replace_truncate(cur, _config())
+
+    assert len(cur.execute.call_args_list) == 1
+
+
+def test_replace_truncate_preflight_fails_closed_when_metadata_cannot_be_read() -> None:
+    destination = SQLServerDestination()
+    conn, cur = _connection()
+    del conn
+    cur.execute.side_effect = PermissionError("catalog permission denied")
+
+    with pytest.raises(ValueError, match="cannot verify.*TRUNCATE TABLE"):
+        destination._validate_replace_truncate(cur, _config())
+
+
+def test_replace_truncate_preflight_rejects_unknown_permission_result() -> None:
+    destination = SQLServerDestination()
+    conn, cur = _connection()
+    del conn
+    cur.fetchone.return_value = (1, 0, 0, 0, None)
+
+    with pytest.raises(ValueError, match="could not verify ALTER permission"):
+        destination._validate_replace_truncate(cur, _config())
 
 
 @pytest.mark.parametrize(
     ("mode", "replace_strategy", "message"),
     [
         ("mirror", "truncate", "mirror mode is not supported"),
-        ("replace", "truncate", "replace is not supported yet; use destination.mode"),
+        ("replace", "swap", "swap is not supported yet"),
     ],
 )
 @patch.object(SQLServerDestination, "_connect")
@@ -1173,11 +1346,7 @@ def test_unsupported_modes_fail_before_connect(
     ("mode", "replace_strategy", "message"),
     [
         ("mirror", "truncate", "sync.mode: mirror is not supported yet"),
-        (
-            "replace",
-            "truncate",
-            "sync.mode: replace is not supported yet; use destination.mode: merge or insert",
-        ),
+        ("replace", "swap", "replace_strategy: swap is not supported yet"),
     ],
 )
 def test_unsupported_modes_are_rejected_by_sync_config(
@@ -1189,6 +1358,21 @@ def test_unsupported_modes_are_rejected_by_sync_config(
             model="select 1",
             destination=_config(),
             sync=SyncOptions(mode=mode, replace_strategy=replace_strategy),  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize(
+    "managed", [{"manage_table": True}, {"on_schema_change": "append_new_columns"}]
+)
+def test_replace_rejects_managed_tables(managed: dict[str, Any]) -> None:
+    """Managed DDL would commit before the replace safety check can refuse."""
+    destination = {**_config().model_dump(by_alias=True, exclude_unset=True), **managed}
+    with pytest.raises(ValidationError, match="not supported with sync.mode: replace yet"):
+        SyncConfig(
+            name="sqlserver_sync",
+            model="select 1",
+            destination=destination,
+            sync=SyncOptions(mode="replace"),
         )
 
 
@@ -1765,25 +1949,10 @@ def test_skip_empty_merge_batch_commits_without_statements() -> None:
     conn.commit.assert_called_once()
 
 
-def test_unsupported_replace_and_swap_paths() -> None:
+def test_replace_helpers_are_implemented() -> None:
     destination = SQLServerDestination()
     conn, cur = _connection()
-    with pytest.raises(ValueError, match="replace is not supported yet"):
-        destination._load_replace(
-            conn, cur, [{"id": 1}], ["id"], "ignored", SyncOptions(), _config()
-        )
-    cur.execute.assert_not_called()
     assert destination._supports_runtime_delete_guards() is True
-    for method, args in (
-        (destination._load_replace_swap, ()),
-        (destination._shadow_name, ("dbo.users",)),
-        (destination._build_swap_delete_count, ("target", "shadow", ["id"])),
-        (destination._complete_swap, ()),
-        (destination._lock_swap_tables, ()),
-        (destination._build_drop_table, ("shadow",)),
-    ):
-        with pytest.raises(ValueError, match="swap"):
-            method(*args)
 
 
 @patch.object(SQLServerDestination, "_connect")
