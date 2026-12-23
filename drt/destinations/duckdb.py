@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import json
 import math
-import re
 import threading
 import uuid
 from decimal import Decimal
@@ -123,8 +122,6 @@ class DuckDBDestination:
         self._managed_dry_run_created = False
         self._replace_stage_table: str | None = None
         self._replace_presence_column: str | None = None
-        self._replace_row_column: str | None = None
-        self._replace_next_row = 0
         self._replace_aborted = False
 
     @staticmethod
@@ -976,6 +973,55 @@ class DuckDBDestination:
         )
         return f"{query} ON CONFLICT ({key_sql}) DO UPDATE SET {updates_sql}"
 
+    def _require_replaceable_constraints(
+        self,
+        cur: Any,
+        resolved: tuple[str, str],
+        config: DuckDBDestinationConfig,
+        sync_options: SyncOptions,
+    ) -> None:
+        """Refuse targets where DuckDB cannot reuse a key inside one transaction.
+
+        Replacement deletes every row and inserts the new ones atomically, and most
+        keys come back. DuckDB before 1.3 rejects that for PRIMARY KEY and UNIQUE
+        constraints, and current releases still reject it for tables with a separate
+        unique index (measured on 0.10 to 1.5). The transaction would roll back, but
+        only after the whole source had been read, so say so up front.
+        """
+        self._execute(
+            cur,
+            """SELECT index_name FROM duckdb_indexes()
+            WHERE database_name = current_database()
+              AND lower(schema_name) = lower(?) AND lower(table_name) = lower(?)
+              AND is_unique ORDER BY index_name LIMIT 1""",
+            sync_options,
+            list(resolved),
+        )
+        unique_index = cur.fetchone()
+        if unique_index is not None:
+            raise ValueError(
+                f"DuckDB replacement is not possible for {config.table!r}: unique index "
+                f"{unique_index[0]!r} makes DuckDB reject rows that keep their key. Declare a "
+                "PRIMARY KEY or UNIQUE constraint on the table instead of the index."
+            )
+        version = tuple(int(part) for part in self._driver().__version__.split(".")[:2])
+        if version >= (1, 3):
+            return
+        self._execute(
+            cur,
+            """SELECT COUNT(*) FROM duckdb_constraints()
+            WHERE database_name = current_database()
+              AND lower(schema_name) = lower(?) AND lower(table_name) = lower(?)
+              AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')""",
+            sync_options,
+            list(resolved),
+        )
+        if int(cur.fetchone()[0]):
+            raise ValueError(
+                f"DuckDB replacement of {config.table!r}, which has a PRIMARY KEY or UNIQUE "
+                "constraint, needs duckdb 1.3 or later; upgrade the duckdb package."
+            )
+
     def _ensure_replace_stage(
         self, cur: Any, config: DuckDBDestinationConfig, sync_options: SyncOptions
     ) -> None:
@@ -994,9 +1040,9 @@ class DuckDBDestination:
                 f"DuckDB replacement target table {config.table!r} does not exist; create it "
                 "first or set destination.manage_table: true."
             )
+        self._require_replaceable_constraints(cur, resolved, config, sync_options)
         stage = f"__drt_replace_stage_{uuid.uuid4().hex}"
         presence = f"__drt_replace_present_{uuid.uuid4().hex}"
-        row_number = f"__drt_replace_row_{uuid.uuid4().hex}"
         target = self._quoted_relation(*resolved)
         self._execute(
             cur,
@@ -1008,12 +1054,6 @@ class DuckDBDestination:
                 cur,
                 f"ALTER TABLE {double_quote_ident_part(stage)} ADD COLUMN "
                 f"{double_quote_ident_part(presence)} VARCHAR",
-                sync_options,
-            )
-            self._execute(
-                cur,
-                f"ALTER TABLE {double_quote_ident_part(stage)} ADD COLUMN "
-                f"{double_quote_ident_part(row_number)} BIGINT",
                 sync_options,
             )
         except BaseException:
@@ -1028,183 +1068,17 @@ class DuckDBDestination:
             raise
         self._replace_stage_table = stage
         self._replace_presence_column = presence
-        self._replace_row_column = row_number
 
     def _replace_stage_insert_sql(self, columns: list[str]) -> str:
         assert self._replace_stage_table is not None
         assert self._replace_presence_column is not None
-        assert self._replace_row_column is not None
-        all_columns = [*columns, self._replace_presence_column, self._replace_row_column]
+        all_columns = [*columns, self._replace_presence_column]
         placeholders = ", ".join("?" for _ in all_columns)
         return (
             f"INSERT INTO {double_quote_ident_part(self._replace_stage_table)} ("
             + ", ".join(double_quote_ident_part(column) for column in all_columns)
             + f") VALUES ({placeholders})"
         )
-
-    def _finalize_replace_group(
-        self,
-        cur: Any,
-        config: DuckDBDestinationConfig,
-        sync_options: SyncOptions,
-        columns: list[str],
-        presence: str,
-        result: SyncResult,
-        valid_row_numbers: set[int] | None = None,
-    ) -> None:
-        assert self._replace_stage_table is not None
-        assert self._replace_row_column is not None
-        target = double_quote_ident(config.table)
-        stage = double_quote_ident_part(self._replace_stage_table)
-        column_sql = ", ".join(double_quote_ident_part(column) for column in columns)
-        row_filter = ""
-        row_params: list[Any] = [presence]
-        if valid_row_numbers is not None:
-            if not valid_row_numbers:
-                return
-            placeholders = ", ".join("?" for _ in valid_row_numbers)
-            row_filter = (
-                f" AND {double_quote_ident_part(self._replace_row_column)} IN ({placeholders})"
-            )
-            row_params.extend(sorted(valid_row_numbers))
-        if sync_options.on_error != "skip" or valid_row_numbers is not None:
-            self._execute(
-                cur,
-                f"INSERT INTO {target} ({column_sql}) SELECT {column_sql} FROM {stage} "
-                f"WHERE {double_quote_ident_part(self._replace_presence_column or '')} = ?"
-                + row_filter,
-                sync_options,
-                row_params,
-            )
-            return
-
-        raise DuckDBDestinationError(
-            "DuckDB replacement on_error: skip requires validated staged rows."
-        )
-
-    def _validate_replace_skip_rows(
-        self,
-        cur: Any,
-        config: DuckDBDestinationConfig,
-        sync_options: SyncOptions,
-        presences: list[str],
-    ) -> tuple[dict[str, set[int]], list[RowError]]:
-        """Validate replacement rows against a temporary copy of target DDL.
-
-        DuckDB has no savepoints. Validate each staged row against a temporary
-        table that carries the target table's constraints before deleting the
-        live target, then cut over only the rows that passed. This keeps
-        ``on_error: skip`` row-local without ever exposing a partial target.
-        """
-        assert self._replace_stage_table is not None
-        assert self._replace_presence_column is not None
-        assert self._replace_row_column is not None
-        resolved = self._resolve_catalog_table(cur, config, sync_options)
-        if resolved is None:
-            raise ValueError(f"DuckDB replacement target table {config.table!r} disappeared.")
-        self._execute(
-            cur,
-            """SELECT sql FROM duckdb_tables()
-            WHERE database_name = current_database()
-              AND lower(schema_name) = lower(?) AND lower(table_name) = lower(?)""",
-            sync_options,
-            [resolved[0], resolved[1]],
-        )
-        ddl_row = cur.fetchone()
-        ddl = str(ddl_row[0]) if ddl_row and ddl_row[0] is not None else ""
-        clone = f"__drt_replace_validate_{uuid.uuid4().hex}"
-        clone_sql = re.sub(
-            r"^CREATE\s+TABLE\s+.*?\(",
-            f"CREATE TEMP TABLE {double_quote_ident_part(clone)} (",
-            ddl,
-            count=1,
-            flags=re.IGNORECASE | re.DOTALL,
-        )
-        if clone_sql == ddl:
-            raise DuckDBDestinationError(
-                "DuckDB replacement could not reproduce the target table constraints for "
-                "on_error: skip; refusing to modify the target."
-            )
-        self._execute(cur, clone_sql, sync_options)
-        self._execute(
-            cur,
-            """SELECT sql FROM duckdb_indexes()
-            WHERE database_name = current_database()
-              AND lower(schema_name) = lower(?) AND lower(table_name) = lower(?)
-              AND is_unique""",
-            sync_options,
-            [resolved[0], resolved[1]],
-        )
-        for (index_sql,) in cur.fetchall():
-            unique_index = f"__drt_replace_validate_index_{uuid.uuid4().hex}"
-            clone_index_sql = re.sub(
-                r"^(CREATE\s+UNIQUE\s+INDEX\s+).*?(\s+ON\s+)",
-                rf"\1{double_quote_ident_part(unique_index)}\2",
-                str(index_sql),
-                count=1,
-                flags=re.IGNORECASE,
-            )
-            clone_index_sql = re.sub(
-                r"(\s+ON\s+).*?(\s*\()",
-                rf"\1{double_quote_ident_part(clone)}\2",
-                clone_index_sql,
-                count=1,
-                flags=re.IGNORECASE,
-            )
-            self._execute(cur, clone_index_sql, sync_options)
-        target_columns = [
-            column for column, _type in self._catalog_column_info(cur, *resolved, sync_options)
-        ]
-        valid: dict[str, set[int]] = {presence: set() for presence in presences}
-        errors: list[RowError] = []
-        stage = double_quote_ident_part(self._replace_stage_table)
-        for presence in presences:
-            parsed = json.loads(presence)
-            if not isinstance(parsed, list) or not all(isinstance(item, str) for item in parsed):
-                raise DuckDBDestinationError("DuckDB replacement staging metadata is invalid.")
-            columns = [
-                self._resolve_catalog_column(item, target_columns, context="replacement row")
-                for item in parsed
-            ]
-            if not columns or len(set(columns)) != len(columns):
-                raise DuckDBDestinationError("DuckDB replacement staging columns are ambiguous.")
-            column_sql = ", ".join(double_quote_ident_part(column) for column in columns)
-            self._execute(
-                cur,
-                f"SELECT {double_quote_ident_part(self._replace_row_column)} "
-                f"FROM {stage} WHERE {double_quote_ident_part(self._replace_presence_column)} = ? "
-                f"ORDER BY {double_quote_ident_part(self._replace_row_column)}",
-                sync_options,
-                [presence],
-            )
-            for (row_number,) in cur.fetchall():
-                try:
-                    self._execute(cur, "BEGIN", sync_options)
-                    self._execute(
-                        cur,
-                        f"INSERT INTO {double_quote_ident_part(clone)} "
-                        f"({column_sql}) SELECT {column_sql} FROM {stage} "
-                        f"WHERE {double_quote_ident_part(self._replace_row_column)} = ?",
-                        sync_options,
-                        [row_number],
-                    )
-                    self._execute(cur, "COMMIT", sync_options)
-                    valid[presence].add(int(row_number))
-                except Exception as exc:
-                    try:
-                        self._execute(cur, "ROLLBACK", sync_options)
-                    except Exception as rollback_exc:
-                        self._raise_delivery_unknown(config, sync_options, rollback_exc)
-                    errors.append(
-                        RowError(
-                            batch_index=int(row_number),
-                            record_preview=json.dumps({"staged_row": int(row_number)}),
-                            http_status=None,
-                            error_message=str(exc),
-                        )
-                    )
-        self._execute(cur, f"DROP TABLE {double_quote_ident_part(clone)}", sync_options)
-        return valid, errors
 
     def _record_error(
         self, result: SyncResult, index: int, record: dict[str, Any], exc: Exception
@@ -1544,11 +1418,9 @@ class DuckDBDestination:
                         [
                             *[self._bind_value(column, record[column]) for column in columns],
                             json.dumps(columns, ensure_ascii=False),
-                            self._replace_next_row + offset,
                         ]
-                        for offset, record in enumerate(run_records)
+                        for record in run_records
                     ]
-                    self._replace_next_row += len(run_records)
                 else:
                     query = self._write_sql(config.table, columns, config.mode)
                     values = [
@@ -1559,7 +1431,7 @@ class DuckDBDestination:
                 run_start = run_end
             self._write_batch(cur, runs, records, record_indexes, sync_options, result, config)
             if sync_options.mode == "replace" and sync_options.on_error == "fail":
-                self._replace_aborted = result.failed > 0
+                self._replace_aborted = self._replace_aborted or result.failed > 0
             return result
         except BaseException:
             if sync_options.mode == "replace":
@@ -1603,13 +1475,10 @@ class DuckDBDestination:
                 sync_options,
             )
             presences = [str(row[0]) for row in cur.fetchall()]
-            valid_rows: dict[str, set[int]] | None = None
-            if sync_options.on_error == "skip":
-                valid_rows, skip_errors = self._validate_replace_skip_rows(
-                    cur, config, sync_options, presences
-                )
-                result.failed = len(skip_errors)
-                result.row_errors.extend(skip_errors)
+            if not presences:
+                # Every row was rejected under on_error: skip. Like an empty source,
+                # that is no reason to empty the table.
+                return None
 
             self._execute(cur, "BEGIN", sync_options)
             if delete_guards_enabled(sync_options):
@@ -1649,14 +1518,15 @@ class DuckDBDestination:
                     )
                 if not columns:
                     raise DuckDBDestinationError("DuckDB replacement contains an empty row.")
-                self._finalize_replace_group(
+                column_sql = ", ".join(double_quote_ident_part(column) for column in columns)
+                self._execute(
                     cur,
-                    config,
+                    f"INSERT INTO {double_quote_ident(config.table)} ({column_sql}) "
+                    f"SELECT {column_sql} "
+                    f"FROM {double_quote_ident_part(self._replace_stage_table)} "
+                    f"WHERE {double_quote_ident_part(self._replace_presence_column)} = ?",
                     sync_options,
-                    columns,
-                    presence,
-                    result,
-                    valid_rows.get(presence) if valid_rows is not None else None,
+                    [presence],
                 )
             try:
                 self._execute(cur, "COMMIT", sync_options)
@@ -1666,17 +1536,17 @@ class DuckDBDestination:
                 except Exception:
                     pass
                 self._raise_delivery_unknown(config, sync_options, commit_exc)
-        except DuckDBDestinationError:
+        except BaseException as exc:
             try:
                 self._execute(cur, "ROLLBACK", sync_options)
             except Exception:
                 pass
-            raise
-        except BaseException:
-            try:
-                self._execute(cur, "ROLLBACK", sync_options)
-            except Exception:
-                pass
+            if isinstance(exc, self._driver().ConstraintException):
+                raise DuckDBDestinationError(
+                    f"DuckDB replacement of {config.table!r} was rolled back and the old rows "
+                    "are unchanged: the new rows break a constraint of the table. on_error: "
+                    f"skip cannot skip single rows at this point. {exc}"
+                ) from exc
             raise
         return result
 
@@ -1704,8 +1574,6 @@ class DuckDBDestination:
         stage = self._replace_stage_table
         self._replace_stage_table = None
         self._replace_presence_column = None
-        self._replace_row_column = None
-        self._replace_next_row = 0
         self._replace_aborted = False
         path_lock = self._path_lock
         self._path_lock = None

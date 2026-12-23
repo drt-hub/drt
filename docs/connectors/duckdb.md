@@ -53,22 +53,22 @@ destination:
   upsert_key: [id]            # required for merge; PRIMARY KEY or UNIQUE
 ```
 
-For a full replacement, set `sync.mode: replace` and
-`sync.replace_strategy: truncate`. DuckDB stages every batch in a temporary
-writer-session table, then performs one short target `DELETE` + `INSERT`
-transaction in `finalize_sync`; it never drops, renames, or truncates the target
-while batches are loading. The old rows remain visible until every source batch
-has succeeded. A source failure, `on_error: fail`, cooperative shutdown, crash,
-guard, or contract failure leaves the old table unchanged. `drt retry` refuses
-replace because a DLQ subset is not a full snapshot.
+For a full replacement, set `sync.mode: replace` with
+`sync.replace_strategy: truncate` (the default). drt first writes every batch to a
+temporary table. Only after the whole source has been read does one transaction
+delete the old rows and insert the new ones, so an error, an interruption or a crash
+leaves the old rows in place. The table itself is never dropped or renamed, and keeps
+its constraints, defaults, indexes and views.
 
-An actually empty source is a no-op, matching PostgreSQL and MySQL: it does not
-empty the target. With `on_error: skip`, valid rows replace the old table and
-failed rows are reported through the normal row-error/DLQ path. A replacement
-with no valid rows therefore leaves an empty target (unless the source itself
-was empty). Constraints, types, defaults, indexes, and views remain attached to
-the existing target object. Staging is temporary to the writer session, so a
-crash cannot leave a persistent staging table; concurrent writers are refused.
+- An empty source, or a run in which every row was rejected, leaves the old rows.
+- With `on_error: skip`, rows that drt rejects before the final step are reported and
+  the remaining rows replace the table. Rows that break a table constraint, such as a
+  duplicate key, are only found in the final step: the run then fails and the old rows
+  stay, also with `on_error: skip`.
+- A table with a `PRIMARY KEY` or `UNIQUE` constraint needs the `duckdb` package 1.3 or
+  later. A table with a separate `CREATE UNIQUE INDEX` is refused, because DuckDB
+  rejects rows that keep their key in that case; use a constraint instead.
+- `drt retry` refuses `replace`, because the failed rows are not a full snapshot.
 
 Relative destination paths resolve against the project directory. Empty and
 `:memory:` databases are rejected because each load opens a fresh connection.

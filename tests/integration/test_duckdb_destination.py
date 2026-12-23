@@ -25,6 +25,7 @@ duckdb = pytest.importorskip("duckdb")
 from drt.cli.output import diff_to_dict  # noqa: E402
 from drt.config.credentials import BigQueryProfile  # noqa: E402
 from drt.config.models import DuckDBDestinationConfig, SyncConfig, SyncOptions  # noqa: E402
+from drt.destinations.base import SyncResult  # noqa: E402
 from drt.destinations.duckdb import (  # noqa: E402
     DuckDBDestination,
     DuckDBDestinationError,
@@ -1849,6 +1850,75 @@ def test_replace_guard_trip_after_loading_keeps_old_rows(tmp_path: Path) -> None
         destination.reset_write_state(config, options)
 
     assert _rows(path, "SELECT * FROM users ORDER BY id") == [(99,), (100,)]
+
+
+def _replace(path: Path, rows: list[dict[str, Any]], on_error: str = "fail") -> SyncResult | None:
+    config = _config(path)
+    options = _options(on_error, mode="replace")
+    destination = DuckDBDestination()
+    try:
+        destination.load(rows, config, options)
+        return destination.finalize_sync(config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+
+@pytest.mark.parametrize("key", ["PRIMARY KEY", "UNIQUE"])
+def test_replace_keeps_working_when_every_key_comes_back(tmp_path: Path, key: str) -> None:
+    """The normal case: DuckDB must delete and insert the same keys in one transaction."""
+    path = tmp_path / "replace-same-keys.duckdb"
+    _seed(
+        path,
+        f"CREATE TABLE users (id INTEGER {key}, name VARCHAR); "
+        "INSERT INTO users SELECT i, 'old' FROM range(500) r(i)",
+    )
+    _replace(path, [{"id": index, "name": "new"} for index in range(500)])
+    assert _rows(path, "SELECT COUNT(*), COUNT(DISTINCT id), MIN(name) FROM users") == [
+        (500, 500, "new")
+    ]
+
+
+def test_replace_refuses_a_unique_index_before_reading_the_source(tmp_path: Path) -> None:
+    path = tmp_path / "replace-unique-index.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER, name VARCHAR); "
+        "CREATE UNIQUE INDEX users_id ON users(id); INSERT INTO users VALUES (1, 'old')",
+    )
+    with pytest.raises(ValueError, match="unique index 'users_id'"):
+        _replace(path, [{"id": 1, "name": "new"}])
+    assert _rows(path, "SELECT * FROM users") == [(1, "old")]
+
+
+@pytest.mark.parametrize(("key", "refused"), [(" PRIMARY KEY", True), ("", False)])
+def test_replace_on_an_old_duckdb_needs_a_table_without_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, refused: bool
+) -> None:
+    path = tmp_path / "replace-old-driver.duckdb"
+    _seed(path, f"CREATE TABLE users (id INTEGER{key}); INSERT INTO users VALUES (9)")
+    monkeypatch.setattr(duckdb, "__version__", "1.2.2")
+    if refused:
+        with pytest.raises(ValueError, match="duckdb 1.3 or later"):
+            _replace(path, [{"id": 1}])
+    else:
+        _replace(path, [{"id": 1}])
+    assert _rows(path, "SELECT id FROM users") == [(9 if refused else 1,)]
+
+
+@pytest.mark.parametrize("on_error", ["fail", "skip"])
+def test_replace_with_duplicate_keys_keeps_the_old_rows(tmp_path: Path, on_error: str) -> None:
+    path = tmp_path / "replace-duplicates.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY); INSERT INTO users VALUES (9)")
+    with pytest.raises(DuckDBDestinationError, match="old rows are unchanged"):
+        _replace(path, [{"id": 1}, {"id": 1}], on_error)
+    assert _rows(path, "SELECT * FROM users") == [(9,)]
+
+
+def test_replace_never_empties_the_table_when_every_row_was_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "replace-all-rejected.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER, amount INTEGER); INSERT INTO users VALUES (9, 9)")
+    assert _replace(path, [{"id": 1, "amount": 1.5}], "skip") is None
+    assert _rows(path, "SELECT * FROM users") == [(9, 9)]
 
 
 def test_fail_fast_marks_later_rows_unattempted(tmp_path: Path) -> None:

@@ -70,14 +70,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Destinations
 
-- **DuckDB staged replace** (issue #1460, v1.5.3 plan): local DuckDB now accepts
-  `sync.mode: replace` with `replace_strategy: truncate`. Every batch is written
-  to a session-local staging table; only after complete extraction does one
-  short target `DELETE` + `INSERT` transaction run, preserving the target table
-  object and its constraints, defaults, indexes, and views. Empty sources remain
-  a no-op; `on_error: skip` replaces with valid rows and reports failed rows.
-  `mirror`, `replace_strategy: swap`, backfill, hooks, non-default match policy,
-  and MotherDuck remain refused. `drt retry` continues to refuse replace.
+- **DuckDB `sync.mode: replace`** ([#1460](https://github.com/drt-hub/drt/issues/1460)):
+  the old rows stay until the whole source has been read, then one transaction swaps in
+  the new ones, so a failed or interrupted run changes nothing. The table keeps its
+  constraints, indexes and views. Tables with a `PRIMARY KEY` or `UNIQUE` constraint need
+  duckdb 1.3 or later; tables with a separate unique index are refused.
 
 ### AI step
 

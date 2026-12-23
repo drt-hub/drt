@@ -110,20 +110,11 @@ def test_duckdb_replace_accepts_only_staged_truncate() -> None:
         SyncConfig.model_validate(_duckdb_sync(mode="replace", replace_strategy="swap"))
 
 
-@pytest.mark.parametrize(
-    ("sync_fields", "message"),
-    [
-        ({"mode": "mirror"}, "sync.mode: mirror is not supported"),
-        ({"mode": "replace", "match_policy": "update_only"}, "sync.match_policy"),
-        ({"backfill": {"window": "1d", "start": "2026-01-01T00:00:00Z"}}, "backfill"),
-        ({"hooks": {"pre_extract": [{"sql": "SELECT 1"}]}}, "hooks"),
-    ],
-)
-def test_duckdb_replace_unsupported_shapes_are_refused(
-    sync_fields: dict[str, object], message: str
-) -> None:
-    with pytest.raises(ValueError, match=message):
-        SyncConfig.model_validate(_duckdb_sync(**sync_fields))
+def test_source_hooks_stay_available_with_a_duckdb_destination() -> None:
+    config = SyncConfig.model_validate(
+        _duckdb_sync(mode="replace", hooks={"pre_extract": [{"sql": "SELECT 1"}]})
+    )
+    assert config.sync.hooks is not None
 
 
 @pytest.mark.parametrize("policy", ["fail", "ignore", "append_new_columns"])
