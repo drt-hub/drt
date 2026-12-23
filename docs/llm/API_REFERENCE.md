@@ -957,16 +957,19 @@ alerts:
 destination:
   type: duckdb
   database: ./data/warehouse.duckdb  # local file path; in-memory is unsupported
-  table: main.users                  # pre-created table in this slice
+  table: main.users                  # local table or schema.table; no catalog support
   mode: merge                        # insert (default) | merge
   upsert_key: [id]                   # required for merge; PRIMARY KEY or UNIQUE
+  manage_table: true                 # optional managed CREATE/ALTER
+  on_schema_change: append_new_columns # fail | ignore | append_new_columns
 ```
 
 Relative paths resolve against the project directory. Empty and `:memory:`
 databases are rejected because each load opens a fresh connection. `md:`,
 `motherduck:` and `scheme://` URIs are rejected; MotherDuck support lands only
-after the live verification planned in ADR 0026 PR 7. Managed tables, replace/mirror,
-destination plan/diff, backfill and hooks are later slices.
+after the live verification planned in ADR 0026 PR 7. `replace`, `mirror`, `fill_empty`,
+`match_policy`, and backfill remain unsupported. Managed CREATE/ALTER is previewed by plan and
+dry-run, and is applied only for `fail`, `ignore`, or `append_new_columns`.
 
 ### `type: rest_api`
 

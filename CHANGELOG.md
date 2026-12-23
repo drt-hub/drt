@@ -73,6 +73,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 
+- **DuckDB managed destination tables** ([#1460](https://github.com/drt-hub/drt/issues/1460), [ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination)): local DuckDB now supports `manage_table: true` with `on_schema_change: fail | ignore | append_new_columns`. Real-file CREATE/ALTER DDL is quoted, schema-qualified, case-insensitive, previewed by `drt plan` and dry-run without creating a database file, and guarded by apply's DDL drift check. First-batch inference uses every row and the DuckDB type-fidelity contract, refusing all-NULL, mixed, overflowing, or lossy values. Created merge tables receive a primary key; existing merge tables must have an exactly matching unique constraint. DDL is one transaction, separate from the load transaction: DDL failures roll back, while a later load failure can leave the committed schema in place but never reports a successful run. `replace`, `mirror`, `fill_empty`, `match_policy`, and MotherDuck remain out of scope.
 - **Whole-table AI narrative example and guide recipe**: documents the supported
   SQL/dbt aggregate → one `sync.ai` explanation pattern, with `report_week`
   identity, keyed merge reruns, `skip_unchanged`, and the current dry-run and
@@ -87,6 +88,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `NULL` remains accepted for every declared type, including unsupported
   `INTERVAL` and nested DECIMAL types, because it cannot be altered. The
   contract and real-DuckDB matrix are documented in
+   [`docs/connectors/duckdb.md`](docs/connectors/duckdb.md).
   [`docs/connectors/duckdb.md`](docs/connectors/duckdb.md).
 - **Realtime AI metadata-only OTel spans** (ADR 0028, fourth amendment PR 4):
   each uncached provider generation call emits one safe child span under

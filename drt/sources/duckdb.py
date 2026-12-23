@@ -28,6 +28,9 @@ from drt.sources.hooks import execute_hook_statements
 class DuckDBSource:
     """Extract records from a DuckDB database."""
 
+    def __init__(self) -> None:
+        self._source_column_types: dict[str, str] = {}
+
     def extract(
         self,
         query: str,
@@ -50,6 +53,16 @@ class DuckDBSource:
                 conn.execute("SET TimeZone='UTC'")
             result = conn.execute(query)
             columns = [desc[0] for desc in result.description]
+            self._source_column_types = {}
+            for desc in result.description:
+                if len(desc) <= 1 or desc[1] is None:
+                    continue
+                data_type = str(desc[1])
+                if data_type.upper() == "TIMESTAMP":
+                    # Keep source metadata distinct from the portable
+                    # declaration "timestamp", which maps to TIMESTAMPTZ.
+                    data_type = "TIMESTAMP WITHOUT TIME ZONE"
+                self._source_column_types[str(desc[0])] = data_type
             # Streaming (#765): fetch in batches rather than materialising the
             # whole result set. "It's a local file" is not the same as "it's
             # free" — the cost being removed is holding every row as a Python
@@ -66,6 +79,10 @@ class DuckDBSource:
                     yield dict(zip(columns, row))
         finally:
             conn.close()
+
+    def source_column_types(self) -> dict[str, str]:
+        """Return the current query's DuckDB types for managed-table DDL."""
+        return dict(self._source_column_types)
 
     def test_connection(self, config: ProfileConfigLike) -> bool:
         assert isinstance(config, DuckDBProfile)
