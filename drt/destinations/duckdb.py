@@ -1032,40 +1032,37 @@ class DuckDBDestination:
         staging relation that a later run could mistake for its own, and the
         reserved-looking name can never address a user's persistent table.
         """
-        if self._replace_stage_table is not None:
-            return
         resolved = self._resolve_catalog_table(cur, config, sync_options)
         if resolved is None:
             raise ValueError(
                 f"DuckDB replacement target table {config.table!r} does not exist; create it "
                 "first or set destination.manage_table: true."
             )
+        if self._replace_stage_table is not None:
+            # append_new_columns may have added a column since the previous batch.
+            stage_sql = double_quote_ident_part(self._replace_stage_table)
+            self._execute(cur, f"SELECT * FROM {stage_sql} LIMIT 0", sync_options)
+            staged = {str(column[0]).lower() for column in cur.description}
+            for column, column_type in self._catalog_column_info(cur, *resolved, sync_options):
+                if column.lower() not in staged:
+                    self._execute(
+                        cur,
+                        f"ALTER TABLE {stage_sql} ADD COLUMN "
+                        f"{double_quote_ident_part(column)} {column_type}",
+                        sync_options,
+                    )
+            return
         self._require_replaceable_constraints(cur, resolved, config, sync_options)
         stage = f"__drt_replace_stage_{uuid.uuid4().hex}"
         presence = f"__drt_replace_present_{uuid.uuid4().hex}"
         target = self._quoted_relation(*resolved)
         self._execute(
             cur,
-            f"CREATE TEMP TABLE {double_quote_ident_part(stage)} AS SELECT * FROM {target} LIMIT 0",
+            f"CREATE TEMP TABLE {double_quote_ident_part(stage)} AS "
+            f"SELECT *, NULL::VARCHAR AS {double_quote_ident_part(presence)} "
+            f"FROM {target} LIMIT 0",
             sync_options,
         )
-        try:
-            self._execute(
-                cur,
-                f"ALTER TABLE {double_quote_ident_part(stage)} ADD COLUMN "
-                f"{double_quote_ident_part(presence)} VARCHAR",
-                sync_options,
-            )
-        except BaseException:
-            try:
-                self._execute(
-                    cur,
-                    f"DROP TABLE IF EXISTS {double_quote_ident_part(stage)}",
-                    sync_options,
-                )
-            except Exception:
-                pass
-            raise
         self._replace_stage_table = stage
         self._replace_presence_column = presence
 

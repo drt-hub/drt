@@ -1921,6 +1921,87 @@ def test_replace_never_empties_the_table_when_every_row_was_rejected(tmp_path: P
     assert _rows(path, "SELECT * FROM users") == [(9, 9)]
 
 
+@pytest.mark.parametrize("on_error", ["fail", "skip"])
+def test_managed_replace_keeps_rows_whose_column_appears_in_a_later_batch(
+    tmp_path: Path, on_error: str
+) -> None:
+    path = tmp_path / "replace-new-column.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY); INSERT INTO users VALUES (9)")
+
+    class Source:
+        def extract(self, query: str, profile: Any, **kwargs: Any):
+            yield from ({"id": 1}, {"id": 2, "score": 5}, {"id": 3, "score": 6, "note": "x"})
+
+        def test_connection(self, profile: Any) -> bool:
+            return True
+
+    sync = SyncConfig.model_validate(
+        {
+            "name": "replace_new_column",
+            "model": "ref('users')",
+            "destination": {
+                "type": "duckdb",
+                "database": str(path),
+                "table": "users",
+                "manage_table": True,
+                "on_schema_change": "append_new_columns",
+            },
+            "sync": {"mode": "replace", "batch_size": 1, "on_error": on_error},
+        }
+    )
+    result = run_sync(
+        sync,
+        Source(),
+        DuckDBDestination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+    )
+    assert (result.success, result.failed) == (3, 0)
+    assert _rows(path, "SELECT id, score, note FROM users ORDER BY id") == [
+        (1, None, None),
+        (2, 5, None),
+        (3, 6, "x"),
+    ]
+
+
+def test_replace_needs_an_existing_table_and_non_empty_rows(tmp_path: Path) -> None:
+    path = tmp_path / "replace-missing.duckdb"
+    _seed(path, "SELECT 1")
+    with pytest.raises(ValueError, match="does not exist"):
+        _replace(path, [{"id": 1}])
+
+    _seed(path, "CREATE TABLE users (id INTEGER); INSERT INTO users VALUES (9)")
+    with pytest.raises(ValueError, match="no fields to write"):
+        _replace(path, [{}])
+    assert _rows(path, "SELECT * FROM users") == [(9,)]
+
+
+def test_an_unclear_commit_is_reported_as_delivery_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "replace-commit.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER); INSERT INTO users VALUES (9)")
+    config = _config(path)
+    options = _options(mode="replace")
+    destination = DuckDBDestination()
+    original = destination._execute
+
+    def fail_commit(cur: Any, sql: str, *args: Any) -> Any:
+        if sql == "COMMIT":
+            raise OSError("disk full")
+        return original(cur, sql, *args)
+
+    try:
+        destination.load([{"id": 1}], config, options)
+        monkeypatch.setattr(destination, "_execute", fail_commit)
+        with pytest.raises(DuckDBDestinationError):
+            destination.finalize_sync(config, options)
+    finally:
+        monkeypatch.undo()
+        destination.reset_write_state(config, options)
+    assert _rows(path, "SELECT * FROM users") == [(9,)]
+
+
 def test_fail_fast_marks_later_rows_unattempted(tmp_path: Path) -> None:
     path = tmp_path / "unattempted.duckdb"
     _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
