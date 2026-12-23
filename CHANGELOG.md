@@ -114,6 +114,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **`state.idempotency` no longer deletes rows with `mode: replace` or `mode: mirror`**:
+  the ledger skipped rows that an earlier run had delivered, and these modes then deleted
+  them from the target as "no longer in the source", while the run reported success. The
+  ledger is now ignored for both modes. Affects 1.0.0 to 1.4.3 with PostgreSQL state and
+  `replace_strategy: truncate` or any mirror strategy that deletes. Running the sync once
+  after upgrading restores the rows.
 - **`drt run` shows executed DDL without raw markup** ([#1492](https://github.com/drt-hub/drt/pull/1492)): the line for managed tables printed `[dim]DDL executed:[/dim]` literally.
 - **`drt run` error panels keep bracketed text** ([#1483](https://github.com/drt-hub/drt/pull/1483)): install hints such as `pip install 'drt-core[ai]'` were shown without the `[ai]` part.
 - **Databricks metadata probes retry transient read failures** ([#1481](https://github.com/drt-hub/drt/pull/1481)): read-only schema and metadata checks now use the source's transient-error retry policy without retrying permanent or authentication failures.
