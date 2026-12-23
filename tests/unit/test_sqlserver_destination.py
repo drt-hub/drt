@@ -280,6 +280,9 @@ def test_sqlserver_managed_type_compatibility_allows_safe_standard_conversions()
     assert compatible("number", "money")
     assert compatible("number", "smallmoney")
     assert compatible("date", "datetime2")
+    assert compatible("time", "time")
+    assert not compatible("timestamp", "time")
+    assert not compatible("date", "time")
     assert not compatible("string", "int")
 
 

@@ -1358,9 +1358,11 @@ class SQLServerDestination(BaseSqlDestination):
             "datetime2",
             "smalldatetime",
             "datetimeoffset",
-            "time",
         }:
             destination_family = "timestamp"
+        elif destination_base == "time":
+            # A timestamp written here would silently lose its date.
+            return source_family == "time"
         elif destination_base == "uniqueidentifier":
             return source_family == "text"
         else:
