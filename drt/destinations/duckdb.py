@@ -17,6 +17,12 @@ from typing import Any, NoReturn
 
 from drt.config.models import DestinationConfig, DuckDBDestinationConfig, SyncOptions
 from drt.destinations.base import SyncResult
+from drt.destinations.duckdb_types import (
+    decimal_parts,
+    decimal_quantize,
+    json_bind,
+    value_fits,
+)
 from drt.destinations.row_errors import RowError, record_preview
 from drt.destinations.sql_utils import double_quote_ident, double_quote_ident_part, tag_query
 
@@ -62,19 +68,8 @@ def _looks_locked(exc: Exception) -> bool:
 
 
 def _json_bind(value: Any) -> Any:
-    """Bind Python JSON-shaped values as the text DuckDB stores.
-
-    Strings are already serialized JSON text in the writer contract; ``None``
-    remains SQL NULL.  Numeric, boolean, and Decimal scalars need explicit
-    serialization so diff comparisons use the same representation as the
-    writer. Decimal is rendered as a JSON number without going through float,
-    preserving its value and making the representation deterministic.
-    """
-    if isinstance(value, Decimal):
-        return format(value, "f")
-    if isinstance(value, (dict, list, bool, int, float)):
-        return json.dumps(value, ensure_ascii=False, default=str)
-    return value
+    """Compatibility wrapper for the exact JSON serializer."""
+    return json_bind(value)
 
 
 def _table_parts(table: str) -> tuple[str, str]:
@@ -114,7 +109,7 @@ class DuckDBDestination:
         self._database: str | None = None
         self._path_lock: threading.Lock | None = None
         self._table_columns: list[str] | None = None
-        self._table_types: dict[str, str] | None = None
+        self._table_types: dict[str, Any] | None = None
         self._upsert_key: list[str] | None = None
 
     @staticmethod
@@ -235,10 +230,19 @@ class DuckDBDestination:
         )
         info = cur.fetchall()
         if info:
-            self._table_types = {str(name): str(column_type).upper() for name, column_type in info}
+            catalog_types = {str(name): str(column_type).upper() for name, column_type in info}
+            self._execute(
+                cur,
+                f"SELECT * FROM {double_quote_ident(config.table)} LIMIT 0",
+                sync_options,
+            )
+            description = cur.description or []
+            self._table_types = {
+                str(item[0]): item[1] for item in description if len(item) > 1
+            } or catalog_types
 
     def _bind_value(self, column: str, value: Any) -> Any:
-        """Serialize a value only when its target column is DuckDB JSON."""
+        """Validate scalar fidelity and serialize only DuckDB JSON."""
         column_type = None
         if self._table_types is not None:
             column_type = self._table_types.get(column)
@@ -250,7 +254,22 @@ class DuckDBDestination:
                 ]
                 if len(matches) == 1:
                     column_type = matches[0]
-        return _json_bind(value) if column_type == "JSON" else value
+        if column_type is not None:
+            type_text = str(column_type).upper()
+            reason = value_fits(column_type, value)
+            if reason is not None:
+                raise ValueError(
+                    f"DuckDB destination column {column!r} has type {type_text}; {reason}; "
+                    "cast the value in the model SQL"
+                )
+        else:
+            type_text = ""
+        if type_text.split("(", 1)[0].strip() == "JSON":
+            return _json_bind(value)
+        is_decimal = column_type is not None and decimal_parts(column_type) is not None
+        if type(value) is not Decimal or not is_decimal:
+            return value
+        return decimal_quantize(value, column_type)
 
     def _validate_merge_target(
         self,
@@ -309,6 +328,14 @@ class DuckDBDestination:
 
         self._execute(
             cur,
+            f"SELECT * FROM {double_quote_ident(config.table)} LIMIT 0",
+            sync_options,
+        )
+        description = cur.description or []
+        relation_types = {str(item[0]): item[1] for item in description if len(item) > 1}
+
+        self._execute(
+            cur,
             "SELECT constraint_type, constraint_column_names "
             "FROM duckdb_constraints() WHERE schema_name = ? AND table_name = ?",
             sync_options,
@@ -319,7 +346,7 @@ class DuckDBDestination:
             config.upsert_key, key_columns, config.table, constraints
         )
         self._table_columns = columns
-        self._table_types = types
+        self._table_types = relation_types or types
         self._upsert_key = key_columns
 
     @staticmethod
@@ -434,6 +461,59 @@ class DuckDBDestination:
                 http_status=None,
                 error_message=str(exc),
             )
+        )
+
+    def _preflight_value_errors(self, records: list[dict[str, Any]]) -> dict[int, ValueError]:
+        """Reject values DuckDB would silently round or stringify."""
+        errors: dict[int, ValueError] = {}
+        for index, record in enumerate(records):
+            for column, value in record.items():
+                try:
+                    self._bind_value(column, value)
+                except (ArithmeticError, TypeError, ValueError) as error:
+                    errors[index] = ValueError(str(error))
+                    break
+        return errors
+
+    def _remove_invalid_rows(
+        self,
+        result: SyncResult,
+        records: list[dict[str, Any]],
+        record_indexes: list[int],
+        invalid_rows: dict[int, ValueError],
+        on_error: str,
+    ) -> tuple[list[dict[str, Any]], list[int]] | None:
+        if not invalid_rows:
+            return records, record_indexes
+        if on_error == "fail":
+            first_index = min(invalid_rows)
+            for position in range(first_index):
+                self._record_error(
+                    result,
+                    record_indexes[position],
+                    records[position],
+                    RuntimeError("batch aborted: transaction rolled back after an earlier failure"),
+                )
+            self._record_error(
+                result,
+                record_indexes[first_index],
+                records[first_index],
+                invalid_rows[first_index],
+            )
+            result.unattempted.extend(record_indexes[first_index + 1 :])
+            result.skipped += len(records) - first_index - 1
+            return None
+
+        for index, row_error in invalid_rows.items():
+            self._record_error(result, record_indexes[index], records[index], row_error)
+        invalid_indexes = set(invalid_rows)
+        return (
+            [record for index, record in enumerate(records) if index not in invalid_indexes],
+            [
+                index
+                for position, index in enumerate(record_indexes)
+                if position not in invalid_indexes
+            ],
         )
 
     def _diagnose_failure(
@@ -603,6 +683,9 @@ class DuckDBDestination:
                             )
                             break
 
+                for index, row_error in self._preflight_value_errors(canonical_records).items():
+                    invalid_rows.setdefault(index, row_error)
+
                 seen_keys: set[tuple[Any, ...]] = set()
                 for index, record in enumerate(canonical_records):
                     if index in invalid_rows:
@@ -614,39 +697,29 @@ class DuckDBDestination:
                         seen_keys.add(key)
 
                 records = canonical_records
-                if invalid_rows:
-                    if sync_options.on_error == "fail":
-                        first_index = min(invalid_rows)
-                        for index in range(first_index):
-                            self._record_error(
-                                result,
-                                index,
-                                records[index],
-                                RuntimeError(
-                                    "batch aborted: transaction rolled back "
-                                    "after an earlier failure"
-                                ),
-                            )
-                        self._record_error(
-                            result, first_index, records[first_index], invalid_rows[first_index]
-                        )
-                        result.unattempted.extend(range(first_index + 1, len(records)))
-                        result.skipped += len(records) - first_index - 1
-                        return result
-
-                    for index, row_error in invalid_rows.items():
-                        self._record_error(result, index, records[index], row_error)
-                    invalid_indexes = set(invalid_rows)
-                    record_indexes = [
-                        index for index in record_indexes if index not in invalid_indexes
-                    ]
-                    records = [
-                        record
-                        for index, record in enumerate(records)
-                        if index not in invalid_indexes
-                    ]
+                filtered = self._remove_invalid_rows(
+                    result,
+                    records,
+                    record_indexes,
+                    invalid_rows,
+                    sync_options.on_error,
+                )
+                if filtered is None:
+                    return result
+                records, record_indexes = filtered
             else:
                 self._introspect_column_types(cur, config, sync_options)
+                invalid_rows = self._preflight_value_errors(records)
+                filtered = self._remove_invalid_rows(
+                    result,
+                    records,
+                    record_indexes,
+                    invalid_rows,
+                    sync_options.on_error,
+                )
+                if filtered is None:
+                    return result
+                records, record_indexes = filtered
 
             if not records:
                 return result

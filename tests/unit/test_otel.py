@@ -533,3 +533,70 @@ def test_shutdown_telemetry_swallows_provider_shutdown_errors() -> None:
     # Must not raise, and must still clear the retained provider.
     otel.shutdown_telemetry()
     assert otel._STATE.trace_provider is None
+
+
+def test_safe_span_swallowing_and_warning_failures(monkeypatch: pytest.MonkeyPatch) -> None:
+    class _ExplodingSpan:
+        def set_attribute(self, *_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("attribute exporter failure")
+
+        def add_event(self, *_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("event exporter failure")
+
+        def record_exception(self, *_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("exception exporter failure")
+
+        def set_status(self, *_args: object, **_kwargs: object) -> None:
+            raise RuntimeError("status exporter failure")
+
+        def end(self) -> None:
+            raise RuntimeError("end exporter failure")
+
+    span = otel._SafeSpan(_ExplodingSpan())
+    span.set_attribute("secret", "privacy-canary")
+    span.add_event("event", {"secret": "privacy-canary"})
+    span.record_exception(RuntimeError("provider-canary"))
+    span.set_status(object())
+    span.end()
+
+    empty = otel._SafeSpan()
+    empty.add_event("ignored")
+    empty.record_exception(RuntimeError("ignored"))
+
+    def fail_warning(_message: str) -> None:
+        raise RuntimeError("logging exporter failure")
+
+    monkeypatch.setattr(otel, "_warn_once", fail_warning)
+    otel.warn_observability("warning canary")
+
+
+def test_safe_span_cleanup_failure_is_swallowed() -> None:
+    class _BrokenManager:
+        def __enter__(self) -> object:
+            return object()
+
+        def __exit__(self, *_args: object) -> None:
+            raise RuntimeError("cleanup exporter failure")
+
+    class _Tracer:
+        def start_as_current_span(self, _name: str, **_kwargs: object) -> _BrokenManager:
+            return _BrokenManager()
+
+    with otel.safe_start_as_current_span(_Tracer(), "cleanup-canary"):
+        pass
+
+
+def test_get_tracer_and_meter_fall_back_when_initialization_raises(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        otel, "_initialize_if_needed", lambda: (_ for _ in ()).throw(RuntimeError("init"))
+    )
+    tracer = otel._FallbackNoOpTracer()
+    meter = otel._FallbackNoOpMeter()
+    monkeypatch.setattr(otel, "_load_noop_tracer_and_meter", lambda: (tracer, meter))
+
+    assert otel.get_tracer() is tracer
+
+    otel._STATE = otel._ProviderState()
+    assert otel.get_meter() is meter

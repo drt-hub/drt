@@ -2,14 +2,14 @@
 
 In containerized and orchestrated environments (Docker, Kubernetes, Airflow, ECS), the runtime sends `SIGTERM` to processes before forcefully killing them. Without graceful shutdown, in-flight syncs can leave corrupted state and duplicate records on the next run.
 
-`drt run` handles `SIGTERM` and `SIGINT` cooperatively: it finishes the current batch, persists state and watermark, then exits with the appropriate POSIX exit code.
+`drt run` handles `SIGTERM` and `SIGINT` cooperatively: it finishes the current batch, persists partial state, and exits with the appropriate POSIX exit code. A staged destination is not finalized after an interruption, so its buffered rows and watermark are replayed from the durable pre-run checkpoint.
 
 ## Behavior
 
 When `drt run` receives `SIGTERM` or `SIGINT`:
 
 1. **Finish the current batch.** The signal sets a `stop_event`; the engine checks it between batches. Whatever rows are mid-flight in the current batch complete normally.
-2. **Persist state.** Successful records are saved. The watermark advances to the highest cursor value seen across completed batches.
+2. **Persist state.** Successful non-staged records are counted and saved. If rows were still unread, the watermark stays where it was before the run: drt does not add an `ORDER BY`, so an unread row can have a lower cursor than one already delivered. The next run sends the delivered rows again, so use an upsert or another replay-safe destination where duplicates matter. Staged destinations skip `finalize()` on an interrupted run, so buffered rows are replayed too.
 3. **Exit with a POSIX-conventional code:**
    - `SIGINT` (Ctrl+C): exit code **130** (`128 + 2`)
    - `SIGTERM` (orchestrator stop): exit code **143** (`128 + 15`)
@@ -42,7 +42,7 @@ When the pod is evicted or the job is deleted, kubelet sends `SIGTERM`, drt fini
 
 ## Airflow / Prefect
 
-Both orchestrators send `SIGTERM` on task cancellation. drt's exit code 143 is recognized as a non-zero exit by both, so the task is marked failed and can be retried — the next run resumes from the watermark drt persisted before exit.
+Both orchestrators send `SIGTERM` on task cancellation. drt's exit code 143 is recognized as a non-zero exit by both, so the task is marked failed and can be retried — the next run starts from the watermark that was saved before the interrupted run.
 
 ## Verifying behavior locally
 

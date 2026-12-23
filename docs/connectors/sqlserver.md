@@ -18,6 +18,8 @@ destination:
   table: activation.users
   mode: merge                 # insert | merge
   upsert_key: [user_id]       # required for merge
+  manage_table: true          # optional; create/reconcile the table before loading
+  on_schema_change: append_new_columns  # fail | ignore | append_new_columns
 ```
 
 `table` is a one- or two-part database-local name. Unqualified names use
@@ -33,6 +35,24 @@ metadata before every merge. This constraint check is mandatory even when
 `introspect_schema: false` (that setting only disables type/schema inspection),
 so merge performs this one key-metadata read before writing.
 `mode: insert` is append-only and does not imply idempotency.
+
+### Managed destination tables
+
+`manage_table` and `on_schema_change` follow the shared managed-table contract: a missing table
+is created only when `manage_table: true`, and `append_new_columns` adds nullable columns with
+`ALTER TABLE ... ADD`. drt never drops, renames, retypes, or changes constraints. SQL Server uses
+bracket-quoted, schema-qualified DDL; declared `sync.columns` types take precedence over source
+cursor metadata, with a conservative `NVARCHAR(MAX)` fallback. String, JSON, and fallback key
+columns are bounded to `NVARCHAR(450)` so a generated PRIMARY KEY remains indexable. Existing
+`mode: merge` tables must already have an exact, unfiltered PRIMARY KEY or UNIQUE index covering
+`upsert_key`; drt verifies it but never creates or changes it. Identity, computed, rowversion, and
+temporal generated columns are treated as destination-generated and cannot be supplied by the
+model output. SQL Server identifiers are matched case-insensitively, while key-value duplicate
+checks also respect the target column collation.
+
+`drt run --dry-run` and `drt plan` show managed `CREATE TABLE` / `ALTER TABLE` statements without
+executing them. SQL Server remains partial plan coverage because replace/mirror and full target
+diff support are not implemented.
 
 With `on_error: skip`, SQL Server writes the batch in one transaction first. If
 one row fails, the batch is rolled back and replayed row by row, with one
@@ -60,9 +80,10 @@ to every row. Connection/timeout failures, including `OperationalError`,
 `sync.mode: replace` is not supported yet: the destination opens a separate
 transaction for each batch, so a destructive `DELETE` cannot be committed
 atomically with all later inserts. Use destination `mode: merge` or `insert`.
-Mirror mode, `replace_strategy: swap` and other staging strategies, managed DDL
-(`manage_table` / `on_schema_change`), custom destination hooks, and windowed
-backfill are also not supported yet; configuration is rejected before any write.
+Mirror mode, `replace_strategy: swap` and other staging strategies, custom
+destination hooks, and windowed backfill are not supported yet; configuration is
+rejected before any write. See the managed destination tables section below for
+the supported `manage_table` / `on_schema_change` path.
 
 The connector reserves a conservative 2,000 bound-value budget. Complex Python
 dict/list values are encoded as canonical JSON text; SQL Server has no native

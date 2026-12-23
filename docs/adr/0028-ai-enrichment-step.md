@@ -1144,6 +1144,7 @@ The default attribute allowlist is:
 | --- | --- |
 | `gen_ai.operation.name` | `chat` or `generate_content` |
 | `gen_ai.provider.name` | Verified provider identity only; do not infer the actual backend from an API-compatible shape |
+| `drt.ai.provider` | Declared provider kind for an OpenAI-compatible endpoint; `openai_compatible` is not a verified backend identity |
 | `gen_ai.request.model` | Configured model ID |
 | `gen_ai.response.model` | Provider-reported model, when available |
 | `server.address` / `server.port` | Provider host and port only; never a URL with credentials, query, or row data |
