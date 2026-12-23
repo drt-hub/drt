@@ -349,7 +349,7 @@ sync:                       # optional: all fields have defaults
     name: { strategy: truncate, length: 2 }  # object form for parameterised strategies (truncate keeps the first N chars)
     # runs as the last SOURCE-DATA transform (after computed_fields and field_mappings); nulls pass through; works on every destination; source SQL untouched
   ai:                       # optional (#1406, ADR 0028): realtime execution for `drt run`; MCP/serve require server-owner opt-in
-    provider: anthropic     # anthropic | gemini | openai | openai_compatible
+    provider: anthropic     # anthropic | gemini | openai | openai_compatible | claude_code
     mode: realtime           # `realtime` or `batch`; batch is a fail-closed PR 1 seam
     model: claude-sonnet-5-5  # required; no permanent default
     prompt: "Classify: {{ row | tojson_safe }}"  # exactly one of prompt / prompt_file

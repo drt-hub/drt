@@ -114,7 +114,7 @@ def run_sync(
         return {"error": str(exc), "code": "invalid_manifest_path"}
     if sync is None:
         return {"error": f"No sync named '{sync_name}' found."}
-    from drt.ai import ensure_ai_execution_allowed
+    from drt.ai import ensure_ai_execution_allowed, ensure_ai_provider_allowed_on_server
 
     try:
         ensure_ai_execution_allowed(
@@ -123,6 +123,7 @@ def run_sync(
             entrypoint="run" if allow_ai_execution else "mcp",
             execution_enabled=allow_ai_execution and not dry_run,
         )
+        ensure_ai_provider_allowed_on_server(sync, entrypoint="MCP")
     except ValueError as exc:
         return {"error": str(exc)}
     if range_override and sync.sync.backfill is None:

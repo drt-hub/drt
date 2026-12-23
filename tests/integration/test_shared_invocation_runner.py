@@ -330,3 +330,38 @@ def test_server_owner_enabled_dry_run_counts_tokens_without_generation(
 def test_orchestrator_api_has_no_way_to_opt_in(tmp_path: Path, flag: str) -> None:
     with pytest.raises(TypeError, match=flag):
         run_drt_sync("users", project_dir=str(tmp_path), **{flag: True})
+
+
+@pytest.mark.parametrize("entrypoint", ["mcp", "serve"])
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_servers_refuse_claude_code_even_with_owner_opt_in(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, entrypoint: str, dry_run: bool
+) -> None:
+    from drt.engine import sync as sync_module
+
+    project_dir, database = _write_project(tmp_path)
+    sync_path = project_dir / "syncs" / "users.yml"
+    sync = yaml.safe_load(sync_path.read_text())
+    sync["sync"]["ai"].update(
+        provider="claude_code", enabled=True, acknowledge_experimental=True, binary="/bin/false"
+    )
+    sync_path.write_text(yaml.safe_dump(sync))
+    monkeypatch.setattr("drt.config.credentials._config_dir", lambda override=None: project_dir)
+    monkeypatch.setattr(sync_module, "get_ai_client", lambda _config: _ExplodingAiClient())
+
+    if entrypoint == "mcp":
+        error = mcp_run_sync(
+            McpContext(project_dir),
+            "users",
+            dry_run=dry_run,
+            allow_hooks=True,
+            allow_ai_execution=True,
+        )["error"]
+    else:
+        with pytest.raises(ValueError) as raised:
+            _serve(project_dir, dry_run=dry_run, hooks=True, ai=True)
+        error = str(raised.value)
+
+    assert "'claude_code' runs only through `drt run`" in error
+    assert _source_hook_log(database) == []
+    assert not (project_dir / "output.jsonl").exists()

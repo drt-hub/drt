@@ -357,6 +357,10 @@ class GeminiAdapter(AiClient):
 
     def render_request(self, config: AiConfig, prompt: str) -> AiRequest:
         _validate_schema(config.output_schema)
+        if config.model is None:
+            raise ValueError("sync.ai.model is required for provider 'gemini'.")
+        if config.auth is None:
+            raise ValueError("sync.ai.auth is required for provider 'gemini'.")
         return AiRequest(
             model=config.model,
             prompt=prompt,
@@ -603,6 +607,10 @@ class GeminiAdapter(AiClient):
 
     def ensure_available(self, config: AiConfig) -> None:
         _validate_schema(config.output_schema)
+        if config.model is None:
+            raise ValueError("sync.ai.model is required for provider 'gemini'.")
+        if config.auth is None:
+            raise ValueError("sync.ai.auth is required for provider 'gemini'.")
         request = AiRequest(
             model=config.model,
             prompt="",
