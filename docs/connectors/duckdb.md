@@ -37,6 +37,10 @@ warehouse:
 The `duckdb` destination writes to a local DuckDB table. With the default
 `manage_table: false`, the table must already exist. With `manage_table: true`,
 drt can create a missing table and apply the selected schema-change policy.
+The database file itself must already exist in both cases: drt never creates it, so
+a mistyped path fails instead of writing to a new, empty database. To create one:
+`python -c "import duckdb; duckdb.connect('app.duckdb').close()"`.
+
 This first slice supports append-only `insert` and keyed `merge` using parameterized,
 transactional batches:
 
