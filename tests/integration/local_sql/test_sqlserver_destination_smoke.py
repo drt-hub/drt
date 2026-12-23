@@ -147,6 +147,19 @@ def _drop(container: Any, table: str) -> None:
     _execute(container, f"DROP TABLE IF EXISTS {bracket_quote_ident(table)}")
 
 
+def _table_exists(container: Any, table: str) -> bool:
+    schema, relation = table.split(".", 1)
+    return bool(
+        _rows(
+            container,
+            "SELECT COUNT(*) FROM sys.tables AS t "
+            "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+            "WHERE s.name = %s AND t.name = %s",
+            (schema, relation),
+        )[0][0]
+    )
+
+
 def test_sqlserver_managed_table_create_and_type_mapping(sqlserver: Any) -> None:
     table = "dbo.drt_sqlserver_managed_create"
     _drop(sqlserver, table)
@@ -184,6 +197,135 @@ def test_sqlserver_managed_table_create_and_type_mapping(sqlserver: Any) -> None
         ("amount", "decimal", 17),
         ("active", "bit", 1),
     ]
+
+
+def test_sqlserver_replace_truncate_rebuilds_across_batches(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_replace_truncate"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL, [name] NVARCHAR(50) NULL)",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99, 'stale')")
+    config = _config(sqlserver, table)
+    options = SyncOptions(mode="replace", replace_strategy="truncate")
+    destination = SQLServerDestination()
+
+    assert destination.load([{"id": 1, "name": "one"}], config, options).success == 1
+    assert destination.load([{"id": 2, "name": "two"}], config, options).success == 1
+
+    assert _rows(
+        sqlserver, f"SELECT [id], [name] FROM {bracket_quote_ident(table)} ORDER BY [id]"
+    ) == [
+        (1, "one"),
+        (2, "two"),
+    ]
+
+
+def test_sqlserver_replace_truncate_refuses_foreign_key_reference_before_delete(
+    sqlserver: Any,
+) -> None:
+    parent = "dbo.drt_sqlserver_replace_fk_parent"
+    child = "dbo.drt_sqlserver_replace_fk_child"
+    _drop(sqlserver, child)
+    _drop(sqlserver, parent)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(parent)} ([id] INT NOT NULL PRIMARY KEY)",
+    )
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(child)} ("
+        f"[id] INT NOT NULL, [parent_id] INT NOT NULL, "
+        f"CONSTRAINT [fk_drt_sqlserver_replace] FOREIGN KEY ([parent_id]) "
+        f"REFERENCES {bracket_quote_ident(parent)} ([id]))",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(parent)} VALUES (99)")
+
+    with pytest.raises(ValueError, match="referenced by a foreign key"):
+        SQLServerDestination().load(
+            [{"id": 1}],
+            _config(sqlserver, parent),
+            SyncOptions(mode="replace"),
+        )
+
+    assert _rows(sqlserver, f"SELECT [id] FROM {bracket_quote_ident(parent)}") == [(99,)]
+
+
+def test_sqlserver_replace_truncate_refuses_system_versioned_table_before_delete(
+    sqlserver: Any,
+) -> None:
+    table = "dbo.drt_sqlserver_replace_temporal"
+    history = "dbo.drt_sqlserver_replace_temporal_history"
+    _execute(
+        sqlserver,
+        f"IF OBJECT_ID(N'{table}', N'U') IS NOT NULL "
+        f"BEGIN ALTER TABLE {bracket_quote_ident(table)} SET (SYSTEM_VERSIONING = OFF); "
+        f"DROP TABLE {bracket_quote_ident(table)}; END",
+    )
+    _drop(sqlserver, history)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ("
+        "[id] INT NOT NULL PRIMARY KEY, "
+        "[valid_from] DATETIME2 GENERATED ALWAYS AS ROW START NOT NULL "
+        "CONSTRAINT [df_drt_temporal_from] DEFAULT SYSUTCDATETIME(), "
+        "[valid_to] DATETIME2 GENERATED ALWAYS AS ROW END NOT NULL "
+        "CONSTRAINT [df_drt_temporal_to] DEFAULT CONVERT("
+        "DATETIME2, '9999-12-31 23:59:59.9999999'), "
+        "PERIOD FOR SYSTEM_TIME ([valid_from], [valid_to])) "
+        f"WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = {bracket_quote_ident(history)}))",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} ([id]) VALUES (99)")
+
+    with pytest.raises(ValueError, match="system-versioned/temporal"):
+        SQLServerDestination().load(
+            [{"id": 1}],
+            _config(sqlserver, table),
+            SyncOptions(mode="replace"),
+        )
+
+    assert _rows(sqlserver, f"SELECT [id] FROM {bracket_quote_ident(table)}") == [(99,)]
+
+
+def test_sqlserver_replace_truncate_refuses_security_policy_before_delete(
+    sqlserver: Any,
+) -> None:
+    table = "dbo.drt_sqlserver_replace_rls"
+    function = "dbo.drt_sqlserver_replace_rls_predicate"
+    policy = "dbo.drt_sqlserver_replace_rls_policy"
+    _execute(
+        sqlserver,
+        f"IF EXISTS (SELECT 1 FROM sys.security_policies WHERE "
+        f"name = N'{policy.rsplit('.', 1)[1]}') "
+        f"DROP SECURITY POLICY {bracket_quote_ident(policy)}; "
+        f"IF OBJECT_ID(N'{function}', N'IF') IS NOT NULL DROP FUNCTION "
+        f"{bracket_quote_ident(function)};",
+    )
+    _drop(sqlserver, table)
+    _execute(sqlserver, f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NOT NULL)")
+    _execute(
+        sqlserver,
+        f"CREATE FUNCTION {bracket_quote_ident(function)} (@id INT) "
+        "RETURNS TABLE WITH SCHEMABINDING AS "
+        "RETURN SELECT 1 AS fn_securitypredicate_result WHERE @id = @id",
+    )
+    _execute(
+        sqlserver,
+        f"CREATE SECURITY POLICY {bracket_quote_ident(policy)} "
+        f"ADD FILTER PREDICATE {bracket_quote_ident(function)} ([id]) "
+        f"ON {bracket_quote_ident(table)} WITH (STATE = ON)",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99)")
+
+    with pytest.raises(ValueError, match="has a security policy"):
+        SQLServerDestination().load(
+            [{"id": 1}],
+            _config(sqlserver, table),
+            SyncOptions(mode="replace"),
+        )
+
+    assert _rows(sqlserver, f"SELECT [id] FROM {bracket_quote_ident(table)}") == [(99,)]
 
 
 def test_sqlserver_managed_table_appends_nullable_column(sqlserver: Any) -> None:
@@ -722,3 +864,46 @@ def test_sqlserver_metadata_lookups_handle_schema_qualified_target(sqlserver: An
 
     assert result.success == 1
     assert _rows(sqlserver, f"SELECT [id], [value] FROM [{schema}].[users]") == [(11, 42)]
+
+
+@pytest.mark.parametrize("bad_index", [0, 1, 2])
+def test_sqlserver_replace_skip_never_mixes_old_and_new_rows(
+    sqlserver: Any, bad_index: int
+) -> None:
+    table = "dbo.drt_sqlserver_replace_skip"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NOT NULL, [name] NVARCHAR(3) NULL)",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99, N'old')")
+    rows = [{"id": index, "name": "ok"} for index in range(3)]
+    rows[bad_index]["name"] = "much too long"
+
+    result = SQLServerDestination().load(
+        rows, _config(sqlserver, table), SyncOptions(mode="replace", on_error="skip")
+    )
+
+    assert (result.success, result.failed) == (2, 1)
+    kept = [(index,) for index in range(3) if index != bad_index]
+    assert _rows(sqlserver, f"SELECT [id] FROM {bracket_quote_ident(table)} ORDER BY [id]") == kept
+
+
+def test_sqlserver_replace_fail_in_first_batch_keeps_the_old_rows(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_replace_fail"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NOT NULL, [name] NVARCHAR(3) NULL)",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99, N'old')")
+
+    result = SQLServerDestination().load(
+        [{"id": 1, "name": "ok"}, {"id": 2, "name": "much too long"}],
+        _config(sqlserver, table),
+        SyncOptions(mode="replace", on_error="fail"),
+    )
+
+    # The whole batch rolls back, the TRUNCATE included.
+    assert (result.success, result.failed) == (0, 2)
+    assert _rows(sqlserver, f"SELECT [id] FROM {bracket_quote_ident(table)}") == [(99,)]

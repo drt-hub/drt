@@ -30,9 +30,6 @@ _MIRROR_UNSUPPORTED_REASON = (
     "SQL Server mirror mode is not supported in this release: bounded mirror "
     "finalization staging has not been implemented."
 )
-_REPLACE_UNSUPPORTED_REASON = (
-    "SQL Server sync.mode: replace is not supported yet; use destination.mode: merge or insert."
-)
 
 # These are the SQL Server errors that can be attributed to one input row.
 # pymssql exposes the server error number as ``exc.args[0]``.  Keep this
@@ -109,10 +106,11 @@ class SQLServerDestination(BaseSqlDestination):
         self._managed_generated_columns.clear()
         self._managed_generated_column_reasons.clear()
         self._managed_database_case_insensitive = None
+        self._replace_truncated = False
 
     def supported_modes(self) -> frozenset[str]:
-        """SQL Server declares no advanced mode until atomic paths are available."""
-        return frozenset()
+        """SQL Server supports replace, but not mirror."""
+        return frozenset({"replace"})
 
     def get_table_name(self, config: DestinationConfig) -> str:
         assert isinstance(config, SQLServerDestinationConfig)
@@ -151,8 +149,11 @@ class SQLServerDestination(BaseSqlDestination):
         mode = str(sync_options.mode)
         if mode == "mirror":
             raise ValueError(_MIRROR_UNSUPPORTED_REASON)
-        if mode == "replace":
-            raise ValueError(_REPLACE_UNSUPPORTED_REASON)
+        if mode == "replace" and sync_options.replace_strategy == "swap":
+            raise ValueError(
+                "SQL Server replace_strategy: swap is not supported yet; use "
+                "replace_strategy: truncate."
+            )
         if mode not in {"full", "incremental", "upsert", "replace"}:
             raise ValueError(
                 f"SQL Server sync.mode: {mode} is not supported yet; use full, "
@@ -819,12 +820,14 @@ class SQLServerDestination(BaseSqlDestination):
         base_index: int,
         config: SQLServerDestinationConfig,
         schema: dict[str, str] | None,
+        table: str | None = None,
     ) -> None:
         """Replay an insert batch as one transaction per row after batch rollback."""
         committed = 0
+        target = table or self._table_name(config)
         for index, record in enumerate(records):
             columns = list(record)
-            statement = self._build_insert_sql(self._table_name(config), columns)
+            statement = self._build_insert_sql(target, columns)
             try:
                 values = tuple(
                     _serialize_config_value(
@@ -844,6 +847,51 @@ class SQLServerDestination(BaseSqlDestination):
             self._commit_or_raise_delivery_unknown(conn)
             committed += 1
             result.success += 1
+
+    def _write_replace_batch_skip(
+        self,
+        conn: Any,
+        cur: Any,
+        records: list[dict[str, Any]],
+        result: SyncResult,
+        config: SQLServerDestinationConfig,
+        schema: dict[str, str] | None,
+        table: str,
+        restore_after_rollback: Any,
+    ) -> None:
+        """Batch-first replace writes with SQL Server's row-replay fallback.
+
+        SQL Server can roll back the whole transaction after one statement
+        failure, so replace cannot use the Postgres/MySQL SAVEPOINT loop. The
+        restore callback re-establishes the destructive first step (TRUNCATE or
+        the shadow table) before replaying rows one transaction at a time.
+        """
+        success_before = result.success
+        failed_before = result.failed
+        row_errors_before = len(result.row_errors)
+        try:
+            for run_columns, run_records in self._contiguous_signature_runs(records):
+                statement = self._build_insert_sql(table, run_columns)
+                for record in run_records:
+                    values = tuple(
+                        _serialize_config_value(
+                            self._managed_record_value(record, column), column, config, schema
+                        )
+                        for column in run_columns
+                    )
+                    cur.execute(statement, values)
+                    result.success += 1
+        except Exception as exc:
+            if self._is_delivery_unknown(exc):
+                self._raise_delivery_unknown(conn, exc)
+            if not self._is_skippable_row_error(exc):
+                self._raise_batch_error(conn, exc)
+            self._rollback_replay_row_or_raise(conn)
+            restore_after_rollback()
+            self._reset_batch_result(result, success_before, failed_before, row_errors_before)
+            self._replay_insert_rows(conn, cur, records, result, 0, config, schema, table)
+            return
+        self._commit_or_raise_delivery_unknown(conn)
 
     def _replay_merge_rows(
         self,
@@ -1071,8 +1119,65 @@ class SQLServerDestination(BaseSqlDestination):
         sync_options: SyncOptions,
         config: SQLServerDestinationConfig,
     ) -> SyncResult:
-        del conn, cur, records, columns, table, sync_options, config
-        raise ValueError(_REPLACE_UNSUPPORTED_REASON)
+        del columns, table
+        target = self._table_name(config)
+        self._validate_writable_columns(cur, records, config)
+        truncated_this_call = False
+        if not self._replace_truncated:
+            self._validate_replace_truncate(cur, config)
+            cur.execute(f"TRUNCATE TABLE {bracket_quote_ident(target)}")
+            self._replace_truncated = True
+            truncated_this_call = True
+
+        result = SyncResult()
+        schema = self._resolve_schema(config)
+        if sync_options.on_error == "skip":
+
+            def restore_after_rollback() -> None:
+                if truncated_this_call:
+                    # SQL Server rolls the TRUNCATE back with the failed batch.
+                    # Re-issue it before the row-by-row replay, otherwise the
+                    # replay would append to the old generation. Commit it on its
+                    # own: each replayed row is a transaction, and a failing first
+                    # row would otherwise roll the TRUNCATE back again.
+                    self._validate_replace_truncate(cur, config)
+                    cur.execute(f"TRUNCATE TABLE {bracket_quote_ident(target)}")
+                    self._commit_or_raise_delivery_unknown(conn)
+
+            self._write_replace_batch_skip(
+                conn,
+                cur,
+                records,
+                result,
+                config,
+                schema,
+                target,
+                restore_after_rollback,
+            )
+            return result
+
+        offset = 0
+        for run_columns, run_records in self._contiguous_signature_runs(records):
+            completed = self._write_rows(
+                conn,
+                cur,
+                run_records,
+                run_columns,
+                self._build_insert_sql(target, run_columns),
+                run_columns,
+                result,
+                offset,
+                schema=schema,
+                config=config,
+                batch_records=records,
+            )
+            if not completed:
+                if truncated_this_call:
+                    self._replace_truncated = False
+                return result
+            offset += len(run_records)
+        self._commit_or_raise_delivery_unknown(conn)
+        return result
 
     def _load_insert_records(
         self,
@@ -1110,11 +1215,67 @@ class SQLServerDestination(BaseSqlDestination):
         self._commit_or_raise_delivery_unknown(conn)
         return result
 
-    def _load_replace_swap(self, *args: Any, **kwargs: Any) -> SyncResult:
-        raise ValueError("SQL Server destination does not support replace_strategy: swap.")
+    @staticmethod
+    def _replace_truncate_preflight_query() -> str:
+        """Return the metadata needed before SQL Server TRUNCATE TABLE."""
+        return (
+            "SELECT t.object_id, "
+            "CASE WHEN EXISTS ("
+            "SELECT 1 FROM sys.foreign_keys AS fk "
+            "WHERE fk.referenced_object_id = t.object_id"
+            ") THEN 1 ELSE 0 END, "
+            "CASE WHEN EXISTS (SELECT 1 FROM sys.security_predicates AS sp "
+            "WHERE sp.target_object_id = t.object_id) THEN 1 ELSE 0 END, "
+            "CASE WHEN t.temporal_type <> 0 THEN 1 ELSE 0 END, "
+            "HAS_PERMS_BY_NAME(QUOTENAME(s.name) + N'.' + QUOTENAME(t.name), 'OBJECT', 'ALTER') "
+            "FROM sys.tables AS t JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+            "WHERE s.name = %s AND t.name = %s"
+        )
 
-    def _shadow_name(self, table: str) -> str:
-        raise ValueError("SQL Server destination does not support replace_strategy: swap.")
+    def _validate_replace_truncate(self, cur: Any, config: SQLServerDestinationConfig) -> None:
+        """Refuse a destructive replace unless TRUNCATE is safe and authorized."""
+        schema, table = _split_table(config.table, config.schema_)
+        try:
+            cur.execute(self._replace_truncate_preflight_query(), (schema, table))
+            row = cur.fetchone()
+        except Exception as exc:
+            raise ValueError(
+                f"SQL Server cannot verify whether TRUNCATE TABLE is safe and permitted "
+                f"for {self._table_name(config)!r}; refusing before deleting anything."
+            ) from exc
+
+        if not row or row[0] is None:
+            raise ValueError(
+                f"SQL Server TRUNCATE TABLE refused: target table {self._table_name(config)!r} "
+                "does not exist; refusing before deleting anything."
+            )
+        if len(row) < 5:
+            raise ValueError(
+                f"SQL Server cannot verify TRUNCATE TABLE safety metadata for "
+                f"{self._table_name(config)!r}; refusing before deleting anything."
+            )
+        reasons = (
+            (row[1], "the table is referenced by a foreign key"),
+            (row[2], "the table has a security policy"),
+            (row[3], "the table is system-versioned/temporal"),
+        )
+        for present, reason in reasons:
+            if bool(present):
+                raise ValueError(
+                    f"SQL Server TRUNCATE TABLE refused for {self._table_name(config)!r}: "
+                    f"{reason}; refusing before deleting anything."
+                )
+        permission = row[4]
+        if permission != 1:
+            reason = (
+                "missing ALTER permission required by TRUNCATE TABLE"
+                if permission == 0
+                else "could not verify ALTER permission required by TRUNCATE TABLE"
+            )
+            raise ValueError(
+                f"SQL Server TRUNCATE TABLE refused for {self._table_name(config)!r}: "
+                f"{reason}; refusing before deleting anything."
+            )
 
     def _build_mirror_delete(
         self,
@@ -1493,15 +1654,3 @@ class SQLServerDestination(BaseSqlDestination):
         # explicit BEGIN would nest it, and one commit() would then leave the DDL
         # uncommitted.
         return True
-
-    def _build_swap_delete_count(self, table: str, shadow: str, upsert_cols: list[str]) -> Any:
-        raise ValueError("SQL Server destination does not support replace_strategy: swap.")
-
-    def _complete_swap(self, *args: Any, **kwargs: Any) -> None:
-        raise ValueError("SQL Server destination does not support replace_strategy: swap.")
-
-    def _lock_swap_tables(self, *args: Any, **kwargs: Any) -> None:
-        raise ValueError("SQL Server destination does not support replace_strategy: swap.")
-
-    def _build_drop_table(self, table: str) -> str:
-        raise ValueError(f"SQL Server destination does not support swap cleanup for {table!r}.")
