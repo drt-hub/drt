@@ -1,11 +1,17 @@
 # ADR 0028 — AI enrichment step (`ai:` block)
 
-- **Status:** Accepted 2026-12-14 (owner approved). The 2026-12-10 amendment (experimental `claude_code` provider) stays proposed until its implementation lands; the second amendment (OpenAI, OpenAI-compatible, Gemini) is accepted.
+- **Status:** Accepted 2026-12-14 (owner approved; realtime providers, prompt files, static context, safe AI spans, and experimental `claude_code` shipped in v1.5.0; batch execution remains unimplemented)
 - **Issue:** [#1406](https://github.com/drt-hub/drt/issues/1406)
 - **Relates to:** [ADR 0007](0007-protocol-stability-policy.md) (frozen
   Protocols), [ADR 0023](0023-non-idempotent-create-retries.md) (retry safety),
   and [ADR 0024](0024-rust-and-distribution-roadmap.md) (lazy imports and
   optional distribution dependencies).
+
+**Implementation status (2026-12-23):** v1.5.0 implements realtime AI for
+Anthropic, OpenAI, OpenAI-compatible endpoints, and Gemini, plus the explicit
+experimental `claude_code` path. No live-provider verification is claimed.
+`mode: batch` is accepted as configuration only and fails closed before source
+extraction or provider calls.
 
 ## Context
 
@@ -49,6 +55,10 @@ For v1.5, add an additive `ai:` block on a sync with these capabilities:
 - dry-run prompt rendering with token estimates, without a generation call;
 - pre-spend guards `max_rows` and `max_input_tokens`; and
 - `skip_unchanged`, backed by durable state described below.
+
+**Implementation status (2026-12-23):** The provider set and realtime path are
+implemented as described above. The original Phase 1 list is the decision
+record and does not enumerate the later provider amendments.
 
 The model is required in configuration; this ADR does not select a permanent
 default. Anthropic's current model overview lists IDs such as
@@ -175,6 +185,11 @@ The following are not v1.5 Phase 1 commitments: Anthropic batch mode, the
 `claude_code` provider, server tools, and Bedrock, Vertex or Foundry provider
 adapters. They may be separate ADRs or amendments after Phase 1 evidence.
 
+**Implementation status (2026-12-23):** This non-goal remains true for batch
+execution. The v1.5.0 configuration seam accepts `mode: batch` but rejects it
+before extraction or provider calls. The `claude_code` amendment below shipped
+as an explicit experimental opt-in.
+
 `claude_code` is specifically **not planned** until the owner decides. Shared
 or unattended automation should use an API key and an auditable API boundary;
 embedding a user-oriented Claude Code/session credential in a general sync
@@ -232,11 +247,15 @@ model ID and schema behavior it actually verifies.
 
 ## Amendment (2026-12-10) — experimental `claude_code` provider
 
-- **Status:** Proposed amendment
+- **Status:** Implemented as an experimental opt-in in v1.5.0
 - **Decision owner/date:** The repository owner decided on 2026-12-10 that
   company use requires this opt-in provider. This amendment supersedes the
   Phase 1 non-goal that `claude_code` was not planned until an owner decision;
   it does not rewrite or expand the `anthropic` provider.
+
+  **Implementation status (2026-12-23):** The provider is available only on
+  normal `drt run`; MCP and `drt serve` refuse it. This is implementation
+  status, not a change to the amendment's safety decision.
 - **Provider/config:** Add `provider: claude_code` under `sync.ai`. It requires
   `enabled: true`, `acknowledge_experimental: true`, and `binary` (the
   installed `claude` executable or an explicit path). `model`, `effort`,
@@ -481,7 +500,7 @@ listed as **unverified** must not be promoted by a fake-client test.
 
 ## THIRD AMENDMENT (2026-12-15) — Anthropic `mode: batch`
 
-- **Status:** Accepted 2026-12-19 (owner approved the design; implementation is not started — see the PR breakdown in section 10)
+- **Status:** Accepted 2026-12-19 (owner approved the design; the configuration seam shipped in v1.5.0, but batch execution is not implemented)
 - **Decision owner/date:** The repository owner confirmed on 2026-12-15 that
   Anthropic Message Batches support is a MUST for issue #1406. This amendment
   decides the design and implementation boundary; it does not claim that the
@@ -496,6 +515,11 @@ listed as **unverified** must not be promoted by a fake-client test.
   sent is `delivery_unknown`: drt must never submit the same logical batch
   again. A known batch ID is persisted before polling so a later process can
   resume reads instead of creating a replacement batch.
+
+**Implementation status (2026-12-23):** The repository validates the batch
+configuration but does not submit, poll, or resume provider batches. `drt run`
+refuses `mode: batch` before extraction and provider calls. No live-provider
+verification is claimed.
 
 ### 1. Anthropic facts verified on 2026-12-15
 

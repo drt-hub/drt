@@ -1,6 +1,6 @@
 # ADR 0030 — Finalize only after a successful sync
 
-- **Status:** Accepted 2026-12-14 (owner approved; implementation in progress)
+- **Status:** Accepted 2026-12-14 (owner approved; outcome-aware finalize redesign remains unimplemented)
 - **Issue:** none yet (follow-up of the closed DuckDB replace PR #1423 and the SQL Server replace rejection)
 - **Relates to:** [ADR 0007](0007-protocol-stability-policy.md) (frozen
   Protocols and additive capabilities), [ADR 0016](0016-managed-destination-tables.md)
@@ -188,6 +188,11 @@ semantics remain **unverified** until live/local tests prove them.
 4. Enable SQL Server and DuckDB replace as separate, narrow follow-up work,
    with real local-database tests for partial batches, interruption, cleanup,
    commit, and ambiguous commit handling.
+
+**Implementation status (2026-12-23):** SQL Server `replace_strategy: truncate`
+shipped in v1.5.0. DuckDB replace and the outcome-aware `commit_sync` /
+`abort_sync` redesign described by this ADR did not ship. The original
+follow-up plan remains a historical decision record.
 
 ## Test strategy
 
