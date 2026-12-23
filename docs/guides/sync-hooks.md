@@ -22,7 +22,7 @@ separate design.
 Hook statements receive the same base query-tag payload as the sync's extract
 and write queries. The `post_load` comment additionally includes the execution
 `sync_run_id`; connectors with a native query-tag mechanism receive the same
-payload. Tag values are sanitised before rendering so comment terminators,
+payload. Tag keys and values are sanitised before rendering so comment terminators,
 newlines, and semicolons cannot change the statement sent to the driver.
 PostgreSQL validates the final tagged statement, not only the raw template, so
 a tag cannot bypass its single-statement guard.

@@ -5,7 +5,6 @@ from __future__ import annotations
 import re
 
 import pytest
-from pydantic import ValidationError
 
 from drt.config.base import QueryTaggingConfig
 from drt.config.query_tags import (
@@ -67,16 +66,21 @@ def test_render_comment_header_preserves_quotes() -> None:
     assert "a'b\"c" in header
 
 
-@pytest.mark.parametrize("key", ["team name", "team/*", "team\n", "", "x" * 65])
-def test_query_tagging_rejects_unsafe_extra_keys(key: str) -> None:
-    with pytest.raises(ValidationError, match=r"\[A-Za-z0-9_.-\]\{1,64\}"):
-        QueryTaggingConfig(extra={key: "growth"})
+@pytest.mark.parametrize("text", ["*;/", "**//", "*\n/", "*/", "/*", "/;*", "*/;*/"])
+@pytest.mark.parametrize("in_key", [True, False])
+def test_render_comment_header_is_one_comment_for_any_key_or_value(text: str, in_key: bool) -> None:
+    tags = {f"team{text}x": "growth"} if in_key else {"team": f"a{text}x"}
+    header = render_comment_header(tags)
+
+    assert header.startswith("/* drt ") and header.endswith(" */")
+    assert not re.search(r"\*/|/\*|;|[\r\n]", header[2:-2])
 
 
-def test_query_tagging_accepts_safe_extra_keys() -> None:
-    config = QueryTaggingConfig(extra={"team.name-1": "growth"})
+def test_existing_extra_keys_with_spaces_or_slashes_still_work() -> None:
+    config = QueryTaggingConfig(extra={"cost center/team": "growth"})
+    header = render_comment_header(build_query_tags("s", "r", config.extra))
 
-    assert config.extra == {"team.name-1": "growth"}
+    assert header == "/* drt app=drt sync=s run_id=r cost center/team=growth */"
 
 
 def test_normalize_bigquery_label_lowercases_and_substitutes() -> None:
@@ -89,10 +93,3 @@ def test_normalize_bigquery_label_truncates_to_63_chars() -> None:
 
 def test_normalize_bigquery_label_leaves_valid_input_untouched() -> None:
     assert normalize_bigquery_label("users_to_hubspot-v2") == "users_to_hubspot-v2"
-
-
-def test_disabled_tagging_accepts_extra_keys_that_are_never_emitted() -> None:
-    config = QueryTaggingConfig(enabled=False, extra={"cost center/team": "growth"})
-    assert config.extra == {"cost center/team": "growth"}
-    with pytest.raises(ValueError, match="query_tagging.extra keys"):
-        QueryTaggingConfig(extra={"cost center/team": "growth"})
