@@ -24,7 +24,7 @@ dlt (load into DWH) → dbt (transform) → drt (activate out of DWH)
 - `sync.ai` supports Anthropic realtime enrichment on `drt run`; `drt run --dry-run` renders prompts and estimates input tokens without generating model output, with `max_rows` and `max_input_tokens` guards.
 - `sync.hooks.pre_extract` runs ordered SQL before extraction on the normal `drt run` path for supported SQL sources.
 - DuckDB supports a local, pre-created destination table with keyed `merge`.
-- SQL Server supports a keyed destination `merge` using env-var credentials and a matching PRIMARY KEY or UNIQUE constraint.
+- SQL Server supports a keyed destination `merge` using env-var credentials and a matching PRIMARY KEY or UNIQUE constraint, plus opt-in managed tables with `manage_table` / `on_schema_change`.
 
 ## What drt is NOT
 

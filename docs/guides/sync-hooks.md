@@ -21,6 +21,14 @@ subject to the driver's connection/keepalive settings. BigQuery source hooks are
 not supported yet; its job-based timeout and cancellation semantics need a
 separate design.
 
+Hook statements receive the same base query-tag payload as the sync's extract
+and write queries. The `post_load` comment additionally includes the execution
+`sync_run_id`; connectors with a native query-tag mechanism receive the same
+payload. Tag keys and values are sanitised before rendering so comment terminators,
+newlines, and semicolons cannot change the statement sent to the driver.
+PostgreSQL validates the final tagged statement, not only the raw template, so
+a tag cannot bypass its single-statement guard.
+
 Hooks are at-least-once. If a `post_load` hook completes and a later step in
 the sync fails, the result carries a warning that retry or replay may execute
 the hook's committed side effects again, and the observer surfaces the same
