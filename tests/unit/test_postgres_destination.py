@@ -50,7 +50,24 @@ def _config(**overrides: Any) -> PostgresDestinationConfig:
 def _fake_connection() -> MagicMock:
     conn = MagicMock()
     conn.cursor.return_value = MagicMock()
+    conn.cursor.return_value.fetchone.return_value = None
+    conn.cursor.return_value.fetchall.return_value = []
     return conn
+
+
+def _configure_swap_metadata(conn: MagicMock) -> None:
+    """Give swap-finalization mocks the catalog rows a real PostgreSQL has."""
+    cur = conn.cursor()
+
+    def fetchall() -> list[tuple[Any, ...]]:
+        query = _query_text(cur.execute.call_args.args[0])
+        if "a.attname" in query:
+            return []
+        if "pg_depend" in query:
+            return []
+        return [(10, "testuser", 10, "testuser", "SELECT", True)]
+
+    cur.fetchall.side_effect = fetchall
 
 
 def _query_text(query: Any) -> str:
@@ -773,9 +790,30 @@ class TestPostgresReplaceSwap:
         assert not any("RENAME TO" in s for s in sqls)
 
     @patch("drt.destinations.postgres.PostgresDestination._connect")
+    def test_swap_refuses_row_level_security_before_creating_shadow(
+        self, mock_connect: MagicMock
+    ) -> None:
+        conn = _fake_connection()
+        cur = conn.cursor()
+        cur.fetchone.return_value = (True, False, False)
+        mock_connect.return_value = conn
+
+        with pytest.raises(ValueError, match=r"replace_strategy: truncate"):
+            PostgresDestination().load(
+                [{"id": 1, "score": 0.95}],
+                _config(),
+                _options(mode="replace", replace_strategy="swap"),
+            )
+
+        sqls = [_query_text(c.args[0]) for c in cur.execute.call_args_list]
+        assert not any("CREATE TABLE" in sql for sql in sqls)
+        conn.commit.assert_not_called()
+
+    @patch("drt.destinations.postgres.PostgresDestination._connect")
     def test_swap_finalize_renames_atomically(self, mock_connect: MagicMock) -> None:
         conn = _fake_connection()
         cur = conn.cursor()
+        _configure_swap_metadata(conn)
         mock_connect.return_value = conn
 
         dest = PostgresDestination()
@@ -795,10 +833,44 @@ class TestPostgresReplaceSwap:
         # Final DROP of old table
         assert any("DROP TABLE" in s and "__drt_old" in s for s in sqls)
 
+    @patch.object(PostgresDestination, "_ensure_swap_has_no_rls")
+    @patch.object(
+        PostgresDestination,
+        "_owned_sequences",
+        return_value=[("public.scores_id_seq", "id")],
+    )
+    @patch.object(
+        PostgresDestination,
+        "_snapshot_table_privileges",
+        return_value=(
+            "owner",
+            [(10, "owner", "SELECT", True)],
+            {"score": [(0, "-", "SELECT", False)]},
+        ),
+    )
+    def test_swap_reowns_sequences_and_rebuilds_acl(
+        self,
+        _snapshot: MagicMock,
+        _sequences: MagicMock,
+        _rls: MagicMock,
+    ) -> None:
+        conn = _fake_connection()
+        cur = conn.cursor()
+
+        PostgresDestination()._complete_swap(conn, cur, "public.scores", "public.scores__drt_swap")
+
+        sqls = [_query_text(c.args[0]) for c in cur.execute.call_args_list]
+        assert any("ALTER SEQUENCE" in sql and "OWNED BY" in sql for sql in sqls)
+        assert any("SQL('GRANT ')" in sql and "WITH GRANT OPTION" in sql for sql in sqls)
+        assert any("SQL('GRANT ')" in sql and "SQL('PUBLIC')" in sql for sql in sqls)
+        assert not any("CASCADE" in sql for sql in sqls)
+        conn.commit.assert_called_once()
+
     @patch("drt.destinations.postgres.PostgresDestination._connect")
     def test_swap_uses_schema_qualified_identifiers(self, mock_connect: MagicMock) -> None:
         conn = _fake_connection()
         cur = conn.cursor()
+        _configure_swap_metadata(conn)
         mock_connect.return_value = conn
 
         config = _config(table="marketing.email_events")

@@ -293,6 +293,19 @@ def _with_relation_suffix(table: str, suffix: str) -> str:
     return _join_qualified(schema, f"{relation}{suffix}")
 
 
+_POSTGRES_TABLE_PRIVILEGES = frozenset(
+    {"SELECT", "INSERT", "UPDATE", "DELETE", "TRUNCATE", "REFERENCES", "TRIGGER", "MAINTAIN"}
+)
+_POSTGRES_COLUMN_PRIVILEGES = frozenset({"SELECT", "INSERT", "UPDATE", "REFERENCES"})
+
+
+def _postgres_grantee(grantee_oid: int, grantee_name: str) -> Any:
+    """Render an ACL grantee returned by PostgreSQL's ``aclexplode``."""
+    from psycopg2 import sql as _pgsql
+
+    return _pgsql.SQL("PUBLIC") if grantee_oid == 0 else _pgsql.Identifier(grantee_name)
+
+
 class PostgresDestination(BaseSqlDestination):
     """Upsert or replace records into a PostgreSQL table.
 
@@ -656,6 +669,12 @@ class PostgresDestination(BaseSqlDestination):
         use_savepoint = sync_options.on_error == "skip"
         shadow_preexisted = self._swap_shadow_created
 
+        # RLS policies and swap do not compose: CREATE TABLE ... LIKE does not
+        # carry them over, and promoting the shadow would silently change the
+        # security boundary. Check before creating or populating the shadow so
+        # this path never reads/writes rows from an RLS-protected target.
+        self._ensure_swap_has_no_rls(cur, table)
+
         if not self._swap_shadow_created:
             cur.execute(_pgsql.SQL("DROP TABLE IF EXISTS {}").format(_qualified_ident(shadow)))
             cur.execute(
@@ -770,6 +789,16 @@ class PostgresDestination(BaseSqlDestination):
         from psycopg2 import sql as _pgsql
 
         old = self._old_name(table)
+        # The target may have acquired RLS after the last load batch. Recheck
+        # immediately before any rename; all later cutover work is in this
+        # same transaction, so a refusal leaves the live table untouched.
+        self._ensure_swap_has_no_rls(cur, table)
+        owner_name, table_acl, column_acl = self._snapshot_table_privileges(cur, table)
+        owned_sequences = self._owned_sequences(cur, table)
+        # Read the definitions before renaming, so that a self-referencing
+        # key still names the live table and resolves to the promoted one.
+        foreign_keys = self._outgoing_foreign_keys(cur, table)
+
         # Single transaction: original->old, shadow->original.
         # ALTER TABLE ... RENAME TO takes a bare relation name on the RHS;
         # the schema is preserved automatically.
@@ -785,8 +814,271 @@ class PostgresDestination(BaseSqlDestination):
                 _pgsql.Identifier(_relation_name(table)),
             )
         )
+
+        self._carry_identity_positions(cur, old=old, new=table)
+
+        # A SERIAL default in the shadow still points at the original
+        # sequence. Re-own it before dropping the old table, without CASCADE,
+        # so PostgreSQL does not remove the sequence with the old relation.
+        for sequence, column in owned_sequences:
+            cur.execute(
+                _pgsql.SQL("ALTER SEQUENCE {} OWNED BY {}.{}").format(
+                    _qualified_ident(sequence),
+                    _qualified_ident(table),
+                    _pgsql.Identifier(column),
+                )
+            )
+
+        # CREATE TABLE ... LIKE can pick up the current role's default ACLs.
+        # Clear those ACLs from the promoted table, then reproduce the live
+        # table's table- and column-level grants exactly, including PUBLIC and
+        # grant options. Do this before changing ownership so the swap role
+        # still has the authority it had when it created the shadow.
+        self._restore_table_privileges(
+            cur,
+            table,
+            owner_name=owner_name,
+            table_acl=table_acl,
+            column_acl=column_acl,
+        )
         cur.execute(_pgsql.SQL("DROP TABLE {}").format(_qualified_ident(old)))
+        # LIKE does not copy foreign keys. Adding them validates the new rows;
+        # a violation rolls the whole cutover back.
+        for name, definition in foreign_keys:
+            cur.execute(
+                _pgsql.SQL("ALTER TABLE {} ADD CONSTRAINT {} {}").format(
+                    _qualified_ident(table),
+                    _pgsql.Identifier(name),
+                    _pgsql.SQL(definition),
+                )
+            )
         conn.commit()
+
+    def _outgoing_foreign_keys(self, cur: Any, table: str) -> list[tuple[str, str]]:
+        """Return ``(name, definition)`` for the foreign keys declared on *table*."""
+        schema, relation = _split_qualified(table)
+        schema_predicate = "current_schema()" if schema is None else "%s"
+        query = (
+            "SELECT con.conname, pg_get_constraintdef(con.oid) "
+            "FROM pg_constraint con JOIN pg_class c ON c.oid = con.conrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE con.contype = 'f' AND con.conparentid = 0 "
+            f"AND n.nspname = {schema_predicate} AND c.relname = %s ORDER BY con.conname"
+        )
+        params: tuple[Any, ...] = (relation,) if schema is None else (schema, relation)
+        cur.execute(query, params)
+        return [(str(row[0]), str(row[1])) for row in cur.fetchall()]
+
+    def _carry_identity_positions(self, cur: Any, *, old: str, new: str) -> None:
+        """Keep identity columns from handing out values the old table used.
+
+        The promoted table's identity sequences start over, so move each one
+        to the old sequence's position when that is further along.
+        """
+        promoted = self._identity_sequences(cur, new)
+        for column, (sequence, increment) in self._identity_sequences(cur, old).items():
+            positions: list[tuple[int, bool]] = []
+            for name in (sequence, promoted[column][0]):
+                cur.execute(f"SELECT last_value, is_called FROM {name}")
+                last_value, is_called = cur.fetchone()
+                positions.append((int(last_value), bool(is_called)))
+            (old_value, old_called), (new_value, new_called) = positions
+            ahead = (old_value - new_value) * increment
+            if ahead > 0 or (ahead == 0 and old_called and not new_called):
+                cur.execute(
+                    "SELECT setval(%s, %s, %s)", (promoted[column][0], old_value, old_called)
+                )
+
+    def _identity_sequences(self, cur: Any, table: str) -> dict[str, tuple[str, int]]:
+        """Return ``column -> (quoted sequence name, increment)`` for identity columns."""
+        schema, relation = _split_qualified(table)
+        schema_predicate = "current_schema()" if schema is None else "%s"
+        query = (
+            "SELECT a.attname, format('%%I.%%I', seq_n.nspname, seq.relname), s.seqincrement "
+            "FROM pg_attribute a "
+            "JOIN pg_class c ON c.oid = a.attrelid "
+            "JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "JOIN pg_depend d ON d.refobjid = c.oid AND d.refobjsubid = a.attnum "
+            "AND d.deptype = 'i' "
+            "JOIN pg_class seq ON seq.oid = d.objid "
+            "JOIN pg_namespace seq_n ON seq_n.oid = seq.relnamespace "
+            "JOIN pg_sequence s ON s.seqrelid = seq.oid "
+            f"WHERE a.attidentity <> '' AND n.nspname = {schema_predicate} "
+            "AND c.relname = %s"
+        )
+        params: tuple[Any, ...] = (relation,) if schema is None else (schema, relation)
+        cur.execute(query, params)
+        return {str(row[0]): (str(row[1]), int(row[2])) for row in cur.fetchall()}
+
+    def _ensure_swap_has_no_rls(self, cur: Any, table: str) -> None:
+        """Refuse swap for a table with any row-level security metadata."""
+        schema, relation = _split_qualified(table)
+        query = (
+            "SELECT c.relrowsecurity, c.relforcerowsecurity, "
+            "EXISTS (SELECT 1 FROM pg_policy p WHERE p.polrelid = c.oid) "
+            "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = "
+            + ("current_schema()" if schema is None else "%s")
+            + " AND c.relname = %s"
+        )
+        params: tuple[Any, ...] = (relation,) if schema is None else (schema, relation)
+        cur.execute(query, params)
+        row = cur.fetchone()
+        if row is not None and any(bool(value) for value in row):
+            raise ValueError(
+                f"replace_strategy: swap is not supported for PostgreSQL table {table!r} "
+                "with row-level security enabled, forced, or policies present; "
+                "use replace_strategy: truncate"
+            )
+
+    def _snapshot_table_privileges(
+        self, cur: Any, table: str
+    ) -> tuple[
+        str,
+        list[tuple[int, str, str, bool]],
+        dict[str, list[tuple[int, str, str, bool]]],
+    ]:
+        """Read effective table/column ACLs, including implicit owner ACLs."""
+        schema, relation = _split_qualified(table)
+        schema_predicate = "current_schema()" if schema is None else "%s"
+        table_query = (
+            "SELECT c.relowner, pg_get_userbyid(c.relowner), acl.grantee, "
+            "pg_get_userbyid(acl.grantee), acl.privilege_type, acl.is_grantable "
+            "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "CROSS JOIN LATERAL aclexplode(COALESCE(c.relacl, acldefault('r', c.relowner))) acl "
+            f"WHERE n.nspname = {schema_predicate} AND c.relname = %s"
+        )
+        params: tuple[Any, ...] = (relation,) if schema is None else (schema, relation)
+        cur.execute(table_query, params)
+        rows = cur.fetchall()
+        if not rows:
+            raise ValueError(f"PostgreSQL table {table!r} disappeared during swap")
+
+        owner_name = str(rows[0][1])
+        table_acl = [(int(row[2]), str(row[3]), str(row[4]).upper(), bool(row[5])) for row in rows]
+
+        column_query = (
+            "SELECT a.attname, acl.grantee, pg_get_userbyid(acl.grantee), "
+            "acl.privilege_type, acl.is_grantable "
+            "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "JOIN pg_attribute a ON a.attrelid = c.oid AND a.attnum > 0 "
+            "AND NOT a.attisdropped "
+            # A NULL attacl means no explicit column grants; table ACLs still
+            # provide the owner's and any table-level privileges.
+            "CROSS JOIN LATERAL aclexplode(a.attacl) acl "
+            f"WHERE n.nspname = {schema_predicate} AND c.relname = %s"
+        )
+        cur.execute(column_query, params)
+        column_acl: dict[str, list[tuple[int, str, str, bool]]] = {}
+        for row in cur.fetchall():
+            column_acl.setdefault(str(row[0]), []).append(
+                (int(row[1]), str(row[2]), str(row[3]).upper(), bool(row[4]))
+            )
+        return owner_name, table_acl, column_acl
+
+    def _owned_sequences(self, cur: Any, table: str) -> list[tuple[str, str]]:
+        """Return ``(sequence, column)`` pairs owned by columns of *table*."""
+        schema, relation = _split_qualified(table)
+        schema_predicate = "current_schema()" if schema is None else "%s"
+        query = (
+            "SELECT seq_n.nspname, seq.relname, a.attname "
+            "FROM pg_class t JOIN pg_namespace t_n ON t_n.oid = t.relnamespace "
+            "JOIN pg_depend d ON d.refobjid = t.oid AND d.refobjsubid > 0 "
+            "AND d.deptype = 'a' "
+            "JOIN pg_class seq ON seq.oid = d.objid AND seq.relkind = 'S' "
+            "JOIN pg_namespace seq_n ON seq_n.oid = seq.relnamespace "
+            "JOIN pg_attribute a ON a.attrelid = t.oid AND a.attnum = d.refobjsubid "
+            f"WHERE t_n.nspname = {schema_predicate} AND t.relname = %s"
+        )
+        params: tuple[Any, ...] = (relation,) if schema is None else (schema, relation)
+        cur.execute(query, params)
+        return [(_join_qualified(str(row[0]), str(row[1])), str(row[2])) for row in cur.fetchall()]
+
+    def _restore_table_privileges(
+        self,
+        cur: Any,
+        table: str,
+        *,
+        owner_name: str,
+        table_acl: list[tuple[int, str, str, bool]],
+        column_acl: dict[str, list[tuple[int, str, str, bool]]],
+    ) -> None:
+        """Replace the promoted table's ACLs and owner with the live ones."""
+        from psycopg2 import sql as _pgsql
+
+        (
+            _current_owner_name,
+            current_table_acl,
+            current_column_acl,
+        ) = self._snapshot_table_privileges(cur, table)
+        cur.execute(
+            _pgsql.SQL("REVOKE ALL PRIVILEGES ON TABLE {} FROM PUBLIC").format(
+                _qualified_ident(table)
+            )
+        )
+        for grantee_oid, grantee_name, privilege, _grantable in {
+            (row[0], row[1], row[2], row[3]) for row in current_table_acl
+        }:
+            if privilege not in _POSTGRES_TABLE_PRIVILEGES:
+                raise ValueError(f"unsupported PostgreSQL table privilege {privilege!r}")
+            cur.execute(
+                _pgsql.SQL("REVOKE {} ON TABLE {} FROM {}").format(
+                    _pgsql.SQL(privilege),
+                    _qualified_ident(table),
+                    _postgres_grantee(grantee_oid, grantee_name),
+                )
+            )
+
+        for column, entries in current_column_acl.items():
+            for grantee_oid, grantee_name, privilege, _grantable in {
+                (row[0], row[1], row[2], row[3]) for row in entries
+            }:
+                if privilege not in _POSTGRES_COLUMN_PRIVILEGES:
+                    raise ValueError(f"unsupported PostgreSQL column privilege {privilege!r}")
+                cur.execute(
+                    _pgsql.SQL("REVOKE {} ({}) ON TABLE {} FROM {}").format(
+                        _pgsql.SQL(privilege),
+                        _pgsql.Identifier(column),
+                        _qualified_ident(table),
+                        _postgres_grantee(grantee_oid, grantee_name),
+                    )
+                )
+
+        for grantee_oid, grantee_name, privilege, grantable in table_acl:
+            if privilege not in _POSTGRES_TABLE_PRIVILEGES:
+                raise ValueError(f"unsupported PostgreSQL table privilege {privilege!r}")
+            grant_option = _pgsql.SQL(" WITH GRANT OPTION") if grantable else _pgsql.SQL("")
+            cur.execute(
+                _pgsql.SQL("GRANT {} ON TABLE {} TO {}{}").format(
+                    _pgsql.SQL(privilege),
+                    _qualified_ident(table),
+                    _postgres_grantee(grantee_oid, grantee_name),
+                    grant_option,
+                )
+            )
+
+        for column, entries in column_acl.items():
+            for grantee_oid, grantee_name, privilege, grantable in entries:
+                if privilege not in _POSTGRES_COLUMN_PRIVILEGES:
+                    raise ValueError(f"unsupported PostgreSQL column privilege {privilege!r}")
+                grant_option = _pgsql.SQL(" WITH GRANT OPTION") if grantable else _pgsql.SQL("")
+                cur.execute(
+                    _pgsql.SQL("GRANT {} ({}) ON TABLE {} TO {}{}").format(
+                        _pgsql.SQL(privilege),
+                        _pgsql.Identifier(column),
+                        _qualified_ident(table),
+                        _postgres_grantee(grantee_oid, grantee_name),
+                        grant_option,
+                    )
+                )
+
+        # OWNER is deliberately last: the swap role owns the shadow while
+        # grants are being rebuilt, and ALTER OWNER itself is transactional.
+        cur.execute(
+            _pgsql.SQL("ALTER TABLE {} OWNER TO {}").format(
+                _qualified_ident(table), _pgsql.Identifier(owner_name)
+            )
+        )
 
     def _build_mirror_delete(
         self,
