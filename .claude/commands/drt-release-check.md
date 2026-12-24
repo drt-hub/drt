@@ -32,7 +32,7 @@ Check that all documentation and version references are consistent before a drt 
 
 6. **ROADMAP.md** — add the shipped section: heading `## vX.Y.Z — <theme> ✅ Shipped YYYY-MM-DD`, a "Released as **vX.Y.Z** … See [CHANGELOG.md](CHANGELOG.md#xyz---yyyy-mm-dd) and the GitHub Release" line, one narrative paragraph, then `---`. ⚠️ Insert position: the recent-release cluster is **newest-first** — insert immediately BEFORE the previous release's section, not at the chronological end of the file.
 
-7. **CLAUDE.md** — new Current Status bullet at the top (dense, issue-linked, ends "No breaking changes — drop-in upgrade from vPREV").
+7. **CLAUDE.md** — update the version in the single `Current version` line (`scripts/release-check.sh` checks it). Do not add a per-release entry: release history belongs in `CHANGELOG.md`, and `CLAUDE.md` is loaded into every agent session.
 
 8. **README.md** — roadmap table ✅ for the new version; connectors table lists new destinations/sources; Quickstart current.
 
