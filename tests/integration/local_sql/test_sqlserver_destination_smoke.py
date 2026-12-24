@@ -1414,3 +1414,32 @@ def test_sqlserver_replace_swap_low_privilege_login_cannot_miss_hidden_dependenc
         _execute(sqlserver, "DROP SCHEMA drt_hidden")
         _execute(sqlserver, f"DROP USER {login}")
         _execute(sqlserver, f"DROP LOGIN {login}", database="master")
+
+
+def test_sqlserver_replace_swap_refuses_lob_data_on_another_filegroup(sqlserver: Any) -> None:
+    database = "drt_swap_lob"
+    admin = _connect(sqlserver, "master")
+    try:
+        admin.autocommit(True)
+        cur = admin.cursor()
+        cur.execute(f"CREATE DATABASE {database}")
+        cur.execute(f"ALTER DATABASE {database} ADD FILEGROUP lobs")
+        cur.execute(
+            f"ALTER DATABASE {database} ADD FILE (NAME = {database}_lobs, "
+            f"FILENAME = '/var/opt/mssql/data/{database}_lobs.ndf') TO FILEGROUP lobs"
+        )
+    finally:
+        admin.close()
+    table = "dbo.lob_target"
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {table} ([id] INT NULL, [body] NVARCHAR(MAX) NULL) TEXTIMAGE_ON lobs",
+        database=database,
+    )
+
+    with pytest.raises(ValueError, match="filegroup or table options"):
+        SQLServerDestination().load(
+            [{"id": 1, "body": "x"}],
+            _config(sqlserver, table, database=database),
+            SyncOptions(mode="replace", replace_strategy="swap"),
+        )

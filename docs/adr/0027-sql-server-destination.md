@@ -402,8 +402,8 @@ The first-release behavior is:
   plain target table with a run-unique short-suffix name and uses two quoted
   `sp_rename` calls plus the old-table `DROP` in one transaction during
   `finalize_sync`. The old name uses the same suffix, so fixed
-  `__drt_swap`/`__drt_old` names are never touched and concurrent runs cannot
-  share a shadow. Before staging and again at cutover,
+  `__drt_swap`/`__drt_old` names are never touched; an application lock lets only
+  one swap per table run at a time. Before staging and again at cutover,
   `sys.sql_expression_dependencies` (plus synonym metadata) is checked for
   views, procedures, functions, and triggers on other tables that reference the
   target by name; such targets are refused with an actionable
@@ -574,8 +574,8 @@ Costs and risks:
   method and remain unsupported until SQL Server has a bounded staging design.
 
 **Implementation status (2026-12-23):** This limitation note predates v1.5.0.
-`replace_strategy: truncate` is now supported. Swap, mirror, and true diff
-remain unsupported.
+`replace_strategy: truncate` is supported, and `replace_strategy: swap` is
+supported for plain tables. Mirror and true diff remain unsupported.
 
 ## Compatibility
 
