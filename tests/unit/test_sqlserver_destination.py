@@ -1523,6 +1523,19 @@ def test_replace_swap_metadata_fails_closed_on_incomplete_catalog_row() -> None:
         destination._validate_replace_swap_metadata(cur, _config())
 
 
+def test_replace_swap_metadata_query_failure_is_reported_as_configuration_error() -> None:
+    destination = SQLServerDestination()
+    _conn_obj, cur = _connection()
+    metadata_error = PermissionError("catalog permission denied")
+    cur.execute.side_effect = metadata_error
+
+    with pytest.raises(ValueError, match="cannot verify metadata") as raised:
+        destination._validate_replace_swap_metadata_by_name(cur, "dbo", "users", "dbo.users")
+
+    assert raised.value.__cause__ is metadata_error
+    cur.fetchone.assert_not_called()
+
+
 def test_replace_swap_cutover_acquires_schema_lock_before_catalog_checks() -> None:
     destination = SQLServerDestination()
     _conn_obj, cur = _connection()
@@ -1535,6 +1548,29 @@ def test_replace_swap_cutover_acquires_schema_lock_before_catalog_checks() -> No
     assert statements[1].startswith("ALTER TABLE [dbo].[users]")
     assert "LOCK_ESCALATION = TABLE" in statements[1]
     assert destination._swap_cutover_locked
+
+
+def test_replace_swap_lock_is_noop_when_cutover_lock_is_already_held() -> None:
+    destination = SQLServerDestination()
+    destination._swap_cutover_locked = True
+    _conn_obj, cur = _connection()
+
+    destination._lock_swap_tables(cur, "dbo.users", "dbo.users__drt_swap_deadbeef")
+
+    cur.execute.assert_not_called()
+    assert destination._swap_cutover_locked is True
+
+
+def test_replace_swap_lock_rejects_unknown_lock_escalation() -> None:
+    destination = SQLServerDestination()
+    _conn_obj, cur = _connection()
+    cur.fetchone.return_value = None
+
+    with pytest.raises(ValueError, match="cannot verify lock escalation"):
+        destination._lock_swap_tables(cur, "dbo.users", "dbo.users__drt_swap_deadbeef")
+
+    assert cur.execute.call_count == 1
+    assert destination._swap_cutover_locked is False
 
 
 def test_replace_swap_guard_cleanup_rolls_back_then_uses_a_second_transaction() -> None:
@@ -1555,6 +1591,54 @@ def test_replace_swap_guard_cleanup_rolls_back_then_uses_a_second_transaction() 
     cleanup_cur.execute.assert_called_once_with(
         "DROP TABLE IF EXISTS [dbo].[users__drt_swap_deadbeef]"
     )
+
+
+def test_replace_swap_guard_cleanup_skips_unowned_shadow() -> None:
+    destination = SQLServerDestination()
+    conn = MagicMock()
+
+    destination._cleanup_swap_shadow_after_guard(conn, MagicMock(), "dbo.users__drt_swap_deadbeef")
+
+    conn.rollback.assert_not_called()
+    conn.cursor.assert_not_called()
+    conn.commit.assert_not_called()
+
+
+def test_replace_swap_shadow_cleanup_after_rollback_skips_unowned_shadow() -> None:
+    destination = SQLServerDestination()
+    conn = MagicMock()
+
+    destination._drop_swap_shadow_after_confirmed_rollback(
+        conn, "dbo.users", "dbo.users__drt_swap_deadbeef", "dbo.users__drt_old_deadbeef"
+    )
+
+    conn.cursor.assert_not_called()
+    conn.commit.assert_not_called()
+    conn.rollback.assert_not_called()
+
+
+def test_replace_swap_shadow_cleanup_commit_failure_is_delivery_unknown() -> None:
+    destination = SQLServerDestination()
+    destination._swap_shadow_created = True
+    destination._swap_shadow_name = "dbo.users__drt_swap_deadbeef"
+    conn = MagicMock()
+    cleanup_cur = conn.cursor.return_value
+    commit_error = RuntimeError("cleanup commit lost")
+    conn.commit.side_effect = commit_error
+
+    with pytest.raises(
+        DeliveryUnknownError, match="shadow cleanup commit delivery is unknown"
+    ) as raised:
+        destination._drop_swap_shadow_after_confirmed_rollback(
+            conn, "dbo.users", "dbo.users__drt_swap_deadbeef", "dbo.users__drt_old_deadbeef"
+        )
+
+    assert raised.value.cause is commit_error
+    cleanup_cur.execute.assert_called_once_with(
+        "DROP TABLE IF EXISTS [dbo].[users__drt_swap_deadbeef]"
+    )
+    cleanup_cur.close.assert_called_once_with()
+    conn.close.assert_called_once_with()
 
 
 def test_replace_swap_refuses_missing_target_before_creating_shadow() -> None:
@@ -1815,6 +1899,72 @@ def test_replace_swap_rename_error_survives_rollback_failure() -> None:
     assert conn.rollback_count == 1
     assert conn.commit_count == 0
     assert conn.catalog.working["dbo.users"] == "live rows"
+
+
+def test_replace_swap_cleanup_delivery_unknown_is_not_masked_after_rollback() -> None:
+    destination = SQLServerDestination()
+    conn = _SwapConnection()
+    destination._swap_shadow_created = True
+    destination._swap_shadow_name = conn.catalog.shadow
+    cutover_error = RuntimeError("cutover failed")
+    cleanup_error = DeliveryUnknownError(
+        "cleanup delivery unknown", cause=RuntimeError("commit lost"), attempt=1
+    )
+
+    with (
+        patch.object(destination, "_lock_swap_tables", side_effect=cutover_error),
+        patch.object(
+            destination, "_drop_swap_shadow_after_confirmed_rollback", side_effect=cleanup_error
+        ) as cleanup,
+        pytest.raises(DeliveryUnknownError) as raised,
+    ):
+        destination._complete_swap(
+            conn,
+            conn.cursor(),
+            "dbo.users",
+            "dbo.users__drt_swap_deadbeef",
+        )
+
+    assert raised.value is cleanup_error
+    cleanup.assert_called_once_with(
+        conn, "dbo.users", "dbo.users__drt_swap_deadbeef", "dbo.users__drt_old_deadbeef"
+    )
+    assert conn.catalog.working == conn.catalog.committed
+    assert conn.catalog.working["dbo.users"] == "live rows"
+    assert conn.catalog.working[conn.catalog.shadow] == "replacement rows"
+    assert not any("DROP TABLE" in statement for statement in conn.catalog.execute_calls)
+
+
+def test_replace_swap_cleanup_failure_after_rollback_preserves_table_objects() -> None:
+    destination = SQLServerDestination()
+    conn = _SwapConnection()
+    destination._swap_shadow_created = True
+    destination._swap_shadow_name = conn.catalog.shadow
+    cutover_error = RuntimeError("cutover failed")
+    cleanup_error = RuntimeError("shadow cleanup failed")
+
+    with (
+        patch.object(destination, "_lock_swap_tables", side_effect=cutover_error),
+        patch.object(
+            destination, "_drop_swap_shadow_after_confirmed_rollback", side_effect=cleanup_error
+        ) as cleanup,
+        pytest.raises(
+            RuntimeError, match="cutover rolled back, but cleanup of this run's shadow"
+        ) as raised,
+    ):
+        destination._complete_swap(
+            conn,
+            conn.cursor(),
+            "dbo.users",
+            "dbo.users__drt_swap_deadbeef",
+        )
+
+    assert raised.value.__cause__ is cleanup_error
+    cleanup.assert_called_once()
+    assert conn.catalog.working == conn.catalog.committed
+    assert conn.catalog.working["dbo.users"] == "live rows"
+    assert conn.catalog.working[conn.catalog.shadow] == "replacement rows"
+    assert not any("DROP TABLE" in statement for statement in conn.catalog.execute_calls)
 
 
 def test_replace_swap_failed_old_drop_rolls_cutover_back() -> None:

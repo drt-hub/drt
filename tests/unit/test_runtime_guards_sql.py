@@ -459,6 +459,37 @@ def test_swap_cleanup_failure_does_not_mask_unforced_guard_trip() -> None:
     conn.rollback.assert_called_once()
 
 
+def test_swap_lock_failure_cleanup_failure_preserves_original_error_and_resets_state() -> None:
+    destination = MySQLDestination()
+    destination._swap_shadow_created = True
+    destination._swap_table = "scores"
+    options = SyncOptions(mode="replace", replace_strategy="swap", guards={"max_deletes": 0})
+    conn = _conn()
+    lock_error = RuntimeError("lock failed")
+    cleanup_error = RuntimeError("cleanup failed")
+
+    with (
+        patch.object(MySQLDestination, "_connect", return_value=conn),
+        patch.object(destination, "_lock_swap_tables", side_effect=lock_error) as lock_swap,
+        patch.object(
+            destination, "_cleanup_swap_shadow_after_guard", side_effect=cleanup_error
+        ) as cleanup,
+        pytest.raises(RuntimeError) as raised,
+    ):
+        conn.rollback.side_effect = RuntimeError("rollback failed")
+        destination.finalize_sync(_mysql_config(), options)
+
+    assert raised.value is lock_error
+    lock_swap.assert_called_once_with(conn.cursor.return_value, "scores", "scores__drt_swap")
+    cleanup.assert_called_once_with(conn, conn.cursor.return_value, "scores__drt_swap")
+    conn.rollback.assert_called_once_with()
+    assert any(
+        "cleanup failed after cutover lock failure" in note for note in raised.value._drt_notes
+    )
+    assert destination._swap_shadow_created is False
+    assert destination._swap_table is None
+
+
 def test_forced_swap_trip_survives_post_commit_drop_failure() -> None:
     destination = MySQLDestination()
     destination._swap_shadow_created = True
