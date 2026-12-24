@@ -100,6 +100,7 @@ class SQLServerDestination(BaseSqlDestination):
         self._swap_shadow_name: str | None = None
         self._swap_suffix: str | None = None
         self._swap_cutover_locked = False
+        self._swap_schema_fingerprint: tuple[tuple[Any, ...], ...] | None = None
 
     def reset_write_state(
         self,
@@ -118,6 +119,7 @@ class SQLServerDestination(BaseSqlDestination):
         self._swap_shadow_name = None
         self._swap_suffix = None
         self._swap_cutover_locked = False
+        self._swap_schema_fingerprint = None
 
     def supported_modes(self) -> frozenset[str]:
         """SQL Server supports replace, but not mirror."""
@@ -1287,7 +1289,9 @@ class SQLServerDestination(BaseSqlDestination):
             "WHERE ep.class = 1 AND ep.major_id = t.object_id) THEN 1 ELSE 0 END, "
             "CASE WHEN EXISTS (SELECT 1 FROM sys.partitions AS p "
             "WHERE p.object_id = t.object_id AND p.data_compression <> 0) "
-            "THEN 1 ELSE 0 END "
+            "THEN 1 ELSE 0 END, "
+            "CASE WHEN EXISTS (SELECT 1 FROM sys.fulltext_indexes AS fi "
+            "WHERE fi.object_id = t.object_id) THEN 1 ELSE 0 END "
             "FROM sys.tables AS t JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
             # Without VIEW DEFINITION, dependent views and security policies the
             # login cannot see would look like they do not exist.
@@ -1338,6 +1342,7 @@ class SQLServerDestination(BaseSqlDestination):
             "column encryption",
             "extended properties",
             "non-default compression",
+            "full-text indexes",
         )
         if len(row) != len(labels) + 1:
             raise ValueError(
@@ -1427,10 +1432,12 @@ class SQLServerDestination(BaseSqlDestination):
         if not self._swap_shadow_created:
             self._validate_replace_swap_metadata(cur, config)
             self._validate_replace_swap_dependencies(cur, config)
+            schema_fingerprint = self._read_replace_swap_schema_fingerprint(cur, config)
             cur.execute(
                 f"SELECT TOP (0) * INTO {bracket_quote_ident(shadow)} "
                 f"FROM {bracket_quote_ident(target)}"
             )
+            self._swap_schema_fingerprint = schema_fingerprint
             self._swap_shadow_created = True
             self._swap_table = target
             self._swap_shadow_name = shadow
@@ -1497,6 +1504,69 @@ class SQLServerDestination(BaseSqlDestination):
             raise ValueError("SQL Server replace-swap shadow table name exceeds 128 characters.")
         self._swap_suffix = suffix
         return f"{schema}.{shadow_relation}" if schema else shadow_relation
+
+    @staticmethod
+    def _replace_swap_schema_fingerprint_query() -> str:
+        """Return stable target metadata captured for the lifetime of a shadow."""
+        return (
+            "SELECT t.lock_escalation, t.lock_on_bulk_load, t.uses_ansi_nulls, "
+            "c.column_id, c.name, ty.name, c.max_length, c.precision, c.scale, "
+            "c.is_nullable, c.collation_name "
+            "FROM sys.tables AS t "
+            "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+            "JOIN sys.columns AS c ON c.object_id = t.object_id "
+            "JOIN sys.types AS ty ON ty.user_type_id = c.user_type_id "
+            "WHERE s.name = %s AND t.name = %s "
+            "ORDER BY c.column_id"
+        )
+
+    def _read_replace_swap_schema_fingerprint_by_name(
+        self, cur: Any, schema: str, table: str, display_name: str
+    ) -> tuple[tuple[Any, ...], ...]:
+        try:
+            cur.execute(self._replace_swap_schema_fingerprint_query(), (schema, table))
+            rows = cur.fetchall()
+        except Exception as exc:
+            raise ValueError(
+                f"SQL Server replace_strategy: swap cannot verify the schema of "
+                f"{display_name!r}; refusing the swap."
+            ) from exc
+        if not rows:
+            raise ValueError(
+                f"SQL Server replace_strategy: swap cannot verify the schema of "
+                f"{display_name!r}; the target is missing or has no visible columns."
+            )
+        if any(len(row) != 11 for row in rows):
+            raise ValueError(
+                f"SQL Server replace_strategy: swap schema metadata for "
+                f"{display_name!r} was incomplete; refusing the swap."
+            )
+        return tuple(tuple(row) for row in rows)
+
+    def _read_replace_swap_schema_fingerprint(
+        self, cur: Any, config: SQLServerDestinationConfig
+    ) -> tuple[tuple[Any, ...], ...]:
+        schema, table = _split_table(config.table, config.schema_)
+        return self._read_replace_swap_schema_fingerprint_by_name(
+            cur, schema, table, self._table_name(config)
+        )
+
+    def _validate_replace_swap_schema_fingerprint_by_name(
+        self, cur: Any, schema: str, table: str, display_name: str
+    ) -> None:
+        if self._swap_schema_fingerprint is None:
+            raise ValueError(
+                f"SQL Server replace_strategy: swap has no recorded schema fingerprint for "
+                f"{display_name!r}; refusing cutover."
+            )
+        current = self._read_replace_swap_schema_fingerprint_by_name(
+            cur, schema, table, display_name
+        )
+        if current != self._swap_schema_fingerprint:
+            raise ValueError(
+                f"SQL Server replace_strategy: swap refuses cutover because the schema or "
+                f"table options of {display_name!r} changed after staging."
+            )
 
     @staticmethod
     def _replace_truncate_preflight_query() -> str:
@@ -1983,6 +2053,10 @@ class SQLServerDestination(BaseSqlDestination):
             # changing the dependency picture between the check and rename.
             if not self._swap_cutover_locked:
                 self._lock_swap_tables(cur, table, shadow)
+            if self._swap_schema_fingerprint is not None:
+                self._validate_replace_swap_schema_fingerprint_by_name(
+                    cur, old_schema, old_relation, table
+                )
             self._validate_replace_swap_metadata_by_name(cur, old_schema, old_relation, table)
             self._validate_replace_swap_dependencies_by_name(cur, old_schema, old_relation, table)
 
@@ -2059,7 +2133,6 @@ class SQLServerDestination(BaseSqlDestination):
             raise
 
     def _lock_swap_tables(self, cur: Any, table: str, shadow: str) -> None:
-        del shadow
         if self._swap_cutover_locked:
             return
         schema, relation = _split_table(table, "dbo")
@@ -2072,7 +2145,7 @@ class SQLServerDestination(BaseSqlDestination):
         row = cur.fetchone()
         escalation = row[0] if row else None
         escalation_name = (
-            {0: "DISABLE", 1: "TABLE", 2: "AUTO"}.get(escalation)
+            {0: "TABLE", 1: "DISABLE", 2: "AUTO"}.get(escalation)
             if isinstance(escalation, int) and not isinstance(escalation, bool)
             else None
         )
@@ -2083,6 +2156,9 @@ class SQLServerDestination(BaseSqlDestination):
             )
         cur.execute(
             f"ALTER TABLE {bracket_quote_ident(table)} SET (LOCK_ESCALATION = {escalation_name})"
+        )
+        cur.execute(
+            f"ALTER TABLE {bracket_quote_ident(shadow)} SET (LOCK_ESCALATION = {escalation_name})"
         )
         self._swap_cutover_locked = True
 

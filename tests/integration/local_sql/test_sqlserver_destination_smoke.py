@@ -250,6 +250,9 @@ def test_sqlserver_replace_swap_cuts_over_plain_table_and_cleans_shadow(sqlserve
 
     assert destination.load([{"id": 1, "name": "one"}], config, options).success == 1
     assert destination.load([{"id": 2, "name": "two"}], config, options).success == 1
+    assert _rows(
+        sqlserver, f"SELECT [id], [name] FROM {bracket_quote_ident(table)} ORDER BY [id]"
+    ) == [(99, "stale")]
     destination.finalize_sync(config, options)
 
     assert _rows(
@@ -350,6 +353,55 @@ def test_sqlserver_replace_swap_cutover_rechecks_metadata_after_staging(sqlserve
     ]
 
 
+def test_sqlserver_replace_swap_refuses_schema_drift_after_staging(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_replace_swap_schema_drift"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL, [name] NVARCHAR(50) NULL)",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99, N'original')")
+    config = _config(sqlserver, table)
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+    destination = SQLServerDestination()
+    destination.load([{"id": 1, "name": "replacement"}], config, options)
+
+    _execute(sqlserver, f"ALTER TABLE {bracket_quote_ident(table)} ADD [added] INT NULL")
+    with pytest.raises(ValueError, match="schema or table options.*changed"):
+        destination.finalize_sync(config, options)
+
+    assert _rows(sqlserver, f"SELECT [id], [name], [added] FROM {bracket_quote_ident(table)}") == [
+        (99, "original", None)
+    ]
+    _drop(sqlserver, table)
+
+
+def test_sqlserver_replace_swap_preserves_lock_escalation(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_replace_swap_lock_escalation"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL)",
+    )
+    _execute(
+        sqlserver,
+        f"ALTER TABLE {bracket_quote_ident(table)} SET (LOCK_ESCALATION = DISABLE)",
+    )
+    config = _config(sqlserver, table)
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+    destination = SQLServerDestination()
+    destination.load([{"id": 1}], config, options)
+    destination.finalize_sync(config, options)
+
+    assert _rows(
+        sqlserver,
+        "SELECT lock_escalation FROM sys.tables AS t "
+        "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+        "WHERE s.name = N'dbo' AND t.name = N'drt_sqlserver_replace_swap_lock_escalation'",
+    ) == [(1,)]
+    _drop(sqlserver, table)
+
+
 def test_sqlserver_replace_swap_security_predicate_is_refused_before_staging(
     sqlserver: Any,
 ) -> None:
@@ -424,6 +476,11 @@ def test_sqlserver_replace_swap_schema_lock_blocks_concurrent_create_view(sqlser
     _execute(sqlserver, f"DROP VIEW IF EXISTS {bracket_quote_ident(view)}")
     _drop(sqlserver, table)
     _execute(sqlserver, f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL)")
+    _drop(sqlserver, f"{table}__drt_swap_test")
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(f'{table}__drt_swap_test')} ([id] INT NULL)",
+    )
     holder = _connect(sqlserver)
     contender = _connect(sqlserver)
     try:
@@ -442,6 +499,7 @@ def test_sqlserver_replace_swap_schema_lock_blocks_concurrent_create_view(sqlser
         holder.close()
         contender.close()
         _execute(sqlserver, f"DROP VIEW IF EXISTS {bracket_quote_ident(view)}")
+        _drop(sqlserver, f"{table}__drt_swap_test")
 
 
 def test_sqlserver_replace_swap_interleaved_runs_keep_snapshots_separate(sqlserver: Any) -> None:

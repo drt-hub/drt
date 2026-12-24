@@ -70,10 +70,18 @@ def _connection() -> tuple[MagicMock, MagicMock]:
 
 
 def _swap_metadata_row(*present_flags: int) -> tuple[int, ...]:
-    """Return the complete SQL Server swap metadata row (21 feature flags)."""
-    flags = list(present_flags) + [0] * (21 - len(present_flags))
-    assert len(flags) == 21
+    """Return the complete SQL Server swap metadata row (22 feature flags)."""
+    flags = list(present_flags) + [0] * (22 - len(present_flags))
+    assert len(flags) == 22
     return (42, *flags)
+
+
+def _swap_schema_fingerprint_row() -> tuple[Any, ...]:
+    return (0, 0, 1, 1, "id", "int", 4, 10, 0, 1, None)
+
+
+def _set_swap_staging_fetchall(cur: MagicMock) -> None:
+    cur.fetchall.side_effect = [[], [], [_swap_schema_fingerprint_row()]]
 
 
 class _SwapCatalog:
@@ -133,7 +141,7 @@ class _SwapCatalog:
         if "sys.security_predicates" in self.last_statement:
             return _swap_metadata_row()
         if "lock_escalation" in self.last_statement:
-            return (1,)
+            return (0,)
         if "sys.tables AS t" in self.last_statement and "object_id" in self.last_statement:
             return (42,) if self.old_exists else (None,)
         return (None,)
@@ -1503,7 +1511,7 @@ def test_replace_swap_refuses_each_uncloneable_table_feature(
 ) -> None:
     destination = SQLServerDestination()
     conn, cur = _connection()
-    row = [0] * 22
+    row = [0] * 23
     row[0] = 1
     row[feature_index + 1] = 1
     cur.fetchone.return_value = tuple(row)
@@ -1536,10 +1544,59 @@ def test_replace_swap_metadata_query_failure_is_reported_as_configuration_error(
     cur.fetchone.assert_not_called()
 
 
+def test_replace_swap_metadata_refuses_full_text_indexes() -> None:
+    destination = SQLServerDestination()
+    _conn_obj, cur = _connection()
+    cur.fetchone.return_value = _swap_metadata_row(
+        0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1
+    )
+
+    with pytest.raises(ValueError, match="full-text indexes"):
+        destination._validate_replace_swap_metadata(cur, _config())
+
+    query = str(cur.execute.call_args.args[0])
+    assert "sys.fulltext_indexes AS fi" in query
+    assert "fi.object_id = t.object_id" in query
+    assert "is_fulltext_enabled" not in query
+
+
+def test_replace_swap_schema_fingerprint_contains_column_shape_and_table_options() -> None:
+    query = SQLServerDestination._replace_swap_schema_fingerprint_query()
+
+    for column in (
+        "c.column_id",
+        "c.name",
+        "ty.name",
+        "c.max_length",
+        "c.precision",
+        "c.scale",
+        "c.is_nullable",
+        "c.collation_name",
+        "t.lock_escalation",
+        "t.lock_on_bulk_load",
+        "t.uses_ansi_nulls",
+    ):
+        assert column in query
+
+
+def test_replace_swap_schema_drift_is_refused_under_cutover_lock() -> None:
+    destination = SQLServerDestination()
+    destination._swap_schema_fingerprint = (_swap_schema_fingerprint_row(),)
+    _conn_obj, cur = _connection()
+    changed = list(_swap_schema_fingerprint_row())
+    changed[6] = 8
+    cur.fetchall.return_value = [tuple(changed)]
+
+    with pytest.raises(ValueError, match="schema or table options.*changed"):
+        destination._validate_replace_swap_schema_fingerprint_by_name(
+            cur, "dbo", "users", "dbo.users"
+        )
+
+
 def test_replace_swap_cutover_acquires_schema_lock_before_catalog_checks() -> None:
     destination = SQLServerDestination()
     _conn_obj, cur = _connection()
-    cur.fetchone.return_value = (1,)
+    cur.fetchone.return_value = (0,)
 
     destination._lock_swap_tables(cur, "dbo.users", "dbo.users__drt_swap_deadbeef")
 
@@ -1547,7 +1604,21 @@ def test_replace_swap_cutover_acquires_schema_lock_before_catalog_checks() -> No
     assert "lock_escalation" in statements[0]
     assert statements[1].startswith("ALTER TABLE [dbo].[users]")
     assert "LOCK_ESCALATION = TABLE" in statements[1]
+    assert statements[2].startswith("ALTER TABLE [dbo].[users__drt_swap_deadbeef]")
+    assert "LOCK_ESCALATION = TABLE" in statements[2]
     assert destination._swap_cutover_locked
+
+
+@pytest.mark.parametrize(("escalation", "name"), [(0, "TABLE"), (1, "DISABLE"), (2, "AUTO")])
+def test_replace_swap_copies_live_lock_escalation_to_shadow(escalation: int, name: str) -> None:
+    destination = SQLServerDestination()
+    _conn_obj, cur = _connection()
+    cur.fetchone.return_value = (escalation,)
+
+    destination._lock_swap_tables(cur, "dbo.users", "dbo.users__drt_swap_deadbeef")
+
+    statements = [str(call.args[0]) for call in cur.execute.call_args_list]
+    assert sum(f"LOCK_ESCALATION = {name}" in statement for statement in statements) == 2
 
 
 def test_replace_swap_lock_is_noop_when_cutover_lock_is_already_held() -> None:
@@ -1667,7 +1738,7 @@ def test_replace_swap_leaves_deterministic_shadow_name_alone() -> None:
     destination = SQLServerDestination()
     conn, cur = _connection()
     cur.fetchone.side_effect = [(1,), _swap_metadata_row()]
-    cur.fetchall.return_value = []
+    _set_swap_staging_fetchall(cur)
 
     destination._load_replace_swap(
         conn,
@@ -1684,6 +1755,7 @@ def test_replace_swap_leaves_deterministic_shadow_name_alone() -> None:
         statement == "DROP TABLE IF EXISTS [dbo].[users__drt_swap]" for statement in statements
     )
     assert any("users__drt_swap_" in statement for statement in statements)
+    assert destination._swap_schema_fingerprint == (_swap_schema_fingerprint_row(),)
 
 
 def test_replace_swap_refuses_sql_expression_dependency_before_staging() -> None:
@@ -1710,7 +1782,7 @@ def test_replace_swap_skip_restores_first_batch_shadow_after_rollback() -> None:
     destination = SQLServerDestination()
     conn, cur = _connection()
     cur.fetchone.side_effect = [(1,), _swap_metadata_row()]
-    cur.fetchall.return_value = []
+    _set_swap_staging_fetchall(cur)
 
     def execute(statement: str, params: Any = None) -> None:
         if statement.startswith("INSERT") and params == (2,):
@@ -1773,7 +1845,7 @@ def test_replace_swap_fail_mode_drops_partial_shadow_and_resets_state() -> None:
     destination = SQLServerDestination()
     conn, cur = _connection()
     cur.fetchone.side_effect = [(1,), _swap_metadata_row()]
-    cur.fetchall.return_value = []
+    _set_swap_staging_fetchall(cur)
 
     def execute(statement: str, params: Any = None) -> None:
         if statement.startswith("INSERT"):
@@ -2015,7 +2087,7 @@ def test_replace_swap_uses_quoted_sp_rename_without_begin_transaction() -> None:
     destination = SQLServerDestination()
     load_conn, load_cur = _connection()
     load_cur.fetchone.side_effect = [(1,), _swap_metadata_row()]
-    load_cur.fetchall.return_value = []
+    _set_swap_staging_fetchall(load_cur)
     config = _config(table="dbo.weird]name")
     options = SyncOptions(mode="replace", replace_strategy="swap")
     destination._load_replace_swap(
@@ -2030,7 +2102,7 @@ def test_replace_swap_uses_quoted_sp_rename_without_begin_transaction() -> None:
 
     finalize_conn, finalize_cur = _connection()
     finalize_cur.fetchone.side_effect = [(1,), _swap_metadata_row(), (None,)]
-    finalize_cur.fetchall.return_value = []
+    finalize_cur.fetchall.side_effect = [[_swap_schema_fingerprint_row()], []]
     with patch.object(destination, "_dialect_connect", return_value=finalize_conn):
         destination.finalize_sync(config, options)
 

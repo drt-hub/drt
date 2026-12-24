@@ -44,9 +44,12 @@ sync:
   mode: replace
   replace_strategy: swap      # truncate (default) | swap
 ```
-Each batch commits separately, so readers can see a partly loaded table while the
-sync runs. With `on_error: skip`, rows that fail are missing from the table until a
-later run succeeds, and the run reports them as failed.
+With `replace_strategy: truncate`, each batch commits separately, so readers can
+see an empty or partly loaded table while the sync runs. With `replace_strategy:
+swap`, readers continue to see the old complete table until cutover; the staged
+replacement is not visible through the target name. With `on_error: skip`, rows
+that fail are missing from the replacement until a later run succeeds, and the
+run reports them as failed.
 
 A model that returns no rows leaves the table as it is, like `mode: replace` on every
 other destination.
@@ -107,16 +110,21 @@ available and does not leave an old-name object blocking the next run. The
 fixed names `<table>__drt_swap` and `<table>__drt_old` are never touched, and
 concurrent runs do not share a shadow.
 
-The target must already exist and be a plain table. Before staging, and again
-immediately before cutover, drt takes a schema-modification lock on the target
-and refuses if SQL Server reports a view, procedure, function, trigger on
-another table, or synonym referencing the target by name. The same fail-closed
-metadata check refuses anything that `SELECT INTO` would lose: security
+The target must already exist and be a plain table. Before staging, drt performs
+read-only metadata checks. Immediately before cutover, it takes a
+schema-modification lock on the target and refuses if SQL Server reports a view,
+procedure, function, trigger on another table, or synonym referencing the target
+by name. The same fail-closed metadata check refuses anything that `SELECT INTO`
+would lose: security
 predicates/policies, temporal current/history tables, memory optimization,
 change tracking, CDC, replication, partitioning, graph/ledger or
 external/FileTable features, masking, column encryption, extended properties,
-non-default compression, constraints, indexes, defaults, identity, table
-permissions, triggers, and computed/rowversion columns. Use
+non-default compression, full-text indexes, constraints, indexes, defaults,
+identity, table permissions, triggers, and computed/rowversion columns. drt also
+fingerprints every target column and the relevant table options when the shadow
+is created, then compares that fingerprint under the cutover lock. Any schema or
+option drift refuses the cutover. The promoted table keeps the live table's
+`LOCK_ESCALATION` setting. Use
 `replace_strategy: truncate` (or remove the dependency/feature) instead; drt
 does not recreate these features and does not touch the live table after a
 preflight refusal.
