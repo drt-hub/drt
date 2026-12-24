@@ -21,7 +21,6 @@ Example sync YAML:
 
 from __future__ import annotations
 
-import hashlib
 import json
 from typing import Any
 
@@ -107,10 +106,20 @@ class MySQLDestination(BaseSqlDestination):
         super().__init__()
         self._swap_lock_conn: Any | None = None
         self._swap_lock_table: str | None = None
+        self._swap_lock_name: str | None = None
+
+    def reset_write_state(
+        self,
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> None:
+        super().reset_write_state(config, sync_options)
+        self._reset_swap_state()
 
     def _reset_swap_state(self) -> None:
         super()._reset_swap_state()
         self._swap_lock_table = None
+        self._swap_lock_name = None
         lock_conn = self._swap_lock_conn
         self._swap_lock_conn = None
         if lock_conn is not None:
@@ -127,15 +136,18 @@ class MySQLDestination(BaseSqlDestination):
             self._reset_swap_state()
 
         schema, name = self._mysql_table_parts(table)
-        key = f"{schema or config.dbname}.{name}".casefold()
-        lock_name = "drt_swap:" + hashlib.sha1(key.encode()).hexdigest()
         lock_conn = self._connect(config)
         try:
             cur = lock_conn.cursor()
+            # DATABASE() covers dbname_env and connection strings.
+            cur.execute(
+                "SELECT CONCAT('drt_swap:', SHA1(LOWER(CONCAT("
+                "COALESCE(%s, DATABASE()), '.', %s))))",
+                (schema, name),
+            )
+            lock_name = str(self._first_value(cur.fetchone()))
             cur.execute("SELECT GET_LOCK(%s, 0)", (lock_name,))
-            row = cur.fetchone()
-            values = list(row.values()) if isinstance(row, dict) else row
-            if values is not None and values[0] == 0:
+            if self._first_value(cur.fetchone()) == 0:
                 raise ValueError(
                     f"MySQL replace_strategy: swap is already running for {table!r}; "
                     "wait for the other run to finish"
@@ -146,6 +158,53 @@ class MySQLDestination(BaseSqlDestination):
             raise
         self._swap_lock_conn = lock_conn
         self._swap_lock_table = table
+        self._swap_lock_name = lock_name
+
+    @staticmethod
+    def _first_value(row: Any) -> Any:
+        if isinstance(row, dict):
+            return next(iter(row.values()), None)
+        return None if row is None else row[0]
+
+    def _verify_swap_lock(self, table: str) -> None:
+        """The lock session idles for the whole sync; make sure it survived."""
+        if self._swap_lock_conn is None:
+            return
+        held = False
+        try:
+            cur = self._swap_lock_conn.cursor()
+            cur.execute("SELECT IS_USED_LOCK(%s) = CONNECTION_ID()", (self._swap_lock_name,))
+            held = bool(self._first_value(cur.fetchone()))
+        except Exception:  # noqa: BLE001 — a dead session no longer holds it
+            pass
+        if not held:
+            raise RuntimeError(
+                f"MySQL replace_strategy: swap refused for {table!r}: the swap lock was "
+                "lost during the sync, so another run may have changed the shadow. "
+                "The live table was not changed; run the sync again."
+            )
+
+    def _verify_shadow_columns(self, cur: Any, table: str, shadow: str) -> None:
+        """Refuse to publish a shadow whose columns no longer match the target."""
+        definitions = []
+        for relation in (table, shadow):
+            schema, name = self._mysql_table_parts(relation)
+            cur.execute(
+                "SELECT column_name, column_type, is_nullable, column_default, extra, "
+                "collation_name FROM information_schema.columns "
+                "WHERE table_schema = COALESCE(%s, DATABASE()) AND table_name = %s "
+                "ORDER BY ordinal_position",
+                (schema, name),
+            )
+            rows = cur.fetchall()
+            definitions.append(
+                [tuple(r.values()) if isinstance(r, dict) else tuple(r) for r in rows]
+            )
+        if definitions[0] != definitions[1]:
+            raise RuntimeError(
+                f"MySQL replace_strategy: swap refused for {table!r}: its columns changed "
+                "during the sync. The live table was not changed; run the sync again."
+            )
 
     @classmethod
     def backfill_unsupported_reason(cls, config: DestinationConfig) -> str | None:
@@ -817,7 +876,12 @@ class MySQLDestination(BaseSqlDestination):
         # MySQL can cache INFORMATION_SCHEMA table statistics for the session.
         # This is a metadata handoff, not a best-effort statistic: make this
         # one read fresh without requiring any additional privilege.
-        cur.execute("SET SESSION information_schema_stats_expiry = 0")
+        try:
+            cur.execute("SET SESSION information_schema_stats_expiry = 0")
+        except Exception as exc:  # noqa: BLE001
+            # 1193: MySQL 5.7 and MariaDB have no such variable and no cache.
+            if not exc.args or exc.args[0] != 1193:
+                raise
         if schema is None:
             cur.execute(
                 "SELECT AUTO_INCREMENT FROM information_schema.tables "
@@ -868,10 +932,12 @@ class MySQLDestination(BaseSqlDestination):
             # This is intentionally repeated immediately before RENAME: a
             # dependency can be added while a multi-batch sync is staging.
             self._validate_swap_target(cur, table)
+            self._verify_shadow_columns(cur, table, shadow)
             auto_increment = self._fresh_auto_increment(cur, table)
             if auto_increment is not None:
                 cur.execute(f"ALTER TABLE {shadow_q} AUTO_INCREMENT = {auto_increment}")
 
+            self._verify_swap_lock(table)
             # MySQL's multi-table RENAME is atomic in a single statement.
             cur.execute(f"RENAME TABLE {table_q} TO {old_q}, {shadow_q} TO {table_q}")
             conn.commit()

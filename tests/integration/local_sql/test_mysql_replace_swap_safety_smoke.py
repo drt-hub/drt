@@ -286,3 +286,72 @@ def test_mysql_swap_refuses_a_second_run_on_the_same_table() -> None:
                 assert cur.fetchall() == ((3, "third"),)
         finally:
             verify.close()
+
+
+def test_mysql_swap_on_servers_without_stats_expiry() -> None:
+    """MariaDB, like MySQL 5.7, has no information_schema_stats_expiry."""
+    require_docker()
+    with testcontainers_mysql.MySqlContainer("mariadb:11") as mysql:
+        conn = _connect(mysql)
+        try:
+            with conn.cursor() as cur:
+                cur.execute(
+                    "CREATE TABLE swap_old (id INT AUTO_INCREMENT PRIMARY KEY, value VARCHAR(8))"
+                )
+            conn.commit()
+        finally:
+            conn.close()
+
+        config = _config(mysql, "swap_old")
+        options = SyncOptions(mode="replace", replace_strategy="swap")
+        destination = MySQLDestination()
+        destination.load([{"id": 1, "value": "new"}], config, options)
+        destination.finalize_sync(config, options)
+        verify = _connect(mysql)
+        try:
+            with verify.cursor() as cur:
+                cur.execute("SELECT id, value FROM swap_old")
+                assert cur.fetchall() == ((1, "new"),)
+        finally:
+            verify.close()
+
+
+@pytest.mark.parametrize("change", ["column", "lock", "abandoned"])
+def test_mysql_swap_guards_against_changes_during_the_run(change: str) -> None:
+    require_docker()
+    with testcontainers_mysql.MySqlContainer("mysql:8.4") as mysql:
+        admin = _admin(mysql)
+        try:
+            with admin.cursor() as cur:
+                cur.execute(f"CREATE TABLE {mysql.dbname}.guarded (id INT PRIMARY KEY)")
+            admin.commit()
+            config = _config(mysql, "guarded")
+            options = SyncOptions(mode="replace", replace_strategy="swap")
+            first = MySQLDestination()
+            first.load([{"id": 1}], config, options)
+            if change == "abandoned":
+                # The engine calls this on every exit, including a failed source.
+                first.reset_write_state(config, options)
+                second = MySQLDestination()
+                second.load([{"id": 2}], config, options)
+                second.finalize_sync(config, options)
+                expected = ((2,),)
+            else:
+                with admin.cursor() as cur:
+                    if change == "column":
+                        cur.execute(f"ALTER TABLE {mysql.dbname}.guarded ADD COLUMN extra INT")
+                        match = "columns changed"
+                    else:
+                        assert first._swap_lock_conn is not None
+                        cur.execute(f"KILL {first._swap_lock_conn.thread_id()}")
+                        match = "lock was lost"
+                admin.commit()
+                with pytest.raises(RuntimeError, match=match):
+                    first.finalize_sync(config, options)
+                expected = ()
+            admin.commit()
+            with admin.cursor() as cur:
+                cur.execute(f"SELECT id FROM {mysql.dbname}.guarded")
+                assert cur.fetchall() == expected
+        finally:
+            admin.close()
