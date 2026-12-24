@@ -191,6 +191,10 @@ class _PostgresRefreshConcurrentlyNotAllowed(Exception):
     """Marker for the unsupported transactional concurrent-refresh hook form."""
 
 
+class _SwapShadowOwnershipError(ValueError):
+    """The fixed-name swap shadow is no longer the one this run created."""
+
+
 def _postgres_hook_error_code(exc: BaseException) -> str:
     if isinstance(exc, _PostgresHookLeadingCommentNotAllowed):
         return "hook_leading_comment_not_allowed"
@@ -312,6 +316,24 @@ class PostgresDestination(BaseSqlDestination):
     Implements ConnectionTestable via test_connection(). Per-sync state, schema
     resolution, and mirror bookkeeping come from ``BaseSqlDestination``.
     """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._swap_shadow_oid: int | None = None
+        self._swap_lock_conn: Any | None = None
+        self._swap_lock_table: str | None = None
+
+    def _reset_swap_state(self) -> None:
+        super()._reset_swap_state()
+        self._swap_shadow_oid = None
+        self._swap_lock_table = None
+        lock_conn = self._swap_lock_conn
+        self._swap_lock_conn = None
+        if lock_conn is not None:
+            try:
+                lock_conn.close()
+            except Exception:  # pragma: no cover - best-effort lock cleanup
+                pass
 
     @classmethod
     def backfill_unsupported_reason(cls, config: DestinationConfig) -> str | None:
@@ -636,6 +658,184 @@ class PostgresDestination(BaseSqlDestination):
         sync_options: SyncOptions,
         config: PostgresDestinationConfig,
     ) -> SyncResult:
+        try:
+            return self._load_replace_swap_inner(
+                conn, cur, records, columns, table, sync_options, config
+            )
+        except Exception:
+            # The engine calls finalize_sync after a failed batch. Never let
+            # it mistake an unverified or partially staged shadow for data
+            # this run may promote. The shadow itself is left for the next
+            # run's fixed-name orphan cleanup.
+            self._reset_swap_state()
+            raise
+
+    def _acquire_swap_lock(self, config: PostgresDestinationConfig, table: str) -> None:
+        """Serialize runs for a fixed-name shadow until cutover or failure."""
+        if self._swap_lock_conn is not None:
+            if self._swap_lock_table == table:
+                return
+            self._reset_swap_state()
+
+        lock_conn = self._connect(config)
+        try:
+            lock_conn.autocommit = True
+            lock_cur = lock_conn.cursor()
+            lock_cur.execute(
+                "SELECT pg_try_advisory_lock(hashtext(%s))",
+                (_join_qualified(*_split_qualified(table)),),
+            )
+            row = lock_cur.fetchone()
+            if row is not None and not bool(row[0]):
+                raise ValueError(
+                    f"replace_strategy: swap is already running for PostgreSQL table {table!r}; "
+                    "use replace_strategy: truncate or wait for the other run to finish"
+                )
+        except Exception:
+            try:
+                lock_conn.close()
+            except Exception:  # pragma: no cover - best-effort lock cleanup
+                pass
+            raise
+        self._swap_lock_conn = lock_conn
+        self._swap_lock_table = table
+
+    def _relation_oid(self, cur: Any, relation: str) -> int | None:
+        schema, name = _split_qualified(relation)
+        cur.execute(
+            "SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname = "
+            + ("current_schema()" if schema is None else "%s")
+            + " AND c.relname = %s",
+            (name,) if schema is None else (schema, name),
+        )
+        row = cur.fetchone()
+        return None if row is None else int(row[0])
+
+    def _lock_and_verify_swap_shadow(self, cur: Any, shadow: str) -> None:
+        """Lock the shadow before checking that its catalog identity is ours."""
+        from psycopg2 import sql as _pgsql
+
+        cur.execute(
+            _pgsql.SQL("LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE").format(_qualified_ident(shadow))
+        )
+        actual_oid = self._relation_oid(cur, shadow)
+        if actual_oid is None or (
+            self._swap_shadow_oid is not None and actual_oid != self._swap_shadow_oid
+        ):
+            expected = self._swap_shadow_oid
+            raise _SwapShadowOwnershipError(
+                f"replace_strategy: swap shadow {shadow!r} is not owned by this run "
+                f"(expected OID {expected}, found {actual_oid}); the live table was not changed"
+            )
+        if self._swap_shadow_oid is None:
+            self._swap_shadow_oid = actual_oid
+
+    def _drop_owned_swap_shadow(self, cur: Any, shadow: str) -> None:
+        """Drop only a shadow whose locked OID still belongs to this run."""
+        from psycopg2 import sql as _pgsql
+
+        if self._relation_oid(cur, shadow) is None:
+            return
+        self._lock_and_verify_swap_shadow(cur, shadow)
+        cur.execute(_pgsql.SQL("DROP TABLE {}").format(_qualified_ident(shadow)))
+
+    def _ensure_swap_compatible(self, cur: Any, table: str) -> None:
+        """Reject table metadata that ``CREATE TABLE LIKE`` cannot reproduce."""
+        schema, relation = _split_qualified(table)
+        schema_predicate = "current_schema()" if schema is None else "%s"
+        query = (
+            "SELECT c.relkind, c.relispartition, c.relpersistence, c.relreplident, "
+            "EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhparent = c.oid), "
+            "EXISTS (SELECT 1 FROM pg_inherits i WHERE i.inhrelid = c.oid), "
+            "EXISTS (SELECT 1 FROM pg_publication_rel pr WHERE pr.prrelid = c.oid), "
+            "EXISTS (SELECT 1 FROM pg_trigger tg WHERE tg.tgrelid = c.oid "
+            "AND NOT tg.tgisinternal), "
+            "EXISTS (SELECT 1 FROM pg_rewrite rw WHERE rw.ev_class = c.oid) "
+            "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            f"WHERE n.nspname = {schema_predicate} AND c.relname = %s"
+        )
+        params: tuple[Any, ...] = (relation,) if schema is None else (schema, relation)
+        cur.execute(query, params)
+        row = cur.fetchone()
+        if row is None:
+            raise ValueError(f"PostgreSQL table {table!r} disappeared during swap")
+
+        (
+            relkind,
+            is_partition,
+            persistence,
+            replica_identity,
+            has_children,
+            has_parent,
+            explicit_pub,
+            has_triggers,
+            has_rules,
+        ) = row
+        reasons: list[str] = []
+        if str(relkind) != "r":
+            reasons.append("the target is not an ordinary table")
+        if bool(is_partition):
+            reasons.append("the target is a partition")
+        if str(relkind) == "p":
+            reasons.append("the target is partitioned")
+        if bool(has_parent) or bool(has_children):
+            reasons.append("the target participates in table inheritance")
+        if bool(explicit_pub):
+            reasons.append("the target has explicit publication membership")
+        if bool(has_triggers):
+            reasons.append("the target has triggers")
+        if bool(has_rules):
+            reasons.append("the target has rules")
+        if str(persistence) != "p":
+            reasons.append("the target is unlogged or temporary")
+        if str(replica_identity) != "d":
+            reasons.append("the target has non-default replica identity")
+        if reasons:
+            raise ValueError(
+                f"replace_strategy: swap is not supported for PostgreSQL table {table!r}: "
+                + "; ".join(reasons)
+                + "; use replace_strategy: truncate"
+            )
+
+    def _ensure_swap_owner_transfer_permitted(self, cur: Any, table: str) -> None:
+        """Check ownership transfer before creating any staged rows."""
+        schema, relation = _split_qualified(table)
+        schema_predicate = "current_schema()" if schema is None else "%s"
+        query = (
+            "SELECT pg_get_userbyid(c.relowner), current_user::text, "
+            "(SELECT rolsuper FROM pg_roles WHERE rolname = current_user), "
+            "pg_has_role(current_user, c.relowner, 'MEMBER'), "
+            "has_schema_privilege(pg_get_userbyid(c.relowner), n.oid, 'CREATE') "
+            "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            f"WHERE n.nspname = {schema_predicate} AND c.relname = %s"
+        )
+        params: tuple[Any, ...] = (relation,) if schema is None else (schema, relation)
+        cur.execute(query, params)
+        row = cur.fetchone()
+        if row is None:
+            raise ValueError(f"PostgreSQL table {table!r} disappeared during swap")
+        owner_name, current_user, is_superuser, can_set_role, owner_can_create = row
+        if str(owner_name) == str(current_user) or bool(is_superuser):
+            return
+        if not bool(can_set_role) or not bool(owner_can_create):
+            raise ValueError(
+                f"replace_strategy: swap cannot transfer PostgreSQL table {table!r} "
+                f"ownership from {current_user!r} to {owner_name!r}: the current user must "
+                "be able to SET ROLE to the owner and the owner must have CREATE on the "
+                "target schema; use replace_strategy: truncate"
+            )
+
+    def _load_replace_swap_inner(
+        self,
+        conn: Any,
+        cur: Any,
+        records: list[dict[str, Any]],
+        columns: list[str],
+        table: str,
+        sync_options: SyncOptions,
+        config: PostgresDestinationConfig,
+    ) -> SyncResult:
         """Build a shadow table per sync; atomic rename happens in finalize_sync.
 
         Each row's INSERT runs inside its own SAVEPOINT under ``on_error:
@@ -669,11 +869,20 @@ class PostgresDestination(BaseSqlDestination):
         use_savepoint = sync_options.on_error == "skip"
         shadow_preexisted = self._swap_shadow_created
 
+        self._acquire_swap_lock(config, table)
+        if shadow_preexisted:
+            # This is the first statement touching the fixed-name shadow in a
+            # later batch transaction. A changed OID means another actor
+            # replaced it; do not write, drop, or promote that relation.
+            self._lock_and_verify_swap_shadow(cur, shadow)
+
         # RLS policies and swap do not compose: CREATE TABLE ... LIKE does not
         # carry them over, and promoting the shadow would silently change the
         # security boundary. Check before creating or populating the shadow so
         # this path never reads/writes rows from an RLS-protected target.
         self._ensure_swap_has_no_rls(cur, table)
+        self._ensure_swap_compatible(cur, table)
+        self._ensure_swap_owner_transfer_permitted(cur, table)
 
         if not self._swap_shadow_created:
             cur.execute(_pgsql.SQL("DROP TABLE IF EXISTS {}").format(_qualified_ident(shadow)))
@@ -685,6 +894,8 @@ class PostgresDestination(BaseSqlDestination):
             )
             self._swap_shadow_created = True
             self._swap_table = table
+            self._swap_shadow_oid = self._relation_oid(cur, shadow)
+            self._lock_and_verify_swap_shadow(cur, shadow)
 
         schema_map = self._resolve_schema(config)
 
@@ -729,12 +940,9 @@ class PostgresDestination(BaseSqlDestination):
                         # an incomplete, multi-batch shadow into the live
                         # table instead of leaving it untouched.
                         cur = conn.cursor()
-                        cur.execute(
-                            _pgsql.SQL("DROP TABLE IF EXISTS {}").format(_qualified_ident(shadow))
-                        )
+                        self._drop_owned_swap_shadow(cur, shadow)
                         conn.commit()
-                        self._swap_shadow_created = False
-                        self._swap_table = None
+                        self._reset_swap_state()
                         return result
                     if not self._recover_row_savepoint(conn, cur):
                         # conn.rollback() already ran inside
@@ -752,14 +960,9 @@ class PostgresDestination(BaseSqlDestination):
                             # leave it -- only this batch's own rows were
                             # rolled back, not theirs.
                             cur = conn.cursor()
-                            cur.execute(
-                                _pgsql.SQL("DROP TABLE IF EXISTS {}").format(
-                                    _qualified_ident(shadow)
-                                )
-                            )
+                            self._drop_owned_swap_shadow(cur, shadow)
                             conn.commit()
-                            self._swap_shadow_created = False
-                            self._swap_table = None
+                            self._reset_swap_state()
                         return result
             base_index += len(run_records)
 
@@ -789,6 +992,17 @@ class PostgresDestination(BaseSqlDestination):
         from psycopg2 import sql as _pgsql
 
         old = self._old_name(table)
+        # The shadow is the first relation locked in the cutover transaction.
+        # Its OID is the run's ownership proof; a same-name replacement is
+        # never promoted or cleaned up by this run.
+        self._lock_and_verify_swap_shadow(cur, shadow)
+        # Block concurrent DDL, so that nothing changes between the checks and
+        # metadata snapshots below and the renames.
+        cur.execute(
+            _pgsql.SQL("LOCK TABLE {} IN ACCESS EXCLUSIVE MODE").format(_qualified_ident(table))
+        )
+        self._ensure_swap_compatible(cur, table)
+        self._ensure_swap_owner_transfer_permitted(cur, table)
         # The target may have acquired RLS after the last load batch. Recheck
         # immediately before any rename; all later cutover work is in this
         # same transaction, so a refusal leaves the live table untouched.
@@ -817,18 +1031,6 @@ class PostgresDestination(BaseSqlDestination):
 
         self._carry_identity_positions(cur, old=old, new=table)
 
-        # A SERIAL default in the shadow still points at the original
-        # sequence. Re-own it before dropping the old table, without CASCADE,
-        # so PostgreSQL does not remove the sequence with the old relation.
-        for sequence, column in owned_sequences:
-            cur.execute(
-                _pgsql.SQL("ALTER SEQUENCE {} OWNED BY {}.{}").format(
-                    _qualified_ident(sequence),
-                    _qualified_ident(table),
-                    _pgsql.Identifier(column),
-                )
-            )
-
         # CREATE TABLE ... LIKE can pick up the current role's default ACLs.
         # Clear those ACLs from the promoted table, then reproduce the live
         # table's table- and column-level grants exactly, including PUBLIC and
@@ -841,6 +1043,19 @@ class PostgresDestination(BaseSqlDestination):
             table_acl=table_acl,
             column_acl=column_acl,
         )
+
+        # A SERIAL default in the shadow still points at the original
+        # sequence. Re-own it before dropping the old table, without CASCADE,
+        # so PostgreSQL does not remove the sequence with the old relation.
+        for sequence, column in owned_sequences:
+            cur.execute(
+                _pgsql.SQL("ALTER SEQUENCE {} OWNED BY {}.{}").format(
+                    _qualified_ident(sequence),
+                    _qualified_ident(table),
+                    _pgsql.Identifier(column),
+                )
+            )
+
         cur.execute(_pgsql.SQL("DROP TABLE {}").format(_qualified_ident(old)))
         # LIKE does not copy foreign keys. Adding them validates the new rows;
         # a violation rolls the whole cutover back.
@@ -1011,6 +1226,18 @@ class PostgresDestination(BaseSqlDestination):
             current_table_acl,
             current_column_acl,
         ) = self._snapshot_table_privileges(cur, table)
+        # The owner changes first: a SERIAL sequence can only be attached to a
+        # table with the same owner, and ALTER OWNER is transactional.
+        # Avoid the transfer entirely when CREATE TABLE LIKE already gave the
+        # promoted shadow the live table's owner.
+        if _current_owner_name != owner_name:
+            cur.execute(
+                _pgsql.SQL("ALTER TABLE {} OWNER TO {}").format(
+                    _qualified_ident(table), _pgsql.Identifier(owner_name)
+                )
+            )
+            # Read the ACL again: the transfer renames the owner's entries.
+            _, current_table_acl, current_column_acl = self._snapshot_table_privileges(cur, table)
         cur.execute(
             _pgsql.SQL("REVOKE ALL PRIVILEGES ON TABLE {} FROM PUBLIC").format(
                 _qualified_ident(table)
@@ -1071,14 +1298,6 @@ class PostgresDestination(BaseSqlDestination):
                         grant_option,
                     )
                 )
-
-        # OWNER is deliberately last: the swap role owns the shadow while
-        # grants are being rebuilt, and ALTER OWNER itself is transactional.
-        cur.execute(
-            _pgsql.SQL("ALTER TABLE {} OWNER TO {}").format(
-                _qualified_ident(table), _pgsql.Identifier(owner_name)
-            )
-        )
 
     def _build_mirror_delete(
         self,
@@ -1225,10 +1444,9 @@ class PostgresDestination(BaseSqlDestination):
         """Hold the live and shadow tables stable from guard count through rename commit."""
         from psycopg2 import sql as _pgsql
 
+        self._lock_and_verify_swap_shadow(cur, shadow)
         cur.execute(
-            _pgsql.SQL("LOCK TABLE {}, {} IN SHARE ROW EXCLUSIVE MODE").format(
-                _qualified_ident(table), _qualified_ident(shadow)
-            )
+            _pgsql.SQL("LOCK TABLE {} IN SHARE ROW EXCLUSIVE MODE").format(_qualified_ident(table))
         )
 
     def _build_drop_table(self, table: str) -> Any:

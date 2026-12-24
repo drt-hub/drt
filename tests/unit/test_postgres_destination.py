@@ -49,9 +49,23 @@ def _config(**overrides: Any) -> PostgresDestinationConfig:
 
 def _fake_connection() -> MagicMock:
     conn = MagicMock()
-    conn.cursor.return_value = MagicMock()
-    conn.cursor.return_value.fetchone.return_value = None
-    conn.cursor.return_value.fetchall.return_value = []
+    cur = conn.cursor.return_value = MagicMock()
+    cur.fetchone.return_value = None
+    cur.fetchall.return_value = []
+
+    def fetchone() -> tuple[Any, ...] | None:
+        query = _query_text(cur.execute.call_args.args[0]) if cur.execute.call_args else ""
+        if "relrowsecurity" in query:
+            return cur.fetchone.return_value or (False, False, False)
+        if "c.relkind" in query:
+            return ("r", False, "p", "d", False, False, False, False, False)
+        if "rolsuper" in query:
+            return ("testuser", "testuser", True, True, True)
+        if "SELECT c.oid" in query:
+            return (123,)
+        return cur.fetchone.return_value
+
+    cur.fetchone.side_effect = fetchone
     return conn
 
 
@@ -809,6 +823,66 @@ class TestPostgresReplaceSwap:
         assert not any("CREATE TABLE" in sql for sql in sqls)
         conn.commit.assert_not_called()
 
+    @pytest.mark.parametrize(
+        "metadata, expected",
+        [
+            (("p", False, "p", "d", False, False, False, False, False), "partitioned"),
+            (("r", True, "p", "d", False, False, False, False, False), "partition"),
+            (("r", False, "p", "d", True, False, False, False, False), "inheritance"),
+            (("r", False, "u", "d", False, False, False, False, False), "unlogged"),
+            (("r", False, "p", "f", False, False, False, False, False), "replica identity"),
+            (("r", False, "p", "d", False, False, True, False, False), "publication"),
+            (("v", False, "p", "d", False, False, False, False, False), "ordinary table"),
+        ],
+    )
+    def test_swap_refuses_unreproducible_table_metadata(
+        self, metadata: tuple[Any, ...], expected: str
+    ) -> None:
+        cur = MagicMock()
+        cur.fetchone.return_value = metadata
+
+        with pytest.raises(ValueError, match=rf"{expected}.*replace_strategy: truncate"):
+            PostgresDestination()._ensure_swap_compatible(cur, "public.scores")
+
+    def test_swap_locks_shadow_before_rejecting_a_changed_oid(self) -> None:
+        cur = MagicMock()
+        cur.fetchone.return_value = (22,)
+        dest = PostgresDestination()
+        dest._swap_shadow_oid = 11
+
+        with pytest.raises(ValueError, match="not owned by this run"):
+            dest._lock_and_verify_swap_shadow(cur, "public.scores__drt_swap")
+
+        assert "LOCK TABLE" in _query_text(cur.execute.call_args_list[0].args[0])
+
+    def test_owner_transfer_preflight_fails_before_staging(self) -> None:
+        cur = MagicMock()
+        cur.fetchone.return_value = ("table_owner", "writer", False, False, True)
+
+        with pytest.raises(ValueError, match="SET ROLE.*CREATE.*replace_strategy: truncate"):
+            PostgresDestination()._ensure_swap_owner_transfer_permitted(cur, "public.scores")
+
+    def test_restore_privileges_skips_redundant_owner_transfer(self) -> None:
+        conn = _fake_connection()
+        cur = conn.cursor()
+        destination = PostgresDestination()
+        with patch.object(
+            destination,
+            "_snapshot_table_privileges",
+            return_value=("same_owner", [], {}),
+        ):
+            destination._restore_table_privileges(
+                cur,
+                "public.scores",
+                owner_name="same_owner",
+                table_acl=[],
+                column_acl={},
+            )
+
+        assert not any(
+            "OWNER TO" in _query_text(call.args[0]) for call in cur.execute.call_args_list
+        )
+
     @patch("drt.destinations.postgres.PostgresDestination._connect")
     def test_swap_finalize_renames_atomically(self, mock_connect: MagicMock) -> None:
         conn = _fake_connection()
@@ -990,10 +1064,11 @@ class TestPostgresReplaceSwap:
         assert result.success == 0
         # Rollback called on hard fail
         conn.rollback.assert_called()
-        # Cleanup DROP IF EXISTS issued after rollback
+        # The first-batch rollback already removed the shadow. Cleanup must
+        # not issue an unconditional DROP that could race with another owner.
         sqls = [_query_text(c[0][0]) for c in cur.execute.call_args_list]
         drops = [s for s in sqls if "DROP TABLE IF EXISTS" in s and "__drt_swap" in s]
-        assert len(drops) >= 2  # initial + cleanup
+        assert len(drops) == 1  # initial orphan cleanup only
         # State reset → finalize_sync must be a no-op (no RENAME issued)
         finalize_result = dest.finalize_sync(
             _config(), _options(mode="replace", replace_strategy="swap")
