@@ -633,6 +633,8 @@ class SyncOptions(BaseModel):
     # warehouse-persisted ledger is to recognize a duplicate *across*
     # separate `drt run` invocations (a retry tomorrow of a row sent today),
     # and folding run_id into the key would make every run's rows look new.
+    # Ignored with mode: replace and mode: mirror, which delete the rows a run
+    # does not send.
     idempotency_key: str | None = None
 
     # The owning sync's name, injected by SyncConfig after validation (not a

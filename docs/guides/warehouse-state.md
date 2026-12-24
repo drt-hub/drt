@@ -384,6 +384,15 @@ against `gcs`/`s3`'s own behavior rather than solved here:
   cross-process window for any backend; it needs a compare-and-set primitive none of the four
   backends' `StateStore` implementations currently have.
 
+### The idempotency ledger and full snapshots
+
+`state.idempotency` skips rows that an earlier run already delivered. `mode: replace` and
+`mode: mirror` delete every row a run does not send, so drt does not use the ledger for
+them. Versions 1.0.0 to 1.4.3 did use it with `mirror` and with `replace_strategy:
+truncate`: the second run removed the rows it had skipped and still reported success. If
+you used that combination, upgrade and run the sync once more; the full snapshot restores
+the missing rows.
+
 ## Project state and sync watermarks are independent
 
 Same rule as [remote state](remote-state.md#project-state-and-sync-watermarks-are-independent):
