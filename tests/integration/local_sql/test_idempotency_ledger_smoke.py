@@ -225,3 +225,51 @@ def test_a_second_run_with_one_new_row_keeps_the_rows_already_delivered(
             assert [row[0] for row in cursor.fetchall()] == [1, 2, 3, 4]
     finally:
         connection.close()
+
+
+def test_upsert_delivers_a_changed_row_and_a_change_back(
+    pg_profile: PostgresProfile, tmp_path: Path
+) -> None:
+    """Before the fix the second run skipped the row and the target stayed on "free"."""
+    connection = psycopg2.connect(
+        host=pg_profile.host,
+        port=pg_profile.port,
+        dbname=pg_profile.dbname,
+        user=pg_profile.user,
+        password=pg_profile.password,
+    )
+    connection.autocommit = True
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("CREATE TABLE accounts (id INT PRIMARY KEY, plan TEXT)")
+            sync = SyncConfig.model_validate(
+                {
+                    "name": "accounts",
+                    "model": "SELECT 1",
+                    "destination": {
+                        "type": "postgres",
+                        "host": pg_profile.host,
+                        "port": pg_profile.port,
+                        "dbname": pg_profile.dbname,
+                        "user": pg_profile.user,
+                        "password": pg_profile.password,
+                        "table": "public.accounts",
+                        "upsert_key": ["id"],
+                    },
+                    "sync": {"mode": "upsert"},
+                }
+            )
+            for plan in ("free", "team", "free"):
+                result = run_sync(
+                    sync,
+                    FakeSource([{"id": 1, "plan": plan}]),
+                    PostgresDestination(),
+                    pg_profile,
+                    tmp_path,
+                    idempotency_ledger=PostgresWarehouseIdempotencyLedger(pg_profile),
+                )
+                assert result.failed == 0, result.errors
+                cursor.execute("SELECT plan FROM accounts WHERE id = 1")
+                assert cursor.fetchone() == (plan,)
+    finally:
+        connection.close()

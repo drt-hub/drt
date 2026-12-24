@@ -120,6 +120,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   ledger is now ignored for both modes. Affects 1.0.0 to 1.4.3 with PostgreSQL state and
   `replace_strategy: truncate` or any mirror strategy that deletes. Running the sync once
   after upgrading restores the rows.
+- **`state.idempotency` no longer blocks updates to rows it has seen**: for PostgreSQL, MySQL
+  and any destination with `mode: merge`, the ledger used `upsert_key` as its default key,
+  so a row that changed after its first delivery was skipped for seven days. These
+  destinations overwrite by key and cannot duplicate a row, so the ledger no longer
+  applies to them unless `sync.idempotency_key` is set. Unchanged rows are written again,
+  as they are without the ledger. Affects 1.0.0 to 1.4.3 with PostgreSQL state. After
+  upgrading, run the sync once; reload incremental and `diff` syncs in full, because they
+  do not read the skipped changes again.
 - **`drt run` shows executed DDL without raw markup** ([#1492](https://github.com/drt-hub/drt/pull/1492)): the line for managed tables printed `[dim]DDL executed:[/dim]` literally.
 - **`drt run` error panels keep bracketed text** ([#1483](https://github.com/drt-hub/drt/pull/1483)): install hints such as `pip install 'drt-core[ai]'` were shown without the `[ai]` part.
 - **Databricks metadata probes retry transient read failures** ([#1481](https://github.com/drt-hub/drt/pull/1481)): read-only schema and metadata checks now use the source's transient-error retry policy without retrying permanent or authentication failures.
