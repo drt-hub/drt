@@ -316,7 +316,7 @@ def test_mysql_swap_on_servers_without_stats_expiry() -> None:
             verify.close()
 
 
-@pytest.mark.parametrize("change", ["column", "lock", "abandoned"])
+@pytest.mark.parametrize("change", ["column", "index", "lock", "lock_between_batches", "abandoned"])
 def test_mysql_swap_guards_against_changes_during_the_run(change: str) -> None:
     require_docker()
     with testcontainers_mysql.MySqlContainer("mysql:8.4") as mysql:
@@ -340,14 +340,20 @@ def test_mysql_swap_guards_against_changes_during_the_run(change: str) -> None:
                 with admin.cursor() as cur:
                     if change == "column":
                         cur.execute(f"ALTER TABLE {mysql.dbname}.guarded ADD COLUMN extra INT")
-                        match = "columns changed"
+                        match = "columns or indexes changed"
+                    elif change == "index":
+                        cur.execute(f"CREATE UNIQUE INDEX added ON {mysql.dbname}.guarded (id)")
+                        match = "columns or indexes changed"
                     else:
                         assert first._swap_lock_conn is not None
                         cur.execute(f"KILL {first._swap_lock_conn.thread_id()}")
                         match = "lock was lost"
                 admin.commit()
                 with pytest.raises(RuntimeError, match=match):
-                    first.finalize_sync(config, options)
+                    if change == "lock_between_batches":
+                        first.load([{"id": 3}], config, options)
+                    else:
+                        first.finalize_sync(config, options)
                 expected = ()
             admin.commit()
             with admin.cursor() as cur:

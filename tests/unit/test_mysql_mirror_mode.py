@@ -458,7 +458,7 @@ def test_finalize_sync_swap_still_works_when_mode_not_mirror() -> None:
 
     conn = _fake_connection()
     cur = conn.cursor.return_value
-    cur.fetchall.side_effect = [[], [], [], [], []]
+    cur.fetchall.side_effect = [[], [], [], [], [], [], []]
     cur.fetchone.return_value = None
     config = _config()
     swap_opts = SyncOptions(mode="replace", replace_strategy="swap")

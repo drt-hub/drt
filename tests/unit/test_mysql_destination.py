@@ -1051,7 +1051,7 @@ class TestMySQLReplaceSwap:
     def test_swap_catalog_checks_use_schema_for_qualified_target_and_old_table(self) -> None:
         conn = _fake_connection()
         cur = conn.cursor()
-        cur.fetchall.side_effect = [[], [], [], [], []]
+        cur.fetchall.side_effect = [[], [], [], [], [], [], []]
 
         MySQLDestination()._validate_swap_target(cur, "analytics.learning_profiles")
 
@@ -1117,7 +1117,7 @@ class TestMySQLReplaceSwap:
     def test_swap_reports_both_drop_and_recovery_failures(self) -> None:
         conn = _fake_connection()
         cur = conn.cursor()
-        cur.fetchall.side_effect = [[], [], [], [], []]
+        cur.fetchall.side_effect = [[], [], [], [], [], [], []]
         cur.fetchone.return_value = None
 
         def execute_side_effect(sql: str, *args: Any) -> None:

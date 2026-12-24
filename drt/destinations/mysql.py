@@ -132,6 +132,8 @@ class MySQLDestination(BaseSqlDestination):
         """Keep two runs from sharing the fixed-name shadow of one table."""
         if self._swap_lock_conn is not None:
             if self._swap_lock_table == table:
+                # Another run may own the shadow if this session died.
+                self._verify_swap_lock(table)
                 return
             self._reset_swap_state()
 
@@ -185,28 +187,31 @@ class MySQLDestination(BaseSqlDestination):
             )
 
     def _verify_shadow_columns(self, cur: Any, table: str, shadow: str) -> None:
-        """Refuse to publish a shadow whose columns no longer match the target."""
-        definitions = []
-        for relation in (table, shadow):
-            schema, name = self._mysql_table_parts(relation)
-            cur.execute(
-                "SELECT column_name, column_type, is_nullable, column_default, extra, "
-                "collation_name FROM information_schema.columns "
-                "WHERE table_schema = COALESCE(%s, DATABASE()) AND table_name = %s "
-                "ORDER BY ordinal_position",
-                (schema, name),
-            )
-            rows = cur.fetchall()
-            definitions.append(
-                [tuple(r.values()) if isinstance(r, dict) else tuple(r) for r in rows]
-            )
-        if definitions[0] != definitions[1]:
-            raise RuntimeError(
-                f"MySQL replace_strategy: swap refused for {table!r}: its columns changed "
-                "during the sync. The live table was not changed; run the sync again."
-            )
+        """Refuse to publish a shadow whose columns or indexes no longer match."""
+        queries = (
+            "SELECT column_name, column_type, is_nullable, column_default, extra, "
+            "collation_name FROM information_schema.columns "
+            "WHERE table_schema = COALESCE(%s, DATABASE()) AND table_name = %s "
+            "ORDER BY ordinal_position",
+            "SELECT index_name, non_unique, seq_in_index, column_name, sub_part, index_type "
+            "FROM information_schema.statistics "
+            "WHERE table_schema = COALESCE(%s, DATABASE()) AND table_name = %s "
+            "ORDER BY index_name, seq_in_index",
+        )
+        for query in queries:
+            definitions = []
+            for relation in (table, shadow):
+                cur.execute(query, self._mysql_table_parts(relation))
+                definitions.append(
+                    [tuple(r.values()) if isinstance(r, dict) else tuple(r) for r in cur.fetchall()]
+                )
+            if definitions[0] != definitions[1]:
+                raise RuntimeError(
+                    f"MySQL replace_strategy: swap refused for {table!r}: its columns or "
+                    "indexes changed during the sync. The live table was not changed; "
+                    "run the sync again."
+                )
 
-    @classmethod
     def backfill_unsupported_reason(cls, config: DestinationConfig) -> str | None:
         """MySQL keyed upserts are replay-safe when the key is configured."""
         if not isinstance(config, MySQLDestinationConfig):
@@ -928,6 +933,9 @@ class MySQLDestination(BaseSqlDestination):
         shadow_q = self._quote_ident(shadow)
         old_q = self._quote_ident(old)
 
+        # Outside the cleanup below: without the lock the shadow may belong
+        # to another run and must not be dropped.
+        self._verify_swap_lock(table)
         try:
             # This is intentionally repeated immediately before RENAME: a
             # dependency can be added while a multi-batch sync is staging.
