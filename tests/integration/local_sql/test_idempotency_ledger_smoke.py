@@ -12,11 +12,16 @@ this ledger is built on.
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+from pathlib import Path
 
 import pytest
 
 from drt.config.credentials import PostgresProfile
+from drt.config.models import SyncConfig
+from drt.destinations.postgres import PostgresDestination
+from drt.engine.sync import run_sync
 from drt.state.warehouse import PostgresWarehouseIdempotencyLedger
+from tests.unit.test_engine import FakeSource
 
 from .conftest import require_docker
 
@@ -159,3 +164,112 @@ def test_concurrent_marks_of_the_same_key_do_not_raise(pg_profile: PostgresProfi
 
     ledger = PostgresWarehouseIdempotencyLedger(pg_profile)
     assert ledger.already_delivered("orders", ["shared-key"]) == {"shared-key"}
+
+
+@pytest.mark.parametrize(
+    ("mode", "options"),
+    [
+        ("replace", {"replace_strategy": "truncate"}),
+        ("replace", {"replace_strategy": "swap"}),
+        ("mirror", {}),
+        ("mirror", {"mirror": {"strategy": "tracked"}}),
+        ("upsert", {}),
+    ],
+)
+def test_a_second_run_with_one_new_row_keeps_the_rows_already_delivered(
+    pg_profile: PostgresProfile, tmp_path: Path, mode: str, options: dict[str, object]
+) -> None:
+    """replace and mirror read "not in this run" as "delete it", so the ledger must
+    not hide rows from them. Before the fix the target kept only the new row and the
+    run reported success."""
+    connection = psycopg2.connect(
+        host=pg_profile.host,
+        port=pg_profile.port,
+        dbname=pg_profile.dbname,
+        user=pg_profile.user,
+        password=pg_profile.password,
+    )
+    connection.autocommit = True
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("CREATE TABLE customers (id INT PRIMARY KEY, plan TEXT)")
+        sync = SyncConfig.model_validate(
+            {
+                "name": "customers",
+                "model": "SELECT 1",
+                "destination": {
+                    "type": "postgres",
+                    "host": pg_profile.host,
+                    "port": pg_profile.port,
+                    "dbname": pg_profile.dbname,
+                    "user": pg_profile.user,
+                    "password": pg_profile.password,
+                    "table": "public.customers",
+                    "upsert_key": ["id"],
+                },
+                "sync": {"mode": mode, **options},
+            }
+        )
+        for ids in ([1, 2, 3], [1, 2, 3, 4]):
+            result = run_sync(
+                sync,
+                FakeSource([{"id": number, "plan": "free"} for number in ids]),
+                PostgresDestination(),
+                pg_profile,
+                tmp_path,
+                idempotency_ledger=PostgresWarehouseIdempotencyLedger(pg_profile),
+            )
+            assert result.failed == 0, result.errors
+        with connection.cursor() as cursor:
+            cursor.execute("SELECT id FROM customers ORDER BY id")
+            assert [row[0] for row in cursor.fetchall()] == [1, 2, 3, 4]
+    finally:
+        connection.close()
+
+
+def test_upsert_delivers_a_changed_row_and_a_change_back(
+    pg_profile: PostgresProfile, tmp_path: Path
+) -> None:
+    """Before the fix the second run skipped the row and the target stayed on "free"."""
+    connection = psycopg2.connect(
+        host=pg_profile.host,
+        port=pg_profile.port,
+        dbname=pg_profile.dbname,
+        user=pg_profile.user,
+        password=pg_profile.password,
+    )
+    connection.autocommit = True
+    try:
+        with connection.cursor() as cursor:
+            cursor.execute("CREATE TABLE accounts (id INT PRIMARY KEY, plan TEXT)")
+            sync = SyncConfig.model_validate(
+                {
+                    "name": "accounts",
+                    "model": "SELECT 1",
+                    "destination": {
+                        "type": "postgres",
+                        "host": pg_profile.host,
+                        "port": pg_profile.port,
+                        "dbname": pg_profile.dbname,
+                        "user": pg_profile.user,
+                        "password": pg_profile.password,
+                        "table": "public.accounts",
+                        "upsert_key": ["id"],
+                    },
+                    "sync": {"mode": "upsert"},
+                }
+            )
+            for plan in ("free", "team", "free"):
+                result = run_sync(
+                    sync,
+                    FakeSource([{"id": 1, "plan": plan}]),
+                    PostgresDestination(),
+                    pg_profile,
+                    tmp_path,
+                    idempotency_ledger=PostgresWarehouseIdempotencyLedger(pg_profile),
+                )
+                assert result.failed == 0, result.errors
+                cursor.execute("SELECT plan FROM accounts WHERE id = 1")
+                assert cursor.fetchone() == (plan,)
+    finally:
+        connection.close()

@@ -962,8 +962,8 @@ class GoogleAdsDestinationConfig(BaseModel):
           limiters.
 
         Per this codebase's own over-sharing-is-safe / under-sharing-can-429
-        policy (see the process-wide rate-limiter registry note in
-        AGENTS.md), a ``google_ads`` config without an explicit
+        policy (see ``DescribableConfig.rate_limit_key`` in
+        ``drt/config/base.py``), a ``google_ads`` config without an explicit
         ``cloud_project_id`` falls back to sharing a bucket with every other
         config naming the same ``developer_token_env`` (tokenless or not)
         rather than guessing at a finer split -- **not** with every

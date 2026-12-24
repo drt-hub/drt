@@ -111,8 +111,9 @@ alongside it in the same invocation.
 ## MCP
 
 `drt_run_test(sync_name=None, unit=False)` mirrors the CLI — pass `unit=True` to run
-`unit_tests:` instead of `tests:`. Each result entry is `{name, passed, mismatches}` (no
-`severity` tier, since unit tests don't have one).
+`unit_tests:` instead of `tests:`. MCP removes runtime test values and raw exception
+text. Result entries keep the test name and pass/fail status; failed runtime checks
+report a mismatch count or an error category, not the mismatching values.
 
 ## See also
 

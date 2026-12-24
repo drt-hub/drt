@@ -1,6 +1,6 @@
 # ADR 0026 — DuckDB and MotherDuck destination
 
-- **Status:** Accepted 2026-12-14 (owner approved; implemented through PR 4)
+- **Status:** Accepted 2026-12-14 (owner approved; local DuckDB destination shipped in v1.5.0; MotherDuck remains rejected)
 - **Issue:** TBD
 - **Relates to:** [ADR 0005](0005-state-location-and-write-grants.md) (state
   location and write grants), [ADR 0007](0007-protocol-stability-policy.md)
@@ -8,6 +8,10 @@
   (managed destination tables), [ADR 0021](0021-windowed-backfill.md) (windowed
   backfill), [ADR 0022](0022-sync-hooks.md) (hook executor capability), and
   [ADR 0023](0023-non-idempotent-create-retries.md) (retry safety).
+
+**Implementation status (2026-12-23):** The local DuckDB destination is shipped
+with `insert`, keyed `merge`, managed tables, read-back, and type-fidelity
+checks. `replace`, `mirror`, backfill, hooks, and MotherDuck remain unsupported.
 
 ## Context
 
@@ -422,6 +426,11 @@ smoke” means a checked-in real-I/O smoke, not a mock or a unit test.
 | Delta Lake | Source only (`deltalake.py:33-91`; registry source table) | No snapshot diff; ephemeral DuckDB/Arrow query | No destination | No | Source query shape support | Explicitly rejected for hooks because an external session cannot see the registered Arrow object (`0022:110-117`, `:227-232`) | SQL comment only | Source unit tests; no writer smoke |
 | Iceberg | Source only (`iceberg.py:42-84`; registry source table) | No snapshot diff; ephemeral DuckDB/Arrow query | No destination | No | Source query shape support | Explicitly rejected for hooks for the same ephemeral-registration reason | SQL comment only | Source unit tests; no writer smoke |
 
+**Implementation status (2026-12-23):** This table is a historical baseline.
+SQL Server is now also registered as a destination with `insert`, keyed
+`merge`, managed tables, and truncate replacement. The DuckDB row above is the
+pre-shipping description; its managed local destination slice is now shipped.
+
 The proposed DuckDB destination targets the BigQuery/Snowflake/Databricks
 destination tier where local semantics make it sensible: insert/merge,
 replace/mirror after real verification, keyed plan/diff, managed tables,
@@ -607,6 +616,10 @@ Recommended order after DuckDB destination parity:
    registration is not a write contract.
 5. **Iceberg writer** — follow Delta only after commit, catalog, object-store,
    schema-evolution and concurrent-writer semantics are designed and live-tested.
+
+**Implementation status (2026-12-23):** This candidate list predates the v1.5.0
+SQL Server destination. SQL Server is no longer a destination candidate here;
+the remaining candidates are historical follow-ups.
 
 This order prioritizes reuse of existing driver boundaries and evidence. It does
 not promise that every candidate should become a destination; Athena and

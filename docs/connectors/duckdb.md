@@ -34,8 +34,14 @@ warehouse:
 
 ## Destination (local file only)
 
-The `duckdb` destination writes to a pre-created local DuckDB table. This first
-slice supports append-only `insert` and keyed `merge` using parameterized,
+The `duckdb` destination writes to a local DuckDB table. With the default
+`manage_table: false`, the table must already exist. With `manage_table: true`,
+drt can create a missing table and apply the selected schema-change policy.
+The database file itself must already exist in both cases: drt never creates it, so
+a mistyped path fails instead of writing to a new, empty database. To create one:
+`python -c "import duckdb; duckdb.connect('app.duckdb').close()"`.
+
+This first slice supports append-only `insert` and keyed `merge` using parameterized,
 transactional batches:
 
 ```yaml
@@ -84,8 +90,10 @@ check. drt does not use `information_schema` for DuckDB catalog checks.
 
 This table is the local-file destination contract. Every mapping below is
 covered by a real DuckDB integration test; it does not describe a conversion
-that is merely plausible from the DuckDB documentation. The target table is
-pre-created, so DuckDB's declared column type is authoritative.
+that is merely plausible from the DuckDB documentation. For an existing target
+table, DuckDB's declared column type is authoritative. With `manage_table: true`,
+drt creates the table from the declared contract or supported value-inference
+rules before this type-fidelity check.
 
 | Python/source value | DuckDB target column | Read-back value used by the destination | Diff/plan status |
 |---|---|---|---|

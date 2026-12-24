@@ -19,7 +19,7 @@ Guide the user through initializing a new drt project.
    pip install drt-core[clickhouse]     # ClickHouse source
    pip install drt-core[snowflake]      # Snowflake source
    pip install drt-core[databricks]     # Databricks source
-   pip install drt-core[sqlserver]      # SQL Server source
+   pip install drt-core[sqlserver]      # SQL Server source or destination
    pip install drt-core[deltalake]     # Delta Lake source
    pip install drt-core[iceberg]       # Iceberg source
    ```
