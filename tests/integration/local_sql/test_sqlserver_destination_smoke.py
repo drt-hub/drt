@@ -320,6 +320,130 @@ def test_sqlserver_replace_swap_refuses_dependent_view(sqlserver: Any) -> None:
         _execute(sqlserver, f"DROP VIEW IF EXISTS {bracket_quote_ident(view)}")
 
 
+def test_sqlserver_replace_swap_cutover_rechecks_metadata_after_staging(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_replace_swap_cutover_metadata"
+    index = "ix_drt_sqlserver_replace_swap_cutover_metadata"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL, [name] NVARCHAR(50) NULL)",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99, N'original')")
+    config = _config(sqlserver, table)
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+    destination = SQLServerDestination()
+    destination.load([{"id": 1, "name": "replacement"}], config, options)
+
+    _execute(
+        sqlserver,
+        f"CREATE INDEX [{index}] ON {bracket_quote_ident(table)} ([id])",
+    )
+    try:
+        with pytest.raises(ValueError, match="indexes.*truncate"):
+            destination.finalize_sync(config, options)
+    finally:
+        _execute(sqlserver, f"DROP INDEX [{index}] ON {bracket_quote_ident(table)}")
+        _drop(sqlserver, destination._swap_shadow_name or f"{table}__drt_swap_never")
+
+    assert _rows(sqlserver, f"SELECT [id], [name] FROM {bracket_quote_ident(table)}") == [
+        (99, "original")
+    ]
+
+
+def test_sqlserver_replace_swap_security_predicate_is_refused_before_staging(
+    sqlserver: Any,
+) -> None:
+    table = "dbo.drt_sqlserver_replace_swap_rls"
+    policy = "dbo.drt_sqlserver_replace_swap_rls_policy"
+    function = "dbo.drt_sqlserver_replace_swap_rls_fn"
+    _execute(sqlserver, f"DROP SECURITY POLICY IF EXISTS {bracket_quote_ident(policy)}")
+    _execute(sqlserver, f"DROP FUNCTION IF EXISTS {bracket_quote_ident(function)}")
+    _drop(sqlserver, table)
+    _execute(sqlserver, f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL)")
+    _execute(
+        sqlserver,
+        f"CREATE FUNCTION {bracket_quote_ident(function)} (@id INT) "
+        "RETURNS TABLE WITH SCHEMABINDING AS "
+        "RETURN SELECT 1 AS fn_securitypredicate_result WHERE @id = 1",
+    )
+    _execute(
+        sqlserver,
+        f"CREATE SECURITY POLICY {bracket_quote_ident(policy)} "
+        f"ADD FILTER PREDICATE {bracket_quote_ident(function)}([id]) "
+        f"ON {bracket_quote_ident(table)} WITH (STATE = ON)",
+    )
+    try:
+        with pytest.raises(ValueError, match="security predicates/policies.*truncate"):
+            SQLServerDestination().load(
+                [{"id": 1}],
+                _config(sqlserver, table),
+                SyncOptions(mode="replace", replace_strategy="swap"),
+            )
+        assert _tables_like(sqlserver, "drt_sqlserver_replace_swap_rls__drt_swap[_]%") == []
+    finally:
+        _execute(sqlserver, f"DROP SECURITY POLICY IF EXISTS {bracket_quote_ident(policy)}")
+        _execute(sqlserver, f"DROP FUNCTION IF EXISTS {bracket_quote_ident(function)}")
+
+
+def test_sqlserver_replace_swap_temporal_current_and_history_are_refused(
+    sqlserver: Any,
+) -> None:
+    table = "dbo.drt_sqlserver_replace_swap_temporal"
+    history = "dbo.drt_sqlserver_replace_swap_temporal_history"
+    _drop(sqlserver, table)
+    _drop(sqlserver, history)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ("
+        "[id] INT NOT NULL PRIMARY KEY, "
+        "[valid_from] DATETIME2 GENERATED ALWAYS AS ROW START NOT NULL, "
+        "[valid_to] DATETIME2 GENERATED ALWAYS AS ROW END NOT NULL, "
+        "PERIOD FOR SYSTEM_TIME ([valid_from], [valid_to])) "
+        f"WITH (SYSTEM_VERSIONING = ON (HISTORY_TABLE = {bracket_quote_ident(history)}))",
+    )
+    try:
+        with pytest.raises(ValueError, match="temporal current/history tables.*truncate"):
+            SQLServerDestination().load(
+                [{"id": 1}],
+                _config(sqlserver, table),
+                SyncOptions(mode="replace", replace_strategy="swap"),
+            )
+        assert _tables_like(sqlserver, "drt_sqlserver_replace_swap_temporal__drt_swap[_]%") == []
+    finally:
+        _execute(
+            sqlserver,
+            f"ALTER TABLE {bracket_quote_ident(table)} SET (SYSTEM_VERSIONING = OFF)",
+        )
+        _drop(sqlserver, table)
+        _drop(sqlserver, history)
+
+
+def test_sqlserver_replace_swap_schema_lock_blocks_concurrent_create_view(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_replace_swap_schema_lock"
+    view = "dbo.drt_sqlserver_replace_swap_schema_lock_view"
+    _execute(sqlserver, f"DROP VIEW IF EXISTS {bracket_quote_ident(view)}")
+    _drop(sqlserver, table)
+    _execute(sqlserver, f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL)")
+    holder = _connect(sqlserver)
+    contender = _connect(sqlserver)
+    try:
+        SQLServerDestination()._lock_swap_tables(holder.cursor(), table, f"{table}__drt_swap_test")
+        contender_cur = contender.cursor()
+        contender_cur.execute("SET LOCK_TIMEOUT 1000")
+        with pytest.raises(Exception) as raised:
+            contender_cur.execute(
+                f"CREATE VIEW {bracket_quote_ident(view)} AS "
+                f"SELECT [id] FROM {bracket_quote_ident(table)}"
+            )
+        assert "1222" in str(raised.value) or "lock request time out" in str(raised.value).lower()
+        contender.rollback()
+    finally:
+        holder.rollback()
+        holder.close()
+        contender.close()
+        _execute(sqlserver, f"DROP VIEW IF EXISTS {bracket_quote_ident(view)}")
+
+
 def test_sqlserver_replace_swap_interleaved_runs_keep_snapshots_separate(sqlserver: Any) -> None:
     table = "dbo.drt_sqlserver_replace_swap_interleaved"
     _drop(sqlserver, table)
@@ -1149,3 +1273,47 @@ def test_sqlserver_replace_fail_in_first_batch_keeps_the_old_rows(sqlserver: Any
     # The whole batch rolls back, the TRUNCATE included.
     assert (result.success, result.failed) == (0, 2)
     assert _rows(sqlserver, f"SELECT [id] FROM {bracket_quote_ident(table)}") == [(99,)]
+
+
+def test_sqlserver_replace_swap_low_privilege_login_cannot_miss_hidden_dependency(
+    sqlserver: Any,
+) -> None:
+    """A view the login cannot see must not be mistaken for no view at all."""
+    table = "dbo.drt_sqlserver_replace_swap_lowpriv"
+    login = "drt_swap_lowpriv"
+    password = "Drt-lowpriv-1!"
+    _execute(sqlserver, f"CREATE LOGIN {login} WITH PASSWORD = '{password}'", database="master")
+    _execute(sqlserver, f"CREATE USER {login} FOR LOGIN {login}")
+    _execute(sqlserver, f"GRANT CREATE TABLE TO {login}")
+    _execute(sqlserver, f"GRANT ALTER, SELECT, INSERT, DELETE ON SCHEMA::dbo TO {login}")
+    _execute(sqlserver, "CREATE SCHEMA drt_hidden")
+    _execute(sqlserver, f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL)")
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (1)")
+    _execute(sqlserver, f"CREATE VIEW drt_hidden.lowpriv_view AS SELECT [id] FROM {table}")
+    config = _config(sqlserver, table).model_copy(update={"user": login, "password": password})
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+
+    def refused(match: str) -> None:
+        with pytest.raises(ValueError, match=match):
+            destination = SQLServerDestination()
+            destination.load([{"id": 2}], config, options)
+            destination.finalize_sync(config, options)
+        assert _rows(sqlserver, f"SELECT [id] FROM {table}") == [(1,)]
+
+    try:
+        refused("VIEW DEFINITION")
+        _execute(sqlserver, f"GRANT VIEW DEFINITION TO {login}")
+        refused("cannot verify objects referencing")
+        _execute(sqlserver, f"GRANT SELECT ON sys.sql_expression_dependencies TO {login}")
+        refused("lowpriv_view")
+        _execute(sqlserver, "DROP VIEW drt_hidden.lowpriv_view")
+        destination = SQLServerDestination()
+        destination.load([{"id": 2}], config, options)
+        destination.finalize_sync(config, options)
+        assert _rows(sqlserver, f"SELECT [id] FROM {table}") == [(2,)]
+    finally:
+        _execute(sqlserver, "DROP VIEW IF EXISTS drt_hidden.lowpriv_view")
+        _drop(sqlserver, table)
+        _execute(sqlserver, "DROP SCHEMA drt_hidden")
+        _execute(sqlserver, f"DROP USER {login}")
+        _execute(sqlserver, f"DROP LOGIN {login}", database="master")

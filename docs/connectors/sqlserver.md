@@ -107,13 +107,34 @@ available and does not leave an old-name object blocking the next run. The
 fixed names `<table>__drt_swap` and `<table>__drt_old` are never touched, and
 concurrent runs do not share a shadow.
 
-The target must already exist and be a plain table: before staging, and again
-immediately before cutover, drt refuses swap if SQL Server reports a view,
-procedure, function, trigger on another table, or synonym referencing the
-target by name. Use `replace_strategy: truncate` to preserve the target table
-object, or remove the dependency before swapping. drt also refuses if the swap
-would lose constraints, indexes, defaults, identity, table permissions,
-triggers, or computed/rowversion columns; the live table is not touched.
+The target must already exist and be a plain table. Before staging, and again
+immediately before cutover, drt takes a schema-modification lock on the target
+and refuses if SQL Server reports a view, procedure, function, trigger on
+another table, or synonym referencing the target by name. The same fail-closed
+metadata check refuses anything that `SELECT INTO` would lose: security
+predicates/policies, temporal current/history tables, memory optimization,
+change tracking, CDC, replication, partitioning, graph/ledger or
+external/FileTable features, masking, column encryption, extended properties,
+non-default compression, constraints, indexes, defaults, identity, table
+permissions, triggers, and computed/rowversion columns. Use
+`replace_strategy: truncate` (or remove the dependency/feature) instead; drt
+does not recreate these features and does not touch the live table after a
+preflight refusal.
+
+A login that is not `db_owner` also needs these two grants for `swap`:
+
+```sql
+GRANT VIEW DEFINITION TO <user>;
+GRANT SELECT ON sys.sql_expression_dependencies TO <user>;
+```
+
+Without them SQL Server hides dependencies and security policies, so drt cannot
+prove that the table is safe to replace and refuses the swap.
+
+If cutover fails and rollback is confirmed, drt drops only this run's shadow in
+a separate transaction. If the cutover commit or rollback delivery is unknown,
+it drops nothing and reports the exact target, shadow, and old-table names for
+manual inspection.
 
 A killed process can leave its unpromoted shadow behind. Find one with (after
 checking that no run is still active):

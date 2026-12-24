@@ -99,6 +99,7 @@ class SQLServerDestination(BaseSqlDestination):
         self._managed_database_case_insensitive: bool | None = None
         self._swap_shadow_name: str | None = None
         self._swap_suffix: str | None = None
+        self._swap_cutover_locked = False
 
     def reset_write_state(
         self,
@@ -116,6 +117,7 @@ class SQLServerDestination(BaseSqlDestination):
         super()._reset_swap_state()
         self._swap_shadow_name = None
         self._swap_suffix = None
+        self._swap_cutover_locked = False
 
     def supported_modes(self) -> frozenset[str]:
         """SQL Server supports replace, but not mirror."""
@@ -438,7 +440,14 @@ class SQLServerDestination(BaseSqlDestination):
             pass
 
     @classmethod
-    def _raise_delivery_unknown(cls, conn: Any, cause: Exception, *, rollback: bool = True) -> None:
+    def _raise_delivery_unknown(
+        cls,
+        conn: Any,
+        cause: Exception,
+        *,
+        rollback: bool = True,
+        message: str | None = None,
+    ) -> None:
         """Raise the standard ambiguous-write error after resetting the connection."""
         if rollback:
             try:
@@ -447,7 +456,8 @@ class SQLServerDestination(BaseSqlDestination):
                 pass
         cls._reset_connection(conn, rollback=False)
         raise DeliveryUnknownError(
-            "SQL Server transaction commit delivery is unknown: the transaction "
+            message
+            or "SQL Server transaction commit delivery is unknown: the transaction "
             "may have committed. Verify the destination before replay.",
             cause=cause,
             attempt=1,
@@ -1221,7 +1231,7 @@ class SQLServerDestination(BaseSqlDestination):
 
     @staticmethod
     def _replace_swap_metadata_query() -> str:
-        """Return metadata needed to prove a SELECT-INTO shadow is safe."""
+        """Return metadata that ``SELECT INTO`` plus our clone cannot preserve."""
         return (
             "SELECT t.object_id, "
             "CASE WHEN EXISTS ("
@@ -1245,19 +1255,66 @@ class SQLServerDestination(BaseSqlDestination):
             "CASE WHEN EXISTS (SELECT 1 FROM sys.columns AS c "
             "JOIN sys.types AS ty ON ty.user_type_id = c.user_type_id "
             "WHERE c.object_id = t.object_id AND (c.is_computed = 1 "
-            "OR ty.name IN ('timestamp', 'rowversion'))) THEN 1 ELSE 0 END "
+            "OR ty.name IN ('timestamp', 'rowversion'))) THEN 1 ELSE 0 END, "
+            "CASE WHEN EXISTS (SELECT 1 FROM sys.security_predicates AS sp "
+            "WHERE sp.target_object_id = t.object_id) THEN 1 ELSE 0 END, "
+            "CASE WHEN t.temporal_type <> 0 OR t.history_table_id IS NOT NULL "
+            "OR EXISTS (SELECT 1 FROM sys.tables AS ht "
+            "WHERE ht.history_table_id = t.object_id) THEN 1 ELSE 0 END, "
+            "CASE WHEN t.is_memory_optimized = 1 THEN 1 ELSE 0 END, "
+            "CASE WHEN EXISTS (SELECT 1 FROM sys.change_tracking_tables AS ct "
+            "WHERE ct.object_id = t.object_id) THEN 1 ELSE 0 END, "
+            "CASE WHEN t.is_tracked_by_cdc = 1 THEN 1 ELSE 0 END, "
+            "CASE WHEN t.is_replicated = 1 OR t.is_merge_published = 1 "
+            "OR t.is_sync_tran_subscribed = 1 THEN 1 ELSE 0 END, "
+            "CASE WHEN EXISTS (SELECT 1 FROM sys.indexes AS pi "
+            "JOIN sys.partition_schemes AS ps ON ps.data_space_id = pi.data_space_id "
+            "WHERE pi.object_id = t.object_id) THEN 1 ELSE 0 END, "
+            "CASE WHEN t.is_node = 1 OR t.is_edge = 1 THEN 1 ELSE 0 END, "
+            "CASE WHEN t.ledger_type <> 0 OR t.ledger_view_id IS NOT NULL "
+            "THEN 1 ELSE 0 END, "
+            "CASE WHEN t.is_external = 1 OR t.is_filetable = 1 "
+            "OR t.filestream_data_space_id IS NOT NULL "
+            "OR t.is_remote_data_archive_enabled = 1 "
+            "OR EXISTS (SELECT 1 FROM sys.external_tables AS et "
+            "WHERE et.object_id = t.object_id) THEN 1 ELSE 0 END, "
+            "CASE WHEN EXISTS (SELECT 1 FROM sys.masked_columns AS mc "
+            "WHERE mc.object_id = t.object_id) THEN 1 ELSE 0 END, "
+            "CASE WHEN EXISTS (SELECT 1 FROM sys.columns AS ec "
+            "WHERE ec.object_id = t.object_id AND ec.encryption_type IS NOT NULL "
+            "AND ec.encryption_type <> 0) THEN 1 ELSE 0 END, "
+            "CASE WHEN EXISTS (SELECT 1 FROM sys.extended_properties AS ep "
+            "WHERE ep.class = 1 AND ep.major_id = t.object_id) THEN 1 ELSE 0 END, "
+            "CASE WHEN EXISTS (SELECT 1 FROM sys.partitions AS p "
+            "WHERE p.object_id = t.object_id AND p.data_compression <> 0) "
+            "THEN 1 ELSE 0 END "
             "FROM sys.tables AS t JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
-            "WHERE s.name = %s AND t.name = %s"
+            # Without VIEW DEFINITION, dependent views and security policies the
+            # login cannot see would look like they do not exist.
+            "WHERE s.name = %s AND t.name = %s "
+            "AND HAS_PERMS_BY_NAME(DB_NAME(), 'DATABASE', 'VIEW DEFINITION') = 1"
         )
 
     def _validate_replace_swap_metadata(self, cur: Any, config: SQLServerDestinationConfig) -> None:
         schema, table = _split_table(config.table, config.schema_)
-        cur.execute(self._replace_swap_metadata_query(), (schema, table))
-        row = cur.fetchone()
+        self._validate_replace_swap_metadata_by_name(cur, schema, table, self._table_name(config))
+
+    def _validate_replace_swap_metadata_by_name(
+        self, cur: Any, schema: str, table: str, display_name: str
+    ) -> None:
+        try:
+            cur.execute(self._replace_swap_metadata_query(), (schema, table))
+            row = cur.fetchone()
+        except Exception as exc:
+            raise ValueError(
+                f"SQL Server replace_strategy: swap cannot verify metadata for "
+                f"{display_name!r}; use replace_strategy: truncate or fix catalog "
+                "permissions/version support before retrying."
+            ) from exc
         if not row or row[0] is None:
             raise ValueError(
                 f"SQL Server replace_strategy: swap requires an existing target table "
-                f"{self._table_name(config)!r}."
+                f"{display_name!r} and the database VIEW DEFINITION permission."
             )
         labels = (
             "constraints",
@@ -1267,14 +1324,34 @@ class SQLServerDestination(BaseSqlDestination):
             "table permissions",
             "triggers",
             "computed/rowversion columns",
+            "security predicates/policies",
+            "temporal current/history tables",
+            "memory-optimized tables",
+            "change tracking",
+            "CDC",
+            "replication",
+            "partitioning",
+            "graph tables",
+            "ledger tables",
+            "external/FileTables/FILESTREAM",
+            "data masking",
+            "column encryption",
+            "extended properties",
+            "non-default compression",
         )
+        if len(row) != len(labels) + 1:
+            raise ValueError(
+                f"SQL Server replace_strategy: swap metadata for {display_name!r} was "
+                "incomplete; use replace_strategy: truncate or retry with a supported "
+                "SQL Server catalog."
+            )
         lost = [label for label, present in zip(labels, row[1:], strict=True) if bool(present)]
         if lost:
             joined = ", ".join(lost)
             raise ValueError(
                 f"SQL Server replace_strategy: swap would lose {joined} on "
-                f"{self._table_name(config)!r}; use replace_strategy: truncate or pre-provision "
-                "a plain table without those objects."
+                f"{display_name!r}; use replace_strategy: truncate. drt does not recreate "
+                "these table features."
             )
 
     @staticmethod
@@ -1898,30 +1975,35 @@ class SQLServerDestination(BaseSqlDestination):
         schema qualification and hostile identifier characters are preserved.
         """
         old_schema, old_relation = _split_table(table, "dbo")
-        self._validate_replace_swap_dependencies_by_name(cur, old_schema, old_relation, table)
         old = self._old_name(table, shadow)
-        old_schema, old_relation = _split_table(old, "dbo")
-        cur.execute(
-            "SELECT t.object_id FROM sys.tables AS t "
-            "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
-            "WHERE s.name = %s AND t.name = %s",
-            (old_schema, old_relation),
-        )
-        row = cur.fetchone()
-        if row and row[0] is not None:
-            try:
-                conn.rollback()
-            except Exception:
-                pass
-            raise ValueError(
-                f"SQL Server replace-swap cannot proceed because old table {old!r} already exists."
-            )
-
-        table_q = bracket_quote_ident(table)
-        shadow_q = bracket_quote_ident(shadow)
-        old_relation = old.rsplit(".", 1)[-1]
-        table_relation = table.rsplit(".", 1)[-1]
         try:
+            # This is an actual schema-modification lock, acquired before any
+            # cutover catalog read.  It prevents a concurrent CREATE VIEW (or
+            # other DDL taking a schema-stability lock on the target) from
+            # changing the dependency picture between the check and rename.
+            if not self._swap_cutover_locked:
+                self._lock_swap_tables(cur, table, shadow)
+            self._validate_replace_swap_metadata_by_name(cur, old_schema, old_relation, table)
+            self._validate_replace_swap_dependencies_by_name(cur, old_schema, old_relation, table)
+
+            old_schema, old_relation = _split_table(old, "dbo")
+            cur.execute(
+                "SELECT t.object_id FROM sys.tables AS t "
+                "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+                "WHERE s.name = %s AND t.name = %s",
+                (old_schema, old_relation),
+            )
+            row = cur.fetchone()
+            if row and row[0] is not None:
+                raise ValueError(
+                    "SQL Server replace-swap cannot proceed because old table "
+                    f"{old!r} already exists."
+                )
+
+            table_q = bracket_quote_ident(table)
+            shadow_q = bracket_quote_ident(shadow)
+            old_relation = old.rsplit(".", 1)[-1]
+            table_relation = table.rsplit(".", 1)[-1]
             cur.execute(
                 f"EXEC sys.sp_rename @objname = {self._sql_nliteral(table_q)}, "
                 f"@newname = {self._sql_nliteral(old_relation)}, @objtype = N'OBJECT'"
@@ -1937,19 +2019,115 @@ class SQLServerDestination(BaseSqlDestination):
             # pymssql already has an open transaction with autocommit off.
             # Do not issue BEGIN TRANSACTION here: a nested BEGIN would leave
             # one transaction level open after this commit.
-            conn.commit()
-        except Exception:
+            try:
+                conn.commit()
+            except Exception as exc:
+                self._raise_delivery_unknown(
+                    conn,
+                    exc,
+                    rollback=False,
+                    message=(
+                        "SQL Server replace-swap cutover commit delivery is unknown; "
+                        f"the target {table!r}, shadow {shadow!r}, and old table {old!r} "
+                        "may have changed. Do not drop anything; inspect these exact "
+                        "table names before retrying."
+                    ),
+                )
+        except DeliveryUnknownError:
+            raise
+        except Exception as exc:
             try:
                 conn.rollback()
-            except Exception:
-                pass
+            except Exception as rollback_error:
+                raise DeliveryUnknownError(
+                    "SQL Server replace-swap rollback delivery is unknown; do not drop "
+                    f"anything. Inspect target {table!r}, shadow {shadow!r}, and old "
+                    f"table {old!r}.",
+                    cause=rollback_error,
+                    attempt=1,
+                ) from exc
+            try:
+                self._drop_swap_shadow_after_confirmed_rollback(conn, table, shadow, old)
+            except DeliveryUnknownError:
+                raise
+            except Exception as cleanup_error:
+                raise RuntimeError(
+                    "SQL Server replace-swap cutover rolled back, but cleanup of this "
+                    f"run's shadow {shadow!r} failed; target {table!r} and old table "
+                    f"{old!r} were not dropped."
+                ) from cleanup_error
             raise
 
     def _lock_swap_tables(self, cur: Any, table: str, shadow: str) -> None:
-        cur.execute(f"SELECT TOP (1) 1 FROM {bracket_quote_ident(table)} WITH (TABLOCKX, HOLDLOCK)")
+        del shadow
+        if self._swap_cutover_locked:
+            return
+        schema, relation = _split_table(table, "dbo")
         cur.execute(
-            f"SELECT TOP (1) 1 FROM {bracket_quote_ident(shadow)} WITH (TABLOCKX, HOLDLOCK)"
+            "SELECT t.lock_escalation FROM sys.tables AS t "
+            "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+            "WHERE s.name = %s AND t.name = %s",
+            (schema, relation),
         )
+        row = cur.fetchone()
+        escalation = row[0] if row else None
+        escalation_name = (
+            {0: "DISABLE", 1: "TABLE", 2: "AUTO"}.get(escalation)
+            if isinstance(escalation, int) and not isinstance(escalation, bool)
+            else None
+        )
+        if escalation_name is None:
+            raise ValueError(
+                f"SQL Server replace_strategy: swap cannot verify lock escalation for "
+                f"{table!r}; use replace_strategy: truncate."
+            )
+        cur.execute(
+            f"ALTER TABLE {bracket_quote_ident(table)} SET (LOCK_ESCALATION = {escalation_name})"
+        )
+        self._swap_cutover_locked = True
+
+    def _drop_swap_shadow_after_confirmed_rollback(
+        self, conn: Any, table: str, shadow: str, old: str
+    ) -> None:
+        """Drop only this run's shadow after the cutover rollback succeeded.
+
+        The rollback ended the cutover transaction.  The drop and its commit are
+        deliberately a second transaction, so a failed cutover never relies on
+        cleanup DDL inside the transaction being rolled back.
+        """
+        if not self._swap_shadow_created or self._swap_shadow_name != shadow:
+            return
+        cleanup_cur = conn.cursor()
+        try:
+            cleanup_cur.execute(self._build_drop_table(shadow))
+            try:
+                conn.commit()
+            except Exception as exc:
+                self._raise_delivery_unknown(
+                    conn,
+                    exc,
+                    rollback=False,
+                    message=(
+                        "SQL Server replace-swap shadow cleanup commit delivery is "
+                        f"unknown for target {table!r}, shadow {shadow!r}, and old "
+                        f"table {old!r}; inspect all three names before retrying."
+                    ),
+                )
+        finally:
+            cleanup_cur.close()
+
+    def _cleanup_swap_shadow_after_guard(self, conn: Any, cur: Any, shadow: str) -> None:
+        """Rollback guard reads before dropping this run's shadow separately."""
+        del cur
+        if not self._swap_shadow_created or self._swap_shadow_name != shadow:
+            return
+        conn.rollback()
+        cleanup_cur = conn.cursor()
+        try:
+            cleanup_cur.execute(self._build_drop_table(shadow))
+            conn.commit()
+        finally:
+            cleanup_cur.close()
 
     def _build_drop_table(self, table: str) -> str:
         return f"DROP TABLE IF EXISTS {bracket_quote_ident(table)}"

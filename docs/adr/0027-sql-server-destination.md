@@ -407,13 +407,23 @@ The first-release behavior is:
   `sys.sql_expression_dependencies` (plus synonym metadata) is checked for
   views, procedures, functions, and triggers on other tables that reference the
   target by name; such targets are refused with an actionable
-  `replace_strategy: truncate` suggestion. A failed old-table drop rolls the
-  renames back. Before staging, it also refuses any target whose constraints,
-  indexes, defaults, identity, table permissions, triggers, or
-  computed/rowversion columns would be lost. Container tests cover truncate
-  batches, successful cutover, failed-load preservation, pre-existing shadow
-  preservation, dependency refusal, interleaved runs, failed-drop rollback,
-  metadata refusal, and delete-guard refusal.
+  `replace_strategy: truncate` suggestion. A schema-modification lock is taken
+  at the start of cutover, so the dependency and metadata checks cannot race a
+  concurrent `CREATE VIEW` or other DDL. The same fail-closed metadata check
+  runs before staging and at cutover, and refuses security predicates/policies,
+  temporal current/history tables, memory-optimized tables, change tracking,
+  CDC, replication, partitioning, graph/ledger tables, external/FileTables,
+  data masking, column encryption, extended properties, non-default
+  compression, constraints, indexes, defaults, identity, table permissions,
+  triggers, and computed/rowversion columns. drt does not recreate rejected
+  features; it recommends `replace_strategy: truncate` instead. If cutover
+  fails and rollback is confirmed, only this run's shadow is dropped in a
+  separate transaction. An unknown cutover commit or rollback outcome performs
+  no cleanup and reports the exact target, shadow, and old-table names. Container
+  tests cover truncate batches, successful cutover, failed-load preservation,
+  pre-existing shadow preservation, dependency refusal, interleaved runs,
+  failed-drop rollback, metadata refusal before and after staging, lock/DDL
+  serialization, and delete-guard refusal.
 - `sync.mode: mirror` is rejected in this release. `BaseSqlDestination`
   finalizes mirror on a separate connection, so the SQL Server destination
   cannot safely use a temporary relation, and its current parameterized
@@ -531,7 +541,7 @@ protocol.
 | `UPDATE` then `INSERT` without locking | Simpler, but two writers can race on a missing key. The destination must prove the locking/isolation pattern; an unlocked version is rejected. |
 | Row-by-row autocommit | Easier attribution, but it breaks batch atomicity and increases the ambiguous-commit surface. Batch-first writes with row-by-row replay only after a failure preserve the normal atomic path. |
 | `TRUNCATE` for every replace | Potentially fast, but foreign-key, identity, trigger, permission, and transaction semantics are **verify before implementation**. Use only after container tests; otherwise use the conservative transactional delete path. |
-| `sp_rename` shadow swap | Implemented only for plain tables after live verification of quoted renames, transaction rollback, table locks, and guard refusal. Tables with metadata that `SELECT INTO` would lose are rejected before staging. |
+| `sp_rename` shadow swap | Implemented only for plain tables after live verification of quoted renames, transaction rollback, schema-modification locking, and guard refusal. Tables with metadata that `SELECT INTO` would lose are rejected before staging and again at cutover. |
 | Temp-table/TVP bulk upsert immediately | Could reduce round trips, but temp connection lifetime, TVP support, permissions, generated-column handling, and the 2100-parameter interaction are **verify before implementation**. Start with a correctness path and add set-based staging only with tests. |
 | Claim Synapse/Fabric/Azure SQL compatibility from TDS similarity | Protocol similarity does not prove statement, transaction, DDL, MERGE, or driver behavior. These targets are explicitly not verified. |
 
@@ -651,10 +661,12 @@ Recommended answers for this draft:
    target-declared decimal/UUID types, all verified by container round-trips.
 10. **Replace:** support the proven transactional truncate path with its
     fail-closed preflight and a plain-table `sp_rename` swap. Swap uses
-    run-unique shadow/old names, drops the old table in the rename transaction,
-    and refuses name-bound SQL-expression dependencies before staging and at
-    cutover; recommend `replace_strategy: truncate` when the table object must
-    remain stable.
+    run-unique shadow/old names, takes a schema-modification lock before its
+    cutover checks, drops the old table in the rename transaction, and refuses
+    every table feature not preserved by `SELECT INTO` before staging and at
+    cutover. A confirmed rollback cleans only this run's shadow in a separate
+    transaction; an unknown outcome leaves all names for inspection. Recommend
+    `replace_strategy: truncate` when the table object must remain stable.
 11. **Mirror:** require a key and non-empty-source guard; implement a bounded
     server-side anti-join; defer `tracked`/`diff` until independently tested.
 12. **Managed tables:** follow ADR 0016, default off/fail, nullable additions

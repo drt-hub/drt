@@ -69,6 +69,13 @@ def _connection() -> tuple[MagicMock, MagicMock]:
     return conn, cur
 
 
+def _swap_metadata_row(*present_flags: int) -> tuple[int, ...]:
+    """Return the complete SQL Server swap metadata row (21 feature flags)."""
+    flags = list(present_flags) + [0] * (21 - len(present_flags))
+    assert len(flags) == 21
+    return (42, *flags)
+
+
 class _SwapCatalog:
     """Small transactional catalog for asserting swap rollback semantics."""
 
@@ -79,6 +86,7 @@ class _SwapCatalog:
         fail_rename_on: int | None = None,
         fail_rollback: bool = False,
         fail_cleanup: bool = False,
+        fail_commit: bool = False,
     ) -> None:
         self.shadow = "dbo.users__drt_swap_deadbeef"
         self.old = "dbo.users__drt_old_deadbeef"
@@ -93,12 +101,15 @@ class _SwapCatalog:
         self.fail_rename_on = fail_rename_on
         self.fail_rollback = fail_rollback
         self.fail_cleanup = fail_cleanup
+        self.fail_commit = fail_commit
         self.rename_count = 0
         self.execute_calls: list[str] = []
+        self.last_statement = ""
 
     def execute(self, statement: str, params: Any = None) -> None:
         del params
         self.execute_calls.append(statement)
+        self.last_statement = statement
         if "sp_rename" in statement:
             self.rename_count += 1
             if self.rename_count == self.fail_rename_on:
@@ -108,12 +119,24 @@ class _SwapCatalog:
             elif self.rename_count == 2:
                 self.working["dbo.users"] = self.working.pop(self.shadow)
         elif statement.startswith("DROP TABLE"):
+            old_name = bracket_quote_ident(self.old)
+            shadow_name = bracket_quote_ident(self.shadow)
             if self.fail_cleanup:
-                raise RuntimeError("old-table cleanup failed")
-            self.working.pop(self.old, None)
+                if old_name in statement:
+                    raise RuntimeError("old-table cleanup failed")
+            if old_name in statement:
+                self.working.pop(self.old, None)
+            if shadow_name in statement:
+                self.working.pop(self.shadow, None)
 
     def fetchone(self) -> tuple[int] | tuple[None]:
-        return (42,) if self.old_exists else (None,)
+        if "sys.security_predicates" in self.last_statement:
+            return _swap_metadata_row()
+        if "lock_escalation" in self.last_statement:
+            return (1,)
+        if "sys.tables AS t" in self.last_statement and "object_id" in self.last_statement:
+            return (42,) if self.old_exists else (None,)
+        return (None,)
 
     def close(self) -> None:
         pass
@@ -132,12 +155,14 @@ class _SwapConnection:
         fail_rename_on: int | None = None,
         fail_rollback: bool = False,
         fail_cleanup: bool = False,
+        fail_commit: bool = False,
     ) -> None:
         self.catalog = _SwapCatalog(
             old_exists=old_exists,
             fail_rename_on=fail_rename_on,
             fail_rollback=fail_rollback,
             fail_cleanup=fail_cleanup,
+            fail_commit=fail_commit,
         )
         self._cursor = _SwapCursor(self.catalog)
         self.commit_count = 0
@@ -148,6 +173,8 @@ class _SwapConnection:
 
     def commit(self) -> None:
         self.commit_count += 1
+        if self.catalog.fail_commit:
+            raise RuntimeError("commit delivery lost")
         self.catalog.committed = dict(self.catalog.working)
 
     def rollback(self) -> None:
@@ -1433,7 +1460,7 @@ def test_replace_truncate_preflight_rejects_unknown_permission_result() -> None:
 def test_replace_swap_refuses_metadata_that_select_into_would_lose() -> None:
     destination = SQLServerDestination()
     conn, cur = _connection()
-    cur.fetchone.side_effect = [(1,), (42, 1, 1, 1, 1, 1, 1, 1)]
+    cur.fetchone.side_effect = [(1,), _swap_metadata_row(1, 1, 1, 1, 1, 1, 1)]
 
     with pytest.raises(
         ValueError, match="constraints, indexes, defaults, identity, table permissions"
@@ -1450,6 +1477,84 @@ def test_replace_swap_refuses_metadata_that_select_into_would_lose() -> None:
 
     assert not any("SELECT TOP" in str(call.args[0]) for call in cur.execute.call_args_list)
     assert not destination._swap_shadow_created
+
+
+@pytest.mark.parametrize(
+    ("feature_index", "feature"),
+    [
+        (7, "security predicates/policies"),
+        (8, "temporal current/history tables"),
+        (9, "memory-optimized tables"),
+        (10, "change tracking"),
+        (11, "CDC"),
+        (12, "replication"),
+        (13, "partitioning"),
+        (14, "graph tables"),
+        (15, "ledger tables"),
+        (16, "external/FileTables/FILESTREAM"),
+        (17, "data masking"),
+        (18, "column encryption"),
+        (19, "extended properties"),
+        (20, "non-default compression"),
+    ],
+)
+def test_replace_swap_refuses_each_uncloneable_table_feature(
+    feature_index: int, feature: str
+) -> None:
+    destination = SQLServerDestination()
+    conn, cur = _connection()
+    row = [0] * 22
+    row[0] = 1
+    row[feature_index + 1] = 1
+    cur.fetchone.return_value = tuple(row)
+
+    with pytest.raises(ValueError, match=feature):
+        destination._validate_replace_swap_metadata(cur, _config())
+
+    assert conn.commit.call_count == 0
+
+
+def test_replace_swap_metadata_fails_closed_on_incomplete_catalog_row() -> None:
+    destination = SQLServerDestination()
+    _conn_obj, cur = _connection()
+    cur.fetchone.return_value = (1, 0)
+
+    with pytest.raises(ValueError, match="metadata.*incomplete"):
+        destination._validate_replace_swap_metadata(cur, _config())
+
+
+def test_replace_swap_cutover_acquires_schema_lock_before_catalog_checks() -> None:
+    destination = SQLServerDestination()
+    _conn_obj, cur = _connection()
+    cur.fetchone.return_value = (1,)
+
+    destination._lock_swap_tables(cur, "dbo.users", "dbo.users__drt_swap_deadbeef")
+
+    statements = [str(call.args[0]) for call in cur.execute.call_args_list]
+    assert "lock_escalation" in statements[0]
+    assert statements[1].startswith("ALTER TABLE [dbo].[users]")
+    assert "LOCK_ESCALATION = TABLE" in statements[1]
+    assert destination._swap_cutover_locked
+
+
+def test_replace_swap_guard_cleanup_rolls_back_then_uses_a_second_transaction() -> None:
+    destination = SQLServerDestination()
+    destination._swap_shadow_created = True
+    destination._swap_shadow_name = "dbo.users__drt_swap_deadbeef"
+    conn = MagicMock()
+    cleanup_cur = conn.cursor.return_value
+
+    destination._cleanup_swap_shadow_after_guard(
+        conn,
+        MagicMock(),
+        "dbo.users__drt_swap_deadbeef",
+    )
+
+    conn.rollback.assert_called_once_with()
+    conn.commit.assert_called_once_with()
+    cleanup_cur.execute.assert_called_once_with(
+        "DROP TABLE IF EXISTS [dbo].[users__drt_swap_deadbeef]"
+    )
 
 
 def test_replace_swap_refuses_missing_target_before_creating_shadow() -> None:
@@ -1477,7 +1582,7 @@ def test_replace_swap_refuses_missing_target_before_creating_shadow() -> None:
 def test_replace_swap_leaves_deterministic_shadow_name_alone() -> None:
     destination = SQLServerDestination()
     conn, cur = _connection()
-    cur.fetchone.side_effect = [(1,), (42, 0, 0, 0, 0, 0, 0, 0)]
+    cur.fetchone.side_effect = [(1,), _swap_metadata_row()]
     cur.fetchall.return_value = []
 
     destination._load_replace_swap(
@@ -1500,7 +1605,7 @@ def test_replace_swap_leaves_deterministic_shadow_name_alone() -> None:
 def test_replace_swap_refuses_sql_expression_dependency_before_staging() -> None:
     destination = SQLServerDestination()
     conn, cur = _connection()
-    cur.fetchone.side_effect = [(1,), (42, 0, 0, 0, 0, 0, 0, 0)]
+    cur.fetchone.side_effect = [(1,), _swap_metadata_row()]
     cur.fetchall.side_effect = [[], [("dbo", "users_view", "VIEW")]]
 
     with pytest.raises(ValueError, match="referenced by.*users_view.*truncate"):
@@ -1520,7 +1625,7 @@ def test_replace_swap_refuses_sql_expression_dependency_before_staging() -> None
 def test_replace_swap_skip_restores_first_batch_shadow_after_rollback() -> None:
     destination = SQLServerDestination()
     conn, cur = _connection()
-    cur.fetchone.side_effect = [(1,), (42, 0, 0, 0, 0, 0, 0, 0)]
+    cur.fetchone.side_effect = [(1,), _swap_metadata_row()]
     cur.fetchall.return_value = []
 
     def execute(statement: str, params: Any = None) -> None:
@@ -1583,7 +1688,7 @@ def test_replace_swap_skip_preserves_preexisting_shadow_after_rollback() -> None
 def test_replace_swap_fail_mode_drops_partial_shadow_and_resets_state() -> None:
     destination = SQLServerDestination()
     conn, cur = _connection()
-    cur.fetchone.side_effect = [(1,), (42, 0, 0, 0, 0, 0, 0, 0)]
+    cur.fetchone.side_effect = [(1,), _swap_metadata_row()]
     cur.fetchall.return_value = []
 
     def execute(statement: str, params: Any = None) -> None:
@@ -1635,6 +1740,8 @@ def test_replace_swap_rejects_overlong_transient_table_names(
 def test_replace_swap_refuses_preexisting_old_table_and_keeps_objects() -> None:
     destination = SQLServerDestination()
     conn = _SwapConnection(old_exists=True)
+    destination._swap_shadow_created = True
+    destination._swap_shadow_name = conn.catalog.shadow
 
     with pytest.raises(ValueError, match="old table 'dbo.users__drt_old_deadbeef' already exists"):
         destination._complete_swap(
@@ -1648,15 +1755,17 @@ def test_replace_swap_refuses_preexisting_old_table_and_keeps_objects() -> None:
     assert conn.catalog.working["dbo.users"] == "live rows"
     assert conn.catalog.working["dbo.users__drt_old_deadbeef"] == "leftover rows"
     assert conn.rollback_count == 1
-    assert conn.commit_count == 0
+    assert conn.commit_count == 1
     assert not any("sp_rename" in statement for statement in conn.catalog.execute_calls)
 
 
 def test_replace_swap_old_table_error_survives_rollback_failure() -> None:
     destination = SQLServerDestination()
     conn = _SwapConnection(old_exists=True, fail_rollback=True)
+    destination._swap_shadow_created = True
+    destination._swap_shadow_name = conn.catalog.shadow
 
-    with pytest.raises(ValueError, match="old table 'dbo.users__drt_old_deadbeef' already exists"):
+    with pytest.raises(DeliveryUnknownError, match="rollback delivery is unknown"):
         destination._complete_swap(
             conn,
             conn.cursor(),
@@ -1671,6 +1780,8 @@ def test_replace_swap_old_table_error_survives_rollback_failure() -> None:
 def test_replace_swap_rename_failure_rolls_back_without_reporting_success() -> None:
     destination = SQLServerDestination()
     conn = _SwapConnection(fail_rename_on=2)
+    destination._swap_shadow_created = True
+    destination._swap_shadow_name = conn.catalog.shadow
 
     with pytest.raises(RuntimeError, match="shadow rename failed"):
         destination._complete_swap(
@@ -1682,16 +1793,18 @@ def test_replace_swap_rename_failure_rolls_back_without_reporting_success() -> N
 
     assert conn.catalog.working == conn.catalog.committed
     assert conn.catalog.working["dbo.users"] == "live rows"
-    assert conn.catalog.working["dbo.users__drt_swap_deadbeef"] == "replacement rows"
+    assert "dbo.users__drt_swap_deadbeef" not in conn.catalog.working
     assert conn.rollback_count == 1
-    assert conn.commit_count == 0
+    assert conn.commit_count == 1
 
 
 def test_replace_swap_rename_error_survives_rollback_failure() -> None:
     destination = SQLServerDestination()
     conn = _SwapConnection(fail_rename_on=1, fail_rollback=True)
+    destination._swap_shadow_created = True
+    destination._swap_shadow_name = conn.catalog.shadow
 
-    with pytest.raises(RuntimeError, match="shadow rename failed"):
+    with pytest.raises(DeliveryUnknownError, match="rollback delivery is unknown"):
         destination._complete_swap(
             conn,
             conn.cursor(),
@@ -1707,6 +1820,8 @@ def test_replace_swap_rename_error_survives_rollback_failure() -> None:
 def test_replace_swap_failed_old_drop_rolls_cutover_back() -> None:
     destination = SQLServerDestination()
     conn = _SwapConnection(fail_cleanup=True)
+    destination._swap_shadow_created = True
+    destination._swap_shadow_name = conn.catalog.shadow
 
     with pytest.raises(RuntimeError, match="old-table cleanup failed"):
         destination._complete_swap(
@@ -1716,16 +1831,40 @@ def test_replace_swap_failed_old_drop_rolls_cutover_back() -> None:
             "dbo.users__drt_swap_deadbeef",
         )
 
-    assert conn.commit_count == 0
+    assert conn.commit_count == 1
     assert conn.catalog.committed["dbo.users"] == "live rows"
     assert "dbo.users__drt_old_deadbeef" not in conn.catalog.working
-    assert conn.catalog.committed["dbo.users__drt_swap_deadbeef"] == "replacement rows"
+    assert "dbo.users__drt_swap_deadbeef" not in conn.catalog.committed
+
+
+def test_replace_swap_unknown_cutover_commit_does_not_cleanup_and_names_every_table() -> None:
+    destination = SQLServerDestination()
+    conn = _SwapConnection(fail_commit=True)
+    destination._swap_shadow_created = True
+    destination._swap_shadow_name = conn.catalog.shadow
+
+    with pytest.raises(DeliveryUnknownError) as raised:
+        destination._complete_swap(
+            conn,
+            conn.cursor(),
+            "dbo.users",
+            "dbo.users__drt_swap_deadbeef",
+        )
+
+    message = str(raised.value)
+    assert "dbo.users" in message
+    assert "dbo.users__drt_swap_deadbeef" in message
+    assert "dbo.users__drt_old_deadbeef" in message
+    assert not any(
+        statement == "DROP TABLE IF EXISTS [dbo].[users__drt_swap_deadbeef]"
+        for statement in conn.catalog.execute_calls
+    )
 
 
 def test_replace_swap_uses_quoted_sp_rename_without_begin_transaction() -> None:
     destination = SQLServerDestination()
     load_conn, load_cur = _connection()
-    load_cur.fetchone.side_effect = [(1,), (42, 0, 0, 0, 0, 0, 0, 0)]
+    load_cur.fetchone.side_effect = [(1,), _swap_metadata_row()]
     load_cur.fetchall.return_value = []
     config = _config(table="dbo.weird]name")
     options = SyncOptions(mode="replace", replace_strategy="swap")
@@ -1740,7 +1879,7 @@ def test_replace_swap_uses_quoted_sp_rename_without_begin_transaction() -> None:
     )
 
     finalize_conn, finalize_cur = _connection()
-    finalize_cur.fetchone.return_value = (None,)
+    finalize_cur.fetchone.side_effect = [(1,), _swap_metadata_row(), (None,)]
     finalize_cur.fetchall.return_value = []
     with patch.object(destination, "_dialect_connect", return_value=finalize_conn):
         destination.finalize_sync(config, options)
