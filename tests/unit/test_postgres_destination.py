@@ -58,7 +58,7 @@ def _fake_connection() -> MagicMock:
         if "relrowsecurity" in query:
             return cur.fetchone.return_value or (False, False, False)
         if "c.relkind" in query:
-            return ("r", False, "p", "d", False, False, False, False, False)
+            return ("r", False, "p", "d", False, False, False, False, False, False)
         if "rolsuper" in query:
             return ("testuser", "testuser", True, True, True)
         if "SELECT c.oid" in query:
@@ -827,13 +827,13 @@ class TestPostgresReplaceSwap:
     @pytest.mark.parametrize(
         "metadata, expected",
         [
-            (("p", False, "p", "d", False, False, False, False, False), "partitioned"),
-            (("r", True, "p", "d", False, False, False, False, False), "partition"),
-            (("r", False, "p", "d", True, False, False, False, False), "inheritance"),
-            (("r", False, "u", "d", False, False, False, False, False), "unlogged"),
-            (("r", False, "p", "f", False, False, False, False, False), "replica identity"),
-            (("r", False, "p", "d", False, False, True, False, False), "publication"),
-            (("v", False, "p", "d", False, False, False, False, False), "ordinary table"),
+            (("p", False, "p", "d", False, False, False, False, False, False), "partitioned"),
+            (("r", True, "p", "d", False, False, False, False, False, False), "partition"),
+            (("r", False, "p", "d", True, False, False, False, False, False), "inheritance"),
+            (("r", False, "u", "d", False, False, False, False, False, False), "unlogged"),
+            (("r", False, "p", "f", False, False, False, False, False, False), "replica identity"),
+            (("r", False, "p", "d", False, False, True, False, False, False), "publication"),
+            (("v", False, "p", "d", False, False, False, False, False, False), "ordinary table"),
         ],
     )
     def test_swap_refuses_unreproducible_table_metadata(

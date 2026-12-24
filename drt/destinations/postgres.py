@@ -753,7 +753,9 @@ class PostgresDestination(BaseSqlDestination):
             "EXISTS (SELECT 1 FROM pg_publication_rel pr WHERE pr.prrelid = c.oid), "
             "EXISTS (SELECT 1 FROM pg_trigger tg WHERE tg.tgrelid = c.oid "
             "AND NOT tg.tgisinternal), "
-            "EXISTS (SELECT 1 FROM pg_rewrite rw WHERE rw.ev_class = c.oid) "
+            "EXISTS (SELECT 1 FROM pg_rewrite rw WHERE rw.ev_class = c.oid), "
+            "EXISTS (SELECT 1 FROM pg_seclabel sl WHERE sl.objoid = c.oid "
+            "AND sl.classoid = 'pg_class'::regclass) "
             "FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
             f"WHERE n.nspname = {schema_predicate} AND c.relname = %s"
         )
@@ -773,6 +775,7 @@ class PostgresDestination(BaseSqlDestination):
             explicit_pub,
             has_triggers,
             has_rules,
+            has_security_labels,
         ) = row
         reasons: list[str] = []
         if str(relkind) != "r":
@@ -789,6 +792,8 @@ class PostgresDestination(BaseSqlDestination):
             reasons.append("the target has triggers")
         if bool(has_rules):
             reasons.append("the target has rules")
+        if bool(has_security_labels):
+            reasons.append("the target has security labels")
         if str(persistence) != "p":
             reasons.append("the target is unlogged or temporary")
         if str(replica_identity) != "d":

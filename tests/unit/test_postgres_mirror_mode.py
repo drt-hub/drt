@@ -365,7 +365,7 @@ def test_finalize_sync_swap_still_works_when_mode_not_mirror() -> None:
     def fetchone() -> tuple[object, ...] | None:
         query = str(cur.execute.call_args.args[0]) if cur.execute.call_args else ""
         if "c.relkind" in query:
-            return ("r", False, "p", "d", False, False, False, False, False)
+            return ("r", False, "p", "d", False, False, False, False, False, False)
         if "rolsuper" in query:
             return ("testuser", "testuser", True, True, True)
         if "SELECT c.oid" in query:
