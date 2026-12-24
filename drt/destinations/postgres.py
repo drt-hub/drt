@@ -679,13 +679,15 @@ class PostgresDestination(BaseSqlDestination):
 
         lock_conn = self._connect(config)
         try:
-            lock_conn.autocommit = True
             lock_cur = lock_conn.cursor()
             lock_cur.execute(
                 "SELECT pg_try_advisory_lock(hashtext(%s))",
                 (_join_qualified(*_split_qualified(table)),),
             )
             row = lock_cur.fetchone()
+            # A session-level advisory lock outlives the commit; do not sit
+            # idle inside a transaction for the rest of the sync.
+            lock_conn.commit()
             if row is not None and not bool(row[0]):
                 raise ValueError(
                     f"replace_strategy: swap is already running for PostgreSQL table {table!r}; "
