@@ -629,6 +629,8 @@ class SyncOptions(BaseModel):
     # touches the destination. When unset, the engine falls back to
     # `{{ row[upsert_key[0]] }}` (joined on ":" for a composite key) if the
     # destination config has one — this field's explicit value always wins.
+    # There is no default for a destination that overwrites by that key
+    # (postgres, mysql, `mode: merge`): it would skip every later change.
     # Deliberately excludes `run_id` from any default: the whole point of a
     # warehouse-persisted ledger is to recognize a duplicate *across*
     # separate `drt run` invocations (a retry tomorrow of a row sent today),

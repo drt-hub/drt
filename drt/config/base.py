@@ -386,7 +386,8 @@ class StateConfig(BaseModel):
     #: itself relies on (see ``drt/state/warehouse.py``'s module docstring);
     #: local/gcs/s3 have no equivalent primitive at per-row scale. A sync
     #: only actually gets ledger protection once it also resolves a key via
-    #: ``sync.idempotency_key`` (or its ``upsert_key`` default) — this flag
+    #: ``sync.idempotency_key`` (or the ``upsert_key`` default of a
+    #: destination that appends) — this flag
     #: alone just makes the ledger available, matching how ``backend:
     #: warehouse`` alone doesn't require every sync to use it.
     idempotency: bool = False
