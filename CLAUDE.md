@@ -58,7 +58,7 @@ Cloud-warehouse tests remain under `dwh_smoke` and require `DRT_SMOKE_*` secrets
 
 ## Current Status
 
-Current version: **v1.4.3** (`drt-core`). `main` may already carry unreleased work — see `[Unreleased]` in [CHANGELOG.md](CHANGELOG.md).
+Current version: **v1.4.4** (`drt-core`). `main` may already carry unreleased work — see `[Unreleased]` in [CHANGELOG.md](CHANGELOG.md).
 
 Release history is deliberately not kept here, because this file is loaded into every agent session. Look it up when you need it:
 
