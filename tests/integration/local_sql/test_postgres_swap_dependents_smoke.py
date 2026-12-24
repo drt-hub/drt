@@ -629,7 +629,7 @@ def test_swap_as_non_superuser_member_of_the_owner_role(tmp_path: Path, image: s
 
 
 @pytest.mark.parametrize("extra", ["trigger", "concurrent"])
-def test_swap_refuses_triggers_and_a_second_run_in_progress(tmp_path: Path, extra: str) -> None:
+def test_swap_refuses_triggers_and_a_stale_concurrent_run(tmp_path: Path, extra: str) -> None:
     require_docker()
     psycopg2 = pytest.importorskip("psycopg2")
     postgres = pytest.importorskip("testcontainers.postgres")
@@ -667,10 +667,12 @@ def test_swap_refuses_triggers_and_a_second_run_in_progress(tmp_path: Path, extr
                     assert cursor.fetchall() == [(1, "old")]
                 else:
                     first.load([{"id": 2, "value": "first"}], config, options)
-                    with pytest.raises(ValueError, match="already running"):
-                        second.load([{"id": 3, "value": "second"}], config, options)
-                    first.finalize_sync(config, options)
+                    second.load([{"id": 3, "value": "second"}], config, options)
+                    second.finalize_sync(config, options)
+                    # The first run's shadow is gone; it must not publish anything.
+                    with pytest.raises(psycopg2.errors.UndefinedTable):
+                        first.finalize_sync(config, options)
                     cursor.execute("SELECT id, value FROM swapped")
-                    assert cursor.fetchall() == [(2, "first")]
+                    assert cursor.fetchall() == [(3, "second")]
         finally:
             connection.close()

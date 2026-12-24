@@ -320,20 +320,10 @@ class PostgresDestination(BaseSqlDestination):
     def __init__(self) -> None:
         super().__init__()
         self._swap_shadow_oid: int | None = None
-        self._swap_lock_conn: Any | None = None
-        self._swap_lock_table: str | None = None
 
     def _reset_swap_state(self) -> None:
         super()._reset_swap_state()
         self._swap_shadow_oid = None
-        self._swap_lock_table = None
-        lock_conn = self._swap_lock_conn
-        self._swap_lock_conn = None
-        if lock_conn is not None:
-            try:
-                lock_conn.close()
-            except Exception:  # pragma: no cover - best-effort lock cleanup
-                pass
 
     @classmethod
     def backfill_unsupported_reason(cls, config: DestinationConfig) -> str | None:
@@ -670,38 +660,6 @@ class PostgresDestination(BaseSqlDestination):
             self._reset_swap_state()
             raise
 
-    def _acquire_swap_lock(self, config: PostgresDestinationConfig, table: str) -> None:
-        """Serialize runs for a fixed-name shadow until cutover or failure."""
-        if self._swap_lock_conn is not None:
-            if self._swap_lock_table == table:
-                return
-            self._reset_swap_state()
-
-        lock_conn = self._connect(config)
-        try:
-            lock_cur = lock_conn.cursor()
-            lock_cur.execute(
-                "SELECT pg_try_advisory_lock(hashtext(%s))",
-                (_join_qualified(*_split_qualified(table)),),
-            )
-            row = lock_cur.fetchone()
-            # A session-level advisory lock outlives the commit; do not sit
-            # idle inside a transaction for the rest of the sync.
-            lock_conn.commit()
-            if row is not None and not bool(row[0]):
-                raise ValueError(
-                    f"replace_strategy: swap is already running for PostgreSQL table {table!r}; "
-                    "use replace_strategy: truncate or wait for the other run to finish"
-                )
-        except Exception:
-            try:
-                lock_conn.close()
-            except Exception:  # pragma: no cover - best-effort lock cleanup
-                pass
-            raise
-        self._swap_lock_conn = lock_conn
-        self._swap_lock_table = table
-
     def _relation_oid(self, cur: Any, relation: str) -> int | None:
         schema, name = _split_qualified(relation)
         cur.execute(
@@ -876,7 +834,6 @@ class PostgresDestination(BaseSqlDestination):
         use_savepoint = sync_options.on_error == "skip"
         shadow_preexisted = self._swap_shadow_created
 
-        self._acquire_swap_lock(config, table)
         if shadow_preexisted:
             # This is the first statement touching the fixed-name shadow in a
             # later batch transaction. A changed OID means another actor

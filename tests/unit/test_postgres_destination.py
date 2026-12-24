@@ -810,8 +810,7 @@ class TestPostgresReplaceSwap:
         conn = _fake_connection()
         cur = conn.cursor()
         cur.fetchone.return_value = (True, False, False)
-        # The second connection only holds the advisory lock.
-        mock_connect.side_effect = [conn, _fake_connection()]
+        mock_connect.return_value = conn
 
         with pytest.raises(ValueError, match=r"replace_strategy: truncate"):
             PostgresDestination().load(

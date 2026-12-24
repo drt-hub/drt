@@ -28,7 +28,7 @@ This matrix covers registered SQL and warehouse destinations with comparable tab
 | `databricks` | pre_extract | yes (fill_empty, overwrite) | no | yes (SQL comment + native session tags) | yes (engine guards + runtime delete/swap guards) |
 | `duckdb` | pre_extract | no | no | yes (SQL comment) | yes (engine create/update/delete guards) |
 | `mysql` | pre_extract | yes (fill_empty, overwrite) | yes (create_only, update_only, upsert) | yes (SQL comment) | yes (engine guards + runtime delete/swap guards) |
-| `postgres` | pre_extract + post_load | yes (fill_empty, overwrite) | yes (create_only, update_only, upsert) | yes (SQL comment) | yes (engine guards + runtime delete/swap guards) |
+| `postgres` | pre_extract + post_load | yes (fill_empty, overwrite) | yes (create_only, update_only, upsert) | yes (SQL comment + BigQuery labels) | yes (engine guards + runtime delete/swap guards) |
 | `snowflake` | pre_extract | yes (fill_empty, overwrite) | no | yes (SQL comment + native session tags) | yes (engine guards + runtime delete/swap guards) |
 | `sqlserver` | pre_extract | no | no | yes (SQL comment) | yes (engine create/update/delete guards) |
 
