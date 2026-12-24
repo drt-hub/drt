@@ -502,7 +502,7 @@ def test_sqlserver_replace_swap_schema_lock_blocks_concurrent_create_view(sqlser
         _drop(sqlserver, f"{table}__drt_swap_test")
 
 
-def test_sqlserver_replace_swap_interleaved_runs_keep_snapshots_separate(sqlserver: Any) -> None:
+def test_sqlserver_replace_swap_refuses_a_second_run_on_the_same_table(sqlserver: Any) -> None:
     table = "dbo.drt_sqlserver_replace_swap_interleaved"
     _drop(sqlserver, table)
     _execute(
@@ -515,18 +515,57 @@ def test_sqlserver_replace_swap_interleaved_runs_keep_snapshots_separate(sqlserv
     second = SQLServerDestination()
 
     first.load([{"id": 1, "name": "first-a"}], config, options)
-    second.load([{"id": 2, "name": "second-a"}], config, options)
+    with pytest.raises(ValueError, match="already running"):
+        second.load([{"id": 2, "name": "second-a"}], config, options)
     first.load([{"id": 3, "name": "first-b"}], config, options)
-    second.load([{"id": 4, "name": "second-b"}], config, options)
-    assert first._swap_shadow_name != second._swap_shadow_name
     first.finalize_sync(config, options)
-    second.finalize_sync(config, options)
+    assert _rows(sqlserver, f"SELECT [id] FROM {bracket_quote_ident(table)} ORDER BY [id]") == [
+        (1,),
+        (3,),
+    ]
 
-    assert _rows(
-        sqlserver, f"SELECT [id], [name] FROM {bracket_quote_ident(table)} ORDER BY [id]"
-    ) == [(2, "second-a"), (4, "second-b")]
-    assert _tables_like(sqlserver, "drt_sqlserver_replace_swap_interleaved__drt_swap[_]%") == []
-    assert _tables_like(sqlserver, "drt_sqlserver_replace_swap_interleaved__drt_old[_]%") == []
+    # The lock is released after cutover.
+    second.load([{"id": 2, "name": "second-a"}], config, options)
+    second.finalize_sync(config, options)
+    assert _rows(sqlserver, f"SELECT [id] FROM {bracket_quote_ident(table)}") == [(2,)]
+    _drop(sqlserver, table)
+
+
+@pytest.mark.parametrize("feature", ["ansi_nulls_off", "individual_owner"])
+def test_sqlserver_replace_swap_refuses_table_settings_it_cannot_copy(
+    sqlserver: Any, feature: str
+) -> None:
+    table = f"dbo.drt_sqlserver_replace_swap_{feature}"
+    _drop(sqlserver, table)
+    if feature == "ansi_nulls_off":
+        conn = _connect(sqlserver, "tempdb")
+        try:
+            cur = conn.cursor()
+            cur.execute("SET ANSI_NULLS OFF")
+            cur.execute(f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL)")
+            conn.commit()
+        finally:
+            conn.close()
+        match = "filegroup or table options"
+    else:
+        _execute(sqlserver, f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL)")
+        _execute(sqlserver, "CREATE USER drt_swap_owner WITHOUT LOGIN")
+        _execute(
+            sqlserver,
+            f"ALTER AUTHORIZATION ON OBJECT::{table} TO drt_swap_owner",
+        )
+        match = "individual table owner"
+    try:
+        with pytest.raises(ValueError, match=match):
+            SQLServerDestination().load(
+                [{"id": 1}],
+                _config(sqlserver, table),
+                SyncOptions(mode="replace", replace_strategy="swap"),
+            )
+    finally:
+        _drop(sqlserver, table)
+        if feature == "individual_owner":
+            _execute(sqlserver, "DROP USER drt_swap_owner")
 
 
 def test_sqlserver_replace_swap_failed_old_drop_rolls_cutover_back(sqlserver: Any) -> None:

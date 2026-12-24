@@ -129,6 +129,11 @@ option drift refuses the cutover. The promoted table keeps the live table's
 does not recreate these features and does not touch the live table after a
 preflight refusal.
 
+Only one swap per table runs at a time: drt holds an application lock until the
+cutover, and a second run fails before writing. Tables on a non-default
+filegroup, with non-default table options, or with an individual owner are also
+refused.
+
 A login that is not `db_owner` also needs these two grants for `swap`:
 
 ```sql

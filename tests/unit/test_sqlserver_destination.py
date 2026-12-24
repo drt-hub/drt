@@ -58,6 +58,34 @@ def _config(**overrides: Any) -> SQLServerDestinationConfig:
     return SQLServerDestinationConfig(**values)
 
 
+_REAL_ACQUIRE_SWAP_LOCK = SQLServerDestination._acquire_swap_lock
+
+
+@pytest.fixture(autouse=True)
+def _no_swap_lock_session(monkeypatch: pytest.MonkeyPatch) -> None:
+    """The lock opens its own session; the lock tests below exercise it."""
+    monkeypatch.setattr(SQLServerDestination, "_acquire_swap_lock", lambda self, config: None)
+
+
+@pytest.mark.parametrize("result", [0, -1])
+def test_replace_swap_lock_refuses_a_second_run_and_is_released(result: int) -> None:
+    destination = SQLServerDestination()
+    conn, cur = _connection()
+    cur.fetchone.return_value = (result,)
+
+    with patch.object(SQLServerDestination, "_connect", return_value=conn):
+        if result < 0:
+            with pytest.raises(ValueError, match="already running"):
+                _REAL_ACQUIRE_SWAP_LOCK(destination, _config())
+        else:
+            _REAL_ACQUIRE_SWAP_LOCK(destination, _config())
+            conn.close.assert_not_called()
+            destination._reset_swap_state()
+
+    assert "sp_getapplock" in cur.execute.call_args.args[0]
+    conn.close.assert_called_once()
+
+
 def _connection() -> tuple[MagicMock, MagicMock]:
     conn = MagicMock()
     cur = conn.cursor.return_value
@@ -70,9 +98,9 @@ def _connection() -> tuple[MagicMock, MagicMock]:
 
 
 def _swap_metadata_row(*present_flags: int) -> tuple[int, ...]:
-    """Return the complete SQL Server swap metadata row (22 feature flags)."""
-    flags = list(present_flags) + [0] * (22 - len(present_flags))
-    assert len(flags) == 22
+    """Return the complete SQL Server swap metadata row (24 feature flags)."""
+    flags = list(present_flags) + [0] * (24 - len(present_flags))
+    assert len(flags) == 24
     return (42, *flags)
 
 
@@ -1504,6 +1532,8 @@ def test_replace_swap_refuses_metadata_that_select_into_would_lose() -> None:
         (18, "column encryption"),
         (19, "extended properties"),
         (20, "non-default compression"),
+        (22, "filegroup or table options"),
+        (23, "individual table owner"),
     ],
 )
 def test_replace_swap_refuses_each_uncloneable_table_feature(
@@ -1511,7 +1541,7 @@ def test_replace_swap_refuses_each_uncloneable_table_feature(
 ) -> None:
     destination = SQLServerDestination()
     conn, cur = _connection()
-    row = [0] * 23
+    row = [0] * 25
     row[0] = 1
     row[feature_index + 1] = 1
     cur.fetchone.return_value = tuple(row)

@@ -10,6 +10,7 @@ Requires: ``pip install drt-core[sqlserver]``
 
 from __future__ import annotations
 
+import hashlib
 import json
 import uuid
 from typing import Any
@@ -120,6 +121,39 @@ class SQLServerDestination(BaseSqlDestination):
         self._swap_suffix = None
         self._swap_cutover_locked = False
         self._swap_schema_fingerprint = None
+        lock_conn = getattr(self, "_swap_lock_conn", None)
+        self._swap_lock_conn = None
+        if lock_conn is not None:
+            try:
+                lock_conn.close()  # closing the session releases the lock
+            except Exception:  # pragma: no cover - best-effort lock cleanup
+                pass
+
+    def _acquire_swap_lock(self, config: SQLServerDestinationConfig) -> None:
+        """Keep a stale concurrent run from replacing a newer successful swap."""
+        schema, table = _split_table(config.table, config.schema_)
+        key = f"{config.database}.{schema}.{table}".casefold()
+        resource = "drt_swap:" + hashlib.sha1(key.encode()).hexdigest()
+        lock_conn = self._connect(config)
+        try:
+            cur = lock_conn.cursor()
+            cur.execute(
+                "DECLARE @result INT; EXEC @result = sp_getapplock @Resource = %s, "
+                "@LockMode = 'Exclusive', @LockOwner = 'Session', @LockTimeout = 0; "
+                "SELECT @result",
+                (resource,),
+            )
+            row = cur.fetchone()
+            if row is not None and row[0] < 0:
+                raise ValueError(
+                    f"SQL Server replace_strategy: swap is already running for "
+                    f"{self._table_name(config)!r}; wait for the other run to finish"
+                )
+            lock_conn.commit()
+        except Exception:
+            lock_conn.close()
+            raise
+        self._swap_lock_conn = lock_conn
 
     def supported_modes(self) -> frozenset[str]:
         """SQL Server supports replace, but not mirror."""
@@ -1291,7 +1325,16 @@ class SQLServerDestination(BaseSqlDestination):
             "WHERE p.object_id = t.object_id AND p.data_compression <> 0) "
             "THEN 1 ELSE 0 END, "
             "CASE WHEN EXISTS (SELECT 1 FROM sys.fulltext_indexes AS fi "
-            "WHERE fi.object_id = t.object_id) THEN 1 ELSE 0 END "
+            "WHERE fi.object_id = t.object_id) THEN 1 ELSE 0 END, "
+            # SELECT INTO creates the table on the default filegroup with
+            # default options and no individual owner.
+            "CASE WHEN EXISTS (SELECT 1 FROM sys.indexes AS hi "
+            "JOIN sys.data_spaces AS ds ON ds.data_space_id = hi.data_space_id "
+            "WHERE hi.object_id = t.object_id AND hi.index_id IN (0, 1) "
+            "AND ds.is_default = 0) OR t.uses_ansi_nulls = 0 OR t.lock_on_bulk_load = 1 "
+            "OR t.text_in_row_limit <> 0 OR t.large_value_types_out_of_row = 1 "
+            "THEN 1 ELSE 0 END, "
+            "CASE WHEN t.principal_id IS NOT NULL THEN 1 ELSE 0 END "
             "FROM sys.tables AS t JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
             # Without VIEW DEFINITION, dependent views and security policies the
             # login cannot see would look like they do not exist.
@@ -1343,6 +1386,8 @@ class SQLServerDestination(BaseSqlDestination):
             "extended properties",
             "non-default compression",
             "full-text indexes",
+            "a non-default filegroup or table options",
+            "an individual table owner",
         )
         if len(row) != len(labels) + 1:
             raise ValueError(
@@ -1430,13 +1475,18 @@ class SQLServerDestination(BaseSqlDestination):
         shadow_created_before_call = self._swap_shadow_created
         self._validate_writable_columns(cur, records, config)
         if not self._swap_shadow_created:
-            self._validate_replace_swap_metadata(cur, config)
-            self._validate_replace_swap_dependencies(cur, config)
-            schema_fingerprint = self._read_replace_swap_schema_fingerprint(cur, config)
-            cur.execute(
-                f"SELECT TOP (0) * INTO {bracket_quote_ident(shadow)} "
-                f"FROM {bracket_quote_ident(target)}"
-            )
+            self._acquire_swap_lock(config)
+            try:
+                self._validate_replace_swap_metadata(cur, config)
+                self._validate_replace_swap_dependencies(cur, config)
+                schema_fingerprint = self._read_replace_swap_schema_fingerprint(cur, config)
+                cur.execute(
+                    f"SELECT TOP (0) * INTO {bracket_quote_ident(shadow)} "
+                    f"FROM {bracket_quote_ident(target)}"
+                )
+            except Exception:
+                self._reset_swap_state()
+                raise
             self._swap_schema_fingerprint = schema_fingerprint
             self._swap_shadow_created = True
             self._swap_table = target
