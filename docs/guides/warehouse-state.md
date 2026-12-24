@@ -404,9 +404,11 @@ that combination, upgrade and run the sync once more. A sync that extracts only 
 (`mode: incremental` or `incremental_strategy: diff`) does not read the skipped changes
 again by itself, so reload those rows with a full run.
 
-An explicit `sync.idempotency_key` always applies outside `replace` and `mirror`, and so
-does the `upsert_key` default for destinations that append. A row whose key was already
-delivered is skipped even when other columns changed. To deliver changes too, put a
+Outside `replace` and `mirror`, an explicit `sync.idempotency_key` still applies, and so
+does the `upsert_key` default for destinations that append. The exceptions are
+`staged_upload` and `salesforce_bulk`, which never use the ledger: they confirm delivery
+only once, for the whole job. A row whose key was already delivered is skipped even when
+other columns changed. To deliver changes too, put a
 column that changes with the row in the key:
 `idempotency_key: "{{ row.id }}:{{ row.updated_at }}"`.
 
