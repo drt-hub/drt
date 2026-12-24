@@ -1443,3 +1443,21 @@ def test_sqlserver_replace_swap_refuses_lob_data_on_another_filegroup(sqlserver:
             _config(sqlserver, table, database=database),
             SyncOptions(mode="replace", replace_strategy="swap"),
         )
+
+
+def test_sqlserver_replace_swap_refuses_sparse_columns(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_replace_swap_sparse"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL, [note] INT SPARSE NULL)",
+    )
+    try:
+        with pytest.raises(ValueError, match="sparse columns"):
+            SQLServerDestination().load(
+                [{"id": 1}],
+                _config(sqlserver, table),
+                SyncOptions(mode="replace", replace_strategy="swap"),
+            )
+    finally:
+        _drop(sqlserver, table)

@@ -415,7 +415,7 @@ The first-release behavior is:
   CDC, replication, partitioning, graph/ledger tables, external/FileTables,
   data masking, column encryption, extended properties, non-default
   compression, constraints, indexes, defaults, identity, table permissions,
-  triggers, and computed/rowversion columns. drt does not recreate rejected
+  triggers, and computed/rowversion/sparse columns. drt does not recreate rejected
   features; it recommends `replace_strategy: truncate` instead. If cutover
   fails and rollback is confirmed, only this run's shadow is dropped in a
   separate transaction. An unknown cutover commit or rollback outcome performs

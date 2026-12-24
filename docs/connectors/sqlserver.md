@@ -120,7 +120,7 @@ predicates/policies, temporal current/history tables, memory optimization,
 change tracking, CDC, replication, partitioning, graph/ledger or
 external/FileTable features, masking, column encryption, extended properties,
 non-default compression, full-text indexes, constraints, indexes, defaults,
-identity, table permissions, triggers, and computed/rowversion columns. drt also
+identity, table permissions, triggers, and computed/rowversion/sparse columns. drt also
 fingerprints every target column and the relevant table options when the shadow
 is created, then compares that fingerprint under the cutover lock. Any schema or
 option drift refuses the cutover. The promoted table keeps the live table's

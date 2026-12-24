@@ -1291,6 +1291,7 @@ class SQLServerDestination(BaseSqlDestination):
             "CASE WHEN EXISTS (SELECT 1 FROM sys.columns AS c "
             "JOIN sys.types AS ty ON ty.user_type_id = c.user_type_id "
             "WHERE c.object_id = t.object_id AND (c.is_computed = 1 "
+            "OR c.is_sparse = 1 OR c.is_column_set = 1 "
             "OR ty.name IN ('timestamp', 'rowversion'))) THEN 1 ELSE 0 END, "
             "CASE WHEN EXISTS (SELECT 1 FROM sys.security_predicates AS sp "
             "WHERE sp.target_object_id = t.object_id) THEN 1 ELSE 0 END, "
@@ -1373,7 +1374,7 @@ class SQLServerDestination(BaseSqlDestination):
             "identity",
             "table permissions",
             "triggers",
-            "computed/rowversion columns",
+            "computed/rowversion/sparse columns",
             "security predicates/policies",
             "temporal current/history tables",
             "memory-optimized tables",
