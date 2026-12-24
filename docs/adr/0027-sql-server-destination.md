@@ -7,7 +7,7 @@
 > `drt/destinations/sqlserver.py` and
 > `tests/integration/local_sql/test_sqlserver_destination_smoke.py`.
 
-- **Status:** Accepted 2026-12-14 (owner approved; insert and keyed merge shipped)
+- **Status:** Accepted 2026-12-14 (owner approved; insert, keyed merge, managed tables, and truncate replace shipped in v1.5.0; swap and mirror remain deferred)
 - **Issue:** TBD
 - **Relates to:** [ADR 0007](0007-protocol-stability-policy.md) (frozen
   Protocols and additive capabilities), [ADR 0016](0016-managed-destination-tables.md)
@@ -44,6 +44,12 @@ MySQL, Snowflake, Databricks and BigQuery among its SQL-shaped entries, but no
 SQL Server entry (`drt/connectors/registry.py:357-434`). The existing extra is
 `sqlserver = ["pymssql>=2.3"]` (`pyproject.toml:68-78`), and CI installs it
 alongside the other SQL extras (`.github/workflows/ci.yml:40-58`).
+
+**Implementation status (2026-12-23):** The preceding context records the
+pre-destination baseline. The destination is now registered and shipped with
+SQL-auth `insert`, keyed `merge`, managed tables, and `replace_strategy:
+truncate`. Azure SQL, Synapse, Fabric Warehouse, swap, and mirror remain
+unverified or unsupported as stated below.
 
 ### The destination seam and reusable SQL machinery
 
@@ -422,6 +428,10 @@ rowversion, and temporal generated columns are excluded from managed writes.
 The shared SQL base commits DDL before loading and records executed statements.
 Dry-run and plan paths return the DDL without executing it.
 
+**Implementation status (2026-12-23):** Managed SQL Server tables are shipped
+in v1.5.0. The paragraph above is the accepted design record; the shipped
+implementation follows it for `manage_table` and `on_schema_change`.
+
 Implement `QueryableDestination` for `drt test`, then add SQL Server cases to
 the destination read paths used by true diff and failure-row sampling. A
 destination that implements only the scalar Protocol must be documented as
@@ -539,6 +549,10 @@ Costs and risks:
   across later batches. Mirror and true diff require more than a basic `load()`
   method and remain unsupported until SQL Server has a bounded staging design.
 
+**Implementation status (2026-12-23):** This limitation note predates v1.5.0.
+`replace_strategy: truncate` is now supported. Swap, mirror, and true diff
+remain unsupported.
+
 ## Compatibility
 
 This is additive for existing users. No existing profile, destination type,
@@ -546,6 +560,10 @@ frozen Protocol, or sync configuration changes. A new `type: sqlserver`
 destination is unavailable until its config and registry entry land. Existing
 `type: sqlserver` source profiles remain source-only and continue using the
 current `pymssql` path.
+
+**Implementation status (2026-12-23):** The compatibility paragraph records
+the pre-shipping state. `type: sqlserver` is now also a destination; the source
+profile remains source-only.
 
 The destination must fail closed when an unsupported capability is requested:
 
@@ -572,6 +590,10 @@ The destination must fail closed when an unsupported capability is requested:
 | 5. Replace and mirror | Prove transactional truncate with a fail-closed preflight; keep swap and mirror deferred until independently proven. | Container tests cover truncate batches and refusal of foreign-key, security-policy, temporal, and permission-protected targets. |
 | 6. Backfill and hooks | Add `WindowedBackfillCapable` only for the verified integer-key subset. Add destination hooks only if ADR 0022's executor contract is implemented. | Backfill allowlist and key-equality tests pass; hooks remain rejected unless fully verified. |
 | 7. Documentation and drift | Add connector docs, plan coverage, README/skill inventory entries, local smoke wiring, and any generated indexes if introduced. | `scripts/check_drift.sh`, docs tests, full unit suite, and local SQL smoke pass; no cloud smoke is added. |
+
+**Implementation status (2026-12-23):** The insert, keyed merge, managed-table,
+and truncate-replace slices are complete in v1.5.0. The later swap and mirror
+work in phase 5 remains deferred.
 
 ## Test tiers and cost policy
 

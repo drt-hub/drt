@@ -27,7 +27,7 @@ state:                    # optional: persistence backend (#756, #920); see docs
   # Every field above is rejected when backend is local; bucket is required
   # for both gcs and s3, the six S3-only fields are rejected under gcs, and
   # connection_profile is only valid under warehouse.
-  idempotency: false      # optional (#1099), warehouse + Postgres only; per-record ledger
+  idempotency: false      # optional (#1099), warehouse + Postgres only; per-record ledger (not used by mode: replace / mirror)
   audit_trail:            # optional (#1100), warehouse + Postgres only
     enabled: false
     retain_days: 30       # required and > 0 when enabled
@@ -378,7 +378,7 @@ sync:                       # optional: all fields have defaults
     # Target column must already exist on the destination (dict enrichment, not DDL). Flows to every
     # destination that takes a list[dict], including file/blob. A DLQ'd record's columns reflect the
     # ORIGINAL failed attempt — drt retry resends the stored record verbatim, values are not refreshed.
-  idempotency_key: "{{ row.id }}" # optional (#1099): per-record key for state.idempotency's Postgres warehouse ledger; defaults to destination upsert_key when available
+  idempotency_key: "{{ row.id }}" # optional (#1099): per-record key for state.idempotency's Postgres warehouse ledger; defaults to upsert_key for destinations that append; no default for postgres, mysql or destination mode: merge, which overwrite by key; ignored with mode: replace / mirror and by staged_upload / salesforce_bulk
   dlq:                      # optional (#278): Dead Letter Queue — persist per-record load failures for replay
     enabled: false          # default: false (opt-in) — writes FULL records to .drt/dlq/<sync>.jsonl (a PII decision)
     max_records: 10000      # default: 10000 — cap queue size; oldest entries dropped past this (0 = unbounded)
@@ -548,7 +548,7 @@ validation error. Guide: `docs/guides/column-contracts.md`.
 
 ### Managed destination tables (`manage_table` / `on_schema_change` / `version_column`, v1.3, #760)
 
-PostgreSQL, MySQL, ClickHouse, and SQL Server destinations (other destinations reject the keys at validation):
+PostgreSQL, MySQL, ClickHouse, SQL Server, and DuckDB destinations (other destinations reject the keys at validation):
 
 ```yaml
 destination:
@@ -561,12 +561,13 @@ destination:
   # version_column: updated_at
 ```
 
-Checked after the first batch (and per batch) before the write. Created columns take their type from
+With `manage_table: false`, the destination table must already exist. With `manage_table: true`,
+drt creates a missing table. Checked after the first batch (and per batch) before the write. Created columns take their type from
 the declared `columns:` (else `TEXT`); added columns are nullable; drt never drops, renames or
 retypes. `drt plan` and `--dry-run` report the DDL without running it; executed DDL is recorded in
 run history. Guide: `docs/guides/managed-destination-tables.md`.
 
-PostgreSQL, MySQL, ClickHouse, and SQL Server managed tables support all three schema-change policies.
+PostgreSQL, MySQL, ClickHouse, SQL Server, and DuckDB managed tables support all three schema-change policies.
 With `ignore`, new source columns are warned about, omitted from the write, and not type-checked.
 SQL Server uses bracket-quoted T-SQL, maps portable types to `BIGINT`, `DECIMAL(38, 18)`, `BIT`,
 `DATETIME2(7)`, `DATE`, and `NVARCHAR(MAX)`, and bounds string/JSON/fallback key columns to
