@@ -61,6 +61,12 @@ def resolve_idempotency_key_template(sync: SyncConfig) -> str | None:
     ``engine/sync.py`` is the Rust-core migration candidate this repo keeps
     deliberately pure (see ``CLAUDE.md``).
     """
+    if sync.sync.mode in {"replace", "mirror"}:
+        # These modes delete whatever the run did not send. Filtering out a row that
+        # an earlier run delivered would therefore delete it from the target, and the
+        # run would still report success. Both rewrite rows by key, so there is no
+        # duplicate for the ledger to prevent.
+        return None
     if sync.sync.idempotency_key:
         return sync.sync.idempotency_key
     upsert_key = getattr(sync.destination, "upsert_key", None)
