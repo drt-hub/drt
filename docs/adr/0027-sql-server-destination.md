@@ -399,12 +399,21 @@ The first-release behavior is:
   any check is a refusal before deletion. It issues one transactional
   `TRUNCATE TABLE` and commits each loaded batch independently, so a later
   failure can leave a partial replacement. `replace_strategy: swap` stages a
-  plain target table and uses two quoted `sp_rename` calls in one transaction
-  during `finalize_sync`. Before staging, it refuses any target whose
-  constraints, indexes, defaults, identity, table permissions, triggers, or
+  plain target table with a run-unique short-suffix name and uses two quoted
+  `sp_rename` calls plus the old-table `DROP` in one transaction during
+  `finalize_sync`. The old name uses the same suffix, so fixed
+  `__drt_swap`/`__drt_old` names are never touched and concurrent runs cannot
+  share a shadow. Before staging and again at cutover,
+  `sys.sql_expression_dependencies` (plus synonym metadata) is checked for
+  views, procedures, functions, and triggers on other tables that reference the
+  target by name; such targets are refused with an actionable
+  `replace_strategy: truncate` suggestion. A failed old-table drop rolls the
+  renames back. Before staging, it also refuses any target whose constraints,
+  indexes, defaults, identity, table permissions, triggers, or
   computed/rowversion columns would be lost. Container tests cover truncate
-  batches, successful cutover, failed-load preservation, metadata refusal, and
-  delete-guard refusal.
+  batches, successful cutover, failed-load preservation, pre-existing shadow
+  preservation, dependency refusal, interleaved runs, failed-drop rollback,
+  metadata refusal, and delete-guard refusal.
 - `sync.mode: mirror` is rejected in this release. `BaseSqlDestination`
   finalizes mirror on a separate connection, so the SQL Server destination
   cannot safely use a temporary relation, and its current parameterized
@@ -641,9 +650,11 @@ Recommended answers for this draft:
    `datetime2(7)`, `nvarchar(max)` for text/JSON, `bit`, `bigint`, and
    target-declared decimal/UUID types, all verified by container round-trips.
 10. **Replace:** support the proven transactional truncate path with its
-    fail-closed preflight and a plain-table `sp_rename` swap; refuse swap when
-    constraints, indexes, defaults, identity, table permissions, triggers, or
-    generated columns would be lost.
+    fail-closed preflight and a plain-table `sp_rename` swap. Swap uses
+    run-unique shadow/old names, drops the old table in the rename transaction,
+    and refuses name-bound SQL-expression dependencies before staging and at
+    cutover; recommend `replace_strategy: truncate` when the table object must
+    remain stable.
 11. **Mirror:** require a key and non-empty-source guard; implement a bounded
     server-side anti-join; defer `tracked`/`diff` until independently tested.
 12. **Managed tables:** follow ADR 0016, default off/fail, nullable additions

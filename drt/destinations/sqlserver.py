@@ -11,6 +11,7 @@ Requires: ``pip install drt-core[sqlserver]``
 from __future__ import annotations
 
 import json
+import uuid
 from typing import Any
 
 from drt.config.credentials import resolve_env
@@ -96,6 +97,8 @@ class SQLServerDestination(BaseSqlDestination):
         self._managed_generated_columns: set[str] = set()
         self._managed_generated_column_reasons: dict[str, str] = {}
         self._managed_database_case_insensitive: bool | None = None
+        self._swap_shadow_name: str | None = None
+        self._swap_suffix: str | None = None
 
     def reset_write_state(
         self,
@@ -108,6 +111,11 @@ class SQLServerDestination(BaseSqlDestination):
         self._managed_database_case_insensitive = None
         self._replace_truncated = False
         self._reset_swap_state()
+
+    def _reset_swap_state(self) -> None:
+        super()._reset_swap_state()
+        self._swap_shadow_name = None
+        self._swap_suffix = None
 
     def supported_modes(self) -> frozenset[str]:
         """SQL Server supports replace, but not mirror."""
@@ -1269,6 +1277,61 @@ class SQLServerDestination(BaseSqlDestination):
                 "a plain table without those objects."
             )
 
+    @staticmethod
+    def _replace_swap_dependency_query() -> str:
+        """Return objects that would keep referring to the renamed old table."""
+        return (
+            "SELECT DISTINCT rs.name, ro.name, ro.type_desc "
+            "FROM sys.sql_expression_dependencies AS d "
+            "JOIN sys.objects AS ro ON ro.object_id = d.referencing_id "
+            "JOIN sys.schemas AS rs ON rs.schema_id = ro.schema_id "
+            "WHERE (d.referenced_id = (SELECT t.object_id FROM sys.tables AS t "
+            "JOIN sys.schemas AS ts ON ts.schema_id = t.schema_id "
+            "WHERE ts.name = %s AND t.name = %s) "
+            "OR (d.referenced_id IS NULL AND d.referenced_entity_name = %s "
+            "AND (d.referenced_schema_name = %s OR d.referenced_schema_name IS NULL))) "
+            "UNION "
+            "SELECT s.name, sy.name, N'SYNONYM' "
+            "FROM sys.synonyms AS sy "
+            "JOIN sys.schemas AS s ON s.schema_id = sy.schema_id "
+            "WHERE PARSENAME(sy.base_object_name, 1) = %s "
+            "AND (PARSENAME(sy.base_object_name, 2) = %s "
+            "OR PARSENAME(sy.base_object_name, 2) IS NULL)"
+        )
+
+    def _validate_replace_swap_dependencies(
+        self, cur: Any, config: SQLServerDestinationConfig
+    ) -> None:
+        """Keep name-bound objects attached to the live table through a swap."""
+        schema, table = _split_table(config.table, config.schema_)
+        self._validate_replace_swap_dependencies_by_name(
+            cur, schema, table, self._table_name(config)
+        )
+
+    def _validate_replace_swap_dependencies_by_name(
+        self, cur: Any, schema: str, table: str, display_name: str
+    ) -> None:
+        try:
+            cur.execute(
+                self._replace_swap_dependency_query(),
+                (schema, table, table, schema, table, schema),
+            )
+            rows = cur.fetchall()
+        except Exception as exc:
+            raise ValueError(
+                f"SQL Server replace_strategy: swap cannot verify objects referencing "
+                f"{display_name!r}; use replace_strategy: truncate or fix "
+                "catalog permissions before retrying."
+            ) from exc
+        if rows:
+            objects = ", ".join(f"{row[0]}.{row[1]} ({row[2]})" for row in rows if len(row) >= 3)
+            raise ValueError(
+                f"SQL Server replace_strategy: swap refuses {display_name!r} "
+                f"because it is referenced by {objects or 'another database object'}; "
+                "use replace_strategy: truncate to preserve the table object, or remove "
+                "the dependency before swapping."
+            )
+
     def _load_replace_swap(
         self,
         conn: Any,
@@ -1282,24 +1345,25 @@ class SQLServerDestination(BaseSqlDestination):
         del columns, table
         target = self._table_name(config)
         shadow = self._shadow_name(target)
-        shadow_preexisted = self._swap_shadow_created
+        shadow_created_before_call = self._swap_shadow_created
         self._validate_writable_columns(cur, records, config)
         if not self._swap_shadow_created:
             self._validate_replace_swap_metadata(cur, config)
-            cur.execute(f"DROP TABLE IF EXISTS {bracket_quote_ident(shadow)}")
+            self._validate_replace_swap_dependencies(cur, config)
             cur.execute(
                 f"SELECT TOP (0) * INTO {bracket_quote_ident(shadow)} "
                 f"FROM {bracket_quote_ident(target)}"
             )
             self._swap_shadow_created = True
             self._swap_table = target
+            self._swap_shadow_name = shadow
 
         result = SyncResult()
         schema = self._resolve_schema(config)
         if sync_options.on_error == "skip":
 
             def restore_after_rollback() -> None:
-                if not shadow_preexisted:
+                if not shadow_created_before_call:
                     cur.execute(f"DROP TABLE IF EXISTS {bracket_quote_ident(shadow)}")
                     cur.execute(
                         f"SELECT TOP (0) * INTO {bracket_quote_ident(shadow)} "
@@ -1348,9 +1412,13 @@ class SQLServerDestination(BaseSqlDestination):
 
     def _shadow_name(self, table: str) -> str:
         schema, relation = _split_table(table, "dbo") if "." in table else (None, table)
-        shadow_relation = f"{relation}__drt_swap"
+        if self._swap_shadow_name is not None and self._swap_table == table:
+            return self._swap_shadow_name
+        suffix = self._swap_suffix or uuid.uuid4().hex[:8]
+        shadow_relation = f"{relation}__drt_swap_{suffix}"
         if len(shadow_relation) > 128:
             raise ValueError("SQL Server replace-swap shadow table name exceeds 128 characters.")
+        self._swap_suffix = suffix
         return f"{schema}.{shadow_relation}" if schema else shadow_relation
 
     @staticmethod
@@ -1810,9 +1878,14 @@ class SQLServerDestination(BaseSqlDestination):
     def _sql_nliteral(value: str) -> str:
         return "N'" + value.replace("'", "''") + "'"
 
-    def _old_name(self, table: str) -> str:
+    def _old_name(self, table: str, shadow: str | None = None) -> str:
         schema, relation = _split_table(table, "dbo") if "." in table else (None, table)
-        old_relation = f"{relation}__drt_old"
+        suffix = self._swap_suffix
+        if shadow is not None and "__drt_swap_" in shadow.rsplit(".", 1)[-1]:
+            suffix = shadow.rsplit("__drt_swap_", 1)[1]
+        suffix = suffix or uuid.uuid4().hex[:8]
+        self._swap_suffix = suffix
+        old_relation = f"{relation}__drt_old_{suffix}"
         if len(old_relation) > 128:
             raise ValueError("SQL Server replace-swap old table name exceeds 128 characters.")
         return f"{schema}.{old_relation}" if schema else old_relation
@@ -1824,7 +1897,9 @@ class SQLServerDestination(BaseSqlDestination):
         the source object is still bracket-quoted inside the string literal so
         schema qualification and hostile identifier characters are preserved.
         """
-        old = self._old_name(table)
+        old_schema, old_relation = _split_table(table, "dbo")
+        self._validate_replace_swap_dependencies_by_name(cur, old_schema, old_relation, table)
+        old = self._old_name(table, shadow)
         old_schema, old_relation = _split_table(old, "dbo")
         cur.execute(
             "SELECT t.object_id FROM sys.tables AS t "
@@ -1855,6 +1930,10 @@ class SQLServerDestination(BaseSqlDestination):
                 f"EXEC sys.sp_rename @objname = {self._sql_nliteral(shadow_q)}, "
                 f"@newname = {self._sql_nliteral(table_relation)}, @objtype = N'OBJECT'"
             )
+            # Keep the old-table drop in the same transaction as both renames.
+            # A failed drop therefore rolls the cutover back to the original
+            # table and leaves no transient name that can block a later run.
+            cur.execute(self._build_drop_table(old))
             # pymssql already has an open transaction with autocommit off.
             # Do not issue BEGIN TRANSACTION here: a nested BEGIN would leave
             # one transaction level open after this commit.
@@ -1865,11 +1944,6 @@ class SQLServerDestination(BaseSqlDestination):
             except Exception:
                 pass
             raise
-
-        # Cleanup is deliberately a separate commit. A cleanup failure cannot
-        # undo an already committed atomic cutover, matching Postgres/MySQL.
-        cur.execute(self._build_drop_table(old))
-        conn.commit()
 
     def _lock_swap_tables(self, cur: Any, table: str, shadow: str) -> None:
         cur.execute(f"SELECT TOP (1) 1 FROM {bracket_quote_ident(table)} WITH (TABLOCKX, HOLDLOCK)")

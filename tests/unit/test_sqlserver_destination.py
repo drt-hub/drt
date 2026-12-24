@@ -80,12 +80,14 @@ class _SwapCatalog:
         fail_rollback: bool = False,
         fail_cleanup: bool = False,
     ) -> None:
+        self.shadow = "dbo.users__drt_swap_deadbeef"
+        self.old = "dbo.users__drt_old_deadbeef"
         self.committed = {
             "dbo.users": "live rows",
-            "dbo.users__drt_swap": "replacement rows",
+            self.shadow: "replacement rows",
         }
         if old_exists:
-            self.committed["dbo.users__drt_old"] = "leftover rows"
+            self.committed[self.old] = "leftover rows"
         self.working = dict(self.committed)
         self.old_exists = old_exists
         self.fail_rename_on = fail_rename_on
@@ -102,19 +104,22 @@ class _SwapCatalog:
             if self.rename_count == self.fail_rename_on:
                 raise RuntimeError("shadow rename failed")
             if self.rename_count == 1:
-                self.working["dbo.users__drt_old"] = self.working.pop("dbo.users")
+                self.working[self.old] = self.working.pop("dbo.users")
             elif self.rename_count == 2:
-                self.working["dbo.users"] = self.working.pop("dbo.users__drt_swap")
+                self.working["dbo.users"] = self.working.pop(self.shadow)
         elif statement.startswith("DROP TABLE"):
             if self.fail_cleanup:
                 raise RuntimeError("old-table cleanup failed")
-            self.working.pop("dbo.users__drt_old", None)
+            self.working.pop(self.old, None)
 
     def fetchone(self) -> tuple[int] | tuple[None]:
         return (42,) if self.old_exists else (None,)
 
     def close(self) -> None:
         pass
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        return []
 
 
 class _SwapConnection:
@@ -164,6 +169,9 @@ class _SwapCursor:
 
     def fetchone(self) -> tuple[int] | tuple[None]:
         return self.catalog.fetchone()
+
+    def fetchall(self) -> list[tuple[Any, ...]]:
+        return self.catalog.fetchall()
 
     def close(self) -> None:
         self.catalog.close()
@@ -1466,6 +1474,49 @@ def test_replace_swap_refuses_missing_target_before_creating_shadow() -> None:
     assert not destination._swap_shadow_created
 
 
+def test_replace_swap_leaves_deterministic_shadow_name_alone() -> None:
+    destination = SQLServerDestination()
+    conn, cur = _connection()
+    cur.fetchone.side_effect = [(1,), (42, 0, 0, 0, 0, 0, 0, 0)]
+    cur.fetchall.return_value = []
+
+    destination._load_replace_swap(
+        conn,
+        cur,
+        [{"id": 1}],
+        ["id"],
+        "ignored",
+        SyncOptions(mode="replace", replace_strategy="swap"),
+        _config(),
+    )
+
+    statements = [str(call.args[0]) for call in cur.execute.call_args_list]
+    assert not any(
+        statement == "DROP TABLE IF EXISTS [dbo].[users__drt_swap]" for statement in statements
+    )
+    assert any("users__drt_swap_" in statement for statement in statements)
+
+
+def test_replace_swap_refuses_sql_expression_dependency_before_staging() -> None:
+    destination = SQLServerDestination()
+    conn, cur = _connection()
+    cur.fetchone.side_effect = [(1,), (42, 0, 0, 0, 0, 0, 0, 0)]
+    cur.fetchall.side_effect = [[], [("dbo", "users_view", "VIEW")]]
+
+    with pytest.raises(ValueError, match="referenced by.*users_view.*truncate"):
+        destination._load_replace_swap(
+            conn,
+            cur,
+            [{"id": 1}],
+            ["id"],
+            "ignored",
+            SyncOptions(mode="replace", replace_strategy="swap"),
+            _config(),
+        )
+
+    assert not any("SELECT TOP (0)" in str(call.args[0]) for call in cur.execute.call_args_list)
+
+
 def test_replace_swap_skip_restores_first_batch_shadow_after_rollback() -> None:
     destination = SQLServerDestination()
     conn, cur = _connection()
@@ -1488,8 +1539,11 @@ def test_replace_swap_skip_restores_first_batch_shadow_after_rollback() -> None:
     )
 
     statements = [str(call.args[0]) for call in cur.execute.call_args_list]
-    restore = "SELECT TOP (0) * INTO [dbo].[users__drt_swap] FROM [dbo].[users]"
-    assert statements.count("DROP TABLE IF EXISTS [dbo].[users__drt_swap]") == 2
+    shadow = destination._swap_shadow_name
+    assert shadow is not None
+    quoted_shadow = bracket_quote_ident(shadow)
+    restore = f"SELECT TOP (0) * INTO {quoted_shadow} FROM [dbo].[users]"
+    assert statements.count(f"DROP TABLE IF EXISTS {quoted_shadow}") == 1
     assert statements.count(restore) == 2
     assert (result.success, result.failed) == (1, 1)
     assert result.row_errors[0].batch_index == 1
@@ -1550,7 +1604,13 @@ def test_replace_swap_fail_mode_drops_partial_shadow_and_resets_state() -> None:
     statements = [str(call.args[0]) for call in cur.execute.call_args_list]
     assert result.success == 0
     assert result.failed == 2
-    assert statements.count("DROP TABLE IF EXISTS [dbo].[users__drt_swap]") == 2
+    assert (
+        sum(
+            statement.startswith("DROP TABLE IF EXISTS [dbo].[users__drt_swap_")
+            for statement in statements
+        )
+        == 1
+    )
     assert not destination._swap_shadow_created
     assert destination._swap_table is None
     assert conn.commit.call_count == 1
@@ -1559,8 +1619,8 @@ def test_replace_swap_fail_mode_drops_partial_shadow_and_resets_state() -> None:
 @pytest.mark.parametrize(
     ("method_name", "relation_length", "message"),
     [
-        ("_shadow_name", 119, "shadow table name exceeds 128"),
-        ("_old_name", 120, "old table name exceeds 128"),
+        ("_shadow_name", 110, "shadow table name exceeds 128"),
+        ("_old_name", 111, "old table name exceeds 128"),
     ],
 )
 def test_replace_swap_rejects_overlong_transient_table_names(
@@ -1576,17 +1636,17 @@ def test_replace_swap_refuses_preexisting_old_table_and_keeps_objects() -> None:
     destination = SQLServerDestination()
     conn = _SwapConnection(old_exists=True)
 
-    with pytest.raises(ValueError, match="old table 'dbo.users__drt_old' already exists"):
+    with pytest.raises(ValueError, match="old table 'dbo.users__drt_old_deadbeef' already exists"):
         destination._complete_swap(
             conn,
             conn.cursor(),
             "dbo.users",
-            "dbo.users__drt_swap",
+            "dbo.users__drt_swap_deadbeef",
         )
 
     assert conn.catalog.working == conn.catalog.committed
     assert conn.catalog.working["dbo.users"] == "live rows"
-    assert conn.catalog.working["dbo.users__drt_old"] == "leftover rows"
+    assert conn.catalog.working["dbo.users__drt_old_deadbeef"] == "leftover rows"
     assert conn.rollback_count == 1
     assert conn.commit_count == 0
     assert not any("sp_rename" in statement for statement in conn.catalog.execute_calls)
@@ -1596,12 +1656,12 @@ def test_replace_swap_old_table_error_survives_rollback_failure() -> None:
     destination = SQLServerDestination()
     conn = _SwapConnection(old_exists=True, fail_rollback=True)
 
-    with pytest.raises(ValueError, match="old table 'dbo.users__drt_old' already exists"):
+    with pytest.raises(ValueError, match="old table 'dbo.users__drt_old_deadbeef' already exists"):
         destination._complete_swap(
             conn,
             conn.cursor(),
             "dbo.users",
-            "dbo.users__drt_swap",
+            "dbo.users__drt_swap_deadbeef",
         )
 
     assert conn.rollback_count == 1
@@ -1617,12 +1677,12 @@ def test_replace_swap_rename_failure_rolls_back_without_reporting_success() -> N
             conn,
             conn.cursor(),
             "dbo.users",
-            "dbo.users__drt_swap",
+            "dbo.users__drt_swap_deadbeef",
         )
 
     assert conn.catalog.working == conn.catalog.committed
     assert conn.catalog.working["dbo.users"] == "live rows"
-    assert conn.catalog.working["dbo.users__drt_swap"] == "replacement rows"
+    assert conn.catalog.working["dbo.users__drt_swap_deadbeef"] == "replacement rows"
     assert conn.rollback_count == 1
     assert conn.commit_count == 0
 
@@ -1636,7 +1696,7 @@ def test_replace_swap_rename_error_survives_rollback_failure() -> None:
             conn,
             conn.cursor(),
             "dbo.users",
-            "dbo.users__drt_swap",
+            "dbo.users__drt_swap_deadbeef",
         )
 
     assert conn.rollback_count == 1
@@ -1644,7 +1704,7 @@ def test_replace_swap_rename_error_survives_rollback_failure() -> None:
     assert conn.catalog.working["dbo.users"] == "live rows"
 
 
-def test_replace_swap_cleanup_failure_surfaces_after_committed_cutover() -> None:
+def test_replace_swap_failed_old_drop_rolls_cutover_back() -> None:
     destination = SQLServerDestination()
     conn = _SwapConnection(fail_cleanup=True)
 
@@ -1653,13 +1713,13 @@ def test_replace_swap_cleanup_failure_surfaces_after_committed_cutover() -> None
             conn,
             conn.cursor(),
             "dbo.users",
-            "dbo.users__drt_swap",
+            "dbo.users__drt_swap_deadbeef",
         )
 
-    assert conn.commit_count == 1
-    assert conn.catalog.committed["dbo.users"] == "replacement rows"
-    assert conn.catalog.working["dbo.users__drt_old"] == "live rows"
-    assert "dbo.users__drt_old" in conn.catalog.committed
+    assert conn.commit_count == 0
+    assert conn.catalog.committed["dbo.users"] == "live rows"
+    assert "dbo.users__drt_old_deadbeef" not in conn.catalog.working
+    assert conn.catalog.committed["dbo.users__drt_swap_deadbeef"] == "replacement rows"
 
 
 def test_replace_swap_uses_quoted_sp_rename_without_begin_transaction() -> None:
@@ -1681,6 +1741,7 @@ def test_replace_swap_uses_quoted_sp_rename_without_begin_transaction() -> None:
 
     finalize_conn, finalize_cur = _connection()
     finalize_cur.fetchone.return_value = (None,)
+    finalize_cur.fetchall.return_value = []
     with patch.object(destination, "_dialect_connect", return_value=finalize_conn):
         destination.finalize_sync(config, options)
 
@@ -1688,8 +1749,8 @@ def test_replace_swap_uses_quoted_sp_rename_without_begin_transaction() -> None:
     rename_statements = [statement for statement in statements if "sp_rename" in statement]
     assert len(rename_statements) == 2
     assert "N'[dbo].[weird]]name]'" in rename_statements[0]
-    assert "@newname = N'weird]name__drt_old'" in rename_statements[0]
-    assert "N'[dbo].[weird]]name__drt_swap]'" in rename_statements[1]
+    assert re.search(r"@newname = N'weird\]name__drt_old_[0-9a-f]{8}'", rename_statements[0])
+    assert re.search(r"N'\[dbo\]\.\[weird\]\]name__drt_swap_[0-9a-f]{8}\]'", rename_statements[1])
     assert not any("BEGIN TRANSACTION" in statement.upper() for statement in statements)
     assert not destination._swap_shadow_created
 
@@ -2323,8 +2384,10 @@ def test_replace_and_swap_helpers_are_implemented() -> None:
     destination = SQLServerDestination()
     conn, cur = _connection()
     assert destination._supports_runtime_delete_guards() is True
-    assert destination._shadow_name("dbo.users") == "dbo.users__drt_swap"
-    assert destination._old_name("dbo.users") == "dbo.users__drt_old"
+    shadow = destination._shadow_name("dbo.users")
+    assert re.fullmatch(r"dbo\.users__drt_swap_[0-9a-f]{8}", shadow)
+    old = destination._old_name("dbo.users", shadow)
+    assert re.fullmatch(r"dbo\.users__drt_old_[0-9a-f]{8}", old)
     assert destination._build_drop_table("dbo.shadow") == "DROP TABLE IF EXISTS [dbo].[shadow]"
     assert "NOT EXISTS" in destination._build_swap_delete_count("dbo.target", "dbo.shadow", ["id"])
 

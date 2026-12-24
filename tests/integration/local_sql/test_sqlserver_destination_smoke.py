@@ -161,6 +161,19 @@ def _table_exists(container: Any, table: str) -> bool:
     )
 
 
+def _tables_like(container: Any, pattern: str) -> list[str]:
+    return [
+        str(row[0])
+        for row in _rows(
+            container,
+            "SELECT t.name FROM sys.tables AS t "
+            "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+            "WHERE s.name = 'dbo' AND t.name LIKE %s ORDER BY t.name",
+            (pattern,),
+        )
+    ]
+
+
 def test_sqlserver_managed_table_create_and_type_mapping(sqlserver: Any) -> None:
     table = "dbo.drt_sqlserver_managed_create"
     _drop(sqlserver, table)
@@ -245,8 +258,131 @@ def test_sqlserver_replace_swap_cuts_over_plain_table_and_cleans_shadow(sqlserve
         (1, "one"),
         (2, "two"),
     ]
-    assert not _table_exists(sqlserver, f"{table}__drt_swap")
-    assert not _table_exists(sqlserver, f"{table}__drt_old")
+    assert _tables_like(sqlserver, "drt_sqlserver_replace_swap__drt_swap[_]%") == []
+    assert _tables_like(sqlserver, "drt_sqlserver_replace_swap__drt_old[_]%") == []
+
+
+def test_sqlserver_replace_swap_preserves_preexisting_deterministic_shadow(
+    sqlserver: Any,
+) -> None:
+    table = "dbo.drt_sqlserver_replace_swap_existing_shadow"
+    fixed_shadow = f"{table}__drt_swap"
+    _drop(sqlserver, fixed_shadow)
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL, [name] NVARCHAR(50) NULL)",
+    )
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(fixed_shadow)} "
+        "([id] INT NULL, [name] NVARCHAR(50) NULL)",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(fixed_shadow)} VALUES (99, 'keep')")
+    destination = SQLServerDestination()
+    config = _config(sqlserver, table)
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+
+    destination.load([{"id": 1, "name": "new"}], config, options)
+    destination.finalize_sync(config, options)
+
+    assert _rows(sqlserver, f"SELECT [id], [name] FROM {bracket_quote_ident(table)}") == [
+        (1, "new")
+    ]
+    assert _rows(sqlserver, f"SELECT [id], [name] FROM {bracket_quote_ident(fixed_shadow)}") == [
+        (99, "keep")
+    ]
+
+
+def test_sqlserver_replace_swap_refuses_dependent_view(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_replace_swap_dependency"
+    view = "dbo.drt_sqlserver_replace_swap_dependency_view"
+    _execute(sqlserver, f"DROP VIEW IF EXISTS {bracket_quote_ident(view)}")
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL, [name] NVARCHAR(50) NULL)",
+    )
+    _execute(
+        sqlserver,
+        f"CREATE VIEW {bracket_quote_ident(view)} AS "
+        f"SELECT [id], [name] FROM {bracket_quote_ident(table)}",
+    )
+    try:
+        with pytest.raises(ValueError, match="referenced by.*dependency_view.*truncate"):
+            SQLServerDestination().load(
+                [{"id": 1, "name": "new"}],
+                _config(sqlserver, table),
+                SyncOptions(mode="replace", replace_strategy="swap"),
+            )
+        assert _rows(sqlserver, f"SELECT [id], [name] FROM {bracket_quote_ident(table)}") == []
+    finally:
+        _execute(sqlserver, f"DROP VIEW IF EXISTS {bracket_quote_ident(view)}")
+
+
+def test_sqlserver_replace_swap_interleaved_runs_keep_snapshots_separate(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_replace_swap_interleaved"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL, [name] NVARCHAR(50) NULL)",
+    )
+    config = _config(sqlserver, table)
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+    first = SQLServerDestination()
+    second = SQLServerDestination()
+
+    first.load([{"id": 1, "name": "first-a"}], config, options)
+    second.load([{"id": 2, "name": "second-a"}], config, options)
+    first.load([{"id": 3, "name": "first-b"}], config, options)
+    second.load([{"id": 4, "name": "second-b"}], config, options)
+    assert first._swap_shadow_name != second._swap_shadow_name
+    first.finalize_sync(config, options)
+    second.finalize_sync(config, options)
+
+    assert _rows(
+        sqlserver, f"SELECT [id], [name] FROM {bracket_quote_ident(table)} ORDER BY [id]"
+    ) == [(2, "second-a"), (4, "second-b")]
+    assert _tables_like(sqlserver, "drt_sqlserver_replace_swap_interleaved__drt_swap[_]%") == []
+    assert _tables_like(sqlserver, "drt_sqlserver_replace_swap_interleaved__drt_old[_]%") == []
+
+
+def test_sqlserver_replace_swap_failed_old_drop_rolls_cutover_back(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_replace_swap_failed_drop"
+    trigger = "drt_sqlserver_replace_swap_failed_drop_trigger"
+    _execute(sqlserver, f"DROP TRIGGER IF EXISTS [{trigger}] ON DATABASE")
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL, [name] NVARCHAR(50) NULL)",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99, 'original')")
+    config = _config(sqlserver, table)
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+    destination = SQLServerDestination()
+    destination.load([{"id": 1, "name": "replacement"}], config, options)
+    shadow = destination._swap_shadow_name
+    assert shadow is not None
+
+    _execute(
+        sqlserver,
+        f"CREATE TRIGGER [{trigger}] ON DATABASE FOR DROP_TABLE AS "
+        "BEGIN SET NOCOUNT ON; "
+        "DECLARE @name sysname = EVENTDATA().value('(/EVENT_INSTANCE/ObjectName)[1]', 'sysname'); "
+        f"IF @name LIKE N'drt_sqlserver_replace_swap_failed_drop__drt_old[_]%' "
+        "THROW 50000, 'intentional old-table drop failure', 1; END",
+    )
+    try:
+        with pytest.raises(Exception, match="old-table drop failure"):
+            destination.finalize_sync(config, options)
+    finally:
+        _execute(sqlserver, f"DROP TRIGGER IF EXISTS [{trigger}] ON DATABASE")
+        _drop(sqlserver, shadow)
+
+    assert _rows(sqlserver, f"SELECT [id], [name] FROM {bracket_quote_ident(table)}") == [
+        (99, "original")
+    ]
+    assert _tables_like(sqlserver, "drt_sqlserver_replace_swap_failed_drop__drt_old[_]%") == []
 
 
 def test_sqlserver_replace_swap_failed_load_leaves_original_table_intact(sqlserver: Any) -> None:
@@ -270,7 +406,7 @@ def test_sqlserver_replace_swap_failed_load_leaves_original_table_intact(sqlserv
     assert _rows(sqlserver, f"SELECT [id], [name] FROM {bracket_quote_ident(table)}") == [
         (99, "original")
     ]
-    assert not _table_exists(sqlserver, f"{table}__drt_swap")
+    assert _tables_like(sqlserver, "drt_sqlserver_replace_swap_failure__drt_swap[_]%") == []
 
 
 def test_sqlserver_replace_swap_refuses_metadata_without_touching_live_table(
@@ -292,7 +428,7 @@ def test_sqlserver_replace_swap_refuses_metadata_without_touching_live_table(
         SQLServerDestination().load([{"name": "new"}], config, options)
 
     assert _rows(sqlserver, f"SELECT [name] FROM {bracket_quote_ident(table)}") == [("original",)]
-    assert not _table_exists(sqlserver, f"{table}__drt_swap")
+    assert _tables_like(sqlserver, "drt_sqlserver_replace_swap_metadata__drt_swap[_]%") == []
 
 
 def test_sqlserver_replace_swap_delete_guard_preserves_live_table(sqlserver: Any) -> None:
@@ -325,7 +461,7 @@ def test_sqlserver_replace_swap_delete_guard_preserves_live_table(sqlserver: Any
         (2, "two"),
         (3, "three"),
     ]
-    assert not _table_exists(sqlserver, f"{table}__drt_swap")
+    assert _tables_like(sqlserver, "drt_sqlserver_replace_swap_guard__drt_swap[_]%") == []
 
 
 def test_sqlserver_replace_truncate_refuses_foreign_key_reference_before_delete(

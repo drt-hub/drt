@@ -97,16 +97,36 @@ an empty or partial replacement, matching the documented multi-batch truncate
 contract on the other SQL destinations. Use `replace_strategy: swap` when the
 original table must remain intact until the complete replacement is ready.
 
-Swap stages into `<table>__drt_swap` and `finalize_sync` atomically renames the
-live table to `<table>__drt_old` and the shadow to the live name with two quoted
-`sys.sp_rename` calls in one transaction. No explicit `BEGIN TRANSACTION` is
-issued because `pymssql` already owns the open transaction. The target must
-already exist and be a plain table: before staging, drt refuses swap if it would
-lose constraints, indexes, defaults, identity, table permissions, triggers, or
-computed/rowversion columns. In those cases the error names the metadata and
-suggests `replace_strategy: truncate`; the live table is not touched. An
-interrupted run can leave the unpromoted shadow, which is safe to remove
-manually after verifying that no run is still using it.
+Swap stages into a run-unique `<table>__drt_swap_<suffix>` table. At cutover,
+`finalize_sync` atomically renames the live table to the matching
+`<table>__drt_old_<suffix>`, renames the shadow to the live name, and drops that
+run's old table in the same transaction. No explicit `BEGIN TRANSACTION` is
+issued because `pymssql` already owns the open transaction. A failed old-table
+drop rolls both renames back, so a failed cutover leaves the original table
+available and does not leave an old-name object blocking the next run. The
+fixed names `<table>__drt_swap` and `<table>__drt_old` are never touched, and
+concurrent runs do not share a shadow.
+
+The target must already exist and be a plain table: before staging, and again
+immediately before cutover, drt refuses swap if SQL Server reports a view,
+procedure, function, trigger on another table, or synonym referencing the
+target by name. Use `replace_strategy: truncate` to preserve the target table
+object, or remove the dependency before swapping. drt also refuses if the swap
+would lose constraints, indexes, defaults, identity, table permissions,
+triggers, or computed/rowversion columns; the live table is not touched.
+
+A killed process can leave its unpromoted shadow behind. Find one with (after
+checking that no run is still active):
+
+```sql
+SELECT s.name AS schema_name, t.name AS table_name
+FROM sys.tables AS t
+JOIN sys.schemas AS s ON s.schema_id = t.schema_id
+WHERE s.name = N'dbo'
+  AND t.name LIKE N'users__drt_swap[_]%';
+```
+
+Only drop a listed shadow after confirming its run is no longer using it.
 `replace_strategy: truncate` first performs a read-only preflight. It refuses
 before issuing any destructive statement, naming the reason, when the target is
 referenced by a foreign key, has a security policy, is system-versioned/temporal,
