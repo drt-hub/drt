@@ -138,7 +138,7 @@ drt creates a shadow table `{table}__drt_swap`, populates it across batches, the
 Requirements: the destination user needs `CREATE`, `ALTER`, `DROP`, and `RENAME` privileges on the schema.
 
 Caveats:
-- Swap is refused when the target has incoming or outgoing foreign keys, or any triggers. `CREATE TABLE ... LIKE` does not copy foreign keys or triggers, and an incoming foreign key follows the renamed target to `{table}__drt_old`, where it prevents the cleanup drop. For outgoing foreign keys or triggers, use `replace_strategy: truncate`; for an incoming foreign key, truncate is not safe either — use `sync.mode: upsert` / `full`, or remove/change the dependency.
+- Swap is refused when the target has incoming or outgoing foreign keys, or any triggers. `CREATE TABLE ... LIKE` does not copy foreign keys or triggers, and an incoming foreign key follows the renamed target to `{table}__drt_old`, where it prevents the cleanup drop. For outgoing foreign keys or triggers, use `replace_strategy: truncate`; for an incoming foreign key, truncate is not safe either — use `sync.mode: upsert` / `full`, or remove/change the dependency. MySQL shows a trigger only to a user with the `TRIGGER` privilege on the table. Without that privilege drt cannot detect triggers, and a swap drops them: grant `TRIGGER` to the destination user, or check with `SHOW TRIGGERS` as an administrator before using swap.
 - drt checks those objects before staging and again immediately before the rename. A stale `{table}__drt_old` from an older failed run is also refused before staging.
 - If a post-rename `DROP TABLE {table}__drt_old` fails, drt attempts to rename the tables back and remove the shadow. If that recovery fails, stop concurrent runs and inspect both tables before retrying.
 
