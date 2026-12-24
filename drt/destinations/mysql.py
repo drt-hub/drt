@@ -21,6 +21,7 @@ Example sync YAML:
 
 from __future__ import annotations
 
+import hashlib
 import json
 from typing import Any
 
@@ -101,6 +102,50 @@ class MySQLDestination(BaseSqlDestination):
     Implements ConnectionTestable via test_connection(). Per-sync state, schema
     resolution, and mirror bookkeeping come from ``BaseSqlDestination``.
     """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self._swap_lock_conn: Any | None = None
+        self._swap_lock_table: str | None = None
+
+    def _reset_swap_state(self) -> None:
+        super()._reset_swap_state()
+        self._swap_lock_table = None
+        lock_conn = self._swap_lock_conn
+        self._swap_lock_conn = None
+        if lock_conn is not None:
+            try:
+                lock_conn.close()  # closing the session releases the lock
+            except Exception:  # pragma: no cover - best-effort lock cleanup
+                pass
+
+    def _acquire_swap_lock(self, config: MySQLDestinationConfig, table: str) -> None:
+        """Keep two runs from sharing the fixed-name shadow of one table."""
+        if self._swap_lock_conn is not None:
+            if self._swap_lock_table == table:
+                return
+            self._reset_swap_state()
+
+        schema, name = self._mysql_table_parts(table)
+        key = f"{schema or config.dbname}.{name}".casefold()
+        lock_name = "drt_swap:" + hashlib.sha1(key.encode()).hexdigest()
+        lock_conn = self._connect(config)
+        try:
+            cur = lock_conn.cursor()
+            cur.execute("SELECT GET_LOCK(%s, 0)", (lock_name,))
+            row = cur.fetchone()
+            values = list(row.values()) if isinstance(row, dict) else row
+            if values is not None and values[0] == 0:
+                raise ValueError(
+                    f"MySQL replace_strategy: swap is already running for {table!r}; "
+                    "wait for the other run to finish"
+                )
+            lock_conn.commit()
+        except Exception:
+            lock_conn.close()
+            raise
+        self._swap_lock_conn = lock_conn
+        self._swap_lock_table = table
 
     @classmethod
     def backfill_unsupported_reason(cls, config: DestinationConfig) -> str | None:
@@ -474,6 +519,26 @@ class MySQLDestination(BaseSqlDestination):
         sync_options: SyncOptions,
         config: MySQLDestinationConfig,
     ) -> SyncResult:
+        """Run one swap batch while holding the per-table swap lock."""
+        try:
+            self._acquire_swap_lock(config, table)
+            return self._load_swap_batch(conn, cur, records, columns, table, sync_options, config)
+        except Exception:
+            # finalize_sync must not promote a partly staged shadow, and the
+            # lock must not outlive the run.
+            self._reset_swap_state()
+            raise
+
+    def _load_swap_batch(
+        self,
+        conn: Any,
+        cur: Any,
+        records: list[dict[str, Any]],
+        columns: list[str],
+        table: str,
+        sync_options: SyncOptions,
+        config: MySQLDestinationConfig,
+    ) -> SyncResult:
         """Build a shadow table per sync; atomic rename happens in finalize_sync.
 
         Each row's INSERT runs inside its own SAVEPOINT under ``on_error:
@@ -561,8 +626,7 @@ class MySQLDestination(BaseSqlDestination):
                         cur = conn.cursor()
                         cur.execute(f"DROP TABLE IF EXISTS {shadow_q}")
                         conn.commit()
-                        self._swap_shadow_created = False
-                        self._swap_table = None
+                        self._reset_swap_state()
                         return result
                     if not self._recover_row_savepoint(conn, cur):
                         # conn.rollback() already ran inside
@@ -583,8 +647,7 @@ class MySQLDestination(BaseSqlDestination):
                             cur = conn.cursor()
                             cur.execute(f"DROP TABLE IF EXISTS {shadow_q}")
                             conn.commit()
-                            self._swap_shadow_created = False
-                            self._swap_table = None
+                            self._reset_swap_state()
                         return result
             base_index += len(run_records)
 

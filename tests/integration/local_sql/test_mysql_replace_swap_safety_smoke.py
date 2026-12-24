@@ -255,3 +255,34 @@ def test_mysql_swap_with_a_child_table_the_user_cannot_see_is_rolled_back() -> N
                 assert cur.fetchall() == (("seen",),)
         finally:
             admin.close()
+
+
+def test_mysql_swap_refuses_a_second_run_on_the_same_table() -> None:
+    require_docker()
+    with testcontainers_mysql.MySqlContainer("mysql:8.4") as mysql:
+        conn = _connect(mysql)
+        try:
+            with conn.cursor() as cur:
+                cur.execute("CREATE TABLE swap_twice (id INT PRIMARY KEY, value VARCHAR(32))")
+            conn.commit()
+        finally:
+            conn.close()
+
+        config = _config(mysql, "swap_twice")
+        options = SyncOptions(mode="replace", replace_strategy="swap")
+        first, second = MySQLDestination(), MySQLDestination()
+        first.load([{"id": 1, "value": "first"}], config, options)
+        with pytest.raises(ValueError, match="already running"):
+            second.load([{"id": 2, "value": "second"}], config, options)
+        first.finalize_sync(config, options)
+
+        # The lock is released after cutover.
+        second.load([{"id": 3, "value": "third"}], config, options)
+        second.finalize_sync(config, options)
+        verify = _connect(mysql)
+        try:
+            with verify.cursor() as cur:
+                cur.execute("SELECT id, value FROM swap_twice")
+                assert cur.fetchall() == ((3, "third"),)
+        finally:
+            verify.close()
