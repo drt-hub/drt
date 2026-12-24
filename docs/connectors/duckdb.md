@@ -69,6 +69,8 @@ its constraints, defaults, indexes and views.
   later. A table with a separate `CREATE UNIQUE INDEX` is refused, because DuckDB
   rejects rows that keep their key in that case; use a constraint instead.
 - `drt retry` refuses `replace`, because the failed rows are not a full snapshot.
+- `state.audit_trail` records nothing for `replace`, because rows reach the target only
+  after the last batch. The same applies to `replace_strategy: swap` elsewhere.
 
 Relative destination paths resolve against the project directory. Empty and
 `:memory:` databases are rejected because each load opens a fresh connection.
