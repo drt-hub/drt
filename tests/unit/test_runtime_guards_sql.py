@@ -43,13 +43,16 @@ def _conn(*counts: int, rowcount: int = 0) -> MagicMock:
     cur = conn.cursor.return_value
     remaining = iter(counts)
 
-    def fetchone() -> tuple[Any, ...]:
+    def fetchone() -> Any:
         statement = str(cur.execute.call_args.args[0])
         if "SELECT engine FROM information_schema.tables" in statement:
             return ("InnoDB",)
+        if "SELECT AUTO_INCREMENT FROM information_schema.tables" in statement:
+            return None
         return (next(remaining),)
 
     cur.fetchone.side_effect = fetchone
+    cur.fetchall.side_effect = lambda: []
     cur.rowcount = rowcount
     return conn
 
@@ -473,14 +476,33 @@ def test_forced_swap_trip_survives_post_commit_drop_failure() -> None:
             raise RuntimeError("old-table cleanup failed")
 
     cur.execute.side_effect = execute
-    with (
-        patch.object(MySQLDestination, "_connect", return_value=conn),
-        pytest.raises(RuntimeError, match="old-table cleanup failed"),
-    ):
+    with patch.object(MySQLDestination, "_connect", return_value=conn), pytest.raises(
+        RuntimeError
+    ) as raised:
         destination.finalize_sync(_mysql_config(), options)
 
+    assert str(raised.value) == (
+        "MySQL replace-swap could not drop 'scores__drt_old' after cutover; the cutover "
+        "was rolled back and 'scores' was restored. Original error: old-table cleanup failed"
+    )
     assert [trip.guard for trip in options._forced_guard_trips] == ["max_deletes"]
-    assert any(str(call.args[0]).startswith("RENAME TABLE") for call in cur.execute.call_args_list)
+    statements = [str(call.args[0]) for call in cur.execute.call_args_list]
+    assert [
+        statement
+        for statement in statements
+        if statement.startswith("RENAME TABLE")
+        or statement == "DROP TABLE `scores__drt_old`"
+        or statement == "DROP TABLE `scores__drt_swap`"
+    ] == [
+        "RENAME TABLE `scores` TO `scores__drt_old`, `scores__drt_swap` TO `scores`",
+        "DROP TABLE `scores__drt_old`",
+        "RENAME TABLE `scores` TO `scores__drt_swap`, `scores__drt_old` TO `scores`",
+        "DROP TABLE `scores__drt_swap`",
+    ]
+    assert destination._swap_shadow_created is False
+    assert destination._swap_table is None
+    conn.rollback.assert_called_once()
+    assert conn.commit.call_count == 3
 
 
 def test_no_delete_guards_preserve_the_exact_statement_sequence() -> None:
