@@ -476,9 +476,10 @@ def test_forced_swap_trip_survives_post_commit_drop_failure() -> None:
             raise RuntimeError("old-table cleanup failed")
 
     cur.execute.side_effect = execute
-    with patch.object(MySQLDestination, "_connect", return_value=conn), pytest.raises(
-        RuntimeError
-    ) as raised:
+    with (
+        patch.object(MySQLDestination, "_connect", return_value=conn),
+        pytest.raises(RuntimeError) as raised,
+    ):
         destination.finalize_sync(_mysql_config(), options)
 
     assert str(raised.value) == (
