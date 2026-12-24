@@ -139,6 +139,7 @@ Requirements: the destination user needs `CREATE`, `ALTER`, `DROP`, and `RENAME`
 
 Caveats:
 - Only one swap per table runs at a time: drt holds a `GET_LOCK` named lock until the cutover, and a second run fails before writing.
+- `CREATE TABLE ... LIKE` does not keep the `DATA DIRECTORY` or `INDEX DIRECTORY` table options, so a swap moves such a table to the default location. Use `replace_strategy: truncate` for it.
 - Views are resolved by name, so a view on the table reads the new table after the swap.
 - Swap is refused when the target has incoming or outgoing foreign keys, or any triggers. `CREATE TABLE ... LIKE` does not copy foreign keys or triggers, and an incoming foreign key follows the renamed target to `{table}__drt_old`, where it prevents the cleanup drop. For outgoing foreign keys or triggers, use `replace_strategy: truncate`; for an incoming foreign key, truncate is not safe either — use `sync.mode: upsert` / `full`, or remove/change the dependency. MySQL shows a trigger only to a user with the `TRIGGER` privilege on the table. Without that privilege drt cannot detect triggers, and a swap drops them: grant `TRIGGER` to the destination user, or check with `SHOW TRIGGERS` as an administrator before using swap.
 - drt checks those objects before staging and again immediately before the rename. A stale `{table}__drt_old` from an older failed run is also refused before staging.
