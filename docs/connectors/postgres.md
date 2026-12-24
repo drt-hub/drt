@@ -83,7 +83,8 @@ drt creates a shadow table `{table}__drt_swap`, populates it across batches, the
 Requirements: the destination user needs `CREATE TABLE`, `ALTER TABLE`, and `DROP TABLE` privileges.
 
 Caveats:
-- Tables with dependent views, materialized views, or triggers are **not recommended** for swap mode — the rename can break dependent objects.
+- Swap fails, and leaves the live table unchanged, when a view, a materialized view or a foreign key in another table depends on it. Use `replace_strategy: truncate` for such tables. Triggers on the table are not carried over to the new one.
+- Versions up to 1.4.4 committed the rename before dropping the old table. With a dependent view, the new data went live, the view kept reading `{table}__drt_old`, and every later run failed. To recover, recreate the view so that it reads `{table}`, then `DROP TABLE {table}__drt_old`.
 - If a sync is killed before completion, an orphan shadow may remain. Drop manually with `DROP TABLE {table}__drt_swap`. Auto-cleanup is tracked in [#433](https://github.com/drt-hub/drt/issues/433).
 
 Same `replace_strategy: swap` is supported on MySQL (atomic `RENAME TABLE`) and ClickHouse (atomic `EXCHANGE TABLES`, requires CH 21.8+).

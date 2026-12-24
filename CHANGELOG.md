@@ -115,6 +115,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **PostgreSQL `replace_strategy: swap` no longer half-applies when something depends on the table**: with a dependent view or foreign key, the rename was committed and the drop of the old table then failed. The run reported failure although the new data was live, the view kept reading the old table, and every later run failed. The rename and the drop now share one transaction, so the live table stays unchanged. If a sync is already stuck, recreate the view on the current table and drop `<table>__drt_old`.
 - **`drt run` shows executed DDL without raw markup** ([#1492](https://github.com/drt-hub/drt/pull/1492)): the line for managed tables printed `[dim]DDL executed:[/dim]` literally.
 - **`drt run` error panels keep bracketed text** ([#1483](https://github.com/drt-hub/drt/pull/1483)): install hints such as `pip install 'drt-core[ai]'` were shown without the `[ai]` part.
 - **Databricks metadata probes retry transient read failures** ([#1481](https://github.com/drt-hub/drt/pull/1481)): read-only schema and metadata checks now use the source's transient-error retry policy without retrying permanent or authentication failures.

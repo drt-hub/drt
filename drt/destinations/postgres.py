@@ -758,8 +758,15 @@ class PostgresDestination(BaseSqlDestination):
         return _with_relation_suffix(table, "__drt_old")
 
     def _complete_swap(self, conn: Any, cur: Any, table: str, shadow: str) -> None:
-        """PG swap rename: two ``ALTER TABLE ... RENAME TO`` under one commit,
-        then a separate DROP+commit for the old table."""
+        """PG swap: two ``ALTER TABLE ... RENAME TO`` and the ``DROP`` of the old
+        table under one commit.
+
+        Views, materialized views and foreign keys follow the renamed table, not
+        the name, so the drop fails when any exist. In one transaction that leaves
+        the live table as it was. With a separate commit the new table was already
+        live, those objects kept reading the old one, and every later run failed
+        because the old name was still taken.
+        """
         from psycopg2 import sql as _pgsql
 
         old = self._old_name(table)
@@ -778,8 +785,6 @@ class PostgresDestination(BaseSqlDestination):
                 _pgsql.Identifier(_relation_name(table)),
             )
         )
-        conn.commit()
-        # DROP old in separate tx (failure here doesn't break the swap).
         cur.execute(_pgsql.SQL("DROP TABLE {}").format(_qualified_ident(old)))
         conn.commit()
 
