@@ -98,7 +98,7 @@ SAMPLES: dict[str, object] = {
     ),
     "deltalake": DeltaLakeDestinationConfig(
         type="deltalake",
-        location=f"s3://{S}/delta/users",
+        location=f"/srv/{S}/delta/users",
         table="users",
         storage_options={"AWS_ACCESS_KEY_ID": S},
         mode="insert",

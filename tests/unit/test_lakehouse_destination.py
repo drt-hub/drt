@@ -302,4 +302,3 @@ def test_writer_rejects_object_store_locations_without_echoing_them(location: st
 def test_writer_accepts_local_locations(location: str) -> None:
     config = DeltaLakeDestinationConfig(type="deltalake", location=location, mode="insert")
     assert config.location == location
-
