@@ -58,15 +58,16 @@ destination:
   schema_mode: fail           # fail or merge for nullable new columns
 ```
 
-`location` must already contain a Delta table. `schema_mode: fail` rejects new
+`location` must be a local path to an existing Delta table. Writing to S3, GCS or Azure is
+not supported yet and is rejected: safe concurrent commits there have not been verified.
+Reading from object stores as a source is unaffected. `schema_mode: fail` rejects new
 columns; `schema_mode: merge` adds nullable columns and never changes or drops
 existing types. Merge source keys must be present, non-null, and unique within
 the batch. A merge updates only columns present in the batch; rows in one merge
 batch must have the same column set. `replace`, `mirror`, managed tables, hooks, match policies,
 `fill_empty`, and plan/read-back are not supported and are rejected or marked
 unavailable at config/plan time. When writing, every variable named by an `_ENV`
-option must be set; drt stops instead of using other credentials on the host. Local tests do not prove object-store locking,
-consistency, or cloud credential behavior.
+option must be set; drt stops instead of using other credentials on the host.
 
 ## Notes
 

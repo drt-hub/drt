@@ -56,7 +56,7 @@ destinations:
       - tests/unit/test_plan_coverage.py
       - tests/integration/test_deltalake_destination.py
     notes:
-      - Real deltalake 1.6.x local-table tests cover insert, keyed merge, marker reconciliation, schema/key validation, empty batches, and concurrent conflict; plan/read-back and cloud object-store guarantees are not implemented or claimed.
+      - Real deltalake 1.6.x local-table tests cover insert, keyed merge, marker reconciliation, schema/key validation, empty batches, and concurrent conflict; plan/read-back and object-store writes (rejected at validation) are not implemented or claimed.
   sqlserver:
     evidence_tier: real local container
     tests:

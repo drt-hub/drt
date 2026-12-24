@@ -87,7 +87,7 @@ def test_config_rejects_bad_keys_and_describes_delta_table() -> None:
         ).describe()
         == "deltalake (users)"
     )
-    location = "s3://bucket/private-table"
+    location = "/data/private-table"
     assert DeltaLakeDestinationConfig(
         type="deltalake", location=location, mode="insert"
     ).describe() == (f"deltalake ({delta_location_label(location)})")
@@ -286,3 +286,20 @@ def test_unset_credential_variable_stops_the_write(monkeypatch: pytest.MonkeyPat
             resolve_write_options(options)
     monkeypatch.setenv("DRT_TEST_KEY", "abc")
     assert resolve_write_options(options) == {"AWS_REGION": "eu-west-1", "AWS_ACCESS_KEY_ID": "abc"}
+
+
+@pytest.mark.parametrize(
+    "location",
+    ["s3://bucket/table", "S3A://bucket/table", "gs://bucket/table", "abfs://container/table"],
+)
+def test_writer_rejects_object_store_locations_without_echoing_them(location: str) -> None:
+    with pytest.raises(ValueError, match="local tables only") as caught:
+        DeltaLakeDestinationConfig(type="deltalake", location=location, mode="insert")
+    assert location not in str(caught.value)
+
+
+@pytest.mark.parametrize("location", ["./data/users", "/data/users", "file:///data/users"])
+def test_writer_accepts_local_locations(location: str) -> None:
+    config = DeltaLakeDestinationConfig(type="deltalake", location=location, mode="insert")
+    assert config.location == location
+

@@ -55,8 +55,22 @@ def _location_contains_credentials(location: str) -> bool:
     return False
 
 
-def _unsafe_location_error() -> ValidationError:
-    message = "Delta Lake location must not contain userinfo or credential-like query parameters."
+_REMOTE_LOCATION_MESSAGE = (
+    "Delta Lake destination writes to local tables only; object-store locations such as "
+    "s3:// or gs:// are not supported yet."
+)
+
+
+def _is_remote_location(location: str) -> bool:
+    scheme, separator, _ = location.partition("://")
+    return bool(separator) and scheme.lower() != "file"
+
+
+def _unsafe_location_error(
+    message: str = (
+        "Delta Lake location must not contain userinfo or credential-like query parameters."
+    ),
+) -> ValidationError:
     return ValidationError.from_exception_data(
         "DeltaLakeDestinationConfig",
         [
@@ -139,6 +153,10 @@ class DeltaLakeDestinationConfig(_LakehouseDestinationConfig):
         location = data.get("location")
         if isinstance(location, str) and _location_contains_credentials(location):
             raise _unsafe_location_error()
+        # Concurrent commits on object stores depend on the store and on delta-rs
+        # locking settings, and neither is verified yet.
+        if isinstance(location, str) and _is_remote_location(location):
+            raise _unsafe_location_error(_REMOTE_LOCATION_MESSAGE)
         super().__init__(**data)
 
     def _describe_detail(self) -> str:
