@@ -733,7 +733,7 @@ class PostgresDestination(BaseSqlDestination):
             explicit_pub,
             has_triggers,
             has_rules,
-            has_security_labels,
+            has_seclabel,
         ) = row
         reasons: list[str] = []
         if str(relkind) != "r":
@@ -750,7 +750,7 @@ class PostgresDestination(BaseSqlDestination):
             reasons.append("the target has triggers")
         if bool(has_rules):
             reasons.append("the target has rules")
-        if bool(has_security_labels):
+        if bool(has_seclabel):
             reasons.append("the target has security labels")
         if str(persistence) != "p":
             reasons.append("the target is unlogged or temporary")
@@ -1049,11 +1049,13 @@ class PostgresDestination(BaseSqlDestination):
         return [(str(row[0]), str(row[1])) for row in cur.fetchall()]
 
     def _carry_identity_positions(self, cur: Any, *, old: str, new: str) -> None:
-        """Keep identity columns from handing out values the old table used.
+        """Keep identity columns from handing out values already in use.
 
         The promoted table's identity sequences start over, so move each one
-        to the old sequence's position when that is further along.
+        past the old sequence's position and past the loaded values.
         """
+        from psycopg2 import sql as _pgsql
+
         promoted = self._identity_sequences(cur, new)
         for column, (sequence, increment) in self._identity_sequences(cur, old).items():
             positions: list[tuple[int, bool]] = []
@@ -1064,9 +1066,23 @@ class PostgresDestination(BaseSqlDestination):
             (old_value, old_called), (new_value, new_called) = positions
             ahead = (old_value - new_value) * increment
             if ahead > 0 or (ahead == 0 and old_called and not new_called):
+                new_value, new_called = old_value, old_called
                 cur.execute(
                     "SELECT setval(%s, %s, %s)", (promoted[column][0], old_value, old_called)
                 )
+            # Rows may carry explicit ids, which do not advance the sequence.
+            extreme = "max" if increment > 0 else "min"
+            cur.execute(
+                _pgsql.SQL("SELECT {}({}) FROM {}").format(
+                    _pgsql.SQL(extreme), _pgsql.Identifier(column), _qualified_ident(new)
+                )
+            )
+            row = cur.fetchone()
+            if row is None or row[0] is None:
+                continue
+            beyond = (int(row[0]) - new_value) * increment
+            if beyond > 0 or (beyond == 0 and not new_called):
+                cur.execute("SELECT setval(%s, %s, true)", (promoted[column][0], int(row[0])))
 
     def _identity_sequences(self, cur: Any, table: str) -> dict[str, tuple[str, int]]:
         """Return ``column -> (quoted sequence name, increment)`` for identity columns."""
