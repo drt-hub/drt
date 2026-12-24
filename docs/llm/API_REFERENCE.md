@@ -27,7 +27,7 @@ state:                    # optional: persistence backend (#756, #920); see docs
   # Every field above is rejected when backend is local; bucket is required
   # for both gcs and s3, the six S3-only fields are rejected under gcs, and
   # connection_profile is only valid under warehouse.
-  idempotency: false      # optional (#1099), warehouse + Postgres only; per-record ledger
+  idempotency: false      # optional (#1099), warehouse + Postgres only; per-record ledger (not used by mode: replace / mirror)
   audit_trail:            # optional (#1100), warehouse + Postgres only
     enabled: false
     retain_days: 30       # required and > 0 when enabled
@@ -52,13 +52,24 @@ State backend selection is documented in `docs/guides/remote-state.md`; it is in
 
 ### Query tagging (#768)
 
-Every extract query gets a leading `/* drt app=drt sync=<name> run_id=<id> ... */` SQL comment
-by default — the universal fallback every dialect understands. BigQuery, Snowflake, and
-Databricks additionally get warehouse-native tagging (BigQuery job `labels`, Snowflake session
-`QUERY_TAG`, Databricks `query_tags`), so `INFORMATION_SCHEMA.JOBS` / `QUERY_HISTORY` queries can
-attribute warehouse spend per sync without grepping SQL text. `extra` keys are merged into every
-tag payload alongside drt's own `app` / `sync` / `run_id` — set `query_tagging.enabled: false` to
-turn it off entirely.
+When enabled, the base payload is `app=drt`, `sync=<name>`, `run_id=<id>`, and the configured
+`extra` keys. The paths add tags as follows:
+
+| Path | Tags added to the base payload |
+| --- | --- |
+| Source extract and destination load/finalizer queries | none |
+| `pre_extract` hook SQL | `hook_phase=pre_extract` |
+| `post_load` hook SQL | `sync_run_id=<engine execution id>`, `hook_phase=post_load` |
+
+The universal fallback is a leading SQL comment that every dialect understands. BigQuery,
+Snowflake, and Databricks additionally get warehouse-native tagging (BigQuery job `labels`,
+Snowflake session `QUERY_TAG`, Databricks `query_tags`), so `INFORMATION_SCHEMA.JOBS` /
+`QUERY_HISTORY` queries can attribute warehouse spend per sync without grepping SQL text.
+`sync_run_id` is therefore not emitted on extract, destination load/finalizer, or `pre_extract`
+paths by default. `extra` is merged with drt's base payload and wins on key collisions, except
+that `post_load` always carries the engine's own `sync_run_id`; `run_id` is the query-attribution
+id and `sync_run_id` is the per-sync execution id. Set `query_tagging.enabled: false`
+to turn it off entirely.
 
 ### Project vars (#783)
 
@@ -299,7 +310,7 @@ sync:                       # optional: all fields have defaults
     window: 1d              # positive duration for timestamp cursors, positive int for numeric
     start: "2025-01-01T00:00:00Z" # required first-run lower bound
     end: "2025-04-01T00:00:00Z"   # optional fixed exclusive ceiling
-  hooks:                    # pre_extract and PostgreSQL post_load execute only in drt run
+  hooks:                    # pre_extract/PostgreSQL post_load execute in drt run, opted-in MCP, and opted-in serve
     pre_extract:            # source hook; ordered, non-empty object list
       - sql: "CALL refresh_stage('{{ sync_name }}', '{{ run_id }}')"
         timeout: 5m         # optional; default 5m, positive, maximum 1h
@@ -337,8 +348,8 @@ sync:                       # optional: all fields have defaults
     email: hash             # "hash" (SHA-256 hex) | "redact" ("[REDACTED]"); keys reference the DESTINATION-facing name (post field_mappings)
     name: { strategy: truncate, length: 2 }  # object form for parameterised strategies (truncate keeps the first N chars)
     # runs as the last SOURCE-DATA transform (after computed_fields and field_mappings); nulls pass through; works on every destination; source SQL untouched
-  ai:                       # optional (#1406, ADR 0028): realtime execution for `drt run`; other entry points fail closed
-    provider: anthropic     # anthropic | gemini | openai | openai_compatible
+  ai:                       # optional (#1406, ADR 0028): realtime execution for `drt run`; MCP/serve require server-owner opt-in
+    provider: anthropic     # anthropic | gemini | openai | openai_compatible | claude_code
     mode: realtime           # `realtime` or `batch`; batch is a fail-closed PR 1 seam
     model: claude-sonnet-5-5  # required; no permanent default
     prompt: "Classify: {{ row | tojson_safe }}"  # exactly one of prompt / prompt_file
@@ -367,7 +378,7 @@ sync:                       # optional: all fields have defaults
     # Target column must already exist on the destination (dict enrichment, not DDL). Flows to every
     # destination that takes a list[dict], including file/blob. A DLQ'd record's columns reflect the
     # ORIGINAL failed attempt — drt retry resends the stored record verbatim, values are not refreshed.
-  idempotency_key: "{{ row.id }}" # optional (#1099): per-record key for state.idempotency's Postgres warehouse ledger; defaults to destination upsert_key when available
+  idempotency_key: "{{ row.id }}" # optional (#1099): per-record key for state.idempotency's Postgres warehouse ledger; defaults to upsert_key for destinations that append; no default for postgres, mysql or destination mode: merge, which overwrite by key; ignored with mode: replace / mirror and by staged_upload / salesforce_bulk
   dlq:                      # optional (#278): Dead Letter Queue — persist per-record load failures for replay
     enabled: false          # default: false (opt-in) — writes FULL records to .drt/dlq/<sync>.jsonl (a PII decision)
     max_records: 10000      # default: 10000 — cap queue size; oldest entries dropped past this (0 = unbounded)
@@ -463,7 +474,14 @@ exact replay, and backfill skip it. PostgreSQL `post_load` executes once after
 destination finalization and guards, before state promotion. MySQL `post_load`
 is rejected because MySQL has no server-side statement timeout for DML.
 `on_run_start` and `on_run_end` remain validated but unexecuted until later ADR
-0022 slices.
+0022 slices. `drt run` opts into hooks and realtime AI by design. MCP and
+`drt serve` use the same runner only when the server owner starts them with
+`--allow-hooks` and/or `--allow-ai-execution`; those are server settings, not
+MCP request fields, and both default to off. Airflow, Prefect, and dagster-drt
+remain fail-closed. Dry-run never executes hooks. With the server-owner
+`--allow-ai-execution` setting, an AI dry-run may call the provider's token-count
+endpoint for rendered prompts but never generates model output; without that
+setting, `sync.ai` is rejected before source extraction.
 
 ### Write policy (`sync.write_policy`, #1238)
 
@@ -530,7 +548,7 @@ validation error. Guide: `docs/guides/column-contracts.md`.
 
 ### Managed destination tables (`manage_table` / `on_schema_change` / `version_column`, v1.3, #760)
 
-PostgreSQL, MySQL, ClickHouse, and SQL Server destinations (other destinations reject the keys at validation):
+PostgreSQL, MySQL, ClickHouse, SQL Server, and DuckDB destinations (other destinations reject the keys at validation):
 
 ```yaml
 destination:
@@ -543,12 +561,13 @@ destination:
   # version_column: updated_at
 ```
 
-Checked after the first batch (and per batch) before the write. Created columns take their type from
+With `manage_table: false`, the destination table must already exist. With `manage_table: true`,
+drt creates a missing table. Checked after the first batch (and per batch) before the write. Created columns take their type from
 the declared `columns:` (else `TEXT`); added columns are nullable; drt never drops, renames or
 retypes. `drt plan` and `--dry-run` report the DDL without running it; executed DDL is recorded in
 run history. Guide: `docs/guides/managed-destination-tables.md`.
 
-PostgreSQL, MySQL, ClickHouse, and SQL Server managed tables support all three schema-change policies.
+PostgreSQL, MySQL, ClickHouse, SQL Server, and DuckDB managed tables support all three schema-change policies.
 With `ignore`, new source columns are warned about, omitted from the write, and not type-checked.
 SQL Server uses bracket-quoted T-SQL, maps portable types to `BIGINT`, `DECIMAL(38, 18)`, `BIT`,
 `DATETIME2(7)`, `DATE`, and `NVARCHAR(MAX)`, and bounds string/JSON/fallback key columns to
@@ -939,16 +958,19 @@ alerts:
 destination:
   type: duckdb
   database: ./data/warehouse.duckdb  # local file path; in-memory is unsupported
-  table: main.users                  # pre-created table in this slice
+  table: main.users                  # local table or schema.table; no catalog support
   mode: merge                        # insert (default) | merge
   upsert_key: [id]                   # required for merge; PRIMARY KEY or UNIQUE
+  manage_table: true                 # optional managed CREATE/ALTER
+  on_schema_change: append_new_columns # fail | ignore | append_new_columns
 ```
 
 Relative paths resolve against the project directory. Empty and `:memory:`
 databases are rejected because each load opens a fresh connection. `md:`,
 `motherduck:` and `scheme://` URIs are rejected; MotherDuck support lands only
-after the live verification planned in ADR 0026 PR 7. Managed tables, replace/mirror,
-destination plan/diff, backfill and hooks are later slices.
+after the live verification planned in ADR 0026 PR 7. `replace`, `mirror`, `fill_empty`,
+`match_policy`, and backfill remain unsupported. Managed CREATE/ALTER is previewed by plan and
+dry-run, and is applied only for `fail`, `ignore`, or `append_new_columns`.
 
 ### `type: rest_api`
 
@@ -1342,8 +1364,9 @@ destination:
 
 > Uses transaction-scoped `UPDATE`-then-`INSERT` with `UPDLOCK, HOLDLOCK`; it
 > never uses SQL Server `MERGE`. `sync.mode: replace` supports
-> `replace_strategy: truncate` and plain-table `replace_strategy: swap`; swap
-> refuses metadata that a SQL Server `SELECT INTO` shadow would lose. Mirror,
+> `replace_strategy: truncate` and plain-table `replace_strategy: swap`. SQL Server
+> preflights truncate safety and refuses swap when a `SELECT INTO` shadow would
+> lose metadata. Mirror,
 > tracked/diff mirror strategies, hooks, and windowed backfill are unsupported.
 
 ### `type: clickhouse` (destination)

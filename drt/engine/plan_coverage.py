@@ -79,8 +79,9 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     "sqlserver": PlanCoverage(
         "partial",
         "Append-only insert and merge can be planned; managed-table CREATE/ALTER statements "
-        "are previewed without execution. Replace is supported, but mirror is not, and swap "
-        "staging is not represented by target read-back. Merge diffs use exact-match-only "
+        "are previewed without execution. Truncate replace and plain-table swap are supported, "
+        "but mirror is not, and swap staging is not represented by target read-back. Merge diffs "
+        "use exact-match-only "
         "key comparisons for string keys; SQL Server collation-equivalent keys are not "
         "identified in the dry-run diff.",
     ),
@@ -88,7 +89,8 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
         "available",
         "Read-only keyed target rows make plans available for DuckDB's supported "
         "destination modes (`insert` and `merge`) and sync modes (`full`, "
-        "`incremental`, and `upsert`); `replace` and `mirror` are not implemented yet.",
+        "`incremental`, and `upsert`); managed CREATE/ALTER DDL is previewed without "
+        "execution; `replace` and `mirror` are not implemented yet.",
     ),
     "clickhouse": PlanCoverage(
         "available",

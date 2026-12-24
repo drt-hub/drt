@@ -1120,6 +1120,7 @@ class SQLServerDestination(BaseSqlDestination):
         self._validate_writable_columns(cur, records, config)
         truncated_this_call = False
         if not self._replace_truncated:
+            self._validate_replace_truncate(cur, config)
             cur.execute(f"TRUNCATE TABLE {bracket_quote_ident(target)}")
             self._replace_truncated = True
             truncated_this_call = True
@@ -1132,8 +1133,12 @@ class SQLServerDestination(BaseSqlDestination):
                 if truncated_this_call:
                     # SQL Server rolls the TRUNCATE back with the failed batch.
                     # Re-issue it before the row-by-row replay, otherwise the
-                    # replay would append to the old generation.
+                    # replay would append to the old generation. Commit it on its
+                    # own: each replayed row is a transaction, and a failing first
+                    # row would otherwise roll the TRUNCATE back again.
+                    self._validate_replace_truncate(cur, config)
                     cur.execute(f"TRUNCATE TABLE {bracket_quote_ident(target)}")
+                    self._commit_or_raise_delivery_unknown(conn)
 
             self._write_replace_batch_skip(
                 conn,
@@ -1347,6 +1352,68 @@ class SQLServerDestination(BaseSqlDestination):
         if len(shadow_relation) > 128:
             raise ValueError("SQL Server replace-swap shadow table name exceeds 128 characters.")
         return f"{schema}.{shadow_relation}" if schema else shadow_relation
+
+    @staticmethod
+    def _replace_truncate_preflight_query() -> str:
+        """Return the metadata needed before SQL Server TRUNCATE TABLE."""
+        return (
+            "SELECT t.object_id, "
+            "CASE WHEN EXISTS ("
+            "SELECT 1 FROM sys.foreign_keys AS fk "
+            "WHERE fk.referenced_object_id = t.object_id"
+            ") THEN 1 ELSE 0 END, "
+            "CASE WHEN EXISTS (SELECT 1 FROM sys.security_predicates AS sp "
+            "WHERE sp.target_object_id = t.object_id) THEN 1 ELSE 0 END, "
+            "CASE WHEN t.temporal_type <> 0 THEN 1 ELSE 0 END, "
+            "HAS_PERMS_BY_NAME(QUOTENAME(s.name) + N'.' + QUOTENAME(t.name), 'OBJECT', 'ALTER') "
+            "FROM sys.tables AS t JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+            "WHERE s.name = %s AND t.name = %s"
+        )
+
+    def _validate_replace_truncate(self, cur: Any, config: SQLServerDestinationConfig) -> None:
+        """Refuse a destructive replace unless TRUNCATE is safe and authorized."""
+        schema, table = _split_table(config.table, config.schema_)
+        try:
+            cur.execute(self._replace_truncate_preflight_query(), (schema, table))
+            row = cur.fetchone()
+        except Exception as exc:
+            raise ValueError(
+                f"SQL Server cannot verify whether TRUNCATE TABLE is safe and permitted "
+                f"for {self._table_name(config)!r}; refusing before deleting anything."
+            ) from exc
+
+        if not row or row[0] is None:
+            raise ValueError(
+                f"SQL Server TRUNCATE TABLE refused: target table {self._table_name(config)!r} "
+                "does not exist; refusing before deleting anything."
+            )
+        if len(row) < 5:
+            raise ValueError(
+                f"SQL Server cannot verify TRUNCATE TABLE safety metadata for "
+                f"{self._table_name(config)!r}; refusing before deleting anything."
+            )
+        reasons = (
+            (row[1], "the table is referenced by a foreign key"),
+            (row[2], "the table has a security policy"),
+            (row[3], "the table is system-versioned/temporal"),
+        )
+        for present, reason in reasons:
+            if bool(present):
+                raise ValueError(
+                    f"SQL Server TRUNCATE TABLE refused for {self._table_name(config)!r}: "
+                    f"{reason}; refusing before deleting anything."
+                )
+        permission = row[4]
+        if permission != 1:
+            reason = (
+                "missing ALTER permission required by TRUNCATE TABLE"
+                if permission == 0
+                else "could not verify ALTER permission required by TRUNCATE TABLE"
+            )
+            raise ValueError(
+                f"SQL Server TRUNCATE TABLE refused for {self._table_name(config)!r}: "
+                f"{reason}; refusing before deleting anything."
+            )
 
     def _build_mirror_delete(
         self,
@@ -1590,9 +1657,11 @@ class SQLServerDestination(BaseSqlDestination):
             "datetime2",
             "smalldatetime",
             "datetimeoffset",
-            "time",
         }:
             destination_family = "timestamp"
+        elif destination_base == "time":
+            # A timestamp written here would silently lose its date.
+            return source_family == "time"
         elif destination_base == "uniqueidentifier":
             return source_family == "text"
         else:

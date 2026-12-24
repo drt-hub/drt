@@ -634,10 +634,14 @@ class SyncOptions(BaseModel):
     # touches the destination. When unset, the engine falls back to
     # `{{ row[upsert_key[0]] }}` (joined on ":" for a composite key) if the
     # destination config has one — this field's explicit value always wins.
+    # There is no default for a destination that overwrites by that key
+    # (postgres, mysql, `mode: merge`): it would skip every later change.
     # Deliberately excludes `run_id` from any default: the whole point of a
     # warehouse-persisted ledger is to recognize a duplicate *across*
     # separate `drt run` invocations (a retry tomorrow of a row sent today),
     # and folding run_id into the key would make every run's rows look new.
+    # Ignored with mode: replace and mode: mirror, which delete the rows a run
+    # does not send.
     idempotency_key: str | None = None
 
     # The owning sync's name, injected by SyncConfig after validation (not a
@@ -1423,10 +1427,16 @@ class SyncConfig(BaseModel):
             {"manage_table", "on_schema_change", "version_column"} & destination.keys()
         )
         destination_type = destination.get("type")
-        if reserved and destination_type not in {"postgres", "mysql", "clickhouse", "sqlserver"}:
+        if reserved and destination_type not in {
+            "postgres",
+            "mysql",
+            "clickhouse",
+            "sqlserver",
+            "duckdb",
+        }:
             keys = ", ".join(reserved)
             raise ValueError(
-                f"destination key(s) {keys} are supported only for postgres, mysql, and clickhouse "
+                f"destination key(s) {keys} are supported only for postgres, mysql, clickhouse, "
                 "for built-in managed-table destinations; remove them for destination "
                 f"type {destination_type!r}."
             )
@@ -1485,6 +1495,14 @@ class SyncConfig(BaseModel):
     def _check_sqlserver_supported_shape(self) -> SyncConfig:
         if not isinstance(self.destination, SQLServerDestinationConfig):
             return self
+        if self.sync.mode == "replace" and (
+            self.destination.manage_table or "on_schema_change" in self.destination.model_fields_set
+        ):
+            # Managed DDL commits before the replace safety check could refuse.
+            raise ValueError(
+                "SQL Server managed tables (manage_table or on_schema_change) are not "
+                "supported with sync.mode: replace yet; create or alter the table separately."
+            )
         if self.sync.mode == "mirror":
             raise ValueError(
                 "SQL Server sync.mode: mirror is not supported yet; use append-only "

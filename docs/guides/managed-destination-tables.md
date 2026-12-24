@@ -1,13 +1,13 @@
 # Managed destination tables
 
-PostgreSQL, MySQL, ClickHouse, and SQL Server destinations can opt into a pre-load schema check and narrowly managed DDL
+PostgreSQL, MySQL, ClickHouse, SQL Server, and local DuckDB destinations can opt into a pre-load schema check and narrowly managed DDL
 ([#760](https://github.com/drt-hub/drt/issues/760),
 [ADR 0016](../adr/0016-managed-destination-tables.md)). This first release can create a missing
 table or append nullable columns. It never drops, renames, or changes the type of a column.
 
 ```yaml
 destination:
-  type: postgres                 # postgres, mysql, clickhouse, or sqlserver
+  type: postgres                 # postgres, mysql, clickhouse, sqlserver, or duckdb
   table: public.users_enriched
   upsert_key: [id]
   manage_table: true             # strict boolean; default false
@@ -18,7 +18,7 @@ The first check runs after drt has a destination-facing batch and has applied fi
 masking, computed fields, and metadata columns, but before that batch is written. drt remembers
 the observed column set for the run. If a later batch introduces a key, drt re-introspects and
 applies the same `fail`, `ignore`, or `append_new_columns` policy before writing that batch for
-PostgreSQL, MySQL, ClickHouse, and SQL Server.
+PostgreSQL, MySQL, ClickHouse, SQL Server, and DuckDB.
 Existing configs that declare neither key keep the previous path byte-for-byte: no new schema
 probe or DDL. Set `on_schema_change` explicitly when you want drift checking on a pre-provisioned
 table without granting CREATE permission.
@@ -40,6 +40,9 @@ mapped through `sync.field_mappings` before destination DDL is built. SQL Server
 JSON type. ClickHouse uses the same declarations and source metadata, but has no text fallback:
 it infers the supported ClickHouse type from Python values and refuses an unmappable or all-null
 column.
+DuckDB maps declared portable types to `VARCHAR`, `DOUBLE`, `BIGINT`, `BOOLEAN`, `TIMESTAMPTZ`,
+`DATE`, or `JSON`; source DuckDB metadata is used before value inference for columns without a
+declaration.
 
 | `sync.columns[].type` | PostgreSQL | MySQL | ClickHouse | SQL Server |
 |---|---|---|---|---|
@@ -80,7 +83,7 @@ execution with guidance to pre-create the table. `NVARCHAR(450)` already consume
 900-byte allowance; drt does not create a nonclustered alternative and does not rely on SQL
 Server's variable-length-key warning.
 
-`append_new_columns` always adds nullable columns. PostgreSQL, MySQL, ClickHouse, and SQL Server `ignore`
+`append_new_columns` always adds nullable columns. PostgreSQL, MySQL, ClickHouse, SQL Server, and DuckDB `ignore`
 removes unshared columns from every batch in the run, emits a warning, and does not type-check
 those ignored columns; SQL Server still type-checks the shared ones. A non-null destination column with no default must still be
 present in the source under every policy.
@@ -111,6 +114,27 @@ nullable or defaulted columns; otherwise an omitted value can replace a destinat
 with its default during a merge. Sparse records fail before INSERT. Use a complete model output or
 migrate to a write path with explicit partial-update semantics.
 
+### DuckDB-specific inference and transaction boundary
+
+DuckDB managed DDL uses the actual values from every row in the first destination batch, not just
+the first row. `bool`, bounded integers, `DOUBLE`, exact `DECIMAL(precision, scale)`, temporal
+values, UUID, `BLOB`, `VARCHAR`, and JSON values map through the DuckDB type-fidelity contract in
+`drt/destinations/duckdb_types.py`. Mixed scalar families, unsupported values, integer overflow,
+lossy decimal shapes, and all-NULL columns fail with an actionable error; drt never silently
+widen or round a managed value. DuckDB identifiers are quoted component-by-component and
+resolved case-insensitively, including schema-qualified tables. A created merge table gets a
+primary key over `upsert_key`; an existing merge table must already have an exactly matching
+PRIMARY KEY or UNIQUE constraint.
+
+For DuckDB, all CREATE/ALTER statements for one preparation are one committed DDL transaction.
+The row load is a separate transaction, so a load failure can leave the fully prepared schema in
+place, but the run remains failed and cannot be reported as a successful delivery. A DDL failure
+rolls back the complete DDL transaction and the table is not reported as created.
+
+DuckDB destination names are limited to `table` or `schema.table`; `catalog.schema.table` is not
+supported. A missing DuckDB database file is a precondition failure for load, dry-run, and plan;
+none of those paths creates the file.
+
 ## Dry runs and plans
 
 `drt run --dry-run` prints each `DDL would run` statement and includes `ddl` in JSON output; it does
@@ -140,6 +164,13 @@ reproducible.
 - The pre-load check requires access to `information_schema.columns` (or SQL Server's `sys`
   catalog); MySQL upserts also read `information_schema.statistics`, and SQL Server merges read
   primary/unique index metadata from `sys.indexes`.
+These bullets apply to the server-backed SQL destinations. DuckDB local files
+have no roles or grants: read, write, `CREATE`, and `ALTER` are controlled by
+the operating system's permissions on the `.duckdb` file and its containing
+directory. DuckDB checks its own catalog table functions — `duckdb_tables()`,
+`duckdb_columns()`, and `duckdb_constraints()` — scoped to
+`database_name = current_database()`; it does not use `information_schema` or
+SQL grants.
 
 Grant only the operation selected by the config. A role without DDL privileges can keep using a
 pre-provisioned table with neither key, or enable drift checking with `manage_table: false` and
@@ -158,4 +189,6 @@ redaction.
   later load failure leaves the created table or appended nullable columns in place. SQL Server
   runs all reconciliation `CREATE`/`ALTER` statements for one batch in one explicit transaction,
   commits once before the write, and rolls the whole reconciliation back on failure. ClickHouse
-  `CREATE TABLE shadow AS live` preserves the managed engine during replace swaps.
+  `CREATE TABLE shadow AS live` preserves the managed engine during replace swaps. DuckDB's DDL
+  transaction is atomic across its own CREATE/ALTER statements, but deliberately separate from
+  the load transaction for the same committed-schema/failed-load boundary.

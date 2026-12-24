@@ -1,6 +1,6 @@
 # ADR 0030 — Finalize only after a successful sync
 
-- **Status:** Accepted 2026-12-14 (owner approved; implementation in progress)
+- **Status:** Accepted 2026-12-14 (owner approved; outcome-aware finalize redesign remains unimplemented)
 - **Issue:** none yet (follow-up of the closed DuckDB replace PR #1423 and the SQL Server replace rejection)
 - **Relates to:** [ADR 0007](0007-protocol-stability-policy.md) (frozen
   Protocols and additive capabilities), [ADR 0016](0016-managed-destination-tables.md)
@@ -120,6 +120,10 @@ subset trigger truncate, swap, or mirror deletion. Existing DLQ
 reconciliation remains fresh-read, identity-based reconciliation
 (drt/state/dlq.py:339-355).
 
+**Implementation note (2026-12-23):** `drt retry` now refuses `sync.mode: replace`.
+It still accepts mirror: a replay calls only `load()`, which upserts the queued rows,
+and never the finalizer that deletes. Refusing mirror as well remains open.
+
 Windowed backfill applies the rule per window: commit/complete, then flush the
 DLQ and checkpoint the window; an interrupted, failed, or finalizer-failed
 window aborts and remains resumable. This matches ADR 0021's existing ordering
@@ -184,6 +188,11 @@ semantics remain **unverified** until live/local tests prove them.
 4. Enable SQL Server and DuckDB replace as separate, narrow follow-up work,
    with real local-database tests for partial batches, interruption, cleanup,
    commit, and ambiguous commit handling.
+
+**Implementation status (2026-12-23):** SQL Server `replace_strategy: truncate`
+shipped in v1.5.0. DuckDB replace and the outcome-aware `commit_sync` /
+`abort_sync` redesign described by this ADR did not ship. The original
+follow-up plan remains a historical decision record.
 
 ## Test strategy
 

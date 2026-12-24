@@ -163,6 +163,11 @@ burning quota — skipped syncs report `status: "skipped"` in `--output json`.
   persist to `.drt/dlq/<sync>.jsonl` instead of being dropped. `drt status`
   shows the queue depth; `drt retry <sync>` re-sends just the failures once
   you've fixed the root cause. See `docs/guides/dead-letter-queue.md`.
+- **`drt retry` refuses `sync.mode: replace` (v1.4.3+):** a replay would empty
+  the table and load only the failed rows. Reload everything with
+  `drt run --select <sync>`, then discard the queue with
+  `drt retry <sync> --clear`. Versions up to 1.4.2 do not refuse and can delete
+  delivered rows, so never retry a replace sync there.
 - **Delivery unknown:** a row error that says delivery is unknown means the
   destination may already have accepted the create. Search the destination
   before replaying that DLQ row; do not blindly run `drt retry`. The default

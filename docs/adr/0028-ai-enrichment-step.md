@@ -1,11 +1,17 @@
 # ADR 0028 — AI enrichment step (`ai:` block)
 
-- **Status:** Accepted 2026-12-14 (owner approved). The 2026-12-10 amendment (experimental `claude_code` provider) stays proposed until its implementation lands; the second amendment (OpenAI, OpenAI-compatible, Gemini) is accepted.
+- **Status:** Accepted 2026-12-14 (owner approved; realtime providers, prompt files, static context, safe AI spans, and experimental `claude_code` shipped in v1.5.0; batch execution remains unimplemented)
 - **Issue:** [#1406](https://github.com/drt-hub/drt/issues/1406)
 - **Relates to:** [ADR 0007](0007-protocol-stability-policy.md) (frozen
   Protocols), [ADR 0023](0023-non-idempotent-create-retries.md) (retry safety),
   and [ADR 0024](0024-rust-and-distribution-roadmap.md) (lazy imports and
   optional distribution dependencies).
+
+**Implementation status (2026-12-23):** v1.5.0 implements realtime AI for
+Anthropic, OpenAI, OpenAI-compatible endpoints, and Gemini, plus the explicit
+experimental `claude_code` path. No live-provider verification is claimed.
+`mode: batch` is accepted as configuration only and fails closed before source
+extraction or provider calls.
 
 ## Context
 
@@ -49,6 +55,10 @@ For v1.5, add an additive `ai:` block on a sync with these capabilities:
 - dry-run prompt rendering with token estimates, without a generation call;
 - pre-spend guards `max_rows` and `max_input_tokens`; and
 - `skip_unchanged`, backed by durable state described below.
+
+**Implementation status (2026-12-23):** The provider set and realtime path are
+implemented as described above. The original Phase 1 list is the decision
+record and does not enumerate the later provider amendments.
 
 The model is required in configuration; this ADR does not select a permanent
 default. Anthropic's current model overview lists IDs such as
@@ -175,6 +185,11 @@ The following are not v1.5 Phase 1 commitments: Anthropic batch mode, the
 `claude_code` provider, server tools, and Bedrock, Vertex or Foundry provider
 adapters. They may be separate ADRs or amendments after Phase 1 evidence.
 
+**Implementation status (2026-12-23):** This non-goal remains true for batch
+execution. The v1.5.0 configuration seam accepts `mode: batch` but rejects it
+before extraction or provider calls. The `claude_code` amendment below shipped
+as an explicit experimental opt-in.
+
 `claude_code` is specifically **not planned** until the owner decides. Shared
 or unattended automation should use an API key and an auditable API boundary;
 embedding a user-oriented Claude Code/session credential in a general sync
@@ -232,11 +247,15 @@ model ID and schema behavior it actually verifies.
 
 ## Amendment (2026-12-10) — experimental `claude_code` provider
 
-- **Status:** Proposed amendment
+- **Status:** Implemented as an experimental opt-in in v1.5.0
 - **Decision owner/date:** The repository owner decided on 2026-12-10 that
   company use requires this opt-in provider. This amendment supersedes the
   Phase 1 non-goal that `claude_code` was not planned until an owner decision;
   it does not rewrite or expand the `anthropic` provider.
+
+  **Implementation status (2026-12-23):** The provider is available only on
+  normal `drt run`; MCP and `drt serve` refuse it. This is implementation
+  status, not a change to the amendment's safety decision.
 - **Provider/config:** Add `provider: claude_code` under `sync.ai`. It requires
   `enabled: true`, `acknowledge_experimental: true`, and `binary` (the
   installed `claude` executable or an explicit path). `model`, `effort`,
@@ -262,8 +281,9 @@ model ID and schema behavior it actually verifies.
   user installed and signed in to. drt never reads, stores, forwards, or asks
   for Claude credentials or session tokens, never offers a login flow, and
   passes no credential value in its config, arguments, logs, or outputs. The
-  child may use whatever authentication it is configured for: API key,
-  Bedrock/Vertex/Foundry environment, or the user's own Claude sign-in. The
+  child may use its local Claude sign-in, or variables explicitly named in
+  `env_passthrough`; credential-bearing parent environment variables are not
+  inherited. The
   [Anthropic legal/compliance page](https://code.claude.com/docs/en/legal-and-compliance)
   says “OAuth authentication is intended exclusively for purchasers of Claude
   Free, Pro, Max, Ultra, Team, and Enterprise subscription plans” and that
@@ -272,25 +292,38 @@ model ID and schema behavior it actually verifies.
   intermediate Claude.ai credentials or session tokens.”
 
   Shared or unattended automation must use `provider: anthropic` or an API-key
-  / cloud-provider setup. Advertised subscription limits assume ordinary,
-  individual use; drt makes no claim about what any plan permits and points
-  operators to Anthropic's applicable [Terms](https://www.anthropic.com/legal/consumer-terms)
-  and Usage Policy. A user's own sign-in to the unmodified binary remains the
-  user's responsibility and agreement with Anthropic.
+  / cloud-provider setup. MCP and `drt serve` therefore refuse `claude_code`
+  even when the server owner passes `--allow-ai-execution`. OAuth is for ordinary individual use; Team and
+  Enterprise use is governed by Commercial Terms. Operators must confirm with
+  their organisation that CI use is covered. drt never reads, stores, or
+  modifies credentials. For CI, the operator may run `claude setup-token` and
+  explicitly list `CLAUDE_CODE_OAUTH_TOKEN`; drt forwards that existing value
+  without inspecting or storing it. `ANTHROPIC_API_KEY` and
+  `ANTHROPIC_AUTH_TOKEN` are never forwarded.
 
 - **Isolation and invocation:** Create an empty temporary working directory;
-  never run in the project or source checkout. Start one process per row, with
-  an implementation-wide concurrency bound of one, no batch mode, and no
-  prompt-caching control. drt enables no tools by default; do not pass
-  `--allowedTools`; use
-  `--permission-mode dontAsk` and `--permission-prompts none`. `--bare` cannot
-  be used with a subscription login, so the subscription path has a residual
-  risk from non-bare user-level hooks/MCP discovery. Mitigate with the empty
-  cwd and documented empty `--settings '{}'` and `--mcp-config '{}'` flags;
-  document that this does not make non-bare execution a security boundary.
-  The [headless docs](https://code.claude.com/docs/en/headless) say
-  “--bare will become the default for -p in a future release”; this future
-  change must be reviewed before relying on it.
+  never run in the project or source checkout. Do not set `CLAUDE_CONFIG_DIR`:
+  replacing it with an empty directory would discard the operator's
+  subscription login. Use `--setting-sources project` from the empty cwd so
+  project settings are the only selected source, and pass
+  `--strict-mcp-config`, `--disable-slash-commands`, `--tools ""`,
+  `--no-session-persistence`, `--max-turns 1`, and
+  `--permission-mode dontAsk`. The provider verifies every required flag in
+  `claude --help` before launch. `--bare` cannot be used with a subscription
+  login. Claude Code concurrency defaults to one and is capped at four; the
+  pre-send launch-failure path may retry, but a launched child reporting the
+  shared-login-refresh diagnostic is not auto-retried.
+
+- **Accepted limitations:** The `skip_unchanged` fingerprint includes forwarded
+  environment names and non-secret endpoint-like values, such as
+  `MY_CLAUDE_ENDPOINT` and proxy settings. Credentials, tokens,
+  credential-bearing endpoint values, and the Claude login account never enter
+  fingerprints. Changing the account, organisation, or forwarded token can
+  therefore reuse the prior account's cache until the sync's AI sidecar is
+  cleared with `drt state reset <sync>` or a fingerprinted field changes. The
+  concurrency limit is per drt process, so separate processes sharing one login
+  can still collide; such a refresh collision is a `login_refresh_conflict`
+  DLQ row and is never auto-retried. Schedule runs without overlap.
 
 - **Input/output and cost:** Invoke `claude -p` with
   `--output-format json --json-schema <schema>`, and accept only
@@ -467,7 +500,7 @@ listed as **unverified** must not be promoted by a fake-client test.
 
 ## THIRD AMENDMENT (2026-12-15) — Anthropic `mode: batch`
 
-- **Status:** Accepted 2026-12-19 (owner approved the design; implementation is not started — see the PR breakdown in section 10)
+- **Status:** Accepted 2026-12-19 (owner approved the design; the configuration seam shipped in v1.5.0, but batch execution is not implemented)
 - **Decision owner/date:** The repository owner confirmed on 2026-12-15 that
   Anthropic Message Batches support is a MUST for issue #1406. This amendment
   decides the design and implementation boundary; it does not claim that the
@@ -482,6 +515,11 @@ listed as **unverified** must not be promoted by a fake-client test.
   sent is `delivery_unknown`: drt must never submit the same logical batch
   again. A known batch ID is persisted before polling so a later process can
   resume reads instead of creating a replacement batch.
+
+**Implementation status (2026-12-23):** The repository validates the batch
+configuration but does not submit, poll, or resume provider batches. `drt run`
+refuses `mode: batch` before extraction and provider calls. No live-provider
+verification is claimed.
 
 ### 1. Anthropic facts verified on 2026-12-15
 
@@ -1144,6 +1182,7 @@ The default attribute allowlist is:
 | --- | --- |
 | `gen_ai.operation.name` | `chat` or `generate_content` |
 | `gen_ai.provider.name` | Verified provider identity only; do not infer the actual backend from an API-compatible shape |
+| `drt.ai.provider` | Declared provider kind for an OpenAI-compatible endpoint; `openai_compatible` is not a verified backend identity |
 | `gen_ai.request.model` | Configured model ID |
 | `gen_ai.response.model` | Provider-reported model, when available |
 | `server.address` / `server.port` | Provider host and port only; never a URL with credentials, query, or row data |

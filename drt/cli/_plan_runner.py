@@ -246,6 +246,7 @@ def compute_plan(
         if preflight is not None:
             # Cheap checks that must run before the (possibly expensive) extraction.
             preflight(project, state_bundle, sync)
+        result: Any | None = None
         try:
             sync.sync._capture_plan_payload = include_values
             sync.sync._planning = True
@@ -272,12 +273,21 @@ def compute_plan(
                 )
             finally:
                 sync.sync._planning = False
+        except FileNotFoundError as e:
+            if not str(e).startswith("DuckDB destination database file"):
+                raise PlanCliError(f"Could not compute a plan for '{sync_name}': {e}") from e
+            # A missing local DuckDB file is a destination precondition, not a
+            # planner crash. Keep the reason in the normal unavailable-plan
+            # result, matching an unavailable destination table.
+            diff = DiffResult(supported=False, fallback_reason=str(e))
+            cursor_value_used = None
+            planned_ddl = []
         except Exception as e:
             raise PlanCliError(f"Could not compute a plan for '{sync_name}': {e}") from e
 
-        if result.diff is None:
+        if result is not None and result.diff is None:
             raise PlanCliError(f"No diff was produced for '{sync_name}'.")
-        if result.failed or result.interrupted:
+        if result is not None and (result.failed or result.interrupted):
             # A diff over a partial extraction would read as "nothing else changes".
             errors = getattr(result, "errors", [])
             if errors and errors[0].startswith("Column contract violation:"):
@@ -288,12 +298,13 @@ def compute_plan(
                 f"({result.failed} failed row(s)"
                 f"{', interrupted' if result.interrupted else ''}){detail}."
             )
-        diff = result.diff
-        cursor_value_used = result.cursor_value_used
-        planned_ddl = list(getattr(result, "ddl", []))
+        if result is not None:
+            diff = result.diff
+            cursor_value_used = result.cursor_value_used
+            planned_ddl = list(getattr(result, "ddl", []))
     payload_records = (
         getattr(result, "_plan_payload_records", None)
-        if blocker is None and include_values
+        if blocker is None and include_values and result is not None
         else None
     )
 

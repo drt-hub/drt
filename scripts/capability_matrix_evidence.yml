@@ -48,7 +48,7 @@ destinations:
       - tests/integration/test_duckdb_destination.py
       - tests/integration/test_duckdb_e2e.py
     notes:
-      - Destination tables are pre-created; destination-managed DDL is not implemented.
+      - Managed CREATE/ALTER is covered against real local DuckDB files; replace, mirror, fill_empty, match_policy, and MotherDuck remain rejected.
   sqlserver:
     evidence_tier: real local container
     tests:
@@ -56,7 +56,7 @@ destinations:
       - tests/unit/test_plan_coverage.py
       - tests/integration/local_sql/test_sqlserver_destination_smoke.py
     notes:
-      - Replace truncate and plain-table swap are supported; mirror remains unsupported. Swap refuses tables whose constraints, indexes, defaults, identity, permissions, triggers, or generated columns would be lost.
+      - Truncate replace and plain-table swap are supported; truncate preflight refuses foreign-key references, security policies, system-versioned tables, or missing ALTER permission before deleting. Swap refuses tables whose constraints, indexes, defaults, identity, permissions, triggers, or generated columns would be lost. Mirror remains unsupported.
   clickhouse:
     evidence_tier: real local container
     tests:
@@ -201,3 +201,4 @@ excluded_tests:
   tests/unit/test_sqs_destination.py: Non-warehouse destination is excluded from this matrix.
   tests/unit/test_teams_destination.py: Non-warehouse destination is excluded from this matrix.
   tests/unit/test_zendesk_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/integration/local_sql/test_retry_replace_smoke.py: Proves a drt retry refusal, not a destination capability.
