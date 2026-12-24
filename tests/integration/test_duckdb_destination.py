@@ -56,8 +56,10 @@ from drt.destinations.query import (  # noqa: E402
 )
 from drt.engine.diff import compute_diff  # noqa: E402
 from drt.engine.guards import GuardTripped  # noqa: E402
+from drt.engine.observer import StatePersistingObserver  # noqa: E402
 from drt.engine.plan import build_plan  # noqa: E402
 from drt.engine.sync import run_sync  # noqa: E402
+from drt.state.manager import LocalStateManager  # noqa: E402
 
 
 def _config(
@@ -1672,7 +1674,15 @@ def test_replace_baseexception_between_batches_keeps_previous_rows(tmp_path: Pat
     assert _rows(path, "SELECT * FROM users") == [(99,)]
 
 
-def test_replace_shutdown_request_does_not_finalize_partial_staging(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("stop_during_batch", "expected"),
+    [(1, [(99,)]), (2, [(99,)]), (3, [(1,), (2,), (3,)])],
+)
+def test_replace_shutdown_keeps_the_old_rows_or_installs_the_whole_snapshot(
+    tmp_path: Path, stop_during_batch: int, expected: list[tuple[int]]
+) -> None:
+    """A stop request during the last batch arrives when every row is already staged, so
+    the complete replacement goes in. Never a part of it."""
     path = tmp_path / "replace-shutdown.duckdb"
     _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
     _seed(path, "INSERT INTO users VALUES (99)")
@@ -1698,17 +1708,17 @@ def test_replace_shutdown_request_does_not_finalize_partial_staging(tmp_path: Pa
     )
     stop_event = threading.Event()
 
-    class StopAfterFirstBatch(DuckDBDestination):
+    class StopDuringBatch(DuckDBDestination):
         calls = 0
 
         def load(self, records: list[dict[str, Any]], config: Any, options: SyncOptions):
             result = super().load(records, config, options)
             self.calls += 1
-            if self.calls == 1:
+            if self.calls == stop_during_batch:
                 stop_event.set()
             return result
 
-    destination = StopAfterFirstBatch()
+    destination = StopDuringBatch()
     result = run_sync(
         sync,
         Source(),
@@ -1719,7 +1729,50 @@ def test_replace_shutdown_request_does_not_finalize_partial_staging(tmp_path: Pa
     )
 
     assert result.interrupted is True
-    assert _rows(path, "SELECT * FROM users") == [(99,)]
+    assert _rows(path, "SELECT * FROM users ORDER BY id") == expected
+
+
+def test_replace_reads_the_whole_source_again_after_a_rejected_row(tmp_path: Path) -> None:
+    """replace has no watermark, even with a cursor_field, so a row that was rejected
+    under on_error: skip comes back in the next run."""
+    path = tmp_path / "replace-rejected.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, amount INTEGER)")
+    queries: list[str] = []
+
+    class Source:
+        def __init__(self, rows: list[dict[str, Any]]) -> None:
+            self.rows = rows
+
+        def extract(self, query: str, profile: Any, **kwargs: Any):
+            queries.append(query)
+            yield from self.rows
+
+        def test_connection(self, profile: Any) -> bool:
+            return True
+
+    sync = SyncConfig.model_validate(
+        {
+            "name": "replace_rejected",
+            "model": "SELECT id, amount FROM users",
+            "destination": {"type": "duckdb", "database": str(path), "table": "users"},
+            "sync": {"mode": "replace", "cursor_field": "id", "on_error": "skip"},
+        }
+    )
+    state = LocalStateManager(tmp_path)
+    for amount, expected in ((1.5, [(2, 20)]), (15, [(1, 15), (2, 20)])):
+        run_sync(
+            sync,
+            Source([{"id": 1, "amount": amount}, {"id": 2, "amount": 20}]),
+            DuckDBDestination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            state_manager=state,
+            observer=StatePersistingObserver(state, None),
+        )
+        assert _rows(path, "SELECT * FROM users ORDER BY id") == expected
+        saved = state.get_last_sync("replace_rejected")
+        assert saved is not None and saved.last_cursor_value is None
+    assert [query.split("*/")[-1].strip() for query in queries] == [sync.model, sync.model]
 
 
 def test_replace_empty_source_is_a_noop(tmp_path: Path) -> None:
