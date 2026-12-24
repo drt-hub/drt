@@ -56,6 +56,7 @@ Cloud-warehouse tests remain under `dwh_smoke` and require `DRT_SMOKE_*` secrets
 
 ## Current Status
 
+- **v1.4.4 released — patch.** Two fixes for `state.idempotency`: `replace` and `mirror` no longer lose rows the ledger has seen ([#1494](https://github.com/drt-hub/drt/pull/1494)), and keyed-overwrite destinations receive changed rows ([#1495](https://github.com/drt-hub/drt/pull/1495)). Cut from the v1.4.3 tag; nothing else on `main` is included.
 - **v1.4.3 released — patch.** Two data-loss fixes: `drt retry` refuses `sync.mode: replace` ([#1486](https://github.com/drt-hub/drt/pull/1486)), and an incremental sync stopped by SIGTERM/Ctrl+C keeps the watermark from before the run ([#1482](https://github.com/drt-hub/drt/pull/1482)). Cut from the v1.4.2 tag; nothing else on `main` is included.
 - **v1.4.2 released — patch.** A Salesforce Bulk or staged-upload job whose completion poll times out is now delivery-unknown: every affected row is written to the DLQ (it used to vanish when `on_error: skip` advanced the watermark), and drt never submits a second job on its own; the operator replays explicitly ([#1451](https://github.com/drt-hub/drt/issues/1451), [ADR 0023](docs/adr/0023-non-idempotent-create-retries.md)). Cut from the v1.4.1 tag; nothing else on `main` is included.
 - **v1.4.1 released — patch.** HubSpot updates keyed by `hs_object_id` no longer fail: `id_property` is left out of the PATCH body ([#1407](https://github.com/drt-hub/drt/pull/1407)). Cut from the v1.4.0 tag; nothing else from `main` is included.
