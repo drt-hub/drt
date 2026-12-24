@@ -105,7 +105,7 @@ def _swap_metadata_row(*present_flags: int) -> tuple[int, ...]:
 
 
 def _swap_schema_fingerprint_row() -> tuple[Any, ...]:
-    return (0, 0, 1, 1, "id", "int", 4, 10, 0, 1, None)
+    return (42, 0, 0, 1, 1, "id", "int", 4, 10, 0, 1, None)
 
 
 def _set_swap_staging_fetchall(cur: MagicMock) -> None:
@@ -1614,7 +1614,7 @@ def test_replace_swap_schema_drift_is_refused_under_cutover_lock() -> None:
     destination._swap_schema_fingerprint = (_swap_schema_fingerprint_row(),)
     _conn_obj, cur = _connection()
     changed = list(_swap_schema_fingerprint_row())
-    changed[6] = 8
+    changed[7] = 8
     cur.fetchall.return_value = [tuple(changed)]
 
     with pytest.raises(ValueError, match="schema or table options.*changed"):

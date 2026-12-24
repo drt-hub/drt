@@ -1559,7 +1559,7 @@ class SQLServerDestination(BaseSqlDestination):
     def _replace_swap_schema_fingerprint_query() -> str:
         """Return stable target metadata captured for the lifetime of a shadow."""
         return (
-            "SELECT t.lock_escalation, t.lock_on_bulk_load, t.uses_ansi_nulls, "
+            "SELECT t.object_id, t.lock_escalation, t.lock_on_bulk_load, t.uses_ansi_nulls, "
             "c.column_id, c.name, ty.name, c.max_length, c.precision, c.scale, "
             "c.is_nullable, c.collation_name "
             "FROM sys.tables AS t "
@@ -1586,7 +1586,7 @@ class SQLServerDestination(BaseSqlDestination):
                 f"SQL Server replace_strategy: swap cannot verify the schema of "
                 f"{display_name!r}; the target is missing or has no visible columns."
             )
-        if any(len(row) != 11 for row in rows):
+        if any(len(row) != 12 for row in rows):
             raise ValueError(
                 f"SQL Server replace_strategy: swap schema metadata for "
                 f"{display_name!r} was incomplete; refusing the swap."
