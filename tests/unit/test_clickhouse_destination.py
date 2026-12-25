@@ -730,3 +730,47 @@ def test_swap_guard_error_drops_the_shadow(monkeypatch: pytest.MonkeyPatch) -> N
     client.command.assert_called_once_with(
         "DROP TABLE IF EXISTS `scores__drt_swap_a1b2c3d400000000`"
     )
+
+
+@pytest.mark.parametrize("table", ["scores", "analytics.scores"])
+def test_swap_stops_when_leftover_shadows_pile_up(table: str) -> None:
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+    config = ClickHouseDestinationConfig(type="clickhouse", host="h", database="drt", table=table)
+    client = MagicMock()
+    client.query.return_value.result_rows = [("a",), ("b",), ("c",)]
+    with patch.object(ClickHouseDestination, "_connect", return_value=client):
+        with pytest.raises(RuntimeError, match="3 swap shadow tables already exist"):
+            ClickHouseDestination().load([{"id": 1}], config, options)
+
+    client.command.assert_not_called()
+    client.insert.assert_not_called()
+
+
+def test_swap_failed_create_attempts_a_drop_and_keeps_the_error() -> None:
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+    config = ClickHouseDestinationConfig(
+        type="clickhouse", host="h", database="drt", table="scores"
+    )
+    client = MagicMock()
+    client.command.side_effect = [RuntimeError("response lost"), RuntimeError("still down")]
+    with patch.object(ClickHouseDestination, "_connect", return_value=client):
+        with pytest.raises(RuntimeError, match="response lost"):
+            ClickHouseDestination().load([{"id": 1}], config, options)
+
+    assert client.command.call_args.args[0].startswith("DROP TABLE IF EXISTS")
+
+
+def test_swap_warns_when_the_shadow_cannot_be_dropped(caplog: pytest.LogCaptureFixture) -> None:
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+    config = ClickHouseDestinationConfig(
+        type="clickhouse", host="h", database="drt", table="scores"
+    )
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    with patch.object(ClickHouseDestination, "_connect", return_value=client):
+        destination.load([{"id": 1}], config, options)
+        client.command.side_effect = RuntimeError("denied")
+        with pytest.raises(RuntimeError, match="denied"):
+            destination.finalize_sync(config, options)
+
+    assert "scores__drt_swap_a1b2c3d400000000" in caplog.text

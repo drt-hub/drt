@@ -86,6 +86,9 @@ class _ClickHouseTableColumn:
 
 logger = logging.getLogger(__name__)
 
+# Room for overlapping runs of one table; beyond this, leftovers are assumed.
+MAX_SWAP_SHADOWS = 3
+
 
 class ClickHouseDestination:
     """Insert records into a ClickHouse table.
@@ -1364,6 +1367,36 @@ class ClickHouseDestination:
                 f"{type(exc).__name__}: {exc}"
             ) from None
 
+    def _refuse_leftover_shadows(self, client: Any, table: str, sync_options: SyncOptions) -> None:
+        """Stop before copies of the table pile up.
+
+        A shadow stays behind when its DROP fails (no privilege, a table over
+        ``max_table_size_to_drop``, server unreachable) or the process is killed.
+        """
+        database, _, name = table.rpartition(".")
+        prefix = f"{name}__drt_swap_"
+        database_clause = (
+            "database = {database_name:String}" if database else "database = currentDatabase()"
+        )
+        parameters: dict[str, Any] = {"prefix": prefix, "length": len(prefix) + 16}
+        if database:
+            parameters["database_name"] = database
+        found = client.query(
+            tag_query(
+                f"SELECT name FROM system.tables WHERE {database_clause} "
+                "AND startsWith(name, {prefix:String}) "
+                "AND lengthUTF8(name) = {length:UInt64} ORDER BY name",
+                sync_options,
+            ),
+            parameters=parameters,
+        ).result_rows
+        if len(found) >= MAX_SWAP_SHADOWS:
+            names = ", ".join(str(row[0]) for row in found)
+            raise RuntimeError(
+                f"{len(found)} swap shadow tables already exist for {table!r}: {names}. "
+                "Drop the ones no running sync is using, then run again."
+            )
+
     def _drop_abandoned_shadow(self, config: DestinationConfig, shadow: str) -> None:
         """Best effort: the run has already failed, so never raise from here."""
         assert isinstance(config, ClickHouseDestinationConfig)
@@ -1429,6 +1462,7 @@ class ClickHouseDestination:
                     records,
                     config.table,
                     sync_options,
+                    config,
                 )
             else:
                 if sync_options.mode == "replace" and not self._replace_truncated:
@@ -1653,6 +1687,7 @@ class ClickHouseDestination:
         records: list[dict[str, Any]],
         table: str,
         sync_options: SyncOptions,
+        config: DestinationConfig,
     ) -> SyncResult:
         """Build a shadow table per sync; atomic EXCHANGE happens in finalize_sync.
 
@@ -1670,7 +1705,13 @@ class ClickHouseDestination:
         table_q = self._quote_ident(table)
 
         if not self._swap_shadow_created:
-            client.command(tag_query(f"CREATE TABLE {shadow_q} AS {table_q}", sync_options))
+            self._refuse_leftover_shadows(client, table, sync_options)
+            try:
+                client.command(tag_query(f"CREATE TABLE {shadow_q} AS {table_q}", sync_options))
+            except Exception:
+                # The server may have created it and lost the response.
+                self._drop_abandoned_shadow(config, self._swap_shadow)
+                raise
             self._swap_shadow_created = True
             self._swap_table = table
 
@@ -1742,8 +1783,8 @@ class ClickHouseDestination:
                 # the shadow is not needed, a failed run reloads from the source.
                 try:
                     client.command(tag_query(f"DROP TABLE IF EXISTS {shadow_q}", sync_options))
-                except Exception:  # noqa: BLE001 — keep the original error
-                    pass
+                except Exception as exc:  # noqa: BLE001 — keep the original error
+                    logger.warning("Could not drop swap shadow table %s: %s", shadow, exc)
                 raise
         finally:
             run_cleanup_preserving_guard(client.close)

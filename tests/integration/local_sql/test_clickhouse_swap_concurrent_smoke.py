@@ -55,3 +55,17 @@ def test_interleaved_swaps_publish_one_complete_run() -> None:
         abandoned.reset_write_state(config, options)
         assert client.query("SHOW TABLES LIKE '%__drt_swap%'").result_rows == []
         assert client.query("SELECT id FROM swapped").result_rows == [(2,)]
+
+        # Leftovers of killed runs are bounded; other names do not count.
+        client.command("CREATE TABLE swapped__drt_swap AS swapped")
+        for number in range(3):
+            client.command(f"CREATE TABLE swapped__drt_swap_{number:016x} AS swapped")
+        for table in ("swapped", "drt.swapped"):
+            blocked = ClickHouseDestinationConfig(type="clickhouse", table=table, **connect)
+            with pytest.raises(RuntimeError, match="3 swap shadow tables already exist"):
+                ClickHouseDestination().load([{"id": 5}], blocked, options)
+        client.command(f"DROP TABLE swapped__drt_swap_{0:016x}")
+        allowed = ClickHouseDestination()
+        allowed.load([{"id": 5}], config, options)
+        allowed.finalize_sync(config, options)
+        assert client.query("SELECT id FROM swapped").result_rows == [(5,)]
