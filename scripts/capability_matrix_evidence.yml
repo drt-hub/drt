@@ -71,6 +71,7 @@ destinations:
       - tests/unit/test_clickhouse_destination.py
       - tests/unit/test_clickhouse_managed_destination_tables.py
       - tests/unit/test_plan_coverage.py
+      - tests/integration/local_sql/test_clickhouse_swap_concurrent_smoke.py
       - tests/integration/local_sql/test_clickhouse_managed_destination_tables_smoke.py
       - tests/integration/local_sql/test_clickhouse_managed_schema_ignore_smoke.py
       - tests/integration/local_sql/test_clickhouse_runtime_guards_smoke.py
