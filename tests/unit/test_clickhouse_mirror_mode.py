@@ -533,6 +533,7 @@ def test_finalize_sync_swap_still_works_when_mode_not_mirror() -> None:
     dest = ClickHouseDestination()
     dest._swap_shadow_created = True
     dest._swap_table = "scores"
+    dest._swap_shadow = "scores__drt_swap"
 
     client = _fake_client()
     config = _config()
