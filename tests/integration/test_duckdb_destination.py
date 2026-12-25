@@ -3880,6 +3880,8 @@ def test_managed_declared_number_keeps_decimal_values_exact(tmp_path: Path) -> N
 
 
 def test_duckdb_varchar_key_is_not_binary_under_a_default_collation() -> None:
+    from drt.destinations.query import _duckdb_varchar_key_has_binary_collation
+
     conn = duckdb.connect()
     try:
         conn.execute("CREATE TABLE users (id VARCHAR)")
