@@ -93,6 +93,7 @@ destinations:
       - tests/unit/test_runtime_guards_sql.py
       - tests/unit/test_plan_coverage.py
       - tests/integration/local_sql/test_postgres_destination_hooks_smoke.py
+      - tests/integration/local_sql/test_postgres_swap_dependents_smoke.py
       - tests/integration/local_sql/test_audit_trail_smoke.py
       - tests/integration/local_sql/test_diff_incremental_smoke.py
       - tests/integration/local_sql/test_heterogeneous_batch_smoke.py
@@ -126,6 +127,7 @@ destinations:
       - tests/integration/local_sql/test_plan_apply_smoke.py
       - tests/integration/local_sql/test_runtime_guards_smoke.py
       - tests/integration/local_sql/test_skip_rollback_dataloss_smoke.py
+      - tests/integration/local_sql/test_mysql_replace_swap_safety_smoke.py
       - tests/integration/local_sql/test_tracked_mirror_no_ddl_smoke.py
       - tests/integration/local_sql/test_warehouse_state_backend_smoke.py
   snowflake:
