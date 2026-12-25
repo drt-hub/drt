@@ -1461,3 +1461,31 @@ def test_sqlserver_replace_swap_refuses_sparse_columns(sqlserver: Any) -> None:
             )
     finally:
         _drop(sqlserver, table)
+
+
+def test_sqlserver_replace_swap_bounds_leftover_tables(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_replace_swap_leftovers"
+    pattern = "drt_sqlserver_replace_swap_leftovers__drt[_]%"
+    leftovers = [
+        f"{table}__drt_swap_00000001",
+        f"{table}__drt_swap_00000002",
+        f"{table}__drt_old_00000003",
+    ]
+    for name in (table, *leftovers):
+        _drop(sqlserver, name)
+        _execute(sqlserver, f"CREATE TABLE {bracket_quote_ident(name)} ([id] INT NULL)")
+    config = _config(sqlserver, table)
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+
+    with pytest.raises(ValueError, match="3 leftover swap tables exist"):
+        SQLServerDestination().load([{"id": 1}], config, options)
+    assert len(_tables_like(sqlserver, pattern)) == 3
+
+    _drop(sqlserver, leftovers[0])
+    abandoned = SQLServerDestination()
+    abandoned.load([{"id": 1}], config, options)
+    assert len(_tables_like(sqlserver, pattern)) == 3
+    abandoned.reset_write_state(config, options)
+    assert len(_tables_like(sqlserver, pattern)) == 2
+    for name in (table, *leftovers):
+        _drop(sqlserver, name)

@@ -109,7 +109,7 @@ def _swap_schema_fingerprint_row() -> tuple[Any, ...]:
 
 
 def _set_swap_staging_fetchall(cur: MagicMock) -> None:
-    cur.fetchall.side_effect = [[], [], [_swap_schema_fingerprint_row()]]
+    cur.fetchall.side_effect = [[], [], [_swap_schema_fingerprint_row()], []]
 
 
 class _SwapCatalog:
@@ -2955,3 +2955,36 @@ def test_fail_mode_rollback_failure_is_delivery_unknown(mock_connect: MagicMock)
         SQLServerDestination().load(
             [{"id": 1}], _config(mode="insert"), SyncOptions(on_error="fail")
         )
+
+
+@pytest.mark.parametrize("cutover_attempted", [False, True])
+def test_replace_swap_reset_drops_the_shadow_only_before_the_cutover(
+    cutover_attempted: bool,
+) -> None:
+    destination = SQLServerDestination()
+    destination._swap_shadow_created = True
+    destination._swap_shadow_name = "dbo.users__drt_swap_deadbeef"
+    destination._swap_cutover_attempted = cutover_attempted
+    conn, cur = _connection()
+
+    with patch.object(SQLServerDestination, "_connect", return_value=conn):
+        destination.reset_write_state(_config(), SyncOptions(mode="replace"))
+
+    statements = [str(call.args[0]) for call in cur.execute.call_args_list]
+    expected = ["DROP TABLE IF EXISTS [dbo].[users__drt_swap_deadbeef]"]
+    assert statements == ([] if cutover_attempted else expected)
+    assert destination._swap_shadow_name is None
+
+
+def test_replace_swap_reset_warns_when_the_shadow_cannot_be_dropped(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    destination = SQLServerDestination()
+    destination._swap_shadow_created = True
+    destination._swap_shadow_name = "dbo.users__drt_swap_deadbeef"
+
+    with patch.object(SQLServerDestination, "_connect", side_effect=RuntimeError("down")):
+        destination.reset_write_state(_config(), SyncOptions(mode="replace"))
+
+    assert "users__drt_swap_deadbeef" in caplog.text
+    assert destination._swap_shadow_name is None

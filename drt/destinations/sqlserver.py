@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import uuid
 from typing import Any
 
@@ -88,6 +89,12 @@ def _serialize_config_value(
     return _serialize_value(value, column, config.json_columns, schema)
 
 
+logger = logging.getLogger(__name__)
+
+# Under the per-table lock, more leftovers than this are not normal operation.
+MAX_SWAP_LEFTOVERS = 3
+
+
 class SQLServerDestination(BaseSqlDestination):
     """Insert or keyed-upsert records into a schema-qualified SQL Server table."""
 
@@ -101,6 +108,7 @@ class SQLServerDestination(BaseSqlDestination):
         self._swap_shadow_name: str | None = None
         self._swap_suffix: str | None = None
         self._swap_cutover_locked = False
+        self._swap_cutover_attempted = False
         self._swap_schema_fingerprint: tuple[tuple[Any, ...], ...] | None = None
 
     def reset_write_state(
@@ -113,10 +121,54 @@ class SQLServerDestination(BaseSqlDestination):
         self._managed_generated_column_reasons.clear()
         self._managed_database_case_insensitive = None
         self._replace_truncated = False
+        # A run that failed before the cutover still owns a shadow. Once a
+        # cutover was attempted, its own handling decides what may be dropped.
+        if (
+            self._swap_shadow_created
+            and self._swap_shadow_name is not None
+            and not self._swap_cutover_attempted
+        ):
+            assert isinstance(config, SQLServerDestinationConfig)
+            self._drop_abandoned_shadow(config, self._swap_shadow_name)
         self._reset_swap_state()
+
+    def _drop_abandoned_shadow(self, config: SQLServerDestinationConfig, shadow: str) -> None:
+        """Best effort: the run has already failed, so never raise from here."""
+        try:
+            conn = self._connect(config)
+            try:
+                conn.cursor().execute(self._build_drop_table(shadow))
+                conn.commit()
+            finally:
+                conn.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not drop swap shadow table %s: %s", shadow, exc)
+
+    def _refuse_leftover_swap_tables(self, cur: Any, config: SQLServerDestinationConfig) -> None:
+        """Stop before copies of the table pile up (failed DROPs, killed runs)."""
+        schema, relation = _split_table(config.table, config.schema_)
+        prefixes = [f"{relation}__drt_swap_", f"{relation}__drt_old_"]
+        clause = " OR ".join("(LEFT(t.name, %s) = %s AND LEN(t.name) = %s)" for _ in prefixes)
+        parameters: list[Any] = [schema]
+        for prefix in prefixes:
+            parameters += [len(prefix), prefix, len(prefix) + 8]
+        cur.execute(
+            "SELECT t.name FROM sys.tables AS t "
+            "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+            f"WHERE s.name = %s AND ({clause}) ORDER BY t.name",
+            tuple(parameters),
+        )
+        found = list(cur.fetchall())
+        if len(found) >= MAX_SWAP_LEFTOVERS:
+            names = ", ".join(str(row[0]) for row in found)
+            raise ValueError(
+                f"{len(found)} leftover swap tables exist for {self._table_name(config)!r}: "
+                f"{names}. Inspect and drop them, then run again."
+            )
 
     def _reset_swap_state(self) -> None:
         super()._reset_swap_state()
+        self._swap_cutover_attempted = False
         self._swap_shadow_name = None
         self._swap_suffix = None
         self._swap_cutover_locked = False
@@ -1484,6 +1536,7 @@ class SQLServerDestination(BaseSqlDestination):
                 self._validate_replace_swap_metadata(cur, config)
                 self._validate_replace_swap_dependencies(cur, config)
                 schema_fingerprint = self._read_replace_swap_schema_fingerprint(cur, config)
+                self._refuse_leftover_swap_tables(cur, config)
                 cur.execute(
                     f"SELECT TOP (0) * INTO {bracket_quote_ident(shadow)} "
                     f"FROM {bracket_quote_ident(target)}"
@@ -2098,6 +2151,7 @@ class SQLServerDestination(BaseSqlDestination):
         the source object is still bracket-quoted inside the string literal so
         schema qualification and hostile identifier characters are preserved.
         """
+        self._swap_cutover_attempted = True
         old_schema, old_relation = _split_table(table, "dbo")
         old = self._old_name(table, shadow)
         try:

@@ -149,15 +149,18 @@ a separate transaction. If the cutover commit or rollback delivery is unknown,
 it drops nothing and reports the exact target, shadow, and old-table names for
 manual inspection.
 
-A killed process can leave its unpromoted shadow behind. Find one with (after
-checking that no run is still active):
+A run that fails before the cutover drops its own shadow. A shadow (or, after an
+unknown cutover outcome, an old table) can still remain if the process is killed
+or the DROP fails. Once 3 such tables exist for a target, the next run stops
+before creating another. Find them with (after checking that no run is still
+active):
 
 ```sql
 SELECT s.name AS schema_name, t.name AS table_name
 FROM sys.tables AS t
 JOIN sys.schemas AS s ON s.schema_id = t.schema_id
 WHERE s.name = N'dbo'
-  AND t.name LIKE N'users__drt_swap[_]%';
+  AND (t.name LIKE N'users__drt_swap[_]%' OR t.name LIKE N'users__drt_old[_]%');
 ```
 
 Only drop a listed shadow after confirming its run is no longer using it.
