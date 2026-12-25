@@ -348,9 +348,11 @@ same-sync runs must not overlap.
 - `upsert_key` is not required (no conflict resolution needed)
 - Useful for junction/mapping tables where deleted source rows must be removed from destination
 - Supported by Postgres, MySQL, ClickHouse, Snowflake, Databricks, BigQuery, and
-  SQL Server. SQL Server's truncate strategy commits batches independently.
+  SQL Server. SQL Server's truncate strategy commits batches independently;
+  its swap strategy keeps the original table until finalize-time cutover and is
+  limited to plain tables whose metadata would not be lost.
 - `replace_strategy: swap` uses a staging/shadow table for an atomic cutover
-  on supported warehouse destinations. SQL Server does not support it.
+  on supported warehouse destinations, including SQL Server for plain targets.
 
 **Mirror mode** (#340 — v0.7.7): Upsert every source row, then DELETE destination rows whose `upsert_key` tuple was not observed in the source — application-side differential delete. Lighter than `replace` (no TRUNCATE / re-insert), heavier than `upsert` (extra DELETE pass).
 - Set `sync.mode: mirror`

@@ -56,7 +56,7 @@ destinations:
       - tests/unit/test_plan_coverage.py
       - tests/integration/local_sql/test_sqlserver_destination_smoke.py
     notes:
-      - Only truncate replace is supported; preflight refuses foreign-key references, security policies, system-versioned tables, or missing ALTER permission before deleting. Mirror remains unsupported.
+      - Truncate replace and plain-table swap are supported; truncate preflight refuses foreign-key references, security policies, system-versioned tables, or missing ALTER permission before deleting. Swap refuses tables whose constraints, indexes, defaults, identity, permissions, triggers, or generated columns would be lost. Mirror remains unsupported.
   clickhouse:
     evidence_tier: real local container
     tests:

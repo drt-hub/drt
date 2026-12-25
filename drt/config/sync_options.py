@@ -1495,11 +1495,6 @@ class SyncConfig(BaseModel):
     def _check_sqlserver_supported_shape(self) -> SyncConfig:
         if not isinstance(self.destination, SQLServerDestinationConfig):
             return self
-        if self.sync.mode == "replace" and self.sync.replace_strategy == "swap":
-            raise ValueError(
-                "SQL Server replace_strategy: swap is not supported yet; use "
-                "replace_strategy: truncate."
-            )
         if self.sync.mode == "replace" and (
             self.destination.manage_table or "on_schema_change" in self.destination.model_fields_set
         ):
