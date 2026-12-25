@@ -450,9 +450,9 @@ class OrphanCleanup(Protocol):
     ) -> list[str]:
         """List orphan shadow tables created by swap replace strategy.
 
-        Returns fully qualified table names (schema.table) for any tables
-        that appear to be shadow swap tables (ending with "__drt_swap") for
-        the given *base_table*.
+        Returns fully qualified table names for connector-specific shadow swap
+        tables for the given *base_table*. Implementations must match their
+        exact shadow naming grammar rather than a broad suffix or prefix.
 
         Args:
             config: Destination configuration used to connect to the database.
