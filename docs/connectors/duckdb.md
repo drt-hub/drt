@@ -113,7 +113,7 @@ rules before this type-fidelity check.
 | naive `datetime.time` | `TIME` | `datetime.time` | Exact |
 | `uuid.UUID` | `UUID` | `uuid.UUID` | Exact |
 | `bytes` | `BLOB` | `bytes` | Exact |
-| `str` | `VARCHAR` / `TEXT` / `CHAR` | `str` | Exact, including Unicode, NUL bytes, and long values; `VARCHAR` remains unavailable as an `upsert_key` because collation/key equality is not part of this contract |
+| `str` | `VARCHAR` / `TEXT` / `CHAR` | `str` | Exact, including Unicode, NUL bytes, and long values; usable as an `upsert_key` only when the target table has DuckDB's default binary collation |
 | `str` | `ENUM` | `str` | Exact only when the value is one of the labels declared by the target type; other strings are row errors |
 | `dict`, `list`, `bool`, `int`, `float`, `Decimal`, or an already-serialized `str` | `JSON` | JSON text (`str`) | Write-supported; Decimal values remain JSON numbers with exact decimal digits; unavailable for diff/plan because source Python shape and DuckDB JSON text are not the same exact representation |
 | `list` | DuckDB `LIST` / `ARRAY` containing only `VARCHAR`, `ENUM`, integer, `BOOLEAN`, or `DOUBLE` children | Python `list` | Write-supported when the declared element type accepts the values; unavailable for diff/plan |
@@ -182,9 +182,25 @@ any declared type, including unsupported types, and all-`NULL` source columns
 may still be compared because no value can be altered.
 
 `upsert_key` read-back accepts exact integer, DECIMAL, BOOLEAN, DATE, TIME,
-UUID, BLOB, naive TIMESTAMP, and TIMESTAMPTZ columns. JSON and VARCHAR keys,
-and keys whose equality depends on an unverified or unsupported coercion, fail
-closed before a keyed read.
+UUID, BLOB, naive TIMESTAMP, and TIMESTAMPTZ columns. VARCHAR keys are accepted
+only when the target table has no explicit collation and the read connection's
+default collation is DuckDB's binary default. A table with any explicit
+`COLLATE` clause is conservatively unavailable because DuckDB's catalog does not
+expose the per-column collation needed to prove key equality. JSON and keys
+whose equality depends on an unverified or unsupported coercion fail closed
+before a keyed read.
+
+For the exact diff contract, DECIMAL values are normalized to the target scale
+before comparison, so `Decimal("1.2")`, `Decimal("1.20")`, and the stored
+`DECIMAL(10,2)` value compare equal. Non-zero digits that would be rounded, an
+overflow in the declared precision, or a Python type that DuckDB would coerce
+make the result unavailable; drt never reports an unchanged row from such an
+ambiguous comparison. TIMESTAMPTZ values are normalized to UTC instants, so
+different aware timezones compare equal when they identify the same instant;
+NULL remains equal only to NULL. Under the binary VARCHAR contract, Python
+string equality is used, so case, accents, trailing spaces, NUL bytes, and
+Unicode normalization differences are distinct unless the strings are exactly
+equal. Non-binary collations remain unavailable.
 
 Writes use explicit transactions per engine batch. A failed batch is rolled
 back; `on_error: skip` isolates and skips failing rows, while `on_error: fail`

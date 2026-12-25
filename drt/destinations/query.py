@@ -122,6 +122,28 @@ def _duckdb_diff_key_type_error(column: str, column_type: str) -> str | None:
     )
 
 
+def _duckdb_varchar_key_has_binary_collation(conn: Any, schema: str, table: str) -> bool:
+    """Return whether a VARCHAR key is provably using DuckDB's binary collation.
+
+    DuckDB's column metadata exposes the logical VARCHAR type but not its
+    collation. The persisted CREATE TABLE SQL does expose explicit COLLATE
+    clauses. We fail closed for any such clause (even on a non-key column),
+    because a small parser here would be easier to get wrong than to justify as
+    an exact key contract. A non-empty connection default is also refused.
+    """
+    setting = conn.execute("SELECT current_setting('default_collation')").fetchone()
+    if setting and str(setting[0]):
+        return False
+    result = conn.execute(
+        """SELECT sql
+        FROM duckdb_tables()
+        WHERE database_name = current_database()
+          AND lower(schema_name) = lower(?) AND lower(table_name) = lower(?)""",
+        [schema, table],
+    ).fetchone()
+    return result is not None and "collate" not in str(result[0]).casefold()
+
+
 def validate_read_back_keys(config: DestinationConfig, key_cols: list[str]) -> list[str]:
     """Validate and resolve columns used to read destination keys.
 
@@ -138,6 +160,7 @@ def validate_read_back_keys(config: DestinationConfig, key_cols: list[str]) -> l
         _require_matching_merge_constraint,
         _table_parts,
     )
+    from drt.destinations.duckdb_types import duckdb_diff_kind
 
     conn = DuckDBDestination._connect_read_only(config)
     try:
@@ -184,6 +207,14 @@ def validate_read_back_keys(config: DestinationConfig, key_cols: list[str]) -> l
             type_error = _duckdb_diff_key_type_error(actual, column_type)
             if type_error:
                 raise ValueError(type_error)
+            if duckdb_diff_kind(
+                column_type
+            ) == "varchar" and not _duckdb_varchar_key_has_binary_collation(conn, schema, table):
+                raise ValueError(
+                    f"DuckDB destination read-back key column {actual!r} has unsupported "
+                    f"{column_type} type; VARCHAR key columns are not supported by diff or "
+                    "plan when an explicit or non-binary collation is present."
+                )
             if column_type.split("(", 1)[0].strip() == "JSON":
                 raise ValueError(
                     f"DuckDB destination read-back key column {actual!r} has JSON type; "

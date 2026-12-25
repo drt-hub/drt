@@ -1159,6 +1159,37 @@ def test_real_duckdb_timestamptz_compares_instants_across_session_timezones(
     assert diff.supported and diff.updated == []
 
 
+def test_real_duckdb_timestamptz_diff_normalizes_instants_and_preserves_null(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "timestamptz-null-diff.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE events (id INTEGER PRIMARY KEY, event_ts TIMESTAMPTZ); "
+        "INSERT INTO events VALUES (1, TIMESTAMPTZ '2026-01-01 00:00:00+00'), (2, NULL)",
+    )
+    config = _config(path, table="events", mode="merge", key=["id"])
+    equivalent_zone = dt.timezone(dt.timedelta(hours=2))
+
+    unchanged = compute_diff(
+        [
+            {"id": 1, "event_ts": dt.datetime(2026, 1, 1, 2, tzinfo=equivalent_zone)},
+            {"id": 2, "event_ts": None},
+        ],
+        config,
+        _options(),
+    )
+    assert unchanged.supported and unchanged.updated == []
+
+    changed = compute_diff(
+        [{"id": 1, "event_ts": dt.datetime(2026, 1, 1, 0, 0, 0, 1, tzinfo=dt.timezone.utc)}],
+        config,
+        _options(),
+    )
+    assert changed.supported
+    assert len(changed.updated) == 1
+
+
 def test_real_duckdb_timestamptz_diff_is_unavailable_without_pytz(
     tmp_path: Path,
 ) -> None:
@@ -1889,6 +1920,36 @@ def test_compute_diff_duckdb_decimal_key_compares_exact_decimal_value(
     assert result.updated == []
 
 
+def test_compute_diff_duckdb_decimal_scale_rounding_and_null_contract(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "decimal-diff-contract.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, amount DECIMAL(10, 2)); "
+        "INSERT INTO users VALUES (1, 12.34), (2, NULL)",
+    )
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    unchanged = compute_diff(
+        [{"id": 1, "amount": Decimal("12.340")}, {"id": 2, "amount": None}],
+        config,
+        _options(),
+    )
+    assert unchanged.supported and unchanged.updated == []
+
+    changed = compute_diff([{"id": 1, "amount": Decimal("12.35")}], config, _options())
+    assert changed.supported
+    assert changed.updated == [
+        ({"id": 1, "amount": Decimal("12.34")}, {"id": 1, "amount": Decimal("12.35")})
+    ]
+
+    rounded = compute_diff([{"id": 1, "amount": Decimal("12.345")}], config, _options())
+    assert not rounded.supported
+    assert rounded.updated == []
+    assert "round-trip" in (rounded.fallback_reason or "")
+
+
 @pytest.mark.parametrize(
     ("column_type", "stored_value", "source_value"),
     [
@@ -1920,13 +1981,35 @@ def test_compute_diff_duckdb_decimal_key_binds_plain_decimal_exponents(
     assert result.updated == []
 
 
-def test_compute_diff_duckdb_varchar_key_is_unavailable(
+def test_compute_diff_duckdb_default_binary_varchar_key_is_exact(
     tmp_path: Path,
+) -> None:
+    path = tmp_path / "binary-key-diff.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id VARCHAR UNIQUE, name VARCHAR); "
+        "INSERT INTO users VALUES ('Ada\\x00é ', 'Ada')",
+    )
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    assert validate_read_back_keys(config, ["id"]) == ["id"]
+    same = compute_diff([{"id": "Ada\x00é ", "name": "Ada"}], config, _options())
+    assert same.supported and same.updated == []
+
+    different = compute_diff([{"id": "ada\x00é ", "name": "Ada"}], config, _options())
+    assert different.supported
+    assert different.added == [{"id": "ada\x00é ", "name": "Ada"}]
+
+
+@pytest.mark.parametrize("collation", ["NOCASE", "NOACCENT"])
+def test_compute_diff_duckdb_collated_varchar_key_is_unavailable(
+    tmp_path: Path,
+    collation: str,
 ) -> None:
     path = tmp_path / "collated-key-diff.duckdb"
     _seed(
         path,
-        "CREATE TABLE users (id VARCHAR COLLATE NOCASE UNIQUE, name VARCHAR); "
+        f"CREATE TABLE users (id VARCHAR COLLATE {collation} UNIQUE, name VARCHAR); "
         "INSERT INTO users VALUES ('Ada', 'Ada')",
     )
     config = _config(path, table="users", mode="merge", key=["id"])
@@ -1937,6 +2020,7 @@ def test_compute_diff_duckdb_varchar_key_is_unavailable(
     assert result.added == []
     assert "key column 'id'" in (result.fallback_reason or "")
     assert "VARCHAR" in (result.fallback_reason or "")
+    assert "collation" in (result.fallback_reason or "")
 
     plan = build_plan(
         result,
