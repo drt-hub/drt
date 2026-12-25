@@ -226,7 +226,9 @@ def test_mysql_replace_swap_skip_records_failure_and_keeps_going() -> None:
             {"id": 2, "score": "not-a-float-oops"},
             {"id": 3, "score": 0.9},
         ]
-        with patch.object(MySQLDestination, "_connect", return_value=load_conn):
+        # As in production, the swap lock lives on its own session.
+        lock_conn = _mysql_connect(mysql)
+        with patch.object(MySQLDestination, "_connect", side_effect=[load_conn, lock_conn]):
             result = destination.load(
                 records,
                 _mysql_config(),

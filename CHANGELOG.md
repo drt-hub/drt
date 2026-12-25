@@ -87,6 +87,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Destinations
 
+- **MySQL `replace_strategy: swap` now refuses unsafe tables**: swap preflights and rechecks foreign keys and triggers (triggers are visible only to a user with the `TRIGGER` privilege), refuses a second swap on the same table while one is running, preserves the live `AUTO_INCREMENT` position on the shadow, and rolls back the rename if cleanup of the old table fails. Tables with incoming or outgoing foreign keys or triggers are now refused; use `replace_strategy: truncate` for outgoing-key/trigger cases, and use upsert/full or remove the dependency for referenced tables.
 - **Local DuckDB destination and read-back** ([#1395](https://github.com/drt-hub/drt/pull/1395), [#1413](https://github.com/drt-hub/drt/pull/1413), [#1488](https://github.com/drt-hub/drt/pull/1488), [ADR 0026](docs/adr/0026-duckdb-and-motherduck-destination.md)): `type: duckdb` supports transactional `insert` and keyed `merge`, read-only target reads for tests, plans and diff previews, and managed tables with `manage_table` / `on_schema_change`. Values that DuckDB would round, overflow or silently coerce are rejected in writes, plans and previews ([#1468](https://github.com/drt-hub/drt/pull/1468)). `replace`, `mirror`, `fill_empty`, `match_policy`, backfill and MotherDuck remain unsupported.
 - **ClickHouse managed destination tables** ([#1396](https://github.com/drt-hub/drt/pull/1396), [#1450](https://github.com/drt-hub/drt/pull/1450)): `manage_table: true` can create `ReplacingMergeTree` or `MergeTree` targets and preview safe DDL; `on_schema_change` supports `fail`, `ignore` and nullable `append_new_columns`, with new ignored columns omitted from the run. Managed `replace` and `mirror` remain rejected.
 - **SQL Server destination and managed tables** ([#1405](https://github.com/drt-hub/drt/pull/1405), [#1433](https://github.com/drt-hub/drt/pull/1433), [#1472](https://github.com/drt-hub/drt/pull/1472), [#1487](https://github.com/drt-hub/drt/pull/1487)): SQL Server supports append, keyed merge, managed `CREATE`/nullable `ALTER`, and `sync.mode: replace` with `replace_strategy: truncate` only. Swap, mirror, destination hooks and windowed backfill remain rejected; DDL is previewed by dry-run and plan without execution.
@@ -123,15 +124,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- **`state.idempotency` no longer deletes rows with `mode: replace` or `mode: mirror`**:
+- **PostgreSQL swap staging is protected against concurrent shadow replacement**: every later batch and the cutover verify that the shadow is still the one this run created before writing, dropping or promoting it (run only one swap per table at a time: a second run makes the first one fail, leaving the live table unchanged), and swap now refuses table identities that `CREATE TABLE ... LIKE` cannot safely reproduce (including partitions, inheritance, explicit publication membership, unlogged relations and non-default replica identity). Owner transfer is checked before staging and redundant `ALTER TABLE ... OWNER TO` statements are avoided. Refusals leave the live table unchanged; `replace_strategy: truncate` remains the fallback.
+- **PostgreSQL `replace_strategy: swap` is now safe for dependent metadata**: with a dependent view or foreign key, the rename was committed and the drop of the old table then failed. The run reported failure although the new data was live, the view kept reading the old table, and every later run failed. The rename and the drop now share one transaction, so the live table stays unchanged. The cutover also re-owns SERIAL sequences to the promoted columns, preserves the original table owner and table/column ACLs (including PUBLIC and grant options), and refuses tables with row-level security, triggers, rules, partitioning, inheritance, explicit publication membership, security labels or a non-default replica identity rather than silently dropping them. The table's own foreign keys are recreated on the new table (earlier versions dropped them silently), and identity columns continue from their previous position instead of restarting. If a sync is already stuck, recreate the view or remove/recreate the blocking foreign key as appropriate, then drop `<table>__drt_old` only after confirming which table should remain live.
+- **`drt run` shows executed DDL without raw markup** ([#1492](https://github.com/drt-hub/drt/pull/1492)): the line for managed tables printed `[dim]DDL executed:[/dim]` literally.
+- **`drt run` error panels keep bracketed text** ([#1483](https://github.com/drt-hub/drt/pull/1483)): install hints such as `pip install 'drt-core[ai]'` were shown without the `[ai]` part.
+- **Databricks metadata probes retry transient read failures** ([#1481](https://github.com/drt-hub/drt/pull/1481)): read-only schema and metadata checks now use the source's transient-error retry policy without retrying permanent or authentication failures.
+
+## [1.4.4] - 2026-12-24
+
+Patch release cut from v1.4.3 with two fixes for `state.idempotency: true` (off by default); nothing else on `main` since v1.4.3 is included. Projects that do not set it are not affected.
+
+### Fixed
+
+- **`state.idempotency` no longer deletes rows with `mode: replace` or `mode: mirror`** ([#1494](https://github.com/drt-hub/drt/pull/1494)):
   the ledger skipped rows that an earlier run had delivered, and these modes then deleted
   them from the target as "no longer in the source", while the run reported success. The
   ledger is now ignored for both modes. Affects 1.0.0 to 1.4.3 with PostgreSQL state and
   `replace_strategy: truncate` or any mirror strategy that deletes. Running the sync once
   after upgrading restores the rows.
-- **`drt run` shows executed DDL without raw markup** ([#1492](https://github.com/drt-hub/drt/pull/1492)): the line for managed tables printed `[dim]DDL executed:[/dim]` literally.
-- **`drt run` error panels keep bracketed text** ([#1483](https://github.com/drt-hub/drt/pull/1483)): install hints such as `pip install 'drt-core[ai]'` were shown without the `[ai]` part.
-- **Databricks metadata probes retry transient read failures** ([#1481](https://github.com/drt-hub/drt/pull/1481)): read-only schema and metadata checks now use the source's transient-error retry policy without retrying permanent or authentication failures.
+- **`state.idempotency` no longer blocks updates to rows it has seen** ([#1495](https://github.com/drt-hub/drt/pull/1495)): for PostgreSQL, MySQL
+  and any destination with `mode: merge`, the ledger used `upsert_key` as its default key,
+  so a row that changed after its first delivery was skipped for seven days. These
+  destinations overwrite by key and cannot duplicate a row, so the ledger no longer
+  applies to them unless `sync.idempotency_key` is set. Unchanged rows are written again,
+  as they are without the ledger. Affects 1.0.0 to 1.4.3 with PostgreSQL state. After
+  upgrading, run the sync once; reload incremental and `diff` syncs in full, because they
+  do not read the skipped changes again.
 
 ## [1.4.3] - 2026-12-23
 
