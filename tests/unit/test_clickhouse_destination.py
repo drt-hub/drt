@@ -609,8 +609,7 @@ class TestClickHouseIdentifierQuoting:
         # EXCHANGE references both fully-quoted qualified identifiers
         assert any(
             "EXCHANGE TABLES `analytics`.`scores` AND "
-            "`analytics`.`scores__drt_swap_a1b2c3d400000000`"
-            == s
+            "`analytics`.`scores__drt_swap_a1b2c3d400000000`" == s
             for s in commands
         )
         # No path leaks an unquoted qualified identifier
