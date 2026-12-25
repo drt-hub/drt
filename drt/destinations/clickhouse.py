@@ -68,7 +68,6 @@ from drt.destinations.sql_utils import (
     tag_query,
 )
 from drt.engine.guards import (
-    GuardTripped,
     delete_guards_enabled,
     judge_delete_guards,
     run_cleanup_preserving_guard,
@@ -1665,13 +1664,12 @@ class ClickHouseDestination:
         if not self._swap_shadow_created:
             # A per-run name: two runs sharing one shadow could publish a mix
             # of both runs' rows and report success.
-            self._swap_shadow = f"{table}__drt_swap_{uuid.uuid4().hex[:8]}"
+            self._swap_shadow = f"{table}__drt_swap_{uuid.uuid4().hex[:16]}"
         assert self._swap_shadow is not None
         shadow_q = self._quote_ident(self._swap_shadow)
         table_q = self._quote_ident(table)
 
         if not self._swap_shadow_created:
-            client.command(tag_query(f"DROP TABLE IF EXISTS {shadow_q}", sync_options))
             client.command(tag_query(f"CREATE TABLE {shadow_q} AS {table_q}", sync_options))
             self._swap_shadow_created = True
             self._swap_table = table
@@ -1733,23 +1731,15 @@ class ClickHouseDestination:
 
         client = self._connect(config)
         try:
-            if delete_guards_enabled(sync_options):
-                try:
-                    self._judge_swap(client, config, sync_options, table_q, shadow_q)
-                except GuardTripped:
-                    # A refused replace must not leave a stale shadow behind.
-                    try:
-                        client.command(tag_query(f"DROP TABLE IF EXISTS {shadow_q}", sync_options))
-                    except Exception:  # noqa: BLE001 — never mask the refusal
-                        pass
-                    raise
             try:
+                if delete_guards_enabled(sync_options):
+                    self._judge_swap(client, config, sync_options, table_q, shadow_q)
                 client.command(tag_query(f"EXCHANGE TABLES {table_q} AND {shadow_q}", sync_options))
                 # Shadow now contains the OLD data — drop it.
                 client.command(tag_query(f"DROP TABLE {shadow_q}", sync_options))
             except Exception:
-                # Whichever side of the exchange failed, the shadow is not
-                # needed: a failed run is reloaded from the source.
+                # Refused by a guard, or failed on either side of the exchange:
+                # the shadow is not needed, a failed run reloads from the source.
                 try:
                     client.command(tag_query(f"DROP TABLE IF EXISTS {shadow_q}", sync_options))
                 except Exception:  # noqa: BLE001 — keep the original error

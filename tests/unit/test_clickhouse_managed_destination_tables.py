@@ -1149,7 +1149,7 @@ def test_swap_guard_quotes_embedded_backticks_in_key() -> None:
         config,
         options,
         "`scores`",
-        "`scores__drt_swap_a1b2c3d4`",
+        "`scores__drt_swap_a1b2c3d400000000`",
     )
 
     assert "isNull(`back``tick`)" in client.query.call_args_list[1].args[0]
@@ -1585,7 +1585,7 @@ def test_swap_guard_drops_shadow_and_preserves_guard_error() -> None:
     destination = ClickHouseDestination()
     destination._swap_shadow_created = True
     destination._swap_table = "scores"
-    destination._swap_shadow = "scores__drt_swap_a1b2c3d4"
+    destination._swap_shadow = "scores__drt_swap_a1b2c3d400000000"
     client = MagicMock()
     client.query.side_effect = [_result([(10,)]), _result([(2,)])]
     options = SyncOptions(mode="replace", replace_strategy="swap", guards={"max_deletes": 0})

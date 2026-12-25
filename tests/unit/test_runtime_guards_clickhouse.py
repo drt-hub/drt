@@ -213,7 +213,7 @@ def _swap(client: Any, limits: dict[str, Any], config: Any, force: bool = False)
     destination = ClickHouseDestination()
     destination._swap_shadow_created = True
     destination._swap_table = "analytics_scores"
-    destination._swap_shadow = "analytics_scores__drt_swap_a1b2c3d4"
+    destination._swap_shadow = "analytics_scores__drt_swap_a1b2c3d400000000"
     options = _options(mode="replace", replace_strategy="swap", guards=limits)
     options._force_guards = force
     try:
@@ -229,7 +229,7 @@ def test_swap_trip_never_exchanges_and_drops_the_shadow() -> None:
 
     commands = [c.args[0] for c in client.command.call_args_list]
     assert not any(c.startswith("EXCHANGE") for c in commands)
-    assert commands[-1] == "DROP TABLE IF EXISTS `analytics_scores__drt_swap_a1b2c3d4`"
+    assert commands[-1] == "DROP TABLE IF EXISTS `analytics_scores__drt_swap_a1b2c3d400000000`"
     assert client.queries[0][0] == "SELECT count() FROM `analytics_scores`"
     assert "NOT IN (SELECT" in client.queries[1][0]
     assert "(isNull(`id`), ifNull(toString(`id`), ''))" in client.queries[1][0]
@@ -275,7 +275,7 @@ def test_client_close_failure_never_masks_a_guard_refusal(path: str) -> None:
     else:
         destination._swap_shadow_created = True
         destination._swap_table = "analytics_scores"
-        destination._swap_shadow = "analytics_scores__drt_swap_a1b2c3d4"
+        destination._swap_shadow = "analytics_scores__drt_swap_a1b2c3d400000000"
         options = _options(mode="replace", replace_strategy="swap", guards={"max_deletes": 1})
         client = _client([5, 3])
     client.close.side_effect = RuntimeError("close failed")
