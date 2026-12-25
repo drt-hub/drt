@@ -1489,3 +1489,20 @@ def test_sqlserver_replace_swap_bounds_leftover_tables(sqlserver: Any) -> None:
     assert len(_tables_like(sqlserver, pattern)) == 2
     for name in (table, *leftovers):
         _drop(sqlserver, name)
+
+
+def test_sqlserver_replace_swap_skip_survives_a_bad_first_row(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_replace_swap_bad_first_row"
+    _drop(sqlserver, table)
+    _execute(sqlserver, f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL)")
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99)")
+    config = _config(sqlserver, table)
+    options = SyncOptions(mode="replace", replace_strategy="swap", on_error="skip")
+    destination = SQLServerDestination()
+
+    result = destination.load([{"id": "not a number"}, {"id": 2}], config, options)
+    destination.finalize_sync(config, options)
+
+    assert (result.success, result.failed) == (1, 1)
+    assert _rows(sqlserver, f"SELECT [id] FROM {bracket_quote_ident(table)}") == [(2,)]
+    _drop(sqlserver, table)

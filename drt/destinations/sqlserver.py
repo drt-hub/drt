@@ -1560,6 +1560,9 @@ class SQLServerDestination(BaseSqlDestination):
                         f"SELECT TOP (0) * INTO {bracket_quote_ident(shadow)} "
                         f"FROM {bracket_quote_ident(target)}"
                     )
+                    # Each replayed row is a transaction: a failing first row
+                    # would otherwise roll the new shadow back with it.
+                    self._commit_or_raise_delivery_unknown(conn)
 
             self._write_replace_batch_skip(
                 conn,
