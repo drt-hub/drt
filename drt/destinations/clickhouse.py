@@ -95,6 +95,7 @@ class ClickHouseDestination:
         self._replace_truncated: bool = False
         self._swap_shadow_created: bool = False
         self._swap_table: str | None = None
+        self._swap_shadow: str | None = None
         # sync.mode: mirror (#340 Step 3) — accumulates upsert_key tuples seen
         # across batches so finalize_sync can DELETE missing rows.
         # ``None`` means mirror mode hasn't engaged yet (no batch with
@@ -1642,8 +1643,12 @@ class ClickHouseDestination:
         until :meth:`finalize_sync` runs ``EXCHANGE TABLES`` (atomic since 21.8).
         """
         result = SyncResult()
-        shadow = f"{table}__drt_swap"
-        shadow_q = self._quote_ident(shadow)
+        if not self._swap_shadow_created:
+            # A per-run name: two runs sharing one shadow could publish a mix
+            # of both runs' rows and report success.
+            self._swap_shadow = f"{table}__drt_swap_{uuid.uuid4().hex[:8]}"
+        assert self._swap_shadow is not None
+        shadow_q = self._quote_ident(self._swap_shadow)
         table_q = self._quote_ident(table)
 
         if not self._swap_shadow_created:
@@ -1702,7 +1707,8 @@ class ClickHouseDestination:
 
         assert isinstance(config, ClickHouseDestinationConfig)
         table = self._swap_table
-        shadow = f"{table}__drt_swap"
+        shadow = self._swap_shadow
+        assert shadow is not None
         table_q = self._quote_ident(table)
         shadow_q = self._quote_ident(shadow)
 

@@ -5,6 +5,7 @@ Uses a mock clickhouse-connect client — no real database required.
 
 from __future__ import annotations
 
+import uuid
 from typing import Any
 from unittest.mock import MagicMock, patch
 
@@ -16,6 +17,14 @@ from drt.destinations.clickhouse import ClickHouseDestination
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
+
+
+@pytest.fixture(autouse=True)
+def _fixed_shadow_suffix(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "drt.destinations.clickhouse.uuid.uuid4",
+        lambda: uuid.UUID("a1b2c3d4-0000-0000-0000-000000000000"),
+    )
 
 
 def _options(**kwargs: Any) -> SyncOptions:
@@ -401,7 +410,7 @@ class TestClickHouseReplaceSwap:
         assert any("CREATE TABLE" in s and "__drt_swap" in s and " AS " in s for s in commands)
         # Insert goes to shadow, not the original table, backtick-quoted (#512)
         assert client.insert.call_count == 1
-        assert client.insert.call_args[0][0] == "`analytics_scores__drt_swap`"
+        assert client.insert.call_args[0][0] == "`analytics_scores__drt_swap_a1b2c3d4`"
         assert client.insert.call_args[0][1] == [[1, 0.95], [2, 0.80]]
         assert client.insert.call_args[1]["column_names"] == ["id", "score"]
         assert set(client.insert.call_args[1]["settings"]) == {"insert_deduplication_token"}
@@ -599,12 +608,12 @@ class TestClickHouseIdentifierQuoting:
         commands = [c[0][0] for c in client.command.call_args_list]
         # CREATE clones the qualified live table into a qualified shadow
         assert any(
-            "CREATE TABLE `analytics`.`scores__drt_swap` AS `analytics`.`scores`" == s
+            "CREATE TABLE `analytics`.`scores__drt_swap_a1b2c3d4` AS `analytics`.`scores`" == s
             for s in commands
         )
         # EXCHANGE references both fully-quoted qualified identifiers
         assert any(
-            "EXCHANGE TABLES `analytics`.`scores` AND `analytics`.`scores__drt_swap`" == s
+            "EXCHANGE TABLES `analytics`.`scores` AND `analytics`.`scores__drt_swap_a1b2c3d4`" == s
             for s in commands
         )
         # No path leaks an unquoted qualified identifier
@@ -641,4 +650,23 @@ class TestClickHouseIdentifierQuoting:
             _options(mode="replace", replace_strategy="swap"),
         )
 
-        assert client.insert.call_args[0][0] == "`analytics`.`scores__drt_swap`"
+        assert client.insert.call_args[0][0] == "`analytics`.`scores__drt_swap_a1b2c3d4`"
+
+
+def test_swap_runs_do_not_share_a_shadow(monkeypatch: pytest.MonkeyPatch) -> None:
+    suffixes = iter(["11111111", "22222222"])
+    monkeypatch.setattr(
+        "drt.destinations.clickhouse.uuid.uuid4",
+        lambda: uuid.UUID(next(suffixes) + "-0000-0000-0000-000000000000"),
+    )
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+    config = ClickHouseDestinationConfig(
+        type="clickhouse", host="h", database="drt", table="scores"
+    )
+    shadows = []
+    for destination in (ClickHouseDestination(), ClickHouseDestination()):
+        with patch.object(ClickHouseDestination, "_connect", return_value=MagicMock()):
+            destination.load([{"id": 1}], config, options)
+        shadows.append(destination._swap_shadow)
+
+    assert shadows == ["scores__drt_swap_11111111", "scores__drt_swap_22222222"]

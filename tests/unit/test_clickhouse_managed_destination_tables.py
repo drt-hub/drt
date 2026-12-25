@@ -6,6 +6,7 @@ import os
 import subprocess
 import sys
 import textwrap
+import uuid
 from datetime import date, datetime
 from decimal import Decimal
 from types import SimpleNamespace
@@ -24,6 +25,14 @@ from drt.config.sync_options import (
 )
 from drt.destinations.clickhouse import ClickHouseDestination
 from drt.engine.diff import compute_diff
+
+
+@pytest.fixture(autouse=True)
+def _fixed_shadow_suffix(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(
+        "drt.destinations.clickhouse.uuid.uuid4",
+        lambda: uuid.UUID("a1b2c3d4-0000-0000-0000-000000000000"),
+    )
 
 
 def _config(**overrides: Any) -> ClickHouseDestinationConfig:
@@ -1140,7 +1149,7 @@ def test_swap_guard_quotes_embedded_backticks_in_key() -> None:
         config,
         options,
         "`scores`",
-        "`scores__drt_swap`",
+        "`scores__drt_swap_a1b2c3d4`",
     )
 
     assert "isNull(`back``tick`)" in client.query.call_args_list[1].args[0]
@@ -1576,6 +1585,7 @@ def test_swap_guard_drops_shadow_and_preserves_guard_error() -> None:
     destination = ClickHouseDestination()
     destination._swap_shadow_created = True
     destination._swap_table = "scores"
+    destination._swap_shadow = "scores__drt_swap_a1b2c3d4"
     client = MagicMock()
     client.query.side_effect = [_result([(10,)]), _result([(2,)])]
     options = SyncOptions(mode="replace", replace_strategy="swap", guards={"max_deletes": 0})
