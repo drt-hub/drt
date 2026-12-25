@@ -119,6 +119,7 @@ destinations:
       - tests/integration/local_sql/test_plan_apply_smoke.py
       - tests/integration/local_sql/test_runtime_guards_smoke.py
       - tests/integration/local_sql/test_skip_rollback_dataloss_smoke.py
+      - tests/integration/local_sql/test_mysql_replace_swap_safety_smoke.py
       - tests/integration/local_sql/test_tracked_mirror_no_ddl_smoke.py
       - tests/integration/local_sql/test_warehouse_state_backend_smoke.py
   snowflake:
