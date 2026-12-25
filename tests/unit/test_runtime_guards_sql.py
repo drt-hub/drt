@@ -201,9 +201,14 @@ def test_count_builders_cover_composite_scope_and_keys_for_both_dialects() -> No
 
     pg_cur = MagicMock()
     postgres._lock_swap_tables(pg_cur, "public.scores", "public.scores__shadow")
-    pg_lock = str(pg_cur.execute.call_args.args[0])
-    assert "LOCK TABLE" in pg_lock
-    assert "scores" in pg_lock and "scores__shadow" in pg_lock
+    pg_locks = [
+        str(call.args[0])
+        for call in pg_cur.execute.call_args_list
+        if "LOCK TABLE" in str(call.args[0])
+    ]
+    assert len(pg_locks) == 2
+    assert "scores__shadow" in pg_locks[0]
+    assert "scores" in pg_locks[1]
 
     broken_unlock = MagicMock()
     broken_unlock.cursor.return_value.execute.side_effect = RuntimeError("unlock failed")
