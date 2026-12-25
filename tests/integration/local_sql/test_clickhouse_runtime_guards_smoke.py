@@ -154,6 +154,7 @@ def test_replace_swap_refusal_keeps_live_table_and_force_exchanges(ch: Any) -> N
     destination = ClickHouseDestination()
     destination._swap_shadow_created = True
     destination._swap_table = table
+    destination._swap_shadow = f"{table}__drt_swap"
     options = SyncOptions(
         mode="replace",
         replace_strategy="swap",
@@ -167,6 +168,7 @@ def test_replace_swap_refusal_keeps_live_table_and_force_exchanges(ch: Any) -> N
     _seed(ch, shadow, range(10, 11))
     destination._swap_shadow_created = True
     destination._swap_table = table
+    destination._swap_shadow = f"{table}__drt_swap"
     options._force_guards = True
     destination.finalize_sync(config, options)
     assert _ids(ch, table) == [10]
@@ -222,6 +224,7 @@ def test_replace_swap_counts_a_null_key_even_when_the_shadow_holds_a_sentinel_lo
     destination = ClickHouseDestination()
     destination._swap_shadow_created = True
     destination._swap_table = table
+    destination._swap_shadow = f"{table}__drt_swap"
     options = SyncOptions(
         mode="replace",
         replace_strategy="swap",
@@ -248,6 +251,7 @@ def test_replace_swap_treats_a_null_key_present_in_both_tables_as_kept(ch: Any) 
     destination = ClickHouseDestination()
     destination._swap_shadow_created = True
     destination._swap_table = table
+    destination._swap_shadow = f"{table}__drt_swap"
     options = SyncOptions(
         mode="replace",
         replace_strategy="swap",
