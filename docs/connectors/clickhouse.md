@@ -142,7 +142,7 @@ drt creates a shadow table `{table}__drt_swap_<random>` (a new name for each run
 
 Caveats:
 - `EXCHANGE TABLES` requires ClickHouse **≥ 21.8**.
-- If a sync is killed before completion, an orphan shadow may remain, and later runs do not remove it. Find them with `SHOW TABLES LIKE '%__drt_swap%'` and drop the ones that no running sync is using. Auto-cleanup is tracked in [#433](https://github.com/drt-hub/drt/issues/433).
+- A run that fails drops its own shadow. If the process is killed, or ClickHouse cannot be reached to drop it, an orphan shadow remains and later runs do not remove it. Find them with `SHOW TABLES LIKE '%__drt_swap%'` and drop the ones that no running sync is using. Auto-cleanup is tracked in [#433](https://github.com/drt-hub/drt/issues/433).
 
 Same `replace_strategy: swap` is supported on Postgres (transactional `ALTER TABLE ... RENAME`) and MySQL (atomic `RENAME TABLE` in a single statement).
 

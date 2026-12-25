@@ -85,6 +85,9 @@ class _ClickHouseTableColumn:
     has_default: bool
 
 
+logger = logging.getLogger(__name__)
+
+
 class ClickHouseDestination:
     """Insert records into a ClickHouse table.
 
@@ -1362,9 +1365,25 @@ class ClickHouseDestination:
                 f"{type(exc).__name__}: {exc}"
             ) from None
 
+    def _drop_abandoned_shadow(self, config: DestinationConfig, shadow: str) -> None:
+        """Best effort: the run has already failed, so never raise from here."""
+        assert isinstance(config, ClickHouseDestinationConfig)
+        try:
+            client = self._connect(config)
+            try:
+                client.command(f"DROP TABLE IF EXISTS {self._quote_ident(shadow)}")
+            finally:
+                client.close()
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("Could not drop swap shadow table %s: %s", shadow, exc)
+
     def reset_write_state(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
         """Clear per-run managed-table state after real or preview runs."""
-        del config, sync_options
+        del sync_options
+        # A run that failed before the exchange still owns a shadow, and no
+        # later run would know its name.
+        if self._swap_shadow_created and self._swap_shadow is not None:
+            self._drop_abandoned_shadow(config, self._swap_shadow)
         self._replace_truncated = False
         self._swap_shadow_created = False
         self._swap_table = None
@@ -1724,9 +1743,18 @@ class ClickHouseDestination:
                     except Exception:  # noqa: BLE001 — never mask the refusal
                         pass
                     raise
-            client.command(tag_query(f"EXCHANGE TABLES {table_q} AND {shadow_q}", sync_options))
-            # Shadow now contains the OLD data — drop it.
-            client.command(tag_query(f"DROP TABLE {shadow_q}", sync_options))
+            try:
+                client.command(tag_query(f"EXCHANGE TABLES {table_q} AND {shadow_q}", sync_options))
+                # Shadow now contains the OLD data — drop it.
+                client.command(tag_query(f"DROP TABLE {shadow_q}", sync_options))
+            except Exception:
+                # Whichever side of the exchange failed, the shadow is not
+                # needed: a failed run is reloaded from the source.
+                try:
+                    client.command(tag_query(f"DROP TABLE IF EXISTS {shadow_q}", sync_options))
+                except Exception:  # noqa: BLE001 — keep the original error
+                    pass
+                raise
         finally:
             run_cleanup_preserving_guard(client.close)
             self._swap_shadow_created = False

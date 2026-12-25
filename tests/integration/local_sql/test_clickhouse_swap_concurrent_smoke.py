@@ -48,3 +48,10 @@ def test_interleaved_swaps_publish_one_complete_run() -> None:
         second.finalize_sync(config, options)
         assert client.query("SELECT id FROM swapped").result_rows == [(2,)]
         assert client.query("SHOW TABLES LIKE '%__drt_swap%'").result_rows == []
+
+        # A run that never reaches the exchange leaves nothing behind.
+        abandoned = ClickHouseDestination()
+        abandoned.load([{"id": 4}], config, options)
+        abandoned.reset_write_state(config, options)
+        assert client.query("SHOW TABLES LIKE '%__drt_swap%'").result_rows == []
+        assert client.query("SELECT id FROM swapped").result_rows == [(2,)]

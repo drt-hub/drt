@@ -670,3 +670,39 @@ def test_swap_runs_do_not_share_a_shadow(monkeypatch: pytest.MonkeyPatch) -> Non
         shadows.append(destination._swap_shadow)
 
     assert shadows == ["scores__drt_swap_11111111", "scores__drt_swap_22222222"]
+
+
+@pytest.mark.parametrize("drop_fails", [False, True])
+def test_swap_reset_drops_the_shadow_of_an_unfinished_run(drop_fails: bool) -> None:
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+    config = ClickHouseDestinationConfig(
+        type="clickhouse", host="h", database="drt", table="scores"
+    )
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    with patch.object(ClickHouseDestination, "_connect", return_value=client):
+        destination.load([{"id": 1}], config, options)
+        client.command.reset_mock()
+        if drop_fails:
+            client.command.side_effect = RuntimeError("unreachable")
+        destination.reset_write_state(config, options)
+        destination.reset_write_state(config, options)
+
+    client.command.assert_called_once_with("DROP TABLE IF EXISTS `scores__drt_swap_a1b2c3d4`")
+    assert destination._swap_shadow_created is False
+
+
+def test_swap_failed_exchange_drops_the_shadow() -> None:
+    options = SyncOptions(mode="replace", replace_strategy="swap")
+    config = ClickHouseDestinationConfig(
+        type="clickhouse", host="h", database="drt", table="scores"
+    )
+    destination = ClickHouseDestination()
+    client = MagicMock()
+    with patch.object(ClickHouseDestination, "_connect", return_value=client):
+        destination.load([{"id": 1}], config, options)
+        client.command.side_effect = [RuntimeError("exchange failed"), None]
+        with pytest.raises(RuntimeError, match="exchange failed"):
+            destination.finalize_sync(config, options)
+
+    assert client.command.call_args.args[0].startswith("DROP TABLE IF EXISTS")
