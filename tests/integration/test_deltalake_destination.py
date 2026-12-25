@@ -414,3 +414,16 @@ def test_write_refuses_an_unset_credential_variable(
     with pytest.raises(ValueError, match="DRT_TEST_KEY"):
         DeltaLakeDestination().load([{"id": 2, "name": "two", "score": 20}], config, _options())
     assert _rows(location) == [{"id": 1, "name": "one", "score": 10}]
+
+
+@pytest.mark.parametrize("records", [[{}], [{}, {"id": 2}]])
+def test_insert_refuses_empty_records_without_committing(
+    tmp_path: Path, records: list[dict[str, Any]]
+) -> None:
+    location = _table(tmp_path, values=[{"id": 1}])
+    before = _rows(location)
+
+    with pytest.raises(ValueError, match="no fields at all"):
+        DeltaLakeDestination().load(records, _config(location), _options())
+
+    assert _rows(location) == before

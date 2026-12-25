@@ -324,6 +324,12 @@ class DeltaLakeDestination:
         if not records:
             return SyncResult()
 
+        # Arrow would write an empty record as an all-null row, or as nothing,
+        # and count it as delivered.
+        empty = [index for index, record in enumerate(records) if not record]
+        if empty:
+            raise ValueError(f"records at index {empty} have no fields at all -- nothing to write")
+
         source = records_to_arrow_table(records)
         if config.mode == "merge":
             assert config.upsert_key is not None
