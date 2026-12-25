@@ -3877,3 +3877,14 @@ def test_managed_declared_number_keeps_decimal_values_exact(tmp_path: Path) -> N
         assert conn.execute("SELECT price FROM users").fetchone() == (Decimal("10.10"),)
     finally:
         conn.close()
+
+
+def test_duckdb_varchar_key_is_not_binary_under_a_default_collation() -> None:
+    conn = duckdb.connect()
+    try:
+        conn.execute("CREATE TABLE users (id VARCHAR)")
+        assert _duckdb_varchar_key_has_binary_collation(conn, "main", "users")
+        conn.execute("SET default_collation = 'nocase'")
+        assert not _duckdb_varchar_key_has_binary_collation(conn, "main", "users")
+    finally:
+        conn.close()
