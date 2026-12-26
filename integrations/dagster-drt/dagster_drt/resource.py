@@ -81,6 +81,16 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
         self._allow_hooks = allow_hooks
         self._allow_ai_execution = allow_ai_execution
 
+    def _with_updated_values(self, values: Any) -> Any:
+        # Dagster rebuilds the resource at execution time from its public config
+        # fields only, which would reset the approvals to False. This hook is
+        # Dagster-internal: if it changes, approved syncs are refused again (fail
+        # closed) and the approvals test fails.
+        out = super()._with_updated_values(values)
+        out._allow_hooks = self._allow_hooks
+        out._allow_ai_execution = self._allow_ai_execution
+        return out
+
     def _resolve_project_dir(self, context: AssetExecutionContext | OpExecutionContext) -> Path:
         """Resolve project_dir from resource config or asset metadata."""
         if self.project_dir:
