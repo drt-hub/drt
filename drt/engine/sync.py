@@ -3201,9 +3201,16 @@ def _run_sync_body(
     # Compliance audit trail (#1100) — same exclusions as the ledger above,
     # for the same reason: a batch's reported success under `is_staged` or
     # swap-mode replace isn't the same thing as "actually delivered", and
-    # this table's whole purpose is an accurate delivery record.
+    # this table's whole purpose is an accurate delivery record. DuckDB replace
+    # writes the target in finalize_sync() whatever its replace_strategy is.
+    _cutover_in_finalize = _swap_mode or (
+        sync.sync.mode == "replace" and sync.destination.type == "duckdb"
+    )
     _audit_enabled = (
-        audit_trail is not None and bool(audit_fields) and not is_staged and not _swap_mode
+        audit_trail is not None
+        and bool(audit_fields)
+        and not is_staged
+        and not _cutover_in_finalize
     )
 
     # Build lookup maps (one query per lookup, before the batch loop).

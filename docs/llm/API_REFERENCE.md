@@ -293,8 +293,8 @@ destination:                # required: see Destination Configs below
   # ... destination-specific fields
 
 sync:                       # optional: all fields have defaults
-  mode: full                # "full" (default) | "incremental" | "upsert" | "replace" | "mirror". replace/mirror: Postgres, MySQL, ClickHouse, Snowflake, Databricks, BigQuery; SQL Server supports replace with truncate only, not mirror
-  replace_strategy: truncate # "truncate" (default) | "swap"; only valid with mode: replace; SQL Server accepts truncate only
+  mode: full                # "full" (default) | "incremental" | "upsert" | "replace" | "mirror". replace/mirror: Postgres, MySQL, ClickHouse, Snowflake, Databricks, BigQuery; SQL Server and DuckDB support replace with truncate only, not mirror
+  replace_strategy: truncate # "truncate" (default) | "swap"; only valid with mode: replace; SQL Server and DuckDB accept truncate only
   match_policy: upsert      # optional (#757): "upsert" (default) | "update_only" (only touch rows that already exist — no-match rows are SKIPPED, counted in SyncResult.skipped with a skipped_no_match breakdown; `drt run` prints "N skipped (M no match)" and --output json adds rows_skipped / rows_skipped_no_match) | "create_only" (only insert rows that don't exist — existing rows untouched). Applies to the upsert write path (mode: full/upsert/incremental); rejected for replace/mirror; fails fast on destinations that don't implement it. Postgres + MySQL + HubSpot + Intercom + Klaviyo profiles + Pipedrive + Salesforce Bulk (Salesforce requires destination.operation: upsert; create_only needs a custom writable external ID); other SaaS destinations follow per-PR
   write_policy: overwrite  # optional (#1238): "overwrite" (default) | "fill_empty"; fill only NULL/blank destination values, new rows in full; rejected for replace
   write_policy_overrides:  # optional: exact destination column/property name -> policy
@@ -968,8 +968,12 @@ destination:
 Relative paths resolve against the project directory. Empty and `:memory:`
 databases are rejected because each load opens a fresh connection. `md:`,
 `motherduck:` and `scheme://` URIs are rejected; MotherDuck support lands only
-after the live verification planned in ADR 0026 PR 7. `replace`, `mirror`, `fill_empty`,
-`match_policy`, and backfill remain unsupported. Managed CREATE/ALTER is previewed by plan and
+after the live verification planned in ADR 0026 PR 7. `mirror`, `fill_empty`,
+non-default `match_policy`, and backfill remain unsupported. `sync.mode: replace`
+is supported with `replace_strategy: truncate`: DuckDB stages every batch in a
+temporary session table, then performs one target `DELETE` + `INSERT` transaction
+only after the source stream completes. The target object is never dropped or
+renamed. Managed CREATE/ALTER is previewed by plan and
 dry-run, and is applied only for `fail`, `ignore`, or `append_new_columns`.
 
 ### `type: rest_api`

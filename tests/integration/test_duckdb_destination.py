@@ -9,6 +9,7 @@ import os
 import struct
 import subprocess
 import sys
+import threading
 import uuid
 from collections.abc import Callable
 from decimal import Decimal
@@ -22,7 +23,9 @@ import pytest
 duckdb = pytest.importorskip("duckdb")
 
 from drt.cli.output import diff_to_dict  # noqa: E402
-from drt.config.models import DuckDBDestinationConfig, SyncOptions  # noqa: E402
+from drt.config.credentials import BigQueryProfile  # noqa: E402
+from drt.config.models import DuckDBDestinationConfig, SyncConfig, SyncOptions  # noqa: E402
+from drt.destinations.base import SyncResult  # noqa: E402
 from drt.destinations.duckdb import (  # noqa: E402
     DuckDBDestination,
     DuckDBDestinationError,
@@ -52,21 +55,44 @@ from drt.destinations.query import (  # noqa: E402
     validate_read_back_keys,
 )
 from drt.engine.diff import compute_diff  # noqa: E402
+from drt.engine.guards import GuardTripped  # noqa: E402
+from drt.engine.observer import StatePersistingObserver  # noqa: E402
 from drt.engine.plan import build_plan  # noqa: E402
+from drt.engine.sync import run_sync  # noqa: E402
+from drt.state.manager import LocalStateManager  # noqa: E402
 
 
-def _config(path: Path, *, table: str = "users", mode: str = "insert", key=None):
-    return DuckDBDestinationConfig(
-        type="duckdb",
-        database=str(path),
-        table=table,
-        mode=mode,
-        upsert_key=key,
-    )
+def _config(
+    path: Path,
+    *,
+    table: str = "users",
+    mode: str = "insert",
+    key=None,
+    manage_table: bool | None = None,
+    on_schema_change: str | None = None,
+):
+    fields: dict[str, Any] = {
+        "type": "duckdb",
+        "database": str(path),
+        "table": table,
+        "mode": mode,
+        "upsert_key": key,
+    }
+    if manage_table is not None:
+        fields["manage_table"] = manage_table
+    if on_schema_change is not None:
+        fields["on_schema_change"] = on_schema_change
+    return DuckDBDestinationConfig(**fields)
 
 
-def _options(on_error: str = "fail", *, batch_size: int = 100) -> SyncOptions:
-    return SyncOptions(mode="full", on_error=on_error, batch_size=batch_size)
+def _options(
+    on_error: str = "fail",
+    *,
+    batch_size: int = 100,
+    mode: str = "full",
+    guards: dict[str, int | float] | None = None,
+) -> SyncOptions:
+    return SyncOptions(mode=mode, on_error=on_error, batch_size=batch_size, guards=guards)
 
 
 def _seed(path: Path, ddl: str) -> None:
@@ -1307,6 +1333,38 @@ def test_duckdb_diff_output_counts_unselected_changed_fields(tmp_path: Path) -> 
     assert "private_note" not in str(updated)
 
 
+def test_replace_diff_and_plan_report_physical_rebuild_deletes(tmp_path: Path) -> None:
+    path = tmp_path / "replace-plan.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR); "
+        "INSERT INTO users VALUES (1, 'kept'), (2, 'stale')",
+    )
+    config = _config(path, mode="insert", key=["id"])
+    options = _options(mode="replace")
+
+    diff = compute_diff([{"id": 1, "name": "kept"}], config, options)
+    assert diff.supported
+    assert diff.delete_baseline == 2
+    assert diff.deleted == [{"id": 2, "name": "stale"}]
+    assert diff.delete_reason == "replace"
+
+    plan = build_plan(
+        diff,
+        sync_name="users",
+        sync_mode="replace",
+        match_policy="upsert",
+        destination="duckdb",
+        config_fingerprint="sha256:config",
+        environment_fingerprint="sha256:environment",
+        plan_key=b"test-key",
+        drt_version="test",
+        key_columns=["id"],
+    )
+    assert plan.available
+    assert plan.summary["delete"] == 1
+
+
 def test_merge_rejects_case_colliding_input_names_without_record_values(
     tmp_path: Path,
 ) -> None:
@@ -1545,6 +1603,456 @@ def test_failed_batch_rolls_back_without_removing_earlier_batches(tmp_path: Path
     assert second.failed == 2  # the first row was undone with the failed batch
     assert second.unattempted == []
     assert _rows(path, "SELECT * FROM users") == [(1, "committed")]
+
+
+def test_replace_stages_all_batches_and_cuts_over_once(tmp_path: Path) -> None:
+    path = tmp_path / "replace.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR DEFAULT 'default')")
+    conn = duckdb.connect(str(path))
+    conn.execute("INSERT INTO users VALUES (99, 'old')")
+    conn.close()
+    config = _config(path)
+    options = _options(mode="replace", batch_size=1)
+    destination = DuckDBDestination()
+    try:
+        assert destination.load([{"id": 1, "name": "one"}], config, options).success == 1
+        assert destination.load([{"id": 2}], config, options).success == 1
+        assert destination._connection is not None
+        assert destination._connection.execute("SELECT * FROM users").fetchall() == [(99, "old")]
+        finalized = destination.finalize_sync(config, options)
+        assert finalized is not None and finalized.failed == 0
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert _rows(path, "SELECT * FROM users ORDER BY id") == [(1, "one"), (2, "default")]
+
+
+def test_replace_failure_in_later_batch_keeps_previous_rows(tmp_path: Path) -> None:
+    path = tmp_path / "replace-later-failure.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, amount INTEGER)")
+    _seed(path, "INSERT INTO users VALUES (99, 99)")
+    config = _config(path)
+    options = _options(mode="replace", batch_size=1)
+    destination = DuckDBDestination()
+    try:
+        assert destination.load([{"id": 1, "amount": 10}], config, options).success == 1
+        failed = destination.load([{"id": 2, "amount": 1.5}], config, options)
+        assert failed.failed == 1
+        assert destination.finalize_sync(config, options) is None
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert _rows(path, "SELECT * FROM users") == [(99, 99)]
+
+
+def test_replace_baseexception_between_batches_keeps_previous_rows(tmp_path: Path) -> None:
+    class InjectedKill(BaseException):
+        pass
+
+    class KillAfterSecondBatch(DuckDBDestination):
+        calls = 0
+
+        def _write_batch(self, *args: Any, **kwargs: Any) -> None:
+            super()._write_batch(*args, **kwargs)
+            self.calls += 1
+            if self.calls == 2:
+                raise InjectedKill()
+
+    path = tmp_path / "replace-kill.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    _seed(path, "INSERT INTO users VALUES (99)")
+    config = _config(path)
+    options = _options(mode="replace", batch_size=1)
+    destination = KillAfterSecondBatch()
+    try:
+        destination.load([{"id": 1}], config, options)
+        with pytest.raises(InjectedKill):
+            destination.load([{"id": 2}], config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert _rows(path, "SELECT * FROM users") == [(99,)]
+
+
+@pytest.mark.parametrize(
+    ("stop_during_batch", "expected"),
+    [(1, [(99,)]), (2, [(99,)]), (3, [(1,), (2,), (3,)])],
+)
+def test_replace_shutdown_keeps_the_old_rows_or_installs_the_whole_snapshot(
+    tmp_path: Path, stop_during_batch: int, expected: list[tuple[int]]
+) -> None:
+    """A stop request during the last batch arrives when every row is already staged, so
+    the complete replacement goes in. Never a part of it."""
+    path = tmp_path / "replace-shutdown.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    _seed(path, "INSERT INTO users VALUES (99)")
+
+    class Source:
+        def extract(self, query: str, profile: Any, **kwargs: Any):
+            yield from ({"id": 1}, {"id": 2}, {"id": 3})
+
+        def test_connection(self, profile: Any) -> bool:
+            return True
+
+    sync = SyncConfig.model_validate(
+        {
+            "name": "replace_shutdown",
+            "model": "ref('users')",
+            "destination": {
+                "type": "duckdb",
+                "database": str(path),
+                "table": "users",
+            },
+            "sync": {"mode": "replace", "replace_strategy": "truncate", "batch_size": 1},
+        }
+    )
+    stop_event = threading.Event()
+
+    class StopDuringBatch(DuckDBDestination):
+        calls = 0
+
+        def load(self, records: list[dict[str, Any]], config: Any, options: SyncOptions):
+            result = super().load(records, config, options)
+            self.calls += 1
+            if self.calls == stop_during_batch:
+                stop_event.set()
+            return result
+
+    destination = StopDuringBatch()
+    result = run_sync(
+        sync,
+        Source(),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        stop_event=stop_event,
+    )
+
+    assert result.interrupted is True
+    assert _rows(path, "SELECT * FROM users ORDER BY id") == expected
+
+
+def test_replace_reads_the_whole_source_again_after_a_rejected_row(tmp_path: Path) -> None:
+    """replace has no watermark, even with a cursor_field, so a row that was rejected
+    under on_error: skip comes back in the next run."""
+    path = tmp_path / "replace-rejected.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, amount INTEGER)")
+    queries: list[str] = []
+
+    class Source:
+        def __init__(self, rows: list[dict[str, Any]]) -> None:
+            self.rows = rows
+
+        def extract(self, query: str, profile: Any, **kwargs: Any):
+            queries.append(query)
+            yield from self.rows
+
+        def test_connection(self, profile: Any) -> bool:
+            return True
+
+    sync = SyncConfig.model_validate(
+        {
+            "name": "replace_rejected",
+            "model": "SELECT id, amount FROM users",
+            "destination": {"type": "duckdb", "database": str(path), "table": "users"},
+            "sync": {"mode": "replace", "cursor_field": "id", "on_error": "skip"},
+        }
+    )
+    state = LocalStateManager(tmp_path)
+    for amount, expected in ((1.5, [(2, 20)]), (15, [(1, 15), (2, 20)])):
+        run_sync(
+            sync,
+            Source([{"id": 1, "amount": amount}, {"id": 2, "amount": 20}]),
+            DuckDBDestination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            state_manager=state,
+            observer=StatePersistingObserver(state, None),
+        )
+        assert _rows(path, "SELECT * FROM users ORDER BY id") == expected
+        saved = state.get_last_sync("replace_rejected")
+        assert saved is not None and saved.last_cursor_value is None
+    assert [query.split("*/")[-1].strip() for query in queries] == [sync.model, sync.model]
+
+
+def test_replace_empty_source_is_a_noop(tmp_path: Path) -> None:
+    path = tmp_path / "replace-empty.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    _seed(path, "INSERT INTO users VALUES (99)")
+    config = _config(path)
+    options = _options(mode="replace")
+    destination = DuckDBDestination()
+
+    assert destination.load([], config, options).total == 0
+    assert destination.finalize_sync(config, options) is None
+
+
+def test_replace_on_error_skip_replaces_with_only_successful_rows(tmp_path: Path) -> None:
+    path = tmp_path / "replace-skip.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, amount INTEGER)")
+    _seed(path, "INSERT INTO users VALUES (99, 99)")
+    config = _config(path)
+    options = _options("skip", mode="replace")
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(
+            [{"id": 1, "amount": 10}, {"id": 2, "amount": 1.5}], config, options
+        )
+        finalized = destination.finalize_sync(config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert result.success == 1 and result.failed == 1
+    assert finalized is not None and finalized.failed == 0
+    assert _rows(path, "SELECT * FROM users") == [(1, 10)]
+
+
+def test_replace_preserves_target_constraints_indexes_and_views(tmp_path: Path) -> None:
+    path = tmp_path / "replace-objects.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR DEFAULT 'default'); "
+        "CREATE INDEX users_name_idx ON users(name); "
+        "CREATE VIEW user_names AS SELECT id, name FROM users",
+    )
+    _seed(path, "INSERT INTO users VALUES (99, 'old')")
+    config = _config(path)
+    options = _options(mode="replace")
+    destination = DuckDBDestination()
+    try:
+        destination.load([{"id": 1, "name": "new"}], config, options)
+        destination.finalize_sync(config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert _rows(path, "SELECT * FROM users") == [(1, "new")]
+    assert _rows(path, "SELECT * FROM user_names") == [(1, "new")]
+    assert _rows(
+        path, "SELECT index_name FROM duckdb_indexes() WHERE index_name = 'users_name_idx'"
+    )
+    assert _rows(
+        path, "SELECT constraint_type FROM duckdb_constraints() WHERE table_name = 'users'"
+    )
+
+
+def test_replace_managed_table_creation(tmp_path: Path) -> None:
+    path = tmp_path / "replace-managed.duckdb"
+    _seed(path, "SELECT 1")
+    config = _config(path, manage_table=True)
+    options = _options(mode="replace")
+    destination = DuckDBDestination()
+    try:
+        destination.load([{"id": 1, "name": "new"}], config, options)
+        destination.finalize_sync(config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert _rows(path, "SELECT * FROM users") == [(1, "new")]
+
+
+def test_replace_staging_cleanup_does_not_touch_user_tables(tmp_path: Path) -> None:
+    path = tmp_path / "replace-staging-cleanup.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY); "
+        "CREATE TABLE __drt_replace_stage_user (note VARCHAR)",
+    )
+    config = _config(path)
+    options = _options(mode="replace")
+    destination = DuckDBDestination()
+    destination.load([{"id": 1}], config, options)
+    destination.reset_write_state(config, options)
+
+    assert _rows(
+        path,
+        "SELECT table_name FROM duckdb_tables() WHERE table_name LIKE '__drt_replace_stage_%'",
+    ) == [("__drt_replace_stage_user",)]
+
+
+def test_replace_concurrent_run_is_rejected_without_mixing_stages(tmp_path: Path) -> None:
+    path = tmp_path / "replace-concurrent.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    config = _config(path)
+    options = _options(mode="replace")
+    first = DuckDBDestination()
+    second = DuckDBDestination()
+    try:
+        first.load([{"id": 1}], config, options)
+        with pytest.raises(DuckDBFileLockedError, match="serialize writers"):
+            second.load([{"id": 2}], config, options)
+        first.finalize_sync(config, options)
+    finally:
+        first.reset_write_state(config, options)
+        second.reset_write_state(config, options)
+
+    assert _rows(path, "SELECT * FROM users") == [(1,)]
+
+
+def test_replace_guard_trip_after_loading_keeps_old_rows(tmp_path: Path) -> None:
+    path = tmp_path / "replace-guard.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    _seed(path, "INSERT INTO users VALUES (99), (100)")
+    config = _config(path)
+    options = _options(mode="replace", guards={"max_deletes": 1})
+    destination = DuckDBDestination()
+    try:
+        destination.load([{"id": 1}], config, options)
+        with pytest.raises(GuardTripped, match="max_deletes"):
+            destination.finalize_sync(config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert _rows(path, "SELECT * FROM users ORDER BY id") == [(99,), (100,)]
+
+
+def _replace(path: Path, rows: list[dict[str, Any]], on_error: str = "fail") -> SyncResult | None:
+    config = _config(path)
+    options = _options(on_error, mode="replace")
+    destination = DuckDBDestination()
+    try:
+        destination.load(rows, config, options)
+        return destination.finalize_sync(config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+
+@pytest.mark.parametrize("key", ["PRIMARY KEY", "UNIQUE"])
+def test_replace_keeps_working_when_every_key_comes_back(tmp_path: Path, key: str) -> None:
+    """The normal case: DuckDB must delete and insert the same keys in one transaction."""
+    path = tmp_path / "replace-same-keys.duckdb"
+    _seed(
+        path,
+        f"CREATE TABLE users (id INTEGER {key}, name VARCHAR); "
+        "INSERT INTO users SELECT i, 'old' FROM range(500) r(i)",
+    )
+    _replace(path, [{"id": index, "name": "new"} for index in range(500)])
+    assert _rows(path, "SELECT COUNT(*), COUNT(DISTINCT id), MIN(name) FROM users") == [
+        (500, 500, "new")
+    ]
+
+
+def test_replace_refuses_a_unique_index_before_reading_the_source(tmp_path: Path) -> None:
+    path = tmp_path / "replace-unique-index.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER, name VARCHAR); "
+        "CREATE UNIQUE INDEX users_id ON users(id); INSERT INTO users VALUES (1, 'old')",
+    )
+    with pytest.raises(ValueError, match="unique index 'users_id'"):
+        _replace(path, [{"id": 1, "name": "new"}])
+    assert _rows(path, "SELECT * FROM users") == [(1, "old")]
+
+
+@pytest.mark.parametrize(("key", "refused"), [(" PRIMARY KEY", True), ("", False)])
+def test_replace_on_an_old_duckdb_needs_a_table_without_keys(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, key: str, refused: bool
+) -> None:
+    path = tmp_path / "replace-old-driver.duckdb"
+    _seed(path, f"CREATE TABLE users (id INTEGER{key}); INSERT INTO users VALUES (9)")
+    monkeypatch.setattr(duckdb, "__version__", "1.2.2")
+    if refused:
+        with pytest.raises(ValueError, match="duckdb 1.3 or later"):
+            _replace(path, [{"id": 1}])
+    else:
+        _replace(path, [{"id": 1}])
+    assert _rows(path, "SELECT id FROM users") == [(9 if refused else 1,)]
+
+
+@pytest.mark.parametrize("on_error", ["fail", "skip"])
+def test_replace_with_duplicate_keys_keeps_the_old_rows(tmp_path: Path, on_error: str) -> None:
+    path = tmp_path / "replace-duplicates.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY); INSERT INTO users VALUES (9)")
+    with pytest.raises(DuckDBDestinationError, match="old rows are unchanged"):
+        _replace(path, [{"id": 1}, {"id": 1}], on_error)
+    assert _rows(path, "SELECT * FROM users") == [(9,)]
+
+
+def test_replace_never_empties_the_table_when_every_row_was_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "replace-all-rejected.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER, amount INTEGER); INSERT INTO users VALUES (9, 9)")
+    assert _replace(path, [{"id": 1, "amount": 1.5}], "skip") is None
+    assert _rows(path, "SELECT * FROM users") == [(9, 9)]
+
+
+@pytest.mark.parametrize("on_error", ["fail", "skip"])
+def test_managed_replace_keeps_rows_whose_column_appears_in_a_later_batch(
+    tmp_path: Path, on_error: str
+) -> None:
+    path = tmp_path / "replace-new-column.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY); INSERT INTO users VALUES (9)")
+
+    class Source:
+        def extract(self, query: str, profile: Any, **kwargs: Any):
+            yield from ({"id": 1}, {"id": 2, "score": 5}, {"id": 3, "score": 6, "note": "x"})
+
+        def test_connection(self, profile: Any) -> bool:
+            return True
+
+    sync = SyncConfig.model_validate(
+        {
+            "name": "replace_new_column",
+            "model": "ref('users')",
+            "destination": {
+                "type": "duckdb",
+                "database": str(path),
+                "table": "users",
+                "manage_table": True,
+                "on_schema_change": "append_new_columns",
+            },
+            "sync": {"mode": "replace", "batch_size": 1, "on_error": on_error},
+        }
+    )
+    result = run_sync(
+        sync,
+        Source(),
+        DuckDBDestination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+    )
+    assert (result.success, result.failed) == (3, 0)
+    assert _rows(path, "SELECT id, score, note FROM users ORDER BY id") == [
+        (1, None, None),
+        (2, 5, None),
+        (3, 6, "x"),
+    ]
+
+
+def test_replace_needs_an_existing_table_and_non_empty_rows(tmp_path: Path) -> None:
+    path = tmp_path / "replace-missing.duckdb"
+    _seed(path, "SELECT 1")
+    with pytest.raises(ValueError, match="does not exist"):
+        _replace(path, [{"id": 1}])
+
+    _seed(path, "CREATE TABLE users (id INTEGER); INSERT INTO users VALUES (9)")
+    with pytest.raises(ValueError, match="no fields to write"):
+        _replace(path, [{}])
+    assert _rows(path, "SELECT * FROM users") == [(9,)]
+
+
+def test_an_unclear_commit_is_reported_as_delivery_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "replace-commit.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER); INSERT INTO users VALUES (9)")
+    config = _config(path)
+    options = _options(mode="replace")
+    destination = DuckDBDestination()
+    original = destination._execute
+
+    def fail_commit(cur: Any, sql: str, *args: Any) -> Any:
+        if sql == "COMMIT":
+            raise OSError("disk full")
+        return original(cur, sql, *args)
+
+    try:
+        destination.load([{"id": 1}], config, options)
+        monkeypatch.setattr(destination, "_execute", fail_commit)
+        with pytest.raises(DuckDBDestinationError):
+            destination.finalize_sync(config, options)
+    finally:
+        monkeypatch.undo()
+        destination.reset_write_state(config, options)
+    assert _rows(path, "SELECT * FROM users") == [(9,)]
 
 
 def test_fail_fast_marks_later_rows_unattempted(tmp_path: Path) -> None:

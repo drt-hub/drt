@@ -88,6 +88,35 @@ def test_fill_empty_is_rejected_for_duckdb() -> None:
         )
 
 
+def _duckdb_sync(**sync_fields: object) -> dict[str, object]:
+    return {
+        "name": "write_users",
+        "model": "SELECT 1",
+        "destination": {
+            "type": "duckdb",
+            "database": "warehouse.duckdb",
+            "table": "users",
+        },
+        "sync": sync_fields,
+    }
+
+
+def test_duckdb_replace_accepts_only_staged_truncate() -> None:
+    config = SyncConfig.model_validate(_duckdb_sync(mode="replace", replace_strategy="truncate"))
+    assert config.sync.mode == "replace"
+    assert config.sync.replace_strategy == "truncate"
+
+    with pytest.raises(ValueError, match="supports replace_strategy: truncate only"):
+        SyncConfig.model_validate(_duckdb_sync(mode="replace", replace_strategy="swap"))
+
+
+def test_source_hooks_stay_available_with_a_duckdb_destination() -> None:
+    config = SyncConfig.model_validate(
+        _duckdb_sync(mode="replace", hooks={"pre_extract": [{"sql": "SELECT 1"}]})
+    )
+    assert config.sync.hooks is not None
+
+
 @pytest.mark.parametrize("policy", ["fail", "ignore", "append_new_columns"])
 def test_managed_table_policy_is_accepted(policy: str) -> None:
     config = DuckDBDestinationConfig(

@@ -32,7 +32,8 @@ def test_audit_asymmetries_are_reflected_in_runtime_matrix() -> None:
     module = _generator()
     rows = {row.name: row for row in module.build_capabilities()}
 
-    assert rows["duckdb"].replace == rows["duckdb"].mirror == "—"
+    assert rows["duckdb"].replace == "truncate (staged)"
+    assert rows["duckdb"].mirror == "—"
     assert rows["sqlserver"].replace == "truncate"
     assert rows["sqlserver"].mirror == "—"
     for name in ("snowflake", "databricks", "bigquery"):

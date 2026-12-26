@@ -1516,6 +1516,19 @@ class SyncConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _check_duckdb_replace_strategy(self) -> SyncConfig:
+        if (
+            isinstance(self.destination, DuckDBDestinationConfig)
+            and self.sync.mode == "replace"
+            and self.sync.replace_strategy != "truncate"
+        ):
+            raise ValueError(
+                "DuckDB sync.mode: replace supports replace_strategy: truncate only. It already "
+                "keeps the old rows until the whole run has succeeded."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _check_salesforce_bulk_match_policy(self) -> SyncConfig:
         """Validate Salesforce's match-policy/write-operation pairing eagerly."""
         if not isinstance(self.destination, SalesforceBulkDestinationConfig):
