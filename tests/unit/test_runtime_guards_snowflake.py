@@ -160,6 +160,7 @@ def test_replace_swap_trip_drops_shadow_resets_state_and_force_swaps() -> None:
     destination = SnowflakeDestination()
     destination._swap_shadow_created = True
     destination._swap_table = "DB.PUBLIC.SCORES"
+    destination._swap_shadow = "DB.PUBLIC.SCORES__drt_swap_0123456789abcdef"
     options = SyncOptions(mode="replace", replace_strategy="swap", guards={"max_deletes": 1})
     conn = _conn(5, 3)
 
@@ -171,12 +172,13 @@ def test_replace_swap_trip_drops_shadow_resets_state_and_force_swaps() -> None:
 
     statements = _statements(conn)
     assert statements[0] == "SELECT COUNT(*) FROM DB.PUBLIC.SCORES"
-    assert statements[-1] == "DROP TABLE IF EXISTS DB.PUBLIC.SCORES__drt_swap"
+    assert statements[-1] == "DROP TABLE IF EXISTS DB.PUBLIC.SCORES__drt_swap_0123456789abcdef"
     assert not any("SWAP WITH" in s for s in statements)
     assert destination._swap_shadow_created is False
 
     destination._swap_shadow_created = True
     destination._swap_table = "DB.PUBLIC.SCORES"
+    destination._swap_shadow = "DB.PUBLIC.SCORES__drt_swap_0123456789abcdef"
     options._force_guards = True
     conn = _conn(5, 3)
     with patch.object(SnowflakeDestination, "_connect", return_value=conn):
