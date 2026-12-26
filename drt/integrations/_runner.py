@@ -63,6 +63,8 @@ def run_drt_sync(
         allow_ai_execution: Explicit owner opt-in for realtime AI execution.
             This is an integration argument, never read from sync YAML; defaults
             to False. ``claude_code`` remains refused outside ``drt run``.
+            Set both approvals in your own code; do not forward run parameters
+            or templated values into them.
 
     Returns:
         Dict with sync_name, status, rows_synced, rows_failed,
@@ -184,6 +186,12 @@ def _run_in_project_result(
     sync_config: Any | None = None,
 ) -> SyncResult:
     from drt.config.credentials import secrets_project_dir
+
+    # The gates downstream test truthiness, so a templated or configured
+    # "false" would open them. Only a real bool counts as the owner's answer.
+    for name, value in (("allow_hooks", allow_hooks), ("allow_ai_execution", allow_ai_execution)):
+        if type(value) is not bool:
+            raise TypeError(f"{name} must be True or False, got {type(value).__name__}.")
 
     pdir = Path(project_dir).resolve()
     with secrets_project_dir(pdir):

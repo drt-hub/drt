@@ -98,3 +98,12 @@ def test_concurrency_and_downgrade_limits_are_operator_visible() -> None:
     assert "Run only one process for a given backfill sync at a time" in guide
     assert "Do not downgrade" in guide
     assert "Hand-editing" in guide or "hand-editing" in guide
+
+
+@pytest.mark.parametrize("flag", ["allow_hooks", "allow_ai_execution"])
+@pytest.mark.parametrize("value", ["false", "True", 1, None])
+def test_orchestrator_approvals_must_be_real_bools(flag: str, value: object) -> None:
+    from drt.integrations._runner import run_drt_sync
+
+    with pytest.raises(TypeError, match=flag):
+        run_drt_sync("any", **{flag: value})
