@@ -205,6 +205,20 @@ class BigQuerySource:
         except Exception:
             return "unknown"
 
+    @classmethod
+    def _reconcile_hook_job(
+        cls, client: Any, job: Any | None, job_id: str
+    ) -> Literal["success", "failed", "unknown"]:
+        """Recover a submitted job when query startup did not return it."""
+        if job is None:
+            try:
+                job = client.get_job(job_id)
+            except Exception:
+                return "unknown"
+        if job is None:
+            return "unknown"
+        return cls._cancel_hook_job(job)
+
     def execute_hook(
         self,
         statements: Sequence[HookExecutionStatement],
@@ -237,10 +251,12 @@ class BigQuerySource:
             for index, statement in enumerate(statements, start=1):
                 started = time.perf_counter()
                 job: Any | None = None
+                job_id = str(uuid.uuid4())
                 try:
                     job = client.query(
                         hook_sql(statement.sql, phase, query_tags),
                         job_config=self._job_config(native_tags, statement.timeout_seconds),
+                        job_id=job_id,
                         job_retry=None,
                     )
                     # job_retry=None is intentional: arbitrary hook DDL/DML is
@@ -248,9 +264,7 @@ class BigQuerySource:
                     # transient.
                     job.result(timeout=statement.timeout_seconds, job_retry=None)
                 except (TimeoutError, FutureTimeoutError):
-                    cancellation_outcome = (
-                        self._cancel_hook_job(job) if job is not None else "unknown"
-                    )
+                    cancellation_outcome = self._reconcile_hook_job(client, job, job_id)
                     if cancellation_outcome == "success":
                         outcomes.append(
                             HookStatementOutcome(
@@ -280,12 +294,25 @@ class BigQuerySource:
                         self._cancel_hook_job(job)
                     raise
                 except Exception:
+                    reconciliation = self._reconcile_hook_job(client, job, job_id)
+                    if reconciliation == "success":
+                        outcomes.append(
+                            HookStatementOutcome(
+                                phase,
+                                index,
+                                "success",
+                                round(time.perf_counter() - started, 3),
+                            )
+                        )
+                        continue
                     outcome = HookStatementOutcome(
                         phase,
                         index,
                         "failed",
                         round(time.perf_counter() - started, 3),
-                        "hook_job_failed",
+                        "hook_job_failed"
+                        if reconciliation == "failed"
+                        else "hook_job_outcome_unknown",
                     )
                     outcomes.append(outcome)
                     raise SqlHookExecutionError(outcome) from None

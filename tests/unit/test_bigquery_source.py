@@ -99,18 +99,27 @@ class _FakeHookClient:
         job: _FakeHookJob,
         *,
         query_error: BaseException | None = None,
+        get_job_error: BaseException | None = None,
         close_error: Exception | None = None,
     ) -> None:
         self.job = job
         self.query_error = query_error
+        self.get_job_error = get_job_error
         self.close_error = close_error
         self.query_calls: list[tuple[str, dict[str, Any]]] = []
+        self.get_job_calls: list[str] = []
         self.closed = False
 
     def query(self, sql: str, **kwargs: Any) -> _FakeHookJob:
         self.query_calls.append((sql, kwargs))
         if self.query_error is not None:
             raise self.query_error
+        return self.job
+
+    def get_job(self, job_id: str) -> _FakeHookJob:
+        self.get_job_calls.append(job_id)
+        if self.get_job_error is not None:
+            raise self.get_job_error
         return self.job
 
     def close(self) -> None:
@@ -357,7 +366,9 @@ class TestSourceHooks:
     def test_hook_job_failure_is_failed_and_not_retried(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        job = _FakeHookJob(result_error=RuntimeError("job failed"))
+        job = _FakeHookJob(
+            result_error=RuntimeError("job failed"), error_result={"reason": "invalidQuery"}
+        )
         source, client = self._source_with_job(monkeypatch, job)
 
         with pytest.raises(SqlHookExecutionError) as raised:
@@ -372,6 +383,74 @@ class TestSourceHooks:
         assert raised.value.outcome.error_code == "hook_job_failed"
         assert len(client.query_calls) == 1
         assert len(job.result_calls) == 1
+        assert len(job.cancel_calls) == 1
+        assert len(job.done_calls) == 1
+
+    def test_non_timeout_job_failure_reconciles_terminal_success(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        job = _FakeHookJob(result_error=RuntimeError("transport error"))
+        source, client = self._source_with_job(monkeypatch, job)
+
+        outcomes = source.execute_hook(
+            [HookExecutionStatement("CALL refresh_stage()", 0.25)],
+            _config(),
+            {"phase": "pre_extract"},
+            None,
+        )
+
+        assert outcomes[0].status == "success"
+        assert len(client.query_calls) == 1
+        assert len(job.cancel_calls) == 1
+        assert len(job.done_calls) == 1
+
+    def test_query_failure_recovers_and_reconciles_job_by_explicit_id(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        job = _FakeHookJob()
+        client = _FakeHookClient(job, query_error=RuntimeError("transport error"))
+        _install_client(monkeypatch, client)
+        source = BigQuerySource()
+        monkeypatch.setattr(source, "_build_client", lambda _config: client)
+
+        outcomes = source.execute_hook(
+            [HookExecutionStatement("CALL refresh_stage()", 0.25)],
+            _config(),
+            {"phase": "pre_extract"},
+            None,
+        )
+
+        assert outcomes[0].status == "success"
+        _, kwargs = client.query_calls[0]
+        assert kwargs["job_id"]
+        assert client.get_job_calls == [kwargs["job_id"]]
+        assert len(job.cancel_calls) == 1
+        assert len(job.done_calls) == 1
+
+    def test_query_failure_with_unavailable_job_is_unknown(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        job = _FakeHookJob()
+        client = _FakeHookClient(
+            job,
+            query_error=RuntimeError("transport error"),
+            get_job_error=RuntimeError("job lookup unavailable"),
+        )
+        _install_client(monkeypatch, client)
+        source = BigQuerySource()
+        monkeypatch.setattr(source, "_build_client", lambda _config: client)
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            source.execute_hook(
+                [HookExecutionStatement("CALL refresh_stage()", 0.25)],
+                _config(),
+                {"phase": "pre_extract"},
+                None,
+            )
+
+        assert raised.value.outcome.status == "failed"
+        assert raised.value.outcome.error_code == "hook_job_outcome_unknown"
+        assert len(client.get_job_calls) == 1
 
     def test_client_setup_failure_is_wrapped_as_hook_failure(
         self, monkeypatch: pytest.MonkeyPatch
