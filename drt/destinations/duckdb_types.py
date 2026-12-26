@@ -45,7 +45,11 @@ _DUCKDB_TYPE_SUPPORT: dict[str, _DuckDBTypeSupport] = {
     "timestamp": _DuckDBTypeSupport(True, "timestamp", False, True),
     "timestamp with time zone": _DuckDBTypeSupport(True, "timestamptz", False, True),
     "boolean": _DuckDBTypeSupport(True, "boolean", True, True),
-    "varchar": _DuckDBTypeSupport(True, "varchar", True),
+    # DuckDB's default VARCHAR collation is binary, so Python str equality is
+    # exact for a key only after the destination validates that no explicit
+    # collation is attached to the target table. That live-catalog check lives
+    # in query.py.
+    "varchar": _DuckDBTypeSupport(True, "varchar", True, True),
     "blob": _DuckDBTypeSupport(True, "blob", False, True),
     "uuid": _DuckDBTypeSupport(True, "uuid", False, True),
     "float": _DuckDBTypeSupport(True, "real", False),
