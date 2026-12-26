@@ -1011,9 +1011,7 @@ class DuckDBDestination:
         return f"{expression} IS NULL"
 
     def _fill_empty_condition_for_relation(self, column: str, relation: str) -> str:
-        return self._fill_empty_condition(
-            column, f"{relation}.{double_quote_ident_part(column)}"
-        )
+        return self._fill_empty_condition(column, f"{relation}.{double_quote_ident_part(column)}")
 
     def _match_policy_sql(
         self,
