@@ -1164,3 +1164,8 @@ class TestSnowflakeKeyPairConnect:
         kwargs = fake.connector.connect.call_args.kwargs
         assert kwargs["password"] == "pw"
         assert "private_key" not in kwargs
+
+
+@pytest.mark.parametrize("name", ["T__DRT_SWAP", "T__DRT_SWAP_00000000000000AB", "t__drt_swap"])
+def test_swap_shadow_names_match_in_any_case(name: str) -> None:
+    assert SnowflakeDestination._matches_swap_shadow(name)

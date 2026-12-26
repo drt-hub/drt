@@ -827,7 +827,9 @@ class DatabricksDestination(BaseSqlDestination):
         if not name or "." in name:
             return False
         if base_table is None:
-            return bool(re.fullmatch(r".+__drt_swap(?:_[0-9a-fA-F]{16})?", name))
+            # Snowflake reports unquoted names in upper case.
+            pattern = r".+__drt_swap(?:_[0-9a-f]{16})?"
+            return bool(re.fullmatch(pattern, name, re.IGNORECASE))
         base = base_table.rsplit(".", 1)[-1]
         legacy = cls._legacy_shadow_name(base)
         run_base = base[: _MAX_IDENTIFIER_LENGTH - len(_SWAP_RUN_SUFFIX) - _SWAP_TOKEN_LENGTH]

@@ -2304,3 +2304,8 @@ def test_swap_shadow_listing_uses_the_databricks_wildcard(
 
     sql = conn._cur.execute.call_args.args[0]
     assert sql.endswith("LIKE 'scores__drt_swap*'")
+
+
+@pytest.mark.parametrize("name", ["T__DRT_SWAP", "T__DRT_SWAP_00000000000000AB", "t__drt_swap"])
+def test_swap_shadow_names_match_in_any_case(name: str) -> None:
+    assert DatabricksDestination._matches_swap_shadow(name)
