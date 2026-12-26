@@ -88,7 +88,7 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
         # fields only, which would reset the approvals to False. This hook is
         # Dagster-internal: if it changes, approved syncs are refused again (fail
         # closed) and the approvals test fails.
-        out = super()._with_updated_values(values)
+        out: Any = super()._with_updated_values(values)
         # The approvals cover the project the code named. Run config can replace
         # public fields, so it must not move them to another project.
         if self._allow_hooks or self._allow_ai_execution:
