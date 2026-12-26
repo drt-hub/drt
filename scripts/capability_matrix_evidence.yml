@@ -190,6 +190,7 @@ excluded_tests:
   tests/unit/test_airtable_destination.py: Non-warehouse destination is excluded from this matrix.
   tests/unit/test_amplitude_destination.py: Non-warehouse destination is excluded from this matrix.
   tests/unit/test_azure_blob_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/unit/test_create_retry_safety_destinations.py: SaaS create retry safety is excluded from this matrix.
   tests/unit/test_elasticsearch_destination.py: Document API destination is excluded from this matrix.
   tests/unit/test_file_destination.py: Non-warehouse destination is excluded from this matrix.
   tests/unit/test_gcs_destination.py: Non-warehouse destination is excluded from this matrix.
