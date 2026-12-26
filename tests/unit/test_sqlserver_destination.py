@@ -13,7 +13,7 @@ import pytest
 from pydantic import ValidationError
 
 from drt.config.models import SQLServerDestinationConfig, SyncConfig, SyncOptions
-from drt.destinations.base import ModeCapable, QueryableDestination
+from drt.destinations.base import ModeCapable, QueryableDestination, SyncResult
 from drt.destinations.retry import DeliveryUnknownError
 from drt.destinations.sql_utils import bracket_quote_ident
 from drt.destinations.sqlserver import (
@@ -741,6 +741,140 @@ def test_merge_updates_existing_and_inserts_missing(mock_connect: MagicMock) -> 
     conn.commit.assert_called_once()
 
 
+@pytest.mark.parametrize("policy", ["update_only", "create_only"])
+@patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_match_policy_counts_no_match_without_opposite_write(
+    mock_connect: MagicMock, policy: str
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = [
+        [("id", "int", 0, 0, 0), ("name", "nvarchar", 0, 0, 0)],
+        [("pk_users", "id")],
+        [("id", "Latin1_General_100_CI_AS")],
+    ]
+    if policy == "update_only":
+        rowcounts = iter([0, 1])
+
+        def execute(statement: str, params: Any = None) -> None:
+            if statement.startswith("UPDATE"):
+                cur.rowcount = next(rowcounts)
+
+        cur.execute.side_effect = execute
+    else:
+        cur.fetchone.side_effect = [(1,), (1,), None]
+    mock_connect.return_value = conn
+
+    result = SQLServerDestination().load(
+        [{"id": 1, "name": "old"}, {"id": 2, "name": "new"}],
+        _config(mode="merge", upsert_key=["id"]),
+        SyncOptions(match_policy=policy),  # type: ignore[arg-type]
+    )
+
+    assert (result.success, result.skipped, result.skipped_no_match) == (1, 1, 1)
+    statements = [call.args[0] for call in cur.execute.call_args_list]
+    if policy == "update_only":
+        assert all(statement.startswith("UPDATE") for statement in statements[4:])
+        assert not any(statement.startswith("INSERT") for statement in statements)
+    else:
+        assert statements[4].startswith("SELECT 1 FROM [dbo].[users]")
+        assert statements[5].startswith("SELECT 1 FROM [dbo].[users]")
+        assert statements[6].startswith("INSERT INTO [dbo].[users]")
+    conn.commit.assert_called_once()
+
+
+def test_sqlserver_batch_replay_does_not_double_count_policy_skips() -> None:
+    conn, cur = _connection()
+    update_calls = 0
+
+    def execute(statement: str, params: Any = None) -> None:
+        nonlocal update_calls
+        del params
+        if statement.startswith("UPDATE"):
+            update_calls += 1
+            if update_calls == 2:
+                raise ValueError("row-local failure")
+            cur.rowcount = 0 if update_calls == 1 or update_calls == 3 else 1
+
+    cur.execute.side_effect = execute
+    result = SyncResult()
+    SQLServerDestination()._write_merge_batch_skip(
+        conn,
+        cur,
+        [{"id": 1, "name": "missing"}, {"id": 2, "name": "present"}],
+        SyncOptions(match_policy="update_only", on_error="skip"),
+        result,
+        _config(mode="merge", upsert_key=["id"]),
+        None,
+    )
+
+    assert (result.success, result.failed, result.skipped, result.skipped_no_match) == (
+        1,
+        0,
+        1,
+        1,
+    )
+    assert not result.row_errors
+    assert conn.rollback.call_count == 1
+    assert conn.commit.call_count == 2
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_fill_empty_uses_target_type_safe_cases(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = [
+        [
+            ("id", "int", 0, 0, 0),
+            ("name", "nvarchar", 0, 0, 0),
+            ("score", "int", 0, 0, 0),
+        ],
+        [("pk_users", "id")],
+        [("id", "Latin1_General_100_CI_AS")],
+        [("id", "int"), ("name", "nvarchar"), ("score", "int")],
+        [("id", "int"), ("name", "nvarchar"), ("score", "int")],
+    ]
+    mock_connect.return_value = conn
+
+    result = SQLServerDestination().load(
+        [{"id": 1, "name": "Ada", "score": 0}],
+        _config(mode="merge", upsert_key=["id"]),
+        SyncOptions(write_policy="fill_empty"),
+    )
+
+    assert result.success == 1
+    update_sql = next(
+        call.args[0] for call in cur.execute.call_args_list if call.args[0].startswith("UPDATE")
+    )
+    assert "[name] IS NULL OR LTRIM(RTRIM(CONVERT(NVARCHAR(MAX), [name]))) = N''" in update_sql
+    assert "[score] IS NULL THEN %s ELSE [score] END" in update_sql
+    conn.commit.assert_called_once()
+
+
+def test_sqlserver_policy_capabilities_and_parameter_guards() -> None:
+    destination = SQLServerDestination()
+    assert destination.supported_match_policies() == frozenset(
+        {"upsert", "update_only", "create_only"}
+    )
+    assert destination.supported_write_policies() == frozenset({"overwrite", "fill_empty"})
+    with pytest.raises(ValueError, match="2000-parameter budget"):
+        destination._build_insert_sql("dbo.users", [f"c{i}" for i in range(2001)])
+    with pytest.raises(ValueError, match="2000-parameter budget"):
+        destination._build_update_sql(
+            "dbo.users", [f"c{i}" for i in range(1999)], ["id", "tenant_id"]
+        )
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_update_only_rejects_key_only_output(mock_connect: MagicMock) -> None:
+    conn, _cur = _connection()
+    mock_connect.return_value = conn
+    with pytest.raises(ValueError, match="update_only needs at least one non-key"):
+        SQLServerDestination().load(
+            [{"id": 1}],
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(match_policy="update_only"),
+        )
+
+
 @patch.object(SQLServerDestination, "_connect")
 def test_duplicate_and_null_keys_fail_before_connect(mock_connect: MagicMock) -> None:
     config = _config(mode="merge", upsert_key=["id"])
@@ -1358,6 +1492,27 @@ def test_unsupported_modes_are_rejected_by_sync_config(
             model="select 1",
             destination=_config(),
             sync=SyncOptions(mode=mode, replace_strategy=replace_strategy),  # type: ignore[arg-type]
+        )
+
+
+@pytest.mark.parametrize("policy", ["update_only", "create_only"])
+def test_match_policy_requires_sqlserver_merge_mode_at_config_validation(policy: str) -> None:
+    with pytest.raises(ValidationError, match="requires destination.mode: merge"):
+        SyncConfig(
+            name="sqlserver_sync",
+            model="select 1",
+            destination=_config(mode="insert"),
+            sync=SyncOptions(match_policy=policy),  # type: ignore[arg-type]
+        )
+
+
+def test_fill_empty_requires_sqlserver_merge_mode_at_config_validation() -> None:
+    with pytest.raises(ValidationError, match="needs destination.mode: merge"):
+        SyncConfig(
+            name="sqlserver_sync",
+            model="select 1",
+            destination=_config(mode="insert"),
+            sync=SyncOptions(write_policy="fill_empty"),
         )
 
 
