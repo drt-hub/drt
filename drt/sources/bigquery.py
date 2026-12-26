@@ -274,6 +274,9 @@ class BigQuerySource:
                         job_config=self._job_config(native_tags, statement.timeout_seconds),
                         job_id=job_id,
                         job_retry=None,
+                        # Without this a stalled submission waits indefinitely,
+                        # and a killed run would be retried under a new job_id.
+                        timeout=statement.timeout_seconds,
                     )
                     # job_retry=None is intentional: arbitrary hook DDL/DML is
                     # not replay-safe, even when the client labels an error

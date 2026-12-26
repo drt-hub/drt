@@ -260,6 +260,7 @@ class TestSourceHooks:
         sql, kwargs = client.query_calls[0]
         assert "hook_phase=pre_extract" in sql
         assert kwargs["job_retry"] is None
+        assert kwargs["timeout"] == 2.5  # submission is bounded too
         assert kwargs["job_config"] == {
             "labels": {"app": "drt", "sync": "users", "hook_phase": "pre_extract"},
             "job_timeout_ms": 2500,
