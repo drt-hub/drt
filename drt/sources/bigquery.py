@@ -177,28 +177,33 @@ class BigQuerySource:
         return job_config
 
     @classmethod
-    def _cancel_hook_job(cls, job: Any) -> bool:
-        """Cancel a timed-out job and confirm that it reached a terminal state.
+    def _cancel_hook_job(cls, job: Any) -> Literal["success", "failed", "unknown"]:
+        """Cancel a timed-out job and classify its terminal state.
 
         ``QueryJob.cancel()`` only confirms that the cancel request was sent;
         it does not prove that the query stopped.  ``done(reload=True)`` is the
-        second half of the safety contract.  A failed RPC, an unconfirmed
+        second half of the safety contract.  A terminal job with no
+        ``error_result`` completed successfully, which can happen when the
+        cancellation request races with completion.  A terminal job with an
+        ``error_result`` ended unsuccessfully.  A failed RPC, an unconfirmed
         cancellation, or a still-running job is an unknown outcome and must be
         surfaced as a failure rather than retried or reported successful.
         """
         try:
             job.cancel(timeout=cls._HOOK_CANCEL_RPC_TIMEOUT_SECONDS)
         except Exception:
-            return False
+            return "unknown"
         try:
-            return bool(
+            if not bool(
                 job.done(
                     reload=True,
                     timeout=cls._HOOK_CANCEL_CONFIRM_TIMEOUT_SECONDS,
                 )
-            )
+            ):
+                return "unknown"
+            return "success" if job.error_result is None else "failed"
         except Exception:
-            return False
+            return "unknown"
 
     def execute_hook(
         self,
@@ -212,10 +217,12 @@ class BigQuerySource:
         Every statement is a separate query job with a server-side
         ``job_timeout_ms`` and a client-side ``result(timeout=...)`` bound.
         BigQuery can acknowledge a cancellation before the job actually stops,
-        so timeout and interrupt paths confirm ``done()`` before returning a
-        timeout outcome.  If that confirmation is unavailable, the outcome is
-        deliberately failed/unknown: the statement may have committed and is
-        never safe for drt to replay automatically.
+        so timeout and interrupt paths inspect the terminal job outcome before
+        returning.  A job that won the cancellation race and completed without
+        ``error_result`` is reported as success.  If the terminal state cannot
+        be confirmed, the outcome is deliberately failed/unknown: the
+        statement may have committed and is never safe for drt to replay
+        automatically.
         """
         assert isinstance(profile, BigQueryProfile)
         phase = str(context["phase"])
@@ -241,13 +248,27 @@ class BigQuerySource:
                     # transient.
                     job.result(timeout=statement.timeout_seconds, job_retry=None)
                 except (TimeoutError, FutureTimeoutError):
-                    confirmed = job is not None and self._cancel_hook_job(job)
+                    cancellation_outcome = (
+                        self._cancel_hook_job(job) if job is not None else "unknown"
+                    )
+                    if cancellation_outcome == "success":
+                        outcomes.append(
+                            HookStatementOutcome(
+                                phase,
+                                index,
+                                "success",
+                                round(time.perf_counter() - started, 3),
+                            )
+                        )
+                        continue
                     outcome = HookStatementOutcome(
                         phase,
                         index,
-                        "timeout" if confirmed else "failed",
+                        "timeout" if cancellation_outcome == "failed" else "failed",
                         round(time.perf_counter() - started, 3),
-                        "hook_timed_out" if confirmed else "hook_job_outcome_unknown",
+                        "hook_timed_out"
+                        if cancellation_outcome == "failed"
+                        else "hook_job_outcome_unknown",
                     )
                     outcomes.append(outcome)
                     raise SqlHookExecutionError(outcome) from None

@@ -515,7 +515,7 @@ class TimeoutSource(RedactingFailureSource):
 
 
 def test_timeout_failure_is_stable_and_precedes_extraction(tmp_path: Path) -> None:
-    with pytest.raises(SqlHookExecutionError, match="statement termination was not confirmed"):
+    with pytest.raises(SqlHookExecutionError, match="do not blindly retry"):
         run_sync(
             _sync("SELECT pg_sleep(30)"),
             TimeoutSource(),  # type: ignore[arg-type]

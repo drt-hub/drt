@@ -58,12 +58,14 @@ class _FakeHookJob:
         self,
         *,
         result_error: BaseException | None = None,
+        error_result: dict[str, Any] | None = None,
         cancel_error: BaseException | None = None,
         done_error: BaseException | None = None,
         cancelled: bool = True,
         terminal: bool = True,
     ) -> None:
         self.result_error = result_error
+        self.error_result = error_result
         self.cancel_error = cancel_error
         self.done_error = done_error
         self.cancelled_result = cancelled
@@ -249,7 +251,7 @@ class TestSourceHooks:
     def test_client_timeout_cancels_and_confirms_terminal_job(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
-        job = _FakeHookJob(result_error=TimeoutError())
+        job = _FakeHookJob(result_error=TimeoutError(), error_result={"reason": "stopped"})
         source, _client = self._source_with_job(monkeypatch, job)
 
         with pytest.raises(SqlHookExecutionError) as raised:
@@ -264,6 +266,32 @@ class TestSourceHooks:
         assert raised.value.outcome.error_code == "hook_timed_out"
         assert len(job.cancel_calls) == 1
         assert job.cancel_calls[0]["timeout"] == 10.0
+        assert job.done_calls == [{"reload": True, "timeout": 10.0}]
+
+    def test_client_timeout_that_races_with_success_is_not_retried(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        # result() timed out locally, but the cancel request lost a race with
+        # successful BigQuery completion.  error_result=None is the authoritative
+        # terminal success signal; the hook's side effect may already be committed.
+        job = _FakeHookJob(result_error=TimeoutError(), error_result=None, cancelled=False)
+        source, client = self._source_with_job(monkeypatch, job)
+
+        outcomes = source.execute_hook(
+            [HookExecutionStatement("CALL refresh_stage()", 0.25)],
+            _config(),
+            {"phase": "pre_extract"},
+            None,
+        )
+
+        assert len(outcomes) == 1
+        assert outcomes[0].phase == "pre_extract"
+        assert outcomes[0].index == 1
+        assert outcomes[0].status == "success"
+        assert outcomes[0].error_code is None
+        assert "hook_timed_out" not in str(outcomes[0])
+        assert len(client.query_calls) == 1
+        assert job.cancel_calls == [{"timeout": 10.0}]
         assert job.done_calls == [{"reload": True, "timeout": 10.0}]
 
     def test_unknown_job_outcome_is_failed_and_not_retried(

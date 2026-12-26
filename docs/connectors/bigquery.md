@@ -77,7 +77,9 @@ client wait with `QueryJob.result(timeout=...)`. A client timeout or interrupt
 requests `QueryJob.cancel()` and polls `done()` to confirm termination. If the
 job's terminal state cannot be confirmed, drt reports a failed unknown outcome;
 it never retries the statement because the hook may have committed. Use an
-idempotent statement or stored procedure for any external side effect.
+idempotent statement or stored procedure for any external side effect. Hook jobs
+are bounded by time, not by billed bytes: this timeout does not set or enforce
+BigQuery's `maximum_bytes_billed` limit.
 
 ## Write modes
 
