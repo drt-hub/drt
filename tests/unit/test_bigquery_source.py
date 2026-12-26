@@ -14,7 +14,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from drt.config.credentials import BigQueryProfile
-from drt.sources.base import HookExecutionStatement, SqlHookExecutionError
+from drt.sources.base import HookExecutionStatement, HookStatementOutcome, SqlHookExecutionError
 from drt.sources.bigquery import BigQuerySource
 
 
@@ -58,10 +58,14 @@ class _FakeHookJob:
         self,
         *,
         result_error: BaseException | None = None,
+        cancel_error: BaseException | None = None,
+        done_error: BaseException | None = None,
         cancelled: bool = True,
         terminal: bool = True,
     ) -> None:
         self.result_error = result_error
+        self.cancel_error = cancel_error
+        self.done_error = done_error
         self.cancelled_result = cancelled
         self.terminal = terminal
         self.result_calls: list[dict[str, Any]] = []
@@ -76,25 +80,41 @@ class _FakeHookJob:
 
     def cancel(self, **kwargs: Any) -> bool:
         self.cancel_calls.append(kwargs)
+        if self.cancel_error is not None:
+            raise self.cancel_error
         return self.cancelled_result
 
     def done(self, **kwargs: Any) -> bool:
         self.done_calls.append(kwargs)
+        if self.done_error is not None:
+            raise self.done_error
         return self.terminal
 
 
 class _FakeHookClient:
-    def __init__(self, job: _FakeHookJob) -> None:
+    def __init__(
+        self,
+        job: _FakeHookJob,
+        *,
+        query_error: BaseException | None = None,
+        close_error: Exception | None = None,
+    ) -> None:
         self.job = job
+        self.query_error = query_error
+        self.close_error = close_error
         self.query_calls: list[tuple[str, dict[str, Any]]] = []
         self.closed = False
 
     def query(self, sql: str, **kwargs: Any) -> _FakeHookJob:
         self.query_calls.append((sql, kwargs))
+        if self.query_error is not None:
+            raise self.query_error
         return self.job
 
     def close(self) -> None:
         self.closed = True
+        if self.close_error is not None:
+            raise self.close_error
 
 
 def _mocked_bq_modules(client: MagicMock) -> dict[str, MagicMock]:
@@ -265,6 +285,106 @@ class TestSourceHooks:
         assert len(client.query_calls) == 1
         assert len(job.result_calls) == 1
 
+    def test_cancel_failure_is_unknown_and_not_retried(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        job = _FakeHookJob(result_error=TimeoutError(), cancel_error=RuntimeError("cancel failed"))
+        source, client = self._source_with_job(monkeypatch, job)
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            source.execute_hook(
+                [HookExecutionStatement("CALL refresh_stage()", 0.25)],
+                _config(),
+                {"phase": "pre_extract"},
+                None,
+            )
+
+        assert raised.value.outcome.status == "failed"
+        assert raised.value.outcome.error_code == "hook_job_outcome_unknown"
+        assert len(client.query_calls) == 1
+        assert job.cancel_calls == [{"timeout": 10.0}]
+        assert job.done_calls == []
+
+    def test_terminal_state_probe_failure_is_unknown_and_not_retried(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        job = _FakeHookJob(
+            result_error=TimeoutError(), done_error=RuntimeError("state unavailable")
+        )
+        source, client = self._source_with_job(monkeypatch, job)
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            source.execute_hook(
+                [HookExecutionStatement("CALL refresh_stage()", 0.25)],
+                _config(),
+                {"phase": "pre_extract"},
+                None,
+            )
+
+        assert raised.value.outcome.status == "failed"
+        assert raised.value.outcome.error_code == "hook_job_outcome_unknown"
+        assert len(client.query_calls) == 1
+        assert job.done_calls == [{"reload": True, "timeout": 10.0}]
+
+    def test_hook_job_failure_is_failed_and_not_retried(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        job = _FakeHookJob(result_error=RuntimeError("job failed"))
+        source, client = self._source_with_job(monkeypatch, job)
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            source.execute_hook(
+                [HookExecutionStatement("CALL refresh_stage()", 0.25)],
+                _config(),
+                {"phase": "pre_extract"},
+                None,
+            )
+
+        assert raised.value.outcome.status == "failed"
+        assert raised.value.outcome.error_code == "hook_job_failed"
+        assert len(client.query_calls) == 1
+        assert len(job.result_calls) == 1
+
+    def test_client_setup_failure_is_wrapped_as_hook_failure(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        source = BigQuerySource()
+        monkeypatch.setattr(
+            source,
+            "_build_client",
+            lambda _config: (_ for _ in ()).throw(RuntimeError("client unavailable")),
+        )
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            source.execute_hook(
+                [HookExecutionStatement("CALL refresh_stage()", 0.25)],
+                _config(),
+                {"phase": "pre_extract"},
+                None,
+            )
+
+        assert raised.value.outcome == HookStatementOutcome(
+            "pre_extract", 1, "failed", 0.0, "hook_job_failed"
+        )
+
+    def test_client_close_failure_does_not_change_success(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        client = _FakeHookClient(_FakeHookJob(), close_error=RuntimeError("close failed"))
+        _install_client(monkeypatch, client)
+        source = BigQuerySource()
+        monkeypatch.setattr(source, "_build_client", lambda _config: client)
+
+        outcomes = source.execute_hook(
+            [HookExecutionStatement("CALL refresh_stage()", 0.25)],
+            _config(),
+            {"phase": "pre_extract"},
+            None,
+        )
+
+        assert outcomes[0].status == "success"
+        assert client.closed is True
+
     def test_interrupt_cancels_submitted_job_before_reraising(
         self, monkeypatch: pytest.MonkeyPatch
     ) -> None:
@@ -281,6 +401,27 @@ class TestSourceHooks:
 
         assert len(job.cancel_calls) == 1
         assert len(job.done_calls) == 1
+
+    def test_interrupt_before_job_submission_is_reraised_without_cancellation(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        job = _FakeHookJob()
+        client = _FakeHookClient(job, query_error=KeyboardInterrupt())
+        _install_client(monkeypatch, client)
+        source = BigQuerySource()
+        monkeypatch.setattr(source, "_build_client", lambda _config: client)
+
+        with pytest.raises(KeyboardInterrupt):
+            source.execute_hook(
+                [HookExecutionStatement("CALL refresh_stage()", 0.25)],
+                _config(),
+                {"phase": "pre_extract"},
+                None,
+            )
+
+        assert len(client.query_calls) == 1
+        assert job.cancel_calls == []
+        assert client.closed is True
 
     def test_build_client_uses_keyfile_credentials(self, monkeypatch: pytest.MonkeyPatch) -> None:
         client = MagicMock()
