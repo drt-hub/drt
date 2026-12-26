@@ -182,6 +182,7 @@ destinations:
       - tests/integration/dwh/test_bigquery_sparse_merge_smoke.py
       - tests/integration/dwh/test_bigquery_warehouse_state_smoke.py
       - tests/integration/dwh/test_bigquery_write_policy_smoke.py
+      - tests/integration/dwh/test_bigquery_source_hooks_smoke.py
     notes:
       - No destination manage_table field; managed-table primitives are source-side only.
       - Replace swap is supported only for base tables; partition-decorated targets such as `table$20261005` must use truncate.

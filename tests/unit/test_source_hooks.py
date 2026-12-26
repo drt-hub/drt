@@ -18,7 +18,7 @@ from drt.config.credentials import (
     SQLServerProfile,
 )
 from drt.config.hooks import HookStatement, SyncHooksConfig
-from drt.config.models import ProjectConfig, SyncConfig
+from drt.config.models import SyncConfig
 from drt.destinations.base import (
     SyncResult,
     is_sql_hook_destination,
@@ -56,8 +56,8 @@ class Destination:
         return SyncResult(success=len(records))
 
 
-def test_bigquery_source_does_not_expose_sql_hook_capability() -> None:
-    assert not is_sql_hook_capable(BigQuerySource())
+def test_bigquery_source_exposes_sql_hook_capability() -> None:
+    assert is_sql_hook_capable(BigQuerySource())
 
 
 @pytest.mark.parametrize(
@@ -261,43 +261,31 @@ def test_run_sync_rejects_hooks_for_library_callers_before_extraction(tmp_path: 
         )
 
 
-@pytest.mark.parametrize("project_hooks", [False, True])
-def test_bigquery_source_hooks_fail_closed_before_extraction(
-    tmp_path: Path, project_hooks: bool
-) -> None:
+def test_bigquery_source_hooks_reach_source_capability_before_extraction(tmp_path: Path) -> None:
+    calls: list[str] = []
+
     class Source:
+        def execute_hook(
+            self, statements: Any, profile: Any, context: Any, query_tags: Any
+        ) -> list[Any]:
+            calls.append(context["phase"])
+            return [HookStatementOutcome("pre_extract", 1, "success", 0.0)]
+
         def extract(self, *_args: Any, **_kwargs: Any):
-            raise AssertionError("BigQuery hook rejection must precede extraction")
-            yield {}
+            yield {"id": 1}
 
-    sync = (
-        _sync("SELECT 1")
-        if not project_hooks
-        else SyncConfig.model_validate(
-            {
-                "name": "project_hook",
-                "model": "SELECT 1",
-                "destination": {"type": "rest_api", "url": "https://example.test"},
-            }
-        )
-    )
-    project = (
-        ProjectConfig.model_validate({"name": "demo", "on_run_start": [{"sql": "SELECT 1"}]})
-        if project_hooks
-        else None
+    result = run_sync(
+        _sync("SELECT 1"),
+        Source(),  # type: ignore[arg-type]
+        Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        allow_hooks=True,
+        hook_entry_point="test",
     )
 
-    with pytest.raises(ValueError, match="^BigQuery source hooks are not supported yet$"):
-        run_sync(
-            sync,
-            Source(),  # type: ignore[arg-type]
-            Destination(),
-            BigQueryProfile(type="bigquery", project="p", dataset="d"),
-            tmp_path,
-            allow_hooks=True,
-            hook_entry_point="test",
-            project=project,
-        )
+    assert calls == ["pre_extract"]
+    assert result.success == 1
 
 
 def test_run_sync_rejects_full_refresh_with_source_hooks_before_state_change(

@@ -1,5 +1,16 @@
 # ADR 0022 — Pre/post-sync hooks and run-level hooks
 
+## Status amendment — 2026-12-26 (BigQuery source hooks)
+
+BigQuery now implements the `SqlHookSource` capability for `pre_extract`.
+Each statement is submitted as a non-retryable query job with the configured
+timeout encoded as BigQuery's server-side `job_timeout_ms`, and `result()` is
+bounded by the same client timeout. Client timeouts and process interrupts
+request job cancellation and confirm `done()` with a bounded status read.
+Failure to confirm a terminal job is reported as a failed unknown outcome and
+is never automatically retried. Unit tests use a fake client/job; the live
+smoke is credential-gated and runs only under the DWH smoke workflow.
+
 ## Status amendment — 2026-12-22 (PR 4 first slice)
 
 PR 4's first slice extracts the CLI per-sync preparation into the shared
@@ -30,11 +41,12 @@ at validation and runtime because it has no server-side statement timeout for
 DML. Other destination types are rejected during validation and at the engine
 boundary with a content-free unsupported message.
 
-## Status amendment — 2026-12-09 (BigQuery deferred)
+## Status amendment — 2026-12-09 (BigQuery deferred; superseded)
 
-BigQuery source hooks are deferred to a later slice. BigQuery query hooks are
-job-based, so their timeout, submission, cancellation, and termination-confirmation
-semantics need a dedicated design before the source can claim the hook capability.
+At the time, BigQuery source hooks were deferred because query hooks are
+job-based and their timeout, submission, cancellation, and
+termination-confirmation semantics needed a dedicated design. The 2026-12-26
+status amendment above supersedes this deferral.
 
 ## Status amendment — 2026-12-06 (PR 2 review)
 
@@ -272,12 +284,12 @@ destinations but has one authoritative source profile
 destination hooks are out of scope; use a sync-level `post_load` for a
 destination-specific action.
 
-The first release supports source hooks for Databricks, DuckDB, MySQL,
-PostgreSQL, Redshift, SQLite and SQL Server. BigQuery, ClickHouse and Snowflake
+The first release supports source hooks for BigQuery, Databricks, DuckDB, MySQL,
+PostgreSQL, Redshift, SQLite and SQL Server. ClickHouse and Snowflake
 source hooks are rejected because their source adapters do not provide a safe
 cancellation callback for a blocked execute; a native statement timeout alone
 does not give drt a bounded wait. BigQuery's job-based timeout and cancellation
-semantics need a separate design. It also rejects REST API, Delta Lake and
+semantics are implemented by the BigQuery job executor above. It also rejects REST API, Delta Lake and
 Iceberg source/run hooks. Destination hooks require a
 `QueryableDestination` and a new hook executor capability; the built-in first
 release is therefore PostgreSQL only. MySQL is deliberately rejected because
@@ -662,7 +674,7 @@ when hooks are absent; no existing artifact ever gains SQL text.
 | PR | Slice | Main acceptance criteria |
 |---:|---|---|
 | 1 | Config, rendering and validation | **Complete (#1380).** Add strict hook models under `SyncOptions`/`ProjectConfig`, generated schemas, duration bounds, dedicated strict Jinja context, trusted hook vars, project-aware capability validation, fingerprint digests and secret-scanner coverage. No execution. |
-| 2 | Source capability and lifecycle | **Complete (this PR).** Add `SqlHookSource`, implement the seven cancellable SQL sources, query tags, transaction/timeout/cancellation behavior, and place `pre_extract` before either extraction path on the normal CLI `drt run` write path. BigQuery is deferred because its job-based timeout and cancellation semantics need a separate design. `run_sync()` defaults to hooks disabled; unsupported entry points fail closed before extraction. Tests prove no extraction/state/finalizer on failure, validated all-success outcomes, safe errors, and MySQL cancellation. |
+| 2 | Source capability and lifecycle | **Complete.** Add `SqlHookSource`, implement the cancellable SQL sources, query tags, transaction/timeout/cancellation behavior, and place `pre_extract` before either extraction path on the normal CLI `drt run` write path. BigQuery adds job-level server timeout, client timeout cancellation, terminal-state confirmation, and non-retryable unknown outcomes. `run_sync()` defaults to hooks disabled; unsupported entry points fail closed before extraction. Tests prove no extraction/state/finalizer on failure, validated all-success outcomes, safe errors, and cancellation behavior. |
 | 3 | Destination capability and partial failure | **Slice 3a:** Add `SqlHookDestination` for PostgreSQL only, with transaction-local server-side `statement_timeout` and SQLSTATE `57014` timeout mapping; execute after all finalizers/guards but before diff/state promotion, carry partial results through exceptions, and cover zero-row, mirror, replace, guard, `on_error` and timeout cases. MySQL is rejected because it has no server-side statement timeout for DML; other destination implementations remain follow-ups. |
 | 4 | Shared invocation runner | Move once-per-invocation orchestration behind one service used by CLI, MCP, serve, Airflow and Prefect; add run hooks, `--threads` barriers, `--fail-fast`/signal behavior and one-sync invocation semantics. |
 | 5 | Apply and exact replay | Keep plan/replan hook-free; run source hooks only after claim, reverify after them, prevent double execution, skip source hooks for exact replay, run destination `post_load`, and bind hook digests without storing SQL. |

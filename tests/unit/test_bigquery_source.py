@@ -14,6 +14,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from drt.config.credentials import BigQueryProfile
+from drt.sources.base import HookExecutionStatement, SqlHookExecutionError
 from drt.sources.bigquery import BigQuerySource
 
 
@@ -50,6 +51,50 @@ class _FakeJobConfig(dict):  # type: ignore[type-arg]
 
     def __setattr__(self, name: str, value: Any) -> None:
         self[name] = value
+
+
+class _FakeHookJob:
+    def __init__(
+        self,
+        *,
+        result_error: BaseException | None = None,
+        cancelled: bool = True,
+        terminal: bool = True,
+    ) -> None:
+        self.result_error = result_error
+        self.cancelled_result = cancelled
+        self.terminal = terminal
+        self.result_calls: list[dict[str, Any]] = []
+        self.cancel_calls: list[dict[str, Any]] = []
+        self.done_calls: list[dict[str, Any]] = []
+
+    def result(self, **kwargs: Any) -> list[Any]:
+        self.result_calls.append(kwargs)
+        if self.result_error is not None:
+            raise self.result_error
+        return []
+
+    def cancel(self, **kwargs: Any) -> bool:
+        self.cancel_calls.append(kwargs)
+        return self.cancelled_result
+
+    def done(self, **kwargs: Any) -> bool:
+        self.done_calls.append(kwargs)
+        return self.terminal
+
+
+class _FakeHookClient:
+    def __init__(self, job: _FakeHookJob) -> None:
+        self.job = job
+        self.query_calls: list[tuple[str, dict[str, Any]]] = []
+        self.closed = False
+
+    def query(self, sql: str, **kwargs: Any) -> _FakeHookJob:
+        self.query_calls.append((sql, kwargs))
+        return self.job
+
+    def close(self) -> None:
+        self.closed = True
 
 
 def _mocked_bq_modules(client: MagicMock) -> dict[str, MagicMock]:
@@ -129,6 +174,11 @@ class TestJobConfig:
         job_config = BigQuerySource()._job_config({"app": "drt", "sync": "Users -> HubSpot"})
         assert job_config == {"labels": {"app": "drt", "sync": "users----hubspot"}}
 
+    def test_timeout_is_encoded_as_server_side_job_timeout(self, mocked_bigquery: Any) -> None:
+        mocked_bigquery([])
+        job_config = BigQuerySource()._job_config({"app": "drt"}, 1.234)
+        assert job_config == {"labels": {"app": "drt"}, "job_timeout_ms": 1234}
+
     def test_extract_threads_query_tags_into_job_config(self, mocked_bigquery: Any) -> None:
         client = mocked_bigquery([])
         list(
@@ -138,6 +188,99 @@ class TestJobConfig:
         )
         _, kwargs = client.query.call_args
         assert kwargs["job_config"] == {"labels": {"app": "drt", "run_id": "abc123"}}
+
+
+class TestSourceHooks:
+    def _source_with_job(
+        self,
+        monkeypatch: pytest.MonkeyPatch,
+        job: _FakeHookJob,
+    ) -> tuple[BigQuerySource, _FakeHookClient]:
+        client = _FakeHookClient(job)
+        _install_client(monkeypatch, client)  # installs QueryJobConfig too
+        source = BigQuerySource()
+        monkeypatch.setattr(source, "_build_client", lambda _config: client)
+        return source, client
+
+    def test_hook_job_has_server_timeout_tags_and_no_retry(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        job = _FakeHookJob()
+        source, client = self._source_with_job(monkeypatch, job)
+
+        outcomes = source.execute_hook(
+            [HookExecutionStatement("CALL refresh_stage()", 2.5)],
+            _config(),
+            {"phase": "pre_extract"},
+            {"app": "drt", "sync": "users"},
+        )
+
+        assert outcomes[0].status == "success"
+        sql, kwargs = client.query_calls[0]
+        assert "hook_phase=pre_extract" in sql
+        assert kwargs["job_retry"] is None
+        assert kwargs["job_config"] == {
+            "labels": {"app": "drt", "sync": "users", "hook_phase": "pre_extract"},
+            "job_timeout_ms": 2500,
+        }
+        assert job.result_calls == [{"timeout": 2.5, "job_retry": None}]
+        assert client.closed is True
+
+    def test_client_timeout_cancels_and_confirms_terminal_job(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        job = _FakeHookJob(result_error=TimeoutError())
+        source, _client = self._source_with_job(monkeypatch, job)
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            source.execute_hook(
+                [HookExecutionStatement("CALL refresh_stage()", 0.25)],
+                _config(),
+                {"phase": "pre_extract"},
+                None,
+            )
+
+        assert raised.value.outcome.status == "timeout"
+        assert raised.value.outcome.error_code == "hook_timed_out"
+        assert len(job.cancel_calls) == 1
+        assert job.cancel_calls[0]["timeout"] == 10.0
+        assert job.done_calls == [{"reload": True, "timeout": 10.0}]
+
+    def test_unknown_job_outcome_is_failed_and_not_retried(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        job = _FakeHookJob(result_error=TimeoutError(), terminal=False)
+        source, client = self._source_with_job(monkeypatch, job)
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            source.execute_hook(
+                [HookExecutionStatement("CALL refresh_stage()", 0.25)],
+                _config(),
+                {"phase": "pre_extract"},
+                None,
+            )
+
+        assert raised.value.outcome.status == "failed"
+        assert raised.value.outcome.error_code == "hook_job_outcome_unknown"
+        assert len(client.query_calls) == 1
+        assert len(job.result_calls) == 1
+
+    def test_interrupt_cancels_submitted_job_before_reraising(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        job = _FakeHookJob(result_error=KeyboardInterrupt())
+        source, _client = self._source_with_job(monkeypatch, job)
+
+        with pytest.raises(KeyboardInterrupt):
+            source.execute_hook(
+                [HookExecutionStatement("CALL refresh_stage()", 0.25)],
+                _config(),
+                {"phase": "pre_extract"},
+                None,
+            )
+
+        assert len(job.cancel_calls) == 1
+        assert len(job.done_calls) == 1
 
     def test_build_client_uses_keyfile_credentials(self, monkeypatch: pytest.MonkeyPatch) -> None:
         client = MagicMock()

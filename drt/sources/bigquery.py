@@ -10,10 +10,13 @@ Authentication methods:
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 import re
+import time
 import uuid
-from collections.abc import Iterator
+from collections.abc import Iterator, Mapping, Sequence
+from concurrent.futures import TimeoutError as FutureTimeoutError
 from typing import Any, Literal
 
 from drt.config.credentials import BigQueryProfile, ProfileConfigLike
@@ -21,8 +24,12 @@ from drt.config.models import RetryConfig
 from drt.config.query_tags import normalize_bigquery_label
 from drt.destinations.retry import with_retry
 from drt.sources.base import (
+    HookExecutionStatement,
+    HookStatementOutcome,
     SnapshotDiffResult,
+    SqlHookExecutionError,
 )
+from drt.sources.hooks import hook_sql
 
 _SNAPSHOT_TOKEN_LABEL = "drt_snapshot_run"
 _PROJECT_RE = re.compile(r"^[A-Za-z0-9_.:-]+$")
@@ -97,6 +104,13 @@ def _diff_hash_expr(columns: list[str], alias: str) -> str:
 class BigQuerySource:
     """Extract records from Google BigQuery."""
 
+    # Cancellation is a best-effort RPC, so keep both the request and terminal
+    # state check bounded.  A job that cannot be shown to be terminal is never
+    # treated as successful: BigQuery may have committed the statement after
+    # the client lost the result.
+    _HOOK_CANCEL_RPC_TIMEOUT_SECONDS = 10.0
+    _HOOK_CANCEL_CONFIRM_TIMEOUT_SECONDS = 10.0
+
     def __init__(self) -> None:
         # One source instance performs extraction and commit. The token ties
         # that invocation to the fixed-name scratch table it materialized.
@@ -131,7 +145,11 @@ class BigQuerySource:
         for row in rows:
             yield dict(row)
 
-    def _job_config(self, query_tags: dict[str, str] | None) -> Any:
+    def _job_config(
+        self,
+        query_tags: dict[str, str] | None,
+        timeout_seconds: float | None = None,
+    ) -> Any:
         """Build ``QueryJobConfig`` for query labels.
 
         BigQuery labels are queryable key-value pairs, not free text — both
@@ -139,7 +157,7 @@ class BigQuerySource:
         (:func:`normalize_bigquery_label`). With no labels,
         ``None`` behaves identically to omitting ``job_config`` downstream.
         """
-        if not query_tags:
+        if not query_tags and timeout_seconds is None:
             return None
         from google.cloud import bigquery
 
@@ -152,7 +170,132 @@ class BigQuerySource:
             else {}
         )
         job_config = bigquery.QueryJobConfig(labels=labels)
+        if timeout_seconds is not None:
+            # BigQuery's job timeout is server-side and starts at job creation.
+            # Round up so a sub-millisecond conversion never produces zero.
+            job_config.job_timeout_ms = max(1, math.ceil(timeout_seconds * 1000))
         return job_config
+
+    @classmethod
+    def _cancel_hook_job(cls, job: Any) -> bool:
+        """Cancel a timed-out job and confirm that it reached a terminal state.
+
+        ``QueryJob.cancel()`` only confirms that the cancel request was sent;
+        it does not prove that the query stopped.  ``done(reload=True)`` is the
+        second half of the safety contract.  A failed RPC, an unconfirmed
+        cancellation, or a still-running job is an unknown outcome and must be
+        surfaced as a failure rather than retried or reported successful.
+        """
+        try:
+            job.cancel(timeout=cls._HOOK_CANCEL_RPC_TIMEOUT_SECONDS)
+        except Exception:
+            return False
+        try:
+            return bool(
+                job.done(
+                    reload=True,
+                    timeout=cls._HOOK_CANCEL_CONFIRM_TIMEOUT_SECONDS,
+                )
+            )
+        except Exception:
+            return False
+
+    def execute_hook(
+        self,
+        statements: Sequence[HookExecutionStatement],
+        profile: ProfileConfigLike,
+        context: Mapping[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        """Execute one source hook phase as non-retryable BigQuery jobs.
+
+        Every statement is a separate query job with a server-side
+        ``job_timeout_ms`` and a client-side ``result(timeout=...)`` bound.
+        BigQuery can acknowledge a cancellation before the job actually stops,
+        so timeout and interrupt paths confirm ``done()`` before returning a
+        timeout outcome.  If that confirmation is unavailable, the outcome is
+        deliberately failed/unknown: the statement may have committed and is
+        never safe for drt to replay automatically.
+        """
+        assert isinstance(profile, BigQueryProfile)
+        phase = str(context["phase"])
+        native_tags = dict(query_tags or {})
+        if query_tags is not None:
+            native_tags["hook_phase"] = phase
+
+        client: Any | None = None
+        outcomes: list[HookStatementOutcome] = []
+        try:
+            client = self._build_client(profile)
+            for index, statement in enumerate(statements, start=1):
+                started = time.perf_counter()
+                job: Any | None = None
+                try:
+                    job = client.query(
+                        hook_sql(statement.sql, phase, query_tags),
+                        job_config=self._job_config(native_tags, statement.timeout_seconds),
+                        job_retry=None,
+                    )
+                    # job_retry=None is intentional: arbitrary hook DDL/DML is
+                    # not replay-safe, even when the client labels an error
+                    # transient.
+                    job.result(timeout=statement.timeout_seconds, job_retry=None)
+                except (TimeoutError, FutureTimeoutError):
+                    confirmed = job is not None and self._cancel_hook_job(job)
+                    outcome = HookStatementOutcome(
+                        phase,
+                        index,
+                        "timeout" if confirmed else "failed",
+                        round(time.perf_counter() - started, 3),
+                        "hook_timed_out" if confirmed else "hook_job_outcome_unknown",
+                    )
+                    outcomes.append(outcome)
+                    raise SqlHookExecutionError(outcome) from None
+                except (KeyboardInterrupt, SystemExit):
+                    # A Ctrl-C/SystemExit can arrive while result() is waiting.
+                    # Do not swallow the process-control signal, but make the
+                    # same bounded cancellation attempt before propagating it.
+                    if job is not None:
+                        self._cancel_hook_job(job)
+                    raise
+                except Exception:
+                    outcome = HookStatementOutcome(
+                        phase,
+                        index,
+                        "failed",
+                        round(time.perf_counter() - started, 3),
+                        "hook_job_failed",
+                    )
+                    outcomes.append(outcome)
+                    raise SqlHookExecutionError(outcome) from None
+                outcomes.append(
+                    HookStatementOutcome(
+                        phase,
+                        index,
+                        "success",
+                        round(time.perf_counter() - started, 3),
+                    )
+                )
+            return outcomes
+        except SqlHookExecutionError:
+            raise
+        except Exception:
+            outcome = HookStatementOutcome(
+                phase,
+                len(outcomes) + 1,
+                "failed",
+                0.0,
+                "hook_job_failed",
+            )
+            raise SqlHookExecutionError(outcome) from None
+        finally:
+            if client is not None:
+                close = getattr(client, "close", None)
+                if callable(close):
+                    try:
+                        close()
+                    except Exception:
+                        pass
 
     def test_connection(self, config: ProfileConfigLike) -> bool:
         """Return True if BigQuery is reachable with the given profile."""

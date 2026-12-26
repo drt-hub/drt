@@ -15,7 +15,6 @@ from typer.testing import CliRunner
 from drt.cli._plan_runner import environment_fingerprint
 from drt.cli.main import app
 from drt.config.hooks import (
-    BIGQUERY_SOURCE_HOOKS_UNSUPPORTED,
     DESTINATION_HOOK_TYPES,
     MYSQL_DESTINATION_HOOKS_UNSUPPORTED,
     SOURCE_HOOK_TYPES,
@@ -390,6 +389,7 @@ sync:
 
 def test_source_and_destination_capability_matrices_are_exact() -> None:
     assert SOURCE_HOOK_TYPES == {
+        "bigquery",
         "databricks",
         "duckdb",
         "mysql",
@@ -403,21 +403,21 @@ def test_source_and_destination_capability_matrices_are_exact() -> None:
     }
 
 
-def test_bigquery_source_hooks_are_not_a_capability() -> None:
+def test_bigquery_source_hooks_are_a_capability() -> None:
     sync = _sync(hooks={"pre_extract": [{"sql": "SELECT 1"}]})
 
     errors = hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="bigquery")
 
-    assert source_hook_type_supported("bigquery") is False
-    assert errors == {"users": [BIGQUERY_SOURCE_HOOKS_UNSUPPORTED]}
+    assert source_hook_type_supported("bigquery") is True
+    assert errors == {}
 
 
-def test_bigquery_project_hooks_are_rejected_by_validation() -> None:
+def test_bigquery_project_hooks_remain_rejected_until_run_hooks_are_implemented() -> None:
     project = ProjectConfig.model_validate({"name": "demo", "on_run_start": [{"sql": "SELECT 1"}]})
 
     errors = hook_validation_errors(project, [_sync()], source_type="bigquery")
 
-    assert errors == {"drt_project": [BIGQUERY_SOURCE_HOOKS_UNSUPPORTED]}
+    assert errors == {"drt_project": ["on_run_start hooks are not executed yet."]}
 
 
 @pytest.mark.parametrize("source_type", sorted(SOURCE_HOOK_TYPES))

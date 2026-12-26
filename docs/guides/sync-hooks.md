@@ -17,9 +17,12 @@ destination hooks set `SET LOCAL statement_timeout = <ms>` inside the hook
 transaction before each statement. PostgreSQL's `57014` (`query_canceled`) is
 reported as a timeout outcome. The destination path deliberately has no client
 watchdog or cancellation worker; a stuck network call may outlast the timeout,
-subject to the driver's connection/keepalive settings. BigQuery source hooks are
-not supported yet; its job-based timeout and cancellation semantics need a
-separate design.
+subject to the driver's connection/keepalive settings. BigQuery source hooks
+submit one query job per statement with both a server-side `job_timeout_ms` and
+a client-side `result(timeout=...)` bound. On a client timeout or interrupt drt
+requests cancellation and confirms `done()` before reporting a timeout. If
+BigQuery does not confirm a terminal state, the outcome is failed/unknown and
+the hook is never automatically retried.
 
 Hook statements receive the same base query-tag payload as the sync's extract
 and write queries. The `post_load` comment additionally includes the execution
@@ -33,8 +36,8 @@ Hooks are at-least-once. If a `post_load` hook completes and a later step in
 the sync fails, the result carries a warning that retry or replay may execute
 the hook's committed side effects again, and the observer surfaces the same
 warning. Make hook SQL idempotent when a retry could repeat its side effects.
-Source hook capability is available for Databricks, DuckDB, MySQL, PostgreSQL,
-Redshift, SQLite, and SQL Server.
+Source hook capability is available for BigQuery, Databricks, DuckDB, MySQL,
+PostgreSQL, Redshift, SQLite, and SQL Server.
 Registered plugin source types may opt in by implementing the optional
 `SqlHookSource.execute_hook` capability; built-in connector eligibility remains
 the static matrix below and does not import optional drivers during validation.
@@ -132,13 +135,14 @@ is supported.
 
 The accepted connector matrix is deliberately narrow:
 
-- `pre_extract`, `on_run_start`, and `on_run_end`: Databricks, DuckDB, MySQL,
-  PostgreSQL, Redshift, SQLite, SQL Server.
+- `pre_extract`: BigQuery, Databricks, DuckDB, MySQL, PostgreSQL, Redshift,
+  SQLite, SQL Server.
+- `on_run_start` and `on_run_end`: not executed in this slice.
 - `post_load`: PostgreSQL and registered plugin destinations that declare the
   `SqlHookDestination.execute_hook` capability.
 
-BigQuery, REST API, Delta Lake, and Iceberg sources are rejected for source/run
-hooks. MySQL and destinations without the SQL-hook capability are rejected for
+REST API, Delta Lake, and Iceberg sources are rejected for source/run hooks.
+MySQL and destinations without the SQL-hook capability are rejected for
 `post_load` in this slice; warehouse destinations are follow-ups. Hook
 configuration cannot be combined with `sync.backfill` in v1.
 

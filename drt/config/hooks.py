@@ -39,11 +39,12 @@ MAX_HOOK_SQL_LENGTH = 64 * 1024
 _DURATION_JSON_PATTERN = DURATION_JSON_PATTERN
 
 # Source hooks require a cancellation path in addition to a native statement
-# timeout.  ClickHouse and Snowflake currently have native timeout settings but
-# no safe callback that can interrupt a blocked client execute, so validation
-# rejects them until their adapters provide one.
+# timeout.  BigQuery provides both through its query-job API; ClickHouse and
+# Snowflake currently do not provide a safe callback that can interrupt a
+# blocked client execute.
 SOURCE_HOOK_TYPES = frozenset(
     {
+        "bigquery",
         "databricks",
         "duckdb",
         "mysql",
@@ -57,8 +58,6 @@ DESTINATION_HOOK_TYPES = frozenset({"postgres"})
 MYSQL_DESTINATION_HOOKS_UNSUPPORTED = (
     "post_load is not supported for mysql yet; MySQL has no server-side statement timeout for DML"
 )
-BIGQUERY_SOURCE_HOOKS_UNSUPPORTED = "BigQuery source hooks are not supported yet"
-
 _HOOK_IDENTIFIER = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"\\;]|"")*")'
 POSTGRES_REFRESH_MATERIALIZED_VIEW = re.compile(
     rf"\s*REFRESH\s+MATERIALIZED\s+VIEW\s+"
@@ -484,11 +483,8 @@ def hook_validation_errors(
         run_phases.append("on_run_start")
     if project.on_run_end:
         run_phases.append("on_run_end")
-    if source_type == "bigquery" and run_phases:
-        errors["drt_project"] = [BIGQUERY_SOURCE_HOOKS_UNSUPPORTED]
-    else:
-        for phase in run_phases:
-            errors.setdefault("drt_project", []).append(_not_executed_yet(phase))
+    for phase in run_phases:
+        errors.setdefault("drt_project", []).append(_not_executed_yet(phase))
 
     for sync in syncs:
         hooks = sync.sync.hooks
@@ -565,9 +561,6 @@ def sync_hook_capability_errors(
     if hooks is None:
         return []
     errors: list[str] = []
-    if source_type == "bigquery" and hooks.pre_extract:
-        errors.append(BIGQUERY_SOURCE_HOOKS_UNSUPPORTED)
-        return errors
     if hooks.post_load:
         actual_destination_type = destination_type or sync.destination.type
         if not destination_hook_type_supported(actual_destination_type):
