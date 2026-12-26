@@ -293,6 +293,61 @@ def test_duckdb_rejects_unknown_write_policy_override_against_real_table(
         destination.reset_write_state(config, options)
 
 
+@pytest.mark.parametrize("schema_change", ["create", "append_new_columns"])
+def test_duckdb_write_policy_typo_leaves_managed_schema_unchanged(
+    tmp_path: Path, schema_change: str
+) -> None:
+    path = tmp_path / f"unknown-write-policy-{schema_change}.duckdb"
+    if schema_change == "append_new_columns":
+        _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    else:
+        _seed(path, "SELECT 1")
+
+    config = DuckDBDestinationConfig(
+        type="duckdb",
+        database=str(path),
+        table="users",
+        mode="merge",
+        upsert_key=["id"],
+        manage_table=True,
+        on_schema_change="append_new_columns" if schema_change == "append_new_columns" else "fail",
+    )
+    destination = DuckDBDestination()
+    options = SyncOptions(write_policy_overrides={"missng": "fill_empty"})
+    try:
+        with pytest.raises(ValueError, match=r"names column\(s\) \['missng'\]"):
+            destination.load(
+                [{"id": 1, "name": "Ada", "email": "ada@example.com"}],
+                config,
+                options,
+            )
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert _rows(
+        path,
+        "SELECT table_name, column_name FROM information_schema.columns "
+        "WHERE table_name = 'users' ORDER BY ordinal_position",
+    ) == ([] if schema_change == "create" else [("users", "id"), ("users", "name")])
+
+
+def test_duckdb_diff_rejects_key_only_record_in_heterogeneous_update_only_batch(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "update-only-key-only-diff.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR); "
+        "INSERT INTO users VALUES (1, 'old'), (2, 'old')",
+    )
+    config = _config(path, mode="merge", key=["id"])
+    options = SyncOptions(match_policy="update_only")
+    records = [{"id": 1, "name": "new"}, {"id": 2}]
+
+    with pytest.raises(ValueError, match="update_only needs at least one non-key"):
+        compute_diff(records, config, options, limit=100)
+
+
 def test_duckdb_update_only_fail_transaction_reports_rollback_outcomes(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,

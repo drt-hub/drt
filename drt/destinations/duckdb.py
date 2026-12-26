@@ -628,6 +628,9 @@ class DuckDBDestination:
                 self._managed_normalize_identifier(column) not in self._managed_known_columns
                 for column in columns
             ):
+                self._validate_write_policy_overrides(
+                    sync_options, columns=list(self._managed_known_columns.values())
+                )
                 if dry_run:
                     simulated_info = [
                         (column, self._managed_known_types.get(normalized, ""))
@@ -695,6 +698,7 @@ class DuckDBDestination:
 
         if not info:
             sync_options._managed_table_missing = True
+            self._validate_write_policy_overrides(sync_options, columns=columns)
             if not config.manage_table:
                 message = (
                     f"Destination table {config.table!r} does not exist. Create it first, "
@@ -731,6 +735,10 @@ class DuckDBDestination:
             for column in columns
             if self._managed_normalize_identifier(column) not in catalog
         ]
+        override_columns = list(catalog.values())
+        if unseen and config.on_schema_change == "append_new_columns":
+            override_columns.extend(unseen)
+        self._validate_write_policy_overrides(sync_options, columns=override_columns)
         sync_options._managed_new_columns.update(unseen)
         if unseen and config.on_schema_change == "fail":
             raise ValueError(
@@ -1066,11 +1074,16 @@ class DuckDBDestination:
             [*update_columns, *self._upsert_key],
         )
 
-    def _validate_write_policy_overrides(self, sync_options: SyncOptions) -> None:
+    def _validate_write_policy_overrides(
+        self, sync_options: SyncOptions, *, columns: list[str] | None = None
+    ) -> None:
         """Reject an override typo against the real target column list."""
-        if not sync_options.write_policy_overrides or self._table_columns is None:
+        if not sync_options.write_policy_overrides:
             return
-        known = {column.casefold() for column in self._table_columns}
+        known_columns = self._table_columns if columns is None else columns
+        if known_columns is None:
+            return
+        known = {column.casefold() for column in known_columns}
         unknown = sorted(
             column
             for column in sync_options.write_policy_overrides
