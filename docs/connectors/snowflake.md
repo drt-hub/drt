@@ -170,7 +170,7 @@ sync:
   mode: replace            # replace_strategy defaults to truncate
 ```
 
-**`replace_strategy: swap`** — zero-downtime via Snowflake's atomic `ALTER TABLE … SWAP WITH`. drt builds a per-run shadow table `<table>__drt_swap_<16 hex characters>` with `CREATE TABLE … LIKE <table>` (which carries clustering keys), writes every batch into that shadow, then at end-of-sync swaps it over the original in a single atomic step and drops the old table. Readers see either the full old table or the full new table — never an empty or half-written one. A new shadow is never created with `OR REPLACE`, so overlapping runs cannot erase or mix one another's staged rows.
+**`replace_strategy: swap`** — zero-downtime via Snowflake's atomic `ALTER TABLE … SWAP WITH`. drt builds a per-run shadow table `<table>__drt_swap_<16 hex characters>` with `CREATE TABLE … LIKE <table>` (which carries clustering keys), writes every batch into that shadow, then at end-of-sync swaps it over the original in a single atomic step and drops the old table. Readers see either the full old table or the full new table — never an empty or half-written one. A new shadow is never created with `OR REPLACE`, so overlapping runs cannot erase or mix one another's staged rows. Overlapping runs of one table are not ordered: the run that cuts over last wins, even if it read older data. If the target table does not exist yet, runs write to it directly, so do not overlap the first run.
 
 ```yaml
 sync:
