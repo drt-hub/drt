@@ -67,7 +67,7 @@ dependencies = [
 
 [project.optional-dependencies]
 ai = ["anthropic>=1.0"]
-bigquery = ["google-cloud-bigquery>=3.0"]
+bigquery = ["google-cloud-bigquery>=3.14"]
 # DuckDB's Python conversion docs say fetching TIMESTAMPTZ needs pytz, which
 # DuckDB does not install itself: https://duckdb.org/docs/stable/clients/python/conversion.html
 duckdb = ["duckdb>=0.10", "pytz"]
