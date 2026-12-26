@@ -39,9 +39,8 @@ MAX_HOOK_SQL_LENGTH = 64 * 1024
 _DURATION_JSON_PATTERN = DURATION_JSON_PATTERN
 
 # Source hooks require a cancellation path in addition to a native statement
-# timeout.  ClickHouse and Snowflake currently have native timeout settings but
-# no safe callback that can interrupt a blocked client execute, so validation
-# rejects them until their adapters provide one.
+# timeout.  ClickHouse and Snowflake source hooks remain outside this static
+# matrix; Snowflake destination hooks use the warehouse's server-side timeout.
 SOURCE_HOOK_TYPES = frozenset(
     {
         "databricks",
@@ -53,7 +52,7 @@ SOURCE_HOOK_TYPES = frozenset(
         "sqlserver",
     }
 )
-DESTINATION_HOOK_TYPES = frozenset({"postgres"})
+DESTINATION_HOOK_TYPES = frozenset({"postgres", "snowflake"})
 MYSQL_DESTINATION_HOOKS_UNSUPPORTED = (
     "post_load is not supported for mysql yet; MySQL has no server-side statement timeout for DML"
 )
@@ -114,6 +113,90 @@ def validate_postgres_hook_sql_shape(sql: str) -> None:
             "PostgreSQL hook statements must not contain ';' except as one final "
             "terminator; put SQL that needs semicolons in a SQL function or view "
             "called by the hook."
+        )
+
+
+_SNOWFLAKE_DML_TYPES = frozenset({"INSERT", "UPDATE", "DELETE", "MERGE"})
+_SQL_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+
+
+def snowflake_hook_statement_type(sql: str) -> str | None:
+    """Return the top-level DML keyword for a Snowflake hook statement.
+
+    This is intentionally a small scanner, not a SQL parser.  It skips quoted
+    strings/identifiers and nested CTE bodies so a CTE-wrapped DML statement is
+    classified correctly, while comments at the beginning remain forbidden.
+    """
+    leading = sql.lstrip()
+    if leading.startswith(("--", "/*")):
+        raise HookSqlValidationError(
+            "Snowflake hook statements must not start with a SQL comment; "
+            "put the statement keyword first."
+        )
+    match = _SQL_WORD.match(leading)
+    if match is None:
+        return None
+    keyword = match.group(0).upper()
+    if keyword != "WITH":
+        return keyword
+
+    depth = 0
+    index = match.end()
+    quote: str | None = None
+    while index < len(leading):
+        char = leading[index]
+        if quote is not None:
+            if char == quote:
+                if index + 1 < len(leading) and leading[index + 1] == quote:
+                    index += 2
+                    continue
+                quote = None
+            index += 1
+            continue
+        if char in {"'", '"'}:
+            quote = char
+            index += 1
+            continue
+        if char == "-" and index + 1 < len(leading) and leading[index + 1] == "-":
+            newline = leading.find("\n", index + 2)
+            index = len(leading) if newline < 0 else newline + 1
+            continue
+        if char == "/" and index + 1 < len(leading) and leading[index + 1] == "*":
+            end_comment = leading.find("*/", index + 2)
+            index = len(leading) if end_comment < 0 else end_comment + 2
+            continue
+        if char == "(":
+            depth += 1
+            index += 1
+            continue
+        if char == ")":
+            depth = max(0, depth - 1)
+            index += 1
+            continue
+        if depth == 0:
+            word = _SQL_WORD.match(leading, index)
+            if word is not None:
+                candidate = word.group(0).upper()
+                if candidate in _SNOWFLAKE_DML_TYPES:
+                    return candidate
+                index = word.end()
+                continue
+        index += 1
+    return None
+
+
+def validate_snowflake_hook_sql_shape(sql: str) -> None:
+    """Validate the conservative single-DML Snowflake hook contract."""
+    validate_hook_sql_shape(sql)
+    stripped = sql.rstrip()
+    semicolon = stripped.find(";")
+    if semicolon >= 0 and semicolon != len(stripped) - 1:
+        raise HookSqlValidationError(
+            "Snowflake hook statements must be one DML statement with at most one trailing ';'."
+        )
+    if snowflake_hook_statement_type(sql) not in _SNOWFLAKE_DML_TYPES:
+        raise HookSqlValidationError(
+            "Snowflake hooks support only INSERT, UPDATE, DELETE, or MERGE statements."
         )
 
 
@@ -521,8 +604,11 @@ def hook_validation_errors(
                         sync_name=sync.name,
                         sync_run_id="validation-sync-run-id",
                     )
-                    if phase == "post_load" and sync.destination.type == "postgres":
-                        validate_postgres_hook_sql_shape(rendered_sql)
+                    if phase == "post_load":
+                        if sync.destination.type == "postgres":
+                            validate_postgres_hook_sql_shape(rendered_sql)
+                        elif sync.destination.type == "snowflake":
+                            validate_snowflake_hook_sql_shape(rendered_sql)
                 except ValueError as exc:
                     sync_errors.append(f"sync.hooks.{phase}[{index}]: {exc}")
         if sync_errors:

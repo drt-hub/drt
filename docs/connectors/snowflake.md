@@ -97,6 +97,29 @@ Requirements:
 - `upsert_key` columns identify a logical primary key — drt's `ON` clause uses them verbatim.
 - The destination user needs `INSERT`, `UPDATE`, and `MERGE` privileges on the target schema — **no `CREATE TABLE` of any kind**, unlike before #988.
 
+### Destination `post_load` hooks (ADR 0022 / #1431)
+
+Snowflake supports owner-opted-in `sync.hooks.post_load` on the normal write
+path. Hooks run after the destination load, finalizer, and runtime guards have
+succeeded, and never run during dry-run. Each item must be one DML statement —
+`INSERT`, `UPDATE`, `DELETE`, or `MERGE` (CTE-wrapped DML is allowed):
+
+```yaml
+sync:
+  hooks:
+    post_load:
+      - sql: "UPDATE analytics.activation SET synced_run = '{{ run_id }}'"
+        timeout: 30s
+```
+
+Before each item, drt sets Snowflake's server-side
+`STATEMENT_TIMEOUT_IN_SECONDS`; the phase uses a dedicated non-autocommit
+session and commits only after all items succeed. Snowflake rejects `SELECT`,
+`CALL`, DDL, transaction/session-control, and multi-statement hook text rather
+than weakening that timeout contract. Hook queries receive the sync `run_id`
+and `sync_run_id` in both the native `QUERY_TAG` and the SQL comment. Hook
+errors expose only a safe status/code, never SQL, result rows, or driver text.
+
 ### Mirror mode (differential delete, [#340](https://github.com/drt-hub/drt/issues/340) Step 4 — v0.7.7+)
 
 ```yaml

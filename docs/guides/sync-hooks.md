@@ -21,6 +21,14 @@ subject to the driver's connection/keepalive settings. BigQuery source hooks are
 not supported yet; its job-based timeout and cancellation semantics need a
 separate design.
 
+Snowflake destination hooks use the server-side
+`STATEMENT_TIMEOUT_IN_SECONDS` session parameter before each statement and run
+the phase with autocommit disabled. Snowflake accepts only one DML statement
+per item: `INSERT`, `UPDATE`, `DELETE`, or `MERGE` (including CTE-wrapped DML).
+`SELECT`, `CALL`, DDL, transaction/session-control statements, and
+multi-statement text are rejected before execution because their timeout or
+transaction behavior cannot be proven under this contract.
+
 Hook statements receive the same base query-tag payload as the sync's extract
 and write queries. The `post_load` comment additionally includes the execution
 `sync_run_id`; connectors with a native query-tag mechanism receive the same
@@ -56,7 +64,7 @@ and serve opt-ins use the shared invocation runner; the setting is never a
 client/request argument.
 
 `on_run_start` and `on_run_end` remain rejected as not executed yet. `post_load`
-is supported for PostgreSQL and for registered plugin destinations that declare
+is supported for PostgreSQL, Snowflake, and registered plugin destinations that declare
 the `SqlHookDestination.execute_hook` capability in this slice; MySQL is explicitly rejected
 because it has no server-side statement timeout for DML. Destinations without
 the SQL-hook capability are rejected during validation and again before a direct engine run
