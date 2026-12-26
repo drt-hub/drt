@@ -714,7 +714,7 @@ class SQLServerDestination(BaseSqlDestination):
             "SELECT c.name, ty.name FROM sys.columns AS c "
             "JOIN sys.tables AS t ON t.object_id = c.object_id "
             "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
-            "JOIN sys.types AS ty ON ty.user_type_id = c.user_type_id "
+            "JOIN sys.types AS ty ON ty.user_type_id = c.system_type_id "
             "WHERE s.name = %s AND t.name = %s"
         )
 
@@ -856,6 +856,7 @@ class SQLServerDestination(BaseSqlDestination):
                 )
             return result
 
+        skipped_indices: set[int] = set()
         offset = 0
         for run_columns, run_records in self._contiguous_signature_runs(records):
             if config.mode == "insert" and sync_options.mode != "mirror":
@@ -895,6 +896,7 @@ class SQLServerDestination(BaseSqlDestination):
                     schema,
                     records,
                     sync_options,
+                    skipped_indices,
                 )
             if not completed:
                 return result
@@ -1297,6 +1299,7 @@ class SQLServerDestination(BaseSqlDestination):
         schema: dict[str, str] | None,
         batch_records: list[dict[str, Any]],
         sync_options: SyncOptions,
+        skipped_indices: set[int],
     ) -> bool:
         assert config.upsert_key
         key_names = {self._managed_normalize_identifier(column) for column in config.upsert_key}
@@ -1334,6 +1337,7 @@ class SQLServerDestination(BaseSqlDestination):
                 if no_match:
                     result.skipped += 1
                     result.skipped_no_match += 1
+                    skipped_indices.add(base_index + index)
                 else:
                     result.success += 1
             except Exception as exc:
@@ -1341,7 +1345,12 @@ class SQLServerDestination(BaseSqlDestination):
                     self._raise_delivery_unknown(conn, exc)
                 self._record_row_error(result, base_index + index, record, exc)
                 self._rollback_replay_row_or_raise(conn)
-                self._mark_batch_aborted(result, batch_records, base_index + index)
+                self._mark_batch_aborted(
+                    result,
+                    batch_records,
+                    base_index + index,
+                    exclude_indices=frozenset(skipped_indices),
+                )
                 return False
         return True
 

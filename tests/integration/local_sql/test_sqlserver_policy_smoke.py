@@ -193,3 +193,33 @@ def test_sqlserver_fill_empty_preserves_nonempty_and_zero_values(sqlserver: Any)
         sqlserver,
         f"SELECT [id], [name], [score] FROM {bracket_quote_ident(table)} ORDER BY [id]",
     ) == [(1, "verified", 0), (2, "filled", 20), (3, "new", 30)]
+
+
+def test_sqlserver_fill_empty_resolves_user_defined_alias_type(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_fill_empty_alias"
+    alias_type = "dbo.drt_sqlserver_fill_empty_alias_type"
+    _drop(sqlserver, table)
+    _execute(sqlserver, f"DROP TYPE IF EXISTS {bracket_quote_ident(alias_type)}")
+    try:
+        _execute(sqlserver, f"CREATE TYPE {bracket_quote_ident(alias_type)} FROM NVARCHAR(100)")
+        _execute(
+            sqlserver,
+            f"CREATE TABLE {bracket_quote_ident(table)} ("
+            f"[id] INT NOT NULL PRIMARY KEY, [name] {bracket_quote_ident(alias_type)} NULL)",
+        )
+        _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (1, '   ')")
+
+        result = SQLServerDestination().load(
+            [{"id": 1, "name": "filled from alias"}],
+            _config(sqlserver, table, mode="merge", upsert_key=["id"]),
+            SyncOptions(write_policy="fill_empty"),
+        )
+
+        assert result.success == 1
+        assert _rows(
+            sqlserver,
+            f"SELECT [name] FROM {bracket_quote_ident(table)}",
+        ) == [("filled from alias",)]
+    finally:
+        _drop(sqlserver, table)
+        _execute(sqlserver, f"DROP TYPE IF EXISTS {bracket_quote_ident(alias_type)}")

@@ -6,7 +6,7 @@ import os
 import re
 import subprocess
 import sys
-from typing import Any
+from typing import Any, Literal, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -782,6 +782,51 @@ def test_sqlserver_match_policy_counts_no_match_without_opposite_write(
     conn.commit.assert_called_once()
 
 
+@pytest.mark.parametrize("policy", ["update_only", "create_only"])
+@patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_fail_abort_excludes_a_prior_match_policy_skip(
+    mock_connect: MagicMock, policy: str
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = [
+        [("id", "int", 0, 0, 0), ("name", "nvarchar", 0, 0, 0)],
+        [("pk_users", "id")],
+        [("id", "Latin1_General_100_CI_AS")],
+    ]
+
+    def execute(statement: str, params: Any = None) -> None:
+        if policy == "update_only" and statement.startswith("UPDATE"):
+            if params is not None and params[-1] == 2:
+                raise RuntimeError("row-local failure")
+            cur.rowcount = 0
+        elif policy == "create_only" and statement.startswith("INSERT"):
+            assert params is not None
+            if params[0] == 2:
+                raise RuntimeError("row-local failure")
+
+    cur.execute.side_effect = execute
+    if policy == "create_only":
+        cur.fetchone.side_effect = [(1,), (1,), None]
+    mock_connect.return_value = conn
+
+    result = SQLServerDestination().load(
+        [{"id": 1, "name": "existing"}, {"id": 2, "name": "bad"}],
+        _config(mode="merge", upsert_key=["id"]),
+        SyncOptions(
+            match_policy=cast(Literal["update_only", "create_only"], policy), on_error="fail"
+        ),
+    )
+
+    assert (result.success, result.failed, result.skipped, result.skipped_no_match) == (
+        0,
+        1,
+        1,
+        1,
+    )
+    assert [error.batch_index for error in result.row_errors] == [1]
+    assert result.row_errors[0].error_message == "row-local failure"
+
+
 def test_sqlserver_batch_replay_does_not_double_count_policy_skips() -> None:
     conn, cur = _connection()
     update_calls = 0
@@ -847,6 +892,23 @@ def test_sqlserver_fill_empty_uses_target_type_safe_cases(mock_connect: MagicMoc
     assert "[name] IS NULL OR LTRIM(RTRIM(CONVERT(NVARCHAR(MAX), [name]))) = N''" in update_sql
     assert "[score] IS NULL THEN %s ELSE [score] END" in update_sql
     conn.commit.assert_called_once()
+
+
+def test_sqlserver_fill_empty_type_probe_resolves_aliases_to_system_types() -> None:
+    destination = SQLServerDestination()
+    _conn, cur = _connection()
+    cur.fetchall.return_value = [("name", "nvarchar")]
+
+    fill_cols, string_fill_cols = destination._fill_empty_columns(
+        cur,
+        _config(),
+        SyncOptions(write_policy="fill_empty"),
+        ["name"],
+    )
+
+    assert fill_cols == {"name"}
+    assert string_fill_cols == {"name"}
+    assert "ty.user_type_id = c.system_type_id" in cur.execute.call_args.args[0]
 
 
 def test_sqlserver_policy_capabilities_and_parameter_guards() -> None:
