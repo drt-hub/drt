@@ -1,5 +1,23 @@
 # ADR 0022 — Pre/post-sync hooks and run-level hooks
 
+## Status amendment — 2026-12-26 (Snowflake destination post_load)
+
+Snowflake now implements the destination `post_load` capability. Its hook
+executor opens a fresh tagged session, disables autocommit for the phase, sets
+Snowflake's server-side `STATEMENT_TIMEOUT_IN_SECONDS` immediately before
+each statement, and commits only after all statements succeed. To keep that
+contract enforceable, Snowflake accepts only one single DML statement per hook
+item: `INSERT`, `UPDATE`, `DELETE`, or `MERGE` (including CTE-wrapped DML).
+`SELECT`, `CALL`, DDL, transaction/session-control statements, and
+multi-statement text are rejected before authored SQL is sent to Snowflake.
+Timeouts use Snowflake's stable server timeout classification, and driver
+messages, SQL text, and result content remain outside safe hook outcomes.
+
+The existing owner opt-in, finalizer ordering, dry-run skip, state-promotion
+ordering, query-tag, and content-free error contracts are unchanged. This is a
+Snowflake destination-only addition; Snowflake source hooks remain rejected by
+the static source capability matrix.
+
 ## Status amendment — 2026-12-22 (PR 4 first slice)
 
 PR 4's first slice extracts the CLI per-sync preparation into the shared
@@ -279,13 +297,15 @@ cancellation callback for a blocked execute; a native statement timeout alone
 does not give drt a bounded wait. BigQuery's job-based timeout and cancellation
 semantics need a separate design. It also rejects REST API, Delta Lake and
 Iceberg source/run hooks. Destination hooks require a
-`QueryableDestination` and a new hook executor capability; the built-in first
-release is therefore PostgreSQL only. MySQL is deliberately rejected because
-it has no server-side statement timeout for DML. ClickHouse, Snowflake,
-Databricks, BigQuery and every SaaS/file/queue destination are rejected in the
-first destination slice. Validation names the phase and unsupported connector
-before an invocation starts; direct library calls repeat the capability check
-defensively.
+`QueryableDestination` and a new hook executor capability. The built-in
+destination implementations are PostgreSQL and Snowflake. MySQL is
+deliberately rejected because it has no server-side statement timeout for DML.
+Snowflake is limited to single DML statements because its other statement
+shapes cannot join this executor's timeout and transaction contract without
+weakening it. ClickHouse, Databricks, BigQuery and every SaaS/file/queue
+destination remain outside this destination slice. Validation names the phase
+and unsupported connector before an invocation starts; direct library calls
+repeat the capability check defensively.
 
 ### 2. Add capabilities; do not widen frozen Protocols
 
@@ -663,7 +683,7 @@ when hooks are absent; no existing artifact ever gains SQL text.
 |---:|---|---|
 | 1 | Config, rendering and validation | **Complete (#1380).** Add strict hook models under `SyncOptions`/`ProjectConfig`, generated schemas, duration bounds, dedicated strict Jinja context, trusted hook vars, project-aware capability validation, fingerprint digests and secret-scanner coverage. No execution. |
 | 2 | Source capability and lifecycle | **Complete (this PR).** Add `SqlHookSource`, implement the seven cancellable SQL sources, query tags, transaction/timeout/cancellation behavior, and place `pre_extract` before either extraction path on the normal CLI `drt run` write path. BigQuery is deferred because its job-based timeout and cancellation semantics need a separate design. `run_sync()` defaults to hooks disabled; unsupported entry points fail closed before extraction. Tests prove no extraction/state/finalizer on failure, validated all-success outcomes, safe errors, and MySQL cancellation. |
-| 3 | Destination capability and partial failure | **Slice 3a:** Add `SqlHookDestination` for PostgreSQL only, with transaction-local server-side `statement_timeout` and SQLSTATE `57014` timeout mapping; execute after all finalizers/guards but before diff/state promotion, carry partial results through exceptions, and cover zero-row, mirror, replace, guard, `on_error` and timeout cases. MySQL is rejected because it has no server-side statement timeout for DML; other destination implementations remain follow-ups. |
+| 3 | Destination capability and partial failure | **Complete (PostgreSQL + Snowflake):** Add `SqlHookDestination` with server-side per-statement timeout mapping; Snowflake accepts only single DML statements and runs them in one dedicated non-autocommit session. Execute after all finalizers/guards but before diff/state promotion, carry partial results through exceptions, and cover zero-row, mirror, replace, guard, `on_error`, timeout, tagging and unsupported-shape cases. MySQL remains rejected because it has no server-side statement timeout for DML. |
 | 4 | Shared invocation runner | Move once-per-invocation orchestration behind one service used by CLI, MCP, serve, Airflow and Prefect; add run hooks, `--threads` barriers, `--fail-fast`/signal behavior and one-sync invocation semantics. |
 | 5 | Apply and exact replay | Keep plan/replan hook-free; run source hooks only after claim, reverify after them, prevent double execution, skip source hooks for exact replay, run destination `post_load`, and bind hook digests without storing SQL. |
 | 6 | Safe observability and docs | Add safe hook outcomes to results/history/run-results/alerts/spans, optional `HookObserver`, invocation summaries, and structural omission of hook SQL from docs raw YAML, manifest and every full-label path. Add leak-focused tests using secrets in templates, driver errors and block scalars. |

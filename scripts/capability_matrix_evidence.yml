@@ -128,6 +128,7 @@ destinations:
     tests:
       - tests/unit/test_snowflake.py
       - tests/unit/test_snowflake_destination.py
+      - tests/unit/test_destination_hooks.py
       - tests/unit/test_runtime_guards_snowflake.py
       - tests/unit/test_state_warehouse_snowflake.py
       - tests/unit/test_plan_coverage.py
@@ -140,8 +141,10 @@ destinations:
       - tests/integration/dwh/test_snowflake_swap_concurrent_smoke.py
       - tests/integration/dwh/test_snowflake_warehouse_state_smoke.py
       - tests/integration/dwh/test_snowflake_write_policy_smoke.py
+      - tests/integration/dwh/test_snowflake_destination_hooks_smoke.py
     notes:
       - No destination manage_table field; managed-table primitives are source-side only.
+      - Destination post_load hooks accept only single INSERT/UPDATE/DELETE/MERGE statements; the server-side statement timeout and native QUERY_TAG are covered by unit tests and the credential-gated live smoke.
   databricks:
     evidence_tier: live cloud smoke
     tests:

@@ -20,6 +20,7 @@ from drt.destinations.snowflake import (
     _rows_per_merge_chunk,
 )
 from drt.destinations.sql_base import BaseSqlDestination
+from drt.sources.base import HookExecutionStatement, SqlHookExecutionError
 
 
 @pytest.fixture(autouse=True)
@@ -83,6 +84,10 @@ def _mocked_snowflake_modules(conn: MagicMock | None = None) -> dict[str, MagicM
         mock_connector.connect.return_value = conn
     mock_module.connector = mock_connector
     return {"snowflake": mock_module, "snowflake.connector": mock_connector}
+
+
+class _SnowflakeTimeoutError(Exception):
+    errno = 604
 
 
 def test_snowflake_subclasses_sql_base() -> None:
@@ -179,6 +184,101 @@ class TestSnowflakeDestinationConfig:
 
     def test_describe_uses_schema(self) -> None:
         assert _config().describe() == "snowflake (ANALYTICS.PUBLIC.USER_SCORES)"
+
+
+class TestSnowflakeDestinationHooks:
+    def test_executes_tagged_dml_with_server_side_timeout(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        conn = _fake_conn()
+        monkeypatch.setattr(SnowflakeDestination, "_connect", MagicMock(return_value=conn))
+
+        outcomes = SnowflakeDestination().execute_hook(
+            [HookExecutionStatement("UPDATE audit SET value = 1", 5.0)],
+            _config(),
+            {"phase": "post_load"},
+            {"sync": "users", "run_id": "run-1", "sync_run_id": "sync-1"},
+        )
+
+        assert outcomes[0].status == "success"
+        assert conn.autocommit.call_args.args == (False,)
+        assert [call.args[0] for call in conn._cur.execute.call_args_list] == [
+            "ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 5",
+            "/* drt sync=users run_id=run-1 sync_run_id=sync-1 "
+            "hook_phase=post_load */\nUPDATE audit SET value = 1",
+        ]
+        assert conn.commit.called
+        assert not conn.rollback.called
+        conn.close.assert_called_once_with()
+
+    @pytest.mark.parametrize(
+        "sql",
+        [
+            "SELECT 1",
+            "CALL refresh_view()",
+            "CREATE TABLE audit (id INTEGER)",
+            "UPDATE a SET x=1; DELETE FROM a",
+        ],
+    )
+    def test_rejects_non_dml_or_multi_statement_before_sending_sql(
+        self, monkeypatch: pytest.MonkeyPatch, sql: str
+    ) -> None:
+        conn = _fake_conn()
+        monkeypatch.setattr(SnowflakeDestination, "_connect", MagicMock(return_value=conn))
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            SnowflakeDestination().execute_hook(
+                [HookExecutionStatement(sql, 5.0)],
+                _config(),
+                {"phase": "post_load"},
+                None,
+            )
+
+        assert raised.value.outcome.error_code == "hook_statement_not_allowed"
+        assert "secret" not in str(raised.value)
+        assert all("SELECT 1" not in call.args[0] for call in conn._cur.execute.call_args_list)
+        conn.rollback.assert_called_once_with()
+
+    def test_maps_snowflake_server_timeout_without_driver_text(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        conn = _fake_conn()
+        timeout = _SnowflakeTimeoutError("server error contains secret SQL")
+        conn._cur.execute.side_effect = [None, timeout]
+        monkeypatch.setattr(SnowflakeDestination, "_connect", MagicMock(return_value=conn))
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            SnowflakeDestination().execute_hook(
+                [HookExecutionStatement("DELETE FROM audit", 1.0)],
+                _config(),
+                {"phase": "post_load"},
+                None,
+            )
+
+        assert raised.value.outcome.status == "timeout"
+        assert raised.value.outcome.error_code == "hook_timed_out"
+        assert "secret SQL" not in str(raised.value)
+        conn.rollback.assert_called_once_with()
+
+    def test_native_query_tag_contains_hook_phase_and_run_id(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        conn = _fake_conn()
+        connect = MagicMock(return_value=conn)
+        monkeypatch.setattr(SnowflakeDestination, "_connect", connect)
+
+        SnowflakeDestination().execute_hook(
+            [HookExecutionStatement("INSERT INTO audit VALUES (1)", 5.0)],
+            _config(),
+            {"phase": "post_load"},
+            {"sync": "users", "run_id": "run-1"},
+        )
+
+        assert connect.call_args.kwargs["query_tags"] == {
+            "sync": "users",
+            "run_id": "run-1",
+            "hook_phase": "post_load",
+        }
 
 
 # ---------------------------------------------------------------------------
