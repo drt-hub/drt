@@ -170,7 +170,7 @@ sync:
   mode: replace            # replace_strategy defaults to truncate
 ```
 
-**`replace_strategy: swap`** — zero-downtime via Snowflake's atomic `ALTER TABLE … SWAP WITH`. drt builds a shadow table `<table>__drt_swap` with `CREATE OR REPLACE TABLE … LIKE <table>` (which carries clustering keys), writes every batch into the shadow, then at end-of-sync swaps the shadow over the original in a single atomic step and drops the old table. Readers see either the full old table or the full new table — never an empty or half-written one.
+**`replace_strategy: swap`** — zero-downtime via Snowflake's atomic `ALTER TABLE … SWAP WITH`. drt builds a per-run shadow table `<table>__drt_swap_<16 hex characters>` with `CREATE TABLE … LIKE <table>` (which carries clustering keys), writes every batch into that shadow, then at end-of-sync swaps it over the original in a single atomic step and drops the old table. Readers see either the full old table or the full new table — never an empty or half-written one. A new shadow is never created with `OR REPLACE`, so overlapping runs cannot erase or mix one another's staged rows. Overlapping runs of one table are not ordered: the run that cuts over last wins, even if it read older data. If the target table does not exist yet, runs write to it directly, so do not overlap the first run.
 
 ```yaml
 sync:
@@ -181,7 +181,7 @@ sync:
 - **Grants are preserved** — `SWAP WITH` exchanges the underlying objects, not the names, so **role privileges (grants)** on the original table name survive the swap. No grant re-application needed.
 - **Clustering keys are carried** by `CREATE … LIKE` — but **masking / row-access policies and tags are not** (the shadow is built fresh via `LIKE`, which doesn't copy them). If your target table relies on column policies, re-apply them after the swap or front the table with a policy-bearing view.
 - **First run** (target table doesn't exist yet) falls through to a direct write into the target and skips the swap.
-- **Interrupted swaps** leave a `<table>__drt_swap` shadow; `drt clean --orphans` lists and drops them (only `__drt_swap`-suffixed tables are eligible).
+- **Interrupted or failed pre-cutover swaps** clean up their own shadow on a best-effort basis; a DROP failure is warned about. A shadow can remain after process loss, and a cutover whose delivery is unknown is deliberately left recoverable. `drt clean --orphans` lists both the legacy fixed `<table>__drt_swap` name and exact per-run `<table>__drt_swap_<16 lowercase hex>` names for this table. Review the list and do not use `--execute` while a swap sync is running; only these exact patterns in the configured schema are eligible. Once three leftovers exist for a table, a new swap stops before creating another shadow.
 
 Swap requires `mode: replace` (enforced by config validation). The same `replace_strategy: swap` is supported on Postgres, MySQL, and ClickHouse.
 
