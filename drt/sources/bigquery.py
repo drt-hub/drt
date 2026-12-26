@@ -10,6 +10,7 @@ Authentication methods:
 from __future__ import annotations
 
 import hashlib
+import logging
 import math
 import os
 import re
@@ -99,6 +100,9 @@ def _diff_hash_expr(columns: list[str], alias: str) -> str:
         )
     ]
     return f"FARM_FINGERPRINT(TO_JSON_STRING(STRUCT({', '.join(fields)})))"
+
+
+logger = logging.getLogger(__name__)
 
 
 class BigQuerySource:
@@ -293,6 +297,12 @@ class BigQuerySource:
                     if process_interrupt:
                         raise
                     timed_out = isinstance(error, (TimeoutError, FutureTimeoutError))
+                    if reconciliation not in ("success", "failed"):
+                        logger.warning(
+                            "BigQuery hook job %s: final state unknown. It may still be "
+                            "running or commit; check it before running this sync again.",
+                            job_id,
+                        )
                     if reconciliation == "success":
                         outcome = HookStatementOutcome(
                             phase,

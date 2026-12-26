@@ -332,7 +332,7 @@ class TestSourceHooks:
         ]
 
     def test_unknown_job_outcome_is_failed_and_not_retried(
-        self, monkeypatch: pytest.MonkeyPatch
+        self, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
     ) -> None:
         job = _FakeHookJob(result_error=TimeoutError(), terminal=False)
         source, client = self._source_with_job(monkeypatch, job)
@@ -349,6 +349,7 @@ class TestSourceHooks:
         assert raised.value.outcome.error_code == "hook_job_outcome_unknown"
         assert len(client.query_calls) == 1
         assert len(job.result_calls) == 1
+        assert client.query_calls[0][1]["job_id"] in caplog.text
 
     def test_cancel_failure_is_unknown_and_not_retried(
         self, monkeypatch: pytest.MonkeyPatch
