@@ -4254,6 +4254,9 @@ def _run_sync_body(
     post_load_skipped = (
         total_result.interrupted
         or contract_failed
+        # --limit loads a prefix only; a hook that rebuilds or cleans up the
+        # table would act on an incomplete load.
+        or extract_limit is not None
         or not total_result._stream_consumed
         or (sync.sync.on_error == "fail" and total_result.failed > 0)
     )
