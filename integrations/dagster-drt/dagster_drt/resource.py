@@ -17,6 +17,7 @@ from dagster import (
     AssetKey,
     AssetMaterialization,
     ConfigurableResource,
+    EnvVar,
     MaterializeResult,
     MetadataValue,
     OpExecutionContext,
@@ -60,7 +61,8 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
             ``DrtConfig`` in the Dagster UI.
         allow_hooks: Constructor argument, code only: owner opt-in for SQL
             hooks. Defaults to False; neither sync YAML nor Dagster run config
-            can set it.
+            can set it. With either approval set, run config also cannot
+            change ``project_dir``.
         allow_ai_execution: Explicit code-level owner opt-in for realtime AI.
             Defaults to False and is never read from sync YAML. ``claude_code``
             remains refused outside ``drt run``.
@@ -87,6 +89,20 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
         # Dagster-internal: if it changes, approved syncs are refused again (fail
         # closed) and the approvals test fails.
         out = super()._with_updated_values(values)
+        # The approvals cover the project the code named. Run config can replace
+        # public fields, so it must not move them to another project.
+        if self._allow_hooks or self._allow_ai_execution:
+            # An EnvVar stays unresolved on some of Dagster's copies, so
+            # compare the paths they point to.
+            declared, updated = (
+                (value.get_value() or "") if isinstance(value, EnvVar) else value
+                for value in (self.project_dir, out.project_dir)
+            )
+            if updated != declared:
+                raise ValueError(
+                    "project_dir cannot be changed by run config when allow_hooks or "
+                    "allow_ai_execution is set; set it in code."
+                )
         out._allow_hooks = self._allow_hooks
         out._allow_ai_execution = self._allow_ai_execution
         return out

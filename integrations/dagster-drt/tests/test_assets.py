@@ -1220,3 +1220,44 @@ def test_resource_approvals_cannot_come_from_run_config() -> None:
     materialize([probe], resources={"drt": approved}, run_config=override)
 
     assert seen == [(False, False), (True, True)]
+
+
+def test_run_config_cannot_move_approvals_to_another_project(monkeypatch) -> None:
+    from dagster import EnvVar, asset, materialize
+    from dagster_drt.resource import DagsterDrtResource
+
+    seen: list[str] = []
+
+    @asset
+    def probe(drt: DagsterDrtResource) -> None:
+        seen.append(drt.project_dir)
+
+    def override(path: str) -> dict:
+        return {"resources": {"drt": {"config": {"project_dir": path}}}}
+
+    for approval in ("allow_hooks", "allow_ai_execution"):
+        approved = DagsterDrtResource(project_dir="owner", **{approval: True})
+        failed = materialize(
+            [probe],
+            resources={"drt": approved},
+            run_config=override("elsewhere"),
+            raise_on_error=False,
+        )
+        assert not failed.success
+    assert seen == []
+
+    # Without approvals the override keeps working.
+    materialize(
+        [probe],
+        resources={"drt": DagsterDrtResource(project_dir="owner")},
+        run_config=override("elsewhere"),
+    )
+    # An EnvVar declared in code is not a change.
+    monkeypatch.setenv("DRT_TEST_PROJECT", "from-env")
+    materialize(
+        [probe],
+        resources={
+            "drt": DagsterDrtResource(project_dir=EnvVar("DRT_TEST_PROJECT"), allow_hooks=True)
+        },
+    )
+    assert seen == ["elsewhere", "from-env"]
