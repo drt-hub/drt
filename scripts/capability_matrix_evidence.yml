@@ -55,8 +55,9 @@ destinations:
       - tests/unit/test_sqlserver_destination.py
       - tests/unit/test_plan_coverage.py
       - tests/integration/local_sql/test_sqlserver_destination_smoke.py
+      - tests/integration/local_sql/test_sqlserver_policy_smoke.py
     notes:
-      - Only truncate replace is supported; preflight refuses foreign-key references, security policies, system-versioned tables, or missing ALTER permission before deleting. Mirror remains unsupported.
+      - Keyed SQL Server merge supports fill_empty and all match_policy values; only truncate replace is supported. Preflight refuses foreign-key references, security policies, system-versioned tables, or missing ALTER permission before deleting. Mirror and swap remain unsupported.
   clickhouse:
     evidence_tier: real local container
     tests:

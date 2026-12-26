@@ -36,6 +36,34 @@ metadata before every merge. This constraint check is mandatory even when
 so merge performs this one key-metadata read before writing.
 `mode: insert` is append-only and does not imply idempotency.
 
+### Match and write policies
+
+SQL Server keyed merges support all three `sync.match_policy` values:
+
+```yaml
+sync:
+  match_policy: update_only  # upsert | update_only | create_only
+  write_policy: fill_empty   # overwrite | fill_empty
+```
+
+`update_only` updates only an existing key and counts a missing destination row
+as `skipped_no_match`; it never inserts. `create_only` inserts only when the
+configured key is absent and leaves an existing row untouched. The existence
+probe uses SQL Server's ordinary key equality, so case-insensitive collations
+and trailing-space rules match the target unique key. A collision on another
+unique constraint remains a normal row failure rather than being misclassified
+as a policy skip.
+
+Both policies require `destination.mode: merge`; SQL Server rejects them with
+append-only `mode: insert`, `sync.mode: replace`, or `sync.mode: mirror` during
+configuration validation. SQL Server also rejects `fill_empty` for append-only
+destinations because there is no existing value to preserve.
+
+`fill_empty` updates a destination column only when it is NULL. For character
+columns, blank and space-only values are empty too. Non-character values such
+as numeric zero are preserved. New rows are inserted normally, and
+`write_policy_overrides` can select individual non-key columns.
+
 The sync-level `mode: replace` supports `replace_strategy: truncate` only:
 
 ```yaml

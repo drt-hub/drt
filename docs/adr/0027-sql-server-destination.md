@@ -3,11 +3,12 @@
 > Amendment for issue [#1461](https://github.com/drt-hub/drt/issues/1461): SQL
 > Server now supports `sync.mode: replace` with `replace_strategy: truncate`
 > only; `replace_strategy: swap` remains unsupported. Mirror remains deferred. The
+> keyed merge also supports `sync.match_policy` and `sync.write_policy: fill_empty`;
 > implementation and SQL Server 2022 container tests are in
 > `drt/destinations/sqlserver.py` and
-> `tests/integration/local_sql/test_sqlserver_destination_smoke.py`.
+> `tests/integration/local_sql/test_sqlserver_policy_smoke.py`.
 
-- **Status:** Accepted 2026-12-14 (owner approved; insert, keyed merge, managed tables, and truncate replace shipped in v1.5.0; swap and mirror remain deferred)
+- **Status:** Accepted 2026-12-14 (owner approved; insert, keyed merge, managed tables, truncate replace, `match_policy`, and `fill_empty` shipped; swap and mirror remain deferred)
 - **Issue:** TBD
 - **Relates to:** [ADR 0007](0007-protocol-stability-policy.md) (frozen
   Protocols and additive capabilities), [ADR 0016](0016-managed-destination-tables.md)
@@ -411,9 +412,14 @@ The first-release behavior is:
   read-back and delete guards are tested. `tracked` and `diff` remain rejected
   until SQL Server-specific state/staging and exact removed-key paths are
   implemented. Never silently fall back from an unsupported strategy.
-- `sync.write_policy: fill_empty` and non-default `match_policy` remain
-  unsupported until conditional update semantics, NULL/empty-string behavior,
-  generated columns, and row counts are tested on SQL Server.
+- `sync.write_policy: fill_empty` and non-default `match_policy` are supported
+  on keyed `destination.mode: merge`. `update_only` uses the matched-row
+  `UPDATE` result; `create_only` uses a normal-equality, collation-aware
+  existence probe before inserting; policy skips are reported as
+  `skipped_no_match`. `fill_empty` uses target type metadata so character
+  blanks are conditional while non-character non-NULL values (including zero)
+  remain unchanged. Append-only, replace, and mirror shapes are rejected before
+  any write.
 
 ### 7. Managed DDL follows ADR 0016; query read-back and plan coverage remain separate
 
