@@ -2365,3 +2365,27 @@ def test_update_only_fails_when_row_count_is_unavailable(mock_connect: MagicMock
 
     assert (result.success, result.failed, result.skipped_no_match) == (0, 1, 0)
     assert "row counts suppressed" in result.row_errors[0].error_message
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_misspelled_write_policy_override_writes_nothing(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = [
+        [("id", "int", 0, 0, 0), ("name", "nvarchar", 0, 0, 0)],
+        [("pk_users", "id")],
+        [("id", None)],
+        [("id", "int"), ("name", "nvarchar")],
+    ]
+    mock_connect.return_value = conn
+
+    with pytest.raises(ValueError, match="nmae"):
+        SQLServerDestination().load(
+            [{"id": 1, "name": "Ada"}],
+            _config(mode="merge", upsert_key=["id"], introspect_schema=False),
+            SyncOptions(write_policy_overrides={"nmae": "fill_empty"}),
+        )
+
+    assert not any(
+        call.args[0].startswith(("UPDATE", "INSERT")) for call in cur.execute.call_args_list
+    )
+    conn.commit.assert_not_called()

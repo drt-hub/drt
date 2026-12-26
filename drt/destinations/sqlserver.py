@@ -829,6 +829,16 @@ class SQLServerDestination(BaseSqlDestination):
         schema = self._resolve_schema(config)
         result = SyncResult()
         if config.mode == "merge":
+            if sync_options.write_policy_overrides:
+                # A misspelled override would leave the intended column on the
+                # default policy, which may overwrite. Check against the catalog
+                # itself, so this also holds with introspect_schema: false.
+                cur.execute(
+                    self._fill_empty_type_query(), _split_table(config.table, config.schema_)
+                )
+                self._validate_write_policy_overrides(
+                    sync_options, {str(row[0]): str(row[1]) for row in cur.fetchall()}
+                )
             key_names = {
                 self._managed_normalize_identifier(column) for column in config.upsert_key or []
             }
