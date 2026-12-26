@@ -1080,7 +1080,7 @@ def compute_diff(
         if existing is None:
             if match_policy != "update_only":
                 added.append(record)
-            if track_writes:
+            if track_writes and match_policy != "update_only":
                 dest_by_key[key] = record  # a later duplicate sees the inserted row
             continue
         if match_policy == "create_only":

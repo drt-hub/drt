@@ -22,7 +22,8 @@ import pytest
 duckdb = pytest.importorskip("duckdb")
 
 from drt.cli.output import diff_to_dict  # noqa: E402
-from drt.config.models import DuckDBDestinationConfig, SyncOptions  # noqa: E402
+from drt.config.credentials import BigQueryProfile  # noqa: E402
+from drt.config.models import DuckDBDestinationConfig, SyncConfig, SyncOptions  # noqa: E402
 from drt.destinations.duckdb import (  # noqa: E402
     DuckDBDestination,
     DuckDBDestinationError,
@@ -53,6 +54,7 @@ from drt.destinations.query import (  # noqa: E402
 )
 from drt.engine.diff import compute_diff  # noqa: E402
 from drt.engine.plan import build_plan  # noqa: E402
+from drt.engine.sync import run_sync  # noqa: E402
 
 
 def _config(path: Path, *, table: str = "users", mode: str = "insert", key=None):
@@ -188,6 +190,387 @@ def test_duckdb_diff_and_plan_match_policy_and_fill_empty_run(tmp_path: Path) ->
     assert plan.available
     assert plan.summary["update"] == 1
     assert plan.summary["create"] == 0
+
+
+def test_duckdb_diff_does_not_synthesize_update_only_rows_across_batches(
+    tmp_path: Path,
+) -> None:
+    """Repeated absent keys remain skipped when source batches are accumulated."""
+    path = tmp_path / "update-only-batch-diff.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    config = _config(path, mode="merge", key=["id"])
+
+    class RepeatedKeySource:
+        def extract(
+            self, query: str, profile: Any, *, query_tags: dict[str, str] | None = None
+        ) -> Any:
+            del query, profile, query_tags
+            yield {"id": 7, "name": None}
+            yield {"id": 7, "name": "second"}
+
+    sync = SyncConfig(
+        name="repeated_absent_update_only",
+        model="SELECT 1",
+        destination=config,
+        sync=SyncOptions(
+            batch_size=1,
+            match_policy="update_only",
+            write_policy="fill_empty",
+        ),
+    )
+    result = run_sync(
+        sync,
+        RepeatedKeySource(),
+        DuckDBDestination(),
+        BigQueryProfile(type="bigquery", project="project", dataset="dataset"),
+        tmp_path,
+        dry_run=True,
+        compute_diff=True,
+    )
+
+    assert result.diff is not None
+    assert result.diff.added == []
+    assert result.diff.updated == []
+    assert result.diff.total_source_rows == 2
+    assert result.diff.total_destination_rows == 0
+
+
+def test_duckdb_upsert_fill_empty_uses_relation_qualified_target(tmp_path: Path) -> None:
+    path = tmp_path / "upsert-fill-empty.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR); "
+        "INSERT INTO users VALUES (1, NULL)",
+    )
+    config = _config(path, mode="merge", key=["id"])
+    destination = DuckDBDestination()
+    options = SyncOptions(write_policy="fill_empty")
+    try:
+        result = destination.load([{"id": 1, "name": "filled"}], config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert result.success == 1
+    assert _rows(path, "SELECT id, name FROM users") == [(1, "filled")]
+
+
+def test_duckdb_match_policy_rejects_unknown_policy_and_key_only_update(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "match-policy-defensive-errors.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    config = _config(path, mode="merge", key=["id"])
+    destination = DuckDBDestination()
+
+    unknown = SyncOptions()
+    object.__setattr__(unknown, "match_policy", "not_a_policy")
+    try:
+        with pytest.raises(ValueError, match="Unsupported DuckDB match_policy: not_a_policy"):
+            destination.load([{"id": 1}], config, unknown)
+    finally:
+        destination.reset_write_state(config, unknown)
+
+    update_only = SyncOptions(match_policy="update_only")
+    try:
+        with pytest.raises(ValueError, match="update_only needs at least one non-key"):
+            destination.load([{"id": 1}], config, update_only)
+    finally:
+        destination.reset_write_state(config, update_only)
+
+
+def test_duckdb_rejects_unknown_write_policy_override_against_real_table(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "unknown-write-policy-override.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    config = _config(path, mode="merge", key=["id"])
+    destination = DuckDBDestination()
+    options = SyncOptions(write_policy_overrides={"missing": "fill_empty"})
+    try:
+        with pytest.raises(ValueError, match=r"names column\(s\) \['missing'\]"):
+            destination.load([{"id": 1, "name": "Ada"}], config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+
+def test_duckdb_update_only_fail_transaction_reports_rollback_outcomes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "update-only-fail-transaction.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR); "
+        "INSERT INTO users VALUES (1, 'old'), (2, 'old')",
+    )
+    real_connection = duckdb.connect(str(path))
+    update_count = 0
+
+    def fail_third_update(query: str) -> None:
+        nonlocal update_count
+        if "UPDATE" in query.upper():
+            update_count += 1
+            if update_count == 3:
+                raise RuntimeError("forced update failure")
+
+    destination = DuckDBDestination()
+    _destination_with_proxy(
+        destination,
+        path,
+        real_connection,
+        monkeypatch,
+        on_execute=fail_third_update,
+    )
+    config = _config(path, mode="merge", key=["id"])
+    options = SyncOptions(match_policy="update_only", on_error="fail")
+    try:
+        result = destination.load(
+            [
+                {"id": 99, "name": "absent"},
+                {"id": 1, "name": "updated"},
+                {"id": 2, "name": "failed"},
+                {"id": 3, "name": "unattempted"},
+            ],
+            config,
+            options,
+        )
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert (result.success, result.failed, result.skipped, result.skipped_no_match) == (
+        0,
+        2,
+        2,
+        1,
+    )
+    assert result.unattempted == [3]
+    assert _rows(path, "SELECT id, name FROM users ORDER BY id") == [(1, "old"), (2, "old")]
+
+
+def test_duckdb_update_only_skip_handles_success_no_match_and_row_error(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "update-only-skip-transaction.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR); "
+        "INSERT INTO users VALUES (1, 'old'), (2, 'old')",
+    )
+    real_connection = duckdb.connect(str(path))
+    update_count = 0
+
+    def fail_third_update(query: str) -> None:
+        nonlocal update_count
+        if "UPDATE" in query.upper():
+            update_count += 1
+            if update_count == 3:
+                raise RuntimeError("forced row failure")
+
+    destination = DuckDBDestination()
+    _destination_with_proxy(
+        destination,
+        path,
+        real_connection,
+        monkeypatch,
+        on_execute=fail_third_update,
+    )
+    config = _config(path, mode="merge", key=["id"])
+    options = SyncOptions(match_policy="update_only", on_error="skip")
+    try:
+        result = destination.load(
+            [
+                {"id": 1, "name": "updated"},
+                {"id": 99, "name": "absent"},
+                {"id": 2, "name": "failed"},
+            ],
+            config,
+            options,
+        )
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert (result.success, result.failed, result.skipped, result.skipped_no_match) == (
+        1,
+        1,
+        1,
+        1,
+    )
+    assert _rows(path, "SELECT id, name FROM users ORDER BY id") == [(1, "updated"), (2, "old")]
+
+
+def test_duckdb_update_only_fail_commit_is_delivery_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "update-only-fail-commit.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    real_connection = duckdb.connect(str(path))
+
+    def fail_commit(query: str) -> None:
+        if query.upper() == "COMMIT":
+            raise RuntimeError("forced commit failure")
+
+    destination = DuckDBDestination()
+    _destination_with_proxy(
+        destination,
+        path,
+        real_connection,
+        monkeypatch,
+        on_execute_after=fail_commit,
+    )
+    config = _config(path, mode="merge", key=["id"])
+    options = SyncOptions(match_policy="update_only", on_error="fail")
+    try:
+        with pytest.raises(DuckDBDestinationError, match="delivery is unknown"):
+            destination.load([{"id": 1, "name": "written"}], config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert destination._connection is None
+    assert _rows(path, "SELECT id, name FROM users") == []
+
+
+def test_duckdb_update_only_fail_rollback_failure_is_delivery_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "update-only-fail-rollback.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    real_connection = duckdb.connect(str(path))
+
+    def fail_update_and_rollback(query: str) -> None:
+        if "UPDATE" in query.upper() or query.upper() == "ROLLBACK":
+            raise RuntimeError("forced update or rollback failure")
+
+    destination = DuckDBDestination()
+    _destination_with_proxy(
+        destination,
+        path,
+        real_connection,
+        monkeypatch,
+        on_execute=fail_update_and_rollback,
+    )
+    config = _config(path, mode="merge", key=["id"])
+    options = SyncOptions(match_policy="update_only", on_error="fail")
+    try:
+        with pytest.raises(DuckDBDestinationError, match="delivery is unknown"):
+            destination.load([{"id": 1, "name": "not written"}], config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert destination._connection is None
+    assert _rows(path, "SELECT * FROM users") == []
+
+
+def test_duckdb_update_only_skip_rollback_failure_is_delivery_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "update-only-skip-rollback.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    real_connection = duckdb.connect(str(path))
+
+    def fail_update_and_rollback(query: str) -> None:
+        if "UPDATE" in query.upper() or query.upper() == "ROLLBACK":
+            raise RuntimeError("forced update or rollback failure")
+
+    destination = DuckDBDestination()
+    _destination_with_proxy(
+        destination,
+        path,
+        real_connection,
+        monkeypatch,
+        on_execute=fail_update_and_rollback,
+    )
+    config = _config(path, mode="merge", key=["id"])
+    options = SyncOptions(match_policy="update_only", on_error="skip")
+    try:
+        with pytest.raises(DuckDBDestinationError, match="delivery is unknown"):
+            destination.load([{"id": 1, "name": "not written"}], config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert destination._connection is None
+    assert _rows(path, "SELECT * FROM users") == []
+
+
+def test_duckdb_update_only_skip_commit_failure_is_delivery_unknown(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / "update-only-skip-commit.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    real_connection = duckdb.connect(str(path))
+
+    def fail_commit(query: str) -> None:
+        if query.upper() == "COMMIT":
+            raise RuntimeError("forced commit failure")
+
+    destination = DuckDBDestination()
+    _destination_with_proxy(
+        destination,
+        path,
+        real_connection,
+        monkeypatch,
+        on_execute_after=fail_commit,
+    )
+    config = _config(path, mode="merge", key=["id"])
+    options = SyncOptions(match_policy="update_only", on_error="skip")
+    try:
+        with pytest.raises(DuckDBDestinationError, match="delivery is unknown"):
+            destination.load([{"id": 1, "name": "written"}], config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert destination._connection is None
+    assert _rows(path, "SELECT id, name FROM users") == []
+
+
+@pytest.mark.parametrize(
+    ("options", "message"),
+    [
+        (
+            SyncOptions(match_policy="update_only"),
+            "sync.match_policy: update_only needs destination.mode: merge",
+        ),
+        (
+            SyncOptions(write_policy="fill_empty"),
+            "sync.write_policy: fill_empty needs destination.mode: merge",
+        ),
+    ],
+)
+def test_duckdb_insert_mode_rejects_policies_before_writing(
+    tmp_path: Path,
+    options: SyncOptions,
+    message: str,
+) -> None:
+    path = tmp_path / "insert-policy-guard.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+    config = _config(path, mode="insert", key=["id"])
+    with pytest.raises(ValueError, match=message):
+        DuckDBDestination().load([{"id": 1, "name": "Ada"}], config, options)
+    assert _rows(path, "SELECT * FROM users") == []
+
+
+def test_duckdb_sync_config_requires_key_for_non_upsert_match_policy(tmp_path: Path) -> None:
+    path = tmp_path / "config-match-policy-key.duckdb"
+    _seed(path, "CREATE TABLE users (id INTEGER PRIMARY KEY)")
+    with pytest.raises(
+        ValueError, match="match_policy: update_only requires destination.upsert_key"
+    ):
+        SyncConfig.model_construct(
+            name="missing_match_key",
+            model="SELECT 1",
+            destination=DuckDBDestinationConfig.model_construct(
+                type="duckdb",
+                database=str(path),
+                table="users",
+                mode="merge",
+                upsert_key=None,
+            ),
+            sync=SyncOptions(match_policy="update_only"),
+        )._check_duckdb_match_policy()
 
 
 def _duckdb_type_names() -> list[str]:
