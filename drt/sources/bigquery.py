@@ -178,7 +178,7 @@ class BigQuerySource:
 
     @classmethod
     def _cancel_hook_job(cls, job: Any) -> Literal["success", "failed", "unknown"]:
-        """Cancel a timed-out job and classify its terminal state.
+        """Cancel a non-terminal job and classify its terminal state.
 
         ``QueryJob.cancel()`` only confirms that the cancel request was sent;
         it does not prove that the query stopped.  ``done(reload=True)`` is the
@@ -207,15 +207,31 @@ class BigQuerySource:
 
     @classmethod
     def _reconcile_hook_job(
-        cls, client: Any, job: Any | None, job_id: str
-    ) -> Literal["success", "failed", "unknown"]:
-        """Recover a submitted job when query startup did not return it."""
+        cls, client: Any, job: Any | None, job_id: str, *, interrupted: bool = False
+    ) -> Literal["success", "failed", "unknown", "not_submitted"]:
+        """Recover a job and classify its terminal state."""
         if job is None:
+            from google.api_core.exceptions import NotFound
+
             try:
                 job = client.get_job(job_id)
+            except NotFound:
+                # An interrupt can arrive before BigQuery accepts the request.
+                # A missing explicit job ID then proves nothing was submitted.
+                return "not_submitted" if interrupted else "unknown"
             except Exception:
                 return "unknown"
         if job is None:
+            return "unknown"
+        try:
+            if bool(
+                job.done(
+                    reload=True,
+                    timeout=cls._HOOK_CANCEL_CONFIRM_TIMEOUT_SECONDS,
+                )
+            ):
+                return "success" if job.error_result is None else "failed"
+        except Exception:
             return "unknown"
         return cls._cancel_hook_job(job)
 
@@ -249,9 +265,9 @@ class BigQuerySource:
         try:
             client = self._build_client(profile)
             for index, statement in enumerate(statements, start=1):
+                job_id = str(uuid.uuid4())
                 started = time.perf_counter()
                 job: Any | None = None
-                job_id = str(uuid.uuid4())
                 try:
                     job = client.query(
                         hook_sql(statement.sql, phase, query_tags),
@@ -263,58 +279,40 @@ class BigQuerySource:
                     # not replay-safe, even when the client labels an error
                     # transient.
                     job.result(timeout=statement.timeout_seconds, job_retry=None)
-                except (TimeoutError, FutureTimeoutError):
-                    cancellation_outcome = self._reconcile_hook_job(client, job, job_id)
-                    if cancellation_outcome == "success":
-                        outcomes.append(
-                            HookStatementOutcome(
-                                phase,
-                                index,
-                                "success",
-                                round(time.perf_counter() - started, 3),
-                            )
-                        )
-                        continue
-                    outcome = HookStatementOutcome(
-                        phase,
-                        index,
-                        "timeout" if cancellation_outcome == "failed" else "failed",
-                        round(time.perf_counter() - started, 3),
-                        "hook_timed_out"
-                        if cancellation_outcome == "failed"
-                        else "hook_job_outcome_unknown",
+                except BaseException as error:
+                    process_interrupt = isinstance(error, (KeyboardInterrupt, SystemExit))
+                    reconciliation = self._reconcile_hook_job(
+                        client,
+                        job,
+                        job_id,
+                        interrupted=process_interrupt,
                     )
-                    outcomes.append(outcome)
-                    raise SqlHookExecutionError(outcome) from None
-                except (KeyboardInterrupt, SystemExit):
-                    # A Ctrl-C/SystemExit can arrive while result() is waiting.
-                    # Do not swallow the process-control signal, but make the
-                    # same bounded cancellation attempt before propagating it.
-                    if job is not None:
-                        self._cancel_hook_job(job)
-                    raise
-                except Exception:
-                    reconciliation = self._reconcile_hook_job(client, job, job_id)
+                    if process_interrupt:
+                        raise
+                    timed_out = isinstance(error, (TimeoutError, FutureTimeoutError))
                     if reconciliation == "success":
-                        outcomes.append(
-                            HookStatementOutcome(
-                                phase,
-                                index,
-                                "success",
-                                round(time.perf_counter() - started, 3),
-                            )
+                        outcome = HookStatementOutcome(
+                            phase,
+                            index,
+                            "success",
+                            round(time.perf_counter() - started, 3),
                         )
-                        continue
-                    outcome = HookStatementOutcome(
-                        phase,
-                        index,
-                        "failed",
-                        round(time.perf_counter() - started, 3),
-                        "hook_job_failed"
-                        if reconciliation == "failed"
-                        else "hook_job_outcome_unknown",
-                    )
+                    else:
+                        failed = reconciliation == "failed"
+                        outcome = HookStatementOutcome(
+                            phase,
+                            index,
+                            "timeout" if timed_out and failed else "failed",
+                            round(time.perf_counter() - started, 3),
+                            "hook_timed_out"
+                            if timed_out and failed
+                            else "hook_job_failed"
+                            if failed
+                            else "hook_job_outcome_unknown",
+                        )
                     outcomes.append(outcome)
+                    if outcome.status == "success":
+                        continue
                     raise SqlHookExecutionError(outcome) from None
                 outcomes.append(
                     HookStatementOutcome(
