@@ -97,6 +97,9 @@ DagsterDrtResource(
   `allow_ai_execution` are explicit `DagsterDrtResource` constructor
   arguments. Neither sync YAML nor Dagster run config can set them. Dry-runs still skip hook execution and AI
   generation; `claude_code` remains refused outside `drt run`.
+- An approval covers every asset and op that uses that resource. Run config
+  cannot move an approved resource's `project_dir`; if you omit `project_dir`,
+  the project comes from each `@drt_assets` definition in your code.
 - `drt_assets_legacy()` accepts the same two code-level parameters. The
   declarative `DrtSyncComponent` intentionally has no YAML opt-in surface and
   stays fail-closed; use a Python `DagsterDrtResource` (or a code override of
@@ -104,7 +107,7 @@ DagsterDrtResource(
 
 This support uses the shared `drt-core` invocation runner. Because
 `dagster-drt` is versioned separately, keep it paired with a `drt-core` release
-that provides `run_drt_sync_result` (the v1.5.5 slice); the package version is
+that provides `run_drt_sync_result` (see the dependency floor note in `pyproject.toml`); the package version is
 not changed by this compatibility addition.
 
 The resource also works in a plain `@op`. Because an op has no `@drt_assets`
