@@ -1,6 +1,7 @@
-"""Shared sync runner for orchestrator integrations (Airflow, Prefect, etc.).
+"""Shared sync runner for orchestrator integrations (Airflow, Prefect, Dagster).
 
-Provides the pure `run_drt_sync()` helper used by framework-specific wrappers.
+Provides the pure `run_drt_sync()` helper and a framework-result variant used
+by framework-specific wrappers.
 Keep this free of any orchestrator dependency.
 """
 
@@ -14,6 +15,7 @@ from drt.engine.invocation import SyncInvocationContext, get_watermark_storage, 
 
 if TYPE_CHECKING:
     from drt.config.sync_options import SyncConfig
+    from drt.destinations.base import SyncResult
     from drt.state.manager import StateStore
 
 
@@ -34,13 +36,16 @@ def run_drt_sync(
     profile: str | None = None,
     state_manager: StateStore | None = None,
     hook_entry_point: str = "Airflow/Prefect",
+    *,
+    allow_hooks: bool = False,
+    allow_ai_execution: bool = False,
 ) -> dict[str, Any]:
     """Run a drt sync and return the result as a dict.
 
     Designed to be called from orchestrator tasks (Airflow PythonOperator,
-    Prefect @task, etc.). Returns a dict suitable for result passing. SQL hooks
-    and the ``ai`` step are always refused here: these callers have no
-    server-owner setting that could approve them.
+    Prefect @task, etc.). Returns a dict suitable for result passing. Hooks and
+    the ``ai`` step remain refused by default; an integration owner may opt in
+    explicitly in code with the two keyword-only flags below.
 
     Args:
         sync_name: Name of the sync to run.
@@ -53,6 +58,13 @@ def run_drt_sync(
             lock, so callers running syncs concurrently in one process
             (``drt serve``) must pass a shared instance. The default per-call
             instance is fine for one-run-per-process callers (Airflow, Prefect).
+        allow_hooks: Explicit owner opt-in for SQL hook execution. This is an
+            integration argument, never read from sync YAML; defaults to False.
+        allow_ai_execution: Explicit owner opt-in for realtime AI execution.
+            This is an integration argument, never read from sync YAML; defaults
+            to False. ``claude_code`` remains refused outside ``drt run``.
+            Set both approvals in your own code; do not forward run parameters
+            or templated values into them.
 
     Returns:
         Dict with sync_name, status, rows_synced, rows_failed,
@@ -61,15 +73,51 @@ def run_drt_sync(
     Raises:
         ValueError: If sync_name is not found.
     """
-    return _run_in_project(
+    result = _run_in_project_result(
         sync_name,
         project_dir,
         dry_run,
         profile,
         state_manager,
         hook_entry_point,
-        allow_hooks=False,
-        allow_ai_execution=False,
+        allow_hooks=allow_hooks,
+        allow_ai_execution=allow_ai_execution,
+    )
+    return _result_to_dict(sync_name, dry_run, result)
+
+
+def run_drt_sync_result(
+    sync_name: str,
+    project_dir: str = ".",
+    dry_run: bool = False,
+    profile: str | None = None,
+    state_manager: StateStore | None = None,
+    hook_entry_point: str = "Airflow/Prefect",
+    *,
+    allow_hooks: bool = False,
+    allow_ai_execution: bool = False,
+    profile_config: Any | None = None,
+    source: Any | None = None,
+    sync_config: Any | None = None,
+) -> SyncResult:
+    """Run a sync for an integration that needs the internal result object.
+
+    Framework integrations must project this result to their own safe
+    observability surface. Prompt text, model output, and rendered hook SQL
+    are intentionally not part of that surface.
+    """
+    return _run_in_project_result(
+        sync_name,
+        project_dir,
+        dry_run,
+        profile,
+        state_manager,
+        hook_entry_point,
+        allow_hooks=allow_hooks,
+        allow_ai_execution=allow_ai_execution,
+        profile_config=profile_config,
+        source=source,
+        sync_config=sync_config,
     )
 
 
@@ -110,7 +158,40 @@ def _run_in_project(
     allow_hooks: bool,
     allow_ai_execution: bool,
 ) -> dict[str, Any]:
+    result = _run_in_project_result(
+        sync_name,
+        project_dir,
+        dry_run,
+        profile,
+        state_manager,
+        hook_entry_point,
+        allow_hooks=allow_hooks,
+        allow_ai_execution=allow_ai_execution,
+    )
+    return _result_to_dict(sync_name, dry_run, result)
+
+
+def _run_in_project_result(
+    sync_name: str,
+    project_dir: str,
+    dry_run: bool,
+    profile: str | None,
+    state_manager: StateStore | None,
+    hook_entry_point: str,
+    *,
+    allow_hooks: bool,
+    allow_ai_execution: bool,
+    profile_config: Any | None = None,
+    source: Any | None = None,
+    sync_config: Any | None = None,
+) -> SyncResult:
     from drt.config.credentials import secrets_project_dir
+
+    # The gates downstream test truthiness, so a templated or configured
+    # "false" would open them. Only a real bool counts as the owner's answer.
+    for name, value in (("allow_hooks", allow_hooks), ("allow_ai_execution", allow_ai_execution)):
+        if type(value) is not bool:
+            raise TypeError(f"{name} must be True or False, got {type(value).__name__}.")
 
     pdir = Path(project_dir).resolve()
     with secrets_project_dir(pdir):
@@ -123,6 +204,9 @@ def _run_in_project(
             hook_entry_point,
             allow_hooks,
             allow_ai_execution,
+            profile_config,
+            source,
+            sync_config,
         )
 
 
@@ -135,19 +219,24 @@ def _run_drt_sync_scoped(
     hook_entry_point: str,
     allow_hooks: bool,
     allow_ai_execution: bool,
-) -> dict[str, Any]:
+    profile_config: Any | None = None,
+    source_override: Any | None = None,
+    sync_config: Any | None = None,
+) -> SyncResult:
     from pydantic import ValidationError
 
-    from drt.cli.main import _get_source, _resolve_profile_name
+    from drt.cli.main import _get_destination, _get_source, _resolve_profile_name
+    from drt.config.base import ProjectConfig
     from drt.config.credentials import load_profile
     from drt.config.parser import format_validation_error, load_project, load_syncs
+    from drt.config.sync_options import SyncConfig
     from drt.engine.sync import ensure_sync_hooks_allowed
     from drt.state.factory import build_state_bundle
 
     try:
         project = load_project(pdir)
         resolved_profile = _resolve_profile_name(profile, project.profile)
-        prof = load_profile(resolved_profile)
+        prof = profile_config if profile_config is not None else load_profile(resolved_profile)
         syncs = load_syncs(pdir)
     except ValidationError as exc:
         raise ValueError(format_validation_error(exc)) from None
@@ -156,7 +245,7 @@ def _run_drt_sync_scoped(
     if not matched:
         raise ValueError(f"No sync named '{sync_name}' found in {pdir}")
 
-    sync = matched[0]
+    sync = sync_config if sync_config is not None else matched[0]
     from drt.ai import ensure_ai_execution_allowed, ensure_ai_provider_allowed_on_server
 
     ensure_ai_execution_allowed(
@@ -168,15 +257,20 @@ def _run_drt_sync_scoped(
     ensure_ai_provider_allowed_on_server(sync, entrypoint=hook_entry_point)
     from drt.config.hooks import ensure_hook_configuration
 
-    ensure_hook_configuration(project, [sync], source_type=prof.type)
-    ensure_sync_hooks_allowed(
-        sync,
-        allow_hooks=allow_hooks,
-        entry_point=hook_entry_point,
-        project=project,
-        source_type=prof.type,
-    )
-    source = _get_source(prof)
+    # The parser always returns ProjectConfig and SyncConfig. Keep the checks
+    # defensive for alternate parser implementations without weakening the
+    # validation path for real parsed integrations.
+    if isinstance(project, ProjectConfig) and isinstance(sync, SyncConfig):
+        ensure_hook_configuration(project, [sync], source_type=prof.type)
+    if isinstance(sync, SyncConfig):
+        ensure_sync_hooks_allowed(
+            sync,
+            allow_hooks=allow_hooks,
+            entry_point=hook_entry_point,
+            project=project if isinstance(project, ProjectConfig) else None,
+            source_type=prof.type,
+        )
+    source = source_override if source_override is not None else _get_source(prof)
     # Always build the bundle — even when the caller supplies their own
     # state_manager (shared-instance case, see the docstring) — so the DLQ
     # store below is available either way; only .state is overridden.
@@ -209,13 +303,25 @@ def _run_drt_sync_scoped(
         ai_entry_point="run" if allow_ai_execution else "serve",
         project=project,
     )
-    result = run_sync_once(sync, invocation_context, prof, watermark_factory=_watermark_storage)
+    result = run_sync_once(
+        sync,
+        invocation_context,
+        prof,
+        destination_factory=_get_destination,
+        watermark_factory=_watermark_storage,
+    )
+    setattr(result, "_drt_ai_enabled", sync.sync.ai is not None)
 
-    status = "success" if result.failed == 0 else "partial" if result.success > 0 else "failed"
+    return result
 
+
+def _result_to_dict(sync_name: str, dry_run: bool, result: SyncResult) -> dict[str, Any]:
+    """Project a SyncResult to the content-safe orchestrator response shape."""
     response: dict[str, Any] = {
         "sync_name": sync_name,
-        "status": status,
+        "status": (
+            "success" if result.failed == 0 else "partial" if result.success > 0 else "failed"
+        ),
         "rows_synced": result.success,
         "rows_failed": result.failed,
         "duration_seconds": result.duration_seconds,
@@ -224,7 +330,7 @@ def _run_drt_sync_scoped(
     }
     if result.hook_outcomes:
         response["hook_outcomes"] = [dict(outcome) for outcome in result.hook_outcomes]
-    if sync.sync.ai is not None:
+    if getattr(result, "_drt_ai_enabled", False):
         response["ai_rows"] = result.ai_rows
         response["ai_input_tokens_estimate"] = result.ai_input_tokens_estimate
     return response
