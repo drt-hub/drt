@@ -19,9 +19,11 @@ pip install dagster-drt
 from dagster import AssetExecutionContext, Definitions
 from dagster_drt import drt_assets, DagsterDrtResource
 
+
 @drt_assets(project_dir="path/to/drt-project")
 def my_syncs(context: AssetExecutionContext, drt: DagsterDrtResource):
     yield from drt.run(context=context)
+
 
 defs = Definitions(
     assets=[my_syncs],
@@ -52,9 +54,9 @@ Creates a Dagster `multi_asset` with `can_subset=True` from drt sync definitions
 @drt_assets(
     project_dir=".",
     sync_names=["sync_a", "sync_b"],  # optional filter
-    group_name="reverse_etl",         # optional group override
+    group_name="reverse_etl",  # optional group override
     partitions_def=DailyPartitionsDefinition(start_date="2024-01-01"),
-    pool="drt_pool",                  # optional concurrency control
+    pool="drt_pool",  # optional concurrency control
 )
 def my_syncs(context: AssetExecutionContext, drt: DagsterDrtResource):
     yield from drt.run(context=context)
@@ -80,9 +82,9 @@ Execution resource that yields `MaterializeResult` per sync:
 ```python
 DagsterDrtResource(
     project_dir=".",  # optional if @drt_assets has it
-    dry_run=False,    # default dry-run mode
-    allow_hooks=True,             # owner code-level opt-in; default False
-    allow_ai_execution=True,      # owner code-level opt-in; default False
+    dry_run=False,  # default dry-run mode
+    allow_hooks=True,  # owner code-level opt-in; default False
+    allow_ai_execution=True,  # owner code-level opt-in; default False
 )
 ```
 
@@ -92,8 +94,8 @@ DagsterDrtResource(
 - Returns a chainable `DrtEventIterator`; independently verify source rows with
   `drt.run(context=ctx).fetch_row_count()`
 - SQL hooks and realtime AI are refused by default. `allow_hooks` and
-  `allow_ai_execution` are explicit `DagsterDrtResource` code parameters and
-  are never read from sync YAML. Dry-runs still skip hook execution and AI
+  `allow_ai_execution` are explicit `DagsterDrtResource` constructor
+  arguments. Neither sync YAML nor Dagster run config can set them. Dry-runs still skip hook execution and AI
   generation; `claude_code` remains refused outside `drt run`.
 - `drt_assets_legacy()` accepts the same two code-level parameters. The
   declarative `DrtSyncComponent` intentionally has no YAML opt-in surface and
@@ -111,6 +113,7 @@ emits `AssetMaterialization` events:
 
 ```python
 from dagster import OpExecutionContext, op
+
 
 @op
 def run_drt_sync(context: OpExecutionContext, drt: DagsterDrtResource):
@@ -148,7 +151,7 @@ from dagster_drt import build_drt_change_sensor
 
 change_sensor = build_drt_change_sensor(
     project_dir=".",
-    asset_selection=[my_syncs],   # or job=my_job
+    asset_selection=[my_syncs],  # or job=my_job
     minimum_interval_seconds=60,
 )
 
@@ -227,6 +230,7 @@ Customise how drt syncs map to Dagster assets. Override `get_asset_spec()`:
 ```python
 from dagster_drt import DagsterDrtTranslator, drt_assets
 
+
 class MyTranslator(DagsterDrtTranslator):
     def get_asset_spec(self, data):
         default = super().get_asset_spec(data)
@@ -234,6 +238,7 @@ class MyTranslator(DagsterDrtTranslator):
             group_name="reverse_etl",
             owners=["team:data"],
         )
+
 
 @drt_assets(project_dir=".", dagster_drt_translator=MyTranslator())
 def my_syncs(context, drt):
@@ -251,6 +256,7 @@ from dagster import multi_asset
 from dagster_drt import build_drt_asset_specs
 
 specs = build_drt_asset_specs(project_dir=".", sync_names=["my_sync"])
+
 
 @multi_asset(specs=specs, can_subset=True)
 def my_drt_assets(context, pipes: PipesCloudRunJobClient):
@@ -277,7 +283,9 @@ from dagster_pipes import open_dagster_pipes
 with open_dagster_pipes() as context:
     proc = subprocess.run(
         ["drt", "run", "--select", "my_sync", "--output", "json"],
-        capture_output=True, text=True, check=True,
+        capture_output=True,
+        text=True,
+        check=True,
     )
     for sync in json.loads(proc.stdout)["syncs"]:
         context.report_asset_materialization(
@@ -318,13 +326,16 @@ from dagster import Definitions
 from dagster_dbt import dbt_assets, DbtCliResource
 from dagster_drt import drt_assets, DagsterDrtResource
 
+
 @dbt_assets(manifest=dbt_project.manifest_path)
 def my_dbt_assets(context, dbt: DbtCliResource):
     yield from dbt.cli(["build"], context=context).stream()
 
+
 @drt_assets(project_dir="path/to/drt-project")
 def my_drt_syncs(context, drt: DagsterDrtResource):
     yield from drt.run(context=context)
+
 
 defs = Definitions(
     assets=[my_dbt_assets, my_drt_syncs],
@@ -343,6 +354,7 @@ v0.2 introduces the `@drt_assets` decorator, `DagsterDrtResource`, and `build_dr
 
 ```python
 from dagster_drt import drt_assets
+
 defs = Definitions(assets=drt_assets(project_dir="."))
 ```
 
@@ -351,9 +363,11 @@ defs = Definitions(assets=drt_assets(project_dir="."))
 ```python
 from dagster_drt import drt_assets, DagsterDrtResource
 
+
 @drt_assets(project_dir=".")
 def my_syncs(context, drt: DagsterDrtResource):
     yield from drt.run(context=context)
+
 
 defs = Definitions(
     assets=[my_syncs],

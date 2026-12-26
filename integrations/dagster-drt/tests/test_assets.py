@@ -1194,3 +1194,29 @@ def test_public_exports() -> None:
     assert hasattr(dagster_drt, "DrtTranslatorData")
     assert hasattr(dagster_drt, "DagsterDrtResource")
     assert hasattr(dagster_drt, "build_drt_asset_specs")
+
+
+def test_resource_approvals_cannot_come_from_run_config() -> None:
+    """The launchpad YAML must never be able to approve hooks or paid AI."""
+    from dagster import DagsterInvalidConfigError, asset, materialize
+    from dagster_drt import DagsterDrtResource
+
+    seen: list[tuple[bool, bool]] = []
+
+    @asset
+    def probe(drt: DagsterDrtResource) -> None:
+        seen.append((drt._allow_hooks, drt._allow_ai_execution))
+
+    for name in ("allow_hooks", "allow_ai_execution"):
+        with pytest.raises(DagsterInvalidConfigError):
+            materialize(
+                [probe],
+                resources={"drt": DagsterDrtResource()},
+                run_config={"resources": {"drt": {"config": {name: True}}}},
+            )
+    override = {"resources": {"drt": {"config": {"dry_run": True}}}}
+    materialize([probe], resources={"drt": DagsterDrtResource()}, run_config=override)
+    approved = DagsterDrtResource(allow_hooks=True, allow_ai_execution=True)
+    materialize([probe], resources={"drt": approved}, run_config=override)
+
+    assert seen == [(False, False), (True, True)]

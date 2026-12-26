@@ -21,6 +21,7 @@ from dagster import (
     MetadataValue,
     OpExecutionContext,
 )
+from pydantic import PrivateAttr
 
 from dagster_drt._secrets import project_secrets_scope
 from dagster_drt.event_iterator import DrtEventIterator, DrtEventType
@@ -57,8 +58,9 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
             from ``@drt_assets`` metadata.
         dry_run: Default dry-run mode. Can be overridden per-run via
             ``DrtConfig`` in the Dagster UI.
-        allow_hooks: Explicit code-level owner opt-in for SQL hooks. Defaults
-            to False and is never read from sync YAML.
+        allow_hooks: Constructor argument, code only: owner opt-in for SQL
+            hooks. Defaults to False; neither sync YAML nor Dagster run config
+            can set it.
         allow_ai_execution: Explicit code-level owner opt-in for realtime AI.
             Defaults to False and is never read from sync YAML. ``claude_code``
             remains refused outside ``drt run``.
@@ -66,8 +68,18 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
 
     project_dir: str = ""
     dry_run: bool = False
-    allow_hooks: bool = False
-    allow_ai_execution: bool = False
+
+    # Private on purpose: a resource field can be overridden by Dagster run
+    # config (the launchpad YAML), and these approvals must come from code.
+    _allow_hooks: bool = PrivateAttr(default=False)
+    _allow_ai_execution: bool = PrivateAttr(default=False)
+
+    def __init__(
+        self, *, allow_hooks: bool = False, allow_ai_execution: bool = False, **data: Any
+    ) -> None:
+        super().__init__(**data)
+        self._allow_hooks = allow_hooks
+        self._allow_ai_execution = allow_ai_execution
 
     def _resolve_project_dir(self, context: AssetExecutionContext | OpExecutionContext) -> Path:
         """Resolve project_dir from resource config or asset metadata."""
@@ -235,8 +247,8 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
                     state_manager=state_mgr,
                     dry_run=effective_dry_run,
                     hook_entry_point="Dagster resource",
-                    allow_hooks=self.allow_hooks,
-                    allow_ai_execution=self.allow_ai_execution,
+                    allow_hooks=self._allow_hooks,
+                    allow_ai_execution=self._allow_ai_execution,
                 )
 
             context.log.info(

@@ -269,3 +269,30 @@ def test_run_drt_sync_return_type() -> None:
 
     sig = inspect.signature(run_drt_sync)
     assert "dict" in str(sig.return_annotation)
+
+
+def test_drt_run_operator_passes_the_owner_opt_ins(monkeypatch: pytest.MonkeyPatch) -> None:
+    import sys
+    from types import ModuleType
+
+    from drt.integrations import airflow
+
+    class BaseOperator:
+        def __init__(self, **kwargs: object) -> None:
+            pass
+
+    modules = {name: ModuleType(name) for name in ("airflow", "airflow.models")}
+    modules["airflow.models"].BaseOperator = BaseOperator  # type: ignore[attr-defined]
+    for name, module in modules.items():
+        monkeypatch.setitem(sys.modules, name, module)
+    monkeypatch.setattr(airflow, "_airflow_operator_cls", None)
+    calls: list[dict[str, object]] = []
+    monkeypatch.setattr(airflow, "run_drt_sync", lambda **kwargs: calls.append(kwargs) or {})
+
+    airflow.DrtRunOperator(sync_name="s").execute({})
+    airflow.DrtRunOperator(sync_name="s", allow_hooks=True, allow_ai_execution=True).execute({})
+
+    assert [(c["allow_hooks"], c["allow_ai_execution"]) for c in calls] == [
+        (False, False),
+        (True, True),
+    ]
