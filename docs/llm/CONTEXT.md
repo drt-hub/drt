@@ -81,7 +81,7 @@ my-project/
 | Source | Extra | Notes |
 |--------|-------|-------|
 | BigQuery | `drt-core[bigquery]` | Uses ADC or keyfile. Supports `location` and `managed_schema` |
-| DuckDB | `drt-core[duckdb]` | Local `.duckdb` source file; destination supports `insert`, keyed `merge`, and optional managed tables |
+| DuckDB | `drt-core[duckdb]` | Local `.duckdb` source file; destination supports `insert`, keyed `merge`, `match_policy`, `fill_empty`, and optional managed tables |
 | SQLite | (core) | Built-in `sqlite3`, no extra dependencies. Local `.sqlite` files or `:memory:` |
 | PostgreSQL | `drt-core[postgres]` | Supports `managed_schema` for drt-owned bookkeeping tables |
 | Redshift | `drt-core[redshift]` | PostgreSQL wire protocol via psycopg2. Supports `schema` (search_path). Port defaults to 5439. |
@@ -119,7 +119,7 @@ default:
 | PostgreSQL (upsert) | `postgres` | INSERT ... ON CONFLICT DO UPDATE. Requires `drt-core[postgres]` |
 | MySQL (upsert) | `mysql` | INSERT ... ON DUPLICATE KEY UPDATE. Requires `drt-core[mysql]` |
 | SQL Server (upsert) | `sqlserver` | Transaction-scoped keyed merge. Requires `drt-core[sqlserver]` and a PRIMARY KEY or UNIQUE constraint on `upsert_key` |
-| DuckDB (local) | `duckdb` | Local table with `insert` or keyed `merge`; managed tables are optional. Requires `drt-core[duckdb]` |
+| DuckDB (local) | `duckdb` | Local table with `insert` or keyed `merge`; keyed merge supports `match_policy` and `fill_empty`; managed tables are optional. Requires `drt-core[duckdb]` |
 | ClickHouse | `clickhouse` | HTTP client via clickhouse-connect. Requires `drt-core[clickhouse]` |
 | Parquet file | `parquet` | Local Parquet files. Requires `drt-core[parquet]` |
 | CSV/JSON/JSONL file | `file` | Local files, no extra dependencies |

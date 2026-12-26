@@ -48,7 +48,7 @@ destinations:
       - tests/integration/test_duckdb_destination.py
       - tests/integration/test_duckdb_e2e.py
     notes:
-      - Managed CREATE/ALTER is covered against real local DuckDB files; replace, mirror, fill_empty, match_policy, and MotherDuck remain rejected.
+      - Managed CREATE/ALTER, keyed match_policy, and fill_empty are covered against real local DuckDB files; replace, mirror, and MotherDuck remain rejected.
   sqlserver:
     evidence_tier: real local container
     tests:

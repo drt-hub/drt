@@ -106,6 +106,14 @@ class DuckDBDestination:
 
     identifiers_case_insensitive = True
 
+    def supported_match_policies(self) -> frozenset[str]:
+        """DuckDB honours all match policies on its keyed merge path."""
+        return frozenset({"upsert", "update_only", "create_only"})
+
+    def supported_write_policies(self) -> frozenset[str]:
+        """DuckDB can preserve non-empty values in keyed merge updates."""
+        return frozenset({"overwrite", "fill_empty"})
+
     def __init__(self) -> None:
         self._connection: Any | None = None
         self._database: str | None = None
@@ -620,6 +628,9 @@ class DuckDBDestination:
                 self._managed_normalize_identifier(column) not in self._managed_known_columns
                 for column in columns
             ):
+                self._validate_write_policy_overrides(
+                    sync_options, columns=list(self._managed_known_columns.values())
+                )
                 if dry_run:
                     simulated_info = [
                         (column, self._managed_known_types.get(normalized, ""))
@@ -687,6 +698,7 @@ class DuckDBDestination:
 
         if not info:
             sync_options._managed_table_missing = True
+            self._validate_write_policy_overrides(sync_options, columns=columns)
             if not config.manage_table:
                 message = (
                     f"Destination table {config.table!r} does not exist. Create it first, "
@@ -723,6 +735,10 @@ class DuckDBDestination:
             for column in columns
             if self._managed_normalize_identifier(column) not in catalog
         ]
+        override_columns = list(catalog.values())
+        if unseen and config.on_schema_change == "append_new_columns":
+            override_columns.extend(unseen)
+        self._validate_write_policy_overrides(sync_options, columns=override_columns)
         sync_options._managed_new_columns.update(unseen)
         if unseen and config.on_schema_change == "fail":
             raise ValueError(
@@ -949,7 +965,13 @@ class DuckDBDestination:
             self._upsert_key,
         )
 
-    def _write_sql(self, table: str, columns: list[str], mode: str) -> str:
+    def _write_sql(
+        self,
+        table: str,
+        columns: list[str],
+        mode: str,
+        sync_options: SyncOptions | None = None,
+    ) -> str:
         table_sql = double_quote_ident(table)
         columns_sql = ", ".join(double_quote_ident_part(column) for column in columns)
         values_sql = ", ".join("?" for _ in columns)
@@ -962,11 +984,205 @@ class DuckDBDestination:
         update_columns = [column for column in columns if column not in self._upsert_key]
         if not update_columns:
             return f"{query} ON CONFLICT ({key_sql}) DO NOTHING"
+        fill_columns = (
+            sync_options.fill_empty_columns(update_columns, case_insensitive=True)
+            if sync_options is not None
+            else set()
+        )
+        target = double_quote_ident_part(table.split(".")[-1])
         updates_sql = ", ".join(
-            f"{double_quote_ident_part(column)} = EXCLUDED.{double_quote_ident_part(column)}"
+            (
+                f"{double_quote_ident_part(column)} = CASE WHEN "
+                f"{self._fill_empty_condition_for_relation(column, target)} "
+                f"THEN EXCLUDED.{double_quote_ident_part(column)} "
+                f"ELSE {target}.{double_quote_ident_part(column)} END"
+            )
+            if column in fill_columns
+            else f"{double_quote_ident_part(column)} = EXCLUDED.{double_quote_ident_part(column)}"
             for column in update_columns
         )
         return f"{query} ON CONFLICT ({key_sql}) DO UPDATE SET {updates_sql}"
+
+    def _fill_empty_condition(self, column: str, expression: str) -> str:
+        """Return the target predicate for DuckDB's fill-empty contract."""
+        column_type = next(
+            (
+                str(data_type).upper()
+                for name, data_type in (self._table_types or {}).items()
+                if name.casefold() == column.casefold()
+            ),
+            "",
+        )
+        base_type = column_type.split("(", 1)[0].strip()
+        if base_type in {"VARCHAR", "CHAR", "BPCHAR", "TEXT", "STRING", "ENUM"}:
+            return f"{expression} IS NULL OR trim(CAST({expression} AS VARCHAR)) = ''"
+        return f"{expression} IS NULL"
+
+    def _fill_empty_condition_for_relation(self, column: str, relation: str) -> str:
+        return self._fill_empty_condition(column, f"{relation}.{double_quote_ident_part(column)}")
+
+    def _match_policy_sql(
+        self,
+        table: str,
+        columns: list[str],
+        policy: str,
+        sync_options: SyncOptions,
+    ) -> tuple[str, list[str]]:
+        """Build a narrowed merge statement and its parameter-column order.
+
+        DuckDB's DB-API does not expose a useful rowcount for UPDATE or
+        ``ON CONFLICT DO NOTHING``.  ``RETURNING`` gives the load path an exact
+        per-row outcome, which is necessary for ``skipped_no_match`` and keeps
+        the write result aligned with dry-run diff/plan.
+        """
+        assert self._upsert_key is not None
+        quoted_table = double_quote_ident(table)
+        key_sql = ", ".join(double_quote_ident_part(column) for column in self._upsert_key)
+        if policy == "create_only":
+            columns_sql = ", ".join(double_quote_ident_part(column) for column in columns)
+            values_sql = ", ".join("?" for _ in columns)
+            return (
+                f"INSERT INTO {quoted_table} ({columns_sql}) VALUES ({values_sql}) "
+                f"ON CONFLICT ({key_sql}) DO NOTHING RETURNING 1",
+                columns,
+            )
+        if policy != "update_only":
+            raise ValueError(f"Unsupported DuckDB match_policy: {policy}")
+
+        update_columns = [column for column in columns if column not in self._upsert_key]
+        if not update_columns:
+            raise ValueError(
+                "sync.match_policy: update_only needs at least one non-key "
+                "column to update, but every column is in upsert_key."
+            )
+        fill_columns = sync_options.fill_empty_columns(update_columns, case_insensitive=True)
+        assignments: list[str] = []
+        for column in update_columns:
+            quoted = double_quote_ident_part(column)
+            if column in fill_columns:
+                assignments.append(
+                    f"{quoted} = CASE WHEN {self._fill_empty_condition(column, quoted)} "
+                    f"THEN ? ELSE {quoted} END"
+                )
+            else:
+                assignments.append(f"{quoted} = ?")
+        predicate = " AND ".join(
+            f"{double_quote_ident_part(column)} = ?" for column in self._upsert_key
+        )
+        return (
+            f"UPDATE {quoted_table} SET {', '.join(assignments)} WHERE {predicate} RETURNING 1",
+            [*update_columns, *self._upsert_key],
+        )
+
+    def _validate_write_policy_overrides(
+        self, sync_options: SyncOptions, *, columns: list[str] | None = None
+    ) -> None:
+        """Reject an override typo against the real target column list."""
+        if not sync_options.write_policy_overrides:
+            return
+        known_columns = self._table_columns if columns is None else columns
+        if known_columns is None:
+            return
+        known = {column.casefold() for column in known_columns}
+        unknown = sorted(
+            column
+            for column in sync_options.write_policy_overrides
+            if column.casefold() not in known
+        )
+        if unknown:
+            raise ValueError(
+                f"sync.write_policy_overrides names column(s) {unknown} that are not columns "
+                "of the destination table; check the spelling."
+            )
+
+    def _write_match_policy_batch(
+        self,
+        cur: Any,
+        runs: list[tuple[str, list[list[Any]], int]],
+        records: list[dict[str, Any]],
+        record_indexes: list[int],
+        sync_options: SyncOptions,
+        result: SyncResult,
+        config: DuckDBDestinationConfig,
+    ) -> None:
+        """Execute narrowed merge statements with exact per-row outcomes."""
+        no_match: set[int] = set()
+        success_positions: list[int] = []
+        position = 0
+
+        if sync_options.on_error == "fail":
+            failed_position: int | None = None
+            commit_failed = False
+            self._execute(cur, "BEGIN", sync_options)
+            try:
+                for query, values, _offset in runs:
+                    for row_values in values:
+                        failed_position = position
+                        returned = self._execute(cur, query, sync_options, row_values).fetchone()
+                        if returned is None:
+                            no_match.add(position)
+                        else:
+                            success_positions.append(position)
+                        position += 1
+                try:
+                    self._execute(cur, "COMMIT", sync_options)
+                except Exception:
+                    commit_failed = True
+                    raise
+            except Exception as error:
+                try:
+                    self._execute(cur, "ROLLBACK", sync_options)
+                except Exception as rollback_exc:
+                    self._raise_delivery_unknown(config, sync_options, rollback_exc)
+                if commit_failed:
+                    self._raise_delivery_unknown(config, sync_options, error)
+                if failed_position is None or failed_position >= len(records):
+                    self._raise_delivery_unknown(config, sync_options, error)
+                for prior in range(failed_position):
+                    if prior not in no_match:
+                        self._record_error(
+                            result,
+                            record_indexes[prior],
+                            records[prior],
+                            RuntimeError(
+                                "batch aborted: transaction rolled back after an earlier failure"
+                            ),
+                        )
+                result.skipped += len(no_match)
+                result.skipped_no_match += len(no_match)
+                self._record_error(
+                    result, record_indexes[failed_position], records[failed_position], error
+                )
+                result.unattempted.extend(record_indexes[failed_position + 1 :])
+                result.skipped += len(records) - failed_position - 1
+                return
+            result.success = len(success_positions)
+            result.skipped += len(no_match)
+            result.skipped_no_match += len(no_match)
+            return
+
+        for query, values, offset in runs:
+            for local_index, row_values in enumerate(values):
+                record_index = record_indexes[offset + local_index]
+                self._execute(cur, "BEGIN", sync_options)
+                try:
+                    returned = self._execute(cur, query, sync_options, row_values).fetchone()
+                except Exception as error:
+                    try:
+                        self._execute(cur, "ROLLBACK", sync_options)
+                    except Exception as rollback_exc:
+                        self._raise_delivery_unknown(config, sync_options, rollback_exc)
+                    self._record_error(result, record_index, records[offset + local_index], error)
+                    continue
+                try:
+                    self._execute(cur, "COMMIT", sync_options)
+                except Exception as commit_exc:
+                    self._raise_delivery_unknown(config, sync_options, commit_exc)
+                if returned is None:
+                    result.skipped += 1
+                    result.skipped_no_match += 1
+                else:
+                    result.success += 1
 
     def _record_error(
         self, result: SyncResult, index: int, record: dict[str, Any], exc: Exception
@@ -1163,6 +1379,16 @@ class DuckDBDestination:
     ) -> SyncResult:
         assert isinstance(config, DuckDBDestinationConfig)
         self._require_database_file(_database_key(config.database))
+        if sync_options.match_policy != "upsert" and config.mode != "merge":
+            raise ValueError(
+                f"sync.match_policy: {sync_options.match_policy} needs destination.mode: merge; "
+                "destination.mode: insert appends rows and cannot classify existing keys."
+            )
+        if sync_options.uses_fill_empty and config.mode != "merge":
+            raise ValueError(
+                "sync.write_policy: fill_empty needs destination.mode: merge; "
+                "destination.mode: insert appends rows and would ignore the policy."
+            )
         if not records:
             return SyncResult()
 
@@ -1181,6 +1407,7 @@ class DuckDBDestination:
             record_indexes = list(range(len(records)))
             if config.mode == "merge":
                 self._validate_merge_target(cur, config, sync_options)
+                self._validate_write_policy_overrides(sync_options)
                 canonical_records: list[dict[str, Any]] = []
                 invalid_rows: dict[int, ValueError] = {}
                 for index, record in enumerate(records):
@@ -1285,14 +1512,25 @@ class DuckDBDestination:
                 columns = list(run_records[0])
                 if not columns:
                     raise ValueError(f"records at index {run_start} have no fields to write")
-                query = self._write_sql(config.table, columns, config.mode)
+                if sync_options.match_policy != "upsert":
+                    query, value_columns = self._match_policy_sql(
+                        config.table, columns, sync_options.match_policy, sync_options
+                    )
+                else:
+                    query = self._write_sql(config.table, columns, config.mode, sync_options)
+                    value_columns = columns
                 values = [
-                    [self._bind_value(column, record[column]) for column in columns]
+                    [self._bind_value(column, record[column]) for column in value_columns]
                     for record in run_records
                 ]
                 runs.append((query, values, run_start))
                 run_start = run_end
-            self._write_batch(cur, runs, records, record_indexes, sync_options, result, config)
+            if sync_options.match_policy == "upsert":
+                self._write_batch(cur, runs, records, record_indexes, sync_options, result, config)
+            else:
+                self._write_match_policy_batch(
+                    cur, runs, records, record_indexes, sync_options, result, config
+                )
             return result
         finally:
             cur.close()

@@ -1246,7 +1246,7 @@ _BUILTIN_DESTINATION_TAGS: frozenset[str] = frozenset(
 # Keep the destination-mode compatibility rule here, where both halves of the
 # config are visible, so validation, plan, dry-run, and a real run all agree.
 _WRITE_POLICY_SQL_DESTINATION_TYPES = frozenset(
-    {"postgres", "mysql", "snowflake", "databricks", "bigquery"}
+    {"postgres", "mysql", "snowflake", "databricks", "bigquery", "duckdb"}
 )
 
 
@@ -1453,10 +1453,6 @@ class SyncConfig(BaseModel):
             return self
 
         destination_type = destination_type_of(self.destination)
-        if destination_type == "duckdb":
-            raise ValueError(
-                "sync.write_policy: fill_empty is not supported by the duckdb destination yet."
-            )
         if destination_type not in _WRITE_POLICY_SQL_DESTINATION_TYPES:
             return self
 
@@ -1469,6 +1465,25 @@ class SyncConfig(BaseModel):
                 "sync.write_policy: fill_empty needs destination.mode: merge "
                 "(or sync.mode: mirror); destination.mode: insert appends rows "
                 "and would ignore the policy."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_duckdb_match_policy(self) -> SyncConfig:
+        """Keep DuckDB's narrowed policies on its keyed merge path."""
+        if destination_type_of(self.destination) != "duckdb":
+            return self
+        if (
+            self.sync.match_policy != "upsert"
+            and getattr(self.destination, "mode", None) != "merge"
+        ):
+            raise ValueError(
+                f"sync.match_policy: {self.sync.match_policy} needs destination.mode: merge; "
+                "destination.mode: insert appends rows and cannot classify existing keys."
+            )
+        if self.sync.match_policy != "upsert" and not getattr(self.destination, "upsert_key", None):
+            raise ValueError(
+                f"sync.match_policy: {self.sync.match_policy} requires destination.upsert_key."
             )
         return self
 

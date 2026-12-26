@@ -51,6 +51,9 @@ destination:
   table: main.users
   mode: merge                 # insert (default) | merge
   upsert_key: [id]            # required for merge; PRIMARY KEY or UNIQUE
+sync:
+  match_policy: update_only   # upsert (default) | update_only | create_only
+  write_policy: fill_empty    # overwrite (default) | fill_empty
 ```
 
 Relative destination paths resolve against the project directory. Empty and
@@ -63,8 +66,13 @@ DDL, but not replace/mirror, backfill or hooks. `drt test`,
 read-only DuckDB connection; these commands never create the database file or
 write to it. `destination.table` is either `table` or `schema.table`; three-part
 `catalog.schema.table` names are rejected because this local destination has no
-catalog support. DuckDB destination planning is available for the supported
-insert/merge write shapes when the sync has an `upsert_key`.
+catalog support. On keyed `merge`, `sync.match_policy: update_only` updates only
+existing keys and `create_only` inserts only new keys; a non-matching row is
+skipped and counted as `skipped_no_match`. `sync.write_policy: fill_empty`
+updates only NULL or space-only target values (new rows are inserted normally).
+Both policies are rejected for append-only `insert`. DuckDB destination planning
+is available for the supported insert/merge write shapes when the sync has an
+`upsert_key`.
 
 A preview checks each value against its column type. It does not predict rows that the
 load rejects for a duplicate `upsert_key` within a batch or a NULL in a `NOT NULL`
