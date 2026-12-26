@@ -75,6 +75,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Realtime AI metadata spans** ([#1475](https://github.com/drt-hub/drt/pull/1475)): uncached provider generations emit one child span under the sync span with bounded, safe metadata, usage and outcome fields. Prompts, outputs, row values, keys, full URLs and raw exception text are excluded, and tracing cannot change sync results.
 - **AI prompt files and static context** ([#1462](https://github.com/drt-hub/drt/pull/1462), [#1471](https://github.com/drt-hub/drt/pull/1471)): `prompt_file` provides a bounded, repository-relative Jinja template, while `sync.ai.context` provides ordered literal text or file blocks as provider system content. Both are fingerprinted and exposed only through safe metadata; traversal, symlinks, interpolation and remote paths are rejected.
 - **Anthropic batch configuration seam** ([#1464](https://github.com/drt-hub/drt/pull/1464)): `sync.ai.mode: batch` and its bounded settings are accepted and validated for Anthropic, but batch execution is not implemented and fails closed before extraction or provider calls. This is configuration only, not an executable batch mode.
+- **ADR 0028 third-amendment PR 2 — durable Anthropic batch sidecar**: adds an
+  atomic, sync-scoped recovery record beside the AI cache for local, GCS, and
+  S3 state backends. Prepared/submitting/accepted/in-progress/ended/applied
+  transitions, blocking `submission_unknown`, opaque custom-ID manifests,
+  post-mask snapshots, config fingerprints, leases, crash-resume reads,
+  corruption blocking, manifest scrubbing, schema version 1, bounded audit
+  retention, scalar cursor validation, and operator-only
+  `submission_unknown` reconciliation are covered without changing the frozen
+  state protocol. Reconciliation only confirms an accepted provider batch or
+  marks it never submitted/expired; accepted recovery restores the original
+  polling window, while recycling an expired record with a known provider batch
+  requires an explicit terminal-provider confirmation recorded in the audit
+  trail. It never submits anything and has no CLI surface in this PR. Batch
+  execution and provider calls remain fail-closed.
 - **Experimental `claude_code` provider** ([#1425](https://github.com/drt-hub/drt/pull/1425)): explicit `enabled` and `acknowledge_experimental` settings run the installed Claude Code binary once per row with the documented safety restrictions. It runs only through normal `drt run`; MCP and `drt serve` refuse it even when realtime AI execution is enabled.
 
 ### Destinations

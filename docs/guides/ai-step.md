@@ -16,6 +16,47 @@ fail-closed; they never call the model. `skip_unchanged` requires `sync.ai.key`
 or the destination's `upsert_key`; drt never hashes the whole row and uses the
 configured state's atomic AI sidecar.
 
+The durable PR 2 sidecar is an additive recovery capability, separate from the
+`skip_unchanged` cache and the frozen state protocol. It stores one atomic,
+sync-scoped pending record under `.drt/state/ai-batch/` for local state, or the
+equivalent conditional object-store namespace for GCS/S3. Its
+`AiBatchPostMaskRow` snapshot is by contract the row after masking; it is not a
+generic request or provider-payload container. The record contains only that
+snapshot, strict JSON cursor/identity metadata, opaque custom IDs, run/config
+fingerprints, provider batch ID when known, and lease timestamps. Unknown
+record fields are rejected, and snapshots/cursors reject tuples, sets, bytes,
+non-finite numbers, and other values outside the JSON data model.
+Its lifecycle is `prepared → submitting → accepted → in_progress → ended →
+applied`; a lost create response becomes blocking `submission_unknown`. Active
+leases refuse a second claimant and expired leases may be reclaimed. The
+manifest is scrubbed when application reaches `applied`; warehouse state
+backends remain unsupported because their sidecar compare-and-swap guarantees
+are not established. Batch execution and provider calls remain fail-closed
+until the later adapter and engine PRs land.
+
+The sidecar JSON has `schema_version: 1`; a missing or unknown version is a
+content-free, fail-closed error and there are no migrations. Its audit trail is
+limited to 8 entries. Applied-row identity history is stored as an identity
+count plus a SHA-256 digest, never as a per-row hash list. Manifest cursors are
+only `null`, a string of at most 1024 characters, an integer, or a finite
+floating-point value; a two-value window must use explicit typed fields rather
+than a cursor collection.
+
+`submission_unknown` has an operator-only reconciliation capability in the
+sidecar. The operator may confirm that the provider accepted the batch (and
+must supply its provider batch ID), or confirm that it was never submitted;
+the latter moves the record to `expired` so normal cleanup/recycle can proceed.
+Accepted reconciliation restores the original record lifetime from the
+reconciliation time. An expired record that still has a provider batch ID may
+only be cleaned up/recycled with `provider_batch_terminal=True`, after the
+operator has confirmed that provider batch is terminal; that confirmation is
+recorded in the cleanup audit event.
+Both choices require bounded, non-empty actor and reason references, use a
+compare-and-swap fencing token, and write an audit event. Actor and reason
+references are limited to 256 characters. Reconciliation never submits a
+batch and is rejected from every other state. It is not exposed by a CLI in
+this PR.
+
 ```yaml
 sync:
   mask:
