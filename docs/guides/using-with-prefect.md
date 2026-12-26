@@ -76,3 +76,22 @@ pip install drt-core prefect
 ```
 
 No extra `drt-core[prefect]` extra is needed — the integration is pure Python and only imports Prefect at runtime.
+
+## Owner opt-in for SQL hooks and realtime AI
+
+Both features remain refused by default. An owner can approve them explicitly
+in flow code; they are not read from sync YAML:
+
+```python
+drt_sync_task(
+    sync_name="sync_users",
+    project_dir="/path/to/drt-project",
+    allow_hooks=True,
+    allow_ai_execution=True,
+)
+```
+
+The same keyword arguments are available on `run_drt_sync()` when applying
+your own `@task` decorator. Dry-runs never execute hooks or generate AI output,
+and results expose only safe counts/statuses and hook outcome metadata.
+`claude_code` remains refused outside `drt run`.

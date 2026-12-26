@@ -326,10 +326,92 @@ def test_server_owner_enabled_dry_run_counts_tokens_without_generation(
     assert client.generated == 0
 
 
-@pytest.mark.parametrize("flag", ["allow_hooks", "allow_ai_execution"])
-def test_orchestrator_api_has_no_way_to_opt_in(tmp_path: Path, flag: str) -> None:
-    with pytest.raises(TypeError, match=flag):
-        run_drt_sync("users", project_dir=str(tmp_path), **{flag: True})
+def test_orchestrator_defaults_still_refuse_hooks_and_ai(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir, database = _write_project(tmp_path, with_ai=False)
+    monkeypatch.setattr(
+        "drt.config.credentials._config_dir",
+        lambda override=None, project_dir=project_dir: project_dir,
+    )
+
+    with pytest.raises(ValueError, match=r"sync\.hooks are not supported"):
+        run_drt_sync("users", project_dir=str(project_dir))
+    assert _source_hook_log(database) == []
+    assert not (project_dir / "output.jsonl").exists()
+
+
+def test_orchestrator_default_ai_is_refused_before_provider(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir, _database = _write_project(tmp_path, with_hooks=False)
+    monkeypatch.setattr(
+        "drt.config.credentials._config_dir",
+        lambda override=None, project_dir=project_dir: project_dir,
+    )
+    from drt.engine import sync as sync_module
+
+    client = _ExplodingAiClient()
+    monkeypatch.setattr(sync_module, "get_ai_client", lambda _config: client)
+    with pytest.raises(ValueError, match=r"sync\.ai is not executed"):
+        run_drt_sync("users", project_dir=str(project_dir))
+    assert client.requests == []
+
+
+def test_orchestrator_owner_opt_in_executes_with_safe_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir, database = _write_project(tmp_path)
+    monkeypatch.setattr(
+        "drt.config.credentials._config_dir",
+        lambda override=None, project_dir=project_dir: project_dir,
+    )
+    from drt.engine import sync as sync_module
+
+    monkeypatch.setattr(sync_module, "get_ai_client", lambda _config: _fake_client())
+    result = run_drt_sync(
+        "users",
+        project_dir=str(project_dir),
+        allow_hooks=True,
+        allow_ai_execution=True,
+    )
+
+    assert result["status"] == "success"
+    assert result["hook_outcomes"] == [
+        {"phase": "pre_extract", "index": 1, "status": "success"},
+        {"phase": "pre_extract", "index": 2, "status": "success"},
+    ]
+    assert result["ai_rows"] == 1
+    assert "Classify" not in repr(result)
+    assert "safe" not in repr(result)
+    assert "CREATE TABLE hook_log" not in repr(result)
+    assert "INSERT INTO hook_log" not in repr(result)
+    assert _source_hook_log(database) == ["pre_extract"]
+
+
+def test_orchestrator_owner_opt_in_still_refuses_claude_code(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir, database = _write_project(tmp_path, with_hooks=False)
+    sync_path = project_dir / "syncs" / "users.yml"
+    sync = yaml.safe_load(sync_path.read_text())
+    sync["sync"]["ai"].update(
+        provider="claude_code", enabled=True, acknowledge_experimental=True, binary="/bin/false"
+    )
+    sync_path.write_text(yaml.safe_dump(sync))
+    monkeypatch.setattr(
+        "drt.config.credentials._config_dir",
+        lambda override=None, project_dir=project_dir: project_dir,
+    )
+
+    with pytest.raises(ValueError, match="'claude_code' runs only through `drt run`"):
+        run_drt_sync(
+            "users",
+            project_dir=str(project_dir),
+            allow_ai_execution=True,
+        )
+    assert _source_hook_log(database) == []
+    assert not (project_dir / "output.jsonl").exists()
 
 
 @pytest.mark.parametrize("entrypoint", ["mcp", "serve"])

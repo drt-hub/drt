@@ -79,6 +79,8 @@ class DrtRunOperator:
                     project_dir: str = ".",
                     dry_run: bool = False,
                     profile: str | None = None,
+                    allow_hooks: bool = False,
+                    allow_ai_execution: bool = False,
                     **kwargs: Any,
                 ) -> None:
                     super().__init__(**kwargs)
@@ -86,6 +88,8 @@ class DrtRunOperator:
                     self.project_dir = project_dir
                     self.dry_run = dry_run
                     self.profile = profile
+                    self.allow_hooks = allow_hooks
+                    self.allow_ai_execution = allow_ai_execution
 
                 def execute(self, context: Any) -> dict[str, Any]:
                     return run_drt_sync(
@@ -93,6 +97,8 @@ class DrtRunOperator:
                         project_dir=self.project_dir,
                         dry_run=self.dry_run,
                         profile=self.profile,
+                        allow_hooks=self.allow_hooks,
+                        allow_ai_execution=self.allow_ai_execution,
                     )
 
             _airflow_operator_cls = _DrtRunOperator

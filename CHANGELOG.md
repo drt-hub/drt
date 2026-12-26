@@ -9,6 +9,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 > `dagster-drt` is published as a separate PyPI package with its own version.
 
+### [Unreleased] (dagster-drt)
+
+- **Owner-controlled hooks and realtime AI in Dagster**: `DagsterDrtResource`
+  and the legacy `drt_assets_legacy()` API accept explicit code-level
+  `allow_hooks` / `allow_ai_execution` opt-ins, both off by default, and reuse
+  the shared drt-core invocation runner. The declarative `DrtSyncComponent`
+  remains fail-closed because its `defs.yaml` surface is intentionally not an
+  execution-permission channel. `dagster-drt` remains separately versioned;
+  pair it with the drt-core release that provides `run_drt_sync_result` rather
+  than bumping this package version in the slice.
+
 ### [0.5.1] - 2026-12-04 (dagster-drt)
 
 - **Project-scoped `secrets.toml` for every execution boundary** ([#1372](https://github.com/drt-hub/drt/issues/1372), follow-up to [#1357](https://github.com/drt-hub/drt/pull/1357)): `DagsterDrtResource` (profile load, source/destination construction, `run_sync`, and the deferred row-count fetch), `drt_assets_legacy` and the change sensors now resolve `<project_dir>/.drt/secrets.toml` instead of the code location's working directory. The scope is entered per operation and never held across a `yield`. **Compatibility:** the declared `drt-core>=1.0.0` minimum is unchanged; on a drt-core without `secrets_project_dir` (older than the release containing #1357) the previous working-directory lookup is kept rather than failing, so the fix takes effect once drt-core is upgraded; `drt-core>=1.4.0` (the first release containing `secrets_project_dir`) is recommended.
@@ -88,6 +99,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **SQL hooks** ([#1380](https://github.com/drt-hub/drt/pull/1380), [#1397](https://github.com/drt-hub/drt/pull/1397), [#1417](https://github.com/drt-hub/drt/pull/1417), [#1418](https://github.com/drt-hub/drt/pull/1418)): configured `pre_extract` hooks run on supported SQL sources and PostgreSQL `post_load` hooks run after finalizers and guards, with bounded statements, safe errors and no internal retry. Hook queries carry the sync's query tags, including `sync_run_id` ([#1473](https://github.com/drt-hub/drt/pull/1473)). Dry-run, plan/apply, retry, backfill and unsupported connectors fail closed; MySQL `post_load` remains rejected because it has no server-side DML timeout.
 - **Owner-controlled hooks and realtime AI in MCP and `drt serve`** ([#1484](https://github.com/drt-hub/drt/pull/1484)): both entry points use the shared invocation preparation, but hooks and AI execute only when the server owner starts the process with `--allow-hooks` and/or `--allow-ai-execution`. The flags default to off and are not client-controlled; dry-runs never execute hooks and AI dry-runs only count tokens.
+- **Owner-controlled hooks and realtime AI in Airflow, Prefect and dagster-drt**: integration owners can pass explicit code-level `allow_hooks` and/or `allow_ai_execution` parameters, both off by default. The integrations reuse the shared invocation runner, preserve the existing preflight/cost/redaction guards, and keep `claude_code` refused outside `drt run`; result projections contain no prompts, model output or hook SQL values.
 
 ### Engine / state
 

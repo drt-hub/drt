@@ -81,6 +81,8 @@ Execution resource that yields `MaterializeResult` per sync:
 DagsterDrtResource(
     project_dir=".",  # optional if @drt_assets has it
     dry_run=False,    # default dry-run mode
+    allow_hooks=True,             # owner code-level opt-in; default False
+    allow_ai_execution=True,      # owner code-level opt-in; default False
 )
 ```
 
@@ -89,6 +91,19 @@ DagsterDrtResource(
 - Supports `dry_run` override per-run: `drt.run(context=ctx, dry_run=True)`
 - Returns a chainable `DrtEventIterator`; independently verify source rows with
   `drt.run(context=ctx).fetch_row_count()`
+- SQL hooks and realtime AI are refused by default. `allow_hooks` and
+  `allow_ai_execution` are explicit `DagsterDrtResource` code parameters and
+  are never read from sync YAML. Dry-runs still skip hook execution and AI
+  generation; `claude_code` remains refused outside `drt run`.
+- `drt_assets_legacy()` accepts the same two code-level parameters. The
+  declarative `DrtSyncComponent` intentionally has no YAML opt-in surface and
+  stays fail-closed; use a Python `DagsterDrtResource` (or a code override of
+  the component resource) when the owner has reviewed these side effects.
+
+This support uses the shared `drt-core` invocation runner. Because
+`dagster-drt` is versioned separately, keep it paired with a `drt-core` release
+that provides `run_drt_sync_result` (the v1.5.5 slice); the package version is
+not changed by this compatibility addition.
 
 The resource also works in a plain `@op`. Because an op has no `@drt_assets`
 metadata, both `project_dir` and the sync selection must be explicit; this path

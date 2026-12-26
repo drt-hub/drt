@@ -300,7 +300,7 @@ class TestLegacyDrtAssets:
         coverage before this test (only spec-generation was tested)."""
         from dagster import build_asset_context
 
-        from drt.engine.observer import StatePersistingObserver
+        from drt.engine.observer import CompositeObserver, StatePersistingObserver
 
         project = _setup_project(tmp_path)
         from dagster_drt.assets import DrtConfig, drt_assets_legacy
@@ -317,7 +317,7 @@ class TestLegacyDrtAssets:
             patch(_P_RUN_SYNC) as mock_run,
             patch(_P_BUILD_STATE_BUNDLE) as mock_bundle,
         ):
-            mock_proj.return_value = MagicMock(profile="local")
+            mock_proj.return_value = MagicMock(profile="local", on_run_start=[], on_run_end=[])
             mock_run.return_value = _FakeSyncResult(success=1)
             fake_state_store = mock_bundle.return_value.state
 
@@ -325,8 +325,12 @@ class TestLegacyDrtAssets:
             assets[0](context=ctx, config=DrtConfig(dry_run=True))
 
         observer = mock_run.call_args.kwargs["observer"]
-        assert isinstance(observer, StatePersistingObserver)
-        assert observer._state_manager is fake_state_store
+        assert isinstance(observer, CompositeObserver)
+        state_observers = [
+            item for item in observer._observers if isinstance(item, StatePersistingObserver)
+        ]
+        assert len(state_observers) == 1
+        assert state_observers[0]._state_manager is fake_state_store
 
     def test_execution_wires_idempotency_ledger_and_audit_trail(self, tmp_path: Path) -> None:
         """Regression test (#1118): the legacy _asset_fn never passed
@@ -833,7 +837,43 @@ class TestDagsterDrtResourceRun:
 
         # Verify dry_run=True was passed to run_sync
         call_kwargs = mock_run.call_args
-        assert call_kwargs.kwargs.get("dry_run") is True
+        assert call_kwargs.kwargs.get("dry_run", call_kwargs.args[5]) is True
+
+    def test_run_passes_owner_opt_ins_to_shared_runner(self, tmp_path: Path) -> None:
+        """Hook/AI permissions are resource code, never sync configuration."""
+        project = _setup_project(tmp_path)
+        from dagster_drt.assets import drt_assets
+        from dagster_drt.resource import DagsterDrtResource
+
+        @drt_assets(project_dir=project)
+        def my_syncs(context, drt: DagsterDrtResource):
+            yield from drt.run(context=context)
+
+        ctx = _make_mock_context(my_syncs)
+        resource = DagsterDrtResource(
+            project_dir=str(project), allow_hooks=True, allow_ai_execution=True
+        )
+
+        with (
+            patch(_P_LOAD_PROJECT) as mock_proj,
+            patch(_P_LOAD_PROFILE),
+            patch(_P_GET_SOURCE),
+            patch(_P_GET_DEST),
+            patch(_P_RUN_SYNC) as mock_run,
+            patch(_P_BUILD_STATE_BUNDLE),
+            patch(_P_LOAD_SYNCS) as mock_load_syncs,
+        ):
+            mock_proj.return_value = MagicMock(profile="local")
+            mock_sync = MagicMock()
+            mock_sync.name = "test_sync"
+            mock_sync.sync.dlq = None
+            mock_load_syncs.return_value = [mock_sync]
+            mock_run.return_value = _FakeSyncResult()
+
+            list(resource.run(context=ctx))
+
+        assert mock_run.call_args.kwargs["allow_hooks"] is True
+        assert mock_run.call_args.kwargs["allow_ai_execution"] is True
 
     def test_run_missing_sync_warns(self, tmp_path: Path) -> None:
         """Resource.run() should warn when sync not found for an asset key."""

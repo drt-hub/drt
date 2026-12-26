@@ -57,10 +57,17 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
             from ``@drt_assets`` metadata.
         dry_run: Default dry-run mode. Can be overridden per-run via
             ``DrtConfig`` in the Dagster UI.
+        allow_hooks: Explicit code-level owner opt-in for SQL hooks. Defaults
+            to False and is never read from sync YAML.
+        allow_ai_execution: Explicit code-level owner opt-in for realtime AI.
+            Defaults to False and is never read from sync YAML. ``claude_code``
+            remains refused outside ``drt run``.
     """
 
     project_dir: str = ""
     dry_run: bool = False
+    allow_hooks: bool = False
+    allow_ai_execution: bool = False
 
     def _resolve_project_dir(self, context: AssetExecutionContext | OpExecutionContext) -> Path:
         """Resolve project_dir from resource config or asset metadata."""
@@ -158,16 +165,10 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
         sync_names: Sequence[str] | None,
         row_count_inputs: dict[AssetKey, _SourceRowCountInput],
     ) -> Iterator[DrtEventType]:
-        from drt.cli.main import _get_destination, _get_source, _get_watermark_storage
+        from drt.cli.main import _get_source
         from drt.config.credentials import load_profile
         from drt.config.parser import load_project, load_syncs
-        from drt.engine.observer import (
-            CompositeObserver,
-            DlqObserver,
-            StatePersistingObserver,
-            SyncObserver,
-        )
-        from drt.engine.sync import run_sync
+        from drt.integrations._runner import run_drt_sync_result
         from drt.state.factory import build_state_bundle
 
         effective_dry_run = dry_run if dry_run is not None else self.dry_run
@@ -224,50 +225,18 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
         for key, sync_config in selected_syncs:
             sync_name = sync_config.name
             with project_secrets_scope(project_path):
-                destination = _get_destination(sync_config)
-                wm_storage = _get_watermark_storage(sync_config, project_path)
-
-            # The engine only persists state/watermark/DLQ through an
-            # observer (AGENTS.md: "state persistence... MUST flow through
-            # SyncObserver") — passing state_manager= alone gets cursor
-            # *reads* but no post-run save, matching drt/cli/commands/run.py's
-            # _build_observer(). No LoggingObserver here: context.log already
-            # gives Dagster-native structured logging for this run.
-            observers: list[SyncObserver] = [StatePersistingObserver(state_mgr, wm_storage)]
-            if (
-                not effective_dry_run
-                and sync_config.sync.dlq is not None
-                and sync_config.sync.dlq.enabled
-            ):
-                observers.append(
-                    DlqObserver(bundle.dlq, max_records=sync_config.sync.dlq.max_records)
-                )
-
-            with project_secrets_scope(project_path):
-                result = run_sync(
-                    sync_config,
-                    source,
-                    destination,
-                    profile,
-                    project_path,
-                    project_vars=project.vars,
-                    dry_run=effective_dry_run,
+                result = run_drt_sync_result(
+                    sync_name,
+                    project_dir=str(project_path),
+                    profile=project.profile,
+                    profile_config=profile,
+                    source=source,
+                    sync_config=sync_config,
                     state_manager=state_mgr,
-                    watermark_storage=wm_storage,
-                    observer=CompositeObserver(observers),
-                    history_manager=bundle.history if project.history.enabled else None,
-                    history_retention_days=project.history.retention_days,
-                    query_tagging=project.query_tagging,
-                    # #1118: dagster-drt previously never passed these two
-                    # through, so a project with state.idempotency: true /
-                    # state.audit_trail.enabled: true silently got neither
-                    # feature for syncs run through this resource — same class
-                    # of gap already fixed for history_manager above.
-                    idempotency_ledger=bundle.ledger,
-                    audit_trail=bundle.audit_trail,
-                    audit_fields=project.state.audit_trail.fields,
-                    audit_retain_days=project.state.audit_trail.retain_days or 30,
+                    dry_run=effective_dry_run,
                     hook_entry_point="Dagster resource",
+                    allow_hooks=self.allow_hooks,
+                    allow_ai_execution=self.allow_ai_execution,
                 )
 
             context.log.info(
