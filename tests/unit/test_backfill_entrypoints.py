@@ -42,10 +42,24 @@ def test_every_production_run_sync_caller_is_enumerated_and_fail_closed() -> Non
         "drt/engine/invocation.py": "ctx.allow_backfill_execution",
         # drt test's offline unit-test runner: refused if it ever sees backfill
         "drt/engine/unit_test_runner.py": None,
-        # Dagster resource/assets/legacy assets (and sensor-triggered runs): refused
-        "integrations/dagster-drt/dagster_drt/resource.py": None,
-        "integrations/dagster-drt/dagster_drt/assets.py": None,
     }
+
+
+def test_integration_runner_never_opts_in_to_backfill_execution() -> None:
+    """Airflow, Prefect and Dagster all reach the engine through this runner."""
+    tree = ast.parse(Path("drt/integrations/_runner.py").read_text())
+    constructors = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.Call)
+        and isinstance(node.func, ast.Name)
+        and node.func.id == "SyncInvocationContext"
+    ]
+    assert len(constructors) == 1
+    assert "allow_backfill_execution" not in {kw.arg for kw in constructors[0].keywords}
+    for name in ("resource.py", "assets.py"):
+        source = Path("integrations/dagster-drt/dagster_drt", name).read_text()
+        assert "run_drt_sync_result(" in source
 
 
 def test_shared_cli_runner_opts_in_only_for_drt_run_not_build_or_apply() -> None:
