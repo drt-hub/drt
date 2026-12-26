@@ -20,6 +20,7 @@ from drt.destinations.snowflake import (
     _rows_per_merge_chunk,
 )
 from drt.destinations.sql_base import BaseSqlDestination
+from drt.sources import hooks as source_hooks
 from drt.sources.base import HookExecutionStatement, SqlHookExecutionError
 
 
@@ -237,6 +238,56 @@ class TestSnowflakeDestinationHooks:
         assert raised.value.outcome.error_code == "hook_statement_not_allowed"
         assert "secret" not in str(raised.value)
         assert all("SELECT 1" not in call.args[0] for call in conn._cur.execute.call_args_list)
+        conn.rollback.assert_called_once_with()
+
+    def test_rejects_multiple_statements_in_final_tagged_sql(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        conn = _fake_conn()
+        monkeypatch.setattr(SnowflakeDestination, "_connect", MagicMock(return_value=conn))
+        monkeypatch.setattr(
+            source_hooks,
+            "hook_sql",
+            lambda _sql, _phase, _query_tags: (
+                "/* drt trusted tag */\nUPDATE audit SET value = 1; DELETE FROM audit"
+            ),
+        )
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            SnowflakeDestination().execute_hook(
+                [HookExecutionStatement("UPDATE audit SET value = 1", 5.0)],
+                _config(),
+                {"phase": "post_load"},
+                {"sync": "users"},
+            )
+
+        assert raised.value.outcome.error_code == "hook_statement_not_allowed"
+        assert str(raised.value) == (
+            "post_load hook statement 1 failed (hook_statement_not_allowed)."
+        )
+        assert all(
+            "DELETE FROM audit" not in call.args[0] for call in conn._cur.execute.call_args_list
+        )
+        conn.rollback.assert_called_once_with()
+
+    def test_maps_a_snowflake_driver_failure_to_a_content_free_error(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        conn = _fake_conn()
+        conn._cur.execute.side_effect = [None, RuntimeError("secret SQL text")]
+        monkeypatch.setattr(SnowflakeDestination, "_connect", MagicMock(return_value=conn))
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            SnowflakeDestination().execute_hook(
+                [HookExecutionStatement("DELETE FROM audit", 5.0)],
+                _config(),
+                {"phase": "post_load"},
+                None,
+            )
+
+        assert raised.value.outcome.error_code == "RuntimeError"
+        assert str(raised.value) == "post_load hook statement 1 failed (RuntimeError)."
+        assert "secret SQL text" not in str(raised.value)
         conn.rollback.assert_called_once_with()
 
     def test_maps_snowflake_server_timeout_without_driver_text(

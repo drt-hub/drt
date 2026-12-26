@@ -619,6 +619,41 @@ def test_snowflake_hook_shape_rejects_unsafe_statement_text(sql: str) -> None:
         validate_snowflake_hook_sql_shape(sql)
 
 
+@pytest.mark.parametrize(
+    ("sql", "message"),
+    [
+        (
+            "-- hidden comment\nINSERT INTO audit VALUES (1)",
+            "Snowflake hook statements must not start with a SQL comment; "
+            "put the statement keyword first.",
+        ),
+        (
+            "123",
+            "Snowflake hooks support only INSERT, UPDATE, DELETE, or MERGE statements.",
+        ),
+        (
+            "WITH cte AS (SELECT 'INSERT ''UPDATE''' AS \"MERGE\"\"name\") SELECT 1",
+            "Snowflake hooks support only INSERT, UPDATE, DELETE, or MERGE statements.",
+        ),
+        (
+            "WITH cte AS (SELECT 1) -- INSERT\nSELECT 1",
+            "Snowflake hooks support only INSERT, UPDATE, DELETE, or MERGE statements.",
+        ),
+        (
+            "WITH cte AS (SELECT 1) /* DELETE */ SELECT 1",
+            "Snowflake hooks support only INSERT, UPDATE, DELETE, or MERGE statements.",
+        ),
+    ],
+)
+def test_snowflake_hook_shape_rejects_unsafe_statement_shapes_with_clear_messages(
+    sql: str, message: str
+) -> None:
+    with pytest.raises(HookSqlValidationError) as raised:
+        validate_snowflake_hook_sql_shape(sql)
+
+    assert str(raised.value) == message
+
+
 def test_direct_engine_call_repeats_capability_validation_before_connectors(
     tmp_path: Path,
 ) -> None:
