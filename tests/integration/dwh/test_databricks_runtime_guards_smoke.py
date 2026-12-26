@@ -250,3 +250,35 @@ def test_tracked_mirror_refusal_keeps_rows_and_state_then_force_deletes() -> Non
                 f"DELETE FROM {env.catalog}.{env.schema}._drt_synced_keys "
                 f"WHERE sync_name = '{sync_name}'"
             )
+
+
+def test_interleaved_swaps_and_leftover_shadows() -> None:
+    """Fake cursors cannot show that ``SHOW TABLES`` finds the leftovers."""
+    with _env() as env:
+        table = unique_table("drt_swap")
+        leftovers = [f"{table}__drt_swap_{n:016x}" for n in range(3)]
+        config = env.config(table)
+        options = SyncOptions(mode="replace", replace_strategy="swap")
+        try:
+            env.seed(table, range(1, 3))
+            first, second = DatabricksDestination(), DatabricksDestination()
+            first.load([{"id": 10, "v": "a"}], config, options)
+            second.load([{"id": 20, "v": "b"}], config, options)
+            first.load([{"id": 11, "v": "a"}], config, options)
+            first.finalize_sync(config, options)
+            assert env.rows(table) == [(10,), (11,)]
+            second.finalize_sync(config, options)
+            assert env.rows(table) == [(20,)]
+
+            cleaner = DatabricksDestination()
+            assert cleaner.list_orphan_swap_tables(config, table) == []
+            for name in leftovers:
+                env.run(f"CREATE TABLE {env.fq(name)} (id INT, v STRING)")
+            found = cleaner.list_orphan_swap_tables(config, table)
+            assert sorted(n.split(".")[-1].lower() for n in found) == sorted(leftovers)
+            with pytest.raises(RuntimeError, match="3 swap shadow tables already exist"):
+                DatabricksDestination().load([{"id": 30, "v": "c"}], config, options)
+            assert cleaner.drop_orphan_swap_tables(config, found) == (found, [])
+            assert cleaner.list_orphan_swap_tables(config, table) == []
+        finally:
+            env.drop(table, *leftovers)
