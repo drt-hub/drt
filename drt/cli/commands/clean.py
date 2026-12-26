@@ -37,6 +37,8 @@ def clean(
         if not hasattr(sync.destination, "table"):
             continue
         base_table = sync.destination.table  # type: ignore[union-attr]
+        if not isinstance(base_table, str):
+            continue
         orphan_tables = dest.list_orphan_swap_tables(sync.destination, base_table)
 
         if not orphan_tables:

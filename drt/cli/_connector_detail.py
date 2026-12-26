@@ -54,6 +54,7 @@ DESTINATION_CONFIG_CLASSES: dict[str, type[BaseModel]] = {
     "bigquery": _models.BigQueryDestinationConfig,
     "clickhouse": _models.ClickHouseDestinationConfig,
     "databricks": _models.DatabricksDestinationConfig,
+    "deltalake": _models.DeltaLakeDestinationConfig,
     "duckdb": _models.DuckDBDestinationConfig,
     "discord": _models.DiscordDestinationConfig,
     "elasticsearch": _models.ElasticsearchDestinationConfig,

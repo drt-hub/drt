@@ -91,6 +91,11 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
         "`incremental`, and `upsert`); managed CREATE/ALTER DDL is previewed without "
         "execution; `replace` and `mirror` are not implemented yet.",
     ),
+    "deltalake": PlanCoverage(
+        "unavailable",
+        "Delta insert and keyed merge writes are implemented and covered by real local Delta "
+        "tests, but target read-back and plan verification are not implemented.",
+    ),
     "clickhouse": PlanCoverage(
         "available",
         "Managed-table CREATE/ALTER statements are previewed for append/upsert-family syncs; "

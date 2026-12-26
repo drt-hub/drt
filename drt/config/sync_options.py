@@ -38,6 +38,7 @@ from drt.config.base import (
     RetryConfig,
     destination_type_of,
 )
+from drt.config.destinations_lakehouse import DeltaLakeDestinationConfig
 from drt.config.destinations_saas import (
     AirtableDestinationConfig,
     AmplitudeDestinationConfig,
@@ -1224,6 +1225,7 @@ DestinationConfig = Annotated[
     | Annotated[BigQueryDestinationConfig, Tag("bigquery")]
     | Annotated[AirtableDestinationConfig, Tag("airtable")]
     | Annotated[KlaviyoDestinationConfig, Tag("klaviyo")]
+    | Annotated[DeltaLakeDestinationConfig, Tag("deltalake")]
     # SerializeAsAny: a registered config_class is a *subclass* of this member,
     # and pydantic otherwise serializes through the declared type's schema,
     # silently dropping every field the subclass declares.
@@ -1445,6 +1447,54 @@ class SyncConfig(BaseModel):
                 "destination key version_column is supported only for clickhouse "
                 "managed destination tables."
             )
+        return value
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_unimplemented_lakehouse_options(cls, value: Any) -> Any:
+        """Reject PR 2+ lakehouse features before a run can begin."""
+        if not isinstance(value, dict):
+            return value
+        destination = value.get("destination")
+        if not isinstance(destination, dict) or destination.get("type") != "deltalake":
+            return value
+
+        destination_type = destination["type"]
+        if destination.get("engine") == "athena":
+            raise ValueError(
+                f"destination type {destination_type!r}: Athena execution is not supported yet."
+            )
+        unsupported_destination_keys = sorted(
+            {"manage_table", "match_policy", "fill_empty", "hooks"} & set(destination)
+        )
+        if unsupported_destination_keys:
+            raise ValueError(
+                f"destination type {destination_type!r}: {', '.join(unsupported_destination_keys)} "
+                "are not supported yet; remove them."
+            )
+
+        sync = value.get("sync")
+        if not isinstance(sync, dict):
+            return value
+        mode = sync.get("mode")
+        if mode in {"replace", "mirror"}:
+            raise ValueError(
+                f"destination type {destination_type!r}: sync.mode: {mode} is not supported yet."
+            )
+        if sync.get("match_policy") in {"update_only", "create_only"}:
+            raise ValueError(
+                f"destination type {destination_type!r}: sync.match_policy is not supported yet."
+            )
+        overrides = sync.get("write_policy_overrides")
+        if sync.get("write_policy") == "fill_empty" or (
+            isinstance(overrides, dict)
+            and any(policy == "fill_empty" for policy in overrides.values())
+        ):
+            raise ValueError(
+                f"destination type {destination_type!r}: fill_empty is not supported yet."
+            )
+        if sync.get("hooks") is not None:
+            raise ValueError(f"destination type {destination_type!r}: hooks are not supported yet.")
         return value
 
     @model_validator(mode="after")
