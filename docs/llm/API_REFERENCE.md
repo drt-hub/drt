@@ -295,7 +295,7 @@ destination:                # required: see Destination Configs below
 sync:                       # optional: all fields have defaults
   mode: full                # "full" (default) | "incremental" | "upsert" | "replace" | "mirror". replace/mirror: Postgres, MySQL, ClickHouse, Snowflake, Databricks, BigQuery; SQL Server supports replace with truncate only, not mirror
   replace_strategy: truncate # "truncate" (default) | "swap"; only valid with mode: replace; SQL Server accepts truncate only
-  match_policy: upsert      # optional (#757): "upsert" (default) | "update_only" (only touch rows that already exist — no-match rows are SKIPPED, counted in SyncResult.skipped with a skipped_no_match breakdown; `drt run` prints "N skipped (M no match)" and --output json adds rows_skipped / rows_skipped_no_match) | "create_only" (only insert rows that don't exist — existing rows untouched). Applies to the upsert write path (mode: full/upsert/incremental); rejected for replace/mirror; fails fast on destinations that don't implement it. Postgres + MySQL + HubSpot + Intercom + Klaviyo profiles + Pipedrive + Salesforce Bulk (Salesforce requires destination.operation: upsert; create_only needs a custom writable external ID); other SaaS destinations follow per-PR
+  match_policy: upsert      # optional (#757): "upsert" (default) | "update_only" (only touch rows that already exist — no-match rows are SKIPPED, counted in SyncResult.skipped with a skipped_no_match breakdown; `drt run` prints "N skipped (M no match)" and --output json adds rows_skipped / rows_skipped_no_match) | "create_only" (only insert rows that don't exist — existing rows untouched). Applies to the upsert write path (mode: full/upsert/incremental); rejected for replace/mirror; fails fast on destinations that don't implement it. Postgres + MySQL + DuckDB + HubSpot + Intercom + Klaviyo profiles + Pipedrive + Salesforce Bulk (Salesforce requires destination.operation: upsert; create_only needs a custom writable external ID); other SaaS destinations follow per-PR
   write_policy: overwrite  # optional (#1238): "overwrite" (default) | "fill_empty"; fill only NULL/blank destination values, new rows in full; rejected for replace
   write_policy_overrides:  # optional: exact destination column/property name -> policy
     lifecycle_stage: overwrite
@@ -489,14 +489,15 @@ setting, `sync.ai` is rejected before source extraction.
 NULL, an empty string or only spaces; an existing value is never replaced (new rows
 are inserted in full). `write_policy_overrides` sets one column the other way. A
 non-text column is empty only when NULL; a stored `0` is a value. Supported on
-**PostgreSQL and MySQL** (upsert and `update_only`), **Snowflake** (the upsert
+**PostgreSQL and MySQL** (upsert and `update_only`), **DuckDB** (keyed merge,
+including `update_only`), **Snowflake** (the upsert
 `MERGE` path, including mirror), and **Databricks** (the staging-sourced Delta
 `MERGE`, composed with sparse-row presence flags, including mirror), and
 **BigQuery** (each typed-temp-table sparse `MERGE`, including mirror), and
 **HubSpot** (fail-closed batch read of ≤100 IDs, then filtered PATCH; new records
 POSTed in full). Snowflake, Databricks, and BigQuery do not support `update_only`;
-HubSpot does. Other destinations fail fast. The three warehouse destinations
-require destination `mode: merge` for an ordinary upsert
+HubSpot does. Other destinations fail fast. Snowflake, Databricks, BigQuery, and
+DuckDB require destination `mode: merge` for an ordinary upsert
 (`sync.mode: mirror` forces it); `mode: insert` is refused rather than silently
 ignoring the policy. Databricks and BigQuery semi-structured columns are empty
 only when SQL NULL. BigQuery determines text columns from the target schema. If
@@ -963,13 +964,18 @@ destination:
   upsert_key: [id]                   # required for merge; PRIMARY KEY or UNIQUE
   manage_table: true                 # optional managed CREATE/ALTER
   on_schema_change: append_new_columns # fail | ignore | append_new_columns
+sync:
+  match_policy: update_only           # upsert (default) | update_only | create_only
+  write_policy: fill_empty             # overwrite (default) | fill_empty
 ```
 
 Relative paths resolve against the project directory. Empty and `:memory:`
 databases are rejected because each load opens a fresh connection. `md:`,
 `motherduck:` and `scheme://` URIs are rejected; MotherDuck support lands only
-after the live verification planned in ADR 0026 PR 7. `replace`, `mirror`, `fill_empty`,
-`match_policy`, and backfill remain unsupported. Managed CREATE/ALTER is previewed by plan and
+after the live verification planned in ADR 0026 PR 7. `replace`, `mirror`, and backfill remain
+unsupported. `sync.match_policy: update_only` and `create_only`, plus
+`sync.write_policy: fill_empty`, are supported on keyed `merge` only; append-only `insert`
+combinations are rejected at config validation. Managed CREATE/ALTER is previewed by plan and
 dry-run, and is applied only for `fail`, `ignore`, or `append_new_columns`.
 
 ### `type: rest_api`

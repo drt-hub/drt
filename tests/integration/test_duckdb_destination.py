@@ -85,6 +85,111 @@ def _rows(path: Path, query: str):
         conn.close()
 
 
+def test_duckdb_merge_policies_and_fill_empty_use_real_file_semantics(tmp_path: Path) -> None:
+    path = tmp_path / "policies.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR, score INTEGER)"
+        "; INSERT INTO users VALUES (1, 'existing', NULL), (3, ' ', 0)",
+    )
+    config = _config(path, mode="merge", key=["id"])
+    destination = DuckDBDestination()
+
+    create_result = destination.load(
+        [{"id": 1, "name": "ignored", "score": 10}, {"id": 2, "name": "new", "score": 20}],
+        config,
+        SyncOptions(match_policy="create_only"),
+    )
+    destination.reset_write_state(config, SyncOptions())
+    assert (create_result.success, create_result.skipped, create_result.skipped_no_match) == (
+        1,
+        1,
+        1,
+    )
+
+    update_result = destination.load(
+        [{"id": 1, "name": "updated", "score": 11}, {"id": 4, "name": "absent", "score": 40}],
+        config,
+        SyncOptions(match_policy="update_only"),
+    )
+    destination.reset_write_state(config, SyncOptions())
+    assert (update_result.success, update_result.skipped, update_result.skipped_no_match) == (
+        1,
+        1,
+        1,
+    )
+
+    fill_options = SyncOptions(write_policy="fill_empty")
+    fill_options = SyncOptions(match_policy="update_only", write_policy="fill_empty")
+    fill_result = destination.load(
+        [
+            {"id": 1, "name": "kept", "score": 12},
+            {"id": 3, "name": "filled", "score": 13},
+            {"id": 4, "name": "absent", "score": 14},
+        ],
+        config,
+        fill_options,
+    )
+    destination.reset_write_state(config, fill_options)
+    assert (fill_result.success, fill_result.skipped, fill_result.skipped_no_match) == (2, 1, 1)
+    assert _rows(path, "SELECT id, name, score FROM users ORDER BY id") == [
+        (1, "updated", 11),
+        (2, "new", 20),
+        (3, "filled", 0),
+    ]
+
+
+def test_duckdb_diff_and_plan_match_policy_and_fill_empty_run(tmp_path: Path) -> None:
+    path = tmp_path / "preview-policies.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR, score INTEGER)"
+        "; INSERT INTO users VALUES (1, 'existing', NULL), (2, 'present', 7)",
+    )
+    config = _config(path, mode="merge", key=["id"])
+
+    create_options = SyncOptions(match_policy="create_only")
+    create_records = [
+        {"id": 1, "name": "ignored", "score": 10},
+        {"id": 3, "name": "new", "score": 30},
+    ]
+    create_diff = compute_diff(create_records, config, create_options, limit=100)
+    assert [row["id"] for row in create_diff.added] == [3]
+    assert create_diff.updated == []
+
+    update_options = SyncOptions(match_policy="update_only")
+    update_records = [
+        {"id": 1, "name": "updated", "score": 10},
+        {"id": 4, "name": "absent", "score": 40},
+    ]
+    update_diff = compute_diff(update_records, config, update_options, limit=100)
+    assert [new["id"] for _old, new in update_diff.updated] == [1]
+    assert update_diff.added == []
+
+    fill_options = SyncOptions(write_policy="fill_empty")
+    fill_records = [{"id": 1, "name": "kept", "score": 10}, {"id": 2, "name": "kept", "score": 8}]
+    fill_diff = compute_diff(fill_records, config, fill_options, limit=100)
+    assert [new["id"] for _old, new in fill_diff.updated] == [1]
+    assert fill_diff.kept_values == 3
+
+    plan = build_plan(
+        update_diff,
+        sync_name="users",
+        sync_mode="full",
+        match_policy="update_only",
+        destination="duckdb",
+        config_fingerprint="sha256:config",
+        environment_fingerprint="sha256:environment",
+        plan_key=b"plan-key",
+        drt_version="1.5.3",
+        key_columns=["id"],
+        created_at="2026-12-26T00:00:00+00:00",
+    )
+    assert plan.available
+    assert plan.summary["update"] == 1
+    assert plan.summary["create"] == 0
+
+
 def _duckdb_type_names() -> list[str]:
     conn = duckdb.connect()
     try:

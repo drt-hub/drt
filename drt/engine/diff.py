@@ -782,6 +782,7 @@ def compute_diff(
         destinations) or a sample of the source records (non-queryable).
     """
     upsert_key: list[str] | None = getattr(config, "upsert_key", None)
+    match_policy = getattr(sync_options, "match_policy", "upsert")
     requested_diff_fields = normalize_diff_fields(diff_fields)
     display_fields = _validate_diff_fields(records, requested_diff_fields, upsert_key)
     display_key_columns = list(upsert_key) if upsert_key else None
@@ -803,7 +804,7 @@ def compute_diff(
         # table that intentionally does not exist during a read-only plan; every
         # incoming row is therefore a create against an empty destination.
         return DiffResult(
-            added=list(records[:limit]),
+            added=[] if match_policy == "update_only" else list(records[:limit]),
             total_source_rows=len(records),
             total_destination_rows=0,
             truncated=len(records) > limit,
@@ -1077,9 +1078,12 @@ def compute_diff(
         )
         existing = dest_by_key.get(key)
         if existing is None:
-            added.append(record)
+            if match_policy != "update_only":
+                added.append(record)
             if track_writes:
                 dest_by_key[key] = record  # a later duplicate sees the inserted row
+            continue
+        if match_policy == "create_only":
             continue
         changed = _changed_fields_for_config(
             config,
