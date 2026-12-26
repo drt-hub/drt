@@ -187,6 +187,7 @@ def test_replace_swap_refusal_keeps_live_table_and_force_overwrites() -> None:
             destination = DatabricksDestination()
             destination._swap_shadow_created = True
             destination._swap_table = env.fq(table)
+            destination._swap_shadow = env.fq(shadow)
             options = SyncOptions(
                 mode="replace",
                 replace_strategy="swap",
@@ -202,6 +203,7 @@ def test_replace_swap_refusal_keeps_live_table_and_force_overwrites() -> None:
             env.seed(shadow, range(10, 11))
             destination._swap_shadow_created = True
             destination._swap_table = env.fq(table)
+            destination._swap_shadow = env.fq(shadow)
             options._force_guards = True
             destination.finalize_sync(config, options)
             assert env.rows(table) == [(10,)]
