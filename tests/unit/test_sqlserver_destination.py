@@ -2282,3 +2282,24 @@ def test_fail_mode_rollback_failure_is_delivery_unknown(mock_connect: MagicMock)
         SQLServerDestination().load(
             [{"id": 1}], _config(mode="insert"), SyncOptions(on_error="fail")
         )
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_update_only_fails_when_row_count_is_unavailable(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+
+    def execute(statement: str, params: Any = None) -> None:
+        if statement.startswith("UPDATE"):
+            cur.rowcount = -1
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+
+    result = SQLServerDestination().load(
+        [{"id": 1, "name": "Ada"}],
+        _config(mode="merge", upsert_key=["id"]),
+        SyncOptions(match_policy="update_only"),
+    )
+
+    assert (result.success, result.failed, result.skipped_no_match) == (0, 1, 0)
+    assert "row counts suppressed" in result.row_errors[0].error_message

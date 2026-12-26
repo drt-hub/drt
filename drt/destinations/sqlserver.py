@@ -971,6 +971,13 @@ class SQLServerDestination(BaseSqlDestination):
         rowcount = getattr(cur, "rowcount", 0)
         updated = isinstance(rowcount, int) and not isinstance(rowcount, bool) and rowcount > 0
         if not updated and match_policy == "update_only":
+            # Only an explicit 0 means "no such row". With the count suppressed
+            # (SET NOCOUNT ON) an updated row would be reported as skipped.
+            if rowcount != 0:
+                raise RuntimeError(
+                    "SQL Server did not report how many rows the update matched; "
+                    "match_policy 'update_only' cannot run with row counts suppressed."
+                )
             return True
         if not updated:
             cur.execute(
