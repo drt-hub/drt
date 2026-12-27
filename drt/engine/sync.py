@@ -365,7 +365,7 @@ def _check_mode_supported(mode: str, destination: Destination | StagedDestinatio
             f"Supported here: "
             f"{', '.join(sorted(supported)) or 'full / incremental / upsert only'}. "
             "replace / mirror currently ship on the Postgres, MySQL, Snowflake, "
-            "Databricks, ClickHouse, BigQuery, and SQL Server (replace only) "
+            "Databricks, ClickHouse, BigQuery, and SQL Server "
             "destinations (#1042/#1055/#1461)."
         )
 

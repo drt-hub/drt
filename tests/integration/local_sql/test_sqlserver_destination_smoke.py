@@ -948,7 +948,7 @@ def test_sqlserver_mirror_does_not_delete_after_partial_load(sqlserver: Any) -> 
         f"CREATE TABLE {bracket_quote_ident(table)} "
         "([id] INT NOT NULL PRIMARY KEY, [name] NVARCHAR(3) NULL)",
     )
-    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99, N'stale')")
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99, N'old')")
     destination = SQLServerDestination()
     config = _config(sqlserver, table, upsert_key=["id"])
     options = SyncOptions(mode="mirror", on_error="skip")

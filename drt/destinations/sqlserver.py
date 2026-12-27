@@ -174,10 +174,10 @@ class SQLServerDestination(BaseSqlDestination):
                 "SQL Server replace_strategy: swap is not supported yet; use "
                 "replace_strategy: truncate."
             )
-        if mode not in {"full", "incremental", "upsert", "replace"}:
+        if mode not in {"full", "incremental", "upsert", "replace", "mirror"}:
             raise ValueError(
                 f"SQL Server sync.mode: {mode} is not supported yet; use full, "
-                "incremental, upsert, or replace."
+                "incremental, upsert, replace, or mirror."
             )
         if mode != "replace" and config.mode == "merge":
             assert config.upsert_key
