@@ -105,7 +105,7 @@ destinations:
       - tests/integration/local_sql/__init__.py
       - tests/integration/local_sql/conftest.py
     notes:
-      - PostgreSQL is the only destination with the post_load SQL-hook capability.
+      - PostgreSQL declares the post_load SQL-hook capability with transaction-local statement_timeout.
   mysql:
     evidence_tier: real local container
     tests:
@@ -121,8 +121,12 @@ destinations:
       - tests/integration/local_sql/test_runtime_guards_smoke.py
       - tests/integration/local_sql/test_skip_rollback_dataloss_smoke.py
       - tests/integration/local_sql/test_mysql_replace_swap_safety_smoke.py
+      - tests/unit/test_mysql_destination_hooks.py
+      - tests/integration/local_sql/test_mysql_destination_hooks_smoke.py
       - tests/integration/local_sql/test_tracked_mirror_no_ddl_smoke.py
       - tests/integration/local_sql/test_warehouse_state_backend_smoke.py
+    notes:
+      - MySQL post_load uses a second-session KILL QUERY watchdog for DML because max_execution_time covers SELECT only; DDL, transaction-control, and SELECT ... INTO hook statements are rejected. Rollback applies only to transactional tables such as InnoDB; drt does not inspect table engines.
   snowflake:
     evidence_tier: live cloud smoke
     tests:
