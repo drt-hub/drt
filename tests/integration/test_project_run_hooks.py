@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import signal
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -10,6 +11,7 @@ import pytest
 import yaml
 from typer.testing import CliRunner
 
+from drt.cli.commands import run as run_commands
 from drt.cli.main import app
 
 runner = CliRunner()
@@ -175,6 +177,57 @@ def test_failed_run_end_changes_exit_without_rewriting_completed_sync(
     assert result.exit_code == 1
     assert _events(tmp_path / "source.sqlite") == [("start", 0, "running")]
     assert (tmp_path / "users_0.csv").exists()
+
+
+def test_failed_run_end_cancels_graceful_shutdown_watchdog(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _write_project(
+        tmp_path,
+        on_run_start=[{"sql": "INSERT INTO hook_events VALUES ('start', 0, 'running')"}],
+        on_run_end=[{"sql": "INSERT INTO missing_table VALUES (1)"}],
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("drt.config.credentials._config_dir", lambda override=None: home)
+
+    handlers: dict[int, Any] = {}
+    timers: list[Any] = []
+
+    class FakeTimer:
+        def __init__(self, interval: float, function: Any, args: tuple[Any, ...] = ()) -> None:
+            self.interval = interval
+            self.function = function
+            self.args = args
+            self.daemon = False
+            self.cancelled = False
+            timers.append(self)
+
+        def start(self) -> None:
+            return None
+
+        def cancel(self) -> None:
+            self.cancelled = True
+
+    def capture_signal(signum: int, handler: Any) -> Any:
+        if signum == signal.SIGINT:
+            handlers[signum] = handler
+        return signal.SIG_DFL
+
+    original_run_project_hook = run_commands.run_project_hook
+
+    def run_hook_and_interrupt(*args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("phase") == "on_run_end":
+            handlers[signal.SIGINT](signal.SIGINT, None)
+        return original_run_project_hook(*args, **kwargs)
+
+    monkeypatch.setattr(run_commands.signal, "signal", capture_signal)
+    monkeypatch.setattr(run_commands.threading, "Timer", FakeTimer)
+    monkeypatch.setattr(run_commands, "run_project_hook", run_hook_and_interrupt)
+
+    result = runner.invoke(app, ["run", "--select", "users_0"])
+
+    assert result.exit_code == 1
+    assert timers and timers[0].cancelled
 
 
 def test_dry_run_skips_both_project_hooks(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

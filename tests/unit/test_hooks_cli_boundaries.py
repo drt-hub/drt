@@ -10,6 +10,8 @@ import yaml
 from typer.testing import CliRunner
 
 from drt.cli.main import app
+from drt.config.models import ProjectConfig, SyncConfig
+from drt.engine.sync import ensure_sync_hooks_allowed
 
 runner = CliRunner()
 
@@ -106,3 +108,24 @@ def test_invalid_project_hook_template_never_prints_expanded_sql_or_secret(
     assert result.exit_code != 0
     assert "s3cr3t-value" not in result.output
     assert "CALL end" not in result.output
+
+
+def test_enabled_project_hooks_reject_unsupported_source_at_runtime() -> None:
+    project = ProjectConfig.model_validate({"name": "t", "on_run_start": [{"sql": "SELECT 1"}]})
+    sync = SyncConfig.model_validate(
+        {
+            "name": "plain",
+            "model": "SELECT 1 AS id",
+            "destination": {"type": "rest_api", "url": "https://example.test"},
+        }
+    )
+
+    with pytest.raises(ValueError, match="source connector 'iceberg'"):
+        ensure_sync_hooks_allowed(
+            sync,
+            allow_hooks=True,
+            entry_point="drt run",
+            project=project,
+            source_type="iceberg",
+            allow_project_run_hooks=True,
+        )

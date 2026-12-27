@@ -510,6 +510,21 @@ def test_run_end_hook_validation_names_phase_and_source_connector() -> None:
     assert errors == {"drt_project": ["on_run_end hooks are not executed yet."]}
 
 
+def test_enabled_project_hooks_reject_unsupported_source_connector() -> None:
+    project = ProjectConfig.model_validate({"name": "demo", "on_run_end": [{"sql": "SELECT 1"}]})
+
+    errors = hook_validation_errors(
+        project,
+        [_sync()],
+        source_type="iceberg",
+        allow_project_run_hooks=True,
+    )
+
+    assert errors == {
+        "drt_project": ["project run hooks are not supported for source connector 'iceberg'."]
+    }
+
+
 def test_destination_validation_names_phase_and_connector() -> None:
     sync = _sync(hooks={"post_load": [{"sql": "SELECT 1"}]})
     errors = hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="postgres")

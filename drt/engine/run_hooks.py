@@ -112,7 +112,9 @@ def aggregate_run_hook_context(
     interrupted: bool,
 ) -> tuple[int, Literal["success", "partial", "failed", "interrupted"]]:
     """Return the ADR 0022 aggregate rows/status for ``on_run_end``."""
-    rows_synced = sum(int(result.get("rows_synced", 0)) for result in results)
+    rows_synced = sum(
+        value for result in results if isinstance(value := result.get("rows_synced", 0), int)
+    )
     if interrupted:
         status: Literal["success", "partial", "failed", "interrupted"] = "interrupted"
     elif failed == 0 and skipped == 0:
