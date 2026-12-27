@@ -481,6 +481,7 @@ def _preflight_ai(
     """
     ai_config = sync.sync.ai
     assert ai_config is not None
+    input_token_limit_enabled = _ai_input_token_limit_enabled(ai_config)
     effective_prompt = prompt_template if prompt_template is not None else ai_config.prompt
     assert effective_prompt is not None
 
@@ -553,21 +554,22 @@ def _preflight_ai(
                     "sync.ai.max_rows guard tripped before model spend: "
                     f"{eligible_rows} eligible rows exceeds max_rows={ai_config.max_rows}."
                 )
-            estimate = _estimate_ai_tokens_with_policy(
-                ai_adapter, request, sync.sync.retry, limiter
-            )
-            if estimate < 0:
-                raise ValueError(
-                    "sync.ai preflight could not establish a safe input-token estimate "
-                    "before model spend."
+            if input_token_limit_enabled:
+                estimate = _estimate_ai_tokens_with_policy(
+                    ai_adapter, request, sync.sync.retry, limiter
                 )
-            input_tokens += estimate
-            if input_tokens > ai_config.max_input_tokens:
-                raise ValueError(
-                    "sync.ai.max_input_tokens guard tripped before model spend: "
-                    f"{input_tokens} estimated tokens exceeds "
-                    f"max_input_tokens={ai_config.max_input_tokens}."
-                )
+                if estimate < 0:
+                    raise ValueError(
+                        "sync.ai preflight could not establish a safe input-token estimate "
+                        "before model spend."
+                    )
+                input_tokens += estimate
+                if input_tokens > ai_config.max_input_tokens:
+                    raise ValueError(
+                        "sync.ai.max_input_tokens guard tripped before model spend: "
+                        f"{input_tokens} estimated tokens exceeds "
+                        f"max_input_tokens={ai_config.max_input_tokens}."
+                    )
             if ai_preview:
                 # Only the bounded, redacted rendered request is eligible for
                 # an explicit local preview.  A static prompt file renders to
@@ -591,6 +593,19 @@ def _reject_reserved_ai_fields(records: list[dict[str, Any]]) -> None:
         raise ValueError(
             f"sync.ai cannot run when a row declares the reserved 'ai' key or namespace: {names}."
         )
+
+
+def _ai_input_token_limit_enabled(config: Any) -> bool:
+    """Return whether AI input-token estimation and guarding are configured."""
+    if getattr(config, "provider", None) != "openai_compatible":
+        return True
+    if "max_input_tokens" in getattr(config, "model_fields_set", set()):
+        raise ValueError(
+            "sync.ai.max_input_tokens cannot be used with provider openai_compatible: "
+            "the endpoint has no verified exact token counter; omit max_input_tokens "
+            "to run without an input-token limit."
+        )
+    return False
 
 
 class _AiRateLimitIdentity:
@@ -670,7 +685,7 @@ def _estimate_ai_tokens_with_policy(
 @dataclass
 class _AiSpendBudget:
     max_rows: int
-    max_input_tokens: int
+    max_input_tokens: int | None
     rows: int = 0
     input_tokens: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -684,7 +699,7 @@ class _AiSpendBudget:
                     "sync.ai.max_rows guard tripped during model execution: "
                     f"{next_rows} eligible rows exceeds max_rows={self.max_rows}."
                 )
-            if next_tokens > self.max_input_tokens:
+            if self.max_input_tokens is not None and next_tokens > self.max_input_tokens:
                 raise ValueError(
                     "sync.ai.max_input_tokens guard tripped during model execution: "
                     f"{next_tokens} estimated tokens exceeds "
@@ -1017,6 +1032,7 @@ def _execute_ai_batch(
     prompt_failures: list[tuple[int, dict[str, Any], AiOutcome]] = []
     effective_prompt = prompt_template if prompt_template is not None else config.prompt
     assert effective_prompt is not None
+    input_token_limit_enabled = _ai_input_token_limit_enabled(config)
     limiter = _ai_limiter(config, sync_options)
     ai_parent_context = (
         ai_parent_context if ai_parent_context is not None else capture_current_context()
@@ -1060,12 +1076,13 @@ def _execute_ai_batch(
                 continue
         requests.append((index, record, request))
         request_by_index[index] = request
-        estimate_tokens = getattr(adapter, "estimate_tokens", None)
-        estimates.append(
-            _estimate_ai_tokens_with_policy(adapter, request, sync_options.retry, limiter)
-            if callable(estimate_tokens)
-            else 0
-        )
+        if input_token_limit_enabled:
+            estimate_tokens = getattr(adapter, "estimate_tokens", None)
+            estimates.append(
+                _estimate_ai_tokens_with_policy(adapter, request, sync_options.retry, limiter)
+                if callable(estimate_tokens)
+                else 0
+            )
 
     if spend_budget is not None:
         spend_budget.reserve(len(requests), sum(estimates))
@@ -3174,6 +3191,7 @@ def _run_sync_body(
     ai_adapter: AiClient | None = None
     ai_spend_budget: _AiSpendBudget | None = None
     if ai_config is not None:
+        input_token_limit_enabled = _ai_input_token_limit_enabled(ai_config)
         ai_adapter = ai_client or get_ai_client(ai_config)
         if allow_ai_execution and not dry_run:
             ensure_available = getattr(ai_adapter, "ensure_available", None)
@@ -3308,7 +3326,7 @@ def _run_sync_body(
             if not dry_run:
                 ai_spend_budget = _AiSpendBudget(
                     ai_config.max_rows,
-                    ai_config.max_input_tokens,
+                    ai_config.max_input_tokens if input_token_limit_enabled else None,
                 )
 
         for record_batch in batch(records_iter, sync.sync.batch_size):
