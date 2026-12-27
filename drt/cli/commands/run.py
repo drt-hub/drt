@@ -1399,93 +1399,95 @@ def run(
         )
 
         # Execute syncs — parallel if threads > 1, sequential otherwise
-        if threads > 1 and len(syncs) > 1:
-            if not json_mode and not quiet:
-                console.print(f"[dim]Running {len(syncs)} syncs with {threads} threads[/dim]\n")
-            with ThreadPoolExecutor(max_workers=threads) as pool:
-                futures = {pool.submit(_run_one, s, ctx, profile): s for s in syncs}
-                reaped: set[Future[Any]] = set()
-                for future in as_completed(futures):
-                    reaped.add(future)
-                    name, entry, had_err = future.result()
+        try:
+            if threads > 1 and len(syncs) > 1:
+                if not json_mode and not quiet:
+                    console.print(f"[dim]Running {len(syncs)} syncs with {threads} threads[/dim]\n")
+                with ThreadPoolExecutor(max_workers=threads) as pool:
+                    futures = {pool.submit(_run_one, s, ctx, profile): s for s in syncs}
+                    reaped: set[Future[Any]] = set()
+                    for future in as_completed(futures):
+                        reaped.add(future)
+                        name, entry, had_err = future.result()
+                        json_results.append(entry)
+                        if had_err:
+                            failed += 1
+                            if fail_fast:
+                                # Stop scheduling, then STOP ITERATING as_completed().
+                                #
+                                # shutdown(cancel_futures=True) calls Future.cancel() on
+                                # everything still queued, but a future cancelled that way
+                                # never reaches as_completed()'s waiter — the waiter is only
+                                # notified from set_running_or_notify_cancel(), which a worker
+                                # calls when it *picks up* the item, and these items were pulled
+                                # off the queue instead. Staying in the loop would block forever
+                                # waiting for futures that can never be delivered.
+                                pool.shutdown(wait=False, cancel_futures=True)
+                                break
+                        else:
+                            succeeded += 1
+
+                    # Reap what the loop above didn't: cancelled futures (never started —
+                    # report them as skipped) and in-flight ones (let them drain; the
+                    # with-block would wait for them regardless).
+                    for future, sync in futures.items():
+                        if future in reaped:
+                            continue
+                        if future.cancelled():
+                            json_results.append(_skipped_entry(sync))
+                            skipped += 1
+                            continue
+                        name, entry, had_err = future.result()
+                        json_results.append(entry)
+                        if had_err:
+                            failed += 1
+                        else:
+                            succeeded += 1
+            else:
+                stop_scheduling = False
+                for sync in syncs:
+                    if stop_scheduling:
+                        json_results.append(_skipped_entry(sync))
+                        skipped += 1
+                        continue
+                    name, entry, had_err = _run_one(sync, ctx, profile)
                     json_results.append(entry)
                     if had_err:
                         failed += 1
                         if fail_fast:
-                            # Stop scheduling, then STOP ITERATING as_completed().
-                            #
-                            # shutdown(cancel_futures=True) calls Future.cancel() on
-                            # everything still queued, but a future cancelled that way
-                            # never reaches as_completed()'s waiter — the waiter is only
-                            # notified from set_running_or_notify_cancel(), which a worker
-                            # calls when it *picks up* the item, and these items were pulled
-                            # off the queue instead. Staying in the loop would block forever
-                            # waiting for futures that can never be delivered.
-                            pool.shutdown(wait=False, cancel_futures=True)
-                            break
+                            stop_scheduling = True
                     else:
                         succeeded += 1
 
-                # Reap what the loop above didn't: cancelled futures (never started —
-                # report them as skipped) and in-flight ones (let them drain; the
-                # with-block would wait for them regardless).
-                for future, sync in futures.items():
-                    if future in reaped:
-                        continue
-                    if future.cancelled():
-                        json_results.append(_skipped_entry(sync))
-                        skipped += 1
-                        continue
-                    name, entry, had_err = future.result()
-                    json_results.append(entry)
-                    if had_err:
-                        failed += 1
-                    else:
-                        succeeded += 1
-        else:
-            stop_scheduling = False
-            for sync in syncs:
-                if stop_scheduling:
-                    json_results.append(_skipped_entry(sync))
-                    skipped += 1
-                    continue
-                name, entry, had_err = _run_one(sync, ctx, profile)
-                json_results.append(entry)
-                if had_err:
-                    failed += 1
-                    if fail_fast:
-                        stop_scheduling = True
-                else:
-                    succeeded += 1
-
-        if run_hooks_completed:
-            rows_synced, run_status = aggregate_run_hook_context(
-                json_results,
-                failed=failed,
-                skipped=skipped,
-                interrupted=received_signal["sig"] is not None,
-            )
-            try:
-                run_project_hook(
-                    source,
-                    profile,
-                    project.on_run_end,
-                    phase="on_run_end",
-                    run_id=run_id,
-                    rows_synced=rows_synced,
-                    status=run_status,
-                    project_variables=project.vars,
-                    query_tags=run_query_tags,
-                    dry_run=dry_run,
+        finally:
+            if run_hooks_completed:
+                rows_synced, run_status = aggregate_run_hook_context(
+                    json_results,
+                    failed=failed,
+                    skipped=skipped,
+                    interrupted=received_signal["sig"] is not None,
                 )
-            except Exception as e:
-                # Per-sync state and history are already settled. A run-end
-                # failure affects only the invocation exit status.
-                run_hook_failure = _run_hook_failure_metadata("on_run_end", e)
-                if force_timer["t"] is not None:
-                    force_timer["t"].cancel()
-                if not json_mode:
-                    print_error(str(e))
+                try:
+                    run_project_hook(
+                        source,
+                        profile,
+                        project.on_run_end,
+                        phase="on_run_end",
+                        run_id=run_id,
+                        rows_synced=rows_synced,
+                        status=run_status,
+                        project_variables=project.vars,
+                        query_tags=run_query_tags,
+                        dry_run=dry_run,
+                    )
+                except Exception as e:
+                    # Per-sync state and history are already settled. A run-end
+                    # failure affects only the invocation exit status.
+                    run_hook_failure = _run_hook_failure_metadata("on_run_end", e)
+                    if force_timer["t"] is not None:
+                        force_timer["t"].cancel()
+                    if not json_mode:
+                        print_error(str(e))
 
         if skipped and not json_mode and not quiet:
             console.print(

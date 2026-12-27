@@ -241,6 +241,31 @@ def test_failed_run_start_submits_no_sync_and_skips_end(
     assert not (tmp_path / "users_0.csv").exists()
 
 
+def test_run_end_runs_if_sync_execution_raises_after_run_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _write_project(
+        tmp_path,
+        on_run_start=[{"sql": "INSERT INTO hook_events VALUES ('start', 0, 'running')"}],
+        on_run_end=[{"sql": "INSERT INTO hook_events VALUES ('end', 0, '{{ status }}')"}],
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("drt.config.credentials._config_dir", lambda override=None: home)
+
+    def raise_during_sync(*_args: Any, **_kwargs: Any) -> Any:
+        raise RuntimeError("sync execution failed")
+
+    monkeypatch.setattr(run_commands, "_run_one", raise_during_sync)
+
+    result = runner.invoke(app, ["run", "--select", "users_0"])
+
+    assert result.exit_code == 1
+    assert _events(tmp_path / "source.sqlite") == [
+        ("start", 0, "running"),
+        ("end", 0, "success"),
+    ]
+
+
 def test_failed_run_end_changes_exit_without_rewriting_completed_sync(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

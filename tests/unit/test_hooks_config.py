@@ -1263,6 +1263,19 @@ def test_offline_validation_skips_source_connector_checks_without_a_profile(
     }
 
 
+def test_project_run_hook_validation_requires_explicit_entry_point_opt_in(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "drt_project.yml").write_text(
+        "name: demo\nprofile: missing\non_run_start:\n  - sql: SELECT 1\n"
+    )
+
+    assert project_hook_validation_errors(tmp_path, []) == {
+        "drt_project": ["on_run_start hooks are not executed yet."]
+    }
+    assert project_hook_validation_errors(tmp_path, [], allow_project_run_hooks=True) == {}
+
+
 def test_offline_validation_still_checks_templates_without_a_profile(tmp_path: Path) -> None:
     (tmp_path / "drt_project.yml").write_text(
         'name: demo\nprofile: missing\non_run_start:\n  - sql: "{{ run_id.__class__ }}"\n'

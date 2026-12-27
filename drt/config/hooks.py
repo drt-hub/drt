@@ -636,6 +636,7 @@ def project_hook_validation_errors(
     syncs: Sequence[SyncConfig],
     *,
     profile_name: str | None = None,
+    allow_project_run_hooks: bool = False,
 ) -> dict[str, list[str]]:
     """Load project/profile context and return hook diagnostics for tooling."""
     from pydantic import ValidationError
@@ -675,7 +676,12 @@ def project_hook_validation_errors(
         )
     )
     if not needs_source_profile:
-        return hook_validation_errors(project, syncs, source_type="")
+        return hook_validation_errors(
+            project,
+            syncs,
+            source_type="",
+            allow_project_run_hooks=allow_project_run_hooks,
+        )
     # Same precedence as ``drt run``: --profile > DRT_PROFILE > drt_project.yml.
     resolved_name = profile_name or os.environ.get("DRT_PROFILE") or project.profile
     try:
@@ -688,7 +694,12 @@ def project_hook_validation_errors(
         # keeps validation from parsing profile files itself (and never echoes loader text,
         # which can contain authored values).
         source_type = None
-    return hook_validation_errors(project, syncs, source_type=source_type)
+    return hook_validation_errors(
+        project,
+        syncs,
+        source_type=source_type,
+        allow_project_run_hooks=allow_project_run_hooks,
+    )
 
 
 def hook_config_digest(
