@@ -54,7 +54,7 @@ def run_project_hook(
                 status=status,
                 project_variables=project_variables,
             )
-        except BaseException as exc:
+        except Exception as exc:
             outcome = HookStatementOutcome(
                 phase, index, "failed", 0.0, f"render:{type(exc).__name__}"
             )

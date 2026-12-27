@@ -380,3 +380,30 @@ def test_threads_join_before_run_end(tmp_path: Path, monkeypatch: pytest.MonkeyP
 
     assert result.exit_code == 0, result.output
     assert _events(tmp_path / "source.sqlite")[-1] == ("end", 2, "success")
+
+
+@pytest.mark.parametrize("interrupt", [KeyboardInterrupt, SystemExit])
+def test_interrupt_while_rendering_is_not_a_hook_failure(
+    monkeypatch: pytest.MonkeyPatch, interrupt: type[BaseException]
+) -> None:
+    from drt.engine import run_hooks
+
+    def stop(*args: Any, **kwargs: Any) -> str:
+        raise interrupt
+
+    monkeypatch.setattr(run_hooks, "render_hook_sql", stop)
+    monkeypatch.setattr(run_hooks, "is_sql_hook_capable", lambda source: True)
+
+    with pytest.raises(interrupt):
+        run_hooks.run_project_hook(
+            object(),  # type: ignore[arg-type]
+            object(),  # type: ignore[arg-type]
+            [object()],  # type: ignore[list-item]
+            phase="on_run_start",
+            run_id="run",
+            rows_synced=0,
+            status="running",
+            project_variables=None,
+            query_tags=None,
+            dry_run=False,
+        )
