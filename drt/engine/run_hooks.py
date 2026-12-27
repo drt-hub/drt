@@ -119,7 +119,7 @@ def aggregate_run_hook_context(
         status: Literal["success", "partial", "failed", "interrupted"] = "interrupted"
     elif failed == 0 and skipped == 0:
         status = "success"
-    elif rows_synced > 0 or any(result.get("status") == "success" for result in results):
+    elif rows_synced > 0:
         status = "partial"
     else:
         status = "failed"
