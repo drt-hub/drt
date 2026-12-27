@@ -73,6 +73,10 @@ def _offers_profile_mode(destination_type: str) -> bool:
 def _derived_group(destination_type: str) -> str:
     if _reads_target(destination_type):
         destination = registry.get_destination(_config(destination_type))
+        # SQL Server's mirror finalizer is intentionally runtime-only: plan
+        # read-back does not yet model its staged anti-join.
+        if destination_type == "sqlserver":
+            return "partial"
         if isinstance(destination, ModeCapable) and "mirror" not in destination.supported_modes():
             return "partial"
         return "available"

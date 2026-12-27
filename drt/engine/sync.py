@@ -4236,7 +4236,23 @@ def _run_sync_body(
     # (e.g. swap-finalize for replace_strategy=swap on Postgres/MySQL/ClickHouse).
     # The hook is intentionally NOT a Protocol — destinations opt in by simply
     # defining a finalize_sync() method.
-    if not is_staged and not dry_run and stream_consumed and not contract_failed:
+    abort_mirror = getattr(destination, "abort_mirror", None)
+    mirror_finalize_safe = (
+        sync.sync.mode != "mirror"
+        or not callable(abort_mirror)
+        or (extract_limit is None and total_result.failed == 0 and not total_result.interrupted)
+    )
+    if not is_staged and not dry_run and sync.sync.mode == "mirror" and not mirror_finalize_safe:
+        if callable(abort_mirror):
+            with _stage_ctx("destination"):
+                abort_mirror(sync.destination, sync.sync)
+    if (
+        not is_staged
+        and not dry_run
+        and stream_consumed
+        and not contract_failed
+        and mirror_finalize_safe
+    ):
         finalizer = getattr(destination, "finalize_sync", None)
         if callable(finalizer):
             with _stage_ctx("destination"):

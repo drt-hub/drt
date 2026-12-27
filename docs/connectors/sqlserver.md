@@ -121,7 +121,20 @@ its own transaction. The resulting failure/interruption contract is explicit:
 - An interruption never triggers a finalize-time repair or a hidden `DELETE`.
   Resume deliberately with another replace run after inspecting the table.
 
-Mirror mode, custom destination hooks, and windowed backfill remain unsupported.
+`sync.mode: mirror` uses the destination strategy only. It requires
+`destination.upsert_key`, forces the keyed update-then-insert path even when
+`destination.mode: insert` is configured, and stages observed keys in a
+collision-safe per-run table. Staging inserts are chunked under the
+conservative 2,000-bound-value budget; finalization uses a `NOT EXISTS` delete
+against that table and drops it on success or refusal. `tracked`, `diff`,
+`mirror.scope`, incremental snapshot diff, `fill_empty`, and windowed backfill
+are rejected during configuration validation.
+
+Mirror finalization runs only after a complete, failure-free, non-`--limit`
+extraction. Empty sources, partial row failures, and interruptions leave the
+destination rows untouched. `sync.guards.max_deletes` and
+`sync.guards.max_delete_pct` are checked in the same transaction as the
+delete, like the PostgreSQL and MySQL mirror implementations.
 
 The connector reserves a conservative 2,000 bound-value budget. Complex Python
 dict/list values are encoded as canonical JSON text; SQL Server has no native

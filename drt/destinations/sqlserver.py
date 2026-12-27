@@ -11,6 +11,8 @@ Requires: ``pip install drt-core[sqlserver]``
 from __future__ import annotations
 
 import json
+import logging
+import uuid
 from typing import Any
 
 from drt.config.credentials import resolve_env
@@ -21,16 +23,12 @@ from drt.destinations.retry import DeliveryUnknownError
 from drt.destinations.sql_base import (
     BaseSqlDestination,
     DestinationTableColumn,
+    _rollback_after_guard,
     _sql_type_family,
 )
-from drt.destinations.sql_utils import bracket_quote_ident, bracket_quote_ident_part
+from drt.destinations.sql_utils import bracket_quote_ident, bracket_quote_ident_part, tagged_cursor
 
 _PARAMETER_BUDGET = 2000
-_MIRROR_UNSUPPORTED_REASON = (
-    "SQL Server mirror mode is not supported in this release: bounded mirror "
-    "finalization staging has not been implemented."
-)
-
 # These are the SQL Server errors that can be attributed to one input row.
 # pymssql exposes the server error number as ``exc.args[0]``.  Keep this
 # deliberately small: an unknown number may describe the statement, object,
@@ -96,6 +94,8 @@ class SQLServerDestination(BaseSqlDestination):
         self._managed_generated_columns: set[str] = set()
         self._managed_generated_column_reasons: dict[str, str] = {}
         self._managed_database_case_insensitive: bool | None = None
+        self._mirror_stage_table: str | None = None
+        self._mirror_aborted = False
 
     def reset_write_state(
         self,
@@ -107,10 +107,12 @@ class SQLServerDestination(BaseSqlDestination):
         self._managed_generated_column_reasons.clear()
         self._managed_database_case_insensitive = None
         self._replace_truncated = False
+        self._mirror_stage_table = None
+        self._mirror_aborted = False
 
     def supported_modes(self) -> frozenset[str]:
-        """SQL Server supports replace, but not mirror."""
-        return frozenset({"replace"})
+        """SQL Server supports truncate-replace and staged mirror."""
+        return frozenset({"replace", "mirror"})
 
     def get_table_name(self, config: DestinationConfig) -> str:
         assert isinstance(config, SQLServerDestinationConfig)
@@ -148,7 +150,25 @@ class SQLServerDestination(BaseSqlDestination):
         self._managed_validate_source_column_names(records)
         mode = str(sync_options.mode)
         if mode == "mirror":
-            raise ValueError(_MIRROR_UNSUPPORTED_REASON)
+            if not config.upsert_key:
+                raise ValueError("sync.mode: mirror requires destination.upsert_key.")
+            mirror = sync_options.mirror
+            if mirror is not None and mirror.strategy != "destination":
+                raise ValueError(
+                    "SQL Server sync.mode: mirror supports only sync.mirror.strategy: destination."
+                )
+            if mirror is not None and mirror.scope:
+                raise ValueError(
+                    "SQL Server sync.mode: mirror does not support sync.mirror.scope yet."
+                )
+            for index, record in enumerate(records):
+                if any(
+                    self._managed_record_value(record, column) is None
+                    for column in config.upsert_key
+                ):
+                    raise ValueError(
+                        f"SQL Server mirror upsert_key values must be non-NULL (record {index})."
+                    )
         if mode == "replace" and sync_options.replace_strategy == "swap":
             raise ValueError(
                 "SQL Server replace_strategy: swap is not supported yet; use "
@@ -710,6 +730,12 @@ class SQLServerDestination(BaseSqlDestination):
                 self._write_merge_batch_skip(
                     conn, cur, records, sync_options, result, config, schema
                 )
+            if sync_options.mode == "mirror":
+                if result.failed:
+                    self._mirror_aborted = True
+                else:
+                    self._stage_mirror_source_keys(cur, records, config, schema)
+                    self._commit_or_raise_delivery_unknown(conn)
             return result
 
         offset = 0
@@ -752,8 +778,12 @@ class SQLServerDestination(BaseSqlDestination):
                     records,
                 )
             if not completed:
+                if sync_options.mode == "mirror":
+                    self._mirror_aborted = True
                 return result
             offset += len(run_records)
+        if sync_options.mode == "mirror":
+            self._stage_mirror_source_keys(cur, records, config, schema)
         self._commit_or_raise_delivery_unknown(conn)
         return result
 
@@ -762,8 +792,166 @@ class SQLServerDestination(BaseSqlDestination):
         config: Any,
         sync_options: SyncOptions,
     ) -> SyncResult | None:
-        del config, sync_options
-        raise ValueError(_MIRROR_UNSUPPORTED_REASON)
+        assert isinstance(config, SQLServerDestinationConfig)
+        if sync_options._interrupted or self._mirror_aborted:
+            self._cleanup_mirror_stage(config)
+            return None
+        stage = self._mirror_stage_table
+        if stage is None:
+            return None
+
+        target = self._table_name(config)
+        conn = self._connect(config)
+        active_error: BaseException | None = None
+        try:
+            cur = tagged_cursor(conn.cursor(), sync_options)
+            guards_enabled = self._delete_guards_enabled(sync_options)
+            if guards_enabled:
+                self._ensure_runtime_guard_transactionality(cur, [(target, "target table")])
+                cur.execute(self._build_table_count(target))
+                baseline = int(cur.fetchone()[0])
+            else:
+                baseline = None
+
+            statement = self._build_staged_mirror_delete(target, stage, config.upsert_key)
+            if guards_enabled:
+                try:
+                    self._begin_guarded_delete(cur)
+                    cur.execute(statement)
+                    self._enforce_delete_guards(
+                        sync_options,
+                        deletes=self._affected_rows(cur),
+                        baseline=baseline,
+                    )
+                except BaseException as delete_error:  # noqa: BLE001 — rollback then re-raise
+                    self._end_guarded_delete()
+                    _rollback_after_guard(conn, delete_error)
+            else:
+                cur.execute(statement)
+
+            cur.execute(f"DROP TABLE IF EXISTS {bracket_quote_ident(stage)}")
+            conn.commit()
+        except BaseException as exc:  # noqa: BLE001 — cleanup must preserve the outcome
+            active_error = exc
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001 — preserve the original failure
+                pass
+            try:
+                cleanup_cur = conn.cursor()
+                cleanup_cur.execute(f"DROP TABLE IF EXISTS {bracket_quote_ident(stage)}")
+                conn.commit()
+            except Exception:  # noqa: BLE001 — an orphan is safer than masking the outcome
+                try:
+                    conn.rollback()
+                except Exception:  # noqa: BLE001
+                    pass
+            raise
+        finally:
+            try:
+                conn.close()
+            except Exception:
+                if active_error is None:
+                    raise
+            self._mirror_stage_table = None
+            self._mirror_aborted = False
+
+        return SyncResult()
+
+    def _stage_mirror_source_keys(
+        self,
+        cur: Any,
+        records: list[dict[str, Any]],
+        config: SQLServerDestinationConfig,
+        schema: dict[str, str] | None,
+    ) -> None:
+        """Persist observed keys in a per-run table, below SQL Server's limit."""
+        assert config.upsert_key
+        if self._mirror_stage_table is None:
+            schema_name, table_name = _split_table(config.table, config.schema_)
+            suffix = f"__drt_mirror_keys_{uuid.uuid4().hex}"
+            relation = f"{table_name[: max(1, 128 - len(suffix))]}{suffix}"
+            self._mirror_stage_table = f"{schema_name}.{relation}"
+            columns = ", ".join(bracket_quote_ident_part(column) for column in config.upsert_key)
+            cur.execute(
+                f"SELECT TOP (0) {columns} INTO "
+                f"{bracket_quote_ident(self._mirror_stage_table)} FROM {self._table_ident(config)}"
+            )
+
+        statement = (
+            f"INSERT INTO {bracket_quote_ident(self._mirror_stage_table)} "
+            f"({', '.join(bracket_quote_ident_part(column) for column in config.upsert_key)}) "
+            f"VALUES ({', '.join(['%s'] * len(config.upsert_key))})"
+        )
+        values = [
+            tuple(
+                _serialize_config_value(
+                    self._managed_record_value(record, column), column, config, schema
+                )
+                for column in config.upsert_key
+            )
+            for record in records
+        ]
+        chunk_size = self._rows_per_statement(len(config.upsert_key))
+        for offset in range(0, len(values), chunk_size):
+            cur.executemany(statement, values[offset : offset + chunk_size])
+
+    def _build_staged_mirror_delete(
+        self, target: str, stage: str, upsert_cols: list[str] | None
+    ) -> str:
+        if not upsert_cols:
+            raise ValueError("SQL Server mirror delete requires at least one source key.")
+        equality = " AND ".join(
+            f"source.{bracket_quote_ident_part(column)} = target.{bracket_quote_ident_part(column)}"
+            for column in upsert_cols
+        )
+        return (
+            f"DELETE target FROM {bracket_quote_ident(target)} AS target "
+            "WHERE NOT EXISTS (SELECT 1 FROM "
+            f"{bracket_quote_ident(stage)} AS source WHERE {equality})"
+        )
+
+    def _cleanup_mirror_stage(self, config: SQLServerDestinationConfig) -> None:
+        stage = self._mirror_stage_table
+        if stage is None:
+            self._mirror_aborted = False
+            return
+        conn = self._connect(config)
+        try:
+            cur = conn.cursor()
+            cur.execute(f"DROP TABLE IF EXISTS {bracket_quote_ident(stage)}")
+            conn.commit()
+        finally:
+            conn.close()
+            self._mirror_stage_table = None
+            self._mirror_aborted = False
+
+    def abort_mirror(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
+        """Clean staged keys when the engine cannot safely finalize a mirror."""
+        del sync_options
+        assert isinstance(config, SQLServerDestinationConfig)
+        if self._mirror_stage_table is None:
+            return
+        try:
+            self._cleanup_mirror_stage(config)
+        except Exception as exc:  # noqa: BLE001 — never mask the incomplete run
+            logging.getLogger(__name__).warning(
+                "SQL Server mirror staging cleanup failed for %s: %s",
+                self._mirror_stage_table,
+                exc,
+            )
+
+    def _accumulate_mirror_state(
+        self,
+        records: list[dict[str, Any]],
+        result: SyncResult,
+        config: Any,
+        sync_options: SyncOptions,
+    ) -> None:
+        """SQL Server uses the staging table instead of an in-memory key list."""
+        del records, config, sync_options
+        if result.failed:
+            self._mirror_aborted = True
 
     @staticmethod
     def _reset_batch_result(

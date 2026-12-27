@@ -1144,7 +1144,7 @@ def test_fail_rolls_back_and_marks_the_batch(mock_connect: MagicMock) -> None:
 def test_capabilities_are_explicit() -> None:
     destination = SQLServerDestination()
     assert isinstance(destination, ModeCapable)
-    assert destination.supported_modes() == frozenset({"replace"})
+    assert destination.supported_modes() == frozenset({"replace", "mirror"})
     assert isinstance(destination, QueryableDestination)
     assert SQLServerDestination._rows_per_statement(3) == 666
 
@@ -1325,7 +1325,6 @@ def test_replace_truncate_preflight_rejects_unknown_permission_result() -> None:
 @pytest.mark.parametrize(
     ("mode", "replace_strategy", "message"),
     [
-        ("mirror", "truncate", "mirror mode is not supported"),
         ("replace", "swap", "swap is not supported yet"),
     ],
 )
@@ -1345,7 +1344,6 @@ def test_unsupported_modes_fail_before_connect(
 @pytest.mark.parametrize(
     ("mode", "replace_strategy", "message"),
     [
-        ("mirror", "truncate", "sync.mode: mirror is not supported yet"),
         ("replace", "swap", "replace_strategy: swap is not supported yet"),
     ],
 )
@@ -1957,11 +1955,11 @@ def test_replace_helpers_are_implemented() -> None:
 
 @patch.object(SQLServerDestination, "_connect")
 def test_mirror_fails_before_connect(mock_connect: MagicMock) -> None:
-    with pytest.raises(ValueError, match="mirror mode is not supported"):
+    with pytest.raises(ValueError, match="supports only.*strategy"):
         SQLServerDestination().load(
             [{"id": 1}],
             _config(mode="merge", upsert_key=["id"]),
-            SyncOptions(mode="mirror"),
+            SyncOptions(mode="mirror", mirror={"strategy": "tracked"}),
         )
     mock_connect.assert_not_called()
 
@@ -2023,24 +2021,28 @@ def test_managed_ddl_errors_are_actionable_and_redacted() -> None:
         )
 
 
-def test_reset_write_state_clears_generated_columns_and_mirror_strategy_rejection() -> None:
+def test_reset_write_state_clears_generated_columns_and_mirror_state() -> None:
     destination = SQLServerDestination()
     destination._managed_generated_columns = {"stamp"}
+    destination._mirror_stage_table = "dbo.old_stage"
+    destination._mirror_aborted = True
     destination.reset_write_state(_config(), SyncOptions())
     assert destination._managed_generated_columns == set()
-    with pytest.raises(ValueError, match="mirror mode is not supported"):
-        destination._finalize_mirror(
-            _config(mode="merge", upsert_key=["id"]),
-            SyncOptions(mode="mirror"),
-        )
+    assert destination._mirror_stage_table is None
+    assert destination._mirror_aborted is False
 
 
 def test_mirror_destination_finalize_uses_delete_sql_and_commits() -> None:
     destination = SQLServerDestination()
-    with pytest.raises(ValueError, match="bounded mirror finalization staging"):
+    destination._mirror_stage_table = "dbo.users__drt_mirror_keys_run"
+    conn, cur = _connection()
+    with patch.object(SQLServerDestination, "_connect", return_value=conn):
         destination._finalize_mirror(
             _config(mode="merge", upsert_key=["id"]), SyncOptions(mode="mirror")
         )
+    statements = [str(call.args[0]) for call in cur.execute.call_args_list]
+    assert any("NOT EXISTS" in statement for statement in statements)
+    assert conn.commit.called
 
 
 class _FakeDriverError(Exception):
