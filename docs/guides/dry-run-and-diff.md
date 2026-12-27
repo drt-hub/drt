@@ -79,6 +79,13 @@ The `destination` strategy is the only one where previewing is not free. It dele
 
 `mirror.scope` ([#687](https://github.com/drt-hub/drt/issues/687)) narrows the preview exactly as it narrows the real `DELETE`: drt computes the scope values your source records would produce and filters the key read to those values server-side, so a scoped mirror never previews deletions under a parent this run did not touch.
 
+Mirror uses the destination's SQL `NOT IN` predicate. A destination row with
+`NULL` in any `upsert_key` column therefore survives the real mirror delete
+(this is possible with a nullable `UNIQUE` key), and the preview does not list
+that row as a deletion candidate. This keeps the preview no broader than what
+PostgreSQL, MySQL, DuckDB, Snowflake, or Databricks will execute. Source rows
+used for mirror upserts must still provide non-NULL key values.
+
 Whichever strategy you use, this is a **read-only** preview — no state is written, no state table is created, and no `DELETE` is executed during `--dry-run`. Snowflake, ClickHouse, and Databricks use their own connection, identifier, and parameter conventions for these reads; the syntax of their real DELETE/mutation path does not limit a plain key `SELECT`.
 
 If a mirror-state or destination-key read fails (for example, the state table is not readable or the destination denies `SELECT`), the add/update diff still renders, but drt explicitly marks the delete set as unknown rather than presenting it as zero:

@@ -69,6 +69,20 @@ def _pg_config(
     )
 
 
+def _mysql_config(
+    table: str = "users", upsert_key: list[str] | None = None
+) -> MySQLDestinationConfig:
+    return MySQLDestinationConfig(
+        type="mysql",
+        host="localhost",
+        dbname="test",
+        user="test",
+        password="test",
+        table=table,
+        upsert_key=upsert_key or ["id"],
+    )
+
+
 def _clickhouse_config(
     table: str = "users", upsert_key: list[str] | None = None
 ) -> ClickHouseDestinationConfig:
@@ -1188,6 +1202,22 @@ def _mirror_destination_options(scope: list[str] | None = None) -> SyncOptions:
 
 
 class TestComputeDiffMirrorDestination:
+    @pytest.mark.parametrize("config", [_pg_config(), _mysql_config()], ids=["postgres", "mysql"])
+    def test_null_destination_keys_are_not_delete_candidates(
+        self, config: PostgresDestinationConfig | MySQLDestinationConfig
+    ) -> None:
+        """Mirror preview matches SQL NOT IN for nullable UNIQUE keys."""
+        with (
+            patch("drt.engine.diff.fetch_rows_by_keys", return_value=[]),
+            patch(
+                "drt.engine.diff.fetch_all_keys",
+                return_value=[(None,), ("live",), ("stale",)],
+            ),
+        ):
+            result = compute_diff([{"id": "live"}], config, _mirror_destination_options(), limit=20)
+
+        assert result.deleted == [{"id": "stale"}]
+
     @patch("drt.engine.diff.fetch_all_keys")
     @patch("drt.engine.diff.fetch_rows_by_keys")
     def test_previews_destination_mirror_deletes(

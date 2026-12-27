@@ -259,6 +259,36 @@ def test_mirror_finalize_requires_the_prior_load_connection(tmp_path: Path) -> N
         destination._finalize_mirror(config, options)
 
 
+def test_duckdb_mirror_nullable_unique_null_key_survives_preview_and_delete(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "mirror-nullable-unique-key.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER UNIQUE, name VARCHAR); "
+        "INSERT INTO users VALUES (NULL, 'unkeyed'), (1, 'old')",
+    )
+    config = _config(path, key=["id"])
+    options = SyncOptions(mode="mirror")
+    records = [{"id": 1, "name": "fresh"}]
+
+    preview = compute_diff(records, config, options)
+    assert preview.deleted == []
+
+    destination = DuckDBDestination()
+    try:
+        result = destination.load(records, config, options)
+        assert result.success == 1
+        destination.finalize_sync(config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert _rows(path, "SELECT id, name FROM users ORDER BY id NULLS FIRST") == [
+        (None, "unkeyed"),
+        (1, "fresh"),
+    ]
+
+
 def test_mirror_finalize_preserves_rows_when_delete_and_rollback_fail(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
