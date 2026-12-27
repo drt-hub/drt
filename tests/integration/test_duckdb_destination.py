@@ -10,7 +10,7 @@ import struct
 import subprocess
 import sys
 import uuid
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from decimal import Decimal
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,7 +22,10 @@ import pytest
 duckdb = pytest.importorskip("duckdb")
 
 from drt.cli.output import diff_to_dict  # noqa: E402
-from drt.config.models import DuckDBDestinationConfig, SyncOptions  # noqa: E402
+from drt.config.credentials import BigQueryProfile  # noqa: E402
+from drt.config.models import DuckDBDestinationConfig, SyncConfig, SyncOptions  # noqa: E402
+from drt.config.profiles import ProfileConfigLike  # noqa: E402
+from drt.config.sync_options import GuardsConfig  # noqa: E402
 from drt.destinations.duckdb import (  # noqa: E402
     DuckDBDestination,
     DuckDBDestinationError,
@@ -52,7 +55,9 @@ from drt.destinations.query import (  # noqa: E402
     validate_read_back_keys,
 )
 from drt.engine.diff import compute_diff  # noqa: E402
+from drt.engine.guards import GuardTripped  # noqa: E402
 from drt.engine.plan import build_plan  # noqa: E402
+from drt.engine.sync import run_sync  # noqa: E402
 
 
 def _config(path: Path, *, table: str = "users", mode: str = "insert", key=None):
@@ -85,6 +90,21 @@ def _rows(path: Path, query: str):
         conn.close()
 
 
+class _RowsSource:
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self.rows = rows
+
+    def extract(
+        self, query: str, config: Any, *, query_tags: dict[str, str] | None = None
+    ) -> Iterator[dict[str, Any]]:
+        del query, config, query_tags
+        yield from self.rows
+
+    def test_connection(self, config: ProfileConfigLike) -> bool:
+        del config
+        return True
+
+
 def _duckdb_type_names() -> list[str]:
     conn = duckdb.connect()
     try:
@@ -113,6 +133,134 @@ def _duckdb_type_object(conn: Any, type_name: str) -> Any:
         "union": "UNION(value INTEGER, label VARCHAR)",
     }.get(type_name.lower(), f'"{type_name.replace(chr(34), chr(34) * 2)}"')
     return conn.execute(f"SELECT NULL::{type_sql}").description[0][1]
+
+
+def test_mirror_deletes_only_rows_missing_from_all_loaded_batches(tmp_path: Path) -> None:
+    path = tmp_path / "mirror.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL);"
+        "INSERT INTO users VALUES (1, 'old'), (2, 'stale'), (3, 'old-three')",
+    )
+    config = _config(path, key=["id"])
+    options = SyncOptions(mode="mirror", batch_size=1)
+    destination = DuckDBDestination()
+    try:
+        first = destination.load([{"id": 1, "name": "fresh"}], config, options)
+        second = destination.load([{"id": 3, "name": "fresh-three"}], config, options)
+        assert (first.success, second.success) == (1, 1)
+        destination.finalize_sync(config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert _rows(path, "SELECT id, name FROM users ORDER BY id") == [
+        (1, "fresh"),
+        (3, "fresh-three"),
+    ]
+
+
+def test_mirror_keeps_destination_on_empty_interrupted_or_partial_load(tmp_path: Path) -> None:
+    path = tmp_path / "mirror-safety.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL);"
+        "INSERT INTO users VALUES (1, 'old'), (2, 'stale')",
+    )
+    config = _config(path, key=["id"])
+
+    empty_destination = DuckDBDestination()
+    empty_options = SyncOptions(mode="mirror")
+    try:
+        assert empty_destination.finalize_sync(config, empty_options) is None
+    finally:
+        empty_destination.reset_write_state(config, empty_options)
+    assert _rows(path, "SELECT id FROM users ORDER BY id") == [(1,), (2,)]
+
+    interrupted_destination = DuckDBDestination()
+    interrupted_options = SyncOptions(mode="mirror")
+    try:
+        interrupted_destination.load([{"id": 1, "name": "fresh"}], config, interrupted_options)
+        interrupted_options._interrupted = True
+        assert interrupted_destination.finalize_sync(config, interrupted_options) is None
+    finally:
+        interrupted_destination.reset_write_state(config, interrupted_options)
+    assert _rows(path, "SELECT id FROM users ORDER BY id") == [(1,), (2,)]
+
+    partial_destination = DuckDBDestination()
+    partial_options = SyncOptions(mode="mirror", on_error="skip")
+    try:
+        result = partial_destination.load(
+            [{"id": 1, "name": "fresh-again"}, {"id": 3, "name": None}],
+            config,
+            partial_options,
+        )
+        assert result.failed == 1
+        assert partial_destination.finalize_sync(config, partial_options) is None
+    finally:
+        partial_destination.reset_write_state(config, partial_options)
+    assert _rows(path, "SELECT id, name FROM users ORDER BY id") == [
+        (1, "fresh-again"),
+        (2, "stale"),
+    ]
+
+
+def test_mirror_skips_delete_for_extract_limit(tmp_path: Path) -> None:
+    path = tmp_path / "mirror-limit.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL);"
+        "INSERT INTO users VALUES (1, 'old'), (2, 'stale')",
+    )
+    sync = SyncConfig.model_validate(
+        {
+            "name": "mirror_users",
+            "model": "SELECT id, name FROM source_users",
+            "destination": {
+                "type": "duckdb",
+                "database": str(path),
+                "table": "users",
+                "upsert_key": ["id"],
+            },
+            "sync": {"mode": "mirror"},
+        }
+    )
+    result = run_sync(
+        sync,
+        _RowsSource([{"id": 1, "name": "fresh"}, {"id": 3, "name": "new"}]),
+        DuckDBDestination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        extract_limit=1,
+    )
+
+    assert result.success == 1
+    assert _rows(path, "SELECT id, name FROM users ORDER BY id") == [
+        (1, "fresh"),
+        (2, "stale"),
+    ]
+
+
+def test_mirror_guard_refuses_delete_transactionally(tmp_path: Path) -> None:
+    path = tmp_path / "mirror-guards.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR NOT NULL);"
+        "INSERT INTO users VALUES (1, 'old'), (2, 'stale')",
+    )
+    config = _config(path, key=["id"])
+    options = SyncOptions(mode="mirror", guards=GuardsConfig(max_deletes=0))
+    destination = DuckDBDestination()
+    try:
+        destination.load([{"id": 1, "name": "fresh"}], config, options)
+        with pytest.raises(GuardTripped, match="Change guards tripped"):
+            destination.finalize_sync(config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert _rows(path, "SELECT id, name FROM users ORDER BY id") == [
+        (1, "fresh"),
+        (2, "stale"),
+    ]
 
 
 @pytest.mark.parametrize("type_name", _duckdb_type_names())

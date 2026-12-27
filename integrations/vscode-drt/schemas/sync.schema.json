@@ -1753,7 +1753,7 @@
       "type": "object"
     },
     "DuckDBDestinationConfig": {
-      "description": "Local-file DuckDB destination configuration (ADR 0026).",
+      "description": "Local-file DuckDB destination configuration (ADR 0026).\n\n``sync.mode: mirror`` uses this destination's keyed merge path and requires\n``upsert_key``; replace and the other mirror strategies are rejected by the\nenclosing sync config.",
       "properties": {
         "type": {
           "const": "duckdb",

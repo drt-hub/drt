@@ -2829,9 +2829,10 @@ def _run_sync_body(
     _check_match_policy_supported(sync.sync.match_policy, destination)
     _check_write_policy_supported(sync.sync, destination)
     # SyncOptions can be reused across invocations. Reset the private
-    # finalize-time signal before extraction, then flip it only when the
-    # cooperative stop path actually truncates the source stream.
+    # finalize-time signals before extraction, then narrow them as the run
+    # observes interruption or an incomplete/failed load.
     sync.sync._interrupted = False
+    sync.sync._mirror_finalize_allowed = True
 
     # Load last cursor value for incremental syncs (fallback chain)
     # Exact replay consumes a destination-facing snapshot, not a source read.
@@ -4237,6 +4238,14 @@ def _run_sync_body(
     # The hook is intentionally NOT a Protocol — destinations opt in by simply
     # defining a finalize_sync() method.
     if not is_staged and not dry_run and stream_consumed and not contract_failed:
+        sync.sync._mirror_finalize_allowed = (
+            not total_result.interrupted
+            and not sync.sync._interrupted
+            and extract_limit is None
+            and total_result.failed == 0
+            and total_result.skipped == 0
+            and total_result.skipped_no_match == 0
+        )
         finalizer = getattr(destination, "finalize_sync", None)
         if callable(finalizer):
             with _stage_ctx("destination"):
