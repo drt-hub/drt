@@ -5,8 +5,8 @@ Supports:
 - MERGE (upsert using key columns, ``config.mode: merge``)
 - ``sync.mode: replace`` (#434) — full table replace, two strategies:
   - ``replace_strategy: truncate`` (default) — ``TRUNCATE`` (once) then INSERT.
-  - ``replace_strategy: swap`` — write to a shadow ``<table>__drt_swap``
-    built with ``CREATE OR REPLACE TABLE ... LIKE`` (copies clustering keys,
+  - ``replace_strategy: swap`` — write to a per-run shadow
+    ``<table>__drt_swap_<16 hex>`` built with ``CREATE TABLE ... LIKE`` (copies clustering keys,
     but NOT masking / row-access policies or tags), then an atomic
     ``ALTER TABLE ... SWAP WITH`` in :meth:`finalize_sync`. ``SWAP WITH``
     preserves grants (role privileges) on the original name; tables that rely
@@ -25,6 +25,9 @@ Install: snowflake-connector-python.
 from __future__ import annotations
 
 import json
+import logging
+import re
+import uuid
 from datetime import timedelta
 from typing import Any
 
@@ -36,6 +39,11 @@ from drt.destinations.sql_base import BaseSqlDestination, _union_columns
 from drt.destinations.sql_utils import check_mirror_supported, tagged_cursor
 
 _SWAP_SUFFIX = "__drt_swap"
+_SWAP_RUN_SUFFIX = "__drt_swap_"
+_SWAP_TOKEN_LENGTH = 16
+_MAX_IDENTIFIER_LENGTH = 255
+MAX_SWAP_SHADOWS = 3
+logger = logging.getLogger(__name__)
 
 
 def _value_clause(columns: list[str], schema_map: dict[str, str] | None) -> tuple[str, list[str]]:
@@ -193,6 +201,8 @@ class SnowflakeDestination(BaseSqlDestination):
         # Snowflake-only first-run fall-through: target table doesn't exist
         # yet, so replace-swap writes straight to it and skips the swap.
         self._swap_direct_write: bool = False
+        self._swap_shadow: str | None = None
+        self._swap_delivery_unknown: bool = False
         # Run-time guards (#1218): True between an explicit BEGIN and its
         # COMMIT/ROLLBACK, so ``_commit_mirror`` knows to issue a real COMMIT.
         self._guard_txn_open: bool = False
@@ -302,19 +312,27 @@ class SnowflakeDestination(BaseSqlDestination):
         """``replace_strategy: swap`` — write to a shadow table; SWAP in finalize.
 
         First batch: if the target table doesn't exist yet, fall through to a
-        direct write (no shadow, no swap). Otherwise build the shadow with
-        ``CREATE OR REPLACE TABLE ... LIKE`` (carries clustering keys).
+        direct write (no shadow, no swap). Otherwise build a unique shadow with
+        ``CREATE TABLE ... LIKE`` (carries clustering keys).
         """
         del conn
         assert isinstance(config, SnowflakeDestinationConfig)
         result = SyncResult()
         table_fq = f"{config.database}.{config.schema_}.{table}"
         schema_map = self._resolve_schema(config)
-        shadow_fq = f"{table_fq}{_SWAP_SUFFIX}"
+        if not self._swap_shadow_created and not self._swap_direct_write:
+            self._swap_shadow = self._new_swap_shadow_name(table_fq)
+        shadow_fq = self._swap_shadow
 
         if not self._swap_shadow_created and not self._swap_direct_write:
             if self._target_exists(cur, config):
-                cur.execute(f"CREATE OR REPLACE TABLE {shadow_fq} LIKE {table_fq}")
+                assert shadow_fq is not None
+                self._refuse_leftover_shadows(cur, config, table)
+                try:
+                    cur.execute(f"CREATE TABLE {shadow_fq} LIKE {table_fq}")
+                except Exception:
+                    self._drop_abandoned_shadow(config, shadow_fq)
+                    raise
                 self._swap_shadow_created = True
                 self._swap_table = table_fq
             else:
@@ -322,6 +340,7 @@ class SnowflakeDestination(BaseSqlDestination):
                 self._swap_direct_write = True
 
         write_fq = table_fq if self._swap_direct_write else shadow_fq
+        assert write_fq is not None
 
         try:
             # Built per contiguous key-signature run (#1091) — see
@@ -346,9 +365,15 @@ class SnowflakeDestination(BaseSqlDestination):
             # on_error=fail mid-swap: drop the half-built shadow and reset so a
             # re-run starts clean. (Direct-write path has no shadow to drop.)
             if self._swap_shadow_created:
-                cur.execute(f"DROP TABLE IF EXISTS {shadow_fq}")
-                self._swap_shadow_created = False
-                self._swap_table = None
+                assert shadow_fq is not None
+                try:
+                    cur.execute(f"DROP TABLE IF EXISTS {shadow_fq}")
+                except Exception as cleanup_error:
+                    logger.warning(
+                        "Could not drop swap shadow table %s: %s", shadow_fq, cleanup_error
+                    )
+                finally:
+                    self._reset_swap_state()
             raise
         return result
 
@@ -533,8 +558,95 @@ class SnowflakeDestination(BaseSqlDestination):
         """Snowflake honours ``fill_empty`` in the MERGE update clause (#1238)."""
         return frozenset({"overwrite", "fill_empty"})
 
+    @staticmethod
+    def _new_swap_shadow_name(table: str) -> str:
+        qualifier, _, name = table.rpartition(".")
+        suffix = f"{_SWAP_RUN_SUFFIX}{uuid.uuid4().hex[:_SWAP_TOKEN_LENGTH]}"
+        max_name_length = _MAX_IDENTIFIER_LENGTH - len(suffix)
+        if max_name_length <= 0:
+            raise ValueError("Snowflake swap shadow suffix exceeds the identifier length limit")
+        shadow_name = f"{name[:max_name_length]}{suffix}"
+        return f"{qualifier}.{shadow_name}" if qualifier else shadow_name
+
     def _shadow_name(self, table: str) -> str:
-        return f"{table}{_SWAP_SUFFIX}"
+        if self._swap_shadow is not None and self._swap_table == table:
+            return self._swap_shadow
+        return self._new_swap_shadow_name(table)
+
+    @staticmethod
+    def _legacy_shadow_name(base_table: str) -> str:
+        return f"{base_table.rsplit('.', 1)[-1]}{_SWAP_SUFFIX}"
+
+    @classmethod
+    def _matches_swap_shadow(cls, name: str, base_table: str | None = None) -> bool:
+        if not name or "." in name:
+            return False
+        if base_table is None:
+            # Snowflake reports unquoted names in upper case.
+            pattern = r".+__drt_swap(?:_[0-9a-f]{16})?"
+            return bool(re.fullmatch(pattern, name, re.IGNORECASE))
+        base = base_table.rsplit(".", 1)[-1]
+        legacy = cls._legacy_shadow_name(base)
+        run_base = base[: _MAX_IDENTIFIER_LENGTH - len(_SWAP_RUN_SUFFIX) - _SWAP_TOKEN_LENGTH]
+        run_pattern = rf"{re.escape(run_base)}{re.escape(_SWAP_RUN_SUFFIX)}[0-9a-fA-F]{{16}}"
+        return bool(re.fullmatch(re.escape(legacy), name, re.IGNORECASE)) or bool(
+            re.fullmatch(run_pattern, name, re.IGNORECASE)
+        )
+
+    @classmethod
+    def _shadow_names_from_rows(cls, rows: list[Any], base_table: str) -> list[str]:
+        names: list[str] = []
+        for row in rows:
+            # SHOW TABLES returns name in column 2; one-column fake cursors are
+            # used by the unit tests and older drivers.
+            name = str(row[1] if len(row) > 1 else row[0])
+            if cls._matches_swap_shadow(name, base_table):
+                names.append(name)
+        return names
+
+    def _show_swap_shadows(
+        self, cur: Any, config: SnowflakeDestinationConfig, table: str
+    ) -> list[str]:
+        base = table.rsplit(".", 1)[-1]
+        pattern = f"{base}{_SWAP_SUFFIX}%".replace("'", "''")
+        cur.execute(f"SHOW TABLES LIKE '{pattern}' IN SCHEMA {config.database}.{config.schema_}")
+        return self._shadow_names_from_rows(cur.fetchall(), base)
+
+    def _refuse_leftover_shadows(
+        self, cur: Any, config: SnowflakeDestinationConfig, table: str
+    ) -> None:
+        found = self._show_swap_shadows(cur, config, table)
+        if len(found) >= MAX_SWAP_SHADOWS:
+            raise RuntimeError(
+                f"{len(found)} swap shadow tables already exist for {table!r}: "
+                f"{', '.join(found)}. Drop the ones no running sync is using, then run again."
+            )
+
+    def _drop_abandoned_shadow(self, config: DestinationConfig, shadow: str) -> None:
+        """Best-effort cleanup for a shadow whose cutover has not started."""
+        assert isinstance(config, SnowflakeDestinationConfig)
+        try:
+            conn = self._connect(config)
+            try:
+                with conn.cursor() as cur:
+                    cur.execute(f"DROP TABLE IF EXISTS {shadow}")
+            finally:
+                conn.close()
+        except Exception as exc:  # noqa: BLE001 — cleanup must not mask the run error
+            logger.warning("Could not drop swap shadow table %s: %s", shadow, exc)
+
+    def reset_write_state(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
+        """Drop an unfinished pre-cutover shadow and clear per-run state."""
+        shadow = self._swap_shadow
+        try:
+            if self._swap_shadow_created and shadow is not None and not self._swap_delivery_unknown:
+                self._drop_abandoned_shadow(config, shadow)
+        finally:
+            self._reset_swap_state()
+            self._replace_truncated = False
+            self._mirror_keys = None
+            self._mirror_scopes = None
+            super().reset_write_state(config, sync_options)
 
     def _swap_cursor_context(self, conn: Any, sync_options: SyncOptions) -> Any:
         return tagged_cursor(conn.cursor(), sync_options)
@@ -544,7 +656,14 @@ class SnowflakeDestination(BaseSqlDestination):
         # Atomic exchange — preserves grants on the original name.
         # Snowflake autocommits, so the SWAP commits before the DROP
         # (mirrors the separate-transaction split in postgres.py).
-        cur.execute(f"ALTER TABLE {table} SWAP WITH {shadow}")
+        try:
+            cur.execute(f"ALTER TABLE {table} SWAP WITH {shadow}")
+        except Exception:
+            # Snowflake autocommits the SWAP. A lost/ambiguous response must
+            # leave the shadow recoverable rather than being dropped by the
+            # unconditional write-state reset.
+            self._swap_delivery_unknown = True
+            raise
         # SWAP succeeded — the replace is committed. Reset in-memory state
         # only now: a failed SWAP leaves it intact so the shadow stays
         # recoverable (`drt clean --orphans`) and a retry is still possible.
@@ -555,6 +674,8 @@ class SnowflakeDestination(BaseSqlDestination):
     def _reset_swap_state(self) -> None:
         super()._reset_swap_state()
         self._swap_direct_write = False
+        self._swap_shadow = None
+        self._swap_delivery_unknown = False
 
     def _reset_swap_state_after_completion(self) -> None:
         # A failed SWAP must retain state; successful SWAP resets inside
@@ -818,35 +939,32 @@ class SnowflakeDestination(BaseSqlDestination):
         base_table: str,
         older_than: timedelta | None = None,
     ) -> list[str]:
-        """List leftover ``<table>__drt_swap`` shadow tables for ``base_table``.
+        """List legacy and per-run shadow tables for ``base_table``.
 
         Used by ``drt clean --orphans``. Snowflake exposes no portable table
         creation timestamp, so ``older_than`` is accepted for Protocol
         compatibility but not applied. Scoped to the current sync's table so one
-        sync never sees another sync's shadow.
+        sync never sees another sync's shadow. Snowflake's ``SHOW TABLES LIKE``
+        is a wildcard query, so returned names are filtered again by exact
+        legacy/per-run patterns before they are returned.
         """
         assert isinstance(config, SnowflakeDestinationConfig)
-        shadow_name = f"{base_table.rsplit('.', 1)[-1]}{_SWAP_SUFFIX}"
+        base_name = base_table.rsplit(".", 1)[-1]
         conn = self._connect(config)
         try:
             with conn.cursor() as cur:
-                cur.execute(
-                    f"SHOW TABLES LIKE '{shadow_name}' IN SCHEMA {config.database}.{config.schema_}"
-                )
-                rows = cur.fetchall()
+                names = self._show_swap_shadows(cur, config, base_name)
         finally:
             conn.close()
-        if not rows:
-            return []
-        return [f"{config.database}.{config.schema_}.{shadow_name}"]
+        return [f"{config.database}.{config.schema_}.{name}" for name in names]
 
     def drop_orphan_swap_tables(
         self, config: DestinationConfig, tables: list[str]
     ) -> tuple[list[str], list[str]]:
         """Drop the given orphan swap tables; returns ``(dropped, failed)``.
 
-        Safety: only names whose final component ends with ``__drt_swap`` are
-        dropped; anything else is reported as failed without being touched.
+        Safety: only exact legacy or 16-hex per-run shadow names in this
+        destination's configured database and schema are dropped.
         """
         assert isinstance(config, SnowflakeDestinationConfig)
         dropped: list[str] = []
@@ -855,7 +973,13 @@ class SnowflakeDestination(BaseSqlDestination):
         try:
             with conn.cursor() as cur:
                 for name in tables:
-                    if not name or not name.split(".")[-1].endswith(_SWAP_SUFFIX):
+                    parts = name.split(".") if name else []
+                    if (
+                        len(parts) != 3
+                        or parts[0].upper() != config.database.upper()
+                        or parts[1].upper() != config.schema_.upper()
+                        or not self._matches_swap_shadow(parts[2])
+                    ):
                         failed.append(name)
                         continue
                     try:
