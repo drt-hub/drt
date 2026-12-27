@@ -137,6 +137,7 @@ destinations:
       - tests/integration/dwh/test_snowflake_managed_table_smoke.py
       - tests/integration/dwh/test_snowflake_plan_apply_fidelity_smoke.py
       - tests/integration/dwh/test_snowflake_runtime_guards_smoke.py
+      - tests/integration/dwh/test_snowflake_swap_concurrent_smoke.py
       - tests/integration/dwh/test_snowflake_warehouse_state_smoke.py
       - tests/integration/dwh/test_snowflake_write_policy_smoke.py
     notes:
