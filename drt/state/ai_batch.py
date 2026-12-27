@@ -130,13 +130,17 @@ class AiBatchAuditEntry:
 
 @dataclass(frozen=True)
 class AiBatchManifestEntry:
-    """Recovery data for one request, including its post-mask row snapshot.
+    """Recovery data for one request, including its complete post-mask row.
 
-    ``post_mask_row`` being after the normal masking step is only a caller
-    assertion; the sidecar can validate its shape and identity boundaries but
-    cannot prove that masking happened. The engine must prove this at its own
-    boundary. This type has no prompt, output, credential, header, or raw-error
-    field; callers cannot use the sidecar record as a generic payload container.
+    ``post_mask_row`` is the user's full row after the normal ``sync.mask``
+    step. Masking transforms only the configured fields, so every other column
+    is retained verbatim and may be persisted in the local
+    ``.drt/state/ai-batch/<sync>.json`` file or the equivalent conditional GCS/
+    S3 object. This is only a caller assertion: the sidecar can validate the
+    shape and identity boundaries but cannot prove that masking happened. The
+    engine must establish that boundary. This type has no prompt, output,
+    credential, header, or raw-error field; callers cannot use the sidecar
+    record as a generic payload container.
     """
 
     custom_id: str

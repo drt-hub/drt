@@ -20,12 +20,19 @@ The durable PR 2 sidecar is an additive recovery capability, separate from the
 `skip_unchanged` cache and the frozen state protocol. It stores one atomic,
 sync-scoped pending record under `.drt/state/ai-batch/` for local state, or the
 equivalent conditional object-store namespace for GCS/S3. Its
-`AiBatchPostMaskRow` snapshot is by contract the row after masking; it is not a
-generic request or provider-payload container. The record contains only that
-snapshot, strict JSON cursor/identity metadata, opaque custom IDs, run/config
-fingerprints, provider batch ID when known, and lease timestamps. Unknown
-record fields are rejected, and snapshots/cursors reject tuples, sets, bytes,
-non-finite numbers, and other values outside the JSON data model.
+`AiBatchPostMaskRow` snapshot is by contract the complete user row after
+`sync.mask`; it is not a generic request or provider-payload container.
+`sync.mask` transforms only configured fields, so columns not selected for
+masking remain verbatim in the snapshot. The local sidecar therefore may
+persist any such unmasked user column at
+`.drt/state/ai-batch/<sync>.json`; GCS and S3 use the equivalent conditional
+object-store namespace. The record contains only that snapshot, strict JSON
+cursor/identity metadata, opaque custom IDs, run/config fingerprints, provider
+batch ID when known, and lease timestamps. Unknown record fields are rejected,
+and snapshots/cursors reject tuples, sets, bytes, non-finite numbers, and other
+values outside the JSON data model. The sidecar cannot verify that the caller
+applied `sync.mask`, so operators must configure masking for every field that
+must not be retained there.
 Its lifecycle is `prepared → submitting → accepted → in_progress → ended →
 applied`; a lost create response becomes blocking `submission_unknown`. Active
 leases refuse a second claimant and expired leases may be reclaimed. The
