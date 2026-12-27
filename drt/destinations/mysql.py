@@ -48,6 +48,7 @@ _BACKFILL_KEY_TYPES = {
     "smallint",
     "tinyint",
 }
+_MYSQL_MAX_WAIT_TIMEOUT = 31_536_000
 
 
 def _is_duplicate_entry(exc: Exception) -> bool:
@@ -143,6 +144,11 @@ class MySQLDestination(BaseSqlDestination):
         lock_conn = self._connect(config)
         try:
             cur = lock_conn.cursor()
+            # The named-lock session is otherwise idle while batches write on
+            # another connection. Keep MySQL from expiring it between batches;
+            # losing this session releases the lock and could let orphan
+            # cleanup drop the live shadow before the next verification.
+            cur.execute(f"SET SESSION wait_timeout = {_MYSQL_MAX_WAIT_TIMEOUT}")
             # DATABASE() covers dbname_env and connection strings.
             cur.execute(
                 "SELECT CONCAT('drt_swap:', SHA1(LOWER(CONCAT("
