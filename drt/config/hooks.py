@@ -468,6 +468,7 @@ def hook_validation_errors(
     syncs: Sequence[SyncConfig],
     *,
     source_type: str | None,
+    allow_project_run_hooks: bool = False,
 ) -> dict[str, list[str]]:
     """Validate hook templates, connector eligibility, and backfill conflicts.
 
@@ -486,9 +487,19 @@ def hook_validation_errors(
         run_phases.append("on_run_end")
     if source_type == "bigquery" and run_phases:
         errors["drt_project"] = [BIGQUERY_SOURCE_HOOKS_UNSUPPORTED]
+    elif (
+        allow_project_run_hooks
+        and run_phases
+        and source_type is not None
+        and not source_hook_type_supported(source_type)
+    ):
+        errors["drt_project"] = [
+            f"project run hooks are not supported for source connector {source_type!r}."
+        ]
     else:
         for phase in run_phases:
-            errors.setdefault("drt_project", []).append(_not_executed_yet(phase))
+            if not allow_project_run_hooks:
+                errors.setdefault("drt_project", []).append(_not_executed_yet(phase))
 
     for sync in syncs:
         hooks = sync.sync.hooks
@@ -603,9 +614,15 @@ def ensure_hook_configuration(
     syncs: Sequence[SyncConfig],
     *,
     source_type: str,
+    allow_project_run_hooks: bool = False,
 ) -> None:
     """Raise before an invocation when any configured hook is invalid."""
-    errors = hook_validation_errors(project, syncs, source_type=source_type)
+    errors = hook_validation_errors(
+        project,
+        syncs,
+        source_type=source_type,
+        allow_project_run_hooks=allow_project_run_hooks,
+    )
     if not errors:
         return
     details = "; ".join(

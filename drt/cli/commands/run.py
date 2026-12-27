@@ -78,6 +78,7 @@ from drt.cli.output import (
     print_sync_start,
 )
 from drt.engine.invocation import SyncInvocationContext, build_observer, run_sync_once
+from drt.engine.run_hooks import aggregate_run_hook_context, run_project_hook
 
 
 class LogFormat(str, Enum):
@@ -1157,8 +1158,14 @@ def run(
                     project=project,
                     source_type=getattr(profile, "type", ""),
                     full_refresh=full_refresh,
+                    allow_project_run_hooks=True,
                 )
-            ensure_hook_configuration(project, syncs, source_type=getattr(profile, "type", ""))
+            ensure_hook_configuration(
+                project,
+                syncs,
+                source_type=getattr(profile, "type", ""),
+                allow_project_run_hooks=True,
+            )
         except ValueError as e:
             print_error(str(e))
             raise typer.Exit(1)
@@ -1213,6 +1220,36 @@ def run(
             )
             raise typer.Exit(1)
 
+        source = get_source(profile)
+        run_hooks_completed = False
+        run_query_tags: dict[str, str] | None = None
+        if project.query_tagging.enabled:
+            run_query_tags = {
+                "app": "drt",
+                **project.query_tagging.extra,
+                "run_id": run_id,
+            }
+
+        # Project hooks form the invocation barrier. No watermark reset or
+        # sync submission happens until on_run_start completes.
+        try:
+            run_project_hook(
+                source,
+                profile,
+                project.on_run_start,
+                phase="on_run_start",
+                run_id=run_id,
+                rows_synced=0,
+                status="running",
+                project_variables=project.vars,
+                query_tags=run_query_tags,
+                dry_run=dry_run,
+            )
+        except Exception as e:
+            print_error(str(e))
+            raise typer.Exit(1) from None
+        run_hooks_completed = True
+
         if full_refresh:
             _reset_watermarks_for(
                 syncs,
@@ -1237,7 +1274,6 @@ def run(
                     f"syncs: {', '.join(s.name for s in non_incremental)}[/yellow]"
                 )
 
-        source = get_source(profile)
         history_cfg = project.history
         history_mgr = state_bundle.history if history_cfg.enabled else None
 
@@ -1316,6 +1352,7 @@ def run(
             force_guards=force_guards,
             allow_hooks=True,
             hook_entry_point="drt run",
+            allow_project_run_hooks=True,
             allow_ai_execution=True,
             ai_entry_point="run",
             allow_backfill_execution=True,
@@ -1381,6 +1418,34 @@ def run(
                         stop_scheduling = True
                 else:
                     succeeded += 1
+
+        if run_hooks_completed:
+            rows_synced, run_status = aggregate_run_hook_context(
+                json_results,
+                failed=failed,
+                skipped=skipped,
+                interrupted=received_signal["sig"] is not None,
+            )
+            try:
+                run_project_hook(
+                    source,
+                    profile,
+                    project.on_run_end,
+                    phase="on_run_end",
+                    run_id=run_id,
+                    rows_synced=rows_synced,
+                    status=run_status,
+                    project_variables=project.vars,
+                    query_tags=run_query_tags,
+                    dry_run=dry_run,
+                )
+            except Exception as e:
+                # Per-sync state and history are already settled. A run-end
+                # failure affects only the invocation exit status.
+                if force_timer["t"] is not None:
+                    force_timer["t"].cancel()
+                print_error(str(e))
+                raise typer.Exit(1) from None
 
         if skipped and not json_mode and not quiet:
             console.print(

@@ -1,5 +1,17 @@
 # ADR 0022 — Pre/post-sync hooks and run-level hooks
 
+## Status amendment — 2026-12-27 (project run hooks, first slice)
+
+The first project-run-hook slice is now implemented for the normal `drt run`
+command only. `on_run_start` is a once-per-invocation source phase after
+selection and CLI preflight and before watermark reset or sync submission;
+`on_run_end` is a once-per-invocation source phase after every submitted sync
+has settled. `--threads` therefore has the required start barrier and end
+join barrier. Dry-runs execute neither phase. A failed start submits no syncs;
+a failed end changes only the invocation exit status. Other entry points keep
+the existing content-free rejection because the shared invocation expansion
+and apply/replay slices remain future work.
+
 ## Status amendment — 2026-12-22 (PR 4 first slice)
 
 PR 4's first slice extracts the CLI per-sync preparation into the shared
@@ -664,7 +676,7 @@ when hooks are absent; no existing artifact ever gains SQL text.
 | 1 | Config, rendering and validation | **Complete (#1380).** Add strict hook models under `SyncOptions`/`ProjectConfig`, generated schemas, duration bounds, dedicated strict Jinja context, trusted hook vars, project-aware capability validation, fingerprint digests and secret-scanner coverage. No execution. |
 | 2 | Source capability and lifecycle | **Complete (this PR).** Add `SqlHookSource`, implement the seven cancellable SQL sources, query tags, transaction/timeout/cancellation behavior, and place `pre_extract` before either extraction path on the normal CLI `drt run` write path. BigQuery is deferred because its job-based timeout and cancellation semantics need a separate design. `run_sync()` defaults to hooks disabled; unsupported entry points fail closed before extraction. Tests prove no extraction/state/finalizer on failure, validated all-success outcomes, safe errors, and MySQL cancellation. |
 | 3 | Destination capability and partial failure | **Slice 3a:** Add `SqlHookDestination` for PostgreSQL only, with transaction-local server-side `statement_timeout` and SQLSTATE `57014` timeout mapping; execute after all finalizers/guards but before diff/state promotion, carry partial results through exceptions, and cover zero-row, mirror, replace, guard, `on_error` and timeout cases. MySQL is rejected because it has no server-side statement timeout for DML; other destination implementations remain follow-ups. |
-| 4 | Shared invocation runner | Move once-per-invocation orchestration behind one service used by CLI, MCP, serve, Airflow and Prefect; add run hooks, `--threads` barriers, `--fail-fast`/signal behavior and one-sync invocation semantics. |
+| 4 | Shared invocation runner | **First slice complete (#1431):** add project run hooks to the normal CLI `drt run` path with `--threads` barriers, fail-fast/signal aggregation and fail-closed defaults elsewhere. Remaining work moves the same once-per-invocation orchestration behind one service used by CLI, MCP, serve, Airflow and Prefect. |
 | 5 | Apply and exact replay | Keep plan/replan hook-free; run source hooks only after claim, reverify after them, prevent double execution, skip source hooks for exact replay, run destination `post_load`, and bind hook digests without storing SQL. |
 | 6 | Safe observability and docs | Add safe hook outcomes to results/history/run-results/alerts/spans, optional `HookObserver`, invocation summaries, and structural omission of hook SQL from docs raw YAML, manifest and every full-label path. Add leak-focused tests using secrets in templates, driver errors and block scalars. |
 | 7 | Connector smoke coverage and documentation | Exercise one local transactional source/destination and representative source timeout/tag paths plus a real PostgreSQL destination timeout/fast-statement smoke; document grants, idempotence, warehouse query-history exposure and unsupported connectors. |

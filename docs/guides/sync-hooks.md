@@ -9,6 +9,11 @@ or through MCP/`drt serve` when the server owner explicitly enables hooks;
 `drt run --dry-run` and server dry-runs record them as skipped and do not
 execute SQL. `drt run --limit` loads only part of the rows, so it records
 `post_load` as skipped too (`pre_extract` still runs).
+Project-level `on_run_start` and `on_run_end` execute once per normal `drt run`
+invocation against the source profile. `on_run_start` completes before the
+first sync is submitted; `on_run_end` starts only after every submitted sync
+has settled, including in-flight work after `--fail-fast` or interruption.
+Dry-runs skip both project phases without opening a hook connection.
 Statements run in order, do not retry internally, and use the configured
 per-statement timeout (default `5m`, maximum `1h`). A failure or timeout fails
 `pre_extract` before extraction and does not advance state or the watermark. A
@@ -56,8 +61,10 @@ setting. These entry points report `sync.hooks are not supported through
 and serve opt-ins use the shared invocation runner; the setting is never a
 client/request argument.
 
-`on_run_start` and `on_run_end` remain rejected as not executed yet. `post_load`
-is supported for PostgreSQL and for registered plugin destinations that declare
+Project run hooks are supported only by `drt run` in this slice. They remain
+rejected as not executed yet through direct library calls, MCP, `drt serve`,
+`drt build`, `drt plan`/`apply`, Airflow/Prefect, Dagster, and `drt retry`.
+`post_load` is supported for PostgreSQL and for registered plugin destinations that declare
 the `SqlHookDestination.execute_hook` capability in this slice; MySQL is explicitly rejected
 because it has no server-side statement timeout for DML. Destinations without
 the SQL-hook capability are rejected during validation and again before a direct engine run
@@ -142,6 +149,14 @@ BigQuery, REST API, Delta Lake, and Iceberg sources are rejected for source/run
 hooks. MySQL and destinations without the SQL-hook capability are rejected for
 `post_load` in this slice; warehouse destinations are follow-ups. Hook
 configuration cannot be combined with `sync.backfill` in v1.
+
+For `on_run_end`, `rows_synced` is the aggregate of successful destination rows.
+The status is `success` only when every selected sync completed successfully;
+failed or skipped syncs produce `partial` when the invocation delivered any
+rows and `failed` otherwise. A signal produces `interrupted`. A failed
+`on_run_start` submits no syncs and suppresses `on_run_end`; a failed
+`on_run_end` changes the invocation exit to failure but does not rewrite the
+per-sync state or history already persisted.
 
 When `post_load` runs, its template receives `status: success` for a clean load
 or `status: partial` when `on_error: skip` allowed row failures to continue.
