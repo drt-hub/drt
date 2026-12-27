@@ -612,6 +612,27 @@ def test_mysql_destination_hook_validation_accepts_transactional_dml() -> None:
     validate_mysql_hook_sql_shape("DELETE FROM users")
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM users INTO OUTFILE '/tmp/users.csv'",
+        "select /* between keywords */ * from users\nINTO dumpfile '/tmp/users.bin'",
+        "SELECT id INTO @user_id FROM users",
+        "WITH rows AS (SELECT id FROM users) SELECT * FROM rows /* x */ INTO OUTFILE 'x'",
+    ],
+)
+def test_mysql_destination_hook_rejects_all_select_into_forms(sql: str) -> None:
+    with pytest.raises(HookSqlValidationError, match=r"SELECT \.\.\. INTO"):
+        validate_mysql_hook_sql_shape(sql)
+
+
+def test_mysql_destination_hook_does_not_find_into_in_literals_comments_or_identifiers() -> None:
+    validate_mysql_hook_sql_shape(
+        "SELECT `INTO`, 'INTO OUTFILE', \"INTO DUMPFILE\" /* INTO */ FROM users"
+    )
+    validate_mysql_hook_sql_shape("INSERT INTO audit VALUES (1)")
+
+
 def test_direct_engine_call_repeats_capability_validation_before_connectors(
     tmp_path: Path,
 ) -> None:

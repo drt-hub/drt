@@ -59,6 +59,10 @@ MYSQL_HOOK_DDL_UNSUPPORTED = (
     "DDL and transaction-control statements are not supported because MySQL may "
     "implicitly commit them."
 )
+MYSQL_HOOK_SELECT_INTO_UNSUPPORTED = (
+    "MySQL SELECT ... INTO hooks are not supported because they can write outside "
+    "the hook transaction."
+)
 BIGQUERY_SOURCE_HOOKS_UNSUPPORTED = "BigQuery source hooks are not supported yet"
 
 _HOOK_IDENTIFIER = r'(?:[A-Za-z_][A-Za-z0-9_$]*|"(?:[^"\\;]|"")*")'
@@ -125,6 +129,60 @@ _MYSQL_TRANSACTIONAL_HOOK_WORDS = frozenset(
 )
 
 
+def _mysql_hook_words(sql: str) -> list[tuple[str, int]]:
+    """Return SQL words outside comments and quoted values/identifiers."""
+    words: list[tuple[str, int]] = []
+    index = 0
+    depth = 0
+    while index < len(sql):
+        char = sql[index]
+        if char.isspace():
+            index += 1
+            continue
+        if sql.startswith("--", index) and (index + 2 == len(sql) or sql[index + 2].isspace()):
+            newline = sql.find("\n", index + 2)
+            index = len(sql) if newline < 0 else newline + 1
+            continue
+        if char == "#":
+            newline = sql.find("\n", index + 1)
+            index = len(sql) if newline < 0 else newline + 1
+            continue
+        if sql.startswith("/*", index):
+            end = sql.find("*/", index + 2)
+            index = len(sql) if end < 0 else end + 2
+            continue
+        if char in {"'", '"', "`"}:
+            quote = char
+            index += 1
+            while index < len(sql):
+                if sql[index] == "\\" and quote != "`":
+                    index += 2
+                elif sql[index] == quote:
+                    if index + 1 < len(sql) and sql[index + 1] == quote:
+                        index += 2
+                    else:
+                        index += 1
+                        break
+                else:
+                    index += 1
+            continue
+        if char == "(":
+            depth += 1
+            index += 1
+            continue
+        if char == ")":
+            depth = max(0, depth - 1)
+            index += 1
+            continue
+        match = _MYSQL_HOOK_WORD.match(sql, index)
+        if match is not None:
+            words.append((match.group(0).upper(), depth))
+            index = match.end()
+            continue
+        index += 1
+    return words
+
+
 def validate_mysql_hook_sql_shape(sql: str) -> None:
     """Validate the MySQL subset that preserves the PostgreSQL hook contract.
 
@@ -140,9 +198,18 @@ def validate_mysql_hook_sql_shape(sql: str) -> None:
             "MySQL hook statements must not start with a SQL comment; put the "
             "statement keyword first."
         )
-    first = _MYSQL_HOOK_WORD.match(stripped)
-    if first is None or first.group(0).upper() not in _MYSQL_TRANSACTIONAL_HOOK_WORDS:
+    words = _mysql_hook_words(stripped)
+    if not words or words[0][0] not in _MYSQL_TRANSACTIONAL_HOOK_WORDS:
         raise HookSqlValidationError(MYSQL_HOOK_DDL_UNSUPPORTED)
+
+    main_statement = words[0][0]
+    if main_statement == "WITH":
+        for word, depth in words[1:]:
+            if depth == 0 and word in _MYSQL_TRANSACTIONAL_HOOK_WORDS - {"WITH"}:
+                main_statement = word
+                break
+    if main_statement == "SELECT" and any(word == "INTO" for word, _ in words):
+        raise HookSqlValidationError(MYSQL_HOOK_SELECT_INTO_UNSUPPORTED)
 
     # Match PostgreSQL's single-statement contract.  This intentionally errs
     # on the side of rejecting semicolons inside literals/comments rather than

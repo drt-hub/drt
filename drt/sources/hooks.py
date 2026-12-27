@@ -119,6 +119,8 @@ def execute_hook_statements(
             watchdog_lock = threading.Lock()
             statement_token = object()
             watchdog_active = True
+            callback_running = False
+            callback_finished = threading.Event()
 
             def stop_watchdog() -> None:
                 nonlocal watchdog_active
@@ -126,14 +128,19 @@ def execute_hook_statements(
                     return
                 with watchdog_lock:
                     watchdog_active = False
-                timer.cancel()
+                    timer.cancel()
+                    wait_for_callback = callback_running
+                if wait_for_callback:
+                    callback_finished.wait()
 
             if client_watchdog and cancel is not None:
 
                 def interrupt(callback_token: object = statement_token) -> None:
+                    nonlocal callback_running
                     with watchdog_lock:
                         if callback_token is not statement_token or not watchdog_active:
                             return
+                        callback_running = True
                         timed_out.set()
                     try:
                         cancelled = cancel(conn)
@@ -141,6 +148,10 @@ def execute_hook_statements(
                             cancellation_unconfirmed.set()
                     except Exception:
                         cancellation_failed.set()
+                    finally:
+                        with watchdog_lock:
+                            callback_running = False
+                        callback_finished.set()
 
                 timer = threading.Timer(statement.timeout_seconds, interrupt)
                 timer.daemon = True
@@ -160,14 +171,23 @@ def execute_hook_statements(
                         if cancellation_failed.is_set()
                         else "hook_timed_out"
                     )
-                    failure = _outcome(phase, index, "timeout", started, error_code)
+                    status = (
+                        "unknown"
+                        if error_code
+                        in {"timeout_cancellation_unconfirmed", "timeout_cancellation_failed"}
+                        else "timeout"
+                    )
+                    failure = _outcome(phase, index, status, started, error_code)
                     outcomes.append(failure)
                     raise SqlHookExecutionError(failure) from None
             except Exception as exc:
                 if isinstance(exc, SqlHookExecutionError):
                     raise
                 status = (
-                    "timeout"
+                    "unknown"
+                    if timed_out.is_set()
+                    and (cancellation_unconfirmed.is_set() or cancellation_failed.is_set())
+                    else "timeout"
                     if timed_out.is_set() or (is_timeout is not None and is_timeout(exc))
                     else "failed"
                 )

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import threading
 from typing import Any
 
 import pytest
@@ -162,10 +163,80 @@ def test_mysql_destination_hook_fails_closed_when_kill_cannot_run(
             None,
         )
 
-    assert raised.value.outcome.status == "timeout"
+    assert raised.value.outcome.status == "unknown"
     assert raised.value.outcome.error_code == "timeout_cancellation_failed"
+    assert "statement may still be running" in str(raised.value)
     assert primary.closed is True
     assert primary.rolled_back is True
+
+
+def test_mysql_destination_hook_waits_for_inflight_kill_before_rollback_or_close(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = _Connection(123)
+    killer = _Connection()
+    kill_started = threading.Event()
+    release_kill = threading.Event()
+    rollback_started = threading.Event()
+
+    class _WaitingCursor(_Cursor):
+        def execute(self, statement: str, params: Any = None) -> None:
+            super().execute(statement, params)
+            if statement.startswith("KILL QUERY"):
+                kill_started.set()
+                assert release_kill.wait(2.0)
+
+    killer.cursor_value = _WaitingCursor()
+
+    class _PrimaryConnection(_Connection):
+        def rollback(self) -> None:
+            rollback_started.set()
+            super().rollback()
+
+    primary = _PrimaryConnection(123)
+    connections = iter([primary, killer])
+    destination = MySQLDestination()
+    monkeypatch.setattr(destination, "_connect", lambda _config, **_kwargs: next(connections))
+
+    class _ThreadedTimer:
+        def __init__(self, _seconds: float, callback: Any) -> None:
+            self.callback = callback
+            self.thread: threading.Thread | None = None
+
+        def start(self) -> None:
+            self.thread = threading.Thread(target=self.callback)
+            self.thread.start()
+            assert kill_started.wait(2.0)
+
+        def cancel(self) -> None:
+            pass
+
+    monkeypatch.setattr("drt.sources.hooks.threading.Timer", _ThreadedTimer)
+    error: list[SqlHookExecutionError] = []
+
+    def run_hook() -> None:
+        try:
+            destination.execute_hook(
+                [HookExecutionStatement("UPDATE audit SET value = 1", 1.0)],
+                _config(),
+                {"phase": "post_load"},
+                None,
+            )
+        except SqlHookExecutionError as exc:
+            error.append(exc)
+
+    worker = threading.Thread(target=run_hook)
+    worker.start()
+    assert kill_started.wait(2.0)
+    assert not rollback_started.wait(0.1)
+    assert primary.closed is False
+
+    release_kill.set()
+    worker.join(2.0)
+    assert not worker.is_alive()
+    assert error and error[0].outcome.status == "timeout"
+    assert rollback_started.is_set()
+    assert primary.closed is True
 
 
 def test_mysql_destination_rejects_ddl_before_execution(

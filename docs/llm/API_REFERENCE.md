@@ -473,7 +473,10 @@ the SQL source connectors listed in `docs/guides/sync-hooks.md`; dry-run, plan,
 exact replay, and backfill skip it. PostgreSQL `post_load` executes once after
 destination finalization and guards, before state promotion. MySQL `post_load`
 uses a bounded second-session `KILL QUERY` watchdog for DML and rejects DDL and
-transaction-control statements because MySQL may implicitly commit them.
+transaction-control statements because MySQL may implicitly commit them. If the
+kill cannot be issued, the hook outcome is unknown because the statement may
+still be running. Rollback applies only to transactional tables such as InnoDB;
+drt does not inspect table engines.
 `on_run_start` and `on_run_end` remain validated but unexecuted until later ADR
 0022 slices. `drt run` opts into hooks and realtime AI by design. MCP and
 `drt serve` use the same runner only when the server owner starts them with

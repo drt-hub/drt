@@ -7,10 +7,11 @@ PR 3b adds transactional MySQL `post_load` hooks. MySQL's
 timeout. For each hook session, drt uses a second PyMySQL connection with
 bounded connect/read/write timeouts to issue `KILL QUERY <connection_id>` at the
 deadline. If the killer connection or command fails, drt closes the active
-connection and returns a failed-cancellation outcome; it never treats an
-unconfirmed cancellation as success. This is the server-side DML bound used by
-this slice, with the documented caveat that a network failure can prevent
-confirmation of termination.
+connection and returns an unknown outcome because the statement may still be
+running; it never treats an unconfirmed cancellation as success. This is the
+server-side DML bound used by this slice, with the documented caveat that a
+network failure can prevent confirmation of termination. Rollback applies only
+to transactional tables such as InnoDB; drt does not inspect table engines.
 
 To preserve PostgreSQL's transaction, rollback, and at-least-once replay
 contract, MySQL accepts only one `SELECT` or transactional DML statement per

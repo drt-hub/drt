@@ -126,7 +126,7 @@ destinations:
       - tests/integration/local_sql/test_tracked_mirror_no_ddl_smoke.py
       - tests/integration/local_sql/test_warehouse_state_backend_smoke.py
     notes:
-      - MySQL post_load uses a second-session KILL QUERY watchdog for DML because max_execution_time covers SELECT only; DDL and transaction-control hook statements are rejected to preserve rollback semantics.
+      - MySQL post_load uses a second-session KILL QUERY watchdog for DML because max_execution_time covers SELECT only; DDL, transaction-control, and SELECT ... INTO hook statements are rejected. Rollback applies only to transactional tables such as InnoDB; drt does not inspect table engines.
   snowflake:
     evidence_tier: live cloud smoke
     tests:

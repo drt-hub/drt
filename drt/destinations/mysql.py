@@ -506,8 +506,8 @@ class MySQLDestination(BaseSqlDestination):
         second, short-lived connection therefore issues ``KILL QUERY`` against
         the hook session when the local deadline expires.  If that cancellation
         path cannot connect or execute, the active connection is closed and the
-        executor reports failure; it never treats an unconfirmed kill as a
-        successful hook.
+        executor reports an unknown outcome; the statement may still be
+        running.
         """
         assert isinstance(config, MySQLDestinationConfig)
 

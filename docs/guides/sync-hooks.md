@@ -24,8 +24,10 @@ separate design. MySQL's `max_execution_time` covers read-only `SELECT` only,
 so MySQL uses a second, short-lived connection to issue `KILL QUERY` against the
 hook session for DML and other supported statements. The killer connection has
 bounded connect/read/write timeouts. If it cannot issue the kill, drt closes the
-active connection and reports failed cancellation; it never reports an
-unconfirmed cancellation as success.
+active connection and reports an unknown outcome because the statement may
+still be running. Check the database before replaying it. MySQL rollback only
+applies to transactional tables such as InnoDB; drt does not inspect table
+engines, so use transactional tables when rollback is required.
 
 Hook statements receive the same base query-tag payload as the sync's extract
 and write queries. The `post_load` comment additionally includes the execution
@@ -73,7 +75,8 @@ MySQL follows PostgreSQL's one-statement, transactional DML/`SELECT` contract.
 statements are rejected before execution: MySQL DDL can implicitly commit, so
 allowing it would make rollback and replay semantics differ. MySQL supports
 `INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `VALUES`, `SELECT`, and `WITH` forms
-that the server accepts as one statement. A failed `post_load` still leaves
+that the server accepts as one statement, but all `SELECT ... INTO` forms are
+rejected. A failed `post_load` still leaves
 state and watermark promotion untouched, while already-committed destination
 work and a completed hook remain at-least-once on retry.
 

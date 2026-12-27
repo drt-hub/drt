@@ -2767,7 +2767,7 @@ def _sanitize_hook_exception_outcome(
     raw = getattr(exc, "outcome", None)
     if not isinstance(raw, HookStatementOutcome):
         return HookStatementOutcome(phase, index, "failed", 0.0, "hook_execution_failed")
-    status = raw.status if raw.status in {"failed", "timeout"} else "failed"
+    status = raw.status if raw.status in {"failed", "timeout", "unknown"} else "failed"
     safe_index = raw.index if isinstance(raw.index, int) and raw.index > 0 else index
     return SqlHookExecutionError(
         HookStatementOutcome(phase, safe_index, status, raw.duration_seconds, raw.error_code)
