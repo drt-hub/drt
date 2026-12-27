@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import signal
 import sqlite3
 from pathlib import Path
@@ -24,6 +25,7 @@ def _write_project(
     on_run_end: list[dict[str, str]],
     sync_hooks: dict[str, list[dict[str, str]]] | None = None,
     sync_count: int = 1,
+    batch_size: int | None = None,
 ) -> Path:
     database = tmp_path / "source.sqlite"
     with sqlite3.connect(database) as connection:
@@ -60,8 +62,13 @@ def _write_project(
                 "format": "csv",
             },
         }
+        sync_options: dict[str, Any] = {}
         if sync_hooks is not None:
-            sync["sync"] = {"hooks": sync_hooks}
+            sync_options["hooks"] = sync_hooks
+        if batch_size is not None:
+            sync_options["batch_size"] = batch_size
+        if sync_options:
+            sync["sync"] = sync_options
         (sync_dir / f"users_{index}.yml").write_text(yaml.safe_dump(sync))
     return home
 
@@ -139,6 +146,70 @@ def test_failed_sync_runs_end_hook_with_non_success_status(
         ("end", 0, "failed"),
     ]
     assert not (tmp_path / "users_0.csv").exists()
+
+
+def test_rejected_cursor_value_runs_no_project_hooks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _write_project(
+        tmp_path,
+        on_run_start=[
+            {"sql": "INSERT INTO hook_events VALUES ('start', {{ rows_synced }}, '{{ status }}')"}
+        ],
+        on_run_end=[
+            {"sql": "INSERT INTO hook_events VALUES ('end', {{ rows_synced }}, '{{ status }}')"}
+        ],
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("drt.config.credentials._config_dir", lambda override=None: home)
+
+    result = runner.invoke(app, ["run", "--select", "users_0", "--cursor-value", "10"])
+
+    assert result.exit_code == 1
+    assert "only valid for incremental syncs" in result.output
+    assert _events(tmp_path / "source.sqlite") == []
+
+
+def test_partial_destination_failure_reaches_run_end_as_partial(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.destinations.base import SyncResult
+
+    home = _write_project(
+        tmp_path,
+        on_run_start=[
+            {"sql": "INSERT INTO hook_events VALUES ('start', {{ rows_synced }}, '{{ status }}')"}
+        ],
+        on_run_end=[
+            {"sql": "INSERT INTO hook_events VALUES ('end', {{ rows_synced }}, '{{ status }}')"}
+        ],
+        batch_size=1,
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("drt.config.credentials._config_dir", lambda override=None: home)
+
+    class FailingDestination:
+        calls = 0
+
+        def load(self, records: list[dict[str, Any]], _config: Any, _options: Any) -> SyncResult:
+            self.calls += 1
+            if self.calls == 2:
+                raise RuntimeError("destination unavailable")
+            return SyncResult(success=len(records))
+
+    destination = FailingDestination()
+    monkeypatch.setattr(run_commands, "get_destination", lambda _sync: destination)
+
+    result = runner.invoke(app, ["run", "--select", "users_0", "--output", "json"])
+
+    assert result.exit_code == 1, result.output
+    assert _events(tmp_path / "source.sqlite") == [
+        ("start", 0, "running"),
+        ("end", 1, "partial"),
+    ]
+    entry = json.loads(result.output)["syncs"][0]
+    assert entry["rows_synced"] == 1
+    assert entry["status"] == "partial"
 
 
 def test_failed_run_start_submits_no_sync_and_skips_end(

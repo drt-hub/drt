@@ -217,6 +217,15 @@ def _run_one(
                 forced_outcome = getattr(e, "_drt_guards", None)
                 if forced_outcome is not None:
                     entry["guards"] = forced_outcome
+            from drt.engine.sync import sync_failure_metadata
+
+            failure_counts = sync_failure_metadata(e)
+            if failure_counts is not None:
+                entry.update(failure_counts)
+                rows_synced = int(failure_counts.get("rows_synced", 0))
+                if rows_synced > 0:
+                    entry["status"] = "partial"
+                    status_str = "partial"
             from drt.engine.sync import backfill_failure_metadata
 
             failure_metadata = backfill_failure_metadata(e)
@@ -1220,6 +1229,21 @@ def run(
             )
             raise typer.Exit(1)
 
+        if cursor_value is not None:
+            incremental = [s for s in syncs if s.sync.mode == "incremental"]
+            if not incremental:
+                print_error(
+                    "--cursor-value is only valid for incremental syncs,"
+                    " but no selected syncs are incremental."
+                )
+                raise typer.Exit(1)
+            non_incremental = [s for s in syncs if s.sync.mode != "incremental"]
+            if non_incremental and not json_mode:
+                console.print(
+                    f"[yellow]Warning: --cursor-value will be ignored for non-incremental "
+                    f"syncs: {', '.join(s.name for s in non_incremental)}[/yellow]"
+                )
+
         source = get_source(profile)
         run_hooks_completed = False
         run_query_tags: dict[str, str] | None = None
@@ -1258,21 +1282,6 @@ def run(
                 quiet=quiet,
                 dry_run=dry_run,
             )
-
-        if cursor_value is not None:
-            incremental = [s for s in syncs if s.sync.mode == "incremental"]
-            if not incremental:
-                print_error(
-                    "--cursor-value is only valid for incremental syncs,"
-                    " but no selected syncs are incremental."
-                )
-                raise typer.Exit(1)
-            non_incremental = [s for s in syncs if s.sync.mode != "incremental"]
-            if non_incremental and not json_mode:
-                console.print(
-                    f"[yellow]Warning: --cursor-value will be ignored for non-incremental "
-                    f"syncs: {', '.join(s.name for s in non_incremental)}[/yellow]"
-                )
 
         history_cfg = project.history
         history_mgr = state_bundle.history if history_cfg.enabled else None

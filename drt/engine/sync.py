@@ -273,6 +273,27 @@ def backfill_failure_metadata(exc: BaseException) -> dict[str, Any] | None:
     return metadata if isinstance(metadata, dict) else None
 
 
+def _attach_sync_failure_metadata(exc: BaseException, result: SyncResult) -> None:
+    """Carry content-free cumulative counts across a raised sync failure."""
+    metadata = {
+        "rows_extracted": result.rows_extracted,
+        "rows_synced": result.success,
+        "rows_failed": result.failed,
+        "rows_skipped": result.skipped,
+        "sync_run_id": result.sync_run_id,
+    }
+    try:
+        setattr(exc, "_drt_sync_failure", metadata)
+    except Exception:  # noqa: BLE001 — metadata must never replace the original failure
+        pass
+
+
+def sync_failure_metadata(exc: BaseException) -> dict[str, Any] | None:
+    """Return content-free cumulative counts attached to a raised sync."""
+    metadata = getattr(exc, "_drt_sync_failure", None)
+    return metadata if isinstance(metadata, dict) else None
+
+
 def _apply_watermark_lag(value: str, lag: str | int) -> str:
     """Return ``value`` shifted back by ``lag`` for the extraction predicate (#759).
 
@@ -1790,6 +1811,7 @@ def run_sync(
                 )
             except BaseException as exc:
                 raised = exc
+                _attach_sync_failure_metadata(exc, total_result)
                 if backfill is not None:
                     _attach_backfill_failure_metadata(exc, total_result)
                 _mark_post_load_replay_warning(exc, total_result, observer, sync.name)
