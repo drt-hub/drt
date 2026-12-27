@@ -153,7 +153,11 @@ configuration cannot be combined with `sync.backfill` in v1.
 For `on_run_end`, `rows_synced` is the aggregate of successful destination rows.
 The status is `success` only when every selected sync completed successfully;
 failed or skipped syncs produce `partial` when the invocation delivered any
-rows and `failed` otherwise. A signal produces `interrupted`. A failed
+rows and `failed` otherwise. A signal produces `interrupted`. `drt run`
+force-exits 30 seconds after the signal. That budget covers in-flight syncs and
+`on_run_end` together, whatever the hook's own `timeout` says, so keep cleanup
+that must survive an interruption short: a hook cut off this way may not commit,
+and `run_results.json` may not be written. A failed
 `on_run_start` submits no syncs and suppresses `on_run_end`; a failed
 `on_run_end` changes the invocation exit to failure but does not rewrite the
 per-sync state or history already persisted.
