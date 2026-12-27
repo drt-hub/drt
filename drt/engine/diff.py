@@ -608,8 +608,24 @@ def _preview_destination_mirror_deletes(
         def _normalize(key: tuple[Any, ...]) -> tuple[Any, ...]:
             return key
 
+    # PostgreSQL, MySQL, DuckDB, Snowflake, and Databricks all execute the
+    # destination-strategy mirror as a SQL ``NOT IN`` predicate. SQL's
+    # three-valued logic leaves a destination row with a NULL in any key
+    # component untouched, even though Python's ``key not in source_keys``
+    # would classify it as a delete candidate. Keep the preview no broader
+    # than the real DELETE. ClickHouse is excluded because its mirror path
+    # compares ``toString`` values and has different NULL coercion semantics.
+    if not isinstance(config, ClickHouseDestinationConfig):
+        delete_candidates = [
+            key
+            for key in dest_keys
+            if not any(value is None for value in key) and _normalize(key) not in comparison_keys
+        ]
+    else:
+        delete_candidates = [key for key in dest_keys if _normalize(key) not in comparison_keys]
+
     return (
-        [dict(zip(upsert_key, key)) for key in dest_keys if _normalize(key) not in comparison_keys],
+        [dict(zip(upsert_key, key)) for key in delete_candidates],
         None,
         len(dest_keys),
     )

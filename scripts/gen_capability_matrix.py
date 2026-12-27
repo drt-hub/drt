@@ -138,9 +138,10 @@ def _mirror_capabilities(implementation: type[Any], modes: set[str]) -> str:
         return "—"
     source = _source_text(implementation)
     strategies = ["destination"]
-    tracked_rejected = "unsupported_tracked_scope_msg" in source and (
-        'strategy == "tracked"' in source or "strategy == 'tracked'" in source
-    )
+    tracked_rejected = (
+        "unsupported_tracked_scope_msg" in source
+        and ('strategy == "tracked"' in source or "strategy == 'tracked'" in source)
+    ) or "_MIRROR_UNSUPPORTED_STRATEGIES" in source
     if not tracked_rejected:
         strategies.append("tracked")
     if "supports_diff_strategy=True" in source or "_finalize_mirror_diff" in source:

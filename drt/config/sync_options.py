@@ -670,6 +670,11 @@ class SyncOptions(BaseModel):
     # prefix without changing the frozen hook signatures.
     _interrupted: bool = PrivateAttr(default=False)
 
+    # End-of-sync destructive finalization is opt-in only after the engine has
+    # seen a complete, failure-free load. This remains private so the frozen
+    # destination hook signature does not grow another argument.
+    _mirror_finalize_allowed: bool = PrivateAttr(default=True)
+
     # Run-time guard controls/results, injected by the engine for one run.
     # Kept private so neither is accepted from YAML and the frozen destination
     # hook signature does not grow another parameter.
@@ -1470,6 +1475,42 @@ class SyncConfig(BaseModel):
                 "(or sync.mode: mirror); destination.mode: insert appends rows "
                 "and would ignore the policy."
             )
+        return self
+
+    @model_validator(mode="after")
+    def _check_duckdb_supported_shape(self) -> SyncConfig:
+        """Keep DuckDB's first advanced-mode slice explicit and fail-closed."""
+        if not isinstance(self.destination, DuckDBDestinationConfig):
+            return self
+
+        if self.sync.mode == "replace":
+            raise ValueError(
+                "DuckDB sync.mode: replace is not supported yet; use full/upsert or wait "
+                "for the DuckDB replace implementation."
+            )
+        if self.sync.mode != "mirror":
+            return self
+
+        if not self.destination.upsert_key:
+            raise ValueError(
+                "DuckDB sync.mode: mirror requires destination.upsert_key (needed to "
+                "identify which rows to DELETE)."
+            )
+        mirror = self.sync.mirror
+        if mirror is not None and mirror.strategy != "destination":
+            raise ValueError(
+                "DuckDB sync.mode: mirror supports only mirror.strategy: destination; "
+                "tracked and diff strategies are not supported yet."
+            )
+        if mirror is not None and mirror.scope:
+            raise ValueError("DuckDB sync.mode: mirror does not support mirror.scope yet.")
+        if self.sync.incremental_strategy == "diff":
+            raise ValueError(
+                "DuckDB sync.mode: mirror cannot be combined with "
+                "sync.incremental_strategy: diff yet."
+            )
+        if self.sync.backfill is not None:
+            raise ValueError("DuckDB sync.mode: mirror cannot be combined with sync.backfill yet.")
         return self
 
     @model_validator(mode="after")

@@ -15,6 +15,7 @@ from drt.destinations.base import ModeCapable, SyncResult
 from drt.destinations.bigquery import BigQueryDestination
 from drt.destinations.clickhouse import ClickHouseDestination
 from drt.destinations.databricks import DatabricksDestination
+from drt.destinations.duckdb import DuckDBDestination
 from drt.destinations.gcs import GCSDestination
 from drt.destinations.mysql import MySQLDestination
 from drt.destinations.pipedrive import PipedriveDestination
@@ -137,6 +138,15 @@ def test_capable_destination_rejects_an_undeclared_advanced_mode() -> None:
         match=r"sync\.mode: replace.*Supported here: mirror",
     ):
         _check_mode_supported("replace", _MirrorOnlyDestination())
+
+
+def test_duckdb_declares_mirror_without_replace() -> None:
+    destination = DuckDBDestination()
+    assert isinstance(destination, ModeCapable)
+    assert destination.supported_modes() == frozenset({"mirror"})
+    _check_mode_supported("mirror", destination)
+    with pytest.raises(ValueError, match=r"sync\.mode: replace"):
+        _check_mode_supported("replace", destination)
 
 
 @pytest.mark.parametrize(
