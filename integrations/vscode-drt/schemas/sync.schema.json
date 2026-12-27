@@ -5135,7 +5135,7 @@
       "type": "object"
     },
     "SQLServerDestinationConfig": {
-      "description": "SQL Server destination using the repository's ``pymssql`` stack.",
+      "description": "SQL Server destination using the repository's ``pymssql`` stack.\n\n``sync.mode: mirror`` is supported by the destination implementation with\na staged destination diff; it requires ``upsert_key`` and uses the\ndestination strategy without scope.",
       "properties": {
         "type": {
           "const": "sqlserver",

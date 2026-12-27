@@ -1550,10 +1550,25 @@ class SyncConfig(BaseModel):
                 "supported with sync.mode: replace yet; create or alter the table separately."
             )
         if self.sync.mode == "mirror":
-            raise ValueError(
-                "SQL Server sync.mode: mirror is not supported yet; use append-only "
-                "insert or merge."
-            )
+            if not self.destination.upsert_key:
+                raise ValueError("SQL Server sync.mode: mirror requires destination.upsert_key.")
+            if self.sync.mirror is not None and self.sync.mirror.strategy != "destination":
+                raise ValueError(
+                    "SQL Server sync.mode: mirror supports only sync.mirror.strategy: destination."
+                )
+            if self.sync.mirror is not None and self.sync.mirror.scope:
+                raise ValueError(
+                    "SQL Server sync.mode: mirror does not support sync.mirror.scope yet."
+                )
+            if self.sync.incremental_strategy == "diff":
+                raise ValueError(
+                    "SQL Server sync.mode: mirror does not support sync.incremental_strategy: diff."
+                )
+            if self.sync.uses_fill_empty:
+                raise ValueError(
+                    "SQL Server sync.write_policy: fill_empty is not supported with "
+                    "sync.mode: mirror yet."
+                )
         return self
 
     @model_validator(mode="after")

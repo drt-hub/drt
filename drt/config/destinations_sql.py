@@ -332,7 +332,12 @@ class MySQLDestinationConfig(BaseSqlDestinationConfig):
 
 
 class SQLServerDestinationConfig(DescribableConfig):
-    """SQL Server destination using the repository's ``pymssql`` stack."""
+    """SQL Server destination using the repository's ``pymssql`` stack.
+
+    ``sync.mode: mirror`` is supported by the destination implementation with
+    a staged destination diff; it requires ``upsert_key`` and uses the
+    destination strategy without scope.
+    """
 
     _detail_is_public = True
 

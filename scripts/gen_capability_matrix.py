@@ -264,7 +264,9 @@ def build_capabilities(evidence: Mapping[str, Evidence] | None = None) -> tuple[
                 replace=evidence[name].cells.get(
                     "replace", _replace_strategies(implementation_class, modes)
                 ),
-                mirror=_mirror_capabilities(implementation_class, modes),
+                mirror=evidence[name].cells.get(
+                    "mirror", _mirror_capabilities(implementation_class, modes)
+                ),
                 managed_tables=_managed_tables(config_class, implementation),
                 plan_readback=_plan_readback(
                     name, implementation, config_class.model_construct(type=name)

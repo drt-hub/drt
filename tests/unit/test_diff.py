@@ -11,7 +11,7 @@ Covers compute_diff() across:
 from __future__ import annotations
 
 import importlib.util
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -245,6 +245,69 @@ def test_duckdb_diff_helper_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 class TestComputeDiffQueryable:
+    @pytest.mark.parametrize("config", [_pg_config(), _mysql_config()])
+    @patch("drt.engine.diff.fetch_rows_by_keys")
+    def test_create_only_previews_repeated_missing_key_once(
+        self,
+        mock_fetch_keys: Any,
+        config: PostgresDestinationConfig | MySQLDestinationConfig,
+    ) -> None:
+        """The first create makes later same-key source rows expected skips."""
+        mock_fetch_keys.return_value = []
+
+        result = compute_diff(
+            [{"id": 1, "score": 0.7}, {"id": 1, "score": 0.8}],
+            config,
+            SyncOptions(mode="upsert", match_policy="create_only"),
+            limit=20,
+        )
+
+        assert result.added == [{"id": 1, "score": 0.7}]
+        assert result.updated == []
+
+    @pytest.mark.parametrize("config", [_pg_config(), _mysql_config()])
+    @pytest.mark.parametrize("policy", ["update_only", "create_only"])
+    @patch("drt.engine.diff.fetch_rows_by_keys")
+    def test_supported_match_policy_filters_rows_the_destination_skips(
+        self,
+        mock_fetch_keys: Any,
+        policy: Literal["update_only", "create_only"],
+        config: PostgresDestinationConfig | MySQLDestinationConfig,
+    ) -> None:
+        """The preview uses the same existing/missing-row policy as the write."""
+        mock_fetch_keys.return_value = [{"id": 1, "score": 0.5}]
+        options = SyncOptions(mode="upsert", match_policy=policy)
+
+        result = compute_diff(
+            [{"id": 1, "score": 0.95}, {"id": 2, "score": 0.7}],
+            config,
+            options,
+            limit=20,
+        )
+
+        if policy == "update_only":
+            assert result.added == []
+            assert [new["id"] for _, new in result.updated] == [1]
+        else:
+            assert [row["id"] for row in result.added] == [2]
+            assert result.updated == []
+
+    @patch("drt.engine.diff.fetch_rows_by_keys")
+    def test_unsupported_match_policy_capability_keeps_normal_diff_shape(
+        self, mock_fetch_keys: Any
+    ) -> None:
+        """Only destinations declaring the capability get policy-specific filtering."""
+        mock_fetch_keys.return_value = []
+
+        result = compute_diff(
+            [{"id": 1, "score": 0.7}],
+            _clickhouse_config(),
+            SyncOptions(mode="upsert", match_policy="update_only"),
+            limit=20,
+        )
+
+        assert [row["id"] for row in result.inserted] == [1]
+
     @patch("drt.engine.diff.fetch_rows_by_keys")
     def test_diff_fields_only_change_display_projection(self, mock_fetch_keys: Any) -> None:
         """An unlisted change still produces an update for the renderer."""

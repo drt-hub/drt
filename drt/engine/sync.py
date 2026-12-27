@@ -47,7 +47,6 @@ from drt.config.base import QueryTaggingConfig
 from drt.config.duration import parse_duration
 from drt.config.hooks import (
     BIGQUERY_SOURCE_HOOKS_UNSUPPORTED,
-    MYSQL_DESTINATION_HOOKS_UNSUPPORTED,
     HookPhase,
     destination_hook_type_supported,
     ensure_sync_hook_capabilities,
@@ -206,11 +205,7 @@ def ensure_sync_hooks_allowed(
                 raise ValueError(f"{phase} hooks are not executed yet.")
     actual_destination_type = destination_type or sync.destination.type
     if has_post_load_hook and not destination_hook_type_supported(actual_destination_type):
-        raise ValueError(
-            MYSQL_DESTINATION_HOOKS_UNSUPPORTED
-            if actual_destination_type == "mysql"
-            else f"post_load is not supported for {actual_destination_type} yet."
-        )
+        raise ValueError(f"post_load is not supported for {actual_destination_type} yet.")
     if sync.sync.hooks is not None and not allow_hooks:
         raise ValueError(f"sync.hooks are not supported through {entry_point} yet (ADR 0022 PR 4)")
 
@@ -365,7 +360,7 @@ def _check_mode_supported(mode: str, destination: Destination | StagedDestinatio
             f"Supported here: "
             f"{', '.join(sorted(supported)) or 'full / incremental / upsert only'}. "
             "replace / mirror currently ship on the Postgres, MySQL, Snowflake, "
-            "Databricks, ClickHouse, BigQuery, and SQL Server (replace only) "
+            "Databricks, ClickHouse, BigQuery, and SQL Server "
             "destinations (#1042/#1055/#1461)."
         )
 
@@ -2772,7 +2767,7 @@ def _sanitize_hook_exception_outcome(
     raw = getattr(exc, "outcome", None)
     if not isinstance(raw, HookStatementOutcome):
         return HookStatementOutcome(phase, index, "failed", 0.0, "hook_execution_failed")
-    status = raw.status if raw.status in {"failed", "timeout"} else "failed"
+    status = raw.status if raw.status in {"failed", "timeout", "unknown"} else "failed"
     safe_index = raw.index if isinstance(raw.index, int) and raw.index > 0 else index
     return SqlHookExecutionError(
         HookStatementOutcome(phase, safe_index, status, raw.duration_seconds, raw.error_code)
@@ -4246,6 +4241,23 @@ def _run_sync_body(
             and total_result.skipped == 0
             and total_result.skipped_no_match == 0
         )
+    abort_mirror = getattr(destination, "abort_mirror", None)
+    mirror_finalize_safe = (
+        sync.sync.mode != "mirror"
+        or not callable(abort_mirror)
+        or (extract_limit is None and total_result.failed == 0 and not total_result.interrupted)
+    )
+    if not is_staged and not dry_run and sync.sync.mode == "mirror" and not mirror_finalize_safe:
+        if callable(abort_mirror):
+            with _stage_ctx("destination"):
+                abort_mirror(sync.destination, sync.sync)
+    if (
+        not is_staged
+        and not dry_run
+        and stream_consumed
+        and not contract_failed
+        and mirror_finalize_safe
+    ):
         finalizer = getattr(destination, "finalize_sync", None)
         if callable(finalizer):
             with _stage_ctx("destination"):
