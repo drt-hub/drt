@@ -261,7 +261,7 @@ def test_snowflake_replace_swap_roundtrip(tmp_path: Path) -> None:
                 cur.execute(
                     "SELECT COUNT(*) FROM "
                     f"{creds['DRT_SMOKE_SNOWFLAKE_DATABASE']}.INFORMATION_SCHEMA.TABLES "
-                    "WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s",
+                    "WHERE TABLE_SCHEMA = %s AND STARTSWITH(TABLE_NAME, %s)",
                     (creds["DRT_SMOKE_SNOWFLAKE_SCHEMA"], shadow.upper()),
                 )
                 shadow_count = cur.fetchone()[0]
