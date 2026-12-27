@@ -225,9 +225,18 @@ def test_failed_run_start_submits_no_sync_and_skips_end(
     monkeypatch.chdir(tmp_path)
     monkeypatch.setattr("drt.config.credentials._config_dir", lambda override=None: home)
 
-    result = runner.invoke(app, ["run", "--select", "users_0"])
+    result = runner.invoke(app, ["run", "--select", "users_0", "--output", "json"])
 
-    assert result.exit_code == 1
+    assert result.exit_code == 1, result.output
+    output = json.loads(result.output)
+    assert output["syncs"] == []
+    assert output["run_hook_failure"] == {
+        "phase": "on_run_start",
+        "status": "failed",
+        "error_code": "OperationalError",
+    }
+    artifact = json.loads((tmp_path / "target" / "drt" / "run_results.json").read_text())
+    assert artifact["invocation"]["run_hook_failure"] == output["run_hook_failure"]
     assert _events(tmp_path / "source.sqlite") == []
     assert not (tmp_path / "users_0.csv").exists()
 
@@ -247,6 +256,37 @@ def test_failed_run_end_changes_exit_without_rewriting_completed_sync(
 
     assert result.exit_code == 1
     assert _events(tmp_path / "source.sqlite") == [("start", 0, "running")]
+    assert (tmp_path / "users_0.csv").exists()
+
+
+def test_failed_run_end_preserves_json_reporting_and_artifact(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    home = _write_project(
+        tmp_path,
+        on_run_start=[{"sql": "INSERT INTO hook_events VALUES ('start', 0, 'running')"}],
+        on_run_end=[{"sql": "INSERT INTO missing_table VALUES (1)"}],
+    )
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("drt.config.credentials._config_dir", lambda override=None: home)
+
+    result = runner.invoke(app, ["run", "--select", "users_0", "--output", "json"])
+
+    assert result.exit_code == 1, result.output
+    output = json.loads(result.output)
+    assert output["succeeded"] == 1
+    assert output["failed"] == 0
+    assert output["syncs"][0]["status"] == "success"
+    assert output["run_hook_failure"] == {
+        "phase": "on_run_end",
+        "status": "failed",
+        "error_code": "OperationalError",
+    }
+
+    artifact = json.loads((tmp_path / "target" / "drt" / "run_results.json").read_text())
+    assert artifact["results"] == output["syncs"]
+    assert artifact["invocation"]["run_hook_failure"] == output["run_hook_failure"]
+    assert artifact["invocation"]["exit_code"] == 1
     assert (tmp_path / "users_0.csv").exists()
 
 
@@ -297,7 +337,7 @@ def test_failed_run_end_cancels_graceful_shutdown_watchdog(
 
     result = runner.invoke(app, ["run", "--select", "users_0"])
 
-    assert result.exit_code == 1
+    assert result.exit_code == 130
     assert timers and timers[0].cancelled
 
 

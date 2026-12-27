@@ -512,6 +512,25 @@ def _sanitize_entry_for_artifact(entry: dict[str, object]) -> dict[str, object]:
     return sanitized
 
 
+def _run_hook_failure_metadata(phase: str, error: BaseException) -> dict[str, str]:
+    """Return content-free metadata for a failed project-level run hook."""
+    outcome = getattr(error, "outcome", None)
+    outcome_phase = getattr(outcome, "phase", None)
+    outcome_status = getattr(outcome, "status", None)
+    outcome_error_code = getattr(outcome, "error_code", None)
+    return {
+        "phase": outcome_phase if isinstance(outcome_phase, str) else phase,
+        "status": (
+            outcome_status if outcome_status in {"failed", "timeout", "skipped"} else "failed"
+        ),
+        "error_code": (
+            outcome_error_code
+            if isinstance(outcome_error_code, str) and outcome_error_code
+            else type(error).__name__
+        ),
+    }
+
+
 def _write_run_results(
     target_path: Path,
     *,
@@ -523,6 +542,7 @@ def _write_run_results(
     skipped: int,
     total_duration: float,
     exit_code: int,
+    run_hook_failure: dict[str, str] | None = None,
 ) -> None:
     """Write ``<target_path>/run_results.json`` (#778) — a durable,
     machine-readable per-invocation record, dbt's ``run_results.json``
@@ -577,20 +597,23 @@ def _write_run_results(
     # Redacted (#778 review): this is the one place argv is persisted to
     # disk rather than transient console/log output.
     argv = _redact_argv(sys.argv)
+    invocation: dict[str, object] = {
+        "run_id": run_id,
+        "started_at": started_at,
+        "completed_at": datetime.now(timezone.utc).isoformat(),
+        "duration_seconds": total_duration,
+        "argv": argv,
+        "drt_version": __version__,
+        "exit_code": exit_code,
+        "succeeded": succeeded,
+        "failed": failed,
+        "skipped": skipped,
+    }
+    if run_hook_failure is not None:
+        invocation["run_hook_failure"] = run_hook_failure
     run_results = {
         "schema_version": 1,
-        "invocation": {
-            "run_id": run_id,
-            "started_at": started_at,
-            "completed_at": datetime.now(timezone.utc).isoformat(),
-            "duration_seconds": total_duration,
-            "argv": argv,
-            "drt_version": __version__,
-            "exit_code": exit_code,
-            "succeeded": succeeded,
-            "failed": failed,
-            "skipped": skipped,
-        },
+        "invocation": invocation,
         "results": results,
     }
     final_path = target_path / "run_results.json"
@@ -1029,6 +1052,7 @@ def run(
     # never attempts a sync -- both would otherwise write byte-identical
     # empty-results artifacts.
     exit_code = 0
+    run_hook_failure: dict[str, str] | None = None
     range_override = backfill_start is not None or backfill_end is not None
 
     try:
@@ -1270,9 +1294,15 @@ def run(
                 dry_run=dry_run,
             )
         except Exception as e:
-            print_error(str(e))
-            raise typer.Exit(1) from None
-        run_hooks_completed = True
+            run_hook_failure = _run_hook_failure_metadata("on_run_start", e)
+            if not json_mode:
+                print_error(str(e))
+            # No sync may be submitted after a failed invocation barrier. Keep
+            # flowing through reporting so JSON stdout and run_results.json are
+            # complete before the non-zero exit is raised.
+            syncs = []
+        if run_hook_failure is None:
+            run_hooks_completed = True
 
         if full_refresh:
             _reset_watermarks_for(
@@ -1451,10 +1481,11 @@ def run(
             except Exception as e:
                 # Per-sync state and history are already settled. A run-end
                 # failure affects only the invocation exit status.
+                run_hook_failure = _run_hook_failure_metadata("on_run_end", e)
                 if force_timer["t"] is not None:
                     force_timer["t"].cancel()
-                print_error(str(e))
-                raise typer.Exit(1) from None
+                if not json_mode:
+                    print_error(str(e))
 
         if skipped and not json_mode and not quiet:
             console.print(
@@ -1474,19 +1505,17 @@ def run(
             _print_watermark_summary(json_results)
 
         if json_mode:
-            print(
-                json.dumps(
-                    {
-                        "run_id": ctx.run_id,
-                        "syncs": json_results,
-                        "succeeded": succeeded,
-                        "failed": failed,
-                        "skipped": skipped,
-                        "total_duration_seconds": total_duration,
-                    },
-                    indent=2,
-                )
-            )
+            json_output: dict[str, object] = {
+                "run_id": ctx.run_id,
+                "syncs": json_results,
+                "succeeded": succeeded,
+                "failed": failed,
+                "skipped": skipped,
+                "total_duration_seconds": total_duration,
+            }
+            if run_hook_failure is not None:
+                json_output["run_hook_failure"] = run_hook_failure
+            print(json.dumps(json_output, indent=2))
 
         # Graceful shutdown path (#279) takes precedence over the failure exit
         # code: even if some syncs reported failures before the signal arrived,
@@ -1502,6 +1531,8 @@ def run(
             raise typer.Exit(_exit_code_for_signal(received_signal["sig"]))
 
         if failed > 0:
+            raise typer.Exit(1)
+        if run_hook_failure is not None:
             raise typer.Exit(1)
     except typer.Exit as exc:
         exit_code = exc.exit_code if exc.exit_code is not None else 0
@@ -1524,4 +1555,5 @@ def run(
                 else round(time.monotonic() - t_total, 2)
             ),
             exit_code=exit_code,
+            run_hook_failure=run_hook_failure,
         )
