@@ -861,8 +861,16 @@ def compute_diff(
     # live path (Snowflake / Databricks fold unquoted identifiers; PostgreSQL
     # quoted identifiers remain case-sensitive).
     from drt.connectors import get_destination
+    from drt.destinations.base import MatchPolicyCapable
 
-    case_insensitive = bool(getattr(get_destination(config), "identifiers_case_insensitive", False))
+    destination = get_destination(config)
+    case_insensitive = bool(getattr(destination, "identifiers_case_insensitive", False))
+    match_policy = getattr(sync_options, "match_policy", "upsert")
+    applies_match_policy = (
+        match_policy != "upsert"
+        and isinstance(destination, MatchPolicyCapable)
+        and match_policy in destination.supported_match_policies()
+    )
     resolved_key_columns: list[str] | None = None
     try:
         upsert_key = validate_read_back_keys(config, upsert_key)
@@ -1077,9 +1085,13 @@ def compute_diff(
         )
         existing = dest_by_key.get(key)
         if existing is None:
+            if applies_match_policy and match_policy == "update_only":
+                continue
             added.append(record)
             if track_writes:
                 dest_by_key[key] = record  # a later duplicate sees the inserted row
+            continue
+        if applies_match_policy and match_policy == "create_only":
             continue
         changed = _changed_fields_for_config(
             config,
