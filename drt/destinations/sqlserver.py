@@ -733,8 +733,7 @@ class SQLServerDestination(BaseSqlDestination):
             ]
             if missing:
                 raise ValueError(f"upsert_key columns missing from the model output: {missing}")
-            if config.mode == "merge":
-                self._validate_merge_upsert_constraint(cur, config)
+            self._validate_merge_upsert_constraint(cur, config)
             self._validate_sqlserver_key_equality(cur, records, config)
         schema = self._resolve_schema(config)
         result = SyncResult()

@@ -738,6 +738,25 @@ def test_sqlserver_merge_refuses_without_exact_unique_constraint(sqlserver: Any)
     assert _rows(sqlserver, "SELECT [id] FROM [dbo].[drt_sqlserver_smoke_no_key]") == []
 
 
+def test_sqlserver_mirror_refuses_without_exact_unique_constraint(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_smoke_mirror_no_key"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        "CREATE TABLE [dbo].[drt_sqlserver_smoke_mirror_no_key] "
+        "([id] INT NOT NULL, [name] NVARCHAR(100) NOT NULL)",
+    )
+
+    with pytest.raises(ValueError, match="requires a PRIMARY KEY or UNIQUE constraint"):
+        SQLServerDestination().load(
+            [{"id": 1, "name": "refused"}],
+            _config(sqlserver, table, mode="insert", upsert_key=["id"]),
+            SyncOptions(mode="mirror"),
+        )
+
+    assert _rows(sqlserver, f"SELECT [id] FROM {bracket_quote_ident(table)}") == []
+
+
 def test_sqlserver_skip_recovers_after_middle_row_error(sqlserver: Any) -> None:
     table = "dbo.drt_sqlserver_smoke_savepoint"
     _drop(sqlserver, table)

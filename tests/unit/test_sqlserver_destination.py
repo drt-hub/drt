@@ -13,6 +13,7 @@ import pytest
 from pydantic import ValidationError
 
 from drt.config.models import SQLServerDestinationConfig, SyncConfig, SyncOptions
+from drt.config.sync_options import MirrorConfig
 from drt.destinations.base import ModeCapable, QueryableDestination
 from drt.destinations.retry import DeliveryUnknownError
 from drt.destinations.sql_utils import bracket_quote_ident
@@ -904,6 +905,31 @@ def test_merge_requires_exact_unique_or_primary_key_constraint(
 
 
 @patch.object(SQLServerDestination, "_connect")
+def test_mirror_requires_exact_unique_or_primary_key_constraint_in_insert_mode(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = [[("id", "int", 0, 0, 0)], []]
+    mock_connect.return_value = conn
+
+    with pytest.raises(ValueError, match="requires a PRIMARY KEY or UNIQUE constraint"):
+        SQLServerDestination().load(
+            [{"id": 1}],
+            _config(mode="insert", upsert_key=["id"]),
+            SyncOptions(mode="mirror"),
+        )
+
+    assert cur.execute.call_args.args == (
+        SQLServerDestination._merge_constraint_query(),
+        ("dbo", "users"),
+    )
+    assert not any(
+        str(call.args[0]).startswith(("UPDATE", "INSERT")) for call in cur.execute.call_args_list
+    )
+    conn.commit.assert_not_called()
+
+
+@patch.object(SQLServerDestination, "_connect")
 def test_merge_accepts_exact_composite_constraint_with_schema_introspection_disabled(
     mock_connect: MagicMock,
 ) -> None:
@@ -1364,7 +1390,7 @@ def test_unsupported_modes_are_rejected_by_sync_config(
 )
 def test_replace_rejects_managed_tables(managed: dict[str, Any]) -> None:
     """Managed DDL would commit before the replace safety check can refuse."""
-    destination = {**_config().model_dump(by_alias=True, exclude_unset=True), **managed}
+    destination = _config(**managed)
     with pytest.raises(ValidationError, match="not supported with sync.mode: replace yet"):
         SyncConfig(
             name="sqlserver_sync",
@@ -1959,7 +1985,7 @@ def test_mirror_fails_before_connect(mock_connect: MagicMock) -> None:
         SQLServerDestination().load(
             [{"id": 1}],
             _config(mode="merge", upsert_key=["id"]),
-            SyncOptions(mode="mirror", mirror={"strategy": "tracked"}),
+            SyncOptions(mode="mirror", mirror=MirrorConfig(strategy="tracked")),
         )
     mock_connect.assert_not_called()
 
@@ -2052,7 +2078,7 @@ class _FakeDriverError(Exception):
     """Stands in for pymssql errors, which carry a numeric code in args[0]."""
 
 
-class OperationalError(_FakeDriverError):
+class _FakeOperationalError(_FakeDriverError):
     pass
 
 
@@ -2062,7 +2088,7 @@ def test_row_level_server_errors_are_not_delivery_unknown_even_as_operational_er
 ) -> None:
     from drt.destinations.sqlserver import SQLServerDestination
 
-    exc = OperationalError(number, b"Conversion failed ... socket")
+    exc = _FakeOperationalError(number, b"Conversion failed ... socket")
     assert SQLServerDestination._is_delivery_unknown(exc) is False
 
 
@@ -2070,7 +2096,7 @@ def test_row_level_server_errors_are_not_delivery_unknown_even_as_operational_er
 def test_dblib_client_errors_are_delivery_unknown(number: int) -> None:
     from drt.destinations.sqlserver import SQLServerDestination
 
-    assert SQLServerDestination._is_delivery_unknown(OperationalError(number, b"x")) is True
+    assert SQLServerDestination._is_delivery_unknown(_FakeOperationalError(number, b"x")) is True
 
 
 def test_operational_error_without_a_number_stays_delivery_unknown() -> None:
@@ -2082,8 +2108,8 @@ def test_operational_error_without_a_number_stays_delivery_unknown() -> None:
 def test_nested_pymssql_error_tuple_is_classified_by_number() -> None:
     from drt.destinations.sqlserver import SQLServerDestination
 
-    assert SQLServerDestination._is_delivery_unknown(OperationalError((245, b"x"))) is False
-    assert SQLServerDestination._is_delivery_unknown(OperationalError((20003, b"x"))) is True
+    assert SQLServerDestination._is_delivery_unknown(_FakeOperationalError((245, b"x"))) is False
+    assert SQLServerDestination._is_delivery_unknown(_FakeOperationalError((20003, b"x"))) is True
 
 
 def test_non_row_error_after_a_committed_replay_row_is_delivery_unknown() -> None:
@@ -2104,7 +2130,7 @@ def test_fail_mode_transport_error_is_delivery_unknown_not_a_row_error(
     conn, cur = _connection()
     cur.rowcount = 0
     cur.execute.side_effect = lambda statement, params=None: (
-        (_ for _ in ()).throw(OperationalError(20006, b"write to the server failed"))
+        (_ for _ in ()).throw(_FakeOperationalError(20006, b"write to the server failed"))
         if statement.startswith(("INSERT", "UPDATE"))
         else None
     )
@@ -2125,7 +2151,7 @@ def test_fail_mode_rollback_failure_is_delivery_unknown(mock_connect: MagicMock)
         if statement.startswith("INSERT")
         else None
     )
-    conn.rollback.side_effect = OperationalError(20006, b"dead")
+    conn.rollback.side_effect = _FakeOperationalError(20006, b"dead")
     mock_connect.return_value = conn
 
     with pytest.raises(DeliveryUnknownError):

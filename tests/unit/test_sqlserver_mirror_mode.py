@@ -65,6 +65,9 @@ class _FakeSqlServerCursor:
         if statement.startswith("SELECT column_name, COLLATION_NAME"):
             self._fetchall = [("id", None)]
             return
+        if statement.startswith("SELECT i.name, c.name FROM sys.indexes"):
+            self._fetchall = [("pk_scores", "id")]
+            return
         if statement.startswith("UPDATE [dbo].[scores]"):
             key = int(params[-1])
             self.rowcount = 1 if key in self._connection.rows else 0
