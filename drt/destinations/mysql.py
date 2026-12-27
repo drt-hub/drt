@@ -22,9 +22,11 @@ Example sync YAML:
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from drt.config.credentials import resolve_env
+from drt.config.hooks import HookSqlValidationError, validate_mysql_hook_sql_shape
 from drt.config.models import DestinationConfig, MySQLDestinationConfig, SyncOptions
 from drt.destinations._serializer import serialize_complex_value
 from drt.destinations.base import SyncResult
@@ -35,6 +37,8 @@ from drt.destinations.sql_base import (
     _sql_type_family,
 )
 from drt.destinations.sql_utils import backtick_quote_ident_part
+from drt.sources.base import HookExecutionStatement, HookStatementOutcome
+from drt.sources.hooks import dbapi_hook_executor, safe_error_code
 
 _MYSQL_DUPLICATE_ENTRY = 1062
 _MYSQL_DUPLICATE_COLUMN = 1060
@@ -46,6 +50,32 @@ _BACKFILL_KEY_TYPES = {
     "smallint",
     "tinyint",
 }
+_SERVER_TIMEOUT_GRACE_SECONDS = 2.0
+_KILL_CONNECTION_TIMEOUT_SECONDS = 5.0
+_MYSQL_QUERY_INTERRUPTED = 1317
+_MYSQL_MAX_EXECUTION_TIME_EXCEEDED = 3024
+
+
+class _MySQLHookStatementNotAllowed(Exception):
+    """Marker for a hook statement outside MySQL's transactional subset."""
+
+
+def _is_mysql_statement_timeout(exc: BaseException) -> bool:
+    """Recognize MySQL interruption and MAX_EXECUTION_TIME errors."""
+    errno = getattr(exc, "errno", None)
+    if errno in {_MYSQL_QUERY_INTERRUPTED, _MYSQL_MAX_EXECUTION_TIME_EXCEEDED}:
+        return True
+    args: Any = getattr(exc, "args", ())
+    return bool(args) and args[0] in {
+        _MYSQL_QUERY_INTERRUPTED,
+        _MYSQL_MAX_EXECUTION_TIME_EXCEEDED,
+    }
+
+
+def _mysql_hook_error_code(exc: BaseException) -> str:
+    if isinstance(exc, _MySQLHookStatementNotAllowed):
+        return "hook_statement_not_allowed"
+    return safe_error_code(exc)
 
 
 def _is_duplicate_entry(exc: Exception) -> bool:
@@ -462,6 +492,92 @@ class MySQLDestination(BaseSqlDestination):
             return int(val)
         finally:
             conn.close()
+
+    def execute_hook(
+        self,
+        statements: Sequence[HookExecutionStatement],
+        config: DestinationConfig,
+        context: Mapping[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        """Execute transactional MySQL hooks with a bounded KILL watchdog.
+
+        MySQL's ``max_execution_time`` applies only to read-only SELECTs.  A
+        second, short-lived connection therefore issues ``KILL QUERY`` against
+        the hook session when the local deadline expires.  If that cancellation
+        path cannot connect or execute, the active connection is closed and the
+        executor reports failure; it never treats an unconfirmed kill as a
+        successful hook.
+        """
+        assert isinstance(config, MySQLDestinationConfig)
+
+        def configure_timeout(_conn: Any, cur: Any, timeout: float) -> None:
+            # Keep the native SELECT timeout behind the watchdog.  The grace
+            # prevents a SELECT from being reported as successful when MySQL's
+            # own timeout and KILL QUERY race at the same instant.  DML is
+            # bounded by the watchdog because this variable does not cover it.
+            cur.execute(
+                "SET SESSION MAX_EXECUTION_TIME = %s",
+                (int((timeout + _SERVER_TIMEOUT_GRACE_SECONDS) * 1000),),
+            )
+
+        def validate_statement(statement: HookExecutionStatement) -> None:
+            try:
+                validate_mysql_hook_sql_shape(statement.sql)
+            except HookSqlValidationError:
+                raise _MySQLHookStatementNotAllowed from None
+
+        def cancel(conn: Any) -> None:
+            # PyMySQL has no safe cross-thread cancel on the active connection.
+            # KILL QUERY leaves the session alive, so the executor can roll
+            # back the hook transaction and close it normally.  Every network
+            # operation on the killer session has a finite timeout.
+            killer = None
+            killer_cursor = None
+            try:
+                connection_id = int(conn.thread_id())
+                killer = self._connect(
+                    config,
+                    connect_timeout=_KILL_CONNECTION_TIMEOUT_SECONDS,
+                    read_timeout=_KILL_CONNECTION_TIMEOUT_SECONDS,
+                    write_timeout=_KILL_CONNECTION_TIMEOUT_SECONDS,
+                )
+                killer_cursor = killer.cursor()
+                killer_cursor.execute(f"KILL QUERY {connection_id}")
+            except Exception:
+                # Closing the active socket is the bounded local fallback.  It
+                # is deliberately still reported as failed cancellation: a
+                # dropped client connection is not proof that the server has
+                # finished terminating the statement.
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+            finally:
+                if killer_cursor is not None:
+                    try:
+                        killer_cursor.close()
+                    except Exception:
+                        pass
+                if killer is not None:
+                    try:
+                        killer.close()
+                    except Exception:
+                        pass
+
+        return dbapi_hook_executor(
+            statements,
+            context,
+            query_tags,
+            connect=lambda: self._connect(config),
+            cursor=lambda conn: conn.cursor(),
+            configure_timeout=configure_timeout,
+            validate_statement=validate_statement,
+            cancel=cancel,
+            is_timeout=_is_mysql_statement_timeout,
+            map_error_code=_mysql_hook_error_code,
+        )
 
     @staticmethod
     def _quote_ident(table: str) -> str:

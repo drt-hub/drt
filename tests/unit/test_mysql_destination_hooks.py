@@ -1,0 +1,188 @@
+"""Unit coverage for MySQL destination post-load hooks."""
+
+from __future__ import annotations
+
+from typing import Any
+
+import pytest
+
+from drt.config.models import MySQLDestinationConfig
+from drt.destinations.mysql import MySQLDestination
+from drt.sources.base import HookExecutionStatement, SqlHookExecutionError
+
+
+class _Cursor:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, Any]] = []
+
+    def execute(self, statement: str, params: Any = None) -> None:
+        self.calls.append((statement, params))
+
+    def close(self) -> None:
+        self.calls.append(("cursor.close", None))
+
+
+class _Connection:
+    def __init__(self, connection_id: int | None = None) -> None:
+        self.cursor_value = _Cursor()
+        self.connection_id = connection_id
+        self.committed = False
+        self.rolled_back = False
+        self.closed = False
+
+    def cursor(self) -> _Cursor:
+        return self.cursor_value
+
+    def thread_id(self) -> int:
+        assert self.connection_id is not None
+        return self.connection_id
+
+    def commit(self) -> None:
+        self.committed = True
+
+    def rollback(self) -> None:
+        self.rolled_back = True
+
+    def close(self) -> None:
+        self.closed = True
+
+
+def _config() -> MySQLDestinationConfig:
+    return MySQLDestinationConfig(
+        type="mysql",
+        host="localhost",
+        dbname="drt",
+        user="drt",
+        password="drt",
+        table="users",
+        upsert_key=["id"],
+    )
+
+
+def test_mysql_destination_hook_commits_transaction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = _Connection(123)
+    destination = MySQLDestination()
+    monkeypatch.setattr(destination, "_connect", lambda _config, **_kwargs: connection)
+
+    outcomes = destination.execute_hook(
+        [HookExecutionStatement("INSERT INTO audit VALUES (1)", 3.5)],
+        _config(),
+        {"phase": "post_load"},
+        {"sync": "users", "hook_phase": "ignored"},
+    )
+
+    assert outcomes[0].status == "success"
+    assert connection.committed is True
+    assert connection.rolled_back is False
+    assert connection.closed is True
+    assert connection.cursor_value.calls[0] == (
+        "SET SESSION MAX_EXECUTION_TIME = %s",
+        (5500,),
+    )
+    assert "hook_phase=post_load" in connection.cursor_value.calls[1][0]
+
+
+def test_mysql_destination_hook_watchdog_kills_query_from_second_connection(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = _Connection(123)
+    killer = _Connection()
+    connections = iter([primary, killer])
+    connect_calls: list[dict[str, Any]] = []
+    destination = MySQLDestination()
+
+    def connect(_config: Any, **kwargs: Any) -> _Connection:
+        connect_calls.append(kwargs)
+        return next(connections)
+
+    monkeypatch.setattr(destination, "_connect", connect)
+
+    class _ImmediateTimer:
+        def __init__(self, _seconds: float, callback: Any) -> None:
+            self.callback = callback
+
+        def start(self) -> None:
+            self.callback()
+
+        def cancel(self) -> None:
+            pass
+
+    monkeypatch.setattr("drt.sources.hooks.threading.Timer", _ImmediateTimer)
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        destination.execute_hook(
+            [HookExecutionStatement("UPDATE audit SET value = 1", 1.0)],
+            _config(),
+            {"phase": "post_load"},
+            None,
+        )
+
+    assert raised.value.outcome.status == "timeout"
+    assert raised.value.outcome.error_code == "hook_timed_out"
+    assert killer.cursor_value.calls[0] == ("KILL QUERY 123", None)
+    assert primary.rolled_back is True
+    assert connect_calls == [
+        {},
+        {"connect_timeout": 5.0, "read_timeout": 5.0, "write_timeout": 5.0},
+    ]
+
+
+def test_mysql_destination_hook_fails_closed_when_kill_cannot_run(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    primary = _Connection(123)
+    destination = MySQLDestination()
+
+    def connect(_config: Any, **kwargs: Any) -> _Connection:
+        if kwargs:
+            raise OSError("killer unavailable")
+        return primary
+
+    monkeypatch.setattr(destination, "_connect", connect)
+
+    class _ImmediateTimer:
+        def __init__(self, _seconds: float, callback: Any) -> None:
+            self.callback = callback
+
+        def start(self) -> None:
+            self.callback()
+
+        def cancel(self) -> None:
+            pass
+
+    monkeypatch.setattr("drt.sources.hooks.threading.Timer", _ImmediateTimer)
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        destination.execute_hook(
+            [HookExecutionStatement("DELETE FROM audit", 1.0)],
+            _config(),
+            {"phase": "post_load"},
+            None,
+        )
+
+    assert raised.value.outcome.status == "timeout"
+    assert raised.value.outcome.error_code == "timeout_cancellation_failed"
+    assert primary.closed is True
+    assert primary.rolled_back is True
+
+
+def test_mysql_destination_rejects_ddl_before_execution(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connection = _Connection(123)
+    destination = MySQLDestination()
+    monkeypatch.setattr(destination, "_connect", lambda _config, **_kwargs: connection)
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        destination.execute_hook(
+            [HookExecutionStatement("CREATE TABLE audit (id INT)", 5.0)],
+            _config(),
+            {"phase": "post_load"},
+            None,
+        )
+
+    assert raised.value.outcome.error_code == "hook_statement_not_allowed"
+    assert connection.cursor_value.calls == [("cursor.close", None)]
+    assert connection.rolled_back is True
