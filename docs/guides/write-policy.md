@@ -169,6 +169,13 @@ Pipedrive, and Salesforce Bulk) do not have destination diff read-back, and
 `drt plan` remains unavailable for every non-`upsert` match policy. SQL Server
 and DuckDB remain unsupported for `match_policy`.
 
+Key matching in this preview uses Python tuple equality on the values returned
+by the destination read, as it did before `match_policy` filtering was added.
+It does not reproduce every database equality rule, so type coercion,
+case-insensitive collations, and `NULL` key semantics can make a preview's
+classification differ from the live PostgreSQL/MySQL write. Treat the keyed
+diff as a best-effort preview for those schemas.
+
 For PostgreSQL, MySQL, Snowflake, and Databricks, `drt run --dry-run --diff` and
 `drt plan` apply the policy when they compare: a column the destination already
 holds is not reported as an update, and the number of kept values is shown

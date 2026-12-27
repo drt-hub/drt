@@ -246,6 +246,26 @@ def test_duckdb_diff_helper_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
 
 class TestComputeDiffQueryable:
     @pytest.mark.parametrize("config", [_pg_config(), _mysql_config()])
+    @patch("drt.engine.diff.fetch_rows_by_keys")
+    def test_create_only_previews_repeated_missing_key_once(
+        self,
+        mock_fetch_keys: Any,
+        config: PostgresDestinationConfig | MySQLDestinationConfig,
+    ) -> None:
+        """The first create makes later same-key source rows expected skips."""
+        mock_fetch_keys.return_value = []
+
+        result = compute_diff(
+            [{"id": 1, "score": 0.7}, {"id": 1, "score": 0.8}],
+            config,
+            SyncOptions(mode="upsert", match_policy="create_only"),
+            limit=20,
+        )
+
+        assert result.added == [{"id": 1, "score": 0.7}]
+        assert result.updated == []
+
+    @pytest.mark.parametrize("config", [_pg_config(), _mysql_config()])
     @pytest.mark.parametrize("policy", ["update_only", "create_only"])
     @patch("drt.engine.diff.fetch_rows_by_keys")
     def test_supported_match_policy_filters_rows_the_destination_skips(

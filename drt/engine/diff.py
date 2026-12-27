@@ -1073,10 +1073,12 @@ def compute_diff(
     writes_full_row = _writes_full_row(config, sync_options)
 
     kept_values = 0
-    # With fill_empty the writes are order-dependent when a key repeats in the source: the
-    # first row fills an empty column and the next row finds it taken. Track the destination
-    # as the writes would leave it so the diff (and the plan hashes) match the real run.
-    track_writes = sync_options.uses_fill_empty and not writes_full_row
+    # With fill_empty, or create_only, the writes are order-dependent when a key repeats in
+    # the source: the first row changes what the next row sees. Track the destination as the
+    # writes would leave it so the diff (and the plan hashes) match the real run.
+    track_writes = (
+        sync_options.uses_fill_empty or (applies_match_policy and match_policy == "create_only")
+    ) and not writes_full_row
     for record, key_columns in zip(records, source_key_columns):
         key = (
             _duckdb_key(record, key_columns, column_types)
