@@ -175,7 +175,7 @@ def test_safe_outcome_falls_back_when_exception_outcome_is_invalid() -> None:
     [
         ([{"rows_synced": 2}], 0, 0, False, (2, "success")),
         ([{"rows_synced": 2}], 1, 0, False, (2, "partial")),
-        ([{"status": "success"}], 1, 0, False, (0, "partial")),
+        ([{"status": "success", "rows_synced": 0}], 1, 0, False, (0, "failed")),
         ([{"rows_synced": 0}], 1, 0, False, (0, "failed")),
         ([{"rows_synced": 2}], 0, 0, True, (2, "interrupted")),
     ],

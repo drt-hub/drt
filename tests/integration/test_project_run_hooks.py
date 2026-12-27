@@ -14,7 +14,6 @@ from typer.testing import CliRunner
 
 from drt.cli.commands import run as run_commands
 from drt.cli.main import app
-from drt.engine.run_hooks import aggregate_run_hook_context
 
 runner = CliRunner()
 
@@ -169,21 +168,6 @@ def test_rejected_cursor_value_runs_no_project_hooks(
     assert result.exit_code == 1
     assert "only valid for incremental syncs" in result.output
     assert _events(tmp_path / "source.sqlite") == []
-
-
-@pytest.mark.parametrize(("failed", "skipped"), [(1, 0), (0, 1)])
-def test_run_status_is_failed_when_an_unsuccessful_invocation_delivered_no_rows(
-    failed: int, skipped: int
-) -> None:
-    """A sibling sync that succeeded with nothing to send does not make the run partial."""
-    results: list[dict[str, object]] = [
-        {"status": "success", "rows_synced": 0},
-        {"status": "failed", "rows_synced": 0},
-    ]
-
-    assert aggregate_run_hook_context(
-        results, failed=failed, skipped=skipped, interrupted=False
-    ) == (0, "failed")
 
 
 def test_partial_destination_failure_reaches_run_end_as_partial(
