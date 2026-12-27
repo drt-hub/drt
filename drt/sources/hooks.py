@@ -81,6 +81,7 @@ def execute_hook_statements(
     cancel: Callable[[Any], bool | None] | None = None,
     client_watchdog: bool = True,
     is_timeout: Callable[[BaseException], bool] | None = None,
+    is_unknown_timeout: Callable[[BaseException], bool] | None = None,
     map_error_code: Callable[[BaseException], str] | None = None,
 ) -> list[HookStatementOutcome]:
     """Run a phase on one fresh connection, with no retry.
@@ -90,6 +91,8 @@ def execute_hook_statements(
     ``cancel`` is required as the local escape hatch: without it, a blocked
     driver call cannot be interrupted by this function. Connectors with a
     server-side timeout may disable the watchdog and provide ``is_timeout``.
+    ``is_unknown_timeout`` identifies read/transport failures that prevent a
+    watchdog cancellation from proving that the statement was terminated.
     """
     phase = str(context["phase"])
     if statements and client_watchdog and cancel is None:
@@ -189,8 +192,8 @@ def execute_hook_statements(
                     and (
                         cancellation_unconfirmed.is_set()
                         or cancellation_failed.is_set()
-                        or is_timeout is not None
-                        and is_timeout(exc)
+                        or is_unknown_timeout is not None
+                        and is_unknown_timeout(exc)
                     )
                     else "timeout"
                     if timed_out.is_set() or (is_timeout is not None and is_timeout(exc))
@@ -272,6 +275,7 @@ def dbapi_hook_executor(
     autocommit: bool = False,
     client_watchdog: bool = True,
     is_timeout: Callable[[BaseException], bool] | None = None,
+    is_unknown_timeout: Callable[[BaseException], bool] | None = None,
     execute_statement: Callable[[Any, Any, HookExecutionStatement, str, float], None] | None = None,
     map_error_code: Callable[[BaseException], str] | None = None,
 ) -> list[HookStatementOutcome]:
@@ -349,5 +353,6 @@ def dbapi_hook_executor(
         else None,
         client_watchdog=client_watchdog,
         is_timeout=is_timeout,
+        is_unknown_timeout=is_unknown_timeout,
         map_error_code=map_error_code,
     )

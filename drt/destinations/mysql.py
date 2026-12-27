@@ -75,7 +75,12 @@ def _is_mysql_statement_timeout(exc: BaseException) -> bool:
 
 def _is_mysql_hook_timeout(exc: BaseException) -> bool:
     """Recognize a server or client timeout from a hook connection."""
-    if _is_mysql_statement_timeout(exc) or isinstance(exc, (ConnectionError, TimeoutError)):
+    return _is_mysql_statement_timeout(exc) or _is_mysql_read_timeout(exc)
+
+
+def _is_mysql_read_timeout(exc: BaseException) -> bool:
+    """Recognize a read timeout or lost connection from a hook connection."""
+    if isinstance(exc, (ConnectionError, TimeoutError)):
         return True
     errno = getattr(exc, "errno", None)
     args: Any = getattr(exc, "args", ())
@@ -590,6 +595,7 @@ class MySQLDestination(BaseSqlDestination):
             validate_statement=validate_statement,
             cancel=cancel,
             is_timeout=_is_mysql_hook_timeout,
+            is_unknown_timeout=_is_mysql_read_timeout,
             map_error_code=_mysql_hook_error_code,
         )
 

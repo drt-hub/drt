@@ -178,6 +178,50 @@ def test_mysql_destination_hook_read_timeout_makes_post_kill_io_failure_unknown(
     assert primary.closed is True
 
 
+def test_mysql_destination_hook_query_interrupted_after_kill_stays_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    pymysql = pytest.importorskip("pymysql")
+    primary = _Connection(123)
+    killer = _Connection()
+    connections = iter([primary, killer])
+    destination = MySQLDestination()
+
+    class _InterruptedCursor(_Cursor):
+        def execute(self, statement: str, params: Any = None) -> None:
+            super().execute(statement, params)
+            if statement.startswith("UPDATE"):
+                raise pymysql.err.OperationalError(1317, "Query execution was interrupted")
+
+    primary.cursor_value = _InterruptedCursor()
+    monkeypatch.setattr(destination, "_connect", lambda _config, **_kwargs: next(connections))
+
+    class _ImmediateTimer:
+        def __init__(self, _seconds: float, callback: Any) -> None:
+            self.callback = callback
+
+        def start(self) -> None:
+            self.callback()
+
+        def cancel(self) -> None:
+            pass
+
+    monkeypatch.setattr("drt.sources.hooks.threading.Timer", _ImmediateTimer)
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        destination.execute_hook(
+            [HookExecutionStatement("UPDATE audit SET value = 1", 1.0)],
+            _config(),
+            {"phase": "post_load"},
+            None,
+        )
+
+    assert raised.value.outcome.status == "timeout"
+    assert raised.value.outcome.error_code == "hook_timed_out"
+    assert killer.cursor_value.calls[0] == ("KILL QUERY 123", None)
+    assert primary.rolled_back is True
+
+
 def test_mysql_destination_hook_fails_closed_when_kill_cannot_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
