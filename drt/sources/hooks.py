@@ -186,7 +186,12 @@ def execute_hook_statements(
                 status = (
                     "unknown"
                     if timed_out.is_set()
-                    and (cancellation_unconfirmed.is_set() or cancellation_failed.is_set())
+                    and (
+                        cancellation_unconfirmed.is_set()
+                        or cancellation_failed.is_set()
+                        or is_timeout is not None
+                        and is_timeout(exc)
+                    )
                     else "timeout"
                     if timed_out.is_set() or (is_timeout is not None and is_timeout(exc))
                     else "failed"

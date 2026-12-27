@@ -54,6 +54,7 @@ _SERVER_TIMEOUT_GRACE_SECONDS = 2.0
 _KILL_CONNECTION_TIMEOUT_SECONDS = 5.0
 _MYSQL_QUERY_INTERRUPTED = 1317
 _MYSQL_MAX_EXECUTION_TIME_EXCEEDED = 3024
+_MYSQL_CONNECTION_LOST = {2006, 2013, 2055}
 
 
 class _MySQLHookStatementNotAllowed(Exception):
@@ -70,6 +71,15 @@ def _is_mysql_statement_timeout(exc: BaseException) -> bool:
         _MYSQL_QUERY_INTERRUPTED,
         _MYSQL_MAX_EXECUTION_TIME_EXCEEDED,
     }
+
+
+def _is_mysql_hook_timeout(exc: BaseException) -> bool:
+    """Recognize a server or client timeout from a hook connection."""
+    if _is_mysql_statement_timeout(exc) or isinstance(exc, (ConnectionError, TimeoutError)):
+        return True
+    errno = getattr(exc, "errno", None)
+    args: Any = getattr(exc, "args", ())
+    return errno in _MYSQL_CONNECTION_LOST or bool(args) and args[0] in _MYSQL_CONNECTION_LOST
 
 
 def _mysql_hook_error_code(exc: BaseException) -> str:
@@ -510,6 +520,10 @@ class MySQLDestination(BaseSqlDestination):
         running.
         """
         assert isinstance(config, MySQLDestinationConfig)
+        hook_read_timeout = (
+            max((statement.timeout_seconds for statement in statements), default=0.0)
+            + _SERVER_TIMEOUT_GRACE_SECONDS
+        )
 
         def configure_timeout(_conn: Any, cur: Any, timeout: float) -> None:
             # Keep the native SELECT timeout behind the watchdog.  The grace
@@ -570,12 +584,12 @@ class MySQLDestination(BaseSqlDestination):
             statements,
             context,
             query_tags,
-            connect=lambda: self._connect(config),
+            connect=lambda: self._connect(config, read_timeout=hook_read_timeout),
             cursor=lambda conn: conn.cursor(),
             configure_timeout=configure_timeout,
             validate_statement=validate_statement,
             cancel=cancel,
-            is_timeout=_is_mysql_statement_timeout,
+            is_timeout=_is_mysql_hook_timeout,
             map_error_code=_mysql_hook_error_code,
         )
 
