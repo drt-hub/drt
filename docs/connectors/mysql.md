@@ -32,6 +32,26 @@ destination:
 | `ssl` | SslConfig \| null | null | SSL/TLS config |
 | `json_columns` | list[str] \| null | null | Columns containing JSON values (encoded as JSON strings via `_serializer`) |
 
+## `post_load` SQL hooks
+
+MySQL supports `sync.hooks.post_load` with the same one-statement transactional
+contract as PostgreSQL for DML and `SELECT`. MySQL's `max_execution_time` does
+not cover DML, so drt starts a watchdog and uses a second connection to issue
+`KILL QUERY` for the hook session at the configured deadline. The second
+connection has bounded network timeouts; if cancellation cannot be issued, drt
+closes the active connection and reports an unknown hook outcome: the statement
+may still be running. Check the database before replaying it.
+
+Rollback only applies to transactional tables, such as InnoDB tables. A failed
+hook can leave changes in a non-transactional table. drt does not inspect table
+engines for hooks; use transactional tables when rollback is required.
+
+DDL and transaction-control statements are rejected before execution. MySQL DDL
+may implicitly commit, which would violate the rollback contract. Use a stored
+routine only when its behavior is known to remain within the transactional
+contract; hook SQL is trusted operator code and should be idempotent because a
+completed hook can run again on retry or replay.
+
 ## Authentication
 
 **Option 1: Individual fields (recommended)**

@@ -310,7 +310,7 @@ sync:                       # optional: all fields have defaults
     window: 1d              # positive duration for timestamp cursors, positive int for numeric
     start: "2025-01-01T00:00:00Z" # required first-run lower bound
     end: "2025-04-01T00:00:00Z"   # optional fixed exclusive ceiling
-  hooks:                    # pre_extract/PostgreSQL post_load execute in drt run, opted-in MCP, and opted-in serve
+  hooks:                    # pre_extract/PostgreSQL/MySQL post_load execute in drt run, opted-in MCP, and opted-in serve
     pre_extract:            # source hook; ordered, non-empty object list
       - sql: "CALL refresh_stage('{{ sync_name }}', '{{ run_id }}')"
         timeout: 5m         # optional; default 5m, positive, maximum 1h
@@ -472,7 +472,11 @@ strict phase-aware rendering and is not affected by CLI/MCP invocation vars.
 the SQL source connectors listed in `docs/guides/sync-hooks.md`; dry-run, plan,
 exact replay, and backfill skip it. PostgreSQL `post_load` executes once after
 destination finalization and guards, before state promotion. MySQL `post_load`
-is rejected because MySQL has no server-side statement timeout for DML.
+uses a bounded second-session `KILL QUERY` watchdog for DML and rejects DDL and
+transaction-control statements because MySQL may implicitly commit them. If the
+kill cannot be issued, the hook outcome is unknown because the statement may
+still be running. Rollback applies only to transactional tables such as InnoDB;
+drt does not inspect table engines.
 `on_run_start` and `on_run_end` remain validated but unexecuted until later ADR
 0022 slices. `drt run` opts into hooks and realtime AI by design. MCP and
 `drt serve` use the same runner only when the server owner starts them with
