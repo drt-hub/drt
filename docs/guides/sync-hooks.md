@@ -7,7 +7,8 @@ destination, after destination finalizers and guards but before diff/state and
 watermark promotion. Both phases execute on the normal write path of `drt run`,
 or through MCP/`drt serve` when the server owner explicitly enables hooks;
 `drt run --dry-run` and server dry-runs record them as skipped and do not
-execute SQL.
+execute SQL. `drt run --limit` loads only part of the rows, so it records
+`post_load` as skipped too (`pre_extract` still runs).
 Statements run in order, do not retry internally, and use the configured
 per-statement timeout (default `5m`, maximum `1h`). A failure or timeout fails
 `pre_extract` before extraction and does not advance state or the watermark. A
