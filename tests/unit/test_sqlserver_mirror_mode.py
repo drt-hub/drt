@@ -2,16 +2,22 @@
 
 from __future__ import annotations
 
-from typing import Any
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
 
+from drt.config.credentials import BigQueryProfile
 from drt.config.models import SQLServerDestinationConfig, SyncConfig, SyncOptions
-from drt.config.sync_options import GuardsConfig
+from drt.config.profiles import ProfileConfigLike
+from drt.config.sync_options import GuardsConfig, MirrorConfig
+from drt.destinations.retry import DeliveryUnknownError
 from drt.destinations.sqlserver import SQLServerDestination
 from drt.engine.guards import GuardTripped
+from drt.engine.sync import run_sync
 
 
 def _config(**overrides: Any) -> SQLServerDestinationConfig:
@@ -47,6 +53,8 @@ class _FakeSqlServerCursor:
         self.rowcount = -1
 
     def execute(self, statement: str, params: tuple[Any, ...] | None = None) -> None:
+        if statement.startswith("/*") and "*/" in statement:
+            statement = statement.split("*/", 1)[1].lstrip()
         params = params or ()
         if statement.startswith("SELECT CASE WHEN COL_LENGTH"):
             self._fetchone = (1,)
@@ -77,6 +85,8 @@ class _FakeSqlServerCursor:
             self._fetchone = (len(self._connection.rows),)
             return
         if statement.startswith("DELETE target FROM [dbo].[scores]"):
+            if self._connection.fail_delete:
+                raise _FakeSqlServerError("delete failed")
             self._connection.rollback_rows = dict(self._connection.rows)
             source_keys = self._connection.stage or set()
             stale = set(self._connection.rows) - source_keys
@@ -85,6 +95,8 @@ class _FakeSqlServerCursor:
             self.rowcount = len(stale)
             return
         if statement.startswith("DROP TABLE IF EXISTS [dbo].[scores__drt_mirror_keys_"):
+            if self._connection.fail_drop:
+                raise _FakeSqlServerError("drop failed")
             self._connection.stage = None
             return
         raise AssertionError(f"fake driver received unexpected SQL: {statement}")
@@ -110,21 +122,34 @@ class _FakeSqlServerConnection:
         self.stage: set[int] | None = None
         self.rollback_rows: dict[int, tuple[int, str]] | None = None
         self.rollback_calls = 0
+        self.fail_delete = False
+        self.fail_drop = False
+        self.rollback_failures = 0
+        self.commit_failures = 0
+        self.close_failures = 0
 
     def cursor(self) -> _FakeSqlServerCursor:
         return _FakeSqlServerCursor(self)
 
     def commit(self) -> None:
+        if self.commit_failures:
+            self.commit_failures -= 1
+            raise _FakeSqlServerError("commit failed")
         self.rollback_rows = None
 
     def rollback(self) -> None:
         self.rollback_calls += 1
+        if self.rollback_failures:
+            self.rollback_failures -= 1
+            raise _FakeSqlServerError("rollback failed")
         if self.rollback_rows is not None:
             self.rows = self.rollback_rows
             self.rollback_rows = None
 
     def close(self) -> None:
-        pass
+        if self.close_failures:
+            self.close_failures -= 1
+            raise _FakeSqlServerError("close failed")
 
 
 class _FakeSqlServerDriver:
@@ -134,6 +159,43 @@ class _FakeSqlServerDriver:
     def connect(self, config: SQLServerDestinationConfig) -> _FakeSqlServerConnection:
         del config
         return self.connection
+
+
+class _FakeEngineSource:
+    def __init__(self, rows: list[dict[str, Any]], error_after_rows: bool = False) -> None:
+        self._rows = rows
+        self._error_after_rows = error_after_rows
+
+    def extract(
+        self,
+        query: str,
+        config: ProfileConfigLike,
+        *,
+        query_tags: dict[str, str] | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        del query, config, query_tags
+        yield from self._rows
+        if self._error_after_rows:
+            raise RuntimeError("source connection dropped")
+
+    def test_connection(self, config: ProfileConfigLike) -> bool:
+        del config
+        return True
+
+
+def _engine_profile() -> BigQueryProfile:
+    return BigQueryProfile(type="bigquery", project="p", dataset="d")
+
+
+def _engine_mirror_sync(
+    config: SQLServerDestinationConfig, *, on_error: Literal["skip", "fail"] = "fail"
+) -> SyncConfig:
+    return SyncConfig(
+        name="sqlserver_mirror_engine",
+        model="SELECT 1",
+        destination=config,
+        sync=SyncOptions(mode="mirror", batch_size=1, on_error=on_error),
+    )
 
 
 def test_mirror_stages_keys_in_parameter_bounded_chunks() -> None:
@@ -323,3 +385,168 @@ def test_abort_mirror_cleans_a_staged_table_with_the_fake_driver() -> None:
 
     assert destination._mirror_stage_table is None
     assert driver.connection.stage is None
+
+
+def test_reset_write_state_drops_a_staged_table_with_the_fake_driver() -> None:
+    destination = SQLServerDestination()
+    destination._mirror_stage_table = "dbo.scores__drt_mirror_keys_run"
+    driver = _FakeSqlServerDriver({1: (1, "one")})
+
+    with patch.object(destination, "_connect", side_effect=driver.connect):
+        destination.reset_write_state(_config(), SyncOptions(mode="mirror"))
+
+    assert destination._mirror_stage_table is None
+    assert driver.connection.stage is None
+
+
+def test_reset_write_state_does_not_raise_when_stage_cleanup_fails(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    destination = SQLServerDestination()
+    destination._mirror_stage_table = "dbo.scores__drt_mirror_keys_run"
+    driver = _FakeSqlServerDriver({1: (1, "one")})
+    driver.connection.fail_drop = True
+
+    with patch.object(destination, "_connect", side_effect=driver.connect):
+        destination.reset_write_state(_config(), SyncOptions(mode="mirror"))
+
+    assert destination._mirror_stage_table is None
+    assert any("mirror staging cleanup failed" in record.message for record in caplog.records)
+
+
+def test_mirror_load_validation_rejects_missing_key() -> None:
+    with pytest.raises(ValueError, match="requires destination.upsert_key"):
+        SQLServerDestination().load([], _config(upsert_key=None), SyncOptions(mode="mirror"))
+
+
+def test_mirror_load_validation_rejects_scope() -> None:
+    with pytest.raises(ValueError, match="does not support sync.mirror.scope"):
+        SQLServerDestination().load(
+            [], _config(), SyncOptions(mode="mirror", mirror=MirrorConfig(scope=["tenant_id"]))
+        )
+
+
+def test_mirror_load_validation_rejects_null_key() -> None:
+    with pytest.raises(ValueError, match="must be non-NULL"):
+        SQLServerDestination().load([{"id": None}], _config(), SyncOptions(mode="mirror"))
+
+
+def test_finalize_mirror_preserves_original_error_when_cleanup_also_fails() -> None:
+    destination = SQLServerDestination()
+    destination._mirror_stage_table = "dbo.scores__drt_mirror_keys_run"
+    driver = _FakeSqlServerDriver({1: (1, "one")})
+    driver.connection.fail_delete = True
+    driver.connection.fail_drop = True
+    driver.connection.rollback_failures = 2
+
+    with patch.object(destination, "_connect", side_effect=driver.connect):
+        with pytest.raises(_FakeSqlServerError, match="delete failed"):
+            destination.finalize_sync(_config(), SyncOptions(mode="mirror"))
+
+    assert driver.connection.rollback_calls == 2
+
+
+def test_finalize_mirror_does_not_mask_delete_error_when_close_fails() -> None:
+    destination = SQLServerDestination()
+    destination._mirror_stage_table = "dbo.scores__drt_mirror_keys_run"
+    driver = _FakeSqlServerDriver({1: (1, "one")})
+    driver.connection.fail_delete = True
+    driver.connection.close_failures = 1
+
+    with patch.object(destination, "_connect", side_effect=driver.connect):
+        with pytest.raises(_FakeSqlServerError, match="delete failed"):
+            destination.finalize_sync(_config(), SyncOptions(mode="mirror"))
+
+
+def test_finalize_mirror_surfaces_close_failure_after_success() -> None:
+    destination = SQLServerDestination()
+    destination._mirror_stage_table = "dbo.scores__drt_mirror_keys_run"
+    driver = _FakeSqlServerDriver({1: (1, "one")})
+    driver.connection.close_failures = 1
+
+    with patch.object(destination, "_connect", side_effect=driver.connect):
+        with pytest.raises(_FakeSqlServerError, match="close failed"):
+            destination.finalize_sync(_config(), SyncOptions(mode="mirror"))
+
+
+def test_build_staged_mirror_delete_requires_a_key() -> None:
+    with pytest.raises(ValueError, match="at least one source key"):
+        SQLServerDestination()._build_staged_mirror_delete("dbo.scores", "dbo.stage", [])
+
+
+def test_abort_mirror_without_stage_is_a_noop() -> None:
+    destination = SQLServerDestination()
+    with patch.object(destination, "_connect") as connect:
+        destination.abort_mirror(_config(), SyncOptions(mode="mirror"))
+    connect.assert_not_called()
+
+
+def test_abort_mirror_logs_and_preserves_state_on_cleanup_failure(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    destination = SQLServerDestination()
+    destination._mirror_stage_table = "dbo.scores__drt_mirror_keys_run"
+    driver = _FakeSqlServerDriver({1: (1, "one")})
+    driver.connection.fail_drop = True
+
+    with patch.object(destination, "_connect", side_effect=driver.connect):
+        destination.abort_mirror(_config(), SyncOptions(mode="mirror"))
+
+    assert any("mirror staging cleanup failed" in record.message for record in caplog.records)
+
+
+def test_engine_aborts_partial_mirror_and_cleans_stage_with_fake_driver(tmp_path: Path) -> None:
+    destination = SQLServerDestination()
+    driver = _FakeSqlServerDriver({99: (99, "old")})
+    sync = _engine_mirror_sync(_config(), on_error="skip")
+
+    with patch.object(destination, "_connect", side_effect=driver.connect):
+        result = run_sync(
+            sync,
+            _FakeEngineSource([{"id": 1, "name": "one"}, {"id": 2, "name": "too long"}]),
+            destination,
+            _engine_profile(),
+            tmp_path,
+        )
+
+    assert (result.success, result.failed) == (1, 1)
+    assert driver.connection.stage is None
+
+
+def test_engine_reset_cleans_stage_after_source_error(tmp_path: Path) -> None:
+    destination = SQLServerDestination()
+    driver = _FakeSqlServerDriver({99: (99, "old")})
+    sync = _engine_mirror_sync(_config())
+
+    with patch.object(destination, "_connect", side_effect=driver.connect):
+        with pytest.raises(RuntimeError, match="source connection dropped"):
+            run_sync(
+                sync,
+                _FakeEngineSource([{"id": 1, "name": "one"}], error_after_rows=True),
+                destination,
+                _engine_profile(),
+                tmp_path,
+            )
+
+    assert driver.connection.stage is None
+    assert destination._mirror_stage_table is None
+
+
+def test_engine_reset_cleans_stage_after_delivery_unknown(tmp_path: Path) -> None:
+    destination = SQLServerDestination()
+    driver = _FakeSqlServerDriver({99: (99, "old")})
+    driver.connection.commit_failures = 1
+    sync = _engine_mirror_sync(_config())
+
+    with patch.object(destination, "_connect", side_effect=driver.connect):
+        with pytest.raises(DeliveryUnknownError):
+            run_sync(
+                sync,
+                _FakeEngineSource([{"id": 1, "name": "one"}]),
+                destination,
+                _engine_profile(),
+                tmp_path,
+            )
+
+    assert driver.connection.stage is None
+    assert destination._mirror_stage_table is None

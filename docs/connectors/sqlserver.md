@@ -136,6 +136,24 @@ destination rows untouched. `sync.guards.max_deletes` and
 `sync.guards.max_delete_pct` are checked in the same transaction as the
 delete, like the PostgreSQL and MySQL mirror implementations.
 
+Do not run two mirror syncs of the same table at once. SQL Server does not take
+a per-table mirror lock: two runs can each finish their upserts and then delete
+rows observed by the other run. PostgreSQL and MySQL have the same limitation;
+the per-run staging table only prevents staging-table name collisions.
+
+If the process is killed, loses power, or otherwise cannot run its cleanup hook,
+one staging table can remain. Find orphaned SQL Server mirror tables by name
+(after stopping mirror runs for the database):
+
+```sql
+SELECT SCHEMA_NAME(schema_id) AS schema_name, name
+FROM sys.tables
+WHERE CHARINDEX('__drt_mirror_keys_', name) > 0;
+```
+
+The tables are named like `<target>__drt_mirror_keys_<uuid>`. Inspect an orphan
+before dropping it with `DROP TABLE [schema].[name]`.
+
 The connector reserves a conservative 2,000 bound-value budget. Complex Python
 dict/list values are encoded as canonical JSON text; SQL Server has no native
 JSON type claim here.

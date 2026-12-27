@@ -2026,10 +2026,13 @@ def test_reset_write_state_clears_generated_columns_and_mirror_state() -> None:
     destination._managed_generated_columns = {"stamp"}
     destination._mirror_stage_table = "dbo.old_stage"
     destination._mirror_aborted = True
-    destination.reset_write_state(_config(), SyncOptions())
+    conn, cur = _connection()
+    with patch.object(SQLServerDestination, "_connect", return_value=conn):
+        destination.reset_write_state(_config(), SyncOptions())
     assert destination._managed_generated_columns == set()
     assert destination._mirror_stage_table is None
     assert destination._mirror_aborted is False
+    assert cur.execute.call_args.args[0] == "DROP TABLE IF EXISTS [dbo].[old_stage]"
 
 
 def test_mirror_destination_finalize_uses_delete_sql_and_commits() -> None:

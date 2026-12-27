@@ -102,6 +102,23 @@ class SQLServerDestination(BaseSqlDestination):
         config: DestinationConfig,
         sync_options: SyncOptions,
     ) -> None:
+        # The engine calls this duck-typed hook from its outer finally block,
+        # including when source extraction or a delivery-unknown write skips
+        # the normal mirror abort/finalize path. Drop the physical staging
+        # table before clearing the name. Cleanup is deliberately best effort:
+        # a failed cleanup must never replace the exception that caused the
+        # sync to exit, and the next run must not reuse this run's state.
+        assert isinstance(config, SQLServerDestinationConfig)
+        stage = self._mirror_stage_table
+        if stage is not None:
+            try:
+                self._cleanup_mirror_stage(config)
+            except Exception as exc:  # noqa: BLE001 — never mask the sync outcome
+                logging.getLogger(__name__).warning(
+                    "SQL Server mirror staging cleanup failed for %s: %s", stage, exc
+                )
+                self._mirror_stage_table = None
+                self._mirror_aborted = False
         super().reset_write_state(config, sync_options)
         self._managed_generated_columns.clear()
         self._managed_generated_column_reasons.clear()
