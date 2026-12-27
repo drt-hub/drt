@@ -136,6 +136,12 @@ destination rows untouched. `sync.guards.max_deletes` and
 `sync.guards.max_delete_pct` are checked in the same transaction as the
 delete, like the PostgreSQL and MySQL mirror implementations.
 
+The mirror `DELETE` is an ordinary SQL Server `DELETE`: foreign keys with
+`ON DELETE CASCADE` / `SET NULL` and DELETE triggers on the target still apply,
+so it can change other tables. The delete guards count only rows deleted from
+the target itself. Check the target's foreign keys and triggers before you
+enable mirror.
+
 Do not run two mirror syncs of the same table at once. SQL Server does not take
 a per-table mirror lock: two runs can each finish their upserts and then delete
 rows observed by the other run. PostgreSQL and MySQL have the same limitation;
