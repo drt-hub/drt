@@ -115,6 +115,7 @@ class _FakeHookClient:
         self.query_calls: list[tuple[str, dict[str, Any]]] = []
         self.submitted_job_ids: list[str] = []
         self.get_job_calls: list[str] = []
+        self.get_job_call_kwargs: list[dict[str, Any]] = []
         self.closed = False
 
     def query(self, sql: str, **kwargs: Any) -> _FakeHookJob:
@@ -126,8 +127,9 @@ class _FakeHookClient:
             raise self.query_error
         return self.job
 
-    def get_job(self, job_id: str) -> _FakeHookJob:
+    def get_job(self, job_id: str, **kwargs: Any) -> _FakeHookJob:
         self.get_job_calls.append(job_id)
+        self.get_job_call_kwargs.append(kwargs)
         if self.get_job_error is not None:
             raise self.get_job_error
         return self.job
@@ -183,7 +185,7 @@ def _fake_client(rows: list[dict[str, Any]]) -> MagicMock:
 
 
 @pytest.fixture
-def mocked_bigquery(monkeypatch: pytest.MonkeyPatch):
+def mocked_bigquery(monkeypatch: pytest.MonkeyPatch) -> Any:
     def _install(rows: list[dict[str, Any]]) -> MagicMock:
         client = _fake_client(rows)
         for name, mod in _mocked_bq_modules(client).items():
@@ -292,8 +294,8 @@ class TestSourceHooks:
         assert len(job.cancel_calls) == 1
         assert job.cancel_calls[0]["timeout"] == 10.0
         assert job.done_calls == [
-            {"reload": True, "timeout": 10.0},
-            {"reload": True, "timeout": 10.0},
+            {"reload": True, "timeout": 10.0, "retry": None},
+            {"reload": True, "timeout": 10.0, "retry": None},
         ]
 
     def test_client_timeout_that_races_with_success_is_not_retried(
@@ -325,10 +327,10 @@ class TestSourceHooks:
         assert outcomes[0].error_code is None
         assert "hook_timed_out" not in str(outcomes[0])
         assert len(client.query_calls) == 1
-        assert job.cancel_calls == [{"timeout": 10.0}]
+        assert job.cancel_calls == [{"timeout": 10.0, "retry": None}]
         assert job.done_calls == [
-            {"reload": True, "timeout": 10.0},
-            {"reload": True, "timeout": 10.0},
+            {"reload": True, "timeout": 10.0, "retry": None},
+            {"reload": True, "timeout": 10.0, "retry": None},
         ]
 
     def test_unknown_job_outcome_is_failed_and_not_retried(
@@ -372,8 +374,8 @@ class TestSourceHooks:
         assert raised.value.outcome.status == "failed"
         assert raised.value.outcome.error_code == "hook_job_outcome_unknown"
         assert len(client.query_calls) == 1
-        assert job.cancel_calls == [{"timeout": 10.0}]
-        assert job.done_calls == [{"reload": True, "timeout": 10.0}]
+        assert job.cancel_calls == [{"timeout": 10.0, "retry": None}]
+        assert job.done_calls == [{"reload": True, "timeout": 10.0, "retry": None}]
 
     def test_terminal_state_probe_failure_is_unknown_and_not_retried(
         self, monkeypatch: pytest.MonkeyPatch
@@ -394,7 +396,7 @@ class TestSourceHooks:
         assert raised.value.outcome.status == "failed"
         assert raised.value.outcome.error_code == "hook_job_outcome_unknown"
         assert len(client.query_calls) == 1
-        assert job.done_calls == [{"reload": True, "timeout": 10.0}]
+        assert job.done_calls == [{"reload": True, "timeout": 10.0, "retry": None}]
 
     def test_hook_job_failure_is_failed_and_not_retried(
         self, monkeypatch: pytest.MonkeyPatch
@@ -459,6 +461,15 @@ class TestSourceHooks:
         assert client.get_job_calls == [kwargs["job_id"]]
         assert job.cancel_calls == []
         assert len(job.done_calls) == 1
+
+    def test_recovery_without_job_bounds_get_job_rpc(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        job = _FakeHookJob()
+        client = _FakeHookClient(job)
+        _install_client(monkeypatch, client)
+
+        assert BigQuerySource._reconcile_hook_job(client, None, "job-id") == "success"
+        assert client.get_job_call_kwargs == [{"timeout": 10.0, "retry": None}]
+        assert job.done_calls == [{"reload": True, "timeout": 10.0, "retry": None}]
 
     def test_query_failure_with_unavailable_job_is_unknown(
         self, monkeypatch: pytest.MonkeyPatch
@@ -632,7 +643,7 @@ class TestConnection:
         assert BigQuerySource().test_connection(_config()) is False
 
 
-def _install_client(monkeypatch: pytest.MonkeyPatch, client: MagicMock) -> None:
+def _install_client(monkeypatch: pytest.MonkeyPatch, client: Any) -> None:
     import sys
 
     for name, mod in _mocked_bq_modules(client).items():

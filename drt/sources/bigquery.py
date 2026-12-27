@@ -194,7 +194,7 @@ class BigQuerySource:
         surfaced as a failure rather than retried or reported successful.
         """
         try:
-            job.cancel(timeout=cls._HOOK_CANCEL_RPC_TIMEOUT_SECONDS)
+            job.cancel(timeout=cls._HOOK_CANCEL_RPC_TIMEOUT_SECONDS, retry=None)
         except Exception:
             return "unknown"
         try:
@@ -202,6 +202,7 @@ class BigQuerySource:
                 job.done(
                     reload=True,
                     timeout=cls._HOOK_CANCEL_CONFIRM_TIMEOUT_SECONDS,
+                    retry=None,
                 )
             ):
                 return "unknown"
@@ -218,7 +219,11 @@ class BigQuerySource:
             from google.api_core.exceptions import NotFound
 
             try:
-                job = client.get_job(job_id)
+                job = client.get_job(
+                    job_id,
+                    timeout=cls._HOOK_CANCEL_CONFIRM_TIMEOUT_SECONDS,
+                    retry=None,
+                )
             except NotFound:
                 # An interrupt can arrive before BigQuery accepts the request.
                 # A missing explicit job ID then proves nothing was submitted.
@@ -232,6 +237,7 @@ class BigQuerySource:
                 job.done(
                     reload=True,
                     timeout=cls._HOOK_CANCEL_CONFIRM_TIMEOUT_SECONDS,
+                    retry=None,
                 )
             ):
                 return "success" if job.error_result is None else "failed"
