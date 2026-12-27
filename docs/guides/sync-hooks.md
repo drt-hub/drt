@@ -41,6 +41,8 @@ Hooks are at-least-once. If a `post_load` hook completes and a later step in
 the sync fails, the result carries a warning that retry or replay may execute
 the hook's committed side effects again, and the observer surfaces the same
 warning. Make hook SQL idempotent when a retry could repeat its side effects.
+If the connection drops during `COMMIT`, drt reports the hook as failed although
+the database may already have committed it.
 Source hook capability is available for Databricks, DuckDB, MySQL, PostgreSQL,
 Redshift, SQLite, and SQL Server.
 Registered plugin source types may opt in by implementing the optional
