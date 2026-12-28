@@ -73,6 +73,15 @@ def _offers_profile_mode(destination_type: str) -> bool:
 def _derived_group(destination_type: str) -> str:
     if _reads_target(destination_type):
         destination = registry.get_destination(_config(destination_type))
+        # SQL Server's mirror finalizer is intentionally runtime-only: plan
+        # read-back does not yet model its staged anti-join.
+        if destination_type == "sqlserver":
+            return "partial"
+        # DuckDB's staged replacement is intentionally represented as partial:
+        # its destructive delete set is planned, but the replacement write is
+        # finalized only after the source snapshot has completed.
+        if destination_type == "duckdb":
+            return "partial"
         if isinstance(destination, ModeCapable) and "mirror" not in destination.supported_modes():
             return "partial"
         return "available"
@@ -125,17 +134,16 @@ def test_sqlserver_plan_coverage_documents_exact_string_key_diff() -> None:
     assert "collation-equivalent keys" in coverage.reason
 
 
-def test_duckdb_coverage_includes_staged_replace() -> None:
+def test_duckdb_coverage_includes_staged_replace_and_mirror() -> None:
     coverage = PLAN_COVERAGE["duckdb"]
     assert coverage.status == "partial"
     assert "`insert` and `merge`" in coverage.reason
     assert "`full`, `incremental`, `upsert`" in coverage.reason
     assert "`replace`" in coverage.reason
-    assert "Mirror remains unsupported" in coverage.reason
+    assert "mirror" in coverage.reason
 
     _check_mode_supported("replace", DuckDBDestination())
-    with pytest.raises(ValueError, match=r"sync\.mode: mirror is not supported"):
-        _check_mode_supported("mirror", DuckDBDestination())
+    _check_mode_supported("mirror", DuckDBDestination())
 
 
 def test_the_generated_coverage_page_is_current() -> None:

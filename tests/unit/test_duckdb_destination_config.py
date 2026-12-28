@@ -17,6 +17,63 @@ def test_merge_requires_a_key() -> None:
         )
 
 
+def test_mirror_requires_a_key_at_sync_config_validation() -> None:
+    with pytest.raises(ValueError, match="mirror requires destination.upsert_key"):
+        SyncConfig.model_validate(
+            {
+                "name": "mirror_users",
+                "model": "SELECT 1 AS id",
+                "destination": {
+                    "type": "duckdb",
+                    "database": "warehouse.duckdb",
+                    "table": "users",
+                },
+                "sync": {"mode": "mirror"},
+            }
+        )
+
+
+def test_mirror_rejects_unsupported_strategies_and_scope() -> None:
+    base = {
+        "name": "mirror_users",
+        "model": "SELECT 1 AS id",
+        "destination": {
+            "type": "duckdb",
+            "database": "warehouse.duckdb",
+            "table": "users",
+            "upsert_key": ["id"],
+        },
+        "sync": {"mode": "mirror"},
+    }
+    with pytest.raises(ValueError, match="tracked.*diff strategies are not supported"):
+        SyncConfig.model_validate(
+            {**base, "sync": {"mode": "mirror", "mirror": {"strategy": "tracked"}}}
+        )
+    with pytest.raises(ValueError, match=r"mirror\.scope"):
+        SyncConfig.model_validate(
+            {
+                **base,
+                "sync": {"mode": "mirror", "mirror": {"scope": ["account_id"]}},
+            }
+        )
+
+
+def test_duckdb_replace_is_accepted_at_sync_config_validation() -> None:
+    config = SyncConfig.model_validate(
+        {
+            "name": "replace_users",
+            "model": "SELECT 1 AS id",
+            "destination": {
+                "type": "duckdb",
+                "database": "warehouse.duckdb",
+                "table": "users",
+            },
+            "sync": {"mode": "replace"},
+        }
+    )
+    assert config.sync.mode == "replace"
+
+
 def test_three_part_table_names_are_rejected() -> None:
     with pytest.raises(ValueError, match=r"table or schema\.table.*catalog\.schema\.table"):
         DuckDBDestinationConfig(

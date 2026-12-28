@@ -33,9 +33,9 @@ def test_audit_asymmetries_are_reflected_in_runtime_matrix() -> None:
     rows = {row.name: row for row in module.build_capabilities()}
 
     assert rows["duckdb"].replace == "truncate (staged)"
-    assert rows["duckdb"].mirror == "—"
+    assert rows["duckdb"].mirror == "destination; no scope"
     assert rows["sqlserver"].replace == "truncate"
-    assert rows["sqlserver"].mirror == "—"
+    assert rows["sqlserver"].mirror == "destination; no scope"
     for name in ("snowflake", "databricks", "bigquery"):
         assert rows[name].managed_tables == "no"
     assert rows["postgres"].hooks == "pre_extract + post_load"

@@ -140,9 +140,10 @@ def _mirror_capabilities(implementation: type[Any], modes: set[str]) -> str:
         return "—"
     source = _source_text(implementation)
     strategies = ["destination"]
-    tracked_rejected = "unsupported_tracked_scope_msg" in source and (
-        'strategy == "tracked"' in source or "strategy == 'tracked'" in source
-    )
+    tracked_rejected = (
+        "unsupported_tracked_scope_msg" in source
+        and ('strategy == "tracked"' in source or "strategy == 'tracked'" in source)
+    ) or "_MIRROR_UNSUPPORTED_STRATEGIES" in source
     if not tracked_rejected:
         strategies.append("tracked")
     if "supports_diff_strategy=True" in source or "_finalize_mirror_diff" in source:
@@ -265,7 +266,9 @@ def build_capabilities(evidence: Mapping[str, Evidence] | None = None) -> tuple[
                 replace=evidence[name].cells.get(
                     "replace", _replace_strategies(implementation_class, modes)
                 ),
-                mirror=_mirror_capabilities(implementation_class, modes),
+                mirror=evidence[name].cells.get(
+                    "mirror", _mirror_capabilities(implementation_class, modes)
+                ),
                 managed_tables=_managed_tables(config_class, implementation),
                 plan_readback=_plan_readback(
                     name, implementation, config_class.model_construct(type=name)
