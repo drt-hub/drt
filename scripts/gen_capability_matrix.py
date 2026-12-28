@@ -23,6 +23,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import drt.connectors  # noqa: F401 — registers the built-in destinations
+from drt.config.hooks import source_hook_type_supported
 from drt.connectors import registry
 from drt.destinations.base import (
     ManagedDestinationTableCapable,
@@ -138,9 +139,10 @@ def _mirror_capabilities(implementation: type[Any], modes: set[str]) -> str:
         return "—"
     source = _source_text(implementation)
     strategies = ["destination"]
-    tracked_rejected = "unsupported_tracked_scope_msg" in source and (
-        'strategy == "tracked"' in source or "strategy == 'tracked'" in source
-    )
+    tracked_rejected = (
+        "unsupported_tracked_scope_msg" in source
+        and ('strategy == "tracked"' in source or "strategy == 'tracked'" in source)
+    ) or "_MIRROR_UNSUPPORTED_STRATEGIES" in source
     if not tracked_rejected:
         strategies.append("tracked")
     if "supports_diff_strategy=True" in source or "_finalize_mirror_diff" in source:
@@ -248,9 +250,14 @@ def build_capabilities(evidence: Mapping[str, Evidence] | None = None) -> tuple[
         source_diff = isinstance(source, ManagedTableCapable) and isinstance(
             source, SnapshotDiffSource
         )
-        if isinstance(source, SqlHookSource) and isinstance(implementation, SqlHookDestination):
+        source_hooks_supported = source_hook_type_supported(name)
+        if (
+            source_hooks_supported
+            and isinstance(source, SqlHookSource)
+            and isinstance(implementation, SqlHookDestination)
+        ):
             hooks = "pre_extract + post_load"
-        elif isinstance(source, SqlHookSource):
+        elif source_hooks_supported and isinstance(source, SqlHookSource):
             hooks = "pre_extract"
         elif isinstance(implementation, SqlHookDestination):
             hooks = "post_load"
@@ -263,7 +270,9 @@ def build_capabilities(evidence: Mapping[str, Evidence] | None = None) -> tuple[
                 replace=evidence[name].cells.get(
                     "replace", _replace_strategies(implementation_class, modes)
                 ),
-                mirror=_mirror_capabilities(implementation_class, modes),
+                mirror=evidence[name].cells.get(
+                    "mirror", _mirror_capabilities(implementation_class, modes)
+                ),
                 managed_tables=_managed_tables(config_class, implementation),
                 plan_readback=_plan_readback(
                     name, implementation, config_class.model_construct(type=name)

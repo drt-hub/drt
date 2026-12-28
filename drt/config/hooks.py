@@ -52,9 +52,15 @@ SOURCE_HOOK_TYPES = frozenset(
         "sqlserver",
     }
 )
-DESTINATION_HOOK_TYPES = frozenset({"postgres", "snowflake"})
-MYSQL_DESTINATION_HOOKS_UNSUPPORTED = (
-    "post_load is not supported for mysql yet; MySQL has no server-side statement timeout for DML"
+DESTINATION_HOOK_TYPES = frozenset({"postgres", "mysql", "snowflake"})
+MYSQL_HOOK_DDL_UNSUPPORTED = (
+    "MySQL post_load hooks allow one transactional DML or SELECT statement; "
+    "DDL and transaction-control statements are not supported because MySQL may "
+    "implicitly commit them."
+)
+MYSQL_HOOK_SELECT_INTO_UNSUPPORTED = (
+    "MySQL SELECT ... INTO hooks are not supported because they can write outside "
+    "the hook transaction."
 )
 BIGQUERY_SOURCE_HOOKS_UNSUPPORTED = "BigQuery source hooks are not supported yet"
 
@@ -197,6 +203,108 @@ def validate_snowflake_hook_sql_shape(sql: str) -> None:
     if snowflake_hook_statement_type(sql) not in _SNOWFLAKE_DML_TYPES:
         raise HookSqlValidationError(
             "Snowflake hooks support only INSERT, UPDATE, DELETE, or MERGE statements."
+        )
+
+
+_MYSQL_HOOK_WORD = re.compile(r"[A-Za-z_][A-Za-z0-9_$]*")
+_MYSQL_TRANSACTIONAL_HOOK_WORDS = frozenset(
+    {"SELECT", "INSERT", "UPDATE", "DELETE", "REPLACE", "VALUES", "WITH"}
+)
+
+
+def _mysql_hook_words(sql: str) -> list[tuple[str, int]]:
+    """Return SQL words outside comments and quoted values/identifiers."""
+    words: list[tuple[str, int]] = []
+    index = 0
+    depth = 0
+    while index < len(sql):
+        char = sql[index]
+        if char.isspace():
+            index += 1
+            continue
+        if sql.startswith("--", index) and (index + 2 == len(sql) or sql[index + 2].isspace()):
+            newline = sql.find("\n", index + 2)
+            index = len(sql) if newline < 0 else newline + 1
+            continue
+        if char == "#":
+            newline = sql.find("\n", index + 1)
+            index = len(sql) if newline < 0 else newline + 1
+            continue
+        if sql.startswith("/*", index):
+            end = sql.find("*/", index + 2)
+            index = len(sql) if end < 0 else end + 2
+            continue
+        if char in {"'", '"', "`"}:
+            quote = char
+            index += 1
+            while index < len(sql):
+                if sql[index] == "\\" and quote != "`":
+                    index += 2
+                elif sql[index] == quote:
+                    if index + 1 < len(sql) and sql[index + 1] == quote:
+                        index += 2
+                    else:
+                        index += 1
+                        break
+                else:
+                    index += 1
+            continue
+        if char == "(":
+            depth += 1
+            index += 1
+            continue
+        if char == ")":
+            depth = max(0, depth - 1)
+            index += 1
+            continue
+        match = _MYSQL_HOOK_WORD.match(sql, index)
+        if match is not None:
+            words.append((match.group(0).upper(), depth))
+            index = match.end()
+            continue
+        index += 1
+    return words
+
+
+def validate_mysql_hook_sql_shape(sql: str) -> None:
+    """Validate the MySQL subset that preserves the PostgreSQL hook contract.
+
+    MySQL DDL implicitly commits in common configurations, so accepting it in
+    a hook would make rollback and replay semantics differ silently from
+    PostgreSQL.  This is a deliberately small lexical guard, not a SQL parser;
+    the server remains responsible for validating the statement itself.
+    """
+    validate_hook_sql_shape(sql)
+    stripped = sql.lstrip()
+    if stripped.startswith(("--", "/*")):
+        raise HookSqlValidationError(
+            "MySQL hook statements must not start with a SQL comment; put the "
+            "statement keyword first."
+        )
+    words = _mysql_hook_words(stripped)
+    if not words or words[0][0] not in _MYSQL_TRANSACTIONAL_HOOK_WORDS:
+        raise HookSqlValidationError(MYSQL_HOOK_DDL_UNSUPPORTED)
+
+    main_statement = words[0][0]
+    if main_statement == "WITH":
+        for word, depth in words[1:]:
+            if depth == 0 and word in _MYSQL_TRANSACTIONAL_HOOK_WORDS - {"WITH"}:
+                main_statement = word
+                break
+    if main_statement == "SELECT" and any(word == "INTO" for word, _ in words):
+        raise HookSqlValidationError(MYSQL_HOOK_SELECT_INTO_UNSUPPORTED)
+
+    # Match PostgreSQL's single-statement contract.  This intentionally errs
+    # on the side of rejecting semicolons inside literals/comments rather than
+    # attempting to tokenize arbitrary trusted SQL here.
+    stripped_end = sql.rstrip()
+    semicolon = stripped_end.find(";")
+    if semicolon >= 0 and (
+        not stripped_end[:semicolon].strip() or semicolon != len(stripped_end) - 1
+    ):
+        raise HookSqlValidationError(
+            "MySQL hook statements must contain at most one statement terminator; "
+            "put SQL that needs semicolons in a stored routine called by the hook."
         )
 
 
@@ -609,6 +717,8 @@ def hook_validation_errors(
                             validate_postgres_hook_sql_shape(rendered_sql)
                         elif sync.destination.type == "snowflake":
                             validate_snowflake_hook_sql_shape(rendered_sql)
+                        elif sync.destination.type == "mysql":
+                            validate_mysql_hook_sql_shape(rendered_sql)
                 except ValueError as exc:
                     sync_errors.append(f"sync.hooks.{phase}[{index}]: {exc}")
         if sync_errors:
@@ -657,11 +767,7 @@ def sync_hook_capability_errors(
     if hooks.post_load:
         actual_destination_type = destination_type or sync.destination.type
         if not destination_hook_type_supported(actual_destination_type):
-            errors.append(
-                MYSQL_DESTINATION_HOOKS_UNSUPPORTED
-                if actual_destination_type == "mysql"
-                else f"post_load is not supported for {actual_destination_type} yet."
-            )
+            errors.append(f"post_load is not supported for {actual_destination_type} yet.")
     if (
         hooks.pre_extract
         and source_type is not None
