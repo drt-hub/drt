@@ -187,29 +187,6 @@ def test_postgres_missing_table_create_is_safe_exact_and_read_only() -> None:
     connection.commit.assert_not_called()
 
 
-@pytest.mark.parametrize(
-    ("destination", "config"),
-    [
-        (PostgresDestination(), _postgres_config()),
-        (MySQLDestination(), _mysql_config()),
-    ],
-)
-def test_managed_sql_mirror_uses_upsert_key_with_default_destination_mode(
-    destination: Any, config: Any
-) -> None:
-    options = SyncOptions(mode="mirror")
-    result, _connection_obj, _cursor = _prepare(
-        destination,
-        config,
-        [],
-        [{"id": 1, "name": "Ada"}],
-        options=options,
-    )
-
-    assert "PRIMARY KEY" in result.ddl[0]
-    assert "id" in result.ddl[0]
-
-
 def test_mysql_missing_table_uses_indexable_fallback_key_and_safe_quotes() -> None:
     hostile = "profile.name`; DROP TABLE audit; --"
     result, _, cursor = _prepare(

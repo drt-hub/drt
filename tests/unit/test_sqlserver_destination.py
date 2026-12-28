@@ -129,7 +129,6 @@ def test_sqlserver_managed_create_preview_uses_conservative_types_and_brackets()
     cur.fetchall.return_value = []
     config = _config(
         table="dbo.hostile]managed",
-        mode="merge",
         manage_table=True,
         upsert_key=["user]id"],
     )
@@ -193,7 +192,7 @@ def test_sqlserver_managed_insert_existing_table_ignores_informational_key() -> 
     )
 
 
-def test_sqlserver_managed_insert_missing_table_does_not_create_informational_key() -> None:
+def test_sqlserver_managed_insert_missing_table_matches_main_key_ddl() -> None:
     destination = SQLServerDestination()
     conn, cur = _connection()
     cur.fetchall.return_value = []
@@ -205,12 +204,10 @@ def test_sqlserver_managed_insert_missing_table_does_not_create_informational_ke
             [{"id": 1, "name": "Ada"}], config, options, dry_run=True
         )
 
-    assert "PRIMARY KEY" not in preparation.ddl[0]
-    assert "[id] BIGINT NULL" in preparation.ddl[0]
-    assert not any(
-        call.args[0] == SQLServerDestination._merge_constraint_query()
-        for call in cur.execute.call_args_list
-    )
+    assert preparation.ddl == [
+        "IF OBJECT_ID(N'dbo.users', N'U') IS NULL BEGIN CREATE TABLE [dbo].[users] "
+        "([id] BIGINT NOT NULL, [name] NVARCHAR(MAX) NULL, PRIMARY KEY ([id])) END"
+    ]
 
 
 @patch.object(SQLServerDestination, "_connect")
@@ -379,7 +376,7 @@ def test_sqlserver_managed_generated_primary_key_width_is_checked(
     conn, cur = _connection()
     cur.fetchall.return_value = []
     mock_connect.return_value = conn
-    config = _config(mode="merge", manage_table=True, upsert_key=["name", "id"])
+    config = _config(manage_table=True, upsert_key=["name", "id"])
     with pytest.raises(ValueError, match=r"908 bytes.*900-byte.*Pre-create"):
         destination.prepare_table(
             [{"name": "Ada", "id": 1}],

@@ -31,7 +31,6 @@ from drt._redaction import redact_error_text
 from drt.config.models import DestinationConfig, SyncOptions
 from drt.destinations.base import SyncResult, TablePreparation
 from drt.destinations.row_errors import RowError
-from drt.destinations.sql_utils import effective_write_mode
 from drt.destinations.sql_utils import tagged_cursor as _tagged_cursor
 from drt.engine.guards import GuardTripped
 
@@ -221,18 +220,8 @@ class BaseSqlDestination:
         source_by_name = dict(self._managed_known_columns)
         source_by_name.update(normalized_batch)
         source_columns = list(source_by_name.values())
-        configured_mode = getattr(cfg, "mode", None)
-        effective_mode = (
-            effective_write_mode(cfg, sync_options) if configured_mode is not None else None
-        )
-        if sync_options.mode == "replace":
-            active_upsert_keys: list[str] = []
-        elif configured_mode is None:
-            # Postgres and MySQL have no destination-level insert/merge toggle:
-            # their non-replace path has always used upsert_key.
-            active_upsert_keys = list(cfg.upsert_key or [])
-        else:
-            active_upsert_keys = list(cfg.upsert_key or []) if effective_mode == "merge" else []
+        active_upsert_keys = list(cfg.upsert_key or []) if sync_options.mode != "replace" else []
+        effective_mode = "merge" if sync_options.mode == "mirror" else getattr(cfg, "mode", None)
         missing_keys = [
             column
             for column in active_upsert_keys

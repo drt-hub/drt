@@ -30,7 +30,6 @@ from drt.destinations.sql_utils import (
     MIRROR_UPSERT_KEY_MSG,
     double_quote_ident,
     double_quote_ident_part,
-    effective_write_mode,
     tag_query,
 )
 from drt.engine.guards import delete_guards_enabled, judge_delete_guards
@@ -620,7 +619,7 @@ class DuckDBDestination:
         run is failed and cannot be reported as a successful delivery.
         """
         assert isinstance(config, DuckDBDestinationConfig)
-        effective_mode = effective_write_mode(config, sync_options)
+        effective_mode = "merge" if sync_options.mode == "mirror" else config.mode
         configured = set(getattr(config, "model_fields_set", set()))
         if not records or not ("manage_table" in configured or "on_schema_change" in configured):
             return TablePreparation(records)

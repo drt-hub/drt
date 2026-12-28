@@ -80,7 +80,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Destinations
 
-- **Managed mirror tables use the effective merge mode**: DuckDB and SQL Server now create and validate the configured `upsert_key` when `sync.mode: mirror` overrides the destination's default `mode: insert`; runtime, `drt plan`, and `drt apply` now agree on the generated key constraint. Postgres and MySQL are covered by the same regression checks, while ClickHouse continues to reject managed mirror mode explicitly.
+- **Managed mirror tables use the effective merge mode**: DuckDB and SQL Server now create and validate the configured `upsert_key` when `sync.mode: mirror` overrides the destination's default `mode: insert`; runtime, `drt plan`, and `drt apply` now agree on the generated key constraint, while ClickHouse continues to reject managed mirror mode explicitly.
 
 - **SQL Server staged mirror mode** ([#1461](https://github.com/drt-hub/drt/issues/1461), ADR 0027): `sync.mode: mirror` now upserts SQL Server source rows and removes destination rows not observed in a complete run. Observed keys are written to a collision-safe per-run staging table in 2,000-parameter-bounded chunks, then removed with a transactional `NOT EXISTS` pass. Empty sources, partial loads, interruptions, `--limit`, and failed delete guards never delete target rows. SQL Server accepts only the destination mirror strategy without scope; tracked/diff, snapshot-diff, `fill_empty`, and windowed-backfill combinations fail during config validation. Real SQL Server 2022 container coverage skips automatically when Docker is unavailable.
 
