@@ -743,9 +743,10 @@ def test_merge_updates_existing_and_inserts_missing(mock_connect: MagicMock) -> 
         "SELECT column_name, COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS "
         "WHERE table_schema = %s AND table_name = %s AND column_name IN (%s)"
     )
-    assert statements[4].startswith("UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK)")
+    assert statements[4] == "SET NOCOUNT OFF"
     assert statements[5].startswith("UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK)")
-    assert statements[6].startswith("INSERT INTO [dbo].[users]")
+    assert statements[6].startswith("UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK)")
+    assert statements[7].startswith("INSERT INTO [dbo].[users]")
     conn.commit.assert_called_once()
 
 
@@ -781,12 +782,12 @@ def test_sqlserver_match_policy_counts_no_match_without_opposite_write(
     assert (result.success, result.skipped, result.skipped_no_match) == (1, 1, 1)
     statements = [call.args[0] for call in cur.execute.call_args_list]
     if policy == "update_only":
-        assert all(statement.startswith("UPDATE") for statement in statements[4:])
+        assert all(statement.startswith("UPDATE") for statement in statements[5:])
         assert not any(statement.startswith("INSERT") for statement in statements)
     else:
-        assert statements[4].startswith("SELECT 1 FROM [dbo].[users]")
         assert statements[5].startswith("SELECT 1 FROM [dbo].[users]")
-        assert statements[6].startswith("INSERT INTO [dbo].[users]")
+        assert statements[6].startswith("SELECT 1 FROM [dbo].[users]")
+        assert statements[7].startswith("INSERT INTO [dbo].[users]")
     conn.commit.assert_called_once()
 
 
@@ -1889,6 +1890,7 @@ def test_merge_on_error_skip_recovers_and_commits(mock_connect: MagicMock) -> No
         SQLServerDestination._merge_constraint_query(),
         "SELECT column_name, COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS "
         "WHERE table_schema = %s AND table_name = %s AND column_name IN (%s)",
+        "SET NOCOUNT OFF",
         "UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK) SET [name] = %s WHERE [id] = %s",
         "INSERT INTO [dbo].[users] ([id], [name]) VALUES (%s, %s)",
         "UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK) SET [name] = %s WHERE [id] = %s",

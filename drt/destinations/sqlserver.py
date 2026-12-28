@@ -876,6 +876,9 @@ class SQLServerDestination(BaseSqlDestination):
         schema = self._resolve_schema(config)
         result = SyncResult()
         if config.mode == "merge":
+            # The update-or-insert decision reads cursor.rowcount, which is -1
+            # when the server defaults to NOCOUNT ON.
+            cur.execute("SET NOCOUNT OFF")
             if sync_options.write_policy_overrides:
                 # A misspelled override would leave the intended column on the
                 # default policy, which may overwrite. Check against the catalog
