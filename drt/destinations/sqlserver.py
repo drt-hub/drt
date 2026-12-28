@@ -205,7 +205,7 @@ class SQLServerDestination(BaseSqlDestination):
         if not database:
             raise ValueError("SQL Server destination: database could not be resolved.")
         key = f"{database}.{schema}.{table}".casefold()
-        resource = "drt_swap:" + hashlib.sha1(key.encode()).hexdigest()
+        resource = "drt_swap:" + hashlib.sha256(key.encode()).hexdigest()
         lock_conn = self._connect(config)
         try:
             cur = lock_conn.cursor()

@@ -113,7 +113,7 @@ def test_replace_swap_lock_uses_the_resolved_case_insensitive_database_name() ->
         _REAL_ACQUIRE_SWAP_LOCK(env_destination, env_config)
         env_destination._reset_swap_state()
 
-    expected = "drt_swap:" + hashlib.sha1(b"warehouse.dbo.users").hexdigest()
+    expected = "drt_swap:" + hashlib.sha256(b"warehouse.dbo.users").hexdigest()
     assert literal_cur.execute.call_args.args[1] == (expected,)
     assert env_cur.execute.call_args.args[1] == (expected,)
 
