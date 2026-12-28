@@ -654,6 +654,10 @@ class AnthropicAdapter(AiClient):
         api_key_env = requests[0][1].api_key_env
         if any(request.api_key_env != api_key_env for _, request in requests):
             raise ValueError("Anthropic batch requests must use one API-key environment.")
+        schema = requests[0][1].output_schema
+        if any(request.output_schema != schema for _, request in requests):
+            # Results are validated against one schema, supplied again on resume.
+            raise ValueError("Anthropic batch requests must use one output schema.")
         api = self._batch_api(self._client_for_request(requests[0][1]))
         try:
             response = api.create(

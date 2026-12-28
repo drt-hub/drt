@@ -9,6 +9,7 @@ and provider-side transactionality remain unverified and are not simulated.
 from __future__ import annotations
 
 import json
+from dataclasses import replace
 from types import SimpleNamespace
 from typing import Any
 
@@ -214,3 +215,14 @@ def test_sdk_client_construction_disables_sdk_retries() -> None:
     sdk = SimpleNamespace(Anthropic=_SdkClient)
     client = provider._build_sdk_client(sdk, "test-key", "TEST_ANTHROPIC_KEY")
     assert client.kwargs == {"api_key": "test-key", "max_retries": 0}
+
+
+def test_batch_rejects_mixed_output_schemas_before_creating_anything() -> None:
+    fake = _FakeBatches()
+    first = _request()
+    second = replace(first, output_schema={"type": "object", "properties": {}})
+
+    with pytest.raises(ValueError, match="one output schema"):
+        _adapter(fake).submit_batch([("row-1", first), ("row-2", second)])
+
+    assert fake.created == []
