@@ -10,6 +10,10 @@ drt loads the Delta table with the [`deltalake`](https://pypi.org/project/deltal
 
 The destination uses the same delta-rs bindings and supports append (`mode: insert`) and keyed upsert (`mode: merge`) against an existing table. Each `load()` attaches a fresh UUID and run id as Delta commit custom metadata. That marker is checked only after an exception: a failed commit is accepted only when the exact marker can be read back; otherwise drt raises delivery-unknown and never blindly retries the mutation. Replaying an insert after delivery-unknown can append duplicate rows because Delta append has no drt idempotency key; prefer `mode: merge` with `upsert_key` when replay safety matters.
 
+The check reads the newest 10,000 commits. If more commits than that land before it runs, a write that did succeed is reported as delivery unknown; with `mode: insert`, check the table before rerunning so the batch is not appended twice.
+
+The `deltalake` extra needs `deltalake>=1.6.0` (earlier releases accepted `>=0.17`). This also applies if you only use the Delta source.
+
 With `mode: insert`, delivery is intentionally **at least once**: each engine batch
 commits independently, and there is no transaction spanning the whole run. If a
 later batch is rejected after an earlier batch committed, the run does not advance
