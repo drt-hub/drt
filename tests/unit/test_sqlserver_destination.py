@@ -6,13 +6,17 @@ import os
 import re
 import subprocess
 import sys
+from collections.abc import Iterator
+from pathlib import Path
 from typing import Any, Literal, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
 
+from drt.config.credentials import BigQueryProfile
 from drt.config.models import SQLServerDestinationConfig, SyncConfig, SyncOptions
+from drt.config.profiles import ProfileConfigLike
 from drt.config.sync_options import MirrorConfig
 from drt.destinations.base import ModeCapable, QueryableDestination, SyncResult
 from drt.destinations.retry import DeliveryUnknownError
@@ -23,6 +27,9 @@ from drt.destinations.sqlserver import (
     _serialize_value,
     _split_table,
 )
+from drt.engine.observer import StatePersistingObserver
+from drt.engine.sync import run_sync
+from drt.state.manager import StateManager, SyncState
 
 
 class DataError(Exception):
@@ -2396,6 +2403,74 @@ def test_update_only_fails_when_row_count_is_unavailable(mock_connect: MagicMock
 
     assert (result.success, result.failed, result.skipped_no_match) == (0, 1, 0)
     assert "row counts suppressed" in result.row_errors[0].error_message
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_update_only_rowcount_failure_does_not_advance_incremental_watermark(
+    mock_connect: MagicMock, tmp_path: Path
+) -> None:
+    class IncrementalSource:
+        def extract(
+            self,
+            query: str,
+            config: ProfileConfigLike,
+            *,
+            query_tags: dict[str, str] | None = None,
+        ) -> Iterator[dict[str, Any]]:
+            del query, config, query_tags
+            yield {"id": 1, "name": "Ada", "updated_at": "2026-12-28"}
+
+        def test_connection(self, config: ProfileConfigLike) -> bool:
+            del config
+            return True
+
+    conn, cur = _connection()
+
+    def execute(statement: str, params: Any = None) -> None:
+        del statement, params
+        cur.rowcount = -1
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+
+    state_manager = StateManager(tmp_path)
+    state_manager.save_sync(
+        SyncState(
+            sync_name="sqlserver_incremental",
+            last_run_at="2026-12-27T00:00:00",
+            records_synced=1,
+            status="success",
+            last_cursor_value="2026-12-27",
+        )
+    )
+    sync = SyncConfig.model_validate(
+        {
+            "name": "sqlserver_incremental",
+            "model": "SELECT 1",
+            "destination": _config(mode="merge", upsert_key=["id"]),
+            "sync": {
+                "mode": "incremental",
+                "cursor_field": "updated_at",
+                "match_policy": "update_only",
+                "on_error": "skip",
+            },
+        }
+    )
+
+    with pytest.raises(SQLServerBatchError, match="no individual row was attributed"):
+        run_sync(
+            sync,
+            IncrementalSource(),
+            SQLServerDestination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            state_manager=state_manager,
+            observer=StatePersistingObserver(state_manager, None),
+        )
+
+    state = state_manager.get_last_sync("sqlserver_incremental")
+    assert state is not None
+    assert state.last_cursor_value == "2026-12-27"
 
 
 @patch.object(SQLServerDestination, "_connect")

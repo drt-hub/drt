@@ -588,6 +588,8 @@ class SQLServerDestination(BaseSqlDestination):
         allowlist is row-scoped.  Exceptions raised while serializing one
         Python value are not pymssql errors and remain row-local.
         """
+        if isinstance(exc, SQLServerBatchError):
+            return False
         if cls._is_delivery_unknown(exc):
             return False
         number = cls._error_number(exc)
@@ -1199,7 +1201,7 @@ class SQLServerDestination(BaseSqlDestination):
             # Only an explicit 0 means "no such row". With the count suppressed
             # (SET NOCOUNT ON) an updated row would be reported as skipped.
             if rowcount != 0:
-                raise RuntimeError(
+                raise SQLServerBatchError(
                     "SQL Server did not report how many rows the update matched; "
                     "match_policy 'update_only' cannot run with row counts suppressed."
                 )
