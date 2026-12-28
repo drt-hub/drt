@@ -24,6 +24,14 @@ a client-side `result(timeout=...)` bound. On a client timeout or interrupt drt
 requests cancellation and confirms `done()` before reporting a timeout. If
 BigQuery does not confirm a terminal state, the outcome is failed/unknown and
 the hook is never automatically retried.
+MySQL's `max_execution_time` covers read-only `SELECT` only, so MySQL uses a
+second, short-lived connection to issue `KILL QUERY` against the hook session for
+DML and other supported statements. The killer connection has bounded
+connect/read/write timeouts. If it cannot issue the kill, drt closes the active
+connection and reports an unknown outcome because the statement may still be
+running. Check the database before replaying it. MySQL rollback only applies to
+transactional tables such as InnoDB; drt does not inspect table engines, so use
+transactional tables when rollback is required.
 
 Hook statements receive the same base query-tag payload as the sync's extract
 and write queries. The `post_load` comment additionally includes the execution
@@ -39,6 +47,8 @@ the hook's committed side effects again, and the observer surfaces the same
 warning. Make hook SQL idempotent when a retry could repeat its side effects.
 Source hook capability is available for BigQuery, Databricks, DuckDB, MySQL,
 PostgreSQL, Redshift, SQLite, and SQL Server.
+If the connection drops during `COMMIT`, drt reports the hook as failed although
+the database may already have committed it.
 Registered plugin source types may opt in by implementing the optional
 `SqlHookSource.execute_hook` capability; built-in connector eligibility remains
 the static matrix below and does not import optional drivers during validation.
@@ -60,13 +70,21 @@ and serve opt-ins use the shared invocation runner; the setting is never a
 client/request argument.
 
 `on_run_start` and `on_run_end` remain rejected as not executed yet. `post_load`
-is supported for PostgreSQL and for registered plugin destinations that declare
-the `SqlHookDestination.execute_hook` capability in this slice; MySQL is explicitly rejected
-because it has no server-side statement timeout for DML. Destinations without
-the SQL-hook capability are rejected during validation and again before a direct engine run
-with `post_load is not supported for <type> yet.` MySQL uses the more specific
-message `post_load is not supported for mysql yet; MySQL has no server-side
-statement timeout for DML`.
+is supported for PostgreSQL, MySQL, and registered plugin destinations that
+declare the `SqlHookDestination.execute_hook` capability in this slice.
+Destinations without the SQL-hook capability are rejected during validation and
+again before a direct engine run with `post_load is not supported for <type>
+yet.`
+
+MySQL follows PostgreSQL's one-statement, transactional DML/`SELECT` contract.
+`CREATE`, `ALTER`, `DROP`, `TRUNCATE`, transaction-control, and other utility
+statements are rejected before execution: MySQL DDL can implicitly commit, so
+allowing it would make rollback and replay semantics differ. MySQL supports
+`INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `VALUES`, `SELECT`, and `WITH` forms
+that the server accepts as one statement, but all `SELECT ... INTO` forms are
+rejected. A failed `post_load` still leaves
+state and watermark promotion untouched, while already-committed destination
+work and a completed hook remain at-least-once on retry.
 
 Sync hooks use ordered object lists under `sync.hooks`:
 
@@ -139,12 +157,12 @@ The accepted connector matrix is deliberately narrow:
 - `pre_extract`: BigQuery, Databricks, DuckDB, MySQL, PostgreSQL, Redshift,
   SQLite, SQL Server.
 - `on_run_start` and `on_run_end`: not executed in this slice.
-- `post_load`: PostgreSQL and registered plugin destinations that declare the
+- `post_load`: PostgreSQL, MySQL, and registered plugin destinations that declare the
   `SqlHookDestination.execute_hook` capability.
 
 REST API, Delta Lake, and Iceberg sources are rejected for source/run hooks.
-MySQL and destinations without the SQL-hook capability are rejected for
-`post_load` in this slice; warehouse destinations are follow-ups. Hook
+Destinations without the SQL-hook capability are rejected for `post_load` in
+this slice; warehouse destinations are follow-ups. Hook
 configuration cannot be combined with `sync.backfill` in v1.
 
 When `post_load` runs, its template receives `status: success` for a clean load

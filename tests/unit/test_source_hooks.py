@@ -636,7 +636,7 @@ def test_execute_hook_statements_timeout_cancels_and_redacts_failure(
         )
 
     assert len(cancel_calls) == 1
-    assert raised.value.outcome.status == "timeout"
+    assert raised.value.outcome.status == "unknown"
     assert raised.value.outcome.error_code == "timeout_cancellation_failed"
     assert "timeout not enforceable; the statement may still be running" in str(raised.value)
     assert "secret_password" not in str(raised.value)
@@ -667,7 +667,7 @@ def test_execute_hook_statements_reports_unconfirmed_cancellation(
             cancel=lambda _conn: False,
         )
 
-    assert raised.value.outcome.status == "timeout"
+    assert raised.value.outcome.status == "unknown"
     assert raised.value.outcome.error_code == "timeout_cancellation_unconfirmed"
     assert "secret_password" not in str(raised.value)
 
@@ -1210,7 +1210,7 @@ def test_mysql_hook_timeout_reports_failed_cancellation_and_closes_primary(
             None,
         )
 
-    assert raised.value.outcome.status == "timeout"
+    assert raised.value.outcome.status == "unknown"
     assert raised.value.outcome.error_code == "timeout_cancellation_failed"
     assert "timeout not enforceable; the statement may still be running" in str(raised.value)
     assert primary.closed is True
