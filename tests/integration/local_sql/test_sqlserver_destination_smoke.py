@@ -1200,6 +1200,25 @@ def test_sqlserver_merge_refuses_without_exact_unique_constraint(sqlserver: Any)
     assert _rows(sqlserver, "SELECT [id] FROM [dbo].[drt_sqlserver_smoke_no_key]") == []
 
 
+def test_sqlserver_mirror_refuses_without_exact_unique_constraint(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_smoke_mirror_no_key"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        "CREATE TABLE [dbo].[drt_sqlserver_smoke_mirror_no_key] "
+        "([id] INT NOT NULL, [name] NVARCHAR(100) NOT NULL)",
+    )
+
+    with pytest.raises(ValueError, match="requires a PRIMARY KEY or UNIQUE constraint"):
+        SQLServerDestination().load(
+            [{"id": 1, "name": "refused"}],
+            _config(sqlserver, table, mode="insert", upsert_key=["id"]),
+            SyncOptions(mode="mirror"),
+        )
+
+    assert _rows(sqlserver, f"SELECT [id] FROM {bracket_quote_ident(table)}") == []
+
+
 def test_sqlserver_skip_recovers_after_middle_row_error(sqlserver: Any) -> None:
     table = "dbo.drt_sqlserver_smoke_savepoint"
     _drop(sqlserver, table)
@@ -1506,3 +1525,81 @@ def test_sqlserver_replace_swap_skip_survives_a_bad_first_row(sqlserver: Any) ->
     assert (result.success, result.failed) == (1, 1)
     assert _rows(sqlserver, f"SELECT [id] FROM {bracket_quote_ident(table)}") == [(2,)]
     _drop(sqlserver, table)
+
+
+def test_sqlserver_mirror_stages_more_than_2000_keys_and_deletes_stale_rows(
+    sqlserver: Any,
+) -> None:
+    table = "dbo.drt_sqlserver_mirror_large"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} "
+        "([id] INT NOT NULL PRIMARY KEY, [name] NVARCHAR(40) NULL)",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (9999, N'stale')")
+    records = [{"id": index, "name": f"value-{index}"} for index in range(2001)]
+    destination = SQLServerDestination()
+    config = _config(sqlserver, table, upsert_key=["id"])
+    options = SyncOptions(mode="mirror")
+
+    result = destination.load(records, config, options)
+    assert result.success == len(records)
+    destination.finalize_sync(config, options)
+
+    assert _rows(sqlserver, f"SELECT COUNT(*) FROM {bracket_quote_ident(table)}") == [(2001,)]
+    assert (
+        _rows(
+            sqlserver,
+            f"SELECT [id] FROM {bracket_quote_ident(table)} WHERE [id] = 9999",
+        )
+        == []
+    )
+
+
+def test_sqlserver_mirror_does_not_delete_after_partial_load(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_mirror_partial"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} "
+        "([id] INT NOT NULL PRIMARY KEY, [name] NVARCHAR(3) NULL)",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99, N'old')")
+    destination = SQLServerDestination()
+    config = _config(sqlserver, table, upsert_key=["id"])
+    options = SyncOptions(mode="mirror", on_error="skip")
+
+    result = destination.load(
+        [{"id": 1, "name": "ok"}, {"id": 2, "name": "too long"}], config, options
+    )
+    assert (result.success, result.failed) == (1, 1)
+    assert destination.finalize_sync(config, options) is None
+    assert _rows(sqlserver, f"SELECT [id] FROM {bracket_quote_ident(table)} ORDER BY [id]") == [
+        (1,),
+        (99,),
+    ]
+
+
+def test_sqlserver_mirror_delete_guard_rolls_back_and_keeps_rows(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_mirror_guard"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} "
+        "([id] INT NOT NULL PRIMARY KEY, [name] NVARCHAR(40) NULL)",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (1, N'kept')")
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (99, N'stale')")
+    destination = SQLServerDestination()
+    config = _config(sqlserver, table, upsert_key=["id"])
+    options = SyncOptions(mode="mirror", guards={"max_deletes": 0})  # type: ignore[arg-type]
+
+    destination.load([{"id": 1, "name": "kept"}], config, options)
+    with pytest.raises(GuardTripped):
+        destination.finalize_sync(config, options)
+
+    assert _rows(sqlserver, f"SELECT [id] FROM {bracket_quote_ident(table)} ORDER BY [id]") == [
+        (1,),
+        (99,),
+    ]

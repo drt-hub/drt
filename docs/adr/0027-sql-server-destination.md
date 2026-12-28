@@ -2,12 +2,12 @@
 
 > Amendment for issue [#1461](https://github.com/drt-hub/drt/issues/1461): SQL
 > Server now supports `sync.mode: replace` with `replace_strategy: truncate`
-> and a plain-table `replace_strategy: swap`. Mirror remains deferred. The
-> implementation and SQL Server 2022 container tests are in
-> `drt/destinations/sqlserver.py` and
+> and a plain-table `replace_strategy: swap`, plus `sync.mode: mirror` with a
+> staged destination diff. The implementation and SQL Server 2022 container
+> tests are in `drt/destinations/sqlserver.py` and
 > `tests/integration/local_sql/test_sqlserver_destination_smoke.py`.
 
-- **Status:** Accepted 2026-12-14 (owner approved; insert, keyed merge, managed tables, and truncate replace shipped in v1.5.0; plain-table swap is an Unreleased/v1.5.4 addition and mirror remains deferred)
+- **Status:** Accepted 2026-12-14 (owner approved; insert, keyed merge, managed tables, truncate replace, plain-table swap, and staged mirror shipped in v1.5.4)
 - **Issue:** TBD
 - **Relates to:** [ADR 0007](0007-protocol-stability-policy.md) (frozen
   Protocols and additive capabilities), [ADR 0016](0016-managed-destination-tables.md)
@@ -47,9 +47,9 @@ alongside the other SQL extras (`.github/workflows/ci.yml:40-58`).
 
 **Implementation status (2026-12-23):** The preceding context records the
 pre-destination baseline. The destination is now registered and shipped with
-SQL-auth `insert`, keyed `merge`, managed tables, and `replace_strategy:
-truncate`. Azure SQL, Synapse, Fabric Warehouse, swap, and mirror remain
-unverified or unsupported as stated below.
+SQL-auth `insert`, keyed `merge`, managed tables, `replace_strategy: truncate`,
+plain-table `replace_strategy: swap`, and staged destination mirror. Azure SQL,
+Synapse, and Fabric Warehouse remain unverified or unsupported as stated below.
 
 ### The destination seam and reusable SQL machinery
 
@@ -424,17 +424,19 @@ The first-release behavior is:
   pre-existing shadow preservation, dependency refusal, interleaved runs,
   failed-drop rollback, metadata refusal before and after staging, lock/DDL
   serialization, and delete-guard refusal.
-- `sync.mode: mirror` is rejected in this release. `BaseSqlDestination`
-  finalizes mirror on a separate connection, so the SQL Server destination
-  cannot safely use a temporary relation, and its current parameterized
-  `VALUES` anti-join can exceed the conservative 2,000-parameter budget after
-  earlier batches have already committed. A future implementation may add a
-  collision-safe, type-preserving drt-managed staging relation populated in
-  chunks, then delete with `NOT EXISTS` and drop it on every exit path.
-- `mirror.strategy: destination` may be claimed only after destination-key
-  read-back and delete guards are tested. `tracked` and `diff` remain rejected
-  until SQL Server-specific state/staging and exact removed-key paths are
-  implemented. Never silently fall back from an unsupported strategy.
+- `sync.mode: mirror` uses a collision-safe, per-run relation in the target
+  schema. The relation is created with `SELECT TOP (0) ... INTO` so key columns
+  retain the target's SQL Server types, and observed keys are inserted in
+  chunks of at most 2,000 bound values. Finalization deletes with a `NOT
+  EXISTS` anti-join and drops the staging relation on success, refusal, or
+  interruption cleanup. The engine invokes the destructive finalizer only for
+  a complete, failure-free, non-limited extraction; an empty source creates no
+  staging relation and therefore cannot wipe the target.
+- Only `mirror.strategy: destination` without `mirror.scope` is supported.
+  `tracked`, `diff`, snapshot-diff, `fill_empty`, and windowed-backfill
+  combinations are rejected at config validation rather than silently falling
+  back to a different delete algorithm. Runtime `max_deletes` and
+  `max_delete_pct` guards count and protect the same transactional delete.
 - `sync.write_policy: fill_empty` and non-default `match_policy` remain
   unsupported until conditional update semantics, NULL/empty-string behavior,
   generated columns, and row counts are tested on SQL Server.
