@@ -77,9 +77,11 @@ must be explicitly verified for strict structured output:
       strict_json_schema: true
 ```
 
-Compatible endpoints do not claim portable token counting. If
-`max_input_tokens` is configured, preflight fails closed unless a future
-endpoint profile provides a verified exact counter; drt never substitutes a
+Compatible endpoints do not claim portable token counting. When
+`max_input_tokens` is omitted, drt does not call a token counter and runs
+without an input-token limit; `max_rows` and the other sync guards still
+apply. If `max_input_tokens` is explicitly configured, preflight fails closed
+because the endpoint has no verified exact counter; drt never substitutes a
 character-based estimate. HTTPS is required for API-key delivery. Literal
 localhost, loopback, private, and link-local addresses require the explicit
 `allow_private_hosts: true` opt-in; only an opted-in loopback endpoint may use
@@ -185,20 +187,22 @@ renderer and only receives `row`.
 prompt count and provider-native token estimate without a generation call. For
 OpenAI, the `responses/input_tokens` estimate includes the system/user messages
 and structured output schema, then adds a conservative safety margin. Gemini
-uses its native count; compatible endpoints fail closed for the token guard
-without a verified counter.
-`max_rows` and `max_input_tokens` are checked before any model spend. Prompt
-previews are omitted unless `--verbose` is requested, and are bounded and
-redacted. `--dry-run --diff` may still show deterministic source changes, but
-does not invent an AI result.
+uses its native count. Compatible endpoints report no input-token estimate when
+the limit is omitted; an explicitly configured limit fails closed without a
+verified counter.
+`max_rows` is checked before any model spend. `max_input_tokens` is also
+checked for providers with a configured token limit. Prompt previews are
+omitted unless `--verbose` is requested, and are bounded and redacted.
+`--dry-run --diff` may still show deterministic source changes, but does not
+invent an AI result.
 
 The preflight consumes the source stream without retaining its rows. Once the
 guards pass, the ordinary dry-run pipeline re-extracts the source for its load
 pass. This means preflight and dry-run can observe different source snapshots
-if the source changes between extractions: the AI prompt count and token
-estimate come from the preflight extraction, while the dry-run rows and diff
-come from the second extraction. This is a known phase-one limitation. The
-execution/generation phase also re-extracts the source and enforces the AI
+if the source changes between extractions: the AI prompt count and any enabled
+token estimate come from the preflight extraction, while the dry-run rows and
+diff come from the second extraction. This is a known phase-one limitation.
+The execution/generation phase also re-extracts the source and enforces the AI
 guards again during execution.
 
 ### `skip_unchanged`
