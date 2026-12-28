@@ -1582,6 +1582,12 @@ def run_sync(
         raise ValueError(
             "--backfill-start/--backfill-end are only valid for a sync with sync.backfill."
         )
+    if extract_limit is not None and sync.sync.mode == "replace" and not dry_run:
+        # The CLI and MCP refuse this too; library callers reach the engine directly.
+        raise ValueError(
+            "extract_limit (--limit) is not allowed with sync.mode: replace; "
+            "a sample would replace the whole target with only the sampled rows."
+        )
     if backfill is not None:
         if not allow_backfill_execution:
             raise ValueError(

@@ -3961,6 +3961,37 @@ def test_managed_duckdb_infers_all_rows_and_creates_unique_merge_key(tmp_path: P
     ]
 
 
+def test_managed_duckdb_mirror_uses_key_when_destination_defaults_to_insert(
+    tmp_path: Path,
+) -> None:
+    """Mirror must create the key it needs even when destination.mode is omitted."""
+    path = tmp_path / "managed-mirror.duckdb"
+    duckdb.connect(str(path)).close()
+    config = DuckDBDestinationConfig(
+        type="duckdb",
+        database=str(path),
+        table="users",
+        upsert_key=["id"],
+        manage_table=True,
+        on_schema_change="append_new_columns",
+    )
+    options = _options()
+    options.mode = "mirror"
+    destination = DuckDBDestination()
+    try:
+        result = destination.load([{"id": 1, "name": "Ada"}], config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert result.success == 1
+    assert _rows(path, "SELECT id, name FROM users") == [(1, "Ada")]
+    assert _rows(
+        path,
+        "SELECT constraint_type, constraint_column_names FROM duckdb_constraints() "
+        "WHERE table_name = 'users' AND constraint_type = 'PRIMARY KEY'",
+    ) == [("PRIMARY KEY", ["id"])]
+
+
 def test_managed_duckdb_all_null_column_fails_before_ddl(tmp_path: Path) -> None:
     path = tmp_path / "all-null.duckdb"
     _seed(path, "CREATE SCHEMA analytics")
