@@ -875,10 +875,11 @@ class SQLServerDestination(BaseSqlDestination):
             self._validate_sqlserver_key_equality(cur, records, config)
         schema = self._resolve_schema(config)
         result = SyncResult()
-        if config.mode == "merge":
+        if config.mode == "merge" or sync_options.mode == "mirror":
             # The update-or-insert decision reads cursor.rowcount, which is -1
             # when the server defaults to NOCOUNT ON.
             cur.execute("SET NOCOUNT OFF")
+        if config.mode == "merge":
             if sync_options.write_policy_overrides:
                 # A misspelled override would leave the intended column on the
                 # default policy, which may overwrite. Check against the catalog
@@ -1003,6 +1004,8 @@ class SQLServerDestination(BaseSqlDestination):
             statement = self._build_staged_mirror_delete(target, stage, config.upsert_key)
             if guards_enabled:
                 try:
+                    # The guard needs the DELETE count, hidden by NOCOUNT ON.
+                    cur.execute("SET NOCOUNT OFF")
                     self._begin_guarded_delete(cur)
                     cur.execute(statement)
                     self._enforce_delete_guards(

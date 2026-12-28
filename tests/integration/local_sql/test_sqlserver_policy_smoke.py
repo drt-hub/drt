@@ -256,3 +256,32 @@ def test_sqlserver_keyed_writes_work_when_the_server_defaults_to_nocount_on(
     assert (result.success, result.failed) == (2, 0)
     query = f"SELECT [id], [name] FROM {bracket_quote_ident(table)} ORDER BY [id]"
     assert _rows(sqlserver, query) == [(1, "new"), (2, "created")]
+
+
+def test_sqlserver_guarded_mirror_works_when_the_server_defaults_to_nocount_on(
+    sqlserver: Any,
+) -> None:
+    table = "dbo.drt_sqlserver_nocount_mirror"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ("
+        "[id] INT NOT NULL PRIMARY KEY, [name] NVARCHAR(100) NULL)",
+    )
+    _execute(sqlserver, f"INSERT INTO {bracket_quote_ident(table)} VALUES (1, 'old'), (3, 'gone')")
+    destination = SQLServerDestination()
+    config = _config(sqlserver, table, mode="insert", upsert_key=["id"])
+    options = SyncOptions(mode="mirror", guards={"max_deletes": 5})
+    _execute_autocommit(sqlserver, "EXEC sp_configure 'user options', 512; RECONFIGURE")
+    try:
+        result = destination.load(
+            [{"id": 1, "name": "new"}, {"id": 2, "name": "created"}], config, options
+        )
+        finalized = destination.finalize_sync(config, options)
+    finally:
+        _execute_autocommit(sqlserver, "EXEC sp_configure 'user options', 0; RECONFIGURE")
+
+    assert (result.success, result.failed) == (2, 0)
+    assert finalized is None or finalized.failed == 0
+    query = f"SELECT [id], [name] FROM {bracket_quote_ident(table)} ORDER BY [id]"
+    assert _rows(sqlserver, query) == [(1, "new"), (2, "created")]
