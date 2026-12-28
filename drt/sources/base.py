@@ -63,9 +63,7 @@ class SqlHookExecutionError(RuntimeError):
                 "the statement may still be running"
             )
         elif self.outcome.error_code == "hook_timed_out":
-            detail = (
-                "hook_timed_out; statement termination was not confirmed; it may still be running"
-            )
+            detail = "hook_timed_out; the statement may have committed; do not blindly retry"
         elif self.outcome.error_code == "hook_refresh_concurrently_not_allowed":
             detail = (
                 "REFRESH MATERIALIZED VIEW CONCURRENTLY is not supported in hooks because "

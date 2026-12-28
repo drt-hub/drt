@@ -666,6 +666,33 @@ def test_sqlserver_managed_table_composite_merge_key(sqlserver: Any) -> None:
     ) == [(7, 1, "Ada")]
 
 
+def test_sqlserver_managed_mirror_default_insert_creates_primary_key(sqlserver: Any) -> None:
+    table = "dbo.drt_sqlserver_managed_mirror_default_insert"
+    _drop(sqlserver, table)
+    config = _config(sqlserver, table, upsert_key=["id"], manage_table=True)
+    options = SyncOptions(mode="mirror")
+    destination = SQLServerDestination()
+    try:
+        result = destination.load([{"id": 1, "name": "Ada"}], config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert result.success == 1
+    assert _rows(
+        sqlserver,
+        "SELECT c.name "
+        "FROM sys.indexes AS i "
+        "JOIN sys.index_columns AS ic ON ic.object_id = i.object_id "
+        "AND ic.index_id = i.index_id "
+        "JOIN sys.columns AS c ON c.object_id = ic.object_id "
+        "AND c.column_id = ic.column_id "
+        "JOIN sys.tables AS t ON t.object_id = i.object_id "
+        "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+        "WHERE s.name = 'dbo' AND t.name = 'drt_sqlserver_managed_mirror_default_insert' "
+        "AND i.is_primary_key = 1 ORDER BY ic.key_ordinal",
+    ) == [("id",)]
+
+
 def test_sqlserver_append_only_insert_and_bracket_quoted_target(sqlserver: Any) -> None:
     table = "dbo.drt_sqlserver_smoke_bracket]name"
     _drop(sqlserver, table)
