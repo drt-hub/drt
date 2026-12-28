@@ -516,10 +516,11 @@ listed as **unverified** must not be promoted by a fake-client test.
   again. A known batch ID is persisted before polling so a later process can
   resume reads instead of creating a replacement batch.
 
-**Implementation status (2026-12-23):** The repository validates the batch
-configuration but does not submit, poll, or resume provider batches. `drt run`
-refuses `mode: batch` before extraction and provider calls. No live-provider
-verification is claimed.
+**Implementation status (2026-12-28):** The repository now contains the isolated
+Anthropic adapter for create, status retrieval and streamed results, but the
+engine does not call it. `drt run` still refuses `mode: batch` before extraction
+and provider calls. Adapter tests use only an injected fake client; no
+live-provider verification is claimed.
 
 ### 1. Anthropic facts verified on 2026-12-15
 
@@ -902,7 +903,7 @@ not claim live Message Batches compatibility.
 |---:|---|---|
 | 1 | Config and capability seam | Add `mode: batch`, bounded `batch` settings and an additive batch-capability protocol; reject unsupported providers/backends before spend; preserve frozen Protocols and lazy imports. |
 | 2 | Durable batch sidecar | Add atomic prepared/submitting/accepted/in-progress/ended state, custom-ID manifests, leases, config fingerprints, crash-resume reads and `submission_unknown` blocking; cover local/GCS/S3 only where their conditional-write guarantees are proven. |
-| 3 | Anthropic adapter | Implement pinned Message Batches create/retrieve/results operations, request-size partitioning, streamed JSONL parsing, status/result types and SDK retry disablement behind a fakeable client. Record verified versus unverified API assumptions in adapter tests/docs. |
+| 3 | Anthropic adapter | **Implemented:** isolated Message Batches create/status/results operations, count-and-UTF-8-byte request partitioning, streamed JSONL parsing, provider-neutral status/result types and SDK retry disablement behind an injected fakeable client. Adapter tests record the documented envelope assumptions; SDK namespace stability, create idempotency, resumable byte offsets and provider-side transactionality remain unverified. No engine lifecycle wiring is included. |
 | 4 | Engine integration | Implement preflight guards, skip/cache interaction, submit → poll → custom-ID mapping, sequential multi-batch execution, existing row merge, destination path, watermark rules and `on_error` behavior. The engine PR must add an end-to-end test proving the persisted snapshot holds masked values only; the sidecar cannot prove masking itself. |
 | 5 | Recovery, privacy and CLI surfaces | Add bounded status/cleanup diagnostics, pending/submission-unknown messaging, redaction, DLQ categories and explicit dry-run/plan/apply/`--exact` behavior without exposing payloads. |
 | 6 | Owner-approved live smoke and release docs | Run the pinned non-production smoke with explicit limits, document provider retention/cleanup and operational recovery, and only then decide whether the proposed amendment can be accepted. |
