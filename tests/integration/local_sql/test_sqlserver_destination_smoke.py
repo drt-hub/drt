@@ -434,6 +434,7 @@ def test_sqlserver_managed_generated_key_width_fails_in_preview_and_create(
     config = _config(
         sqlserver,
         table,
+        mode="merge",
         upsert_key=["name", "id"],
         manage_table=True,
     )

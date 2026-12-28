@@ -129,6 +129,7 @@ def test_sqlserver_managed_create_preview_uses_conservative_types_and_brackets()
     cur.fetchall.return_value = []
     config = _config(
         table="dbo.hostile]managed",
+        mode="merge",
         manage_table=True,
         upsert_key=["user]id"],
     )
@@ -168,6 +169,48 @@ def test_sqlserver_managed_mirror_preview_uses_key_with_default_insert_mode() ->
 
     assert "[id] BIGINT NOT NULL" in preparation.ddl[0]
     assert "PRIMARY KEY ([id])" in preparation.ddl[0]
+
+
+def test_sqlserver_managed_insert_existing_table_ignores_informational_key() -> None:
+    destination = SQLServerDestination()
+    conn, cur = _connection()
+    cur.fetchall.return_value = [
+        ("id", "int", True, None, False),
+        ("name", "nvarchar", True, None, False),
+    ]
+    config = _config(manage_table=True, mode="insert", upsert_key=["id"])
+    options = _managed_options({"id": "integer", "name": "string"})
+
+    with patch.object(SQLServerDestination, "_connect", return_value=conn):
+        preparation = destination.prepare_table(
+            [{"id": 1, "name": "Ada"}], config, options, dry_run=True
+        )
+
+    assert preparation.ddl == []
+    assert not any(
+        call.args[0] == SQLServerDestination._merge_constraint_query()
+        for call in cur.execute.call_args_list
+    )
+
+
+def test_sqlserver_managed_insert_missing_table_does_not_create_informational_key() -> None:
+    destination = SQLServerDestination()
+    conn, cur = _connection()
+    cur.fetchall.return_value = []
+    config = _config(manage_table=True, mode="insert", upsert_key=["id"])
+    options = _managed_options({"id": "integer", "name": "string"})
+
+    with patch.object(SQLServerDestination, "_connect", return_value=conn):
+        preparation = destination.prepare_table(
+            [{"id": 1, "name": "Ada"}], config, options, dry_run=True
+        )
+
+    assert "PRIMARY KEY" not in preparation.ddl[0]
+    assert "[id] BIGINT NULL" in preparation.ddl[0]
+    assert not any(
+        call.args[0] == SQLServerDestination._merge_constraint_query()
+        for call in cur.execute.call_args_list
+    )
 
 
 @patch.object(SQLServerDestination, "_connect")
@@ -336,7 +379,7 @@ def test_sqlserver_managed_generated_primary_key_width_is_checked(
     conn, cur = _connection()
     cur.fetchall.return_value = []
     mock_connect.return_value = conn
-    config = _config(manage_table=True, upsert_key=["name", "id"])
+    config = _config(mode="merge", manage_table=True, upsert_key=["name", "id"])
     with pytest.raises(ValueError, match=r"908 bytes.*900-byte.*Pre-create"):
         destination.prepare_table(
             [{"name": "Ada", "id": 1}],

@@ -31,6 +31,7 @@ from drt._redaction import redact_error_text
 from drt.config.models import DestinationConfig, SyncOptions
 from drt.destinations.base import SyncResult, TablePreparation
 from drt.destinations.row_errors import RowError
+from drt.destinations.sql_utils import effective_write_mode
 from drt.destinations.sql_utils import tagged_cursor as _tagged_cursor
 from drt.engine.guards import GuardTripped
 
@@ -220,7 +221,18 @@ class BaseSqlDestination:
         source_by_name = dict(self._managed_known_columns)
         source_by_name.update(normalized_batch)
         source_columns = list(source_by_name.values())
-        active_upsert_keys = list(cfg.upsert_key or []) if sync_options.mode != "replace" else []
+        configured_mode = getattr(cfg, "mode", None)
+        effective_mode = (
+            effective_write_mode(cfg, sync_options) if configured_mode is not None else None
+        )
+        if sync_options.mode == "replace":
+            active_upsert_keys: list[str] = []
+        elif configured_mode is None:
+            # Postgres and MySQL have no destination-level insert/merge toggle:
+            # their non-replace path has always used upsert_key.
+            active_upsert_keys = list(cfg.upsert_key or [])
+        else:
+            active_upsert_keys = list(cfg.upsert_key or []) if effective_mode == "merge" else []
         missing_keys = [
             column
             for column in active_upsert_keys
@@ -348,7 +360,9 @@ class BaseSqlDestination:
                     f"{missing_upsert_columns}. Add the columns and the required primary/unique "
                     "constraint manually; drt never adds constraints to an existing table."
                 )
-            self._managed_validate_upsert_constraint(cur, cfg, active_upsert_keys)
+            self._managed_validate_upsert_constraint(
+                cur, cfg, active_upsert_keys, effective_mode=effective_mode
+            )
             self._managed_validate_required_columns(
                 records, self._managed_required_columns, cfg.table
             )
@@ -643,9 +657,14 @@ class BaseSqlDestination:
         raise NotImplementedError
 
     def _managed_validate_upsert_constraint(
-        self, cur: Any, config: Any, upsert_keys: list[str]
+        self,
+        cur: Any,
+        config: Any,
+        upsert_keys: list[str],
+        *,
+        effective_mode: str | None = None,
     ) -> None:
-        del cur, config, upsert_keys
+        del cur, config, upsert_keys, effective_mode
 
     @staticmethod
     def _managed_is_duplicate_column_error(exc: Exception) -> bool:

@@ -26,7 +26,11 @@ from drt.destinations.sql_base import (
     _rollback_after_guard,
     _sql_type_family,
 )
-from drt.destinations.sql_utils import bracket_quote_ident, bracket_quote_ident_part, tagged_cursor
+from drt.destinations.sql_utils import (
+    bracket_quote_ident,
+    bracket_quote_ident_part,
+    tagged_cursor,
+)
 
 _PARAMETER_BUDGET = 2000
 # These are the SQL Server errors that can be attributed to one input row.
@@ -1683,9 +1687,14 @@ class SQLServerDestination(BaseSqlDestination):
         return True
 
     def _managed_validate_upsert_constraint(
-        self, cur: Any, config: SQLServerDestinationConfig, upsert_keys: list[str]
+        self,
+        cur: Any,
+        config: SQLServerDestinationConfig,
+        upsert_keys: list[str],
+        *,
+        effective_mode: str | None = None,
     ) -> None:
-        if not upsert_keys:
+        if effective_mode != "merge" or not upsert_keys:
             return
         schema, table = _split_table(config.table, config.schema_)
         cur.execute(self._merge_constraint_query(), (schema, table))
