@@ -280,8 +280,7 @@ def get_ai_client(config: AiConfig) -> AiClient:
         max_requests = (
             config.batch.max_requests if config.mode == "batch" and config.batch else 1000
         )
-        api_key_env = config.auth.api_key_env if config.auth is not None else "ANTHROPIC_API_KEY"
-        return AnthropicAdapter(max_requests=max_requests, api_key_env=api_key_env)
+        return AnthropicAdapter(max_requests=max_requests)
     if config.provider == "claude_code":
         from drt.ai.providers.claude_code import ClaudeCodeAdapter
 

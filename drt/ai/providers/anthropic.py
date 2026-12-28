@@ -358,7 +358,6 @@ class AnthropicAdapter(AiClient):
     # Tests inject a fake ``Anthropic``-shaped client.  Production clients are
     # constructed lazily per operation so no API key is kept by this adapter.
     client: Any | None = None
-    api_key_env: str = "ANTHROPIC_API_KEY"
     max_requests: int = 1000
     max_body_bytes: int = _DEFAULT_BATCH_BODY_BYTES
 
