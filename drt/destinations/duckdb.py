@@ -627,6 +627,7 @@ class DuckDBDestination:
         run is failed and cannot be reported as a successful delivery.
         """
         assert isinstance(config, DuckDBDestinationConfig)
+        effective_mode = "merge" if sync_options.mode == "mirror" else config.mode
         configured = set(getattr(config, "model_fields_set", set()))
         if not records or not ("manage_table" in configured or "on_schema_change" in configured):
             return TablePreparation(records)
@@ -670,7 +671,7 @@ class DuckDBDestination:
             cur = connection.cursor()
             try:
                 info = self._managed_table_info(cur, config, sync_options)
-                if info and config.mode == "merge":
+                if info and effective_mode == "merge":
                     # Constraint and required-column validation must happen
                     # before any ALTER is prepared or applied. The same
                     # validator runs again from load() when no managed prep is
@@ -701,7 +702,7 @@ class DuckDBDestination:
         }
         active_keys = (
             self._managed_key_columns(list(config.upsert_key or []), columns)
-            if config.mode == "merge"
+            if effective_mode == "merge"
             else []
         )
 

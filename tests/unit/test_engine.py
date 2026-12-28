@@ -2912,3 +2912,30 @@ class TestRunIdCorrelation:
         context = args[2] if len(args) > 2 else kwargs.get("context")
         assert context["run_id"] == "cli-77"
         assert context["sync_run_id"]  # generated, and not the placeholder ""
+
+
+class _ReplaceCapableDestination(FakeDestination):
+    def supported_modes(self) -> frozenset[str]:
+        return frozenset({"replace"})
+
+
+def test_extract_limit_refuses_replace_before_touching_the_destination(tmp_path: Path) -> None:
+    sync = _make_sync()
+    sync.sync.mode = "replace"
+    source, dest = FakeSource([{"id": 1}]), _ReplaceCapableDestination()
+
+    with pytest.raises(ValueError, match="not allowed with sync.mode: replace"):
+        run_sync(sync, source, dest, _make_profile(), tmp_path, extract_limit=1)
+
+    assert dest.calls == []
+
+
+def test_extract_limit_still_previews_a_replace_dry_run(tmp_path: Path) -> None:
+    sync = _make_sync()
+    sync.sync.mode = "replace"
+    source, dest = FakeSource([{"id": 1}, {"id": 2}]), _ReplaceCapableDestination()
+
+    result = run_sync(sync, source, dest, _make_profile(), tmp_path, dry_run=True, extract_limit=1)
+
+    assert result.failed == 0
+    assert dest.calls == []
