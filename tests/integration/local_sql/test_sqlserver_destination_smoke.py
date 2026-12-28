@@ -685,6 +685,86 @@ def test_sqlserver_replace_swap_delete_guard_preserves_live_table(sqlserver: Any
     assert _tables_like(sqlserver, "drt_sqlserver_replace_swap_guard__drt_swap[_]%") == []
 
 
+def test_sqlserver_replace_swap_lock_matches_literal_and_database_env(
+    sqlserver: Any, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    table = "dbo.drt_sqlserver_replace_swap_lock_identity"
+    _drop(sqlserver, table)
+    _execute(sqlserver, f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL)")
+    literal = _config(sqlserver, table, database="tempdb")
+    monkeypatch.setenv("DRT_SQLSERVER_DATABASE", "tempdb")
+    from_env = literal.model_copy(
+        update={"database": None, "database_env": "DRT_SQLSERVER_DATABASE"}
+    )
+    first = SQLServerDestination()
+    second = SQLServerDestination()
+    try:
+        first._acquire_swap_lock(literal)
+        with pytest.raises(ValueError, match="already running"):
+            second._acquire_swap_lock(from_env)
+    finally:
+        first._reset_swap_state()
+        _drop(sqlserver, table)
+
+
+@pytest.mark.parametrize(
+    ("suffix", "existing_values", "records", "max_deletes", "expected"),
+    [
+        (
+            "duplicate_key",
+            "(1, N'old-a'), (1, N'old-b')",
+            [{"id": 1, "name": "new"}],
+            1,
+            [(1, "old-a"), (1, "old-b")],
+        ),
+        (
+            "null_key",
+            "(NULL, N'old')",
+            [{"id": None, "name": "new"}],
+            0,
+            [(None, "old")],
+        ),
+    ],
+)
+def test_sqlserver_replace_swap_guard_is_conservative_for_duplicate_or_null_keys(
+    sqlserver: Any,
+    suffix: str,
+    existing_values: str,
+    records: list[dict[str, Any]],
+    max_deletes: int,
+    expected: list[tuple[Any, ...]],
+) -> None:
+    table = f"dbo.drt_sqlserver_replace_swap_guard_{suffix}"
+    _drop(sqlserver, table)
+    _execute(
+        sqlserver,
+        f"CREATE TABLE {bracket_quote_ident(table)} ([id] INT NULL, [name] NVARCHAR(50) NULL)",
+    )
+    _execute(
+        sqlserver,
+        f"INSERT INTO {bracket_quote_ident(table)} VALUES {existing_values}",
+    )
+    config = _config(sqlserver, table, upsert_key=["id"])
+    options = SyncOptions(
+        mode="replace",
+        replace_strategy="swap",
+        guards={"max_deletes": max_deletes},  # type: ignore[arg-type]
+    )
+    destination = SQLServerDestination()
+    try:
+        destination.load(records, config, options)
+        with pytest.raises(GuardTripped):
+            destination.finalize_sync(config, options)
+        assert (
+            _rows(sqlserver, f"SELECT [id], [name] FROM {bracket_quote_ident(table)} ORDER BY [id]")
+            == expected
+        )
+    finally:
+        _drop(sqlserver, table)
+        for transient in _tables_like(sqlserver, f"{table.rsplit('.', 1)[1]}__drt[_]%"):
+            _drop(sqlserver, f"dbo.{transient}")
+
+
 def test_sqlserver_replace_truncate_refuses_foreign_key_reference_before_delete(
     sqlserver: Any,
 ) -> None:

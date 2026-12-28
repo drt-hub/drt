@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import subprocess
@@ -23,6 +24,7 @@ from drt.destinations.sqlserver import (
     _serialize_value,
     _split_table,
 )
+from drt.engine.guards import GuardTripped
 
 
 class DataError(Exception):
@@ -85,6 +87,35 @@ def test_replace_swap_lock_refuses_a_second_run_and_is_released(result: int) -> 
 
     assert "sp_getapplock" in cur.execute.call_args.args[0]
     conn.close.assert_called_once()
+
+
+def test_replace_swap_lock_uses_the_resolved_case_insensitive_database_name() -> None:
+    literal_conn, literal_cur = _connection()
+    env_conn, env_cur = _connection()
+    literal_cur.fetchone.return_value = (0,)
+    env_cur.fetchone.return_value = (0,)
+    literal_config = _config(database="Warehouse")
+    env_config = _config(database=None, database_env="MSSQL_DATABASE")
+
+    with (
+        patch.dict(os.environ, {"MSSQL_DATABASE": "warehouse"}),
+        patch.object(
+            SQLServerDestination,
+            "_connect",
+            side_effect=[literal_conn, env_conn],
+        ),
+    ):
+        literal_destination = SQLServerDestination()
+        _REAL_ACQUIRE_SWAP_LOCK(literal_destination, literal_config)
+        literal_destination._reset_swap_state()
+
+        env_destination = SQLServerDestination()
+        _REAL_ACQUIRE_SWAP_LOCK(env_destination, env_config)
+        env_destination._reset_swap_state()
+
+    expected = "drt_swap:" + hashlib.sha1(b"warehouse.dbo.users").hexdigest()
+    assert literal_cur.execute.call_args.args[1] == (expected,)
+    assert env_cur.execute.call_args.args[1] == (expected,)
 
 
 def _connection() -> tuple[MagicMock, MagicMock]:
@@ -2769,7 +2800,49 @@ def test_replace_and_swap_helpers_are_implemented() -> None:
     old = destination._old_name("dbo.users", shadow)
     assert re.fullmatch(r"dbo\.users__drt_old_[0-9a-f]{8}", old)
     assert destination._build_drop_table("dbo.shadow") == "DROP TABLE IF EXISTS [dbo].[shadow]"
-    assert "NOT EXISTS" in destination._build_swap_delete_count("dbo.target", "dbo.shadow", ["id"])
+    assert destination._build_swap_delete_count("dbo.target", "dbo.shadow", ["id"]) == (
+        "SELECT COUNT(*) FROM [dbo].[target]"
+    )
+
+
+@pytest.mark.parametrize("case", ["duplicate key", "NULL key"])
+def test_replace_swap_guard_fails_closed_for_non_unique_or_null_keys(case: str) -> None:
+    del case
+    destination = SQLServerDestination()
+    destination._swap_shadow_created = True
+    destination._swap_table = "dbo.users"
+    destination._swap_shadow_name = "dbo.users__drt_swap_deadbeef"
+    conn = MagicMock()
+    cur = conn.cursor.return_value
+    last_statement = ""
+
+    def execute(statement: str, params: Any = None) -> None:
+        del params
+        nonlocal last_statement
+        last_statement = statement
+
+    def fetchone() -> tuple[int]:
+        # A key anti-join sees no missing key for the duplicate/NULL fixtures;
+        # a conservative row count must see the two live rows.
+        return (0,) if "NOT EXISTS" in last_statement else (2,)
+
+    cur.execute.side_effect = execute
+    cur.fetchone.side_effect = fetchone
+    options = SyncOptions(
+        mode="replace",
+        replace_strategy="swap",
+        guards={"max_deletes": 1},  # type: ignore[arg-type]
+    )
+
+    with (
+        patch.object(destination, "_dialect_connect", return_value=conn),
+        patch.object(destination, "_lock_swap_tables"),
+        patch.object(destination, "_complete_swap") as complete_swap,
+        pytest.raises(GuardTripped),
+    ):
+        destination.finalize_sync(_config(upsert_key=["id"]), options)
+
+    complete_swap.assert_not_called()
 
 
 @patch.object(SQLServerDestination, "_connect")

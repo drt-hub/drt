@@ -201,7 +201,10 @@ class SQLServerDestination(BaseSqlDestination):
     def _acquire_swap_lock(self, config: SQLServerDestinationConfig) -> None:
         """Keep a stale concurrent run from replacing a newer successful swap."""
         schema, table = _split_table(config.table, config.schema_)
-        key = f"{config.database}.{schema}.{table}".casefold()
+        database = resolve_env(config.database, config.database_env)
+        if not database:
+            raise ValueError("SQL Server destination: database could not be resolved.")
+        key = f"{database}.{schema}.{table}".casefold()
         resource = "drt_swap:" + hashlib.sha1(key.encode()).hexdigest()
         lock_conn = self._connect(config)
         try:
@@ -2321,17 +2324,13 @@ class SQLServerDestination(BaseSqlDestination):
         return True
 
     def _build_swap_delete_count(self, table: str, shadow: str, upsert_cols: list[str]) -> Any:
-        equality = " AND ".join(
-            "(l.{column} = s.{column} OR (l.{column} IS NULL AND s.{column} IS NULL))".format(
-                column=bracket_quote_ident_part(column)
-            )
-            for column in upsert_cols
-        )
-        return (
-            f"SELECT COUNT(*) FROM {bracket_quote_ident(table)} AS l "
-            f"WHERE NOT EXISTS (SELECT 1 FROM {bracket_quote_ident(shadow)} AS s "
-            f"WHERE {equality})"
-        )
+        del shadow, upsert_cols
+        # Replace mode deliberately does not require a unique or non-NULL key.
+        # An anti-join can therefore count one shadow row as a match for several
+        # live rows and undercount the rows that the table replacement removes.
+        # Count every live row instead: it is an upper bound for the destructive
+        # operation and makes the change guard fail closed.
+        return f"SELECT COUNT(*) FROM {bracket_quote_ident(table)}"
 
     @staticmethod
     def _sql_nliteral(value: str) -> str:
