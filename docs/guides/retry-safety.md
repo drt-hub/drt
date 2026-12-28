@@ -27,6 +27,17 @@ cannot establish completion; SQL Server reports it for ambiguous transaction
 commit or connection failures, and DuckDB reports it when transaction
 begin/commit/rollback state cannot be proven.
 
+## Re-running a failed append
+
+State and the watermark advance only when the whole run completes. If an
+append-only sync (`insert`) commits some batches and a later batch then fails
+with an error that is not tied to single rows, the next run extracts the same
+range again and appends the committed rows a second time
+([#1439](https://github.com/drt-hub/drt/issues/1439)). drt keeps this behaviour
+on purpose: advancing the watermark to the last committed batch could lose rows,
+because extraction is not guaranteed to be ordered by the cursor. Use a keyed
+`upsert` / `merge` where a rerun must not duplicate rows.
+
 ## Destinations covered so far
 
 | Destination / operation | Classification | Replay or reconciliation identity | Scope and duplicate risk |

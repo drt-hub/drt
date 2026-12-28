@@ -293,7 +293,7 @@ destination:                # required: see Destination Configs below
   # ... destination-specific fields
 
 sync:                       # optional: all fields have defaults
-  mode: full                # "full" (default) | "incremental" | "upsert" | "replace" | "mirror". replace/mirror: Postgres, MySQL, ClickHouse, Snowflake, Databricks, BigQuery; SQL Server supports replace with truncate only, not mirror
+  mode: full                # "full" (default) | "incremental" | "upsert" | "replace" | "mirror". replace/mirror: Postgres, MySQL, ClickHouse, Snowflake, Databricks, BigQuery; SQL Server supports truncate replace and staged destination mirror
   replace_strategy: truncate # "truncate" (default) | "swap"; only valid with mode: replace; SQL Server accepts truncate only
   match_policy: upsert      # optional (#757): "upsert" (default) | "update_only" (only touch rows that already exist — no-match rows are SKIPPED, counted in SyncResult.skipped with a skipped_no_match breakdown; `drt run` prints "N skipped (M no match)" and --output json adds rows_skipped / rows_skipped_no_match) | "create_only" (only insert rows that don't exist — existing rows untouched). Applies to the upsert write path (mode: full/upsert/incremental); rejected for replace/mirror; fails fast on destinations that don't implement it. Postgres + MySQL + DuckDB + HubSpot + Intercom + Klaviyo profiles + Pipedrive + Salesforce Bulk (Salesforce requires destination.operation: upsert; create_only needs a custom writable external ID); other SaaS destinations follow per-PR
   write_policy: overwrite  # optional (#1238): "overwrite" (default) | "fill_empty"; fill only NULL/blank destination values, new rows in full; rejected for replace
@@ -310,7 +310,7 @@ sync:                       # optional: all fields have defaults
     window: 1d              # positive duration for timestamp cursors, positive int for numeric
     start: "2025-01-01T00:00:00Z" # required first-run lower bound
     end: "2025-04-01T00:00:00Z"   # optional fixed exclusive ceiling
-  hooks:                    # pre_extract/PostgreSQL post_load execute in drt run, opted-in MCP, and opted-in serve
+  hooks:                    # pre_extract/PostgreSQL/MySQL post_load execute in drt run, opted-in MCP, and opted-in serve
     pre_extract:            # source hook; ordered, non-empty object list
       - sql: "CALL refresh_stage('{{ sync_name }}', '{{ run_id }}')"
         timeout: 5m         # optional; default 5m, positive, maximum 1h
@@ -472,7 +472,11 @@ strict phase-aware rendering and is not affected by CLI/MCP invocation vars.
 the SQL source connectors listed in `docs/guides/sync-hooks.md`; dry-run, plan,
 exact replay, and backfill skip it. PostgreSQL `post_load` executes once after
 destination finalization and guards, before state promotion. MySQL `post_load`
-is rejected because MySQL has no server-side statement timeout for DML.
+uses a bounded second-session `KILL QUERY` watchdog for DML and rejects DDL and
+transaction-control statements because MySQL may implicitly commit them. If the
+kill cannot be issued, the hook outcome is unknown because the statement may
+still be running. Rollback applies only to transactional tables such as InnoDB;
+drt does not inspect table engines.
 `on_run_start` and `on_run_end` remain validated but unexecuted until later ADR
 0022 slices. `drt run` opts into hooks and realtime AI by design. MCP and
 `drt serve` use the same runner only when the server owner starts them with
