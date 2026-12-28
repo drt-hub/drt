@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import signal
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -158,3 +159,31 @@ def test_on_run_end_reports_failed_when_the_run_raises_after_on_run_start(
 
     assert result.exit_code != 0
     assert phases == [("on_run_start", "running"), ("on_run_end", "failed")]
+
+
+def test_sigterm_during_on_run_start_unwinds_the_hook(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _project(
+        tmp_path,
+        monkeypatch,
+        {"on_run_start": [{"sql": "CALL begin()"}]},
+        {"plain.yml": _sync("plain")},
+    )
+    unwound: list[str] = []
+    before = signal.getsignal(signal.SIGTERM)
+
+    def terminate(*_args: object, **_kwargs: object) -> list[object]:
+        try:
+            signal.raise_signal(signal.SIGTERM)
+        except KeyboardInterrupt:
+            unwound.append("cancelled")
+            raise
+        return []
+
+    with patch("drt.cli.commands.run.run_project_hook", side_effect=terminate):
+        result = _invoke()
+
+    assert unwound == ["cancelled"]
+    assert result.exit_code != 0
+    assert signal.getsignal(signal.SIGTERM) == before

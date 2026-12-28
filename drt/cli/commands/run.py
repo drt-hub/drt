@@ -100,6 +100,11 @@ from drt.cli._logging import _configure_json_logging  # noqa: E402
 # ---------------------------------------------------------------------------
 
 
+def _interrupt_on_sigterm(signum: int, _frame: Any) -> None:
+    """Unwind like Ctrl-C so a running hook can cancel its warehouse job."""
+    raise KeyboardInterrupt
+
+
 def _force_exit(signum: int) -> None:
     """Hard-exit after the shutdown grace period, leaving no paid AI call behind."""
     # Only loaded when a sync uses that provider; never import it from here.
@@ -1279,7 +1284,10 @@ def run(
             }
 
         # Project hooks form the invocation barrier. No watermark reset or
-        # sync submission happens until on_run_start completes.
+        # sync submission happens until on_run_start completes. The graceful
+        # shutdown handlers are installed later, so SIGTERM would otherwise
+        # kill the process without cancelling the hook's job.
+        previous_sigterm = signal.signal(signal.SIGTERM, _interrupt_on_sigterm)
         try:
             run_project_hook(
                 source,
@@ -1301,6 +1309,8 @@ def run(
             # flowing through reporting so JSON stdout and run_results.json are
             # complete before the non-zero exit is raised.
             syncs = []
+        finally:
+            signal.signal(signal.SIGTERM, previous_sigterm)
         if run_hook_failure is None:
             run_hooks_completed = True
 
