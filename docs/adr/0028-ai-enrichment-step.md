@@ -683,9 +683,17 @@ The batch sidecar is an additive capability beside the existing
 atomic create/update/claim semantics for a sync-scoped record. A pending record
 contains only what is needed to recover safely: sync/run identifiers, config
 fingerprint, batch ID when known, creation/expiry metadata, the custom-ID
-manifest, and the **post-mask row snapshot** plus cursor/identity metadata needed
-to finish the normal destination path. It must not contain the unmasked source
-row, API key, raw exception text or a prompt preview.
+manifest, and the **complete post-mask row** plus cursor/identity metadata needed
+to finish the normal destination path. `post_mask_row` is the user's full row
+after `sync.mask` has run: masking transforms only the fields configured by the
+user, so every other column remains unchanged and is persisted verbatim. The
+sidecar can therefore contain any unmasked user column, including a sensitive
+value that the user chose not to mask. Local state stores it at
+`.drt/state/ai-batch/<sync>.json`; GCS and S3 store it in the equivalent
+conditional object-store namespace. The engine must not pass the pre-mask
+source row, and the sidecar itself cannot prove that the caller applied
+`sync.mask`. It also must not contain an API key, raw exception text or a
+prompt preview.
 
 Submission is a one-way state machine:
 
@@ -804,9 +812,10 @@ operator deletes the batch under the provider's documented lifecycle. drt must
 document this alongside the existing `sync.mask` requirement and must not imply
 that masking is optional because the API is discounted.
 
-The drt batch sidecar can contain masked row snapshots and validated model
-outputs. It inherits the configured state backend's encryption, access control,
-retention and object-store conditional-write policy. The implementation must:
+The drt batch sidecar can contain the complete post-mask row snapshot—including
+columns that `sync.mask` did not transform—and validated model outputs. It
+inherits the configured state backend's encryption, access control, retention
+and object-store conditional-write policy. The implementation must:
 
 - exclude prompts, outputs, row snapshots, API keys and raw provider errors from
   logs, alerts, plans, `run_results.json` and generic DLQ records;
@@ -894,7 +903,7 @@ not claim live Message Batches compatibility.
 | 1 | Config and capability seam | Add `mode: batch`, bounded `batch` settings and an additive batch-capability protocol; reject unsupported providers/backends before spend; preserve frozen Protocols and lazy imports. |
 | 2 | Durable batch sidecar | Add atomic prepared/submitting/accepted/in-progress/ended state, custom-ID manifests, leases, config fingerprints, crash-resume reads and `submission_unknown` blocking; cover local/GCS/S3 only where their conditional-write guarantees are proven. |
 | 3 | Anthropic adapter | Implement pinned Message Batches create/retrieve/results operations, request-size partitioning, streamed JSONL parsing, status/result types and SDK retry disablement behind a fakeable client. Record verified versus unverified API assumptions in adapter tests/docs. |
-| 4 | Engine integration | Implement preflight guards, skip/cache interaction, submit → poll → custom-ID mapping, sequential multi-batch execution, existing row merge, destination path, watermark rules and `on_error` behavior. |
+| 4 | Engine integration | Implement preflight guards, skip/cache interaction, submit → poll → custom-ID mapping, sequential multi-batch execution, existing row merge, destination path, watermark rules and `on_error` behavior. The engine PR must add an end-to-end test proving the persisted snapshot holds masked values only; the sidecar cannot prove masking itself. |
 | 5 | Recovery, privacy and CLI surfaces | Add bounded status/cleanup diagnostics, pending/submission-unknown messaging, redaction, DLQ categories and explicit dry-run/plan/apply/`--exact` behavior without exposing payloads. |
 | 6 | Owner-approved live smoke and release docs | Run the pinned non-production smoke with explicit limits, document provider retention/cleanup and operational recovery, and only then decide whether the proposed amendment can be accepted. |
 
