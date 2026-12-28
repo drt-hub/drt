@@ -27,7 +27,7 @@ import json
 import os
 import re
 from collections.abc import Iterable, Iterator, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from itertools import chain
 from typing import Any, TypeAlias
 
@@ -361,10 +361,6 @@ class AnthropicAdapter(AiClient):
     api_key_env: str = "ANTHROPIC_API_KEY"
     max_requests: int = 1000
     max_body_bytes: int = _DEFAULT_BATCH_BODY_BYTES
-    _batch_schemas: dict[str, dict[str, dict[str, Any]]] = field(
-        default_factory=dict, init=False, repr=False
-    )
-    _batch_key_envs: dict[str, str] = field(default_factory=dict, init=False, repr=False)
 
     def __post_init__(self) -> None:
         if not 0 < self.max_requests <= _MAX_BATCH_REQUESTS:
@@ -681,21 +677,17 @@ class AnthropicAdapter(AiClient):
                 request_sent=True,
                 error_code="delivery_unknown",
             )
-        self._batch_schemas[batch_id] = {
-            custom_id: dict(request.output_schema) for custom_id, request in requests
-        }
-        self._batch_key_envs[batch_id] = api_key_env
         return AiBatchHandle(batch_id)
 
-    def _request_for_batch_id(self, batch_id: str) -> AiRequest:
+    def _request_for_batch_id(self, batch_id: str, *, api_key_env: str) -> AiRequest:
         if not isinstance(batch_id, str) or not batch_id or "/" in batch_id or "\\" in batch_id:
             raise ValueError("Anthropic batch ID is invalid.")
-        return AiRequest(
-            "", "", {}, api_key_env=self._batch_key_envs.get(batch_id, self.api_key_env)
-        )
+        if not isinstance(api_key_env, str) or not api_key_env:
+            raise ValueError("Anthropic batch api_key_env must be a non-empty string.")
+        return AiRequest("", "", {}, api_key_env=api_key_env)
 
-    def retrieve_batch_status(self, batch_id: str) -> AiBatchStatus:
-        request = self._request_for_batch_id(batch_id)
+    def retrieve_batch_status(self, batch_id: str, *, api_key_env: str) -> AiBatchStatus:
+        request = self._request_for_batch_id(batch_id, api_key_env=api_key_env)
         try:
             response = self._batch_client(request).retrieve(batch_id)
         except Exception as exc:  # noqa: BLE001 - provider text is secret-bearing
@@ -717,16 +709,22 @@ class AnthropicAdapter(AiClient):
             )
         return AiBatchStatus(batch_id, status)
 
-    def stream_batch_results(self, batch_id: str) -> Iterator[AiBatchResult]:
-        """Parse results as JSONL and map them by custom ID, never position."""
-        schemas = self._batch_schemas.get(batch_id)
-        if schemas is None:
-            raise _BatchProtocolError(
-                "Anthropic batch results require the submitted custom-ID manifest."
-            )
-        request = self._request_for_batch_id(batch_id)
+    def stream_batch_results(
+        self,
+        batch_id: str,
+        *,
+        output_schema: dict[str, Any],
+        expected_custom_ids: Iterable[str],
+        api_key_env: str,
+    ) -> Iterator[AiBatchResult]:
+        """Validate the complete JSONL stream before yielding any result."""
+        expected = set(expected_custom_ids)
+        if any(not isinstance(custom_id, str) for custom_id in expected):
+            raise _BatchProtocolError("Anthropic batch expected custom IDs are invalid.")
+        request = self._request_for_batch_id(batch_id, api_key_env=api_key_env)
         api = self._batch_client(request)
         seen: set[str] = set()
+        results: list[AiBatchResult] = []
         try:
             stream = api.results(batch_id)
             for payload in self._batch_result_payloads(stream):
@@ -737,7 +735,7 @@ class AnthropicAdapter(AiClient):
                     raise _BatchProtocolError(
                         "Anthropic batch results contain duplicate custom_id values."
                     )
-                if custom_id not in schemas:
+                if custom_id not in expected:
                     raise _BatchProtocolError(
                         "Anthropic batch results contain an unknown custom_id."
                     )
@@ -746,7 +744,7 @@ class AnthropicAdapter(AiClient):
                     raise _BatchProtocolError("Anthropic batch result has no result type.")
                 result_type = result["type"]
                 if result_type == "succeeded":
-                    outcome = _batch_outcome(result.get("message"), schemas[custom_id])
+                    outcome = _batch_outcome(result.get("message"), output_schema)
                 elif result_type in {"errored", "expired", "canceled"}:
                     outcome = AiOutcome("delivery_unknown", error_category=f"batch_{result_type}")
                 else:
@@ -754,7 +752,7 @@ class AnthropicAdapter(AiClient):
                         "Anthropic batch result has an unsupported result type."
                     )
                 seen.add(custom_id)
-                yield AiBatchResult(custom_id, outcome)
+                results.append(AiBatchResult(custom_id, outcome))
         except AiProviderError:
             raise
         except _BatchProtocolError:
@@ -767,11 +765,12 @@ class AnthropicAdapter(AiClient):
             ) from None
         except Exception as exc:  # noqa: BLE001 - provider text is secret-bearing
             raise self._batch_error(exc, operation="results retrieval", creation=False) from None
-        missing = set(schemas) - seen
+        missing = expected - seen
         if missing:
             raise _BatchProtocolError(
                 "Anthropic batch results are missing one or more custom_id values."
             )
+        yield from results
 
     def _batch_result_payloads(self, stream: Any) -> Iterator[dict[str, Any]]:
         if hasattr(stream, "iter_lines"):

@@ -85,9 +85,19 @@ def test_batch_create_retrieve_and_stream_results_use_fakeable_client() -> None:
 
     handle = adapter.submit_batch([("row_a", _request()), ("row_b", _request("second"))])
     assert handle.batch_id == "msgbatch_1"
-    assert adapter.retrieve_batch_status(handle.batch_id) == AiBatchStatus("msgbatch_1", "ended")
+    restarted = _adapter(fake)
+    assert restarted.retrieve_batch_status(
+        handle.batch_id, api_key_env="TEST_ANTHROPIC_KEY"
+    ) == AiBatchStatus("msgbatch_1", "ended")
 
-    results = list(adapter.stream_batch_results(handle.batch_id))
+    results = list(
+        restarted.stream_batch_results(
+            handle.batch_id,
+            output_schema=_SCHEMA,
+            expected_custom_ids=["row_a", "row_b"],
+            api_key_env="TEST_ANTHROPIC_KEY",
+        )
+    )
     assert [result.custom_id for result in results] == ["row_b", "row_a"]
     assert results[0].outcome == AiOutcome("delivery_unknown", error_category="batch_errored")
     assert results[1].outcome.output == {"label": "ok"}
@@ -132,7 +142,31 @@ def test_batch_results_reject_duplicate_unknown_and_missing_ids(
     adapter = _adapter(fake)
     adapter.submit_batch([("row_a", _request()), ("row_b", _request())])
     with pytest.raises(ValueError, match=message):
-        list(adapter.stream_batch_results("msgbatch_1"))
+        list(
+            adapter.stream_batch_results(
+                "msgbatch_1",
+                output_schema=_SCHEMA,
+                expected_custom_ids=["row_a", "row_b"],
+                api_key_env="TEST_ANTHROPIC_KEY",
+            )
+        )
+
+
+def test_truncated_batch_results_yield_nothing_before_missing_id_error() -> None:
+    fake = _FakeBatches()
+    fake.result_lines = [json.dumps({"custom_id": "row_a", "result": {"type": "canceled"}})]
+    adapter = _adapter(fake)
+
+    results: list[Any] = []
+    with pytest.raises(ValueError, match="missing one or more"):
+        for result in adapter.stream_batch_results(
+            "msgbatch_1",
+            output_schema=_SCHEMA,
+            expected_custom_ids=["row_a", "row_b"],
+            api_key_env="TEST_ANTHROPIC_KEY",
+        ):
+            results.append(result)
+    assert results == []
 
 
 def test_batch_create_failure_is_safe_and_never_retried() -> None:

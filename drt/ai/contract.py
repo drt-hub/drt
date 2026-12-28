@@ -8,7 +8,7 @@ without installing the optional ``ai`` extra.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Iterable, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Literal, NoReturn, Protocol, runtime_checkable
 
@@ -151,9 +151,16 @@ class BatchCapableAiClient(AiClient, Protocol):
 
     def submit_batch(self, requests: list[tuple[str, AiRequest]]) -> AiBatchHandle: ...
 
-    def retrieve_batch_status(self, batch_id: str) -> AiBatchStatus: ...
+    def retrieve_batch_status(self, batch_id: str, *, api_key_env: str) -> AiBatchStatus: ...
 
-    def stream_batch_results(self, batch_id: str) -> Iterator[AiBatchResult]: ...
+    def stream_batch_results(
+        self,
+        batch_id: str,
+        *,
+        output_schema: dict[str, Any],
+        expected_custom_ids: Iterable[str],
+        api_key_env: str,
+    ) -> Iterator[AiBatchResult]: ...
 
 
 @dataclass
