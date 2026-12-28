@@ -163,7 +163,7 @@ def test_run_hook_rejects_invalid_source_outcomes(
 
 def test_safe_outcome_falls_back_when_exception_outcome_is_invalid() -> None:
     error = SqlHookExecutionError(HookStatementOutcome("on_run_end", 0, "success", 0.0, None))
-    error.outcome = object()
+    setattr(error, "outcome", object())
 
     outcome = run_hooks._safe_outcome(error, phase="on_run_end", index=3)
 

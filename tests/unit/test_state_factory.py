@@ -15,11 +15,14 @@ from drt.state.manager import LocalStateManager
 
 
 def test_local_backend_returns_existing_local_implementations(tmp_path: Path) -> None:
+    from drt.state.ai_batch import LocalAiBatchStore
+
     bundle = build_state_bundle(ProjectConfig(name="test"), tmp_path)
 
     assert isinstance(bundle.state, LocalStateManager)
     assert isinstance(bundle.history, LocalHistoryManager)
     assert isinstance(bundle.dlq, LocalDlqStore)
+    assert isinstance(bundle.ai_batch, LocalAiBatchStore)
 
 
 def test_same_project_and_config_return_same_instances(tmp_path: Path) -> None:
@@ -137,6 +140,7 @@ def test_s3_backend_requires_bucket() -> None:
 
 def test_gcs_backend_builds_object_store_bundle(tmp_path: Path) -> None:
     from drt.state._objectstore import (
+        ObjectStoreAiBatchStore,
         ObjectStoreDlqBackend,
         ObjectStoreHistoryStore,
         ObjectStoreStateStore,
@@ -152,6 +156,7 @@ def test_gcs_backend_builds_object_store_bundle(tmp_path: Path) -> None:
     assert isinstance(bundle.state, ObjectStoreStateStore)
     assert isinstance(bundle.history, ObjectStoreHistoryStore)
     assert isinstance(bundle.dlq, ObjectStoreDlqBackend)
+    assert isinstance(bundle.ai_batch, ObjectStoreAiBatchStore)
     assert bundle.state._client is bundle.history._client is bundle.dlq._client
     assert bundle.history._max_entries == 123
 
@@ -255,6 +260,7 @@ def test_warehouse_backend_builds_postgres_bundle(tmp_path: Path, monkeypatch) -
     assert isinstance(bundle.dlq, PostgresWarehouseDlqBackend)
     assert bundle.state._profile is profile
     assert bundle.ledger is None
+    assert bundle.ai_batch is None
 
 
 def test_idempotency_requires_warehouse_backend() -> None:

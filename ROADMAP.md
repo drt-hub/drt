@@ -327,7 +327,7 @@ Released as **v1.3.0** on 2026-11-06. See [CHANGELOG.md](CHANGELOG.md#130---2026
 | destinations | DuckDB destination, local file, insert/keyed merge, managed tables, and type-fidelity checks ([#1400](https://github.com/drt-hub/drt/issues/1400)); MotherDuck URIs stay rejected |
 | destinations | ClickHouse `manage_table` / `on_schema_change` ([#760](https://github.com/drt-hub/drt/issues/760)) |
 | destinations | SQL Server destination: insert, keyed merge, managed tables, and `replace_strategy: truncate` ([#1401](https://github.com/drt-hub/drt/issues/1401)) |
-| engine | SQL hooks, [ADR 0022](docs/adr/0022-sync-hooks.md) PRs 2-4: source `pre_extract`, PostgreSQL `post_load`, shared invocation runner, and owner-controlled MCP/serve execution ([#764](https://github.com/drt-hub/drt/issues/764)) |
+| engine | SQL hooks, [ADR 0022](docs/adr/0022-sync-hooks.md) PRs 2-4: source `pre_extract` including BigQuery's bounded query jobs, PostgreSQL `post_load`, shared invocation runner, and owner-controlled MCP/serve execution ([#764](https://github.com/drt-hub/drt/issues/764), [#1431](https://github.com/drt-hub/drt/issues/1431)) |
 | CLI / MCP | Runtime-value redaction, MCP path containment, and display-only `--diff-fields` |
 
 **v1.5.x release plan (owner-approved ordering, 2026-12-20).** Each line is one small release cut when its slice is done; order follows risk and evidence, and every new capability needs real-engine tests before merge (see the capability matrix, `docs/guides/destination-capability-matrix.md`). Scope is a plan, not a promise of dates.

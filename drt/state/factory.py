@@ -8,6 +8,7 @@ from pathlib import Path
 
 from drt.config.base import ProjectConfig
 from drt.state.ai import AiCacheStore, LocalAiCacheStore
+from drt.state.ai_batch import AiBatchStore, LocalAiBatchStore
 from drt.state.audit_trail import ComplianceAuditTrail
 from drt.state.dlq import DlqBackend, LocalDlqStore
 from drt.state.history import HistoryStore, LocalHistoryManager
@@ -36,6 +37,7 @@ class StateBundle:
     # Additive AI sidecar capability.  Warehouse state backends do not expose
     # this until they can prove the required atomic compare-and-swap semantics.
     ai_cache: AiCacheStore | None = None
+    ai_batch: AiBatchStore | None = None
 
 
 _CacheKey = tuple[
@@ -130,6 +132,7 @@ def build_state_bundle(project: ProjectConfig, project_dir: Path) -> StateBundle
                     history=LocalHistoryManager(resolved_dir),
                     dlq=LocalDlqStore(resolved_dir),
                     ai_cache=LocalAiCacheStore(resolved_dir),
+                    ai_batch=LocalAiBatchStore(resolved_dir),
                 )
             elif backend == "warehouse":
                 from drt.config.credentials import (
@@ -217,6 +220,7 @@ def build_state_bundle(project: ProjectConfig, project_dir: Path) -> StateBundle
             else:
                 from drt.state._objectstore import (
                     ObjectClient,
+                    ObjectStoreAiBatchStore,
                     ObjectStoreAiCacheStore,
                     ObjectStoreDlqBackend,
                     ObjectStoreHistoryStore,
@@ -252,6 +256,7 @@ def build_state_bundle(project: ProjectConfig, project_dir: Path) -> StateBundle
                     ),
                     dlq=ObjectStoreDlqBackend(client, prefix=project.state.prefix),
                     ai_cache=ObjectStoreAiCacheStore(client, prefix=project.state.prefix),
+                    ai_batch=ObjectStoreAiBatchStore(client, prefix=project.state.prefix),
                 )
             _bundle_cache[key] = bundle
         return bundle
