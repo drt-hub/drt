@@ -2405,6 +2405,45 @@ def test_update_only_fails_when_row_count_is_unavailable(mock_connect: MagicMock
     assert "row counts suppressed" in result.row_errors[0].error_message
 
 
+@pytest.mark.parametrize("rowcount", [-1, None])
+@pytest.mark.parametrize("write_policy", ["overwrite", "fill_empty"])
+@patch.object(SQLServerDestination, "_connect")
+def test_keyed_write_rowcount_failure_never_falls_through_to_insert(
+    mock_connect: MagicMock,
+    write_policy: Literal["overwrite", "fill_empty"],
+    rowcount: int | None,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = [
+        [
+            ("id", "int", 0, 0, 0),
+            ("name", "nvarchar", 0, 0, 0),
+        ],
+        [("pk_users", "id")],
+        [("id", "Latin1_General_100_CI_AS")],
+        [("id", "int"), ("name", "nvarchar")],
+        [("id", "int"), ("name", "nvarchar")],
+    ]
+
+    def execute(statement: str, params: Any = None) -> None:
+        del params
+        if statement.startswith("UPDATE"):
+            cur.rowcount = rowcount
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+
+    result = SQLServerDestination().load(
+        [{"id": 1, "name": "Ada"}],
+        _config(mode="merge", upsert_key=["id"]),
+        SyncOptions(write_policy=write_policy),
+    )
+
+    assert (result.success, result.failed) == (0, 1)
+    assert "row counts suppressed" in result.row_errors[0].error_message
+    assert not any(call.args[0].startswith("INSERT") for call in cur.execute.call_args_list)
+
+
 @patch.object(SQLServerDestination, "_connect")
 def test_update_only_rowcount_failure_does_not_advance_incremental_watermark(
     mock_connect: MagicMock, tmp_path: Path

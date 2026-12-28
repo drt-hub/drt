@@ -1195,18 +1195,15 @@ class SQLServerDestination(BaseSqlDestination):
             )
             return False
         cur.execute(update_sql, update_values + key_values)
-        rowcount = getattr(cur, "rowcount", 0)
-        updated = isinstance(rowcount, int) and not isinstance(rowcount, bool) and rowcount > 0
-        if not updated and match_policy == "update_only":
-            # Only an explicit 0 means "no such row". With the count suppressed
-            # (SET NOCOUNT ON) an updated row would be reported as skipped.
-            if rowcount != 0:
-                raise SQLServerBatchError(
-                    "SQL Server did not report how many rows the update matched; "
-                    "match_policy 'update_only' cannot run with row counts suppressed."
-                )
-            return True
-        if not updated:
+        rowcount = getattr(cur, "rowcount", None)
+        if not isinstance(rowcount, int) or isinstance(rowcount, bool) or rowcount < 0:
+            raise SQLServerBatchError(
+                "SQL Server did not report how many rows the update matched; "
+                "keyed writes cannot continue with row counts suppressed."
+            )
+        if rowcount == 0:
+            if match_policy == "update_only":
+                return True
             cur.execute(
                 insert_sql,
                 tuple(
@@ -1216,6 +1213,7 @@ class SQLServerDestination(BaseSqlDestination):
                     for column in columns
                 ),
             )
+            return False
         return False
 
     def _replay_insert_rows(
