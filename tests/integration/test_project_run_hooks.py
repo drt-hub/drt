@@ -262,7 +262,7 @@ def test_run_end_runs_if_sync_execution_raises_after_run_start(
     assert result.exit_code == 1
     assert _events(tmp_path / "source.sqlite") == [
         ("start", 0, "running"),
-        ("end", 0, "success"),
+        ("end", 0, "failed"),
     ]
 
 
