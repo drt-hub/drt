@@ -56,6 +56,8 @@ class _FakeSqlServerCursor:
         if statement.startswith("/*") and "*/" in statement:
             statement = statement.split("*/", 1)[1].lstrip()
         params = params or ()
+        if statement == "SET NOCOUNT OFF":
+            return
         if statement.startswith("SELECT CASE WHEN COL_LENGTH"):
             self._fetchone = (1,)
             return
