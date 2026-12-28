@@ -1834,7 +1834,7 @@
       "type": "object"
     },
     "DuckDBDestinationConfig": {
-      "description": "Local-file DuckDB destination configuration (ADR 0026).",
+      "description": "Local-file DuckDB destination configuration (ADR 0026).\n\n``sync.mode: mirror`` uses this destination's keyed merge path and requires\n``upsert_key``; replace and the other mirror strategies are rejected by the\nenclosing sync config.",
       "properties": {
         "type": {
           "const": "duckdb",
@@ -5216,7 +5216,7 @@
       "type": "object"
     },
     "SQLServerDestinationConfig": {
-      "description": "SQL Server destination using the repository's ``pymssql`` stack.",
+      "description": "SQL Server destination using the repository's ``pymssql`` stack.\n\n``sync.mode: mirror`` is supported by the destination implementation with\na staged destination diff; it requires ``upsert_key`` and uses the\ndestination strategy without scope.",
       "properties": {
         "type": {
           "const": "sqlserver",
