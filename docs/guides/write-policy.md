@@ -158,6 +158,24 @@ for scalar `STRING` columns and omits the `TRIM` branch for every other type.
 
 ## Seeing what is kept
 
+`drt run --dry-run --diff` applies `sync.match_policy` when it compares
+queryable PostgreSQL and MySQL destinations, using the same existing-row test
+as the write path. `update_only` therefore omits source rows with no target
+match instead of previewing them as creates; `create_only` omits rows that
+already exist instead of previewing them as updates. This is limited to those
+two destinations because they can read the target rows for a true diff. The
+other destinations that support `match_policy` (HubSpot, Intercom, Klaviyo,
+Pipedrive, and Salesforce Bulk) do not have destination diff read-back, and
+`drt plan` remains unavailable for every non-`upsert` match policy. SQL Server
+and DuckDB remain unsupported for `match_policy`.
+
+Key matching in this preview uses Python tuple equality on the values returned
+by the destination read, as it did before `match_policy` filtering was added.
+It does not reproduce every database equality rule, so type coercion,
+case-insensitive collations, and `NULL` key semantics can make a preview's
+classification differ from the live PostgreSQL/MySQL write. Treat the keyed
+diff as a best-effort preview for those schemas.
+
 For PostgreSQL, MySQL, Snowflake, and Databricks, `drt run --dry-run --diff` and
 `drt plan` apply the policy when they compare: a column the destination already
 holds is not reported as an update, and the number of kept values is shown

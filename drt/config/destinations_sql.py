@@ -27,7 +27,12 @@ _DUCKDB_MEMORY_DATABASES = {"", ":memory:"}
 
 
 class DuckDBDestinationConfig(DescribableConfig):
-    """Local-file DuckDB destination configuration (ADR 0026)."""
+    """Local-file DuckDB destination configuration (ADR 0026).
+
+    ``sync.mode: mirror`` uses this destination's keyed merge path and requires
+    ``upsert_key``; replace and the other mirror strategies are rejected by the
+    enclosing sync config.
+    """
 
     _detail_is_public = True
 
@@ -35,6 +40,7 @@ class DuckDBDestinationConfig(DescribableConfig):
     database: str
     table: str
     mode: Literal["insert", "merge"] = "insert"
+    # Required for mode: merge and sync.mode: mirror.
     upsert_key: list[str] | None = None
     manage_table: StrictBool = False
     on_schema_change: Literal["fail", "ignore", "append_new_columns"] = "fail"
@@ -326,7 +332,12 @@ class MySQLDestinationConfig(BaseSqlDestinationConfig):
 
 
 class SQLServerDestinationConfig(DescribableConfig):
-    """SQL Server destination using the repository's ``pymssql`` stack."""
+    """SQL Server destination using the repository's ``pymssql`` stack.
+
+    ``sync.mode: mirror`` is supported by the destination implementation with
+    a staged destination diff; it requires ``upsert_key`` and uses the
+    destination strategy without scope.
+    """
 
     _detail_is_public = True
 

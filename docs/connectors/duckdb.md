@@ -41,8 +41,12 @@ The database file itself must already exist in both cases: drt never creates it,
 a mistyped path fails instead of writing to a new, empty database. To create one:
 `python -c "import duckdb; duckdb.connect('app.duckdb').close()"`.
 
-This first slice supports append-only `insert` and keyed `merge` using parameterized,
-transactional batches:
+The destination supports append-only `insert`, keyed `merge`, and
+destination-strategy `sync.mode: mirror` using parameterized, transactional
+batches. Mirror requires `destination.upsert_key`; it upserts every observed
+source row, then deletes destination rows whose key was not observed. The delete
+is skipped for an empty, interrupted, limited, or partially failed run, and
+runtime delete guards are transactional.
 
 ```yaml
 destination:
@@ -53,18 +57,31 @@ destination:
   upsert_key: [id]            # required for merge; PRIMARY KEY or UNIQUE
 ```
 
+For mirror, set the sync mode and keep the same key:
+
+```yaml
+sync:
+  mode: mirror
+destination:
+  type: duckdb
+  database: ./data/warehouse.duckdb
+  table: main.users
+  upsert_key: [id]
+```
+
 Relative destination paths resolve against the project directory. Empty and
 `:memory:` databases are rejected because each load opens a fresh connection.
 `md:`, `motherduck:` and `scheme://` database URIs are rejected; MotherDuck
 support lands only after the live verification planned in ADR 0026 PR 7. The
 destination supports opt-in managed `CREATE TABLE` / nullable `ADD COLUMN`
-DDL, but not replace/mirror, backfill or hooks. `drt test`,
+DDL, but not `replace`, tracked/diff mirror strategies, mirror scope, backfill
+or hooks. `drt test`,
 `drt run --dry-run --diff`, and `drt plan` read existing target rows through a
 read-only DuckDB connection; these commands never create the database file or
 write to it. `destination.table` is either `table` or `schema.table`; three-part
 `catalog.schema.table` names are rejected because this local destination has no
 catalog support. DuckDB destination planning is available for the supported
-insert/merge write shapes when the sync has an `upsert_key`.
+insert/merge/mirror write shapes when the sync has an `upsert_key`.
 
 A preview checks each value against its column type. It does not predict rows that the
 load rejects for a duplicate `upsert_key` within a batch or a NULL in a `NOT NULL`
