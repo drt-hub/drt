@@ -1685,7 +1685,7 @@ class SQLServerDestination(BaseSqlDestination):
     def _managed_validate_upsert_constraint(
         self, cur: Any, config: SQLServerDestinationConfig, upsert_keys: list[str]
     ) -> None:
-        if config.mode != "merge" or not upsert_keys:
+        if not upsert_keys:
             return
         schema, table = _split_table(config.table, config.schema_)
         cur.execute(self._merge_constraint_query(), (schema, table))

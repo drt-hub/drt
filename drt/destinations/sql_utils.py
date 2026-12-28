@@ -13,6 +13,19 @@ from drt.config.models import DestinationConfig, SyncOptions
 from drt.config.query_tags import render_comment_header
 
 
+def effective_write_mode(config: Any, sync_options: SyncOptions) -> str | None:
+    """Return the destination write mode after sync-level overrides.
+
+    ``sync.mode: mirror`` always writes through the keyed merge path, even when
+    a destination's own mode defaults to ``insert``. Managed-table planning
+    must use this same effective mode as the runtime writer when deciding
+    whether to create and validate an ``upsert_key`` constraint.
+    """
+    if sync_options.mode == "mirror":
+        return "merge"
+    return getattr(config, "mode", None)
+
+
 def backtick_quote_ident(table: str) -> str:
     """Backtick-quote a (possibly qualified) identifier.
 
