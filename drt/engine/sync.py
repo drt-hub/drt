@@ -47,7 +47,6 @@ from drt.config.base import QueryTaggingConfig
 from drt.config.duration import parse_duration
 from drt.config.hooks import (
     BIGQUERY_SOURCE_HOOKS_UNSUPPORTED,
-    MYSQL_DESTINATION_HOOKS_UNSUPPORTED,
     HookPhase,
     destination_hook_type_supported,
     ensure_sync_hook_capabilities,
@@ -206,11 +205,7 @@ def ensure_sync_hooks_allowed(
                 raise ValueError(f"{phase} hooks are not executed yet.")
     actual_destination_type = destination_type or sync.destination.type
     if has_post_load_hook and not destination_hook_type_supported(actual_destination_type):
-        raise ValueError(
-            MYSQL_DESTINATION_HOOKS_UNSUPPORTED
-            if actual_destination_type == "mysql"
-            else f"post_load is not supported for {actual_destination_type} yet."
-        )
+        raise ValueError(f"post_load is not supported for {actual_destination_type} yet.")
     if sync.sync.hooks is not None and not allow_hooks:
         raise ValueError(f"sync.hooks are not supported through {entry_point} yet (ADR 0022 PR 4)")
 
@@ -365,7 +360,7 @@ def _check_mode_supported(mode: str, destination: Destination | StagedDestinatio
             f"Supported here: "
             f"{', '.join(sorted(supported)) or 'full / incremental / upsert only'}. "
             "replace / mirror currently ship on the Postgres, MySQL, Snowflake, "
-            "Databricks, ClickHouse, BigQuery, and SQL Server (replace only) "
+            "Databricks, ClickHouse, BigQuery, and SQL Server "
             "destinations (#1042/#1055/#1461)."
         )
 
@@ -481,6 +476,7 @@ def _preflight_ai(
     """
     ai_config = sync.sync.ai
     assert ai_config is not None
+    input_token_limit_enabled = _ai_input_token_limit_enabled(ai_config)
     effective_prompt = prompt_template if prompt_template is not None else ai_config.prompt
     assert effective_prompt is not None
 
@@ -553,21 +549,22 @@ def _preflight_ai(
                     "sync.ai.max_rows guard tripped before model spend: "
                     f"{eligible_rows} eligible rows exceeds max_rows={ai_config.max_rows}."
                 )
-            estimate = _estimate_ai_tokens_with_policy(
-                ai_adapter, request, sync.sync.retry, limiter
-            )
-            if estimate < 0:
-                raise ValueError(
-                    "sync.ai preflight could not establish a safe input-token estimate "
-                    "before model spend."
+            if input_token_limit_enabled:
+                estimate = _estimate_ai_tokens_with_policy(
+                    ai_adapter, request, sync.sync.retry, limiter
                 )
-            input_tokens += estimate
-            if input_tokens > ai_config.max_input_tokens:
-                raise ValueError(
-                    "sync.ai.max_input_tokens guard tripped before model spend: "
-                    f"{input_tokens} estimated tokens exceeds "
-                    f"max_input_tokens={ai_config.max_input_tokens}."
-                )
+                if estimate < 0:
+                    raise ValueError(
+                        "sync.ai preflight could not establish a safe input-token estimate "
+                        "before model spend."
+                    )
+                input_tokens += estimate
+                if input_tokens > ai_config.max_input_tokens:
+                    raise ValueError(
+                        "sync.ai.max_input_tokens guard tripped before model spend: "
+                        f"{input_tokens} estimated tokens exceeds "
+                        f"max_input_tokens={ai_config.max_input_tokens}."
+                    )
             if ai_preview:
                 # Only the bounded, redacted rendered request is eligible for
                 # an explicit local preview.  A static prompt file renders to
@@ -591,6 +588,19 @@ def _reject_reserved_ai_fields(records: list[dict[str, Any]]) -> None:
         raise ValueError(
             f"sync.ai cannot run when a row declares the reserved 'ai' key or namespace: {names}."
         )
+
+
+def _ai_input_token_limit_enabled(config: Any) -> bool:
+    """Return whether AI input-token estimation and guarding are configured."""
+    if getattr(config, "provider", None) != "openai_compatible":
+        return True
+    if "max_input_tokens" in getattr(config, "model_fields_set", set()):
+        raise ValueError(
+            "sync.ai.max_input_tokens cannot be used with provider openai_compatible: "
+            "the endpoint has no verified exact token counter; omit max_input_tokens "
+            "to run without an input-token limit."
+        )
+    return False
 
 
 class _AiRateLimitIdentity:
@@ -670,7 +680,7 @@ def _estimate_ai_tokens_with_policy(
 @dataclass
 class _AiSpendBudget:
     max_rows: int
-    max_input_tokens: int
+    max_input_tokens: int | None
     rows: int = 0
     input_tokens: int = 0
     _lock: threading.Lock = field(default_factory=threading.Lock, repr=False)
@@ -684,7 +694,7 @@ class _AiSpendBudget:
                     "sync.ai.max_rows guard tripped during model execution: "
                     f"{next_rows} eligible rows exceeds max_rows={self.max_rows}."
                 )
-            if next_tokens > self.max_input_tokens:
+            if self.max_input_tokens is not None and next_tokens > self.max_input_tokens:
                 raise ValueError(
                     "sync.ai.max_input_tokens guard tripped during model execution: "
                     f"{next_tokens} estimated tokens exceeds "
@@ -1017,6 +1027,7 @@ def _execute_ai_batch(
     prompt_failures: list[tuple[int, dict[str, Any], AiOutcome]] = []
     effective_prompt = prompt_template if prompt_template is not None else config.prompt
     assert effective_prompt is not None
+    input_token_limit_enabled = _ai_input_token_limit_enabled(config)
     limiter = _ai_limiter(config, sync_options)
     ai_parent_context = (
         ai_parent_context if ai_parent_context is not None else capture_current_context()
@@ -1060,12 +1071,13 @@ def _execute_ai_batch(
                 continue
         requests.append((index, record, request))
         request_by_index[index] = request
-        estimate_tokens = getattr(adapter, "estimate_tokens", None)
-        estimates.append(
-            _estimate_ai_tokens_with_policy(adapter, request, sync_options.retry, limiter)
-            if callable(estimate_tokens)
-            else 0
-        )
+        if input_token_limit_enabled:
+            estimate_tokens = getattr(adapter, "estimate_tokens", None)
+            estimates.append(
+                _estimate_ai_tokens_with_policy(adapter, request, sync_options.retry, limiter)
+                if callable(estimate_tokens)
+                else 0
+            )
 
     if spend_budget is not None:
         spend_budget.reserve(len(requests), sum(estimates))
@@ -2755,7 +2767,7 @@ def _sanitize_hook_exception_outcome(
     raw = getattr(exc, "outcome", None)
     if not isinstance(raw, HookStatementOutcome):
         return HookStatementOutcome(phase, index, "failed", 0.0, "hook_execution_failed")
-    status = raw.status if raw.status in {"failed", "timeout"} else "failed"
+    status = raw.status if raw.status in {"failed", "timeout", "unknown"} else "failed"
     safe_index = raw.index if isinstance(raw.index, int) and raw.index > 0 else index
     return SqlHookExecutionError(
         HookStatementOutcome(phase, safe_index, status, raw.duration_seconds, raw.error_code)
@@ -2812,9 +2824,10 @@ def _run_sync_body(
     _check_match_policy_supported(sync.sync.match_policy, destination)
     _check_write_policy_supported(sync.sync, destination)
     # SyncOptions can be reused across invocations. Reset the private
-    # finalize-time signal before extraction, then flip it only when the
-    # cooperative stop path actually truncates the source stream.
+    # finalize-time signals before extraction, then narrow them as the run
+    # observes interruption or an incomplete/failed load.
     sync.sync._interrupted = False
+    sync.sync._mirror_finalize_allowed = True
 
     # Load last cursor value for incremental syncs (fallback chain)
     # Exact replay consumes a destination-facing snapshot, not a source read.
@@ -3174,6 +3187,7 @@ def _run_sync_body(
     ai_adapter: AiClient | None = None
     ai_spend_budget: _AiSpendBudget | None = None
     if ai_config is not None:
+        input_token_limit_enabled = _ai_input_token_limit_enabled(ai_config)
         ai_adapter = ai_client or get_ai_client(ai_config)
         if allow_ai_execution and not dry_run:
             ensure_available = getattr(ai_adapter, "ensure_available", None)
@@ -3308,7 +3322,7 @@ def _run_sync_body(
             if not dry_run:
                 ai_spend_budget = _AiSpendBudget(
                     ai_config.max_rows,
-                    ai_config.max_input_tokens,
+                    ai_config.max_input_tokens if input_token_limit_enabled else None,
                 )
 
         for record_batch in batch(records_iter, sync.sync.batch_size):
@@ -4219,6 +4233,31 @@ def _run_sync_body(
     # The hook is intentionally NOT a Protocol — destinations opt in by simply
     # defining a finalize_sync() method.
     if not is_staged and not dry_run and stream_consumed and not contract_failed:
+        sync.sync._mirror_finalize_allowed = (
+            not total_result.interrupted
+            and not sync.sync._interrupted
+            and extract_limit is None
+            and total_result.failed == 0
+            and total_result.skipped == 0
+            and total_result.skipped_no_match == 0
+        )
+    abort_mirror = getattr(destination, "abort_mirror", None)
+    mirror_finalize_safe = (
+        sync.sync.mode != "mirror"
+        or not callable(abort_mirror)
+        or (extract_limit is None and total_result.failed == 0 and not total_result.interrupted)
+    )
+    if not is_staged and not dry_run and sync.sync.mode == "mirror" and not mirror_finalize_safe:
+        if callable(abort_mirror):
+            with _stage_ctx("destination"):
+                abort_mirror(sync.destination, sync.sync)
+    if (
+        not is_staged
+        and not dry_run
+        and stream_consumed
+        and not contract_failed
+        and mirror_finalize_safe
+    ):
         finalizer = getattr(destination, "finalize_sync", None)
         if callable(finalizer):
             with _stage_ctx("destination"):
@@ -4254,6 +4293,9 @@ def _run_sync_body(
     post_load_skipped = (
         total_result.interrupted
         or contract_failed
+        # --limit loads a prefix only; a hook that rebuilds or cleans up the
+        # table would act on an incomplete load.
+        or extract_limit is not None
         or not total_result._stream_consumed
         or (sync.sync.on_error == "fail" and total_result.failed > 0)
     )

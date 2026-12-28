@@ -149,7 +149,44 @@ its own transaction. The resulting failure/interruption contract is explicit:
 - An interruption never triggers a finalize-time repair or a hidden `DELETE`.
   Resume deliberately with another replace run after inspecting the table.
 
-Mirror mode, custom destination hooks, and windowed backfill remain unsupported.
+`sync.mode: mirror` uses the destination strategy only. It requires
+`destination.upsert_key`, forces the keyed update-then-insert path even when
+`destination.mode: insert` is configured, and stages observed keys in a
+collision-safe per-run table. Staging inserts are chunked under the
+conservative 2,000-bound-value budget; finalization uses a `NOT EXISTS` delete
+against that table and drops it on success or refusal. `tracked`, `diff`,
+`mirror.scope`, incremental snapshot diff, `fill_empty`, and windowed backfill
+are rejected during configuration validation.
+
+Mirror finalization runs only after a complete, failure-free, non-`--limit`
+extraction. Empty sources, partial row failures, and interruptions leave the
+destination rows untouched. `sync.guards.max_deletes` and
+`sync.guards.max_delete_pct` are checked in the same transaction as the
+delete, like the PostgreSQL and MySQL mirror implementations.
+
+The mirror `DELETE` is an ordinary SQL Server `DELETE`: foreign keys with
+`ON DELETE CASCADE` / `SET NULL` and DELETE triggers on the target still apply,
+so it can change other tables. The delete guards count only rows deleted from
+the target itself. Check the target's foreign keys and triggers before you
+enable mirror.
+
+Do not run two mirror syncs of the same table at once. SQL Server does not take
+a per-table mirror lock: two runs can each finish their upserts and then delete
+rows observed by the other run. PostgreSQL and MySQL have the same limitation;
+the per-run staging table only prevents staging-table name collisions.
+
+If the process is killed, loses power, or otherwise cannot run its cleanup hook,
+one staging table can remain. Find orphaned SQL Server mirror tables by name
+(after stopping mirror runs for the database):
+
+```sql
+SELECT SCHEMA_NAME(schema_id) AS schema_name, name
+FROM sys.tables
+WHERE CHARINDEX('__drt_mirror_keys_', name) > 0;
+```
+
+The tables are named like `<target>__drt_mirror_keys_<uuid>`. Inspect an orphan
+before dropping it with `DROP TABLE [schema].[name]`.
 
 The connector reserves a conservative 2,000 bound-value budget. Complex Python
 dict/list values are encoded as canonical JSON text; SQL Server has no native

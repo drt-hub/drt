@@ -48,16 +48,19 @@ destinations:
       - tests/integration/test_duckdb_destination.py
       - tests/integration/test_duckdb_e2e.py
     notes:
-      - Managed CREATE/ALTER is covered against real local DuckDB files; replace, mirror, fill_empty, match_policy, and MotherDuck remain rejected.
+      - Managed CREATE/ALTER and destination-strategy mirror safety/guards are covered against real local DuckDB files; tracked/diff mirror, scope, replace, fill_empty, match_policy, and MotherDuck remain rejected.
   sqlserver:
     evidence_tier: real local container
+    cells:
+      mirror: destination; no scope
     tests:
       - tests/unit/test_sqlserver_destination.py
+      - tests/unit/test_sqlserver_mirror_mode.py
       - tests/unit/test_plan_coverage.py
       - tests/integration/local_sql/test_sqlserver_destination_smoke.py
       - tests/integration/local_sql/test_sqlserver_policy_smoke.py
     notes:
-      - Keyed SQL Server merge supports fill_empty and all match_policy values; only truncate replace is supported. Preflight refuses foreign-key references, security policies, system-versioned tables, or missing ALTER permission before deleting. Mirror and swap remain unsupported.
+      - Keyed SQL Server merge supports fill_empty and all match_policy values; only truncate replace is supported. Preflight refuses foreign-key references, security policies, system-versioned tables, or missing ALTER permission before deleting. Mirror uses a collision-safe per-run staging table populated in 2,000-parameter-bounded chunks, supports only the destination strategy without scope, and finalizes only after a complete, failure-free, non-limited extraction. Mirror rejects fill_empty and non-default match_policy at configuration validation.
   clickhouse:
     evidence_tier: real local container
     tests:
@@ -106,7 +109,7 @@ destinations:
       - tests/integration/local_sql/__init__.py
       - tests/integration/local_sql/conftest.py
     notes:
-      - PostgreSQL is the only destination with the post_load SQL-hook capability.
+      - PostgreSQL declares the post_load SQL-hook capability with transaction-local statement_timeout.
   mysql:
     evidence_tier: real local container
     tests:
@@ -122,8 +125,12 @@ destinations:
       - tests/integration/local_sql/test_runtime_guards_smoke.py
       - tests/integration/local_sql/test_skip_rollback_dataloss_smoke.py
       - tests/integration/local_sql/test_mysql_replace_swap_safety_smoke.py
+      - tests/unit/test_mysql_destination_hooks.py
+      - tests/integration/local_sql/test_mysql_destination_hooks_smoke.py
       - tests/integration/local_sql/test_tracked_mirror_no_ddl_smoke.py
       - tests/integration/local_sql/test_warehouse_state_backend_smoke.py
+    notes:
+      - MySQL post_load uses a second-session KILL QUERY watchdog for DML because max_execution_time covers SELECT only; DDL, transaction-control, and SELECT ... INTO hook statements are rejected. Rollback applies only to transactional tables such as InnoDB; drt does not inspect table engines.
   snowflake:
     evidence_tier: live cloud smoke
     tests:

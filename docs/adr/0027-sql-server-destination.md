@@ -2,13 +2,14 @@
 
 > Amendment for issue [#1461](https://github.com/drt-hub/drt/issues/1461): SQL
 > Server now supports `sync.mode: replace` with `replace_strategy: truncate`
-> only; `replace_strategy: swap` remains unsupported. Mirror remains deferred. The
-> keyed merge also supports `sync.match_policy` and `sync.write_policy: fill_empty`;
-> implementation and SQL Server 2022 container tests are in
+> only and `sync.mode: mirror` with a staged destination diff; `replace_strategy:
+> swap` remains unsupported. Keyed merge also supports `sync.match_policy` and
+> `sync.write_policy: fill_empty`; the implementation and SQL Server 2022
+> container tests are in
 > `drt/destinations/sqlserver.py` and
 > `tests/integration/local_sql/test_sqlserver_policy_smoke.py`.
 
-- **Status:** Accepted 2026-12-14 (owner approved; insert, keyed merge, managed tables, truncate replace, `match_policy`, and `fill_empty` shipped; swap and mirror remain deferred)
+- **Status:** Accepted 2026-12-14 (owner approved; insert, keyed merge, managed tables, truncate replace, staged destination mirror, `match_policy`, and `fill_empty` shipped in v1.5.4; swap remains deferred)
 - **Issue:** TBD
 - **Relates to:** [ADR 0007](0007-protocol-stability-policy.md) (frozen
   Protocols and additive capabilities), [ADR 0016](0016-managed-destination-tables.md)
@@ -401,17 +402,19 @@ The first-release behavior is:
   `TRUNCATE TABLE` and commits each loaded batch independently, so a later
   failure can leave a partial replacement. Container tests cover truncate
   batches and protected-target refusal.
-- `sync.mode: mirror` is rejected in this release. `BaseSqlDestination`
-  finalizes mirror on a separate connection, so the SQL Server destination
-  cannot safely use a temporary relation, and its current parameterized
-  `VALUES` anti-join can exceed the conservative 2,000-parameter budget after
-  earlier batches have already committed. A future implementation may add a
-  collision-safe, type-preserving drt-managed staging relation populated in
-  chunks, then delete with `NOT EXISTS` and drop it on every exit path.
-- `mirror.strategy: destination` may be claimed only after destination-key
-  read-back and delete guards are tested. `tracked` and `diff` remain rejected
-  until SQL Server-specific state/staging and exact removed-key paths are
-  implemented. Never silently fall back from an unsupported strategy.
+- `sync.mode: mirror` uses a collision-safe, per-run relation in the target
+  schema. The relation is created with `SELECT TOP (0) ... INTO` so key columns
+  retain the target's SQL Server types, and observed keys are inserted in
+  chunks of at most 2,000 bound values. Finalization deletes with a `NOT
+  EXISTS` anti-join and drops the staging relation on success, refusal, or
+  interruption cleanup. The engine invokes the destructive finalizer only for
+  a complete, failure-free, non-limited extraction; an empty source creates no
+  staging relation and therefore cannot wipe the target.
+- Only `mirror.strategy: destination` without `mirror.scope` is supported.
+  `tracked`, `diff`, snapshot-diff, `fill_empty`, and windowed-backfill
+  combinations are rejected at config validation rather than silently falling
+  back to a different delete algorithm. Runtime `max_deletes` and
+  `max_delete_pct` guards count and protect the same transactional delete.
 - `sync.write_policy: fill_empty` and non-default `match_policy` are supported
   on keyed `destination.mode: merge`. `update_only` uses the matched-row
   `UPDATE` result; `create_only` uses a normal-equality, collation-aware
@@ -419,7 +422,8 @@ The first-release behavior is:
   `skipped_no_match`. `fill_empty` uses target type metadata so character
   blanks are conditional while non-character non-NULL values (including zero)
   remain unchanged. Append-only, replace, and mirror shapes are rejected before
-  any write.
+  any write. `match_policy` is also rejected for mirror by the shared sync
+  validator, preserving the PostgreSQL/MySQL mirror contract.
 
 ### 7. Managed DDL follows ADR 0016; query read-back and plan coverage remain separate
 
