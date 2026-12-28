@@ -18,16 +18,20 @@ destination hooks set `SET LOCAL statement_timeout = <ms>` inside the hook
 transaction before each statement. PostgreSQL's `57014` (`query_canceled`) is
 reported as a timeout outcome. The destination path deliberately has no client
 watchdog or cancellation worker; a stuck network call may outlast the timeout,
-subject to the driver's connection/keepalive settings. BigQuery source hooks are
-not supported yet; its job-based timeout and cancellation semantics need a
-separate design. MySQL's `max_execution_time` covers read-only `SELECT` only,
-so MySQL uses a second, short-lived connection to issue `KILL QUERY` against the
-hook session for DML and other supported statements. The killer connection has
-bounded connect/read/write timeouts. If it cannot issue the kill, drt closes the
-active connection and reports an unknown outcome because the statement may
-still be running. Check the database before replaying it. MySQL rollback only
-applies to transactional tables such as InnoDB; drt does not inspect table
-engines, so use transactional tables when rollback is required.
+subject to the driver's connection/keepalive settings. BigQuery source hooks
+submit one query job per statement with both a server-side `job_timeout_ms` and
+a client-side `result(timeout=...)` bound. On a client timeout or interrupt drt
+requests cancellation and confirms `done()` before reporting a timeout. If
+BigQuery does not confirm a terminal state, the outcome is failed/unknown and
+the hook is never automatically retried.
+MySQL's `max_execution_time` covers read-only `SELECT` only, so MySQL uses a
+second, short-lived connection to issue `KILL QUERY` against the hook session for
+DML and other supported statements. The killer connection has bounded
+connect/read/write timeouts. If it cannot issue the kill, drt closes the active
+connection and reports an unknown outcome because the statement may still be
+running. Check the database before replaying it. MySQL rollback only applies to
+transactional tables such as InnoDB; drt does not inspect table engines, so use
+transactional tables when rollback is required.
 
 Snowflake destination hooks use the server-side
 `STATEMENT_TIMEOUT_IN_SECONDS` session parameter before each statement and run
@@ -49,10 +53,10 @@ Hooks are at-least-once. If a `post_load` hook completes and a later step in
 the sync fails, the result carries a warning that retry or replay may execute
 the hook's committed side effects again, and the observer surfaces the same
 warning. Make hook SQL idempotent when a retry could repeat its side effects.
+Source hook capability is available for BigQuery, Databricks, DuckDB, MySQL,
+PostgreSQL, Redshift, SQLite, and SQL Server.
 If the connection drops during `COMMIT`, drt reports the hook as failed although
 the database may already have committed it.
-Source hook capability is available for Databricks, DuckDB, MySQL, PostgreSQL,
-Redshift, SQLite, and SQL Server.
 Registered plugin source types may opt in by implementing the optional
 `SqlHookSource.execute_hook` capability; built-in connector eligibility remains
 the static matrix below and does not import optional drivers during validation.
@@ -65,13 +69,14 @@ project hooks. Use `drt run` without `--full-refresh`; reset the watermark
 explicitly first if you need to.
 
 Configured `sync.hooks` are rejected before extraction through `drt build`,
-`drt plan`, `drt apply`, Airflow/Prefect, Dagster resources/assets/sensors,
-`drt retry`, and direct library calls. MCP and `drt serve` also reject them
-unless their server process was started with the server-owner `--allow-hooks`
-setting. These entry points report `sync.hooks are not supported through
-<entry point> yet (ADR 0022 PR 4)`; they do not silently skip hooks. The MCP
-and serve opt-ins use the shared invocation runner; the setting is never a
-client/request argument.
+`drt plan`, `drt apply`, `drt retry`, and direct library calls. Airflow, Prefect,
+and supported Dagster resource/asset APIs also reject them by default; their
+owners must pass the explicit code-level `allow_hooks=True` opt-in. Dagster
+components and sensors remain fail-closed. MCP and `drt serve` require the
+server-owner `--allow-hooks` setting. These entry points report
+`sync.hooks are not supported through <entry point> yet (ADR 0022 PR 4)` when
+not opted in; they do not silently skip hooks. All opt-ins use the shared
+invocation runner and are never client/request arguments.
 
 `on_run_start` and `on_run_end` remain rejected as not executed yet. `post_load`
 is supported for PostgreSQL, MySQL, Snowflake, and registered plugin destinations
@@ -158,15 +163,15 @@ is supported.
 
 The accepted connector matrix is deliberately narrow:
 
-- `pre_extract`, `on_run_start`, and `on_run_end`: Databricks, DuckDB, MySQL,
-  PostgreSQL, Redshift, SQLite, SQL Server.
-- `post_load`: PostgreSQL, MySQL, and registered plugin destinations that
-  declare the `SqlHookDestination.execute_hook` capability. Snowflake supports
-  destination `post_load` only; its source hooks remain outside this matrix.
+ - `pre_extract`: BigQuery, Databricks, DuckDB, MySQL, PostgreSQL, Redshift,
+   SQLite, SQL Server.
+ - `on_run_start` and `on_run_end`: not executed in this slice.
+ - `post_load`: PostgreSQL, MySQL, Snowflake, and registered plugin destinations
+   that declare the `SqlHookDestination.execute_hook` capability.
 
-BigQuery, REST API, Delta Lake, and Iceberg sources are rejected for source/run
-hooks. Destinations without the SQL-hook capability are rejected for `post_load`
-in this slice; other destination implementations are follow-ups. Hook
+ REST API, Delta Lake, and Iceberg sources are rejected for source/run hooks.
+ Destinations without the SQL-hook capability are rejected for `post_load` in
+ this slice; warehouse destinations are follow-ups. Hook
 configuration cannot be combined with `sync.backfill` in v1.
 
 When `post_load` runs, its template receives `status: success` for a clean load

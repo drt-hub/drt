@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 from pathlib import Path
+from typing import Literal
 
 import pytest
 import yaml
@@ -18,7 +19,14 @@ from drt.config.credentials import DuckDBProfile  # noqa: E402
 runner = CliRunner()
 
 
-def _project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, destination: Path) -> Path:
+def _project(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    destination: Path,
+    destination_mode: Literal["insert", "merge"] = "merge",
+    sync_mode: str = "full",
+) -> Path:
     source_path = tmp_path / "source.duckdb"
     conn = duckdb.connect(str(source_path))
     try:
@@ -42,12 +50,12 @@ def _project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, *, destination: Pa
                     "type": "duckdb",
                     "database": str(destination),
                     "table": "users",
-                    "mode": "merge",
+                    "mode": destination_mode,
                     "upsert_key": ["id"],
                     "manage_table": True,
                     "on_schema_change": "append_new_columns",
                 },
-                "sync": {"mode": "full", "batch_size": 10},
+                "sync": {"mode": sync_mode, "batch_size": 10},
             }
         )
     )
@@ -80,6 +88,34 @@ def test_duckdb_plan_then_apply_creates_managed_table_and_writes_rows(
 
     applied = runner.invoke(
         app, ["apply", "plan.json", "--auto-approve", "--approved-by", "duckdb-test"]
+    )
+    assert applied.exit_code == 0, applied.output
+    assert _rows(destination, "SELECT id, name FROM users ORDER BY id") == [(1, "one"), (2, "two")]
+
+
+def test_duckdb_mirror_plan_and_apply_use_the_same_managed_key_ddl(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    destination = tmp_path / "mirror-destination.duckdb"
+    duckdb.connect(str(destination)).close()
+    _project(
+        tmp_path,
+        monkeypatch,
+        destination=destination,
+        destination_mode="insert",
+        sync_mode="mirror",
+    )
+
+    planned = runner.invoke(app, ["plan", "users", "--out", "plan.json"])
+    assert planned.exit_code == 0, planned.output
+    plan = json.loads((tmp_path / "plan.json").read_text())
+    assert plan["ddl"] == [
+        'CREATE TABLE IF NOT EXISTS "users" '
+        '("id" BIGINT NOT NULL, "name" VARCHAR, PRIMARY KEY ("id"))'
+    ]
+
+    applied = runner.invoke(
+        app, ["apply", "plan.json", "--auto-approve", "--approved-by", "duckdb-mirror-test"]
     )
     assert applied.exit_code == 0, applied.output
     assert _rows(destination, "SELECT id, name FROM users ORDER BY id") == [(1, "one"), (2, "two")]
