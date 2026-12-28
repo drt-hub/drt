@@ -131,8 +131,9 @@ def test_enabled_project_hooks_reject_unsupported_source_at_runtime() -> None:
         )
 
 
-def test_on_run_end_runs_when_setup_fails_after_on_run_start(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("raising", ["_RunContext", "_run_one"])
+def test_on_run_end_reports_failed_when_the_run_raises_after_on_run_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, raising: str
 ) -> None:
     _project(
         tmp_path,
@@ -151,7 +152,7 @@ def test_on_run_end_runs_when_setup_fails_after_on_run_start(
 
     with (
         patch("drt.cli.commands.run.run_project_hook", side_effect=record),
-        patch("drt.cli.commands.run._RunContext", side_effect=RuntimeError("setup broke")),
+        patch(f"drt.cli.commands.run.{raising}", side_effect=RuntimeError("broke")),
     ):
         result = _invoke()
 

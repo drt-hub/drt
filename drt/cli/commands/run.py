@@ -1306,9 +1306,9 @@ def run(
 
         received_signal: dict[str, int | None] = {"sig": None}
         force_timer: dict[str, threading.Timer | None] = {"t": None}
-        setup_completed = False
+        invocation_completed = False
         # Everything after a completed on_run_start stays inside this try, so
-        # on_run_end also runs when the setup below fails.
+        # on_run_end also runs when setup or execution below raises.
         try:
             if full_refresh:
                 _reset_watermarks_for(
@@ -1402,8 +1402,6 @@ def run(
                 project=project,
             )
 
-            setup_completed = True
-
             # Execute syncs — parallel if threads > 1, sequential otherwise
             if threads > 1 and len(syncs) > 1:
                 if not json_mode and not quiet:
@@ -1464,11 +1462,12 @@ def run(
                     else:
                         succeeded += 1
 
+            invocation_completed = True
         finally:
             if run_hooks_completed:
                 rows_synced, run_status = aggregate_run_hook_context(
                     json_results,
-                    failed=failed if setup_completed else failed + 1,
+                    failed=failed if invocation_completed else failed + 1,
                     skipped=skipped,
                     interrupted=received_signal["sig"] is not None,
                 )
