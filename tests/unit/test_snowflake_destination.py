@@ -205,6 +205,7 @@ class TestSnowflakeDestinationHooks:
         assert conn.autocommit.call_args.args == (False,)
         assert [call.args[0] for call in conn._cur.execute.call_args_list] == [
             "ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = 5",
+            "ALTER SESSION SET STATEMENT_QUEUED_TIMEOUT_IN_SECONDS = 5",
             "/* drt sync=users run_id=run-1 sync_run_id=sync-1 "
             "hook_phase=post_load */\nUPDATE audit SET value = 1",
         ]

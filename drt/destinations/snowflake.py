@@ -1000,6 +1000,8 @@ class SnowflakeDestination(BaseSqlDestination):
         def configure_timeout(_conn: Any, cur: Any, timeout: float) -> None:
             seconds = max(1, int(timeout))
             cur.execute(f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {seconds}")
+            # Time spent queued for the warehouse has its own limit.
+            cur.execute(f"ALTER SESSION SET STATEMENT_QUEUED_TIMEOUT_IN_SECONDS = {seconds}")
 
         def execute_statement(
             _conn: Any,

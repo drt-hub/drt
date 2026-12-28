@@ -113,7 +113,8 @@ sync:
 ```
 
 Before each item, drt sets Snowflake's server-side
-`STATEMENT_TIMEOUT_IN_SECONDS`; the phase uses a dedicated non-autocommit
+`STATEMENT_TIMEOUT_IN_SECONDS` (and `STATEMENT_QUEUED_TIMEOUT_IN_SECONDS` to the same
+value, so a statement can wait up to that long in the queue and then run up to that long); the phase uses a dedicated non-autocommit
 session and commits only after all items succeed. Snowflake rejects `SELECT`,
 `CALL`, DDL, transaction/session-control, and multi-statement hook text rather
 than weakening that timeout contract. Hook queries receive the sync `run_id`
