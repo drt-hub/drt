@@ -129,3 +129,31 @@ def test_enabled_project_hooks_reject_unsupported_source_at_runtime() -> None:
             source_type="iceberg",
             allow_project_run_hooks=True,
         )
+
+
+def test_on_run_end_runs_when_setup_fails_after_on_run_start(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _project(
+        tmp_path,
+        monkeypatch,
+        {
+            "on_run_start": [{"sql": "CALL begin()"}],
+            "on_run_end": [{"sql": "CALL finish()"}],
+        },
+        {"plain.yml": _sync("plain")},
+    )
+    phases: list[tuple[str, str]] = []
+
+    def record(*_args: object, **kwargs: object) -> list[object]:
+        phases.append((str(kwargs["phase"]), str(kwargs["status"])))
+        return []
+
+    with (
+        patch("drt.cli.commands.run.run_project_hook", side_effect=record),
+        patch("drt.cli.commands.run._RunContext", side_effect=RuntimeError("setup broke")),
+    ):
+        result = _invoke()
+
+    assert result.exit_code != 0
+    assert phases == [("on_run_start", "running"), ("on_run_end", "failed")]

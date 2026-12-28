@@ -1304,102 +1304,107 @@ def run(
         if run_hook_failure is None:
             run_hooks_completed = True
 
-        if full_refresh:
-            _reset_watermarks_for(
-                syncs,
-                state_bundle.state,
-                json_mode=json_mode,
-                quiet=quiet,
-                dry_run=dry_run,
-            )
-
-        history_cfg = project.history
-        history_mgr = state_bundle.history if history_cfg.enabled else None
-
-        def _skipped_entry(sync_cfg: SyncConfig) -> dict[str, object]:
-            # --fail-fast (#775): "didn't run" is distinct from "ran and failed".
-            return {
-                "name": sync_cfg.name,
-                "status": "skipped",
-                "reason": "fail_fast",
-                "rows_extracted": 0,
-                "rows_synced": 0,
-                "rows_failed": 0,
-                "duration_seconds": 0.0,
-                "dry_run": dry_run,
-            }
-
-        # Cooperative graceful shutdown for SIGTERM/SIGINT (#279).
-        # Signals are delivered to the main thread by Python; the engine checks
-        # stop_event between batches so the current batch always finishes cleanly,
-        # state is persisted, and then we exit. A 30s watchdog forces _exit if
-        # the current batch hangs (e.g. an unresponsive destination).
-        stop_event = threading.Event()
         received_signal: dict[str, int | None] = {"sig": None}
         force_timer: dict[str, threading.Timer | None] = {"t": None}
-
-        def _on_signal(signum: int, _frame: Any) -> None:
-            if received_signal["sig"] is not None:
-                return  # idempotent — second signal is a no-op
-            received_signal["sig"] = signum
-            stop_event.set()
-            if not json_mode and not quiet:
-                console.print(
-                    f"\n[yellow]Graceful shutdown requested "
-                    f"({signal.Signals(signum).name}). "
-                    f"Finishing current batch — force-exit in 30s.[/yellow]"
-                )
-            # Watchdog: if shutdown takes > 30s, hard-exit.
-            timer = threading.Timer(30.0, _force_exit, args=(signum,))
-            timer.daemon = True
-            timer.start()
-            force_timer["t"] = timer
-
-        signal.signal(signal.SIGINT, _on_signal)
-        if hasattr(signal, "SIGTERM"):
-            signal.signal(signal.SIGTERM, _on_signal)
-
-        ctx = _RunContext(
-            source=source,
-            state_mgr=state_bundle.state,
-            history_mgr=history_mgr,
-            dlq_store=state_bundle.dlq,
-            history_retention_days=history_cfg.retention_days,
-            json_mode=json_mode,
-            dry_run=dry_run,
-            verbose=verbose,
-            quiet=quiet,
-            log_json=log_format is LogFormat.JSON,
-            cursor_value=cursor_value,
-            backfill_start=backfill_start,
-            backfill_end=backfill_end,
-            stop_event=stop_event,
-            full_refresh=full_refresh,
-            compute_diff=diff,
-            diff_limit=diff_limit,
-            diff_fields=parsed_diff_fields,
-            extract_limit=limit,
-            vars=project_vars,
-            project_vars=project.vars,
-            query_tagging=project.query_tagging,
-            run_id=run_id,
-            idempotency_ledger=state_bundle.ledger,
-            ai_cache=state_bundle.ai_cache,
-            audit_trail=state_bundle.audit_trail,
-            audit_fields=project.state.audit_trail.fields,
-            audit_retain_days=project.state.audit_trail.retain_days or 30,
-            force_guards=force_guards,
-            allow_hooks=True,
-            hook_entry_point="drt run",
-            allow_project_run_hooks=True,
-            allow_ai_execution=True,
-            ai_entry_point="run",
-            allow_backfill_execution=True,
-            project=project,
-        )
-
-        # Execute syncs — parallel if threads > 1, sequential otherwise
+        setup_completed = False
+        # Everything after a completed on_run_start stays inside this try, so
+        # on_run_end also runs when the setup below fails.
         try:
+            if full_refresh:
+                _reset_watermarks_for(
+                    syncs,
+                    state_bundle.state,
+                    json_mode=json_mode,
+                    quiet=quiet,
+                    dry_run=dry_run,
+                )
+
+            history_cfg = project.history
+            history_mgr = state_bundle.history if history_cfg.enabled else None
+
+            def _skipped_entry(sync_cfg: SyncConfig) -> dict[str, object]:
+                # --fail-fast (#775): "didn't run" is distinct from "ran and failed".
+                return {
+                    "name": sync_cfg.name,
+                    "status": "skipped",
+                    "reason": "fail_fast",
+                    "rows_extracted": 0,
+                    "rows_synced": 0,
+                    "rows_failed": 0,
+                    "duration_seconds": 0.0,
+                    "dry_run": dry_run,
+                }
+
+            # Cooperative graceful shutdown for SIGTERM/SIGINT (#279).
+            # Signals are delivered to the main thread by Python; the engine checks
+            # stop_event between batches so the current batch always finishes cleanly,
+            # state is persisted, and then we exit. A 30s watchdog forces _exit if
+            # the current batch hangs (e.g. an unresponsive destination).
+            stop_event = threading.Event()
+
+            def _on_signal(signum: int, _frame: Any) -> None:
+                if received_signal["sig"] is not None:
+                    return  # idempotent — second signal is a no-op
+                received_signal["sig"] = signum
+                stop_event.set()
+                if not json_mode and not quiet:
+                    console.print(
+                        f"\n[yellow]Graceful shutdown requested "
+                        f"({signal.Signals(signum).name}). "
+                        f"Finishing current batch — force-exit in 30s.[/yellow]"
+                    )
+                # Watchdog: if shutdown takes > 30s, hard-exit.
+                timer = threading.Timer(30.0, _force_exit, args=(signum,))
+                timer.daemon = True
+                timer.start()
+                force_timer["t"] = timer
+
+            signal.signal(signal.SIGINT, _on_signal)
+            if hasattr(signal, "SIGTERM"):
+                signal.signal(signal.SIGTERM, _on_signal)
+
+            ctx = _RunContext(
+                source=source,
+                state_mgr=state_bundle.state,
+                history_mgr=history_mgr,
+                dlq_store=state_bundle.dlq,
+                history_retention_days=history_cfg.retention_days,
+                json_mode=json_mode,
+                dry_run=dry_run,
+                verbose=verbose,
+                quiet=quiet,
+                log_json=log_format is LogFormat.JSON,
+                cursor_value=cursor_value,
+                backfill_start=backfill_start,
+                backfill_end=backfill_end,
+                stop_event=stop_event,
+                full_refresh=full_refresh,
+                compute_diff=diff,
+                diff_limit=diff_limit,
+                diff_fields=parsed_diff_fields,
+                extract_limit=limit,
+                vars=project_vars,
+                project_vars=project.vars,
+                query_tagging=project.query_tagging,
+                run_id=run_id,
+                idempotency_ledger=state_bundle.ledger,
+                ai_cache=state_bundle.ai_cache,
+                audit_trail=state_bundle.audit_trail,
+                audit_fields=project.state.audit_trail.fields,
+                audit_retain_days=project.state.audit_trail.retain_days or 30,
+                force_guards=force_guards,
+                allow_hooks=True,
+                hook_entry_point="drt run",
+                allow_project_run_hooks=True,
+                allow_ai_execution=True,
+                ai_entry_point="run",
+                allow_backfill_execution=True,
+                project=project,
+            )
+
+            setup_completed = True
+
+            # Execute syncs — parallel if threads > 1, sequential otherwise
             if threads > 1 and len(syncs) > 1:
                 if not json_mode and not quiet:
                     console.print(f"[dim]Running {len(syncs)} syncs with {threads} threads[/dim]\n")
@@ -1463,7 +1468,7 @@ def run(
             if run_hooks_completed:
                 rows_synced, run_status = aggregate_run_hook_context(
                     json_results,
-                    failed=failed,
+                    failed=failed if setup_completed else failed + 1,
                     skipped=skipped,
                     interrupted=received_signal["sig"] is not None,
                 )
