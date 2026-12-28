@@ -177,6 +177,8 @@ def test_sigterm_during_on_run_start_unwinds_the_hook(
         try:
             signal.raise_signal(signal.SIGTERM)
         except KeyboardInterrupt:
+            # A second SIGTERM must not cut the cancellation short.
+            signal.raise_signal(signal.SIGTERM)
             unwound.append("cancelled")
             raise
         return []
@@ -185,5 +187,5 @@ def test_sigterm_during_on_run_start_unwinds_the_hook(
         result = _invoke()
 
     assert unwound == ["cancelled"]
-    assert result.exit_code != 0
+    assert result.exit_code == 128 + signal.SIGTERM
     assert signal.getsignal(signal.SIGTERM) == before

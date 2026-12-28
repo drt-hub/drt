@@ -100,9 +100,15 @@ from drt.cli._logging import _configure_json_logging  # noqa: E402
 # ---------------------------------------------------------------------------
 
 
+class _Terminated(KeyboardInterrupt):
+    """SIGTERM unwinding like Ctrl-C, so a running hook can cancel its job."""
+
+
 def _interrupt_on_sigterm(signum: int, _frame: Any) -> None:
-    """Unwind like Ctrl-C so a running hook can cancel its warehouse job."""
-    raise KeyboardInterrupt
+    # A repeated SIGTERM must not interrupt the cancellation it started. The
+    # source's cancel/confirm calls have their own timeouts.
+    signal.signal(signum, signal.SIG_IGN)
+    raise _Terminated
 
 
 def _force_exit(signum: int) -> None:
@@ -1309,6 +1315,8 @@ def run(
             # flowing through reporting so JSON stdout and run_results.json are
             # complete before the non-zero exit is raised.
             syncs = []
+        except _Terminated:
+            raise typer.Exit(_exit_code_for_signal(signal.SIGTERM)) from None
         finally:
             signal.signal(signal.SIGTERM, previous_sigterm)
         if run_hook_failure is None:
