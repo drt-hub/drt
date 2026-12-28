@@ -347,6 +347,7 @@ class MySQLDestination(BaseSqlDestination):
         config: MySQLDestinationConfig,
         upsert_keys: list[str],
         *,
+        effective_mode: str | None = None,
         require_exact_comparison: bool = False,
     ) -> None:
         """Require an exact PRIMARY/UNIQUE key for MySQL's upsert semantics."""

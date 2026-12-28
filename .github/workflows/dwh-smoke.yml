@@ -404,4 +404,5 @@ jobs:
             tests/integration/dwh/test_bigquery_write_policy_smoke.py \
             tests/integration/dwh/test_bigquery_runtime_guards_smoke.py \
             tests/integration/dwh/test_bigquery_backfill_smoke.py \
+            tests/integration/dwh/test_bigquery_source_hooks_smoke.py \
             -v

@@ -46,7 +46,6 @@ from drt.config.ai_prompt import (
 from drt.config.base import QueryTaggingConfig
 from drt.config.duration import parse_duration
 from drt.config.hooks import (
-    BIGQUERY_SOURCE_HOOKS_UNSUPPORTED,
     HookPhase,
     destination_hook_type_supported,
     ensure_sync_hook_capabilities,
@@ -188,8 +187,6 @@ def ensure_sync_hooks_allowed(
     has_project_hooks = project is not None and bool(project.on_run_start or project.on_run_end)
     has_pre_extract_hook = bool(sync.sync.hooks is not None and sync.sync.hooks.pre_extract)
     has_post_load_hook = bool(sync.sync.hooks is not None and sync.sync.hooks.post_load)
-    if source_type == "bigquery" and (has_project_hooks or has_pre_extract_hook):
-        raise ValueError(BIGQUERY_SOURCE_HOOKS_UNSUPPORTED)
     if full_refresh and (has_project_hooks or has_pre_extract_hook):
         raise ValueError(
             f"--full-refresh is not allowed for sync {sync.name!r} when source hooks "
@@ -1581,6 +1578,12 @@ def run_sync(
     if backfill is None and (backfill_start is not None or backfill_end is not None):
         raise ValueError(
             "--backfill-start/--backfill-end are only valid for a sync with sync.backfill."
+        )
+    if extract_limit is not None and sync.sync.mode == "replace" and not dry_run:
+        # The CLI and MCP refuse this too; library callers reach the engine directly.
+        raise ValueError(
+            "extract_limit (--limit) is not allowed with sync.mode: replace; "
+            "a sample would replace the whole target with only the sampled rows."
         )
     if backfill is not None:
         if not allow_backfill_execution:
