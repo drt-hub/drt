@@ -275,6 +275,11 @@ mirror, review and remove stale objects separately.
 ## Project state and sync watermarks are independent
 
 `state.backend` is project-level storage for run state, history, and the DLQ.
+It also provides the shared single-use claim for `drt apply`: GCS and S3 store
+`<prefix>/applied_plans/<plan_id>.json` with the same conditional-create
+primitive used by the rest of remote state. If that claim cannot be read or
+written, apply refuses and does not fall back to `.drt/applied_plans/`.
+`local` and `warehouse` intentionally retain the workspace-local claim file.
 `sync.watermark.storage` is a per-sync choice for an incremental cursor. They
 are different scopes, and setting either one does not relocate the other.
 

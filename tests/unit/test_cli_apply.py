@@ -977,6 +977,40 @@ def test_losing_the_claim_race_writes_nothing(
     assert _writes(world) == []
 
 
+def test_shared_claim_read_failure_refuses_without_local_fallback(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    from drt.state.factory import build_state_bundle as real_build
+
+    class BrokenClaim:
+        def read(self, _plan_id: str) -> dict[str, Any] | None:
+            raise OSError("shared store unavailable")
+
+        def create(self, _claim: dict[str, Any]) -> None:
+            raise AssertionError("claim creation must not follow a failed read")
+
+        def finish(self, _plan_id: str, _state: str) -> None:
+            raise AssertionError("claim finalization must not run")
+
+        def location(self, plan_id: str) -> str:
+            return f"applied_plans/{plan_id}.json"
+
+    def build(*args: Any, **kwargs: Any) -> Any:
+        return replace(real_build(*args, **kwargs), plan_claim=BrokenClaim())
+
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", build)
+    plan = _plan(project)
+
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 1
+    assert "Cannot read the shared claim" in result.output
+    assert _writes(world) == []
+    assert not (project / ".drt" / "applied_plans" / f"{plan['plan_id']}.json").exists()
+
+
 def test_a_crashed_write_leaves_a_failed_claim(
     project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
