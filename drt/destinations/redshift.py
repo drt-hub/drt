@@ -54,7 +54,7 @@ class RedshiftDestination:
             "port": config.port,
             "database": config.database,
             "user": config.user,
-            "ssl": config.ssl,
+            "ssl": True,
             "sslmode": config.sslmode,
         }
         if config.auth == "password":

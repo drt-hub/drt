@@ -331,8 +331,10 @@ class RedshiftDestinationConfig(DescribableConfig):
     cluster_identifier: str | None = None
     workgroup_name: str | None = None
 
-    # Secure defaults. ssl_insecure is intentionally not exposed.
-    ssl: StrictBool = True
+    # TLS is mandatory; retain the field as a schema-visible true-only value
+    # so existing ``ssl: true`` configs remain explicit and ``ssl: false`` is
+    # rejected during validation. ssl_insecure is intentionally not exposed.
+    ssl: Literal[True] = True
     # redshift_connector supports only certificate-verifying modes here;
     # ``require`` is a PostgreSQL/Redshift SQL-client mode that the Python
     # connector does not accept.

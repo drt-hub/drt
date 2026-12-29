@@ -71,6 +71,19 @@ def test_sslmode_accepts_only_redshift_connector_verifying_modes() -> None:
         _password_config(sslmode="require")
 
 
+def test_ssl_false_is_rejected_and_schema_requires_true() -> None:
+    with pytest.raises(ValueError):
+        _password_config(ssl=False)
+
+    schema = RedshiftDestinationConfig.model_json_schema()
+    assert schema["properties"]["ssl"] == {
+        "const": True,
+        "default": True,
+        "title": "Ssl",
+        "type": "boolean",
+    }
+
+
 def test_iam_config_requires_identity_and_rejects_password_env() -> None:
     config = _iam_config(workgroup_name=None)
     assert config.cluster_identifier == "analytics-cluster"
@@ -207,6 +220,21 @@ def test_password_connection_uses_lazy_driver_and_ssl_defaults(
         sslmode="verify-full",
         password="secret-value",
     )
+
+
+def test_dry_run_redshift_refuses_before_extraction(tmp_path: Path) -> None:
+    source = _CountingSource([{"id": 1, "updated_at": "2026-01-01"}])
+    with pytest.raises(RuntimeError, match="dry-run and execution is unavailable"):
+        run_sync(
+            _redshift_sync(),
+            source,
+            RedshiftDestination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            True,
+            state_manager=StateManager(tmp_path),
+        )
+    assert source.extract_calls == 0
 
 
 def test_missing_driver_has_actionable_extra_error(monkeypatch: pytest.MonkeyPatch) -> None:
