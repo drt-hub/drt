@@ -1289,6 +1289,7 @@ def test_apply_accepts_a_plan_with_the_legacy_no_hook_environment_hash(
     legacy_sync = context.sync.model_dump(mode="json")
     legacy_sync["sync"].pop("hooks", None)
     legacy_sync["sync"].pop("ai", None)
+    legacy_sync.pop("plan", None)
     legacy_environment_hash = hash_value(
         {
             "sync": legacy_sync,
@@ -1301,6 +1302,28 @@ def test_apply_accepts_a_plan_with_the_legacy_no_hook_environment_hash(
     _forge(
         project,
         lambda document: document["fingerprints"].update(environment_hash=legacy_environment_hash),
+    )
+
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 0, result.output
+    assert len(_writes(world)) == 1
+
+
+def test_apply_accepts_a_plan_json_with_origin_main_digest_and_schema(
+    project: Path, world: _World
+) -> None:
+    from drt.engine.plan import PLAN_SCHEMA_VERSION, digest_of
+
+    document = _plan(project)
+
+    assert document["schema_version"] == PLAN_SCHEMA_VERSION
+    assert "api_reads" not in document
+    assert document["digest"] == digest_of(
+        document["sync"]["name"],
+        document["fingerprints"]["config_hash"],
+        document["fingerprints"]["environment_hash"],
+        document["entries"],
     )
 
     result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])

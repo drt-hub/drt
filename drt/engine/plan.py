@@ -108,11 +108,15 @@ class Plan:
     @property
     def digest(self) -> str:
         """Hash of the action set (what would change), not of the metadata."""
+        entries = [e.to_dict() for e in self.entries]
+        if self.api_reads is None:
+            # Keep the pre-api_reads digest input and ordering byte-for-byte stable.
+            return digest_of(self.sync_name, self.config_hash, self.environment_hash, entries)
         return digest_of(
             self.sync_name,
             self.config_hash,
             self.environment_hash,
-            [e.to_dict() for e in self.entries],
+            entries,
             self.api_reads,
         )
 
@@ -460,17 +464,22 @@ def load_plan_document(text: str, plan_key: bytes) -> dict[str, Any]:
         if not hmac.compare_digest(seal_of(doc, plan_key), str(doc["seal"])):
             raise PlanDocumentError("plan seal does not match its contents (file was modified)")
         fingerprints = doc["fingerprints"]
-        digest = digest_of(
-            doc["sync"]["name"],
-            fingerprints["config_hash"],
-            fingerprints["environment_hash"],
-            doc["entries"],
-            (
-                {"calls": doc["api_reads"]["calls"], "rows": doc["api_reads"]["rows"]}
-                if has_api_reads
-                else None
-            ),
-        )
+        if has_api_reads:
+            digest = digest_of(
+                doc["sync"]["name"],
+                fingerprints["config_hash"],
+                fingerprints["environment_hash"],
+                doc["entries"],
+                {"calls": doc["api_reads"]["calls"], "rows": doc["api_reads"]["rows"]},
+            )
+        else:
+            # Main-era plans have no api_reads input at all; preserve that digest exactly.
+            digest = digest_of(
+                doc["sync"]["name"],
+                fingerprints["config_hash"],
+                fingerprints["environment_hash"],
+                doc["entries"],
+            )
         if digest != doc["digest"]:
             raise PlanDocumentError("plan digest does not match its entries (file was modified)")
         if plan_id_of(digest, fingerprints["cursor_hash"], doc["created_at"]) != doc["plan_id"]:
