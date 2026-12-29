@@ -26,6 +26,7 @@ from drt.config.credentials import BigQueryProfile  # noqa: E402
 from drt.config.models import (  # noqa: E402
     BackfillConfig,
     DuckDBDestinationConfig,
+    RestApiDestinationConfig,
     SyncConfig,
     SyncOptions,
 )
@@ -176,6 +177,136 @@ def test_windowed_backfill_preflight_and_replay_use_real_duckdb(tmp_path: Path) 
 
 
 @pytest.mark.parametrize(
+    ("record", "message"),
+    [
+        ({"tenant_id": "tenant"}, "NULL or missing"),
+        ({"tenant_id": "tenant", "id": None}, "NULL or missing"),
+        ({"tenant_id": "tenant", "id": -0.0}, "does not match target type"),
+        ({"tenant_id": "tenant", "id": Decimal("1.00")}, "does not match target type"),
+        ({"tenant_id": "tenant", "id": float("nan")}, "cannot be NaN"),
+        ({"tenant_id": "tenant", "id": float("inf")}, "does not match target type"),
+        ({"tenant_id": "tenant", "id": True}, "does not match target type"),
+        ({"tenant_id": "tenant", "id": 1.0}, "does not match target type"),
+        ({"tenant_id": "tenant", "id": dt.date(2026, 1, 1)}, "does not match target type"),
+        (
+            {"tenant_id": "tenant", "id": dt.datetime(2026, 1, 1)},
+            "does not match target type",
+        ),
+        ({"tenant_id": "tenant", "id": uuid.UUID(int=1)}, "does not match target type"),
+        ({"tenant_id": "tenant", "id": b"one"}, "does not match target type"),
+    ],
+    ids=[
+        "missing",
+        "null",
+        "negative-zero",
+        "decimal-scale",
+        "nan",
+        "infinity",
+        "bool",
+        "float",
+        "date",
+        "datetime",
+        "uuid",
+        "bytes",
+    ],
+)
+def test_windowed_backfill_rejects_unsafe_keys_before_real_duckdb_write(
+    tmp_path: Path, record: dict[str, Any], message: str
+) -> None:
+    path = tmp_path / "backfill-key-contract.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (tenant_id VARCHAR NOT NULL, id BIGINT NOT NULL, "
+        "name VARCHAR, PRIMARY KEY (tenant_id, id));",
+    )
+    config = _config(path, table="users", mode="merge", key=["tenant_id", "id"])
+    options = SyncOptions(
+        mode="incremental",
+        cursor_field="updated_at",
+        backfill=BackfillConfig(window=10, start=0),
+    )
+    destination = DuckDBDestination()
+    try:
+        destination.validate_backfill_target(config)
+        result = destination.load([record], config, options)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert (result.success, result.failed) == (0, 1)
+    assert len(result.row_errors) == 1
+    assert message in result.row_errors[0].error_message
+    assert _rows(path, "SELECT COUNT(*) FROM users")[0][0] == 0
+
+
+def test_windowed_backfill_rejects_duplicate_keys_before_real_duckdb_write(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "backfill-duplicate-key-contract.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (tenant_id VARCHAR NOT NULL, id BIGINT NOT NULL, "
+        "name VARCHAR, PRIMARY KEY (tenant_id, id));",
+    )
+    config = _config(path, table="users", mode="merge", key=["tenant_id", "id"])
+    options = SyncOptions(
+        mode="incremental",
+        cursor_field="updated_at",
+        backfill=BackfillConfig(window=10, start=0),
+    )
+    destination = DuckDBDestination()
+    try:
+        destination.validate_backfill_target(config)
+        result = destination.load(
+            [
+                {"tenant_id": "tenant", "id": 7, "name": "first"},
+                {"tenant_id": "tenant", "id": 7, "name": "second"},
+            ],
+            config,
+            options,
+        )
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert (result.success, result.failed) == (0, 2)
+    assert any("duplicate merge key" in error.error_message for error in result.row_errors)
+    assert _rows(path, "SELECT COUNT(*) FROM users")[0][0] == 0
+
+
+def test_windowed_backfill_rejects_mixed_key_types_before_real_duckdb_write(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "backfill-mixed-key-contract.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (tenant_id VARCHAR NOT NULL, id BIGINT NOT NULL, "
+        "name VARCHAR, PRIMARY KEY (tenant_id, id));",
+    )
+    config = _config(path, table="users", mode="merge", key=["tenant_id", "id"])
+    options = SyncOptions(
+        mode="incremental",
+        cursor_field="updated_at",
+        backfill=BackfillConfig(window=10, start=0),
+    )
+    destination = DuckDBDestination()
+    try:
+        destination.validate_backfill_target(config)
+        result = destination.load(
+            [
+                {"tenant_id": "tenant", "id": 7, "name": "integer"},
+                {"tenant_id": "tenant", "id": 7.0, "name": "float"},
+            ],
+            config,
+            options,
+        )
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert (result.success, result.failed) == (0, 2)
+    assert any("does not match target type" in error.error_message for error in result.row_errors)
+    assert _rows(path, "SELECT COUNT(*) FROM users")[0][0] == 0
+
+
+@pytest.mark.parametrize(
     ("ddl", "message"),
     [
         (
@@ -201,6 +332,49 @@ def test_windowed_backfill_rejects_unproven_duckdb_targets(
 
     with pytest.raises(ValueError, match=message):
         DuckDBDestination().validate_backfill_target(config)
+
+
+def test_windowed_backfill_rejects_missing_and_duplicate_key_definitions(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "invalid-key-definition.duckdb"
+    _seed(path, "CREATE TABLE users (id BIGINT NOT NULL, PRIMARY KEY (id));")
+
+    duplicate_key_config = _config(path, table="users", mode="merge", key=["id", "ID"])
+    with pytest.raises(ValueError, match="contains duplicate columns"):
+        DuckDBDestination().validate_backfill_target(duplicate_key_config)
+
+    missing_table_path = tmp_path / "missing-table.duckdb"
+    _seed(missing_table_path, "CREATE TABLE other (id BIGINT PRIMARY KEY);")
+    missing_table_config = _config(missing_table_path, table="users", mode="merge", key=["id"])
+    with pytest.raises(ValueError, match="must already exist"):
+        DuckDBDestination().validate_backfill_target(missing_table_config)
+
+
+def test_windowed_backfill_capability_rejects_unsupported_duckdb_shapes(tmp_path: Path) -> None:
+    insert_config = _config(tmp_path / "unused.duckdb", mode="insert")
+    assert DuckDBDestination.backfill_unsupported_reason(insert_config) == (
+        "destination.mode must be 'merge'; 'insert' is append-only"
+    )
+    with pytest.raises(ValueError, match="destination.mode must be 'merge'"):
+        DuckDBDestination().validate_backfill_target(insert_config)
+
+    no_key_config = DuckDBDestinationConfig.model_construct(
+        type="duckdb",
+        database=str(tmp_path / "unused.duckdb"),
+        table="users",
+        mode="merge",
+        upsert_key=[],
+    )
+    assert DuckDBDestination.backfill_unsupported_reason(no_key_config) == (
+        "destination.upsert_key must contain at least one column"
+    )
+    assert (
+        DuckDBDestination.backfill_unsupported_reason(
+            RestApiDestinationConfig(type="rest_api", url="https://example.test")
+        )
+        == "the destination config is not a DuckDB config"
+    )
 
 
 def test_mirror_deletes_only_rows_missing_from_all_loaded_batches(tmp_path: Path) -> None:
