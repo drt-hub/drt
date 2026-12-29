@@ -1,6 +1,6 @@
 # ADR 0029 — Redshift destination
 
-- **Status:** Proposed
+- **Status:** Accepted 2026-12-29 (owner approved; acceptance does not approve cloud spend or live smokes)
 - **Issue:** [#1402](https://github.com/drt-hub/drt/issues/1402)
 - **Relates to:** [ADR 0007](0007-protocol-stability-policy.md) (frozen
   Protocols and additive capabilities), [ADR 0016](0016-managed-destination-tables.md)
