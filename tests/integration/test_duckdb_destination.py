@@ -140,6 +140,69 @@ def _duckdb_type_object(conn: Any, type_name: str) -> Any:
     return conn.execute(f"SELECT NULL::{type_sql}").description[0][1]
 
 
+def test_windowed_backfill_preflight_and_replay_use_real_duckdb(tmp_path: Path) -> None:
+    path = tmp_path / "backfill-contract.duckdb"
+    _seed(
+        path,
+        "CREATE TABLE users (id BIGINT PRIMARY KEY, name VARCHAR NOT NULL);"
+        "INSERT INTO users VALUES (1, 'old'), (2, 'unchanged')",
+    )
+    config = _config(path, table="users", mode="merge", key=["id"])
+    options = SyncOptions(
+        mode="incremental",
+        cursor_field="updated_at",
+        backfill=BackfillConfig(window=10, start=0),
+    )
+    destination = DuckDBDestination()
+    try:
+        destination.validate_backfill_target(config)
+        first = destination.load(
+            [{"id": 1, "name": "fresh"}, {"id": 3, "name": "new"}], config, options
+        )
+        second = destination.load(
+            [{"id": 1, "name": "replayed"}, {"id": 3, "name": "replayed-new"}],
+            config,
+            options,
+        )
+        assert (first.success, second.success) == (2, 2)
+    finally:
+        destination.reset_write_state(config, options)
+
+    assert _rows(path, "SELECT id, name FROM users ORDER BY id") == [
+        (1, "replayed"),
+        (2, "unchanged"),
+        (3, "replayed-new"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("ddl", "message"),
+    [
+        (
+            "CREATE TABLE users (id BIGINT NOT NULL, name VARCHAR);",
+            "PRIMARY KEY or UNIQUE constraint",
+        ),
+        (
+            "CREATE TABLE users (id BIGINT UNIQUE, name VARCHAR);",
+            "must be NOT NULL",
+        ),
+        (
+            "CREATE TABLE users (id DECIMAL(18, 0) PRIMARY KEY, name VARCHAR);",
+            "not integer or VARCHAR",
+        ),
+    ],
+)
+def test_windowed_backfill_rejects_unproven_duckdb_targets(
+    tmp_path: Path, ddl: str, message: str
+) -> None:
+    path = tmp_path / "invalid-backfill-target.duckdb"
+    _seed(path, ddl)
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    with pytest.raises(ValueError, match=message):
+        DuckDBDestination().validate_backfill_target(config)
+
+
 def test_mirror_deletes_only_rows_missing_from_all_loaded_batches(tmp_path: Path) -> None:
     path = tmp_path / "mirror.duckdb"
     _seed(

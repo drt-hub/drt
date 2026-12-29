@@ -1489,6 +1489,17 @@ class SyncConfig(BaseModel):
                 "for the DuckDB replace implementation."
             )
         if self.sync.mode != "mirror":
+            if self.sync.backfill is not None:
+                if self.destination.mode != "merge":
+                    raise ValueError(
+                        "DuckDB sync.backfill requires destination.mode: merge; "
+                        "destination.mode: insert is append-only."
+                    )
+                if self.destination.manage_table:
+                    raise ValueError(
+                        "DuckDB sync.backfill requires a pre-existing keyed target; "
+                        "destination.manage_table is not supported with windowed backfill."
+                    )
             return self
 
         if not self.destination.upsert_key:

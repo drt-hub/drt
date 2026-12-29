@@ -36,6 +36,21 @@ from drt.engine.guards import delete_guards_enabled, judge_delete_guards
 
 _LOCKS: dict[str, threading.Lock] = {}
 _LOCKS_GUARD = threading.Lock()
+_DUCKDB_BACKFILL_INTEGER_TYPES = frozenset(
+    {
+        "TINYINT",
+        "SMALLINT",
+        "INTEGER",
+        "BIGINT",
+        "HUGEINT",
+        "UTINYINT",
+        "USMALLINT",
+        "UINTEGER",
+        "UBIGINT",
+        "UHUGEINT",
+    }
+)
+_DUCKDB_BACKFILL_STRING_TYPES = frozenset({"VARCHAR"})
 
 
 class DuckDBDestinationError(RuntimeError):
@@ -112,6 +127,17 @@ class DuckDBDestination:
 
     identifiers_case_insensitive = True
     _MIRROR_UNSUPPORTED_STRATEGIES = frozenset({"tracked", "diff"})
+
+    @classmethod
+    def backfill_unsupported_reason(cls, config: DestinationConfig) -> str | None:
+        """Only keyed DuckDB ``ON CONFLICT`` writes are replay-safe."""
+        if not isinstance(config, DuckDBDestinationConfig):
+            return "the destination config is not a DuckDB config"
+        if config.mode != "merge":
+            return "destination.mode must be 'merge'; 'insert' is append-only"
+        if not config.upsert_key:
+            return "destination.upsert_key must contain at least one column"
+        return None
 
     def __init__(self) -> None:
         self._connection: Any | None = None
@@ -882,6 +908,83 @@ class DuckDBDestination:
         self._table_types = relation_types or types
         self._upsert_key = key_columns
 
+    def validate_backfill_target(self, config: DestinationConfig) -> None:
+        """Prove the pre-existing DuckDB target satisfies ADR 0021's key contract."""
+        assert isinstance(config, DuckDBDestinationConfig)
+        reason = self.backfill_unsupported_reason(config)
+        if reason is not None:
+            raise ValueError(f"DuckDB windowed backfill is unsupported: {reason}.")
+
+        connection = self._connect_read_only(config)
+        sync_options = SyncOptions(mode="full")
+        cur = connection.cursor()
+        try:
+            resolved = self._resolve_catalog_table(cur, config, sync_options)
+            if resolved is None:
+                raise ValueError(
+                    f"DuckDB destination table {config.table!r} must already exist for "
+                    "windowed backfill; managed-table creation is not supported for this "
+                    "contract."
+                )
+            actual_schema, actual_table = resolved
+            info = self._catalog_column_info(cur, actual_schema, actual_table, sync_options)
+            columns = [str(name) for name, _type in info]
+            types = {str(name): str(column_type).upper() for name, column_type in info}
+            key_columns = [
+                self._resolve_catalog_column(key, columns, context="upsert_key")
+                for key in config.upsert_key or []
+            ]
+            if len(set(key_columns)) != len(key_columns):
+                raise ValueError(
+                    f"DuckDB destination upsert_key {config.upsert_key!r} contains duplicate "
+                    "columns."
+                )
+
+            unsupported_types = sorted(
+                {
+                    f"{column} ({types[column]})"
+                    for column in key_columns
+                    if types[column]
+                    not in _DUCKDB_BACKFILL_INTEGER_TYPES | _DUCKDB_BACKFILL_STRING_TYPES
+                }
+            )
+            if unsupported_types:
+                raise ValueError(
+                    f"DuckDB destination table {config.table!r} cannot safely run a "
+                    "windowed backfill: destination.upsert_key columns "
+                    f"{unsupported_types!r} are not integer or VARCHAR columns."
+                )
+
+            nullable_keys = [
+                column
+                for column, nullable, _default in self._catalog_required_columns(
+                    cur, actual_schema, actual_table, sync_options
+                )
+                if column in key_columns and nullable
+            ]
+            if nullable_keys:
+                raise ValueError(
+                    f"DuckDB destination table {config.table!r} cannot safely run a "
+                    "windowed backfill: destination.upsert_key columns "
+                    f"{nullable_keys!r} must be NOT NULL."
+                )
+
+            self._execute(
+                cur,
+                "SELECT constraint_type, constraint_column_names "
+                "FROM duckdb_constraints() "
+                "WHERE database_name = current_database() "
+                "AND schema_name = ? AND table_name = ?",
+                sync_options,
+                [actual_schema, actual_table],
+            )
+            _require_matching_merge_constraint(
+                config.upsert_key, key_columns, config.table, cur.fetchall()
+            )
+        finally:
+            cur.close()
+            connection.close()
+
     @staticmethod
     def _resolve_catalog_column(name: str, columns: list[str], *, context: str) -> str:
         """Resolve a configured or input name using DuckDB's identifier rules."""
@@ -921,7 +1024,9 @@ class DuckDBDestination:
             canonical[actual] = value
         return canonical
 
-    def _merge_key_error(self, record: dict[str, Any]) -> ValueError | None:
+    def _merge_key_error(
+        self, record: dict[str, Any], *, windowed_backfill: bool = False
+    ) -> ValueError | None:
         assert self._upsert_key is not None
         for column in self._upsert_key:
             if column not in record or record[column] is None:
@@ -930,6 +1035,20 @@ class DuckDBDestination:
                 return _ContentFreeRowError(
                     f"DuckDB upsert key column {column!r} cannot be NaN.", [column]
                 )
+            if windowed_backfill and self._table_types is not None:
+                column_type = self._table_types.get(column)
+                type_text = str(column_type).upper().split("(", 1)[0].strip()
+                value_type = type(record[column])
+                compatible = (
+                    value_type is int and type_text in _DUCKDB_BACKFILL_INTEGER_TYPES
+                ) or (value_type is str and type_text in _DUCKDB_BACKFILL_STRING_TYPES)
+                if not compatible:
+                    return _ContentFreeRowError(
+                        f"DuckDB windowed backfill upsert key column {column!r} has "
+                        f"value type {value_type.__name__!r}, which does not match target "
+                        f"type {type_text!r}; cast the key in model SQL.",
+                        [column],
+                    )
         return None
 
     @staticmethod
@@ -1268,7 +1387,9 @@ class DuckDBDestination:
 
                 for index, record in enumerate(canonical_records):
                     if index not in invalid_rows:
-                        key_error = self._merge_key_error(record)
+                        key_error = self._merge_key_error(
+                            record, windowed_backfill=sync_options.backfill is not None
+                        )
                         if key_error is not None:
                             invalid_rows[index] = key_error
 
