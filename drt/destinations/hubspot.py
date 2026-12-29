@@ -683,7 +683,7 @@ class HubSpotDestination:
                     # reads even when HubSpot omits ``id_property`` from properties.
                     # Preserve that correlated key in the row consumed by the diff.
                     row = dict(properties)
-                    row[config.id_property] = requested_id
+                    row.setdefault(config.id_property, requested_id)
                     found.append(row)
         return found, calls
 
@@ -693,5 +693,9 @@ class HubSpotDestination:
             return ""
         if isinstance(value, bool):
             return "true" if value else "false"
-        text = str(value)
-        return text.casefold() if column in {"email", "domain"} else text
+        return str(value)
+
+    def normalize_key_for_compare(self, column: str, value: Any) -> Any:
+        """Match HubSpot's case-insensitive email/domain identifier correlation."""
+        normalized = self.normalize_for_compare(column, value)
+        return normalized.casefold() if column in {"email", "domain"} else normalized

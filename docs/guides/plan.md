@@ -25,7 +25,8 @@ no cloud account or cloud credential.
 
 | Field | Meaning |
 |---|---|
-| `digest` | Derived from content only: the sync name, the config and environment fingerprints, and the entries. The same sync, environment and changes give the same digest. |
+| `schema_version` | `2` for ordinary plans; `3` when `api_reads` is present. Apply accepts both versions. |
+| `digest` | Derived from content only: the sync name, the config and environment fingerprints, the entries, and `api_reads: {calls, rows}` when present. The same sync, environment, changes and vendor-read cost give the same digest. |
 | `plan_id` | Unique per plan file (digest + cursor hash + `created_at`), so a plan made later over the same changes is a new plan. |
 | `seal` | HMAC of the whole document under the plan key. Without the key nobody can edit the file (including `created_at`, `drt_version` or `plan_id`) and still produce a valid seal, so a plan cannot be refreshed to dodge `--max-age` or single use. |
 | `created_at` | The one wall-clock field; part of `plan_id` and `seal`, not of `digest`. |
@@ -35,6 +36,7 @@ no cloud account or cloud credential.
 | `summary` | Counts of `create`, `insert`, `update`, `replace`, `delete`. |
 | `entries[]` | `{key, action, value_hash, changed_columns, delete_reason}` per changed record. `value_hash` is a keyed hash of the row to be written, so a changed value is detected without the value being stored. |
 | `payload` | Present only with `--include-values`: the adjacent encrypted sidecar's `sha256`, row count and ciphertext byte count. The HMAC `seal` covers this metadata; values remain outside `plan.json`. |
+| `api_reads` | Present only for API-read plans: the vendor calls and destination rows read, plus conservative-fidelity metadata. Its presence selects schema version 3. |
 
 Entries are sorted, so the content of a plan is stable across runs. The JSON Schema is in
 [`docs/schemas/plan.schema.json`](../schemas/plan.schema.json).
@@ -113,10 +115,15 @@ plan:
   writes. Every physical retry attempt is rate-limited and counts against `max_calls`; the plan
   becomes unavailable before an attempt beyond that budget. Actual attempts are recorded in
   `plan.json` as `api_reads: {calls, rows, fidelity: conservative}`.
-- **Comparison is conservative.** HubSpot stores every property as a string and lower-cases
-  emails, so values are compared after that normalisation. A row is *unchanged* only when the
-  normalised values are equal; anything else is an *update*, which can occasionally be a
+- **Comparison is conservative.** Values are compared exactly after string normalisation:
+  `None` and `""` are equal, booleans become `"true"` / `"false"`, and numbers become strings.
+  Email and domain values are not case-folded, so a case-only difference is an update. Matching
+  an existing contact by an email/domain key remains case-insensitive; that case-folding is used
+  only to locate the current row. Anything else is an *update*, which can occasionally be a
   formatting difference. An update is never hidden.
+- **Source keys must be unique.** A source with duplicate destination keys makes the plan
+  unavailable because sorted plan entries cannot preserve sequential write order. Deduplicate
+  the model query first, for example with `QUALIFY` / `ROW_NUMBER()`.
 - **No `metadata_columns`.** A properties template can render the engine-written values (run id, `synced_at`), which differ between a plan and its apply by construction, so `plan.api_reads` is rejected together with `sync.metadata_columns`.
 - **Creates and updates only.** `sync.mode: mirror` and `replace` are rejected with
   `plan.api_reads` (a vendor API has no safe way to list the rows a delete would remove), and

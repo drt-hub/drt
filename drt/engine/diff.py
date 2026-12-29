@@ -475,7 +475,7 @@ def _api_read_diff(
     key_columns = destination.plan_key_columns(config)
 
     def normalized_key(row: dict[str, Any]) -> tuple[Any, ...]:
-        return tuple(destination.normalize_for_compare(c, row.get(c)) for c in key_columns)
+        return tuple(destination.normalize_key_for_compare(c, row.get(c)) for c in key_columns)
 
     if any(any(value == "" for value in normalized_key(row)) for row in rows):
         return unavailable(f"a source row has no value for the destination key {key_columns}")
@@ -484,9 +484,13 @@ def _api_read_diff(
     seen: set[tuple[Any, ...]] = set()
     for row in rows:
         key = normalized_key(row)
-        if key not in seen:
-            seen.add(key)
-            unique_keys.append(tuple(row.get(c) for c in key_columns))
+        if key in seen:
+            return unavailable(
+                f"source rows contain duplicate destination keys {key_columns}; "
+                "deduplicate the source query (for example with QUALIFY/ROW_NUMBER)"
+            )
+        seen.add(key)
+        unique_keys.append(tuple(row.get(c) for c in key_columns))
     batch = max(1, destination.max_read_batch(config))
     minimum_calls = -(-len(unique_keys) // batch)
     if minimum_calls > api_reads.max_calls:
@@ -531,9 +535,6 @@ def _api_read_diff(
         }
         if DiffResult.changed_fields(comparable, row):
             updated.append((comparable, row))
-        # Writes are applied sequentially. A later duplicate key must compare with
-        # the state left by the earlier row, not the pre-write snapshot.
-        current_by_key[key] = row
 
     return DiffResult(
         added=added[:limit],

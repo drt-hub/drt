@@ -218,6 +218,32 @@ async def test_drift_is_refused_through_mcp(project_dir: Path, world: _World) ->
 
 
 @pytest.mark.asyncio
+async def test_apply_refuses_new_api_reads_config_before_replanning(
+    project_dir: Path, world: _World
+) -> None:
+    from drt.mcp.tools.plan import API_READS_REFUSAL
+
+    server = create_server(project_dir)
+    planned = await call(server, "drt_plan", sync_name="orders_to_pg")
+    changed = {
+        **SYNC_YML,
+        "destination": {
+            "type": "hubspot",
+            "object_type": "contacts",
+            "id_property": "email",
+            "auth": {"type": "bearer", "token": "test-token"},
+        },
+        "plan": {"api_reads": {"max_calls": 10}},
+    }
+    (project_dir / "syncs" / "orders_to_pg.yml").write_text(yaml.dump(changed))
+
+    refused = await call(server, "drt_apply", plan_id=planned["plan_id"], approved_by="me")
+
+    assert refused["applied"] is False and refused["error"] == API_READS_REFUSAL
+    assert len(world.calls) == 1  # the original PostgreSQL plan only; no apply replan
+
+
+@pytest.mark.asyncio
 async def test_a_plan_is_single_use_through_mcp(project_dir: Path, world: _World) -> None:
     server = create_server(project_dir)
     planned = await call(server, "drt_plan", sync_name="orders_to_pg")

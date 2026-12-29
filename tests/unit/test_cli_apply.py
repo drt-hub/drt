@@ -42,6 +42,7 @@ class _World:
         self.fail_writes = False
         self.deleted: list[dict[str, Any]] = []
         self.baseline: int | None = None
+        self.api_reads: dict[str, int] | None = None
         self.real_run_sync: Any = None
 
     def diff(self) -> DiffResult:
@@ -52,6 +53,7 @@ class _World:
             delete_baseline=self.baseline,
             total_source_rows=len(self.added),
             total_destination_rows=0,
+            api_reads=self.api_reads,
         )
 
 
@@ -754,6 +756,22 @@ def test_allow_drift_pct_permits_small_drift(project: Path, world: _World) -> No
     assert allowed.exit_code == 0, allowed.output
     assert "Proceeding despite drift" in allowed.output
     assert len(_writes(world)) == 1
+
+
+def test_changed_api_read_cost_is_refused_even_when_entries_match(
+    project: Path, world: _World
+) -> None:
+    world.api_reads = {"calls": 1, "rows": 2}
+    _plan(project)
+    world.api_reads = {"calls": 2, "rows": 2}
+
+    result = runner.invoke(
+        app, ["apply", "plan.json", "--auto-approve", "--allow-drift-pct", "100"]
+    )
+
+    assert result.exit_code == 1
+    assert "vendor API read cost changed" in result.output
+    assert _writes(world) == []
 
 
 def _claim_file(project: Path, plan_id: str, state: str) -> None:

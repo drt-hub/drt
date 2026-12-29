@@ -1,5 +1,28 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "allOf": [
+    {
+      "else": {
+        "properties": {
+          "schema_version": {
+            "const": 2
+          }
+        }
+      },
+      "if": {
+        "required": [
+          "api_reads"
+        ]
+      },
+      "then": {
+        "properties": {
+          "schema_version": {
+            "const": 3
+          }
+        }
+      }
+    }
+  ],
   "properties": {
     "api_reads": {
       "additionalProperties": false,
@@ -182,7 +205,10 @@
       "type": "string"
     },
     "schema_version": {
-      "const": 2
+      "enum": [
+        2,
+        3
+      ]
     },
     "seal": {
       "pattern": "^hmac-sha256:[0-9a-f]{64}$",

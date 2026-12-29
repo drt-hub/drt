@@ -146,45 +146,25 @@ def test_internal_id_correlation_restores_the_requested_key(
     assert result.updated == []
 
 
-def test_duplicate_keys_compare_with_the_state_left_by_the_previous_row(
+def test_duplicate_destination_keys_make_the_plan_unavailable_before_any_read(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr(
         hubspot_module.HubSpotDestination,
         "read_current",
-        lambda *_a, **_k: ([{"email": "a@example.com", "firstname": "A"}], 1),
+        lambda *_a, **_k: pytest.fail("duplicate source keys must be refused before API reads"),
     )
 
     result = _diff(
         [
             {"email": "a@example.com", "firstname": "B"},
-            {"email": "a@example.com", "firstname": "A"},
+            {"email": "A@EXAMPLE.COM", "firstname": "A"},
         ]
     )
 
-    assert result.supported
-    assert result.added == []
-    assert [new["firstname"] for _old, new in result.updated] == ["B", "A"]
-
-
-def test_a_duplicate_absent_key_is_one_create_then_one_update(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    monkeypatch.setattr(
-        hubspot_module.HubSpotDestination,
-        "read_current",
-        lambda *_a, **_k: ([], 1),
-    )
-
-    result = _diff(
-        [
-            {"email": "a@example.com", "firstname": "B"},
-            {"email": "a@example.com", "firstname": "A"},
-        ]
-    )
-
-    assert [row["firstname"] for row in result.added] == ["B"]
-    assert [new["firstname"] for _old, new in result.updated] == ["A"]
+    assert not result.supported
+    assert "duplicate destination keys ['email']" in (result.fallback_reason or "")
+    assert "QUALIFY/ROW_NUMBER" in (result.fallback_reason or "")
 
 
 def DiffChanged(result: Any) -> set[str]:
@@ -219,19 +199,55 @@ def _fake_http_client(monkeypatch: pytest.MonkeyPatch, responses: list[httpx.Res
 
 
 def test_values_equal_after_normalisation_are_not_updates(hubspot: HTTPServer) -> None:
-    # HubSpot lower-cases emails and stores every property as a string.
+    # HubSpot stores every property as a string; None and the empty string are equivalent.
     hubspot.expect_request("/crm/v3/objects/contacts/batch/read").respond_with_json(
         {
             "status": "COMPLETE",
-            "results": [{"id": "1", "properties": {"email": "a@example.com", "age": "42"}}],
+            "results": [
+                {
+                    "id": "1",
+                    "properties": {"email": "a@example.com", "age": "42", "note": ""},
+                }
+            ],
             "errors": [],
             "numErrors": 0,
         }
     )
-    result = _diff([{"email": "A@Example.com", "age": 42}])
+    result = _diff([{"email": "a@example.com", "age": 42, "note": None}])
 
     assert result.supported
     assert result.added == [] and result.updated == []
+
+
+def test_case_insensitive_key_matching_does_not_case_fold_compared_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _fake_http_client(
+        monkeypatch,
+        [
+            httpx.Response(
+                200,
+                request=httpx.Request("POST", "https://example.test"),
+                json={
+                    "status": "COMPLETE",
+                    "results": [
+                        {
+                            "id": "1",
+                            "properties": {"email": "User@Example.com", "age": "42"},
+                        }
+                    ],
+                    "errors": [],
+                    "numErrors": 0,
+                },
+            )
+        ],
+    )
+
+    result = _diff([{"email": "user@example.com", "age": 42}])
+
+    assert result.supported and result.added == []
+    assert len(result.updated) == 1
+    assert DiffChanged(result) == {"email"}
 
 
 def test_the_call_budget_makes_the_plan_unavailable_not_partial(
@@ -368,14 +384,13 @@ def test_an_ambiguous_batch_read_is_unavailable(hubspot: HTTPServer) -> None:
     assert "Could not read the destination" in (result.fallback_reason or "")
 
 
-def test_the_properties_template_is_what_is_compared(hubspot: HTTPServer) -> None:
-    hubspot.expect_request("/crm/v3/objects/contacts/batch/read").respond_with_json(
-        {
-            "status": "COMPLETE",
-            "results": [{"id": "1", "properties": {"email": "a@example.com", "firstname": "Ann"}}],
-            "errors": [],
-            "numErrors": 0,
-        }
+def test_the_properties_template_is_what_is_compared(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        hubspot_module.HubSpotDestination,
+        "read_current",
+        lambda *_a, **_k: ([{"email": "a@example.com", "firstname": "Ann"}], 1),
     )
     result = _diff(
         [{"mail": "a@example.com", "name": "Ann"}],
@@ -606,6 +621,20 @@ def test_mcp_apply_leaves_invalid_json_to_the_normal_plan_validation(
     assert result["message"] == "normal validation path"
 
 
+def test_mcp_apply_config_lookup_errors_do_not_bypass_normal_validation(tmp_path) -> None:
+    from drt.mcp.tools.apply import _current_sync_uses_api_reads
+
+    class Ctx:
+        project_dir = tmp_path
+
+        def load_project(self):
+            raise FileNotFoundError
+
+    document = {"sync": {"name": "s"}}
+
+    assert not _current_sync_uses_api_reads(Ctx(), document, None)
+
+
 # ---- small branches -------------------------------------------------------------------------
 
 
@@ -663,14 +692,15 @@ def test_a_destination_without_the_capability_is_unavailable_not_sampled() -> No
     assert "cannot be planned by API reads" in (result.fallback_reason or "")
 
 
-def test_values_are_normalised_the_way_hubspot_stores_them() -> None:
+def test_values_are_string_normalised_without_case_folding() -> None:
     destination = hubspot_module.HubSpotDestination()
 
     assert destination.normalize_for_compare("flag", True) == "true"
     assert destination.normalize_for_compare("note", None) == ""
     assert destination.normalize_for_compare("amount", 12.5) == "12.5"
-    assert destination.normalize_for_compare("email", "A@B.com") == "a@b.com"
+    assert destination.normalize_for_compare("email", "A@B.com") == "A@B.com"
     assert destination.normalize_for_compare("firstname", "Ann") == "Ann"
+    assert destination.normalize_key_for_compare("email", "A@B.com") == "a@b.com"
 
 
 def test_api_reads_cannot_be_combined_with_metadata_columns() -> None:

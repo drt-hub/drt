@@ -453,6 +453,10 @@ class KeyedReadDestination(Protocol):
         """Reduce a value to the form the vendor stores, so equal data compares equal."""
         ...
 
+    def normalize_key_for_compare(self, column: str, value: Any) -> Any:
+        """Normalize a destination key solely for locating its current row."""
+        ...
+
 
 class ApiReadLimitExceeded(RuntimeError):
     """A destination refused a physical read attempt beyond the configured budget."""

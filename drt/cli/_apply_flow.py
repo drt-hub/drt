@@ -511,6 +511,16 @@ def apply_plan(
             "different window. Re-run `drt plan`."
         )
 
+    planned_api_reads = doc.get("api_reads")
+    current_api_reads = current.api_reads
+    if planned_api_reads is not None and current_api_reads != {
+        "calls": planned_api_reads["calls"],
+        "rows": planned_api_reads["rows"],
+    }:
+        raise ApplyRefused(
+            "The vendor API read cost changed since the plan was made. Re-run `drt plan`."
+        )
+
     drifted = 0
     if current.digest != doc["digest"]:
         report = drift_report(doc["entries"], [e.to_dict() for e in current.entries])

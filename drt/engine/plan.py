@@ -32,6 +32,8 @@ from drt.engine.diff import DiffResult
 from drt.engine.guards import GuardTrip, evaluate_guards
 
 PLAN_SCHEMA_VERSION = 2
+API_READS_PLAN_SCHEMA_VERSION = 3
+_SUPPORTED_PLAN_SCHEMA_VERSIONS = {PLAN_SCHEMA_VERSION, API_READS_PLAN_SCHEMA_VERSION}
 
 # Review order: destructive actions last, so a reader meets them at the end of
 # a long list rather than buried in the middle.
@@ -106,6 +108,7 @@ class Plan:
             self.config_hash,
             self.environment_hash,
             [e.to_dict() for e in self.entries],
+            self.api_reads,
         )
 
     @property
@@ -121,7 +124,9 @@ class Plan:
 
     def _body(self) -> dict[str, Any]:
         body = {
-            "schema_version": PLAN_SCHEMA_VERSION,
+            "schema_version": (
+                API_READS_PLAN_SCHEMA_VERSION if self.api_reads is not None else PLAN_SCHEMA_VERSION
+            ),
             "plan_id": self.plan_id,
             "created_at": self.created_at,
             "drt_version": self.drt_version,
@@ -172,13 +177,16 @@ def digest_of(
     config_fingerprint: str,
     environment_fingerprint: str,
     entries: list[dict[str, Any]],
+    api_reads: dict[str, int] | None = None,
 ) -> str:
-    body = {
+    body: dict[str, Any] = {
         "sync": sync_name,
         "config_hash": config_fingerprint,
         "environment_hash": environment_fingerprint,
         "entries": entries,
     }
+    if api_reads is not None:
+        body["api_reads"] = {"calls": api_reads["calls"], "rows": api_reads["rows"]}
     return "sha256:" + _sha256(_canonical(body))
 
 
@@ -395,10 +403,15 @@ def load_plan_document(text: str, plan_key: bytes) -> dict[str, Any]:
         raise PlanDocumentError("plan file must contain a JSON object")
     try:
         version = doc["schema_version"]
-        if version != PLAN_SCHEMA_VERSION:
+        if version not in _SUPPORTED_PLAN_SCHEMA_VERSIONS:
             raise PlanDocumentError(
                 f"unsupported plan schema_version {version!r} "
-                f"(this drt reads {PLAN_SCHEMA_VERSION})"
+                f"(this drt reads {sorted(_SUPPORTED_PLAN_SCHEMA_VERSIONS)})"
+            )
+        has_api_reads = "api_reads" in doc
+        if has_api_reads != (version == API_READS_PLAN_SCHEMA_VERSION):
+            raise PlanDocumentError(
+                "plan schema_version 3 is required exactly when api_reads is present"
             )
         if not doc["status"]["available"]:
             raise PlanDocumentError("the plan is marked unavailable and cannot be applied")
@@ -414,6 +427,11 @@ def load_plan_document(text: str, plan_key: bytes) -> dict[str, Any]:
             fingerprints["config_hash"],
             fingerprints["environment_hash"],
             doc["entries"],
+            (
+                {"calls": doc["api_reads"]["calls"], "rows": doc["api_reads"]["rows"]}
+                if has_api_reads
+                else None
+            ),
         )
         if digest != doc["digest"]:
             raise PlanDocumentError("plan digest does not match its entries (file was modified)")
@@ -543,7 +561,7 @@ PLAN_JSON_SCHEMA: dict[str, Any] = {
         "entries",
     ],
     "properties": {
-        "schema_version": {"const": PLAN_SCHEMA_VERSION},
+        "schema_version": {"enum": sorted(_SUPPORTED_PLAN_SCHEMA_VERSIONS)},
         "plan_id": {"type": "string", "pattern": "^plan-[0-9a-f]{16}$"},
         "created_at": {"type": "string"},
         "drt_version": {"type": "string"},
@@ -648,6 +666,13 @@ PLAN_JSON_SCHEMA: dict[str, Any] = {
             },
         },
     },
+    "allOf": [
+        {
+            "if": {"required": ["api_reads"]},
+            "then": {"properties": {"schema_version": {"const": API_READS_PLAN_SCHEMA_VERSION}}},
+            "else": {"properties": {"schema_version": {"const": PLAN_SCHEMA_VERSION}}},
+        }
+    ],
 }
 
 _MARKDOWN_ENTRY_LIMIT = 50

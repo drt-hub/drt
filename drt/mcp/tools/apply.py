@@ -73,6 +73,12 @@ def apply(
         # A plan that read the destination through vendor API calls is re-verified by
         # reading again; that spends quota, so it is a CLI-only workflow (ADR 0018).
         return {"applied": False, "plan_id": plan_id, "error": API_READS_REFUSAL}
+    if isinstance(stored_document, dict) and _current_sync_uses_api_reads(
+        ctx, stored_document, vars
+    ):
+        # The stored plan may predate a config change that opts into vendor reads.
+        # Refuse before apply_plan replans and spends that newly configured quota.
+        return {"applied": False, "plan_id": plan_id, "error": API_READS_REFUSAL}
 
     notes: list[str] = []
     try:
@@ -117,6 +123,25 @@ def apply(
         "notes": [message(n, load_plan_key(ctx.project_dir), 400) for n in notes],
         "data_notice": DATA_NOTICE,
     }
+
+
+def _current_sync_uses_api_reads(
+    ctx: McpContext, stored_document: dict[str, Any], cli_vars: dict[str, Any] | None
+) -> bool:
+    sync_document = stored_document.get("sync")
+    if not isinstance(sync_document, dict) or not isinstance(sync_document.get("name"), str):
+        return False
+    try:
+        from drt.config.vars import resolve_vars
+
+        project = ctx.load_project()
+        project_vars = resolve_vars(project.vars, cli_vars)
+        sync = ctx.find_sync(sync_document["name"], vars=project_vars)
+    except (FileNotFoundError, ValueError):
+        # The normal apply validation reports malformed/missing config without
+        # reading a destination, so leave its existing error path intact.
+        return False
+    return sync is not None and sync.plan is not None and sync.plan.api_reads is not None
 
 
 def _result(entry: dict[str, Any], plan_key: bytes) -> dict[str, Any]:
