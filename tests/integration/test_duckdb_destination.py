@@ -4274,7 +4274,30 @@ def test_duckdb_varchar_key_is_not_binary_under_a_default_collation() -> None:
     try:
         conn.execute("CREATE TABLE users (id VARCHAR)")
         assert _duckdb_varchar_key_has_binary_collation(conn, "main", "users")
+        conn.execute("CREATE TABLE explicit_users (id VARCHAR COLLATE NOCASE)")
+        assert not _duckdb_varchar_key_has_binary_collation(conn, "main", "explicit_users")
         conn.execute("SET default_collation = 'nocase'")
         assert not _duckdb_varchar_key_has_binary_collation(conn, "main", "users")
+    finally:
+        conn.close()
+
+
+@pytest.mark.parametrize(
+    ("ddl", "table"),
+    [
+        (
+            "CREATE TABLE collate_users (collate_id VARCHAR, note VARCHAR DEFAULT 'collate')",
+            "collate_users",
+        ),
+        ('CREATE TABLE quoted_collate ("collate" VARCHAR)', "quoted_collate"),
+    ],
+)
+def test_duckdb_collation_substrings_do_not_disable_varchar_keys(ddl: str, table: str) -> None:
+    from drt.destinations.query import _duckdb_varchar_key_has_binary_collation
+
+    conn = duckdb.connect()
+    try:
+        conn.execute(ddl)
+        assert _duckdb_varchar_key_has_binary_collation(conn, "main", table)
     finally:
         conn.close()
