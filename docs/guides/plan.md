@@ -489,8 +489,11 @@ sharing that bucket and prefix coordinate single-use applies. Claim reads and
 writes fail closed: drt refuses the apply if the shared claim store is
 unavailable or corrupt and never falls back to a local claim. `local`,
 `warehouse`, and any future backend without this optional capability keep the
-workspace-local file behavior. The apply run gets a normal `run_id`; the claim
-and `run_results.json` link it to the `plan_id`.
+workspace-local file behavior. The cross-machine single-use guarantee applies
+only when every runner that can apply plans uses this release or a later one;
+older runners do not create shared claims and keep claims only in their local
+workspace. The apply run gets a normal `run_id`; the claim and `run_results.json`
+link it to the `plan_id`.
 
 ### Lineage: which plan produced which run
 

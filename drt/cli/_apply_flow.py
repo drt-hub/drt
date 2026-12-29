@@ -220,12 +220,16 @@ def _claim(
         **({"approved_by": approved_by} if approved_by else {}),
     }
     if claim_store is not None:
-        from drt.state.plan_claim import PlanClaimAlreadyExists
+        from drt.state.plan_claim import PlanClaimAlreadyExists, PlanClaimError
 
         try:
             claim_store.create(record)
         except PlanClaimAlreadyExists as exc:
             raise FileExistsError from exc
+        except PlanClaimError as exc:
+            raise RuntimeError(
+                f"Cannot write the shared claim for plan {plan_id}; refusing to apply: {exc}"
+            ) from exc
         except Exception as exc:  # noqa: BLE001 - never fall back to local claims
             raise RuntimeError(
                 f"Cannot write the shared claim for plan {plan_id}; refusing to apply."

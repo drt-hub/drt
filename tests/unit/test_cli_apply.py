@@ -65,6 +65,7 @@ class _FakeClaimObjectClient:
         self.objects: dict[str, tuple[bytes, int]] = {}
         self.fail_write = False
         self.conflict_on_write = False
+        self.ignore_create_condition = False
 
     def read_for_update(self, key: str) -> tuple[bytes | None, Token]:
         current = self.objects.get(key)
@@ -78,7 +79,10 @@ class _FakeClaimObjectClient:
             self.objects[key] = (b'{"plan_id":"another-apply"}', token + 1)
             raise ObjectPreconditionError("lost create race")
         current = self.objects.get(key)
-        if (current[1] if current else 0) != token:
+        if (
+            not (self.ignore_create_condition and token == 0)
+            and (current[1] if current else 0) != token
+        ):
             raise ObjectPreconditionError("stale object")
         generation = token + 1
         self.objects[key] = (body, generation)
@@ -1089,6 +1093,32 @@ def test_shared_claim_write_failure_refuses_without_local_fallback(
 
     assert result.exit_code == 1
     assert "Cannot write the shared claim" in result.output
+    assert _writes(world) == []
+    assert not (project / ".drt" / "applied_plans" / f"{plan['plan_id']}.json").exists()
+
+
+def test_non_conforming_shared_claim_store_refuses_before_writing(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    from drt.state.factory import build_state_bundle as real_build
+
+    plan = _plan(project)
+    client = _FakeClaimObjectClient()
+    client.ignore_create_condition = True
+    store = ObjectStorePlanClaimStore(client)
+
+    def build(*args: Any, **kwargs: Any) -> Any:
+        return replace(real_build(*args, **kwargs), plan_claim=store)
+
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", build)
+
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 1
+    assert "accepted a second conditional create" in result.output
+    assert "refusing to apply" in result.output
     assert _writes(world) == []
     assert not (project / ".drt" / "applied_plans" / f"{plan['plan_id']}.json").exists()
 

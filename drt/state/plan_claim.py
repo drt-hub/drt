@@ -81,9 +81,29 @@ class ObjectStorePlanClaimStore:
         if current is not None:
             raise PlanClaimAlreadyExists(f"shared plan claim '{key}' already exists")
         try:
-            self._client.write_if(key, self._encode(claim), token)
+            encoded = self._encode(claim)
+            self._client.write_if(key, encoded, token)
         except ObjectPreconditionError as exc:
             raise PlanClaimAlreadyExists(f"shared plan claim '{key}' already exists") from exc
+
+        # Some S3-compatible endpoints accept If-None-Match but ignore it. A
+        # single successful create would therefore look safe while a second
+        # runner could overwrite the claim. Reuse the original create-only
+        # token and require the backend to reject the probe before allowing an
+        # apply to proceed.
+        try:
+            self._client.write_if(key, encoded, token)
+        except ObjectPreconditionError:
+            return
+        except Exception as exc:
+            raise PlanClaimError(
+                f"shared plan claim '{key}' conditional-create conformance could not "
+                "be verified; refusing to apply"
+            ) from exc
+        raise PlanClaimError(
+            f"shared plan claim '{key}' store accepted a second conditional create; "
+            "refusing to apply"
+        )
 
     def finish(self, plan_id: str, state: str) -> None:
         key = self._key(plan_id)

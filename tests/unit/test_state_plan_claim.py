@@ -47,6 +47,18 @@ class FakeObjectClient:
         return list(self.objects)
 
 
+class NonConformingFakeObjectClient(FakeObjectClient):
+    """Fake endpoint that ignores the create-only conditional token."""
+
+    def write_if(self, key: str, body: bytes, token: Token) -> Token:
+        current = self.objects.get(key)
+        if token not in (None, 0) and (current[1] if current else 0) != token:
+            raise ObjectPreconditionError("stale object")
+        generation = (current[1] if current else 0) + 1
+        self.objects[key] = (body, generation)
+        return generation
+
+
 def test_fake_object_client_supports_single_use_claim_lifecycle() -> None:
     client = FakeObjectClient()
     store = ObjectStorePlanClaimStore(client, prefix="production")
@@ -75,6 +87,14 @@ def test_fake_object_client_supports_single_use_claim_lifecycle() -> None:
     assert store.location(claim["plan_id"]) == (
         "production/applied_plans/plan-0123456789abcdef.json"
     )
+
+
+def test_non_conforming_store_is_rejected_after_create_probe() -> None:
+    client = NonConformingFakeObjectClient()
+    store = ObjectStorePlanClaimStore(client)
+
+    with pytest.raises(PlanClaimError, match="accepted a second conditional create"):
+        store.create({"plan_id": "plan-0123456789abcdef", "state": "pending"})
 
 
 def test_shared_claim_read_and_write_errors_are_not_empty_or_local_fallbacks() -> None:
