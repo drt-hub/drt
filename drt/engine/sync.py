@@ -1495,6 +1495,13 @@ def run_sync(
     # source extraction or model setup so an unvalidated or changed prompt file
     # always fails closed before provider spend.
     ai_config = sync.sync.ai
+    if ai_config is not None and ai_config.narrative is not None:
+        ensure_ai_execution_allowed(
+            sync,
+            dry_run=dry_run,
+            entrypoint="run" if allow_ai_execution else "library",
+            execution_enabled=allow_ai_execution,
+        )
     if ai_config is not None and ai_config.prompt_file is not None:
         load_prompt_file(
             project_dir,

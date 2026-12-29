@@ -1,0 +1,203 @@
+"""PR 1 tests for the configuration-only run-level narrative boundary."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any
+
+import pytest
+
+from drt.ai import (
+    AiRequest,
+    FakeAiClient,
+    NarrativeCapableAiClient,
+    ensure_ai_execution_allowed,
+)
+from drt.config.ai import AiConfig, AiNarrativeConfig
+from drt.config.credentials import BigQueryProfile
+from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
+from drt.config.parser import load_syncs_safe
+from drt.config.profiles import ProfileConfigLike
+from drt.destinations.base import SyncResult
+from drt.engine.sync import run_sync
+
+
+def _narrative(**overrides: Any) -> dict[str, Any]:
+    value: dict[str, Any] = {
+        "input": "prepared_rows",
+        "prompt": "Summarize the prepared rows: {{ rows | tojson_safe }}",
+        "output_schema": {
+            "type": "object",
+            "properties": {"narrative": {"type": "string"}},
+            "required": ["narrative"],
+            "additionalProperties": False,
+        },
+        "order_by": ["report_week"],
+        "key": "weekly-summary",
+    }
+    value.update(overrides)
+    return value
+
+
+def _sync(**narrative: Any) -> SyncConfig:
+    return SyncConfig.model_validate(
+        {
+            "name": "narrative",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "sync": {
+                "ai": {
+                    "provider": "anthropic",
+                    "mode": "realtime",
+                    "model": "claude-sonnet-test",
+                    "prompt": "unused row prompt",
+                    "output_schema": {"type": "object"},
+                    "narrative": _narrative(**narrative),
+                }
+            },
+        }
+    )
+
+
+class _Source:
+    def __init__(self) -> None:
+        self.extract_calls = 0
+
+    def extract(
+        self,
+        query: str,
+        config: ProfileConfigLike,
+        *,
+        query_tags: dict[str, str] | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        del query, config, query_tags
+        self.extract_calls += 1
+        yield {"report_week": "2026-12-29"}
+
+    def test_connection(self, config: ProfileConfigLike) -> bool:
+        del config
+        return True
+
+
+class _Destination:
+    def load(
+        self,
+        records: list[dict[str, Any]],
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult:
+        del records, config, sync_options
+        return SyncResult(success=1)
+
+
+class _NarrativeFakeClient(FakeAiClient):
+    def render_narrative_request(
+        self, config: AiConfig, narrative: AiNarrativeConfig, prompt: str
+    ) -> AiRequest:
+        del narrative
+        return self.render_request(config, prompt)
+
+
+def test_narrative_config_is_strict_and_has_bounded_defaults() -> None:
+    sync = _sync()
+    assert sync.sync.ai is not None
+    narrative = sync.sync.ai.narrative
+    assert narrative is not None
+    assert narrative.max_rows == 5000
+    assert narrative.max_chunks == 50
+    assert narrative.max_calls == 51
+    assert narrative.max_input_tokens == 100_000
+    assert narrative.max_output_tokens == 512
+    assert narrative.max_total_output_tokens == 25_600
+    assert narrative.on_error == "skip"
+
+    with pytest.raises(ValueError, match="Extra inputs are not permitted"):
+        _sync(unknown=True)
+    with pytest.raises(ValueError, match="exactly one of prompt or prompt_file"):
+        _sync(prompt=None, prompt_file=None)
+    with pytest.raises(ValueError, match="deterministic input"):
+        _sync(order_by=None, snapshot_key=None)
+    with pytest.raises(ValueError, match="must be unique"):
+        _sync(order_by=["report_week", "report_week"])
+
+
+def test_narrative_validates_safe_prompt_file_and_artifact_path(tmp_path: Path) -> None:
+    prompt = tmp_path / "prompts" / "narrative.md"
+    prompt.parent.mkdir()
+    prompt.write_text("Summarize {{ rows | tojson_safe }}")
+    (tmp_path / "syncs").mkdir()
+    (tmp_path / "syncs" / "narrative.yml").write_text(
+        "name: narrative\n"
+        "model: SELECT 1\n"
+        "destination:\n"
+        "  type: rest_api\n"
+        "  url: https://example.invalid\n"
+        "sync:\n"
+        "  ai:\n"
+        "    provider: anthropic\n"
+        "    model: claude-sonnet-test\n"
+        "    prompt: unused row prompt\n"
+        "    output_schema: {type: object}\n"
+        "    narrative:\n"
+        "      prompt_file: prompts/narrative.md\n"
+        "      output_schema: {type: object}\n"
+        "      order_by: [report_week]\n"
+        "      key: weekly-summary\n"
+        "      delivery:\n"
+        "        type: run_artifact\n"
+        "        path: narratives/{sync_name}/{sync_run_id}.json\n"
+    )
+
+    result = load_syncs_safe(tmp_path)
+    assert not result.errors
+    assert result.syncs[0].sync.ai is not None
+    narrative = result.syncs[0].sync.ai.narrative
+    assert narrative is not None
+    assert narrative._prompt_file_info is not None
+    assert narrative._prompt_file_info.path == "prompts/narrative.md"
+
+    with pytest.raises(ValueError, match=r"only \{sync_name\} and \{sync_run_id\}"):
+        _sync(
+            delivery={
+                "type": "run_artifact",
+                "path": "narratives/{secret}.json",
+            }
+        )
+    with pytest.raises(ValueError, match="traversal"):
+        _sync(
+            delivery={
+                "type": "run_artifact",
+                "path": "../narratives/{sync_name}/{sync_run_id}.json",
+            }
+        )
+
+
+def test_narrative_run_fails_before_extraction_or_provider_call(tmp_path: Path) -> None:
+    source = _Source()
+    client = FakeAiClient()
+
+    with pytest.raises(ValueError, match="narrative execution is not implemented yet"):
+        run_sync(
+            _sync(),
+            source,
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            False,
+            ai_client=client,
+            allow_ai_execution=True,
+        )
+
+    assert source.extract_calls == 0
+    assert client.generated == 0
+
+
+def test_narrative_capability_is_additive_to_the_ai_client_protocol() -> None:
+    assert isinstance(_NarrativeFakeClient(), NarrativeCapableAiClient)
+    assert not isinstance(FakeAiClient(), NarrativeCapableAiClient)
+
+
+def test_narrative_execution_gate_rejects_dry_run_too() -> None:
+    with pytest.raises(ValueError, match="narrative execution is not implemented yet"):
+        ensure_ai_execution_allowed(_sync(), dry_run=True, entrypoint="run")

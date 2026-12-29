@@ -795,13 +795,60 @@ There is also no built-in run-level narrative over an arbitrary collection of
 rows. ADR 0028's fourth amendment explicitly defers that separate aggregation,
 budgeting, caching, and delivery lifecycle.
 
-This feature does not produce a narrative for the run as a whole. A run-level
-narrative over many rows is **not supported**: it would require a defined
-aggregation phase, row-order/snapshot contract, second token and output
-budget, bounded chunking or reduction, cache identity, and a delivery target
-with its own privacy and retry semantics. That is a new run lifecycle rather
-than another per-row output field, and is explicitly deferred by ADR 0028's
-fourth amendment, section 3.
+## Run-level narrative configuration (v1.6, configuration only)
+
+ADR 0032 defines a separate run-level narrative boundary. PR 1 accepts the
+configuration but does not execute it yet. A configured narrative therefore
+fails closed before source extraction and before any provider call; use the
+ordinary aggregate-row recipe above for an executable narrative today.
+
+The accepted shape is intentionally bounded and explicit:
+
+```yaml
+sync:
+  ai:
+    # The ordinary per-row AI fields remain present for the existing step.
+    provider: anthropic
+    model: claude-sonnet-5-5
+    prompt: "unused by the narrative boundary"
+    output_schema: {type: object}
+    narrative:
+      input: prepared_rows
+      prompt_file: prompts/weekly-segment-narrative.md
+      output_schema:
+        type: object
+        properties:
+          narrative: {type: string}
+        required: [narrative]
+        additionalProperties: false
+      order_by: [week, segment]
+      max_rows: 5000
+      max_chunks: 50
+      max_calls: 51
+      max_input_tokens: 100000
+      max_output_tokens: 512
+      max_total_output_tokens: 25600
+      skip_unchanged: true
+      key: weekly-segment-distribution
+      on_error: skip
+      delivery:
+        type: run_artifact
+        path: narratives/{sync_name}/{sync_run_id}.json
+```
+
+Only `input: prepared_rows` and `delivery.type: run_artifact` are accepted in
+this slice. The prompt source must be exactly one inline Jinja template or a
+bounded UTF-8 project-relative `prompt_file`; absolute paths, URIs, traversal,
+symlinks, interpolation in file paths, and credential-like artifact paths are
+rejected. `order_by` or `snapshot_key` is required so later execution cannot
+rely on source arrival order. Artifact paths must include both run-scoped
+placeholders and end in `.json`.
+
+`row_ai_outputs`, dynamic retrieval, remote prompts, additional destinations,
+and narrative execution are not part of PR 1. The additive
+`NarrativeCapableAiClient` seam is present for the later chunk/reduce lifecycle;
+the frozen `Source`, `Destination`, `StateManager`, and existing `AiClient`
+Protocol surfaces remain unchanged.
 
 ## Google Gemini provider
 

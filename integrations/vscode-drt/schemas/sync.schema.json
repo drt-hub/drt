@@ -112,8 +112,7 @@
             "anthropic",
             "gemini",
             "openai",
-            "openai_compatible",
-            "claude_code"
+            "openai_compatible"
           ],
           "title": "Provider",
           "type": "string"
@@ -128,17 +127,9 @@
           "type": "string"
         },
         "model": {
-          "anyOf": [
-            {
-              "minLength": 1,
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Model"
+          "minLength": 1,
+          "title": "Model",
+          "type": "string"
         },
         "base_url": {
           "anyOf": [
@@ -193,14 +184,6 @@
           ],
           "default": null,
           "title": "Prompt File"
-        },
-        "context": {
-          "items": {
-            "$ref": "#/$defs/AiContextBlock"
-          },
-          "maxItems": 32,
-          "title": "Context",
-          "type": "array"
         },
         "output_schema": {
           "additionalProperties": true,
@@ -268,103 +251,7 @@
           "type": "integer"
         },
         "auth": {
-          "anyOf": [
-            {
-              "$ref": "#/$defs/AiAuthConfig"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null
-        },
-        "enabled": {
-          "anyOf": [
-            {
-              "type": "boolean"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Enabled"
-        },
-        "acknowledge_experimental": {
-          "anyOf": [
-            {
-              "type": "boolean"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Acknowledge Experimental"
-        },
-        "binary": {
-          "anyOf": [
-            {
-              "minLength": 1,
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Binary"
-        },
-        "effort": {
-          "anyOf": [
-            {
-              "enum": [
-                "low",
-                "medium",
-                "high",
-                "max"
-              ],
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Effort"
-        },
-        "max_budget_usd": {
-          "anyOf": [
-            {
-              "exclusiveMinimum": 0,
-              "type": "number"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Max Budget Usd"
-        },
-        "timeout": {
-          "anyOf": [
-            {
-              "pattern": "^(?:\\s*0*[1-9]\\d*\\s*[smhdw]\\s*|\\s*0*[1-9]\\d*\\s+(?:[dD][aA][yY]|[hH][oO][uU][rR]|[mM][iI][nN][uU][tT][eE]|[sS][eE][cC][oO][nN][dD]|[wW][eE][eE][kK])(?:[sS])?\\s*)$",
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Timeout"
-        },
-        "env_passthrough": {
-          "items": {
-            "type": "string"
-          },
-          "title": "Env Passthrough",
-          "type": "array"
+          "$ref": "#/$defs/AiAuthConfig"
         },
         "batch": {
           "anyOf": [
@@ -379,74 +266,10 @@
         }
       },
       "required": [
+        "model",
         "output_schema"
       ],
       "title": "AiConfig",
-      "type": "object"
-    },
-    "AiContextBlock": {
-      "additionalProperties": false,
-      "description": "One literal, repository-owned static context block.",
-      "oneOf": [
-        {
-          "not": {
-            "required": [
-              "file"
-            ]
-          },
-          "required": [
-            "text"
-          ]
-        },
-        {
-          "not": {
-            "required": [
-              "text"
-            ]
-          },
-          "required": [
-            "file"
-          ]
-        }
-      ],
-      "properties": {
-        "name": {
-          "maxLength": 256,
-          "minLength": 1,
-          "title": "Name",
-          "type": "string"
-        },
-        "text": {
-          "anyOf": [
-            {
-              "minLength": 1,
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "Text"
-        },
-        "file": {
-          "anyOf": [
-            {
-              "minLength": 1,
-              "type": "string"
-            },
-            {
-              "type": "null"
-            }
-          ],
-          "default": null,
-          "title": "File"
-        }
-      },
-      "required": [
-        "name"
-      ],
-      "title": "AiContextBlock",
       "type": "object"
     },
     "AirtableDestinationConfig": {
@@ -1753,7 +1576,7 @@
       "type": "object"
     },
     "DuckDBDestinationConfig": {
-      "description": "Local-file DuckDB destination configuration (ADR 0026).\n\n``sync.mode: mirror`` uses this destination's keyed merge path and requires\n``upsert_key``; replace and the other mirror strategies are rejected by the\nenclosing sync config.",
+      "description": "Local-file DuckDB destination configuration (ADR 0026, PRs 1-3).",
       "properties": {
         "type": {
           "const": "duckdb",
@@ -1791,21 +1614,6 @@
           ],
           "default": null,
           "title": "Upsert Key"
-        },
-        "manage_table": {
-          "default": false,
-          "title": "Manage Table",
-          "type": "boolean"
-        },
-        "on_schema_change": {
-          "default": "fail",
-          "enum": [
-            "fail",
-            "ignore",
-            "append_new_columns"
-          ],
-          "title": "On Schema Change",
-          "type": "string"
         }
       },
       "required": [
@@ -5135,7 +4943,7 @@
       "type": "object"
     },
     "SQLServerDestinationConfig": {
-      "description": "SQL Server destination using the repository's ``pymssql`` stack.\n\n``sync.mode: mirror`` is supported by the destination implementation with\na staged destination diff; it requires ``upsert_key`` and uses the\ndestination strategy without scope.",
+      "description": "SQL Server destination using the repository's ``pymssql`` stack.",
       "properties": {
         "type": {
           "const": "sqlserver",
