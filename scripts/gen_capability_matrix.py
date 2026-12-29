@@ -108,6 +108,8 @@ def _literal_field_values(config_class: type[Any], field_name: str) -> tuple[str
 
 
 def _write_modes(config_class: type[Any], implementation: type[Any]) -> str:
+    if getattr(implementation, "writes_enabled", True) is False:
+        return "— (writes not implemented)"
     configured = _literal_field_values(config_class, "mode")
     if configured:
         return " / ".join(configured)

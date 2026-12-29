@@ -79,6 +79,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Redshift destination foundation (ADR 0029, PR slice 1)**: adds the
+  `RedshiftDestinationConfig`, lazy `redshift_connector` optional dependency
+  and connection boundary, password/IAM validation, secure SSL defaults,
+  identifier quoting helpers, registry/schema/docs wiring, and fail-closed
+  destination behavior. Redshift destination writes remain intentionally
+  unavailable until a later slice; the existing Redshift source remains on
+  `psycopg2`.
+
 ### AI step
 
 - **Realtime AI enrichment** ([#1411](https://github.com/drt-hub/drt/pull/1411), [#1415](https://github.com/drt-hub/drt/pull/1415)): `sync.ai` can render a masked row prompt, enforce row and token budgets, call the Anthropic provider with bounded concurrency/retries, and merge validated structured output under `row.ai` during `drt run`. Dry-run may count tokens but never generates output; plan/apply, retry, test/build, library and orchestrator paths remain fail-closed.

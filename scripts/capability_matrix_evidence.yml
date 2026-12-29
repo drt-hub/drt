@@ -108,6 +108,12 @@ destinations:
       - tests/integration/local_sql/conftest.py
     notes:
       - PostgreSQL declares the post_load SQL-hook capability with transaction-local statement_timeout.
+  redshift:
+    evidence_tier: unit and driver double
+    tests:
+      - tests/unit/test_redshift_destination.py
+    notes:
+      - ADR 0029 PR slice 1 establishes config, lazy redshift_connector wiring, validation, SSL defaults, and quoting only; load fails before any connection and writes are not implemented.
   mysql:
     evidence_tier: real local container
     tests:

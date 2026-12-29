@@ -1,4 +1,4 @@
-# Redshift Source
+# Redshift Source and Destination
 
 > Read from an Amazon Redshift cluster as a drt sync **source**. Redshift speaks
 > the PostgreSQL wire protocol, with an explicit `schema`.
@@ -32,7 +32,8 @@ redshift_prod:
 
 ## Notes
 
-- Requires the extra: `pip install drt-core[redshift]`.
+- Requires the extra: `pip install drt-core[redshift]`. The extra includes
+  `psycopg2` for the source and `redshift_connector` for the destination.
 - Prefer `password_env` over an inline `password` — it keeps secrets out of the
   profile file.
 - Each sync's `model` SQL runs against the cluster; qualify tables as
@@ -87,6 +88,31 @@ Redshift specifically, watch WLM queue timeouts and any idle-session limits on l
 destination now keeps the Redshift session open for the duration, where previously the extract
 finished and disconnected first.
 
-## References
+## Destination (ADR 0029, PR slice 1)
+
+The destination config is available for schema validation and registry
+discovery. It intentionally fails before opening a connection: destination
+writes land in a later implementation slice, so this release makes no cloud
+calls and performs no Redshift writes.
+
+```yaml
+destination:
+  type: redshift
+  host: my-cluster.xxx.us-east-1.redshift.amazonaws.com
+  database: analytics
+  user: drt_writer
+  schema: public
+  table: analytics_scores
+  auth: password
+  password_env: REDSHIFT_PASSWORD
+```
+
+IAM authentication requires `region` and exactly one of
+`cluster_identifier` or `workgroup_name`; it must not set `password_env`.
+Both auth modes default to `ssl: true` and `sslmode: verify-full`.
+`sync.mode: replace` and `sync.mode: mirror` are rejected. `mode: merge`
+requires a non-empty `upsert_key`, but all destination loads remain disabled
+in this slice.
 
 - [Amazon Redshift documentation](https://docs.aws.amazon.com/redshift/)
+- [ADR 0029 — Redshift destination](../adr/0029-redshift-destination.md)

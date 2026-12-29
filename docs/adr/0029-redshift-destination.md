@@ -1,6 +1,6 @@
 # ADR 0029 — Redshift destination
 
-- **Status:** Proposed
+- **Status:** Accepted (owner acceptance: 2026-12-29)
 - **Issue:** [#1402](https://github.com/drt-hub/drt/issues/1402)
 - **Relates to:** [ADR 0007](0007-protocol-stability-policy.md) (frozen
   Protocols and additive capabilities), [ADR 0016](0016-managed-destination-tables.md)
@@ -208,4 +208,3 @@ and a separate cost decision. None of that is a CI requirement under this ADR.
 | 3 | Implement staged `mode: merge`, catalog type reads, source/target duplicate preflights, `SUPER` mapping, and live verification. | Owner-approved Redshift account proves MERGE, concurrency, types, cleanup, and ambiguity handling. |
 | 4 | Add keyed read-back, plan/diff coverage, and narrow backfill admission if convergence is proven. | Read-only plan/diff tests; capability matrix updated; unsupported modes still fail closed. |
 | 5 | Revisit COPY/S3, managed tables, replace/mirror, and destination hooks in separate ADRs or follow-up slices. | Separate owner decision, cost approval, and Redshift-specific evidence for each capability. |
-

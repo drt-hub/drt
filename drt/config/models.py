@@ -77,6 +77,7 @@ from drt.config.destinations_sql import (
     ElasticsearchDestinationConfig,
     MySQLDestinationConfig,
     PostgresDestinationConfig,
+    RedshiftDestinationConfig,
     SnowflakeDestinationConfig,
     SQLServerDestinationConfig,
 )
@@ -185,6 +186,7 @@ __all__ = [
     "ParquetDestinationConfig",
     "PipedriveDestinationConfig",
     "PostgresDestinationConfig",
+    "RedshiftDestinationConfig",
     "SQLServerDestinationConfig",
     "ProjectConfig",
     "QueryTaggingConfig",
