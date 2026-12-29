@@ -120,6 +120,41 @@ def test_narrative_config_is_strict_and_has_bounded_defaults() -> None:
         _sync(order_by=None, snapshot_key=None)
     with pytest.raises(ValueError, match="must be unique"):
         _sync(order_by=["report_week", "report_week"])
+    with pytest.raises(ValueError, match="must not be blank"):
+        _sync(order_by=[" "])
+    with pytest.raises(ValueError, match="identity fields must not be blank"):
+        _sync(key=" ")
+    with pytest.raises(ValueError, match="at least max_output_tokens"):
+        _sync(max_output_tokens=100, max_total_output_tokens=99)
+    with pytest.raises(ValueError, match="exactly one of prompt or prompt_file"):
+        _sync(prompt="inline", prompt_file="prompts/narrative.md")
+    with pytest.raises(ValueError, match="max_rows"):
+        _sync(max_rows=True)
+
+
+@pytest.mark.parametrize(
+    ("overrides", "message"),
+    [
+        ({"prompt": "{{ rows |"}, "sync.ai.narrative.prompt"),
+        ({"prompt_file": "../narrative.md", "prompt": None}, "traversal"),
+        ({"output_schema": {"type": "string"}}, "must describe a JSON object"),
+        ({"output_schema": {"type": 1}}, "valid JSON Schema"),
+        (
+            {
+                "output_schema": {
+                    "type": "object",
+                    "properties": {"when": {"type": "string", "format": "date-time"}},
+                }
+            },
+            "does not support 'format'",
+        ),
+    ],
+)
+def test_narrative_validation_rejects_unsafe_shapes(
+    overrides: dict[str, Any], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _sync(**overrides)
 
 
 def test_narrative_validates_safe_prompt_file_and_artifact_path(tmp_path: Path) -> None:
@@ -164,6 +199,27 @@ def test_narrative_validates_safe_prompt_file_and_artifact_path(tmp_path: Path) 
                 "path": "narratives/{secret}.json",
             }
         )
+    with pytest.raises(ValueError, match="must include both"):
+        _sync(
+            delivery={
+                "type": "run_artifact",
+                "path": "narratives/{sync_name}.json",
+            }
+        )
+    with pytest.raises(ValueError, match="must name a \.json artifact"):
+        _sync(
+            delivery={
+                "type": "run_artifact",
+                "path": "narratives/{sync_name}/{sync_run_id}.txt",
+            }
+        )
+    with pytest.raises(ValueError, match="credential-like"):
+        _sync(
+            delivery={
+                "type": "run_artifact",
+                "path": "api-key/{sync_name}/{sync_run_id}.json",
+            }
+        )
     with pytest.raises(ValueError, match="traversal"):
         _sync(
             delivery={
@@ -201,3 +257,17 @@ def test_narrative_capability_is_additive_to_the_ai_client_protocol() -> None:
 def test_narrative_execution_gate_rejects_dry_run_too() -> None:
     with pytest.raises(ValueError, match="narrative execution is not implemented yet"):
         ensure_ai_execution_allowed(_sync(), dry_run=True, entrypoint="run")
+
+
+def test_narrative_is_realtime_only() -> None:
+    with pytest.raises(ValueError, match="realtime-only"):
+        AiConfig.model_validate(
+            {
+                "provider": "anthropic",
+                "mode": "batch",
+                "model": "claude-test",
+                "prompt": "unused row prompt",
+                "output_schema": {"type": "object"},
+                "narrative": _narrative(),
+            }
+        )

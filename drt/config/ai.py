@@ -344,8 +344,6 @@ class AiNarrativeConfig(BaseModel):
             raise ValueError(
                 "sync.ai.narrative requires order_by or snapshot_key for deterministic input."
             )
-        if self.max_calls < 1:
-            raise ValueError("sync.ai.narrative.max_calls must be positive.")
         if self.max_total_output_tokens < self.max_output_tokens:
             raise ValueError(
                 "sync.ai.narrative.max_total_output_tokens must be at least max_output_tokens."
