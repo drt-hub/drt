@@ -71,9 +71,14 @@ Nothing was written. Read the reason and tell the human; do not retry blindly.
 - Direct MCP `drt_run_sync(force_guards=true)` requires a non-empty
   `approved_by` and records that name in the result.
 - Plans never contain row values; keys can be hashed with `redact_keys` (or `--redact-keys`).
+- **Retry safety checklist.** For every create, decide whether it is blind, keyed,
+  or reconcilable. A plan cannot prove a blind create safe to replay. If a run
+  reports delivery unknown, search the destination before replaying its DLQ row;
+  `destination.retry_creates` is an explicit duplicate-risk opt-in, not a review
+  default. See `docs/guides/retry-safety.md` for the destination matrix.
 - Plan/apply and dry-run/diff do not support `sync.backfill` in ADR 0021 slice 3; do not query windows as an exploratory workaround.
 - Recommended client setup: allow `drt_plan` freely and put `drt_apply` behind an approval prompt.
 
 ## Windowed backfill rollout
 
-`sync.backfill: {window, start, end?}` executes only through `drt run` and MCP `drt_run_sync` in ADR 0021 slice 3. Dry-run/diff, `--limit`, `--cursor-value`, `--full-refresh`, build, serve, library calls, Airflow/Prefect/Dagster, test, plan/apply, exact replay, and retry are unsupported and must be reported as refusals, not workarounds. Use `drt state reset`, never hand-edit checkpoint files; same-sync concurrent runs and downgrading against backfill-written state are unsupported.
+`sync.backfill: {window, start, end?}` is only for `mode: incremental` cursor syncs using a non-empty `destination.upsert_key` and the proven keyed merge/upsert backfill capability on PostgreSQL, MySQL, Snowflake, Databricks, or BigQuery; Snowflake, Databricks, and BigQuery also require `destination.mode: merge`. It is not for `incremental_strategy: diff`, blind/API/message/file destinations, or unsupported connectors. It executes only through `drt run` and MCP `drt_run_sync`. Dry-run/diff, `--limit`, `--cursor-value`, `--full-refresh`, build, serve, library calls, Airflow/Prefect/Dagster, test, plan/apply, exact replay, and retry are unsupported and must be reported as refusals, not workarounds. Use `drt state reset`, never hand-edit checkpoint files; same-sync concurrent runs and downgrading against backfill-written state are unsupported.

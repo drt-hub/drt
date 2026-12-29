@@ -384,6 +384,34 @@ against `gcs`/`s3`'s own behavior rather than solved here:
   cross-process window for any backend; it needs a compare-and-set primitive none of the four
   backends' `StateStore` implementations currently have.
 
+### The idempotency ledger and full snapshots
+
+`state.idempotency` skips rows that an earlier run already delivered. `mode: replace` and
+`mode: mirror` delete every row a run does not send, so drt does not use the ledger for
+them. Versions 1.0.0 to 1.4.3 did use it with `mirror` and with `replace_strategy:
+truncate`: the second run removed the rows it had skipped and still reported success. If
+you used that combination, upgrade and run the sync once more; the full snapshot restores
+the missing rows.
+
+### The idempotency ledger and destinations that overwrite by key
+
+The ledger prevents duplicates at destinations that append or send messages. PostgreSQL,
+MySQL and any destination with `mode: merge` overwrite by `upsert_key`, so sending a row
+again is harmless, and drt does not use the ledger for them by default. Versions 1.0.0 to
+1.4.3 did, with `upsert_key` as the ledger key: once a row had been delivered, later
+changes to it were skipped until the ledger entry expired after seven days. If you used
+that combination, upgrade and run the sync once more. A sync that extracts only changes
+(`mode: incremental` or `incremental_strategy: diff`) does not read the skipped changes
+again by itself, so reload those rows with a full run.
+
+Outside `replace` and `mirror`, an explicit `sync.idempotency_key` still applies, and so
+does the `upsert_key` default for destinations that append. The exceptions are
+`staged_upload` and `salesforce_bulk`, which never use the ledger: they confirm delivery
+only once, for the whole job. A row whose key was already delivered is skipped even when
+other columns changed. To deliver changes too, put a
+column that changes with the row in the key:
+`idempotency_key: "{{ row.id }}:{{ row.updated_at }}"`.
+
 ## Project state and sync watermarks are independent
 
 Same rule as [remote state](remote-state.md#project-state-and-sync-watermarks-are-independent):

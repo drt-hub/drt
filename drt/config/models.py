@@ -14,7 +14,7 @@ so single-file type-checking would pass while the 135 import sites fail. Keep
 
 from __future__ import annotations
 
-from drt.config.ai import AiAuthConfig, AiConfig
+from drt.config.ai import AiAuthConfig, AiBatchConfig, AiConfig
 from drt.config.base import (
     ApiKeyAuth,
     AuthConfig,
@@ -121,6 +121,7 @@ from drt.config.sync_options import (
 
 __all__ = [
     "AiAuthConfig",
+    "AiBatchConfig",
     "AiConfig",
     "AcceptedValuesTest",
     "AirtableDestinationConfig",

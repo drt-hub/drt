@@ -44,6 +44,7 @@ def _config(**overrides: Any) -> MySQLDestinationConfig:
 def _fake_connection() -> MagicMock:
     conn = MagicMock()
     conn.cursor.return_value = MagicMock()
+    conn.cursor.return_value.fetchall.return_value = []
     return conn
 
 
@@ -1041,6 +1042,269 @@ class TestMySQLReplaceSwap:
         # Final DROP of old table
         assert any("DROP TABLE" in s and "__drt_old" in s for s in sqls)
 
+    def test_qualified_swap_names_split_at_the_last_dot(self) -> None:
+        assert MySQLDestination._mysql_table_parts("analytics.learning_profiles") == (
+            "analytics",
+            "learning_profiles",
+        )
+
+    def test_swap_catalog_checks_use_schema_for_qualified_target_and_old_table(self) -> None:
+        conn = _fake_connection()
+        cur = conn.cursor()
+        cur.fetchall.side_effect = [[], [], [], [], [], [], []]
+
+        MySQLDestination()._validate_swap_target(cur, "analytics.learning_profiles")
+
+        calls = cur.execute.call_args_list
+        assert calls[0].args[1] == (
+            "analytics",
+            "learning_profiles",
+            "analytics",
+            "learning_profiles",
+        )
+        assert "table_schema = %s AND table_name = %s" in calls[0].args[0]
+        assert calls[1].args[1] == ("analytics", "learning_profiles")
+        assert calls[2].args[1] == ("analytics", "learning_profiles__drt_old")
+        assert calls[2].args[0].endswith("WHERE table_schema = %s AND table_name = %s")
+
+    def test_swap_refuses_when_trigger_metadata_has_unsupported_shape(self) -> None:
+        conn = _fake_connection()
+        cur = conn.cursor()
+        cur.fetchall.side_effect = [[], object()]
+
+        with pytest.raises(RuntimeError, match="could not verify"):
+            MySQLDestination()._validate_swap_target(cur, "learning_profiles")
+
+        assert len(cur.execute.call_args_list) == 2
+
+    def test_swap_refuses_when_prior_swap_metadata_has_unsupported_shape(self) -> None:
+        conn = _fake_connection()
+        cur = conn.cursor()
+        cur.fetchall.side_effect = [[], [], object()]
+
+        with pytest.raises(RuntimeError, match="could not verify"):
+            MySQLDestination()._validate_swap_target(cur, "learning_profiles")
+
+        assert len(cur.execute.call_args_list) == 3
+
+    def test_fresh_auto_increment_uses_qualified_catalog_and_lowercase_mapping_key(self) -> None:
+        conn = _fake_connection()
+        cur = conn.cursor()
+        cur.fetchone.return_value = {"auto_increment": "42"}
+
+        value = MySQLDestination()._fresh_auto_increment(cur, "analytics.learning_profiles")
+
+        assert value == 42
+        assert [call.args[0] for call in cur.execute.call_args_list] == [
+            "SET SESSION information_schema_stats_expiry = 0",
+            "SELECT AUTO_INCREMENT FROM information_schema.tables "
+            "WHERE table_schema = %s AND table_name = %s",
+        ]
+        assert cur.execute.call_args_list[1].args[1] == ("analytics", "learning_profiles")
+
+    def test_drop_shadow_after_refusal_swallows_drop_and_rollback_failures(self) -> None:
+        conn = _fake_connection()
+        cur = conn.cursor()
+        cur.execute.side_effect = RuntimeError("drop shadow failed")
+        conn.rollback.side_effect = RuntimeError("rollback failed")
+
+        MySQLDestination()._drop_shadow_after_refusal(conn, cur, "learning_profiles__drt_swap")
+
+        cur.execute.assert_called_once_with("DROP TABLE IF EXISTS `learning_profiles__drt_swap`")
+        conn.commit.assert_not_called()
+        conn.rollback.assert_called_once()
+
+    def test_swap_reports_both_drop_and_recovery_failures(self) -> None:
+        conn = _fake_connection()
+        cur = conn.cursor()
+        cur.fetchall.side_effect = [[], [], [], [], [], [], []]
+        cur.fetchone.return_value = None
+
+        def execute_side_effect(sql: str, *args: Any) -> None:
+            del args
+            if sql == "DROP TABLE `learning_profiles__drt_old`":
+                raise RuntimeError("old table is locked")
+            if sql == (
+                "RENAME TABLE `learning_profiles` TO `learning_profiles__drt_swap`, "
+                "`learning_profiles__drt_old` TO `learning_profiles`"
+            ):
+                raise RuntimeError("recovery rename failed")
+
+        cur.execute.side_effect = execute_side_effect
+        conn.rollback.side_effect = [None, RuntimeError("recovery rollback failed")]
+
+        with pytest.raises(RuntimeError, match="dropped neither") as raised:
+            MySQLDestination()._complete_swap(
+                conn,
+                cur,
+                "learning_profiles",
+                "learning_profiles__drt_swap",
+            )
+
+        assert "old table is locked" in str(raised.value)
+        assert "recovery rename failed" in str(raised.value)
+        assert "learning_profiles__drt_old" in str(raised.value)
+        assert not any(
+            call.args[0] == "DROP TABLE `learning_profiles__drt_swap`"
+            for call in cur.execute.call_args_list
+        )
+
+    @patch("drt.destinations.mysql.MySQLDestination._connect")
+    def test_swap_refuses_incoming_foreign_key_before_staging(
+        self, mock_connect: MagicMock
+    ) -> None:
+        conn = _fake_connection()
+        cur = conn.cursor()
+        cur.fetchall.side_effect = [
+            [("fk_child_target", "testdb", "child", "testdb", "learning_profiles")],
+            [],
+            [],
+        ]
+        mock_connect.return_value = conn
+
+        with pytest.raises(ValueError, match="incoming foreign key") as raised:
+            MySQLDestination().load(
+                [{"user_id": 1, "company_id": 5, "score": 0.95}],
+                _config(),
+                _options(mode="replace", replace_strategy="swap"),
+            )
+
+        assert "replace_strategy: truncate" not in str(raised.value)
+        sqls = [call.args[0] for call in cur.execute.call_args_list]
+        assert not any("CREATE TABLE" in sql for sql in sqls)
+        assert not any("__drt_swap" in sql for sql in sqls)
+
+    @pytest.mark.parametrize(
+        ("row", "message"),
+        [
+            (
+                ("fk_target_parent", "testdb", "learning_profiles", "testdb", "parents"),
+                "outgoing foreign key",
+            ),
+        ],
+    )
+    @patch("drt.destinations.mysql.MySQLDestination._connect")
+    def test_swap_refuses_outgoing_foreign_key_and_explains_truncate(
+        self, mock_connect: MagicMock, row: tuple[str, ...], message: str
+    ) -> None:
+        conn = _fake_connection()
+        cur = conn.cursor()
+        cur.fetchall.side_effect = [[row], [], []]
+        mock_connect.return_value = conn
+
+        with pytest.raises(ValueError, match=message) as raised:
+            MySQLDestination().load(
+                [{"user_id": 1, "company_id": 5, "score": 0.95}],
+                _config(),
+                _options(mode="replace", replace_strategy="swap"),
+            )
+
+        assert "replace_strategy: truncate" in str(raised.value)
+        assert not any("CREATE TABLE" in call.args[0] for call in cur.execute.call_args_list)
+
+    @patch("drt.destinations.mysql.MySQLDestination._connect")
+    def test_swap_refuses_triggers_before_staging(self, mock_connect: MagicMock) -> None:
+        conn = _fake_connection()
+        cur = conn.cursor()
+        cur.fetchall.side_effect = [[], [("profiles_after_update",)], []]
+        mock_connect.return_value = conn
+
+        with pytest.raises(ValueError, match="trigger"):
+            MySQLDestination().load(
+                [{"user_id": 1, "company_id": 5, "score": 0.95}],
+                _config(),
+                _options(mode="replace", replace_strategy="swap"),
+            )
+
+        assert not any("CREATE TABLE" in call.args[0] for call in cur.execute.call_args_list)
+
+    @patch("drt.destinations.mysql.MySQLDestination._connect")
+    def test_swap_refuses_stale_old_table_before_staging(self, mock_connect: MagicMock) -> None:
+        conn = _fake_connection()
+        cur = conn.cursor()
+        cur.fetchall.side_effect = [[], [], [("learning_profiles__drt_old",)]]
+        mock_connect.return_value = conn
+
+        with pytest.raises(RuntimeError, match="incomplete prior swap"):
+            MySQLDestination().load(
+                [{"user_id": 1, "company_id": 5, "score": 0.95}],
+                _config(),
+                _options(mode="replace", replace_strategy="swap"),
+            )
+
+        assert not any("CREATE TABLE" in call.args[0] for call in cur.execute.call_args_list)
+
+    @patch("drt.destinations.mysql.MySQLDestination._connect")
+    def test_swap_rechecks_dependencies_immediately_before_rename(
+        self, mock_connect: MagicMock
+    ) -> None:
+        conn = _fake_connection()
+        cur = conn.cursor()
+        cur.fetchall.side_effect = [
+            [],
+            [],
+            [],
+            [("fk_child_target", "testdb", "child", "testdb", "learning_profiles")],
+            [],
+            [],
+        ]
+        mock_connect.return_value = conn
+        dest = MySQLDestination()
+        opts = _options(mode="replace", replace_strategy="swap")
+        dest.load([{"user_id": 1, "company_id": 5, "score": 0.95}], _config(), opts)
+
+        with pytest.raises(ValueError, match="incoming foreign key"):
+            dest.finalize_sync(_config(), opts)
+
+        sqls = [call.args[0] for call in cur.execute.call_args_list]
+        assert not any("RENAME TABLE" in sql for sql in sqls)
+        assert sum("DROP TABLE IF EXISTS" in sql and "__drt_swap" in sql for sql in sqls) == 2
+
+    @patch("drt.destinations.mysql.MySQLDestination._connect")
+    def test_swap_carries_fresh_auto_increment_before_rename(self, mock_connect: MagicMock) -> None:
+        conn = _fake_connection()
+        cur = conn.cursor()
+        cur.fetchone.return_value = (100,)
+        mock_connect.return_value = conn
+        dest = MySQLDestination()
+        opts = _options(mode="replace", replace_strategy="swap")
+        dest.load([{"user_id": 1, "company_id": 5, "score": 0.95}], _config(), opts)
+        dest.finalize_sync(_config(), opts)
+
+        sqls = [call.args[0] for call in cur.execute.call_args_list]
+        alter_index = next(i for i, sql in enumerate(sqls) if "AUTO_INCREMENT = 100" in sql)
+        rename_index = next(i for i, sql in enumerate(sqls) if "RENAME TABLE" in sql)
+        assert alter_index < rename_index
+        assert any("SELECT AUTO_INCREMENT" in sql for sql in sqls)
+
+    @patch("drt.destinations.mysql.MySQLDestination._connect")
+    def test_swap_rolls_back_rename_when_old_drop_fails(self, mock_connect: MagicMock) -> None:
+        conn = _fake_connection()
+        cur = conn.cursor()
+
+        def execute_side_effect(sql: str, *args: Any) -> None:
+            del args
+            if sql == "DROP TABLE `learning_profiles__drt_old`":
+                raise RuntimeError("metadata lock")
+
+        cur.execute.side_effect = execute_side_effect
+        mock_connect.return_value = conn
+        dest = MySQLDestination()
+        opts = _options(mode="replace", replace_strategy="swap")
+        dest.load([{"user_id": 1, "company_id": 5, "score": 0.95}], _config(), opts)
+
+        with pytest.raises(RuntimeError, match="cutover was rolled back"):
+            dest.finalize_sync(_config(), opts)
+
+        rename_sqls = [
+            call.args[0] for call in cur.execute.call_args_list if "RENAME TABLE" in call.args[0]
+        ]
+        assert len(rename_sqls) == 2
+        assert any(
+            "DROP TABLE `learning_profiles__drt_swap`" in sql
+            for sql in (call.args[0] for call in cur.execute.call_args_list)
+        )
+
     @patch("drt.destinations.mysql.MySQLDestination._connect")
     def test_swap_finalize_noop_when_no_swap_in_progress(self, mock_connect: MagicMock) -> None:
         dest = MySQLDestination()
@@ -1062,7 +1326,13 @@ class TestMySQLReplaceSwap:
             _config(),
             opts,
         )
-        cur.execute.side_effect = Exception("rename boom")
+
+        def execute_side_effect(sql: str, *args: Any) -> None:
+            del args
+            if "RENAME TABLE" in sql:
+                raise Exception("rename boom")
+
+        cur.execute.side_effect = execute_side_effect
 
         with pytest.raises(Exception, match="rename boom"):
             dest.finalize_sync(_config(), opts)

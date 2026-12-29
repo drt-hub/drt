@@ -1171,6 +1171,50 @@ async def test_run_sync_compute_diff_requires_dry_run(server: FastMCP) -> None:
 
 
 @pytest.mark.asyncio
+async def test_run_sync_diff_fields_requires_compute_diff(server: FastMCP) -> None:
+    result = await call(server, "drt_run_sync", sync_name="notify", diff_fields="id")
+    assert result["error"] == "diff_fields requires compute_diff=True."
+
+
+@pytest.mark.asyncio
+async def test_run_sync_diff_fields_rejects_invalid_list(server: FastMCP) -> None:
+    result = await call(
+        server,
+        "drt_run_sync",
+        sync_name="notify",
+        dry_run=True,
+        compute_diff=True,
+        diff_fields="!secret",
+    )
+    assert "positive field names" in result["error"]
+
+
+@pytest.mark.asyncio
+async def test_run_sync_returns_unknown_diff_field_as_structured_failure(
+    server: FastMCP, monkeypatch: Any
+) -> None:
+    def fail_with_unknown_field(*_args: Any, **_kwargs: Any) -> Any:
+        raise ValueError("Unknown --diff-fields field(s): missing. Available columns: id.")
+
+    monkeypatch.setattr("drt.engine.sync.run_sync", fail_with_unknown_field)
+    monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: object())
+    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: object())
+    monkeypatch.setattr("drt.config.credentials.load_profile", lambda _name: object())
+
+    result = await call(
+        server,
+        "drt_run_sync",
+        sync_name="notify",
+        dry_run=True,
+        compute_diff=True,
+        diff_fields="id",
+    )
+
+    assert result["failed"] == 1
+    assert result["errors"] == ["Unknown --diff-fields field(s): missing. Available columns: id."]
+
+
+@pytest.mark.asyncio
 async def test_run_sync_compute_diff_threads_diff_into_response(
     project_dir: Path, monkeypatch: Any
 ) -> None:
@@ -1186,8 +1230,10 @@ async def test_run_sync_compute_diff_threads_diff_into_response(
     from drt.engine.sync import SyncResult
 
     fake_diff = object()  # diff_to_dict tolerates None / unknown shapes
+    engine_kwargs: dict[str, Any] = {}
 
     def fake_run_sync(*_args: Any, **_kwargs: Any) -> SyncResult:
+        engine_kwargs.update(_kwargs)
         result = SyncResult()
         result.success = 1
         result.failed = 0
@@ -1206,7 +1252,14 @@ async def test_run_sync_compute_diff_threads_diff_into_response(
     monkeypatch.setattr("drt.cli.output.diff_to_dict", fake_diff_to_dict)
 
     srv = create_server(project_dir)
-    result = await call(srv, "drt_run_sync", sync_name="notify", dry_run=True, compute_diff=True)
+    result = await call(
+        srv,
+        "drt_run_sync",
+        sync_name="notify",
+        dry_run=True,
+        compute_diff=True,
+        diff_fields="id,score",
+    )
 
     assert "diff" in result
     assert result["diff"] == {
@@ -1217,6 +1270,7 @@ async def test_run_sync_compute_diff_threads_diff_into_response(
     }
     assert result["dry_run"] is True
     assert result["success"] == 1
+    assert engine_kwargs["diff_fields"] == ["id", "score"]
 
 
 @pytest.mark.asyncio

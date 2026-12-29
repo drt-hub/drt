@@ -63,6 +63,8 @@ def print_dry_run_summary(
     *,
     ai_rows: int = 0,
     ai_input_tokens_estimate: int = 0,
+    ai_rows_skipped_unchanged: int = 0,
+    ai_prompt_source: dict[str, object] | None = None,
     ai_prompt_previews: list[str] | None = None,
 ) -> None:
     """Print a summary of what would be synced during a dry run.
@@ -89,6 +91,23 @@ def print_dry_run_summary(
     if sync.sync.ai is not None:
         console.print(f"  AI prompts rendered: {ai_rows}")
         console.print(f"  AI input token estimate: {ai_input_tokens_estimate}")
+        if sync.sync.ai.skip_unchanged:
+            console.print(f"  AI cache: {ai_rows_skipped_unchanged} hits, {ai_rows} misses")
+        if ai_prompt_source is not None:
+            kind = "file" if ai_prompt_source.get("kind") == "file" else "inline"
+            console.print(f"  AI prompt_source: {kind}")
+            if kind == "file":
+                console.print(f"  AI prompt_file: {ai_prompt_source.get('path')}")
+                console.print(f"  AI prompt_file_bytes: {ai_prompt_source.get('byte_size')}")
+                console.print(f"  AI prompt_file_sha256: {ai_prompt_source.get('sha256')}")
+            context_blocks = ai_prompt_source.get("context", [])
+            for block in context_blocks if isinstance(context_blocks, list) else []:
+                if isinstance(block, dict):
+                    console.print(
+                        "  AI context: "
+                        f"{block.get('name')} ({block.get('kind')}, "
+                        f"{block.get('byte_size')} bytes, {block.get('sha256')})"
+                    )
         console.print(
             "  AI dry-run note: sync results are computed from a second source extraction; "
             "guards are enforced again at execution."
@@ -184,7 +203,7 @@ def print_sync_result(sync_name: str, result: SyncResult, elapsed: float) -> Non
     if len(result.errors) > 5:
         console.print(f"  [red]  … and {len(result.errors) - 5} more errors[/red]")
     for statement in getattr(result, "ddl", []):
-        console.print(f"  [dim]DDL executed:[/dim] {statement}", markup=False)
+        console.print(f"  [dim]DDL executed:[/dim] {escape(statement)}")
 
 
 def print_ddl_preview(statements: list[str]) -> None:
@@ -398,6 +417,87 @@ def _format_diff_value(value: object) -> object:
     return "SQL NULL" if value is None else value
 
 
+def _project_diff_row(row: dict[str, object], diff: object) -> dict[str, object]:
+    """Return the display projection without changing the compared rows."""
+    display_fields = getattr(diff, "display_fields", None)
+    if display_fields is None:
+        return row
+    key_columns = list(getattr(diff, "resolved_key_columns", None) or [])
+    requested = [*key_columns, *display_fields]
+    projected: dict[str, object] = {}
+    used: set[str] = set()
+    for requested_column in requested:
+        actual = next(
+            (
+                column
+                for column in row
+                if column == requested_column or column.casefold() == requested_column.casefold()
+            ),
+            None,
+        )
+        if actual is not None and actual.casefold() not in used:
+            projected[actual] = row[actual]
+            used.add(actual.casefold())
+    return projected
+
+
+def _display_changed_fields(
+    old: dict[str, object], new: dict[str, object], diff: object, *, include_removed: bool = False
+) -> dict[str, tuple[object, object]]:
+    """Filter rendered field changes while retaining full-row comparison."""
+    from drt.engine.diff import DiffResult
+
+    changed = DiffResult.changed_fields(old, new, include_removed=include_removed)
+    display_fields = getattr(diff, "display_fields", None)
+    if display_fields is None:
+        return changed
+    selected = {field.casefold() for field in display_fields}
+    return {column: values for column, values in changed.items() if column.casefold() in selected}
+
+
+def _unselected_changed_count(
+    old: dict[str, object], new: dict[str, object], diff: object, *, include_removed: bool = False
+) -> int:
+    """Count changed columns hidden by an active ``--diff-fields`` projection."""
+    from drt.engine.diff import DiffResult
+
+    display_fields = getattr(diff, "display_fields", None)
+    if display_fields is None:
+        return 0
+
+    selected = {field.casefold() for field in display_fields}
+    selected.update(
+        field.casefold() for field in (getattr(diff, "resolved_key_columns", None) or [])
+    )
+    changed = DiffResult.changed_fields(old, new, include_removed=include_removed)
+    return sum(column.casefold() not in selected for column in changed)
+
+
+def _unselected_changed_text(count: int) -> str:
+    noun = "field" if count == 1 else "fields"
+    return f"{count} unselected {noun} changed"
+
+
+def _diff_key_repr(old: dict[str, object], new: dict[str, object], diff: object) -> str:
+    """Render all configured key columns when a projection is active."""
+    key_columns = list(getattr(diff, "resolved_key_columns", None) or [])
+    if getattr(diff, "display_fields", None) is None or not key_columns:
+        key_columns = [next((column for column in new if column in old), "?")]
+    parts: list[str] = []
+    for key_column in key_columns:
+        actual = next(
+            (
+                column
+                for column in new
+                if column == key_column or column.casefold() == key_column.casefold()
+            ),
+            key_column,
+        )
+        if actual in new:
+            parts.append(f"{actual}={_format_diff_value(new[actual])}")
+    return ", ".join(parts) or "(?)"
+
+
 def print_diff_table(diff: object, sync_name: str) -> None:
     """Print a record-level diff produced by :func:`drt.engine.diff.compute_diff`.
 
@@ -421,7 +521,7 @@ def print_diff_table(diff: object, sync_name: str) -> None:
             f"  [bold]→ {n_total} record(s) would be sent.[/bold] Sample (first {n_shown}{more}):"
         )
         for row in diff.sample:
-            console.print(f"    {_format_row_keys(row)}")
+            console.print(f"    {_format_row_keys(_project_diff_row(row, diff))}")
         return
 
     n_added = len(diff.added)
@@ -445,7 +545,7 @@ def print_diff_table(diff: object, sync_name: str) -> None:
     if n_added:
         console.print(f"\n  [green]+ Added ({n_added}):[/green]")
         for row in diff.added:
-            console.print(f"    [green]+[/green] {_format_row_keys(row)}")
+            console.print(f"    [green]+[/green] {_format_row_keys(_project_diff_row(row, diff))}")
     else:
         console.print("\n  [dim]+ Added: none[/dim]")
 
@@ -453,15 +553,20 @@ def print_diff_table(diff: object, sync_name: str) -> None:
     if n_updated:
         console.print(f"\n  [yellow]~ Updated ({n_updated}):[/yellow]")
         for old, new in diff.updated:
-            changed = DiffResult.changed_fields(old, new)
-            # Use the first column of new as a stable key label
-            key_repr = next(
-                (f"{k}={_format_diff_value(v)}" for k, v in new.items() if k in old), "(?)"
-            )
+            changed = _display_changed_fields(old, new, diff)
+            unselected_changed_count = _unselected_changed_count(old, new, diff)
+            key_repr = _diff_key_repr(old, new, diff)
             change_repr = ", ".join(
                 f"{c}: {_format_diff_value(old_v)} → {_format_diff_value(new_v)}"
                 for c, (old_v, new_v) in changed.items()
             )
+            if unselected_changed_count:
+                hidden_text = _unselected_changed_text(unselected_changed_count)
+                change_repr = (
+                    f"{change_repr}, ({hidden_text})" if change_repr else f"({hidden_text})"
+                )
+            if not change_repr:
+                change_repr = "(other columns changed)"
             console.print(f"    [yellow]~[/yellow] {key_repr} — {change_repr}")
     else:
         console.print("\n  [dim]~ Updated: none[/dim]")
@@ -471,14 +576,22 @@ def print_diff_table(diff: object, sync_name: str) -> None:
     if n_replaced:
         console.print(f"\n  [yellow]~ REPLACE (full row) ({n_replaced}):[/yellow]")
         for old, new in diff.replaced:
-            changed = DiffResult.changed_fields(old, new, include_removed=True)
-            key_repr = next(
-                (f"{k}={_format_diff_value(v)}" for k, v in new.items() if k in old), "(?)"
+            changed = _display_changed_fields(old, new, diff, include_removed=True)
+            unselected_changed_count = _unselected_changed_count(
+                old, new, diff, include_removed=True
             )
+            key_repr = _diff_key_repr(old, new, diff)
             change_repr = ", ".join(
                 f"{column}: {_format_diff_value(old_value)} → {_format_diff_value(new_value)}"
                 for column, (old_value, new_value) in changed.items()
             )
+            if unselected_changed_count:
+                hidden_text = _unselected_changed_text(unselected_changed_count)
+                change_repr = (
+                    f"{change_repr}, ({hidden_text})" if change_repr else f"({hidden_text})"
+                )
+            if not change_repr:
+                change_repr = "(other columns changed)"
             console.print(f"    [yellow]~[/yellow] {key_repr} — {change_repr}")
 
     # Inserted — append-only writes create a new physical row. Do not reuse
@@ -486,7 +599,10 @@ def print_diff_table(diff: object, sync_name: str) -> None:
     if n_inserted:
         console.print(f"\n  [green][+] INSERT (new row) ({n_inserted}):[/green]")
         for row in diff.inserted:
-            console.print(f"    [green][+] INSERT (new row)[/green] {_format_row_keys(row)}")
+            console.print(
+                f"    [green][+] INSERT (new row)[/green] "
+                f"{_format_row_keys(_project_diff_row(row, diff))}"
+            )
 
     # Deleted — populated for replace mode (rows lost to the table rebuild) and
     # for both mirror strategies (rows removed by explicit DELETE statements).
@@ -510,7 +626,7 @@ def print_diff_table(diff: object, sync_name: str) -> None:
         else:
             console.print(f"\n  [red]- Deleted ({n_deleted}):[/red]")
         for row in diff.deleted:
-            console.print(f"    [red]-[/red] {_format_row_keys(row)}")
+            console.print(f"    [red]-[/red] {_format_row_keys(_project_diff_row(row, diff))}")
     elif diff.delete_preview_unavailable_reason is not None:
         from rich.markup import escape
 
@@ -545,7 +661,7 @@ def diff_to_dict(diff: object) -> dict[str, object]:
             "supported": False,
             "fallback_reason": diff.fallback_reason,
             "total_source_rows": diff.total_source_rows,
-            "sample": diff.sample,
+            "sample": [_project_diff_row(row, diff) for row in diff.sample],
             "truncated": diff.truncated,
         }
 
@@ -554,27 +670,31 @@ def diff_to_dict(diff: object) -> dict[str, object]:
         "total_source_rows": diff.total_source_rows,
         "total_destination_rows": diff.total_destination_rows,
         "destination_keys_scanned": diff.destination_keys_scanned,
-        "added": diff.added,
+        "added": [_project_diff_row(row, diff) for row in diff.added],
         "updated": [
             {
-                "old": old,
-                "new": new,
-                "changed_fields": list(DiffResult.changed_fields(old, new).keys()),
+                "old": _project_diff_row(old, diff),
+                "new": _project_diff_row(new, diff),
+                "changed_fields": list(_display_changed_fields(old, new, diff).keys()),
+                "unselected_changed_count": _unselected_changed_count(old, new, diff),
             }
             for old, new in diff.updated
         ],
         "replaced": [
             {
-                "old": old,
-                "new": new,
+                "old": _project_diff_row(old, diff),
+                "new": _project_diff_row(new, diff),
                 "changed_fields": list(
-                    DiffResult.changed_fields(old, new, include_removed=True).keys()
+                    _display_changed_fields(old, new, diff, include_removed=True).keys()
+                ),
+                "unselected_changed_count": _unselected_changed_count(
+                    old, new, diff, include_removed=True
                 ),
             }
             for old, new in diff.replaced
         ],
-        "inserted": diff.inserted,
-        "deleted": diff.deleted,
+        "inserted": [_project_diff_row(row, diff) for row in diff.inserted],
+        "deleted": [_project_diff_row(row, diff) for row in diff.deleted],
         # Why those rows go away: "replace" (table rebuild) | "mirror" (explicit
         # DELETEs, tracked state) | "mirror_scan" (explicit DELETEs, established
         # by reading the destination's keys) | null. Additive — ``deleted`` keeps

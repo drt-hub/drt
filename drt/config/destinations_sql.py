@@ -27,7 +27,12 @@ _DUCKDB_MEMORY_DATABASES = {"", ":memory:"}
 
 
 class DuckDBDestinationConfig(DescribableConfig):
-    """Local-file DuckDB destination configuration (ADR 0026, PRs 1-3)."""
+    """Local-file DuckDB destination configuration (ADR 0026).
+
+    ``sync.mode: mirror`` uses this destination's keyed merge path and requires
+    ``upsert_key``; replace and the other mirror strategies are rejected by the
+    enclosing sync config.
+    """
 
     _detail_is_public = True
 
@@ -35,7 +40,10 @@ class DuckDBDestinationConfig(DescribableConfig):
     database: str
     table: str
     mode: Literal["insert", "merge"] = "insert"
+    # Required for mode: merge and sync.mode: mirror.
     upsert_key: list[str] | None = None
+    manage_table: StrictBool = False
+    on_schema_change: Literal["fail", "ignore", "append_new_columns"] = "fail"
 
     @model_validator(mode="after")
     def _check_local_database(self) -> DuckDBDestinationConfig:
@@ -53,6 +61,11 @@ class DuckDBDestinationConfig(DescribableConfig):
             raise ValueError(
                 "DuckDB destination supports local file paths only; MotherDuck support "
                 "lands after live verification (ADR 0026 PR 7)."
+            )
+        if len(self.table.split(".")) > 2:
+            raise ValueError(
+                "DuckDB destination.table must be a table or schema.table; "
+                "catalog.schema.table is not supported."
             )
         if self.mode == "merge" and not self.upsert_key:
             raise ValueError("DuckDB destination mode 'merge' requires a non-empty upsert_key.")
@@ -319,7 +332,12 @@ class MySQLDestinationConfig(BaseSqlDestinationConfig):
 
 
 class SQLServerDestinationConfig(DescribableConfig):
-    """SQL Server destination using the repository's ``pymssql`` stack."""
+    """SQL Server destination using the repository's ``pymssql`` stack.
+
+    ``sync.mode: mirror`` is supported by the destination implementation with
+    a staged destination diff; it requires ``upsert_key`` and uses the
+    destination strategy without scope.
+    """
 
     _detail_is_public = True
 
@@ -365,17 +383,6 @@ class SQLServerDestinationConfig(DescribableConfig):
                 )
             if len(set(self.upsert_key)) != len(self.upsert_key):
                 raise ValueError("SQL Server destination.upsert_key must not contain duplicates.")
-        unsupported = sorted(
-            field
-            for field in ("manage_table", "on_schema_change")
-            if field in self.model_fields_set
-        )
-        if unsupported:
-            raise ValueError(
-                "SQL Server destination managed DDL is not supported yet; remove "
-                + ", ".join(unsupported)
-                + "."
-            )
         return self
 
     def _describe_detail(self) -> str:

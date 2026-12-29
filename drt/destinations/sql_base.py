@@ -206,7 +206,10 @@ class BaseSqlDestination:
                 "case-insensitive identifier rules. Rename them before loading."
             )
 
-        unseen = set(normalized_batch) - self._managed_known_columns.keys()
+        # Keep the first-seen source/batch order.  A set here makes a dry-run's
+        # follow-up ALTER list depend on PYTHONHASHSEED, which in turn makes an
+        # otherwise unchanged plan fail exact apply.
+        unseen = [name for name in normalized_batch if name not in self._managed_known_columns]
         if self._managed_table_checked:
             self._managed_validate_required_columns(
                 records, self._managed_required_columns, cfg.table
@@ -217,7 +220,8 @@ class BaseSqlDestination:
         source_by_name = dict(self._managed_known_columns)
         source_by_name.update(normalized_batch)
         source_columns = list(source_by_name.values())
-        active_upsert_keys = list(cfg.upsert_key) if sync_options.mode != "replace" else []
+        active_upsert_keys = list(cfg.upsert_key or []) if sync_options.mode != "replace" else []
+        effective_mode = "merge" if sync_options.mode == "mirror" else getattr(cfg, "mode", None)
         missing_keys = [
             column
             for column in active_upsert_keys
@@ -233,6 +237,8 @@ class BaseSqlDestination:
         cur = None
         ddl: list[str] = []
         warnings: list[str] = []
+        ddl_transaction_started = False
+        executed_ddl_start = len(sync_options._executed_ddl)
         try:
             cur = _tagged_cursor(conn.cursor(), sync_options)
             destination_columns = self._managed_describe_table(cur, cfg)
@@ -259,7 +265,11 @@ class BaseSqlDestination:
                     for column in new_columns:
                         ddl.append(
                             self._managed_build_add_column(
-                                cfg, column, sync_options._source_column_types.get(column)
+                                cfg,
+                                column,
+                                self._managed_source_type(
+                                    column, sync_options._source_column_types
+                                ),
                             )
                         )
                 self._managed_known_columns.update(normalized_batch)
@@ -301,6 +311,12 @@ class BaseSqlDestination:
                     self._managed_table_checked = True
                     return TablePreparation(records, ddl=ddl)
 
+                if (
+                    not dry_run
+                    and self._managed_ddl_transactional()
+                    and not ddl_transaction_started
+                ):
+                    ddl_transaction_started = True
                 if self._execute_managed_ddl(conn, cur, statement, "CREATE", cfg.table):
                     sync_options._executed_ddl.append(statement)
                 # CREATE IF NOT EXISTS may have lost a race to a differently
@@ -333,7 +349,9 @@ class BaseSqlDestination:
                     f"{missing_upsert_columns}. Add the columns and the required primary/unique "
                     "constraint manually; drt never adds constraints to an existing table."
                 )
-            self._managed_validate_upsert_constraint(cur, cfg, active_upsert_keys)
+            self._managed_validate_upsert_constraint(
+                cur, cfg, active_upsert_keys, effective_mode=effective_mode
+            )
             self._managed_validate_required_columns(
                 records, self._managed_required_columns, cfg.table
             )
@@ -352,7 +370,7 @@ class BaseSqlDestination:
                     "renames, or retypes columns."
                 )
 
-            if cfg.on_schema_change != "ignore":
+            if cfg.on_schema_change != "ignore" or self._managed_check_shared_types_on_ignore():
                 incompatible = self._managed_incompatible_columns(
                     source_columns,
                     source_by_name,
@@ -378,13 +396,18 @@ class BaseSqlDestination:
                     statement = self._managed_build_add_column(
                         cfg,
                         column,
-                        sync_options._source_column_types.get(column),
+                        self._managed_source_type(column, sync_options._source_column_types),
                     )
+                    executed = False
                     if dry_run:
                         ddl.append(statement)
-                    elif self._execute_managed_ddl(
-                        conn, cur, statement, "ALTER", cfg.table, column=column, config=cfg
-                    ):
+                    else:
+                        if self._managed_ddl_transactional() and not ddl_transaction_started:
+                            ddl_transaction_started = True
+                        executed = self._execute_managed_ddl(
+                            conn, cur, statement, "ALTER", cfg.table, column=column, config=cfg
+                        )
+                    if not dry_run and executed:
                         ddl.append(statement)
                         sync_options._executed_ddl.append(statement)
                 if not dry_run:
@@ -425,6 +448,11 @@ class BaseSqlDestination:
                         )
                 self._schema_cache.pop(cfg.table, None)
 
+            if ddl_transaction_started:
+                # Once commit is attempted the server may have applied the DDL even
+                # if the call fails, so keep it in the run's DDL record.
+                ddl_transaction_started = False
+                self._managed_commit_ddl(conn)
             self._managed_known_columns.update(normalized_batch)
             self._managed_table_checked = True
             return TablePreparation(
@@ -432,6 +460,14 @@ class BaseSqlDestination:
                 ddl=ddl,
                 warnings=warnings,
             )
+        except BaseException:
+            if ddl_transaction_started:
+                try:
+                    conn.rollback()
+                except Exception:  # noqa: BLE001 — preserve the original reconciliation error
+                    pass
+                del sync_options._executed_ddl[executed_ddl_start:]
+            raise
         finally:
             if cur is not None:
                 cur.close()
@@ -452,9 +488,10 @@ class BaseSqlDestination:
         message: str
         try:
             cur.execute(statement)
-            # Intentionally commit each compatible DDL before loading. This
-            # gives Postgres and MySQL the same documented non-atomic contract.
-            conn.commit()
+            if not self._managed_ddl_transactional():
+                # Intentionally commit each compatible DDL before loading. This
+                # gives Postgres and MySQL the same documented non-atomic contract.
+                conn.commit()
             return True
         except Exception as exc:
             try:
@@ -475,6 +512,14 @@ class BaseSqlDestination:
                 )
         raise RuntimeError(message) from None
 
+    def _managed_ddl_transactional(self) -> bool:
+        """Whether one reconciliation batch owns one DDL transaction."""
+        return False
+
+    def _managed_commit_ddl(self, conn: Any) -> None:
+        """Commit a completed reconciliation transaction."""
+        conn.commit()
+
     def _managed_validate_required_columns(
         self,
         records: list[dict[str, Any]],
@@ -486,7 +531,7 @@ class BaseSqlDestination:
                 name
                 for record in records
                 for normalized, name in required_columns.items()
-                if normalized not in {self._managed_normalize_identifier(key) for key in record}
+                if self._managed_record_column(record, normalized) is None
             }
         )
         if missing:
@@ -517,7 +562,7 @@ class BaseSqlDestination:
         incompatible: list[str] = []
         for normalized, source_name in source_by_name.items():
             destination = destination_by_name.get(normalized)
-            source_type = source_types.get(source_name)
+            source_type = self._managed_source_type(source_name, source_types)
             if (
                 destination is not None
                 and source_type is not None
@@ -526,10 +571,60 @@ class BaseSqlDestination:
                 incompatible.append(f"{source_name} ({source_type} -> {destination.data_type})")
         return sorted(incompatible)
 
+    def _managed_check_shared_types_on_ignore(self) -> bool:
+        """Whether ``ignore`` still validates types of shared columns.
+
+        The original shared SQL managed-table contract deliberately leaves
+        ``ignore`` unchanged for the destinations that already rely on it.
+        Dialects with a stricter existing-table write contract can opt in.
+        """
+        return False
+
     @staticmethod
     def _managed_normalize_identifier(identifier: str) -> str:
         """Postgres quoted identifiers are case-sensitive; dialects may override."""
         return identifier
+
+    def _managed_source_type(self, column: str, source_types: dict[str, str]) -> str | None:
+        """Resolve source metadata using the destination's identifier rules."""
+        normalized = self._managed_normalize_identifier(column)
+        # The engine puts declared types after source metadata, so on a name that
+        # differs only by case the last match is the declaration, which wins.
+        for source_name, source_type in reversed(list(source_types.items())):
+            if self._managed_normalize_identifier(source_name) == normalized:
+                return source_type
+        return None
+
+    def _managed_record_column(self, record: dict[str, Any], column: str) -> str | None:
+        """Return the record key matching ``column`` under the dialect's rules."""
+        normalized = self._managed_normalize_identifier(column)
+        for record_column in record:
+            if self._managed_normalize_identifier(record_column) == normalized:
+                return record_column
+        return None
+
+    def _managed_record_value(self, record: dict[str, Any], column: str) -> Any:
+        """Read a record value through the destination's column-name rules."""
+        record_column = self._managed_record_column(record, column)
+        return record[column] if record_column is None else record[record_column]
+
+    def _managed_validate_source_column_names(self, records: list[dict[str, Any]]) -> None:
+        """Reject source columns that collapse under the destination's name rules."""
+        seen: dict[str, str] = {}
+        collisions: set[str] = set()
+        for column in _union_columns(records):
+            normalized = self._managed_normalize_identifier(column)
+            previous = seen.get(normalized)
+            if previous is not None and previous != column:
+                collisions.update((previous, column))
+            else:
+                seen[normalized] = column
+        if collisions:
+            names = sorted(collisions)
+            raise ValueError(
+                f"Source column names {names} collide under the destination's "
+                "identifier rules. Rename them before loading."
+            )
 
     @staticmethod
     def _managed_types_compatible(source_type: str, destination_type: str) -> bool:
@@ -551,9 +646,14 @@ class BaseSqlDestination:
         raise NotImplementedError
 
     def _managed_validate_upsert_constraint(
-        self, cur: Any, config: Any, upsert_keys: list[str]
+        self,
+        cur: Any,
+        config: Any,
+        upsert_keys: list[str],
+        *,
+        effective_mode: str | None = None,
     ) -> None:
-        del cur, config, upsert_keys
+        del cur, config, upsert_keys, effective_mode
 
     @staticmethod
     def _managed_is_duplicate_column_error(exc: Exception) -> bool:
@@ -1079,7 +1179,9 @@ class BaseSqlDestination:
             and sync_options.mirror.scope
         ):
             missing = [
-                c for c in sync_options.mirror.scope if not all(c in record for record in records)
+                c
+                for c in sync_options.mirror.scope
+                if not all(self._managed_record_column(record, c) is not None for record in records)
             ]
             if missing:
                 raise ValueError(
@@ -1142,7 +1244,11 @@ class BaseSqlDestination:
             effective_mode = "merge" if sync_options.mode == "mirror" else dialect_mode
             if effective_mode != "merge":
                 return
-        missing = [c for c in upsert_key if not all(c in record for record in records)]
+        missing = [
+            c
+            for c in upsert_key
+            if not all(self._managed_record_column(record, c) is not None for record in records)
+        ]
         if missing:
             raise ValueError(
                 f"upsert_key columns missing from the model output: {missing} "

@@ -27,7 +27,7 @@ state:                    # optional: persistence backend (#756, #920); see docs
   # Every field above is rejected when backend is local; bucket is required
   # for both gcs and s3, the six S3-only fields are rejected under gcs, and
   # connection_profile is only valid under warehouse.
-  idempotency: false      # optional (#1099), warehouse + Postgres only; per-record ledger
+  idempotency: false      # optional (#1099), warehouse + Postgres only; per-record ledger (not used by mode: replace / mirror)
   audit_trail:            # optional (#1100), warehouse + Postgres only
     enabled: false
     retain_days: 30       # required and > 0 when enabled
@@ -52,13 +52,24 @@ State backend selection is documented in `docs/guides/remote-state.md`; it is in
 
 ### Query tagging (#768)
 
-Every extract query gets a leading `/* drt app=drt sync=<name> run_id=<id> ... */` SQL comment
-by default — the universal fallback every dialect understands. BigQuery, Snowflake, and
-Databricks additionally get warehouse-native tagging (BigQuery job `labels`, Snowflake session
-`QUERY_TAG`, Databricks `query_tags`), so `INFORMATION_SCHEMA.JOBS` / `QUERY_HISTORY` queries can
-attribute warehouse spend per sync without grepping SQL text. `extra` keys are merged into every
-tag payload alongside drt's own `app` / `sync` / `run_id` — set `query_tagging.enabled: false` to
-turn it off entirely.
+When enabled, the base payload is `app=drt`, `sync=<name>`, `run_id=<id>`, and the configured
+`extra` keys. The paths add tags as follows:
+
+| Path | Tags added to the base payload |
+| --- | --- |
+| Source extract and destination load/finalizer queries | none |
+| `pre_extract` hook SQL | `hook_phase=pre_extract` |
+| `post_load` hook SQL | `sync_run_id=<engine execution id>`, `hook_phase=post_load` |
+
+The universal fallback is a leading SQL comment that every dialect understands. BigQuery,
+Snowflake, and Databricks additionally get warehouse-native tagging (BigQuery job `labels`,
+Snowflake session `QUERY_TAG`, Databricks `query_tags`), so `INFORMATION_SCHEMA.JOBS` /
+`QUERY_HISTORY` queries can attribute warehouse spend per sync without grepping SQL text.
+`sync_run_id` is therefore not emitted on extract, destination load/finalizer, or `pre_extract`
+paths by default. `extra` is merged with drt's base payload and wins on key collisions, except
+that `post_load` always carries the engine's own `sync_run_id`; `run_id` is the query-attribution
+id and `sync_run_id` is the per-sync execution id. Set `query_tagging.enabled: false`
+to turn it off entirely.
 
 ### Project vars (#783)
 
@@ -282,8 +293,8 @@ destination:                # required: see Destination Configs below
   # ... destination-specific fields
 
 sync:                       # optional: all fields have defaults
-  mode: full                # "full" (default) | "incremental" | "upsert" | "replace" | "mirror". replace/mirror: Postgres, MySQL, ClickHouse, Snowflake, Databricks, BigQuery; SQL Server supports neither yet
-  replace_strategy: truncate # "truncate" (default) | "swap"; only valid with mode: replace
+  mode: full                # "full" (default) | "incremental" | "upsert" | "replace" | "mirror". replace/mirror: Postgres, MySQL, ClickHouse, Snowflake, Databricks, BigQuery; SQL Server supports truncate replace and staged destination mirror
+  replace_strategy: truncate # "truncate" (default) | "swap"; only valid with mode: replace; SQL Server accepts truncate only
   match_policy: upsert      # optional (#757): "upsert" (default) | "update_only" (only touch rows that already exist — no-match rows are SKIPPED, counted in SyncResult.skipped with a skipped_no_match breakdown; `drt run` prints "N skipped (M no match)" and --output json adds rows_skipped / rows_skipped_no_match) | "create_only" (only insert rows that don't exist — existing rows untouched). Applies to the upsert write path (mode: full/upsert/incremental); rejected for replace/mirror; fails fast on destinations that don't implement it. Postgres + MySQL + HubSpot + Intercom + Klaviyo profiles + Pipedrive + Salesforce Bulk (Salesforce requires destination.operation: upsert; create_only needs a custom writable external ID); other SaaS destinations follow per-PR
   write_policy: overwrite  # optional (#1238): "overwrite" (default) | "fill_empty"; fill only NULL/blank destination values, new rows in full; rejected for replace
   write_policy_overrides:  # optional: exact destination column/property name -> policy
@@ -299,7 +310,7 @@ sync:                       # optional: all fields have defaults
     window: 1d              # positive duration for timestamp cursors, positive int for numeric
     start: "2025-01-01T00:00:00Z" # required first-run lower bound
     end: "2025-04-01T00:00:00Z"   # optional fixed exclusive ceiling
-  hooks:                    # pre_extract and PostgreSQL post_load execute only in drt run
+  hooks:                    # pre_extract/PostgreSQL/MySQL post_load execute in drt run, opted-in MCP, and opted-in serve
     pre_extract:            # source hook; ordered, non-empty object list
       - sql: "CALL refresh_stage('{{ sync_name }}', '{{ run_id }}')"
         timeout: 5m         # optional; default 5m, positive, maximum 1h
@@ -337,18 +348,25 @@ sync:                       # optional: all fields have defaults
     email: hash             # "hash" (SHA-256 hex) | "redact" ("[REDACTED]"); keys reference the DESTINATION-facing name (post field_mappings)
     name: { strategy: truncate, length: 2 }  # object form for parameterised strategies (truncate keeps the first N chars)
     # runs as the last SOURCE-DATA transform (after computed_fields and field_mappings); nulls pass through; works on every destination; source SQL untouched
-  ai:                       # optional (#1406, ADR 0028): realtime execution for `drt run`; other entry points fail closed
-    provider: anthropic     # `anthropic` or `gemini`
-    mode: realtime           # only supported mode in phase 1
+  ai:                       # optional (#1406, ADR 0028): realtime execution for `drt run`; MCP/serve require server-owner opt-in
+    provider: anthropic     # anthropic | gemini | openai | openai_compatible | claude_code
+    mode: realtime           # `realtime` or `batch`; batch is a fail-closed PR 1 seam
     model: claude-sonnet-5-5  # required; no permanent default
-    prompt: "Classify: {{ row | tojson_safe }}"  # required sandboxed Jinja template
+    prompt: "Classify: {{ row | tojson_safe }}"  # exactly one of prompt / prompt_file
+    # prompt_file: prompts/classify-customer.md  # project-relative UTF-8 Jinja file
     output_schema: {type: object, properties: {segment: {type: string}}, required: [segment]}
     max_rows: 1000
     max_input_tokens: 200000
     skip_unchanged: false   # true requires ai.key or destination.upsert_key
     key: customer_id        # optional stable row identity
     cache_ttl: 7d            # optional sidecar expiry; default: no expiry
-    auth: {api_key_env: ANTHROPIC_API_KEY} # Gemini defaults to GEMINI_API_KEY
+    batch:                    # only with mode: batch; execution is not implemented yet
+      max_requests: 10000     # positive, <= 100000; operator bound
+      poll_interval: 60s      # positive duration; status-poll interval
+    auth: {api_key_env: ANTHROPIC_API_KEY}  # Gemini defaults to GEMINI_API_KEY; OpenAI to OPENAI_API_KEY
+    base_url: https://llm.example.test/v1  # required for openai_compatible
+    allow_private_hosts: false             # compatible endpoints only; explicit private/local opt-in
+    compatible_profile: {strict_json_schema: true}  # required for openai_compatible
     # unknown fields are rejected; prompt sees the post-mask row only
     # skip_unchanged caches validated row.ai output in the atomic state sidecar
   metadata_columns:         # optional (#762): opt-in engine-injected bookkeeping columns {synced_at, run_id, sync_name}
@@ -360,7 +378,7 @@ sync:                       # optional: all fields have defaults
     # Target column must already exist on the destination (dict enrichment, not DDL). Flows to every
     # destination that takes a list[dict], including file/blob. A DLQ'd record's columns reflect the
     # ORIGINAL failed attempt — drt retry resends the stored record verbatim, values are not refreshed.
-  idempotency_key: "{{ row.id }}" # optional (#1099): per-record key for state.idempotency's Postgres warehouse ledger; defaults to destination upsert_key when available
+  idempotency_key: "{{ row.id }}" # optional (#1099): per-record key for state.idempotency's Postgres warehouse ledger; defaults to upsert_key for destinations that append; no default for postgres, mysql or destination mode: merge, which overwrite by key; ignored with mode: replace / mirror and by staged_upload / salesforce_bulk
   dlq:                      # optional (#278): Dead Letter Queue — persist per-record load failures for replay
     enabled: false          # default: false (opt-in) — writes FULL records to .drt/dlq/<sync>.jsonl (a PII decision)
     max_records: 10000      # default: 10000 — cap queue size; oldest entries dropped past this (0 = unbounded)
@@ -454,9 +472,20 @@ strict phase-aware rendering and is not affected by CLI/MCP invocation vars.
 the SQL source connectors listed in `docs/guides/sync-hooks.md`; dry-run, plan,
 exact replay, and backfill skip it. PostgreSQL `post_load` executes once after
 destination finalization and guards, before state promotion. MySQL `post_load`
-is rejected because MySQL has no server-side statement timeout for DML.
+uses a bounded second-session `KILL QUERY` watchdog for DML and rejects DDL and
+transaction-control statements because MySQL may implicitly commit them. If the
+kill cannot be issued, the hook outcome is unknown because the statement may
+still be running. Rollback applies only to transactional tables such as InnoDB;
+drt does not inspect table engines.
 `on_run_start` and `on_run_end` remain validated but unexecuted until later ADR
-0022 slices.
+0022 slices. `drt run` opts into hooks and realtime AI by design. MCP and
+`drt serve` use the same runner only when the server owner starts them with
+`--allow-hooks` and/or `--allow-ai-execution`; those are server settings, not
+MCP request fields, and both default to off. Airflow, Prefect, and dagster-drt
+remain fail-closed. Dry-run never executes hooks. With the server-owner
+`--allow-ai-execution` setting, an AI dry-run may call the provider's token-count
+endpoint for rendered prompts but never generates model output; without that
+setting, `sync.ai` is rejected before source extraction.
 
 ### Write policy (`sync.write_policy`, #1238)
 
@@ -523,7 +552,7 @@ validation error. Guide: `docs/guides/column-contracts.md`.
 
 ### Managed destination tables (`manage_table` / `on_schema_change` / `version_column`, v1.3, #760)
 
-PostgreSQL, MySQL, and ClickHouse destinations (other destinations reject the keys at validation):
+PostgreSQL, MySQL, ClickHouse, SQL Server, and DuckDB destinations (other destinations reject the keys at validation):
 
 ```yaml
 destination:
@@ -536,13 +565,18 @@ destination:
   # version_column: updated_at
 ```
 
-Checked after the first batch (and per batch) before the write. Created columns take their type from
+With `manage_table: false`, the destination table must already exist. With `manage_table: true`,
+drt creates a missing table. Checked after the first batch (and per batch) before the write. Created columns take their type from
 the declared `columns:` (else `TEXT`); added columns are nullable; drt never drops, renames or
 retypes. `drt plan` and `--dry-run` report the DDL without running it; executed DDL is recorded in
 run history. Guide: `docs/guides/managed-destination-tables.md`.
 
-PostgreSQL, MySQL, and ClickHouse managed tables support all three schema-change policies.
+PostgreSQL, MySQL, ClickHouse, SQL Server, and DuckDB managed tables support all three schema-change policies.
 With `ignore`, new source columns are warned about, omitted from the write, and not type-checked.
+SQL Server uses bracket-quoted T-SQL, maps portable types to `BIGINT`, `DECIMAL(38, 18)`, `BIT`,
+`DATETIME2(7)`, `DATE`, and `NVARCHAR(MAX)`, and bounds string/JSON/fallback key columns to
+`NVARCHAR(450)` for indexability. Existing merge tables must already have an exact PRIMARY KEY or
+UNIQUE index on `upsert_key`; drt never changes constraints or drops/retypes columns.
 
 ### Catalog metadata (`meta:`, v1.3, #1226)
 
@@ -928,16 +962,19 @@ alerts:
 destination:
   type: duckdb
   database: ./data/warehouse.duckdb  # local file path; in-memory is unsupported
-  table: main.users                  # pre-created table in this slice
+  table: main.users                  # local table or schema.table; no catalog support
   mode: merge                        # insert (default) | merge
   upsert_key: [id]                   # required for merge; PRIMARY KEY or UNIQUE
+  manage_table: true                 # optional managed CREATE/ALTER
+  on_schema_change: append_new_columns # fail | ignore | append_new_columns
 ```
 
 Relative paths resolve against the project directory. Empty and `:memory:`
 databases are rejected because each load opens a fresh connection. `md:`,
 `motherduck:` and `scheme://` URIs are rejected; MotherDuck support lands only
-after the live verification planned in ADR 0026 PR 7. Managed tables, replace/mirror,
-destination plan/diff, backfill and hooks are later slices.
+after the live verification planned in ADR 0026 PR 7. `replace`, `mirror`, `fill_empty`,
+`match_policy`, and backfill remain unsupported. Managed CREATE/ALTER is previewed by plan and
+dry-run, and is applied only for `fail`, `ignore`, or `append_new_columns`.
 
 ### `type: rest_api`
 
@@ -1330,11 +1367,11 @@ destination:
 ```
 
 > Uses transaction-scoped `UPDATE`-then-`INSERT` with `UPDLOCK, HOLDLOCK`; it
-> never uses SQL Server `MERGE`. `sync.mode: replace` is rejected because the
-> destination opens a separate transaction for each batch and cannot atomically
-> combine the destructive delete with all later inserts. Use destination
-> `mode: merge` or `insert`. Mirror, swap replacement, tracked/diff mirror
-> strategies, hooks, and windowed backfill are unsupported.
+> never uses SQL Server `MERGE`. `sync.mode: replace` supports
+> `replace_strategy: truncate` only. SQL Server preflights foreign-key references,
+> security policies, system-versioned tables, and ALTER permission before truncating;
+> it never falls back to DELETE. Mirror,
+> tracked/diff mirror strategies, hooks, and windowed backfill are unsupported.
 
 ### `type: clickhouse` (destination)
 

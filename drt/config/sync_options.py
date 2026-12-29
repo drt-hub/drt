@@ -634,10 +634,14 @@ class SyncOptions(BaseModel):
     # touches the destination. When unset, the engine falls back to
     # `{{ row[upsert_key[0]] }}` (joined on ":" for a composite key) if the
     # destination config has one — this field's explicit value always wins.
+    # There is no default for a destination that overwrites by that key
+    # (postgres, mysql, `mode: merge`): it would skip every later change.
     # Deliberately excludes `run_id` from any default: the whole point of a
     # warehouse-persisted ledger is to recognize a duplicate *across*
     # separate `drt run` invocations (a retry tomorrow of a row sent today),
     # and folding run_id into the key would make every run's rows look new.
+    # Ignored with mode: replace and mode: mirror, which delete the rows a run
+    # does not send.
     idempotency_key: str | None = None
 
     # The owning sync's name, injected by SyncConfig after validation (not a
@@ -665,6 +669,11 @@ class SyncOptions(BaseModel):
     # use it to distinguish a complete source snapshot from the processed
     # prefix without changing the frozen hook signatures.
     _interrupted: bool = PrivateAttr(default=False)
+
+    # End-of-sync destructive finalization is opt-in only after the engine has
+    # seen a complete, failure-free load. This remains private so the frozen
+    # destination hook signature does not grow another argument.
+    _mirror_finalize_allowed: bool = PrivateAttr(default=True)
 
     # Run-time guard controls/results, injected by the engine for one run.
     # Kept private so neither is accepted from YAML and the frozen destination
@@ -1360,6 +1369,12 @@ class SyncConfig(BaseModel):
                 "insert; append-only AI replay is not idempotent. Use destination.mode: "
                 "merge with destination.upsert_key."
             )
+        if ai.mode == "batch" and getattr(self.destination, "mode", None) == "insert":
+            raise ValueError(
+                "sync.ai mode: batch cannot be combined with append-only "
+                "destination.mode: insert; batch recovery requires a keyed/replay-safe "
+                "destination."
+            )
         if self.sync.backfill is not None:
             raise ValueError(
                 "sync.ai cannot be combined with sync.backfill; windowed backfill "
@@ -1417,10 +1432,16 @@ class SyncConfig(BaseModel):
             {"manage_table", "on_schema_change", "version_column"} & destination.keys()
         )
         destination_type = destination.get("type")
-        if reserved and destination_type not in {"postgres", "mysql", "clickhouse", "sqlserver"}:
+        if reserved and destination_type not in {
+            "postgres",
+            "mysql",
+            "clickhouse",
+            "sqlserver",
+            "duckdb",
+        }:
             keys = ", ".join(reserved)
             raise ValueError(
-                f"destination key(s) {keys} are supported only for postgres, mysql, and clickhouse "
+                f"destination key(s) {keys} are supported only for postgres, mysql, clickhouse, "
                 "for built-in managed-table destinations; remove them for destination "
                 f"type {destination_type!r}."
             )
@@ -1457,6 +1478,42 @@ class SyncConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _check_duckdb_supported_shape(self) -> SyncConfig:
+        """Keep DuckDB's first advanced-mode slice explicit and fail-closed."""
+        if not isinstance(self.destination, DuckDBDestinationConfig):
+            return self
+
+        if self.sync.mode == "replace":
+            raise ValueError(
+                "DuckDB sync.mode: replace is not supported yet; use full/upsert or wait "
+                "for the DuckDB replace implementation."
+            )
+        if self.sync.mode != "mirror":
+            return self
+
+        if not self.destination.upsert_key:
+            raise ValueError(
+                "DuckDB sync.mode: mirror requires destination.upsert_key (needed to "
+                "identify which rows to DELETE)."
+            )
+        mirror = self.sync.mirror
+        if mirror is not None and mirror.strategy != "destination":
+            raise ValueError(
+                "DuckDB sync.mode: mirror supports only mirror.strategy: destination; "
+                "tracked and diff strategies are not supported yet."
+            )
+        if mirror is not None and mirror.scope:
+            raise ValueError("DuckDB sync.mode: mirror does not support mirror.scope yet.")
+        if self.sync.incremental_strategy == "diff":
+            raise ValueError(
+                "DuckDB sync.mode: mirror cannot be combined with "
+                "sync.incremental_strategy: diff yet."
+            )
+        if self.sync.backfill is not None:
+            raise ValueError("DuckDB sync.mode: mirror cannot be combined with sync.backfill yet.")
+        return self
+
+    @model_validator(mode="after")
     def _check_clickhouse_managed_table_mode(self) -> SyncConfig:
         """Keep ClickHouse managed-table DDL on the append/upsert path."""
         if destination_type_of(self.destination) != "clickhouse":
@@ -1479,16 +1536,39 @@ class SyncConfig(BaseModel):
     def _check_sqlserver_supported_shape(self) -> SyncConfig:
         if not isinstance(self.destination, SQLServerDestinationConfig):
             return self
+        if self.sync.mode == "replace" and self.sync.replace_strategy == "swap":
+            raise ValueError(
+                "SQL Server replace_strategy: swap is not supported yet; use "
+                "replace_strategy: truncate."
+            )
+        if self.sync.mode == "replace" and (
+            self.destination.manage_table or "on_schema_change" in self.destination.model_fields_set
+        ):
+            # Managed DDL commits before the replace safety check could refuse.
+            raise ValueError(
+                "SQL Server managed tables (manage_table or on_schema_change) are not "
+                "supported with sync.mode: replace yet; create or alter the table separately."
+            )
         if self.sync.mode == "mirror":
-            raise ValueError(
-                "SQL Server sync.mode: mirror is not supported yet; use append-only "
-                "insert or merge."
-            )
-        if self.sync.mode == "replace":
-            raise ValueError(
-                "SQL Server sync.mode: replace is not supported yet; use destination.mode: "
-                "merge or insert."
-            )
+            if not self.destination.upsert_key:
+                raise ValueError("SQL Server sync.mode: mirror requires destination.upsert_key.")
+            if self.sync.mirror is not None and self.sync.mirror.strategy != "destination":
+                raise ValueError(
+                    "SQL Server sync.mode: mirror supports only sync.mirror.strategy: destination."
+                )
+            if self.sync.mirror is not None and self.sync.mirror.scope:
+                raise ValueError(
+                    "SQL Server sync.mode: mirror does not support sync.mirror.scope yet."
+                )
+            if self.sync.incremental_strategy == "diff":
+                raise ValueError(
+                    "SQL Server sync.mode: mirror does not support sync.incremental_strategy: diff."
+                )
+            if self.sync.uses_fill_empty:
+                raise ValueError(
+                    "SQL Server sync.write_policy: fill_empty is not supported with "
+                    "sync.mode: mirror yet."
+                )
         return self
 
     @model_validator(mode="after")

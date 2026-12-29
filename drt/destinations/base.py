@@ -132,6 +132,9 @@ class SyncResult:
     ai_rows: int = 0
     ai_input_tokens_estimate: int = 0
     ai_prompt_previews: list[str] = field(default_factory=list)
+    # Safe prompt-source metadata for dry-run / JSON output. Never contains
+    # prompt text or rendered rows.
+    ai_prompt_source: dict[str, object] | None = None
     # AI model calls avoided by a matching durable sidecar entry (#1406).
     ai_rows_skipped_unchanged: int = 0
     # Non-fatal run warnings that must travel with the result. Appended after

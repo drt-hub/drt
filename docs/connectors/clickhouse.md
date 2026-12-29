@@ -138,11 +138,11 @@ sync:
   replace_strategy: swap   # default: truncate
 ```
 
-drt creates a shadow table `{table}__drt_swap` via `CREATE TABLE shadow AS original` — which clones the engine, partitioning, `ORDER BY`, and column definitions — populates it across batches, then issues `EXCHANGE TABLES original AND shadow` from `finalize_sync`. `EXCHANGE TABLES` is **atomic since ClickHouse 21.8**, so readers of the original table never see an empty state. The (now-orphan) shadow that holds the previous generation's data is dropped in a separate transaction.
+drt creates a shadow table `{table}__drt_swap_<random>` (a new name for each run) via `CREATE TABLE shadow AS original` — which clones the engine, partitioning, `ORDER BY`, and column definitions — populates it across batches, then issues `EXCHANGE TABLES original AND shadow` from `finalize_sync`. `EXCHANGE TABLES` is **atomic since ClickHouse 21.8**, so readers of the original table never see an empty state. The (now-orphan) shadow that holds the previous generation's data is dropped in a separate transaction.
 
 Caveats:
 - `EXCHANGE TABLES` requires ClickHouse **≥ 21.8**.
-- If a sync is killed before completion, an orphan shadow may remain. Drop manually with `DROP TABLE {table}__drt_swap`. Auto-cleanup is tracked in [#433](https://github.com/drt-hub/drt/issues/433).
+- A run that fails drops its own shadow. A shadow can still remain if the process is killed, ClickHouse is unreachable, or the DROP itself fails (no `DROP TABLE` privilege, or a table larger than the server's `max_table_size_to_drop`). Later runs do not remove it, and once 3 shadows exist for a table the next run stops before creating another one. Find them with `SHOW TABLES LIKE '%__drt_swap%'` and drop the ones that no running sync is using. Auto-cleanup is tracked in [#433](https://github.com/drt-hub/drt/issues/433).
 
 Same `replace_strategy: swap` is supported on Postgres (transactional `ALTER TABLE ... RENAME`) and MySQL (atomic `RENAME TABLE` in a single statement).
 

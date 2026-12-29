@@ -78,8 +78,10 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     "databricks": _SQL_READ,
     "sqlserver": PlanCoverage(
         "partial",
-        "Append-only insert and merge can be planned; replace, mirror, managed DDL, "
-        "and replace staging are not supported yet. Merge diffs use exact-match-only "
+        "Append-only insert and merge can be planned; managed-table CREATE/ALTER statements "
+        "are previewed without execution. Truncate replace and runtime mirror are supported, "
+        "but mirror is not a target-read planning capability. "
+        "Merge diffs use exact-match-only "
         "key comparisons for string keys; SQL Server collation-equivalent keys are not "
         "identified in the dry-run diff.",
     ),
@@ -87,13 +89,16 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
         "available",
         "Read-only keyed target rows make plans available for DuckDB's supported "
         "destination modes (`insert` and `merge`) and sync modes (`full`, "
-        "`incremental`, and `upsert`); `replace` and `mirror` are not implemented yet.",
+        "`incremental`, `upsert`, and destination-strategy `mirror`); managed "
+        "CREATE/ALTER DDL is previewed without execution; `replace` remains "
+        "unsupported.",
     ),
     "clickhouse": PlanCoverage(
         "available",
         "Managed-table CREATE/ALTER statements are previewed for append/upsert-family syncs; "
         "ClickHouse supports on_schema_change: fail, ignore, and append_new_columns; managed "
-        "mirror and replace configurations are rejected.",
+        "mirror and replace configurations are rejected. Keyed dry-run reads are not supported; "
+        "the diff falls back to a full-table scan.",
     ),
     "bigquery": PlanCoverage(
         "partial",

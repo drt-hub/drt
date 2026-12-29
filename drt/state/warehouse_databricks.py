@@ -156,11 +156,11 @@ import json
 import logging
 from collections.abc import Collection, Mapping
 from datetime import datetime, timedelta, timezone
-from typing import Any
+from typing import Any, cast
 
 from drt.config.credentials import DatabricksProfile
 from drt.destinations.databricks import _NATIVE_PARAM_LIMIT, _rows_per_chunk
-from drt.sources.databricks import DatabricksSource
+from drt.sources.databricks import DatabricksSource, _with_readonly_retry
 from drt.state._history_columns import (
     OPTIONAL_HISTORY_COLUMNS,
     column_list_sql,
@@ -281,22 +281,31 @@ class DatabricksWarehouseStateStore:
         try:
             cur = conn.cursor()
             try:
-                cur.execute(
-                    "SELECT last_run_at, records_synced, status, error, last_cursor_value, "
-                    f"cursor_boundary FROM {_qualified(self._profile, _RUNS_TABLE)} "
-                    "WHERE sync_name = ?",
-                    [sync_name],
-                )
+
+                def select_state() -> Any:
+                    cur.execute(
+                        "SELECT last_run_at, records_synced, status, error, last_cursor_value, "
+                        f"cursor_boundary FROM {_qualified(self._profile, _RUNS_TABLE)} "
+                        "WHERE sync_name = ?",
+                        [sync_name],
+                    )
+                    return cur.fetchone()
+
+                row = _with_readonly_retry(select_state)
             except Exception as exc:
                 if not _is_undefined_cursor_boundary(exc):
                     raise
                 cur = conn.cursor()
-                cur.execute(
-                    f"SELECT last_run_at, records_synced, status, error, last_cursor_value "
-                    f"FROM {_qualified(self._profile, _RUNS_TABLE)} WHERE sync_name = ?",
-                    [sync_name],
-                )
-            row = cur.fetchone()
+
+                def select_legacy_state() -> Any:
+                    cur.execute(
+                        f"SELECT last_run_at, records_synced, status, error, last_cursor_value "
+                        f"FROM {_qualified(self._profile, _RUNS_TABLE)} WHERE sync_name = ?",
+                        [sync_name],
+                    )
+                    return cur.fetchone()
+
+                row = _with_readonly_retry(select_legacy_state)
             if row is None:
                 return None
             return _row_to_sync_state(sync_name, row)
@@ -310,20 +319,30 @@ class DatabricksWarehouseStateStore:
         try:
             cur = conn.cursor()
             try:
-                cur.execute(
-                    "SELECT sync_name, last_run_at, records_synced, status, error, "
-                    f"last_cursor_value, cursor_boundary FROM "
-                    f"{_qualified(self._profile, _RUNS_TABLE)}"
-                )
+
+                def select_states() -> list[Any]:
+                    cur.execute(
+                        "SELECT sync_name, last_run_at, records_synced, status, error, "
+                        f"last_cursor_value, cursor_boundary FROM "
+                        f"{_qualified(self._profile, _RUNS_TABLE)}"
+                    )
+                    return cast(list[Any], cur.fetchall())
+
+                rows = _with_readonly_retry(select_states)
             except Exception as exc:
                 if not _is_undefined_cursor_boundary(exc):
                     raise
                 cur = conn.cursor()
-                cur.execute(
-                    "SELECT sync_name, last_run_at, records_synced, status, error, "
-                    f"last_cursor_value FROM {_qualified(self._profile, _RUNS_TABLE)}"
-                )
-            return {row[0]: _row_to_sync_state(row[0], row[1:]) for row in cur.fetchall()}
+
+                def select_legacy_states() -> list[Any]:
+                    cur.execute(
+                        "SELECT sync_name, last_run_at, records_synced, status, error, "
+                        f"last_cursor_value FROM {_qualified(self._profile, _RUNS_TABLE)}"
+                    )
+                    return cast(list[Any], cur.fetchall())
+
+                rows = _with_readonly_retry(select_legacy_states)
+            return {row[0]: _row_to_sync_state(row[0], row[1:]) for row in rows}
         finally:
             conn.close()
 
@@ -345,8 +364,12 @@ class DatabricksWarehouseStateStore:
                     normalized = str(exc).lower().replace("_", " ")
                     if "already exists" not in normalized:
                         raise
-            cur.execute(f"SELECT 1 FROM {t} WHERE sync_name = ?", [state.sync_name])
-            exists = cur.fetchone() is not None
+
+            def sync_exists() -> bool:
+                cur.execute(f"SELECT 1 FROM {t} WHERE sync_name = ?", [state.sync_name])
+                return cur.fetchone() is not None
+
+            exists = _with_readonly_retry(sync_exists)
             if exists:
                 assignments = (
                     "error = ?, last_cursor_value = ?, cursor_boundary = ?"
@@ -397,10 +420,14 @@ class DatabricksWarehouseStateStore:
         try:
             t = _qualified(self._profile, _RUNS_TABLE)
             cur = conn.cursor()
+
             # Probed before DELETE rather than trusting cursor.rowcount
             # afterward — see module docstring.
-            cur.execute(f"SELECT 1 FROM {t} WHERE sync_name = ?", [sync_name])
-            existed = cur.fetchone() is not None
+            def sync_exists() -> bool:
+                cur.execute(f"SELECT 1 FROM {t} WHERE sync_name = ?", [sync_name])
+                return cur.fetchone() is not None
+
+            existed = _with_readonly_retry(sync_exists)
             cur.execute(f"DELETE FROM {t} WHERE sync_name = ?", [sync_name])
             return existed
         finally:
@@ -442,12 +469,16 @@ class DatabricksWarehouseHistoryStore:
 
         def list_columns() -> list[str]:
             cur = conn.cursor()
-            cur.execute(
-                f"SELECT column_name FROM {self._profile.catalog}.information_schema.columns "
-                "WHERE table_schema = ? AND table_name = ?",
-                [self._profile.managed_schema, _HISTORY_TABLE],
-            )
-            return [row[0] for row in cur.fetchall()]
+
+            def probe() -> list[str]:
+                cur.execute(
+                    f"SELECT column_name FROM {self._profile.catalog}.information_schema.columns "
+                    "WHERE table_schema = ? AND table_name = ?",
+                    [self._profile.managed_schema, _HISTORY_TABLE],
+                )
+                return [row[0] for row in cur.fetchall()]
+
+            return _with_readonly_retry(probe)
 
         def add_column(name: str) -> None:
             # Delta has no ADD COLUMN IF NOT EXISTS; a concurrent add is re-probed
@@ -543,20 +574,29 @@ class DatabricksWarehouseHistoryStore:
                 "run_id, sync_run_id" + column_list_sql(present)
             )
             if sync_name is not None:
-                cur.execute(
-                    f"SELECT {columns} FROM {t} WHERE sync_name = ? "
-                    "ORDER BY started_at DESC, run_id DESC NULLS LAST, "
-                    "sync_run_id DESC NULLS LAST LIMIT ?",
-                    [sync_name, limit],
-                )
+
+                def select_history() -> list[Any]:
+                    cur.execute(
+                        f"SELECT {columns} FROM {t} WHERE sync_name = ? "
+                        "ORDER BY started_at DESC, run_id DESC NULLS LAST, "
+                        "sync_run_id DESC NULLS LAST LIMIT ?",
+                        [sync_name, limit],
+                    )
+                    return cast(list[Any], cur.fetchall())
             else:
-                cur.execute(
-                    f"SELECT {columns} FROM {t} "
-                    "ORDER BY started_at DESC, run_id DESC NULLS LAST, "
-                    "sync_run_id DESC NULLS LAST LIMIT ?",
-                    [limit],
-                )
-            return [_row_to_history_entry(row, present) for row in cur.fetchall()]
+
+                def select_history() -> list[Any]:
+                    cur.execute(
+                        f"SELECT {columns} FROM {t} "
+                        "ORDER BY started_at DESC, run_id DESC NULLS LAST, "
+                        "sync_run_id DESC NULLS LAST LIMIT ?",
+                        [limit],
+                    )
+                    return cast(list[Any], cur.fetchall())
+
+            return [
+                _row_to_history_entry(row, present) for row in _with_readonly_retry(select_history)
+            ]
         finally:
             conn.close()
 
@@ -568,13 +608,17 @@ class DatabricksWarehouseHistoryStore:
         try:
             t = _qualified(self._profile, _HISTORY_TABLE)
             cur = conn.cursor()
+
             # Counted before DELETE rather than trusting cursor.rowcount
             # afterward — see module docstring.
-            cur.execute(
-                f"SELECT COUNT(*) FROM {t} WHERE sync_name = ? AND started_at < ?",
-                [sync_name, cutoff],
-            )
-            row = cur.fetchone()
+            def count_history() -> Any:
+                cur.execute(
+                    f"SELECT COUNT(*) FROM {t} WHERE sync_name = ? AND started_at < ?",
+                    [sync_name, cutoff],
+                )
+                return cur.fetchone()
+
+            row = _with_readonly_retry(count_history)
             count = int(row[0]) if row else 0
             if count:
                 cur.execute(
@@ -795,8 +839,12 @@ class DatabricksWarehouseDlqBackend:
             self._ensure_table(conn)
             t = _qualified(self._profile, _DLQ_TABLE)
             cur = conn.cursor()
-            cur.execute(f"SELECT id FROM {t} WHERE sync_name = ?", [sync_name])
-            existing_ids = [str(row[0]) for row in cur.fetchall()]
+
+            def select_ids() -> list[Any]:
+                cur.execute(f"SELECT id FROM {t} WHERE sync_name = ?", [sync_name])
+                return cast(list[Any], cur.fetchall())
+
+            existing_ids = [str(row[0]) for row in _with_readonly_retry(select_ids)]
             strict_entries = prepare_strict_dlq_append(
                 sync_name,
                 set(existing_ids),
@@ -844,8 +892,11 @@ class DatabricksWarehouseDlqBackend:
                 cur.execute(f"DELETE FROM {t} WHERE sync_name = ?", [sync_name])
                 return
 
-            cur.execute(f"SELECT id FROM {t} WHERE sync_name = ?", [sync_name])
-            existing_ids = {row[0] for row in cur.fetchall()}
+            def select_ids() -> list[Any]:
+                cur.execute(f"SELECT id FROM {t} WHERE sync_name = ?", [sync_name])
+                return cast(list[Any], cur.fetchall())
+
+            existing_ids = {row[0] for row in _with_readonly_retry(select_ids)}
             new_ids = {entry.id for entry in entries}
             stale_ids = list(existing_ids - new_ids)
 
@@ -872,13 +923,17 @@ class DatabricksWarehouseDlqBackend:
         conn = _connect(self._profile)
         try:
             cur = conn.cursor()
-            cur.execute(
-                "SELECT id, record, error_message, http_status, ts, attempts, sync_run_id "
-                f"FROM {_qualified(self._profile, _DLQ_TABLE)} WHERE sync_name = ? "
-                "ORDER BY ts ASC, id ASC",
-                [sync_name],
-            )
-            return [_row_to_dead_letter(row) for row in cur.fetchall()]
+
+            def select_dead_letters() -> list[Any]:
+                cur.execute(
+                    "SELECT id, record, error_message, http_status, ts, attempts, sync_run_id "
+                    f"FROM {_qualified(self._profile, _DLQ_TABLE)} WHERE sync_name = ? "
+                    "ORDER BY ts ASC, id ASC",
+                    [sync_name],
+                )
+                return cast(list[Any], cur.fetchall())
+
+            return [_row_to_dead_letter(row) for row in _with_readonly_retry(select_dead_letters)]
         finally:
             conn.close()
 
@@ -888,11 +943,16 @@ class DatabricksWarehouseDlqBackend:
         conn = _connect(self._profile)
         try:
             cur = conn.cursor()
-            cur.execute(
-                f"SELECT COUNT(*) FROM {_qualified(self._profile, _DLQ_TABLE)} WHERE sync_name = ?",
-                [sync_name],
-            )
-            row = cur.fetchone()
+
+            def count_dead_letters() -> Any:
+                cur.execute(
+                    f"SELECT COUNT(*) FROM {_qualified(self._profile, _DLQ_TABLE)} "
+                    "WHERE sync_name = ?",
+                    [sync_name],
+                )
+                return cur.fetchone()
+
+            row = _with_readonly_retry(count_dead_letters)
             return int(row[0]) if row else 0
         finally:
             conn.close()
@@ -903,11 +963,19 @@ class DatabricksWarehouseDlqBackend:
         conn = _connect(self._profile)
         try:
             cur = conn.cursor()
-            cur.execute(
-                f"SELECT sync_name, COUNT(*) FROM {_qualified(self._profile, _DLQ_TABLE)} "
-                "GROUP BY sync_name"
-            )
-            return {row[0]: int(row[1]) for row in cur.fetchall() if row[1]}
+
+            def count_all_dead_letters() -> list[Any]:
+                cur.execute(
+                    f"SELECT sync_name, COUNT(*) FROM {_qualified(self._profile, _DLQ_TABLE)} "
+                    "GROUP BY sync_name"
+                )
+                return cast(list[Any], cur.fetchall())
+
+            return {
+                row[0]: int(row[1])
+                for row in _with_readonly_retry(count_all_dead_letters)
+                if row[1]
+            }
         finally:
             conn.close()
 

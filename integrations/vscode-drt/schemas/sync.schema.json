@@ -29,6 +29,7 @@
         "api_key_env": {
           "default": "ANTHROPIC_API_KEY",
           "minLength": 1,
+          "pattern": "^[A-Za-z_][A-Za-z0-9_]*$",
           "title": "Api Key Env",
           "type": "string"
         }
@@ -36,34 +37,170 @@
       "title": "AiAuthConfig",
       "type": "object"
     },
+    "AiBatchConfig": {
+      "additionalProperties": false,
+      "description": "Bounded operator controls for Anthropic Message Batches.",
+      "properties": {
+        "max_requests": {
+          "default": 1000,
+          "exclusiveMinimum": 0,
+          "maximum": 100000,
+          "title": "Max Requests",
+          "type": "integer"
+        },
+        "poll_interval": {
+          "default": "60s",
+          "title": "Poll Interval",
+          "type": "string"
+        }
+      },
+      "title": "AiBatchConfig",
+      "type": "object"
+    },
+    "AiCompatibleProfileConfig": {
+      "additionalProperties": false,
+      "description": "Verified capabilities for one OpenAI-compatible endpoint.",
+      "properties": {
+        "strict_json_schema": {
+          "default": false,
+          "title": "Strict Json Schema",
+          "type": "boolean"
+        }
+      },
+      "title": "AiCompatibleProfileConfig",
+      "type": "object"
+    },
     "AiConfig": {
       "additionalProperties": false,
       "description": "The provider-neutral, phase-one ``sync.ai`` configuration boundary.",
+      "oneOf": [
+        {
+          "not": {
+            "required": [
+              "prompt_file"
+            ]
+          },
+          "properties": {
+            "prompt": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "prompt"
+          ]
+        },
+        {
+          "not": {
+            "required": [
+              "prompt"
+            ]
+          },
+          "properties": {
+            "prompt_file": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "prompt_file"
+          ]
+        }
+      ],
       "properties": {
         "provider": {
           "default": "anthropic",
           "enum": [
             "anthropic",
-            "gemini"
+            "gemini",
+            "openai",
+            "openai_compatible",
+            "claude_code"
           ],
           "title": "Provider",
           "type": "string"
         },
         "mode": {
-          "const": "realtime",
           "default": "realtime",
+          "enum": [
+            "realtime",
+            "batch"
+          ],
           "title": "Mode",
           "type": "string"
         },
         "model": {
-          "minLength": 1,
-          "title": "Model",
-          "type": "string"
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Model"
+        },
+        "base_url": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Base Url"
+        },
+        "allow_private_hosts": {
+          "default": false,
+          "title": "Allow Private Hosts",
+          "type": "boolean"
+        },
+        "compatible_profile": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiCompatibleProfileConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         },
         "prompt": {
-          "minLength": 1,
-          "title": "Prompt",
-          "type": "string"
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prompt"
+        },
+        "prompt_file": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prompt File"
+        },
+        "context": {
+          "items": {
+            "$ref": "#/$defs/AiContextBlock"
+          },
+          "maxItems": 32,
+          "title": "Context",
+          "type": "array"
         },
         "output_schema": {
           "additionalProperties": true,
@@ -131,15 +268,185 @@
           "type": "integer"
         },
         "auth": {
-          "$ref": "#/$defs/AiAuthConfig"
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiAuthConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "enabled": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Enabled"
+        },
+        "acknowledge_experimental": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Acknowledge Experimental"
+        },
+        "binary": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Binary"
+        },
+        "effort": {
+          "anyOf": [
+            {
+              "enum": [
+                "low",
+                "medium",
+                "high",
+                "max"
+              ],
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Effort"
+        },
+        "max_budget_usd": {
+          "anyOf": [
+            {
+              "exclusiveMinimum": 0,
+              "type": "number"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Max Budget Usd"
+        },
+        "timeout": {
+          "anyOf": [
+            {
+              "pattern": "^(?:\\s*0*[1-9]\\d*\\s*[smhdw]\\s*|\\s*0*[1-9]\\d*\\s+(?:[dD][aA][yY]|[hH][oO][uU][rR]|[mM][iI][nN][uU][tT][eE]|[sS][eE][cC][oO][nN][dD]|[wW][eE][eE][kK])(?:[sS])?\\s*)$",
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Timeout"
+        },
+        "env_passthrough": {
+          "items": {
+            "type": "string"
+          },
+          "title": "Env Passthrough",
+          "type": "array"
+        },
+        "batch": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiBatchConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
         }
       },
       "required": [
-        "model",
-        "prompt",
         "output_schema"
       ],
       "title": "AiConfig",
+      "type": "object"
+    },
+    "AiContextBlock": {
+      "additionalProperties": false,
+      "description": "One literal, repository-owned static context block.",
+      "oneOf": [
+        {
+          "not": {
+            "required": [
+              "file"
+            ]
+          },
+          "required": [
+            "text"
+          ]
+        },
+        {
+          "not": {
+            "required": [
+              "text"
+            ]
+          },
+          "required": [
+            "file"
+          ]
+        }
+      ],
+      "properties": {
+        "name": {
+          "maxLength": 256,
+          "minLength": 1,
+          "title": "Name",
+          "type": "string"
+        },
+        "text": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Text"
+        },
+        "file": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "File"
+        }
+      },
+      "required": [
+        "name"
+      ],
+      "title": "AiContextBlock",
       "type": "object"
     },
     "AirtableDestinationConfig": {
@@ -1446,7 +1753,7 @@
       "type": "object"
     },
     "DuckDBDestinationConfig": {
-      "description": "Local-file DuckDB destination configuration (ADR 0026, PRs 1-3).",
+      "description": "Local-file DuckDB destination configuration (ADR 0026).\n\n``sync.mode: mirror`` uses this destination's keyed merge path and requires\n``upsert_key``; replace and the other mirror strategies are rejected by the\nenclosing sync config.",
       "properties": {
         "type": {
           "const": "duckdb",
@@ -1484,6 +1791,21 @@
           ],
           "default": null,
           "title": "Upsert Key"
+        },
+        "manage_table": {
+          "default": false,
+          "title": "Manage Table",
+          "type": "boolean"
+        },
+        "on_schema_change": {
+          "default": "fail",
+          "enum": [
+            "fail",
+            "ignore",
+            "append_new_columns"
+          ],
+          "title": "On Schema Change",
+          "type": "string"
         }
       },
       "required": [
@@ -4813,7 +5135,7 @@
       "type": "object"
     },
     "SQLServerDestinationConfig": {
-      "description": "SQL Server destination using the repository's ``pymssql`` stack.",
+      "description": "SQL Server destination using the repository's ``pymssql`` stack.\n\n``sync.mode: mirror`` is supported by the destination implementation with\na staged destination diff; it requires ``upsert_key`` and uses the\ndestination strategy without scope.",
       "properties": {
         "type": {
           "const": "sqlserver",

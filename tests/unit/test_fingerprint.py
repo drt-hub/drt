@@ -89,6 +89,26 @@ def test_model_sql_change_changes_fingerprint(tmp_path: Path) -> None:
     assert sync_fingerprints(tmp_path)["users_to_api"] != before
 
 
+def test_prompt_file_content_change_changes_fingerprint(tmp_path: Path) -> None:
+    body = _SYNC_YAML.replace(
+        "  mode: full\n",
+        "  mode: full\n  ai:\n"
+        "    provider: anthropic\n"
+        "    model: claude-sonnet-test\n"
+        "    prompt_file: prompts/classify.md\n"
+        "    output_schema: {type: object}\n",
+    )
+    _project(tmp_path, {"a.yml": body}, {"users.sql": "SELECT 1"})
+    (tmp_path / "prompts").mkdir()
+    prompt = tmp_path / "prompts" / "classify.md"
+    prompt.write_text("Classify {{ row.name }}")
+
+    before = sync_fingerprints(tmp_path)["users_to_api"]
+    prompt.write_text("Reclassify {{ row.name }}")
+
+    assert sync_fingerprints(tmp_path)["users_to_api"] != before
+
+
 def test_sync_yaml_change_changes_fingerprint(tmp_path: Path) -> None:
     before = _one(tmp_path)
     changed = _SYNC_YAML.replace("mode: full", "mode: upsert\n  upsert_key: [id]")

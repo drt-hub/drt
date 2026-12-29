@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import os
 import re
+from collections.abc import Collection, Mapping
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -999,6 +1000,30 @@ def test_failing_dlq_does_not_advance_incremental_watermark(tmp_path: Path) -> N
             if self.fail:
                 raise OSError("DLQ unavailable")
             return self.append(sync_name, entries, max_records=max_records)
+
+        def replace(self, sync_name: str, entries: list[DeadLetter]) -> None:
+            raise NotImplementedError
+
+        def clear(self, sync_name: str) -> None:
+            raise NotImplementedError
+
+        def read(self, sync_name: str) -> list[DeadLetter]:
+            raise NotImplementedError
+
+        def depth(self, sync_name: str) -> int:
+            raise NotImplementedError
+
+        def all_depths(self) -> dict[str, int]:
+            raise NotImplementedError
+
+        def reconcile(
+            self,
+            sync_name: str,
+            *,
+            remove_ids: Collection[str] = (),
+            updates: Mapping[str, DeadLetter] | None = None,
+        ) -> list[DeadLetter]:
+            raise NotImplementedError
 
     sync = SyncConfig.model_validate(
         {

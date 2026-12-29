@@ -6,7 +6,7 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, cast
+from typing import TYPE_CHECKING, Any, cast
 
 from drt import __version__
 from drt._redaction import redact_error_text as _redact_error_text
@@ -38,6 +38,9 @@ from drt.engine.resolver import parse_ref
 from drt.state.factory import build_state_bundle
 from drt.state.history import HistoryEntry, HistoryStore
 from drt.state.manager import SyncState
+
+if TYPE_CHECKING:
+    from drt.mcp._context import DescriptorSafeManifestPath
 
 _SLUG_RE = re.compile(r"[^A-Za-z0-9_]+")
 _UNRENDERED_VAR_RE = re.compile(r"\bvar\s*\(", re.IGNORECASE)
@@ -402,7 +405,8 @@ def _managed_table_declaration(
 
 
 def collect_dbt_exposure_inputs(
-    project_dir: Path = Path("."), manifest_path: Path | None = None
+    project_dir: Path = Path("."),
+    manifest_path: Path | DescriptorSafeManifestPath | None = None,
 ) -> DbtExposureInputs:
     """Collect deterministic, ref-only inputs for dbt exposure generation.
 
@@ -441,7 +445,7 @@ def build_manifest(
     include_state: bool = False,
     full_labels: bool = False,
     history_depth: int = 10,
-    manifest_path: Path | None = None,
+    manifest_path: Path | DescriptorSafeManifestPath | None = None,
 ) -> Manifest:
     """Build a `Manifest` from sync YAMLs + project config under *project_dir*.
 

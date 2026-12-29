@@ -64,15 +64,25 @@ from drt.mcp.tools.test_profile import test_profile as _test_profile
 from drt.mcp.tools.validate import validate as _validate
 
 
-def create_server(project_dir: Path | None = None) -> Any:
-    """Create and return a configured FastMCP server instance."""
+def create_server(
+    project_dir: Path | None = None,
+    *,
+    allow_hooks: bool = False,
+    allow_ai_execution: bool = False,
+) -> Any:
+    """Create a configured MCP server.
+
+    ``allow_hooks`` and ``allow_ai_execution`` are server-owner settings, not
+    MCP tool arguments.  Both default to false so connecting a client cannot
+    enable SQL hooks or paid provider calls by itself.
+    """
     try:
         from fastmcp import FastMCP
     except ImportError as e:
         raise ImportError("MCP server requires: pip install drt-core[mcp]") from e
 
-    _project_dir = (project_dir or Path(".")).resolve()
-    ctx = _load_ctx(_project_dir)
+    ctx = _load_ctx(project_dir or Path("."))
+    _project_dir = ctx.project_dir
 
     mcp: Any = FastMCP(
         "drt",
@@ -146,6 +156,7 @@ def create_server(project_dir: Path | None = None) -> Any:
         dry_run: bool = False,
         compute_diff: bool = False,
         diff_limit: int = 20,
+        diff_fields: str | None = None,
         cursor_value: str | None = None,
         profile_name: str | None = None,
         manifest_path: str | None = None,
@@ -176,6 +187,9 @@ def create_server(project_dir: Path | None = None) -> Any:
                 removed-key set without a destination delete scan.
                 Mirrors ``drt run --dry-run --diff`` (v0.7.1+).
             diff_limit: Cap on records per diff category (default 20).
+            diff_fields: Optional comma-separated positive list of fields to
+                display in the diff. Upsert key columns are always included;
+                comparison still uses every column.
             cursor_value: Override the legacy incremental watermark for
                 one-bound recovery (mirrors ``drt run --cursor-value``,
                 v0.6.2). Refused when ``sync.backfill`` is configured and
@@ -183,7 +197,8 @@ def create_server(project_dir: Path | None = None) -> Any:
             profile_name: Override the profile resolved from drt_project.yml /
                 ``DRT_PROFILE`` (mirrors ``drt run --profile``).
             manifest_path: dbt manifest used by ``contract.source: dbt``;
-                defaults to ``target/manifest.json`` in the project.
+                defaults to ``target/manifest.json`` in the project. MCP paths
+                must be relative and resolve inside the project directory.
             full_refresh: Clear the stored watermark first, so this run
                 re-reads everything and then persists a fresh watermark
                 (mirrors ``drt run --full-refresh``, #776). Mutually exclusive
@@ -227,6 +242,7 @@ def create_server(project_dir: Path | None = None) -> Any:
             dry_run=dry_run,
             compute_diff=compute_diff,
             diff_limit=diff_limit,
+            diff_fields=diff_fields,
             cursor_value=cursor_value,
             profile_name=profile_name,
             manifest_path=manifest_path,
@@ -237,6 +253,8 @@ def create_server(project_dir: Path | None = None) -> Any:
             approved_by=approved_by,
             backfill_start=backfill_start,
             backfill_end=backfill_end,
+            allow_hooks=allow_hooks,
+            allow_ai_execution=allow_ai_execution,
         )
 
     @scoped_tool(annotations={"readOnlyHint": False, "destructiveHint": False})
@@ -269,7 +287,8 @@ def create_server(project_dir: Path | None = None) -> Any:
                 ``drt_run_sync``; pass the same value to ``drt_apply``.
             profile_name: Override the profile (mirrors ``drt plan --profile``).
             manifest_path: dbt manifest used by ``contract.source: dbt``;
-                defaults to ``target/manifest.json`` in the project.
+                defaults to ``target/manifest.json`` in the project. MCP paths
+                must be relative and resolve inside the project directory.
             vars: Override project vars, already parsed (mirrors ``--vars``).
             max_entries: How many changed keys to return (0-1000, default 100);
                 ``entries_total`` and ``entries_truncated`` say what was cut.
@@ -327,7 +346,8 @@ def create_server(project_dir: Path | None = None) -> Any:
             cursor_value: The cursor override the plan was made with, if any.
             profile_name: Override the profile (mirrors ``drt apply --profile``).
             manifest_path: dbt manifest used by ``contract.source: dbt``;
-                must match the path used to create the plan.
+                must match the path used to create the plan and resolve inside
+                the project directory.
             vars: Override project vars, already parsed (mirrors ``--vars``).
 
         Returns:
@@ -555,7 +575,8 @@ def create_server(project_dir: Path | None = None) -> Any:
                 a sync with a warning moves from 'valid' into 'errors' and
                 its messages appear there instead of in 'warnings'.
             manifest_path: dbt manifest used by ``contract.source: dbt``;
-                defaults to ``target/manifest.json`` in the project.
+                defaults to ``target/manifest.json`` in the project. MCP paths
+                must be relative and resolve inside the project directory.
             select: Optional sync selectors (name/glob, tag, or destination),
                 unioned with the same grammar as the CLI.
             exclude: Optional sync selectors to subtract after selection.
@@ -660,6 +681,7 @@ def create_server(project_dir: Path | None = None) -> Any:
         Re-sends queued records (stored post-mapping, so they replay verbatim),
         drops the ones that now succeed, and writes the rest back with a bumped
         attempt count.
+        Refuses ``sync.mode: replace``: rerun the sync instead.
 
         Args:
             sync_name: Sync whose DLQ to replay.
@@ -706,7 +728,8 @@ def create_server(project_dir: Path | None = None) -> Any:
             history_depth: Recent runs per sync to embed when *include_state*
                 (newest first; 0 disables). Mirrors ``--history-depth``.
             manifest_path: dbt manifest used by ``contract.source: dbt``;
-                defaults to ``target/manifest.json`` in the project.
+                defaults to ``target/manifest.json`` in the project. MCP paths
+                must be relative and resolve inside the project directory.
 
         Returns:
             The manifest as a JSON-serializable dict (schema-versioned).
@@ -778,7 +801,7 @@ def create_server(project_dir: Path | None = None) -> Any:
     return mcp
 
 
-def run() -> None:
-    """Entry point for `drt mcp run`."""
-    server = create_server()
+def run(*, allow_hooks: bool = False, allow_ai_execution: bool = False) -> None:
+    """Entry point for `drt mcp run` with server-owner execution settings."""
+    server = create_server(allow_hooks=allow_hooks, allow_ai_execution=allow_ai_execution)
     server.run()

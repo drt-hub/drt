@@ -189,7 +189,7 @@ def test_databricks_replace_swap_roundtrip(tmp_path: Path) -> None:
                 cur.execute(f"SELECT name FROM {fqn}")
                 names = {row[0] for row in cur.fetchall()}
                 # Shadow must be gone — finalize_sync drops it after the overwrite.
-                cur.execute(f"SHOW TABLES IN `{catalog}`.`{schema}` LIKE '{table}__drt_swap'")
+                cur.execute(f"SHOW TABLES IN `{catalog}`.`{schema}` LIKE '{table}__drt_swap*'")
                 shadow_rows = cur.fetchall()
         finally:
             conn.close()
