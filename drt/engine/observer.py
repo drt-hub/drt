@@ -644,10 +644,12 @@ class CompositeObserver:
     ) -> None:
         # A buffered DLQ entry must be durable before the state observer is
         # allowed to persist completion and advance an incremental watermark.
-        # Backfill already performs this acknowledged flush immediately
-        # before each window checkpoint; its cleanup semantics intentionally
-        # remain separate. The frozen SyncObserver Protocol remains unchanged.
-        if result.backfill is None:
+        # Full/replace runs have no incremental watermark at risk and retain
+        # best-effort cleanup. Backfill already performs this acknowledged
+        # flush immediately before each window checkpoint; its cleanup
+        # semantics intentionally remain separate. The frozen SyncObserver
+        # Protocol remains unchanged.
+        if result.backfill is None and cursor_field is not None:
             self.flush_window(sync_name)
         self._broadcast(
             "on_sync_completed",
@@ -801,9 +803,10 @@ class DlqObserver:
     Wired into the run path only for syncs that set ``sync.dlq.enabled``.
     Failed batches are buffered until completion (or an ADR 0021 window
     checkpoint), avoiding a remote read-modify-write for every failed batch
-    while preserving record order and identical local JSONL content. The
-    completion flush is acknowledged so a failure prevents state/watermark
-    persistence; the outer cleanup flush remains fire-and-forget.
+    while preserving record order and identical local JSONL content. For an
+    ordinary incremental completion, the flush is acknowledged so a failure
+    prevents state/watermark persistence; full/replace cleanup remains
+    fire-and-forget.
     """
 
     def __init__(self, store: DlqBackend, *, max_records: int = 10_000) -> None:
@@ -872,8 +875,14 @@ class DlqObserver:
         dead_letters = self._buffer.get(sync_name, [])
         if not dead_letters:
             return
+        # A third-party backend may offer only the frozen public append(). An
+        # ordinary completion accepts that (errors still raise); a backfill
+        # window keeps requiring the non-evicting capability.
+        append_only = sync_name not in self._backfill_syncs and not callable(
+            getattr(self._store, "_append_strict", None)
+        )
         try:
-            if strict:
+            if strict and not append_only:
                 append_strict_non_evicting(
                     self._store,
                     sync_name,

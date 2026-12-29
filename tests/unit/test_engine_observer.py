@@ -13,6 +13,7 @@ import os
 import re
 from collections.abc import Collection, Mapping
 from pathlib import Path
+from typing import cast
 from unittest.mock import MagicMock
 
 import pytest
@@ -31,7 +32,7 @@ from drt.engine.observer import (
     register_extra_observer,
     registered_extra_observers,
 )
-from drt.state.dlq import DeadLetter, DlqStore
+from drt.state.dlq import DeadLetter, DlqBackend, DlqStore
 from drt.state.manager import StateManager
 
 # ---------------------------------------------------------------------------
@@ -872,6 +873,82 @@ def test_dlq_observer_strict_local_append_tolerates_directory_fsync_failure(
     assert "s" not in observer._buffer
 
 
+def test_dlq_observer_strict_flush_falls_back_to_public_append() -> None:
+    """A pre-capability third-party backend remains usable for incremental runs."""
+
+    class PublicAppendOnlyBackend:
+        def __init__(self, *, fail: bool = False) -> None:
+            self.entries: list[DeadLetter] = []
+            self.fail = fail
+
+        def append(
+            self, sync_name: str, entries: list[DeadLetter], *, max_records: int = 10_000
+        ) -> int:
+            del sync_name, max_records
+            if self.fail:
+                raise OSError("legacy DLQ unavailable")
+            self.entries.extend(entries)
+            return len(self.entries)
+
+    backend = PublicAppendOnlyBackend()
+    observer = DlqObserver(cast(DlqBackend, backend))
+    composite = CompositeObserver([observer])
+    observer.on_records_failed("s", [_dead(1)])
+
+    composite.on_sync_completed("s", SyncResult(), "ts", None, "updated_at")
+
+    assert [entry.record["id"] for entry in backend.entries] == [1]
+    assert "s" not in observer._buffer
+
+    failing_backend = PublicAppendOnlyBackend(fail=True)
+    failing_observer = DlqObserver(cast(DlqBackend, failing_backend))
+    failing_composite = CompositeObserver([failing_observer])
+    failing_observer.on_records_failed("s", [_dead(2)])
+
+    with pytest.raises(RuntimeError, match="legacy DLQ unavailable"):
+        failing_composite.on_sync_completed("s", SyncResult(), "ts", None, "updated_at")
+
+
+def test_composite_observer_keeps_full_and_replace_dlq_flush_best_effort() -> None:
+    """Only runs with a cursor field use the acknowledged completion flush."""
+
+    class Backend:
+        def __init__(self) -> None:
+            self.append_calls = 0
+            self.strict_calls = 0
+
+        def append(
+            self, sync_name: str, entries: list[DeadLetter], *, max_records: int = 10_000
+        ) -> int:
+            del sync_name, entries, max_records
+            self.append_calls += 1
+            return 1
+
+        def _append_strict(
+            self,
+            sync_name: str,
+            entries: list[DeadLetter],
+            *,
+            max_records: int = 10_000,
+            incoming_ids: Collection[str] | None = None,
+        ) -> int:
+            del sync_name, entries, max_records, incoming_ids
+            self.strict_calls += 1
+            raise AssertionError("full/replace completion must not use strict flush")
+
+    for mode in ("full", "replace"):
+        backend = Backend()
+        dlq = DlqObserver(cast(DlqBackend, backend))
+        observer = CompositeObserver([dlq])
+        dlq.on_records_failed(mode, [_dead(1)])
+
+        observer.on_sync_completed(mode, SyncResult(), "ts", None, None)
+        observer.on_sync_ended(mode)
+
+        assert backend.strict_calls == 0
+        assert backend.append_calls == 1
+
+
 def test_dlq_observer_flushes_only_buffered_failures_on_completion(tmp_path: Path) -> None:
     store = DlqStore(tmp_path)
     obs = DlqObserver(store)
@@ -1173,3 +1250,21 @@ def test_registered_extra_observer_receives_sync_events_via_composite() -> None:
 
     assert calls == [("started", "my_sync")]
     _reset_extra_observers()
+
+
+def test_backfill_window_still_requires_the_non_evicting_dlq_capability() -> None:
+    """The append() fallback is for ordinary completion only, never a checkpoint."""
+    appended: list[str] = []
+
+    class AppendOnly:
+        def append(self, sync_name: str, entries: list[DeadLetter], *, max_records: int) -> int:
+            appended.append(sync_name)
+            return len(entries)
+
+    observer = DlqObserver(cast(DlqBackend, AppendOnly()))
+    observer.begin_backfill("s")
+    observer.on_records_failed("s", [DeadLetter(record={"id": 1}, error_message="boom")])
+
+    with pytest.raises(RuntimeError, match="does not support durable DLQ append"):
+        observer.flush_window("s")
+    assert appended == []

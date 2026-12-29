@@ -32,13 +32,26 @@ old watermark remains in place. The source rows are fetched again on a later
 run, so they can be delivered again or recorded in the DLQ after the outage is
 fixed.
 
-This is the behavior implemented by #1452. The completion flush is acknowledged
-by the composite observer, so the state observer does not run after a failed
-flush. The entries remain buffered for another attempt in the same process; if
-the process itself dies, the unchanged watermark still makes the source window
+This is the behavior implemented by #1452 for ordinary incremental runs whose
+configuration sets `cursor_field`. The completion flush is acknowledged by the
+composite observer, so the state observer does not run after a failed flush.
+The entries remain buffered for another attempt in the same process; if the
+process itself dies, the unchanged watermark still makes the source window
 eligible for re-extraction. Successful rows in that window may also be sent
 again, so destinations should use their normal idempotency or deduplication
 protections.
+
+Full and replace runs do not persist an incremental watermark, so they retain
+the previous best-effort DLQ cleanup behavior. Their buffered entries are
+flushed after completion, and a DLQ write failure is warned about rather than
+turning the run into a completion failure.
+
+The public `DlqBackend.append()` method remains the compatibility boundary.
+Backends that implement the optional private `_append_strict()` capability get
+the non-evicting, ID-aware merge used by incremental completion. A third-party
+backend that only implements `append()` is still accepted: a successful
+`append()` is treated as the acknowledgement, while an exception it raises is
+propagated through the incremental completion boundary.
 
 ### 3. Add a durable spool or make both writes transactional
 
