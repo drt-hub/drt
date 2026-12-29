@@ -848,3 +848,32 @@ def test_batch_lifecycle_over_real_http_with_gzip(monkeypatch: pytest.MonkeyPatc
     assert method == "POST"
     assert length is not None and int(length) > 0
     assert transfer_encoding is None
+
+
+def test_batch_submit_rejects_mixed_output_schemas_before_transport() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        pytest.fail("a mixed-schema batch must not reach the provider")
+
+    other = AiRequest("claude-test", "prompt", {"type": "object"}, api_key_env=_KEY_ENV)
+    adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
+
+    with pytest.raises(ValueError, match="one output schema"):
+        adapter.submit_batch([("row_a", _request()), ("row_b", other)])
+
+
+def test_batch_factory_binds_a_configured_api_key_env_for_resume() -> None:
+    config = AiConfig.model_validate(
+        {
+            "provider": "anthropic",
+            "mode": "batch",
+            "model": "claude-test",
+            "prompt": "classify {{ row.id }}",
+            "output_schema": _SCHEMA,
+            "auth": {"api_key_env": _KEY_ENV},
+            "batch": {"max_requests": 7},
+        }
+    )
+    adapter = get_ai_client(config)
+
+    assert isinstance(adapter, AnthropicAdapter)
+    assert adapter.api_key_env == _KEY_ENV

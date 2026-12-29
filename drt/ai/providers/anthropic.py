@@ -713,6 +713,9 @@ class AnthropicAdapter(AiClient):
                 raise ValueError(
                     "Anthropic batch requests must use the adapter's API-key environment."
                 )
+            # Results are validated against one schema, so a batch may not mix them.
+            if request.output_schema != requests[0][1].output_schema:
+                raise ValueError("Anthropic batch requests must share one output schema.")
             custom_ids.add(custom_id)
             if len(custom_ids) > 1:
                 body.extend(b",")
