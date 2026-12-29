@@ -1,5 +1,39 @@
 # ADR 0022 — Pre/post-sync hooks and run-level hooks
 
+## Proposed status amendment — 2026-12-30 (Databricks destination hooks deferred)
+
+Do not add Databricks `post_load` hooks in v1.5.5 yet. The Databricks SQL
+Connector can open a fresh session, and Databricks SQL supports a session-level
+`STATEMENT_TIMEOUT` ([official parameter reference](https://docs.databricks.com/aws/en/sql/language-manual/parameters/statement_timeout)).
+Those facts are not sufficient for ADR 0022's safety contract:
+
+- The connector documents `cursor.cancel()` as having no return value and
+  requires the cursor to be closed afterward ([Python connector reference](https://docs.databricks.com/aws/en/dev-tools/python-sql-connector)).
+  Its implementation issues the backend cancellation request but does not
+  expose a terminal-state confirmation ([connector source](https://github.com/databricks/databricks-sql-python/blob/main/src/databricks/sql/client.py)).
+  A timeout therefore cannot distinguish confirmed cancellation from a request
+  racing with a committed statement or a lost response.
+- The connector defaults to transaction operations being ignored, while
+  explicit multi-statement transactions require `ignore_transactions=False`
+  ([connector transaction contract](https://github.com/databricks/databricks-sql-python/blob/main/TRANSACTIONS.md)).
+  Databricks only guarantees those transactions for Unity Catalog managed
+  Delta/Iceberg tables with catalog commits and supported compute
+  ([Databricks transaction requirements](https://docs.databricks.com/aws/en/transactions/)).
+  The existing destination accepts broader Delta configurations, so drt cannot
+  promise PostgreSQL/MySQL-style phase rollback for arbitrary configured
+  destinations.
+
+This leaves the required bounded cancellation and rollback/replay semantics
+unproven without narrowing the supported Databricks contract. A future
+amendment may choose one of these options: (1) pin a connector/backend with an
+async submit, cancel, and terminal-state API and use it for hooks; (2) require
+and validate a Databricks transaction-capable table/warehouse policy, with a
+single-statement or transactional hook shape; or (3) expose hooks as explicitly
+at-least-once, auto-commit operations with an always-unknown timeout outcome.
+Until one option is designed and tested, Databricks remains excluded from
+`DESTINATION_HOOK_TYPES`; no implementation or capability-matrix entry should
+be added.
+
 ## Status amendment — 2026-12-26 (BigQuery source hooks)
 
 BigQuery now implements the `SqlHookSource` capability for `pre_extract`.
