@@ -4821,6 +4821,7 @@
           "title": "Workgroup Name"
         },
         "ssl": {
+          "const": true,
           "default": true,
           "title": "Ssl",
           "type": "boolean"
