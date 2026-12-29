@@ -1,5 +1,134 @@
 # ADR 0022 — Pre/post-sync hooks and run-level hooks
 
+## Proposed amendment — 2026-12-30 (v1.5.5 ClickHouse `post_load` replay contract)
+
+**Status: Proposed design only; not accepted and does not authorize code changes.**
+
+The ClickHouse `post_load` slice needs an explicit replay contract before it is
+treated as a v1.5.5 capability. This amendment narrows the claim made by the
+implementation slice below: ClickHouse can bound some query execution and can
+request cancellation, but drt cannot turn either event into proof that the hook
+had no durable effect. The contract must therefore distinguish query termination
+from delivery certainty.
+
+### What ClickHouse can and cannot guarantee
+
+The following points are based on ClickHouse's official documentation:
+
+1. `max_execution_time` is a server-side execution limit, but it is not a hard
+   wall-clock deadline for every statement. ClickHouse generally checks query
+   restrictions after data parts have been processed, applies distributed
+   restrictions per server, and documents operations that may continue waiting
+   or report an unknown insert status. A timeout can surface as
+   `TIMEOUT_EXCEEDED` or `QUERY_WAS_CANCELLED` depending on where execution was
+   interrupted; it does not promise rollback or “no rows written”. See
+   [query-complexity restrictions](https://clickhouse.com/docs/concepts/features/configuration/settings/query-complexity).
+2. Closing or timing out the HTTP client connection is not cancellation.
+   ClickHouse explicitly documents that a running HTTP request can continue
+   after the connection is lost. A client-side socket timeout therefore creates
+   an ambiguous outcome, not a failed-before-send outcome. See the
+   [HTTP interface](https://clickhouse.com/docs/concepts/features/connect-to-clickhouse/protocols/http).
+3. `KILL QUERY` can target a running query by `query_id`. The default `ASYNC`
+   form does not wait for termination; `SYNC` waits and returns kill statuses,
+   but a `finished` status means that the query was terminated, not that all
+   effects before termination were undone. `ON CLUSTER` is required when the
+   operation must reach all replicas, and permissions/topology can prevent
+   drt from making that claim. See [KILL QUERY](https://clickhouse.com/docs/reference/statements/kill).
+4. ClickHouse does not provide full-fledged transactions as a general
+   guarantee. A `post_load` phase's independently submitted statements are not
+   an atomic unit, and a cancellation can arrive after a statement has already
+   created a durable part or submitted background work. See
+   [ClickHouse's feature overview](https://clickhouse.com/docs/get-started/about/distinctive-features).
+5. Insert deduplication can make a retry safe only under conditions the drt
+   configuration does not currently prove: the target must support and retain a
+   deduplication log, the retry must use the same token/data, and the retry must
+   occur within the finite deduplication window. `ReplacingMergeTree` removes
+   duplicate keys during later merges; it is not an immediate uniqueness or
+   exactly-once guarantee. See [deduplicating inserts on retries](https://clickhouse.com/docs/concepts/features/operations/insert/deduplicating-inserts-on-retries)
+   and [deduplication strategies](https://clickhouse.com/docs/concepts/features/operations/insert/deduplication).
+
+The resulting invariant is deliberately weaker than “the hook timed out”:
+
+| Event | drt may claim | drt must not claim |
+|---|---|---|
+| Server reports a `max_execution_time` timeout | ClickHouse reported that execution was interrupted by its timeout mechanism | that the statement had no durable effect, that all replicas stopped, or that a later replay is duplicate-free |
+| Client deadline fires and `KILL QUERY` is sent | A cancellation was requested for the recorded query id | that the request was reached, that termination was confirmed, or that prior effects were rolled back |
+| `KILL QUERY ... SYNC` reports successful termination | The targeted server-side query process terminated | that the statement was delivery-free; effects before termination may remain |
+| HTTP/socket/driver failure, failed kill, or unconfirmed cluster cancellation | The statement outcome is unknown | success, safe automatic retry, or absence of server-side work |
+| Hook returns success | ClickHouse acknowledged the statement request | exactly-once execution of the hook across a later drt retry |
+
+### Replay contract
+
+`post_load` remains after destination finalization and before diff/state or
+watermark promotion. If it does not return a fully successful phase, drt does
+not promote state. The destination load may already be committed, so the next
+attempt is a replay of destination rows as well as a possible replay of hook
+side effects. This is an at-least-once contract:
+
+- drt performs no automatic retry of a ClickHouse hook, including after a
+  confirmed cancellation;
+- a known pre-send validation failure may be reported as failed, but any
+  post-load failure still leaves the sync partial and state-unadvanced;
+- a timeout, cancel, transport failure, or failed termination confirmation is
+  delivery-ambiguous and must carry a replay warning;
+- every earlier statement in a multi-statement phase may have committed before
+  a later statement fails; the phase is ordered, not transactional;
+- a manually retried sync may execute the hook again, including after
+  `KILL QUERY ... SYNC` reported termination; hook authors must make side
+  effects idempotent or guard them with a durable `run_id`/`sync_run_id` ledger;
+- an exact replay has the same destination-side rule: it may run `post_load`,
+  but it does not acquire an exactly-once exemption for ClickHouse.
+
+`sync.mode: replace` makes the destination-row replay more tractable because a
+retry rebuilds the target rather than appending another copy of the delivered
+rows. It does not make the hook itself idempotent. Append, upsert and mirror
+paths must remain rejected for ClickHouse `post_load` until their row-replay
+semantics have a separate design; eventual `ReplacingMergeTree` cleanup is not
+enough to approve them.
+
+### Options considered
+
+| Option | Benefit | Unresolved risk / cost |
+|---|---|---|
+| Keep server-side `max_execution_time` only | Small implementation and a meaningful backend timeout | A blocked client can outlive the configured timeout; disconnects leave work running; no cancellation confirmation |
+| Add a query-id watchdog and `KILL QUERY ... SYNC` | Bounds drt's local wait and gives an explicit termination result; can use `ON CLUSTER` where topology is configured | Termination is not rollback, `SYNC` can still report non-finished statuses, and cluster-wide cancellation needs grants and topology knowledge |
+| Require idempotent hooks or a durable ledger keyed by run identity | Makes manual replay operationally safe without pretending ClickHouse supplies exactly-once | Cannot be enforced for arbitrary SQL; the ledger and side effect are not one atomic transaction |
+| Defer ClickHouse `post_load` until a stronger contract exists | Avoids exposing an ambiguous feature | Gives up the v1.5.5 capability and still would not make arbitrary SQL exactly-once without restricting its shape |
+
+### Recommendation for v1.5.5
+
+Adopt the second and third options, while retaining the fourth option as the
+fallback if the required cancellation path cannot be implemented and tested.
+Specifically, the proposed v1.5.5 contract is:
+
+1. Keep ClickHouse `post_load` limited to `sync.mode: replace` and one
+   semicolon-free statement at a time. This limits destination-row duplication
+   on replay but does not promise hook-side-effect deduplication.
+2. Give every hook statement a unique `query_id`, apply server-side
+   `max_execution_time`, and run a deadline watchdog on a separate control
+   connection. The watchdog issues `KILL QUERY ... SYNC`; `ON CLUSTER` is used
+   only when the configured ClickHouse topology and grants justify that scope.
+   The control connection and kill confirmation are themselves bounded.
+3. Treat a server timeout as `timeout` with delivery unknown; a transport error,
+   failed/unconfirmed kill, or incomplete cluster cancellation as `unknown`.
+   Only an acknowledged command response is `success`, and even success is
+   still at-least-once if a later lifecycle step fails.
+4. Never convert cancellation or timeout into an automatic retry. Preserve the
+   existing partial-result/state-unadvanced behavior and make the replay warning
+   explicit for every outcome that may have reached ClickHouse.
+5. Document idempotent stored procedures or a durable ledger keyed by
+   `run_id`, `sync_run_id`, hook phase and statement index as the supported way
+   to make a hook safe to replay. Do not claim that `insert_deduplication_token`
+   or `ReplacingMergeTree` supplies this guarantee for arbitrary hook SQL.
+
+Acceptance for a future implementation PR should include local tests for
+server timeout, client deadline, `KILL QUERY` success/failure/non-finished
+statuses, lost control-connection responses, and a first-statement timeout that
+may have committed. A ClickHouse smoke test should also cover the configured
+replica scope. Until those cases are covered, ClickHouse `post_load` should
+remain rejected rather than silently inheriting PostgreSQL's transactional
+replay contract.
+
 ## Status amendment — 2026-12-26 (BigQuery source hooks)
 
 BigQuery now implements the `SqlHookSource` capability for `pre_extract`.
