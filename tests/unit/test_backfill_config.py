@@ -54,6 +54,7 @@ SYNC_CONFIG_FIELDS = (
     "meta",
     "columns",
     "contract",
+    "plan",
 )
 
 
