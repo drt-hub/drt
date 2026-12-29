@@ -35,7 +35,6 @@ import signal
 import sys
 import threading
 import time
-from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
 from pathlib import Path
@@ -46,15 +45,8 @@ import typer
 from drt import __version__
 
 if TYPE_CHECKING:
-    from drt.config.base import QueryTaggingConfig
     from drt.config.models import SyncConfig
     from drt.config.profiles import ProfileConfigLike
-    from drt.destinations.base import Destination  # noqa: F401 — _RunContext field
-    from drt.sources.base import Source
-    from drt.state.audit_trail import ComplianceAuditTrail
-    from drt.state.dlq import DlqBackend
-    from drt.state.history import HistoryStore
-    from drt.state.idempotency import IdempotencyLedger
     from drt.state.manager import StateStore
 
 
@@ -78,12 +70,14 @@ from drt.cli._selection import (
 )
 from drt.cli.output import (
     console,
+    print_backfill_window_preview,
     print_dry_run_summary,
     print_error,
     print_row_errors,
     print_sync_result,
     print_sync_start,
 )
+from drt.engine.invocation import SyncInvocationContext, build_observer, run_sync_once
 
 
 class LogFormat(str, Enum):
@@ -105,68 +99,20 @@ from drt.cli._logging import _configure_json_logging  # noqa: E402
 # ---------------------------------------------------------------------------
 
 
-@dataclass
-class _RunContext:
-    """Shared context for executing a single sync within ``run()``."""
+def _force_exit(signum: int) -> None:
+    """Hard-exit after the shutdown grace period, leaving no paid AI call behind."""
+    # Only loaded when a sync uses that provider; never import it from here.
+    claude_code = sys.modules.get("drt.ai.providers.claude_code")
+    try:
+        if claude_code is not None:
+            claude_code.kill_running_children()
+    finally:
+        os._exit(_exit_code_for_signal(signum))
 
-    source: Source
-    state_mgr: StateStore
-    history_mgr: HistoryStore | None
-    dlq_store: DlqBackend
-    history_retention_days: int
-    json_mode: bool
-    dry_run: bool
-    verbose: bool
-    quiet: bool
-    log_json: bool
-    cursor_value: str | None
-    # Cooperative shutdown flag — set by SIGTERM/SIGINT handler in run().
-    # Each engine call checks this between batches and exits gracefully.
-    stop_event: threading.Event | None = None
-    # Diff preview (#413) — when both dry_run and compute_diff are True,
-    # the engine populates result.diff for the renderer to display.
-    compute_diff: bool = False
-    diff_limit: int = 20
-    # Sampling (#774) — cap extraction at N rows per sync; watermarks frozen.
-    extract_limit: int | None = None
-    # Project vars (#783) — resolved `vars:` + DRT_VAR_* + --vars, for var()
-    # in model SQL. The YAML side is applied at load_syncs time.
-    vars: dict[str, Any] | None = None
-    # Query tagging (#768) — drt_project.yml's query_tagging: block, passed
-    # straight through to run_sync().
-    query_tagging: QueryTaggingConfig | None = None
-    # Invocation-level correlation id (#762) — one per `drt run` process,
-    # generated once by run() and threaded through every sync it executes.
-    # Always a real value in production; the "" default only exists because
-    # a dataclass field can't be required once a preceding field (above) has
-    # a default — every real construction site sets it explicitly.
-    # See drt._identifiers.
-    run_id: str = ""
-    # Warehouse-backed idempotency ledger (#1099) — None unless
-    # state.backend: warehouse and state.idempotency: true.
-    idempotency_ledger: IdempotencyLedger | None = None
-    # Compliance audit trail (#1100) — None unless state.backend: warehouse
-    # and state.audit_trail.enabled: true; fields/retain_days come straight
-    # from state.audit_trail, project-wide (not per-sync like the ledger).
-    audit_trail: ComplianceAuditTrail | None = None
-    audit_fields: list[str] | None = None
-    audit_retain_days: int = 30
-    # Explicit operator override for run-time delete guards (#1218).
-    force_guards: bool = False
-    # ``drt apply`` narrows that override to the reviewed plan. Ordinary
-    # ``drt run`` leaves these unset and keeps force-all run-time semantics.
-    reviewed_forced_guards: set[str] | None = None
-    reviewed_guard_deletes: int | None = None
-    reviewed_guard_baseline: int | None = None
-    # Plan/apply lineage (#1222): set only by ``drt apply``, recorded on the
-    # history entry. Ordinary ``drt run`` leaves both unset.
-    plan_id: str | None = None
-    approved_by: str | None = None
-    # Exact replay (#1221): omit from ordinary apply/run artifacts and history.
-    exact: bool | None = None
-    # Where the project lives. ``drt run`` is always invoked from it; the MCP
-    # server may not be, so ``drt apply`` passes it explicitly.
-    project_dir: Path = Path(".")
+
+# Backwards-compatible CLI name.  The actual context is shared with MCP and
+# serve so the preparation and safety flags cannot drift between entry points.
+_RunContext = SyncInvocationContext
 
 
 def _build_observer(sync: SyncConfig, ctx: _RunContext, wm_storage: Any) -> Any:
@@ -180,26 +126,7 @@ def _build_observer(sync: SyncConfig, ctx: _RunContext, wm_storage: Any) -> Any:
     runs, since nothing is actually sent, and exact replay, since persisting
     a failed row would write the decrypted payload back to durable storage.
     """
-    from drt.engine.observer import (
-        CompositeObserver,
-        DlqObserver,
-        LoggingObserver,
-        StatePersistingObserver,
-        registered_extra_observers,
-    )
-
-    observers: list[Any] = [
-        LoggingObserver(),
-        StatePersistingObserver(ctx.state_mgr, wm_storage),
-    ]
-    if not ctx.dry_run and not ctx.exact and sync.sync.dlq is not None and sync.sync.dlq.enabled:
-        observers.append(DlqObserver(ctx.dlq_store, max_records=sync.sync.dlq.max_records))
-    # Enterprise extension point (#299, ADR 0008) — an audit-log observer
-    # registered via drt.engine.observer.register_extra_observer sees
-    # every sync_started/sync_completed this run fires, same as the
-    # built-in observers above. Empty by default (no OSS behavior change).
-    observers.extend(registered_extra_observers())
-    return CompositeObserver(observers)
+    return build_observer(sync, ctx, wm_storage)
 
 
 def _run_one(
@@ -209,8 +136,6 @@ def _run_one(
 ) -> tuple[str, dict[str, object], bool]:
     """Execute a single sync and return (name, result_dict, had_error)."""
     from drt import telemetry
-    from drt.engine.sync import run_sync
-    from drt.security import PermissionAction, get_permission_checker
 
     t0 = time.monotonic()
     started_at = datetime.now(timezone.utc).isoformat()  # for #784 degraded-alert context
@@ -220,66 +145,41 @@ def _run_one(
     return_value: tuple[str, dict[str, object], bool]
     try:
         try:
-            # Enterprise extension point (#298, ADR 0008) — no-op under the OSS
-            # default (AllowAllPermissionChecker); raises PermissionDeniedError if
-            # an Enterprise checker is registered and denies this sync.
-            get_permission_checker().check(PermissionAction.RUN, sync.name)
+            prepared_destination: list[Any] = []
 
-            # Setup (destination/watermark-storage/observer construction) is
-            # inside this try too (#778 review) -- previously a failure here
-            # (e.g. a destination's __init__ validating a config value)
-            # propagated out of _run_one entirely uncaught, skipping this
-            # sync's entry rather than recording it as a structured failure.
-            # None of these three are referenced below by the failure branch,
-            # only by the success path, so widening the try changes nothing
-            # about what a run_sync() failure itself reports.
-            dest = get_destination(sync)
-            wm_storage = get_watermark_storage(sync, ctx.project_dir)
-            observer = _build_observer(sync, ctx, wm_storage)
+            def destination_factory(selected_sync: SyncConfig) -> Any:
+                destination = get_destination(selected_sync)
+                prepared_destination.append(destination)
+                return destination
+
             if not ctx.json_mode and not ctx.dry_run and not ctx.quiet:
                 print_sync_start(sync.name, ctx.dry_run)
             if ctx.log_json:
                 logging.info("sync_started", extra={"sync": sync.name})
 
-            result = run_sync(
+            result = run_sync_once(
                 sync,
-                ctx.source,
-                dest,
+                ctx,
                 profile,
-                ctx.project_dir,
-                ctx.dry_run,
-                ctx.state_mgr,
-                watermark_storage=wm_storage,
-                cursor_value_override=(
-                    ctx.cursor_value if sync.sync.mode == "incremental" else None
-                ),
-                history_manager=ctx.history_mgr,
-                history_retention_days=ctx.history_retention_days,
-                stop_event=ctx.stop_event,
-                compute_diff=ctx.compute_diff,
-                diff_limit=ctx.diff_limit,
-                observer=observer,
-                extract_limit=ctx.extract_limit,
-                vars=ctx.vars,
-                query_tagging=ctx.query_tagging,
-                run_id=ctx.run_id,
-                idempotency_ledger=ctx.idempotency_ledger,
-                audit_trail=ctx.audit_trail,
-                audit_fields=ctx.audit_fields,
-                audit_retain_days=ctx.audit_retain_days,
-                force_guards=ctx.force_guards,
-                reviewed_forced_guards=ctx.reviewed_forced_guards,
-                reviewed_guard_deletes=ctx.reviewed_guard_deletes,
-                reviewed_guard_baseline=ctx.reviewed_guard_baseline,
-                plan_id=ctx.plan_id,
-                approved_by=ctx.approved_by,
-                exact=ctx.exact,
+                destination_factory=destination_factory,
+                watermark_factory=get_watermark_storage,
             )
+            dest = prepared_destination[0]
         except Exception as e:
-            from drt.cli.errors import format_error, render_to_console
+            from drt.cli.errors import FormattedError, Stage, format_error, render_to_console
 
             elapsed = round(time.monotonic() - t0, 2)
-            fe = format_error(sync.name, e)
+            fe = (
+                FormattedError(
+                    sync_name=sync.name,
+                    stage=Stage.UNKNOWN,
+                    error_type=type(e).__name__,
+                    message=str(e),
+                    suggestion=None,
+                )
+                if getattr(e, "_drt_invocation_no_stage", False)
+                else format_error(sync.name, e)
+            )
             entry: dict[str, object] = {
                 "name": sync.name,
                 "status": "failed",
@@ -316,14 +216,26 @@ def _run_one(
                 forced_outcome = getattr(e, "_drt_guards", None)
                 if forced_outcome is not None:
                     entry["guards"] = forced_outcome
+            from drt.engine.sync import backfill_failure_metadata
+
+            failure_metadata = backfill_failure_metadata(e)
+            if failure_metadata is not None:
+                entry.update(failure_metadata)
+            from drt.engine.sync import hook_failure_metadata
+
+            hook_metadata = hook_failure_metadata(e)
+            if hook_metadata is not None:
+                entry.update(hook_metadata)
+                rows_synced = int(hook_metadata.get("rows_synced", 0))
+                status_str = "partial"
             if ctx.log_json:
                 logging.error(
                     "sync_complete",
                     extra={
                         "sync": sync.name,
-                        "rows": 0,
+                        "rows": rows_synced,
                         "duration_ms": round(elapsed * 1000),
-                        "status": "failed",
+                        "status": str(entry.get("status", "failed")),
                         "error_stage": fe.stage.value,
                         "error_type": fe.error_type,
                         "run_id": ctx.run_id,
@@ -336,7 +248,13 @@ def _run_one(
 
         elapsed = round(time.monotonic() - t0, 2)
         status_str = (
-            "success" if result.failed == 0 else "partial" if result.success > 0 else "failed"
+            "partial"
+            if getattr(result, "interrupted", False)
+            else "success"
+            if result.failed == 0
+            else "partial"
+            if result.success > 0
+            else "failed"
         )
         rows_synced = result.success
         entry = {
@@ -357,6 +275,13 @@ def _run_one(
             entry["rows_skipped_no_match"] = result.skipped_no_match
         if getattr(result, "kept_values", 0):
             entry["kept_values"] = result.kept_values
+        if sync.sync.ai is not None:
+            entry["ai_rows"] = result.ai_rows
+            entry["ai_input_tokens_estimate"] = result.ai_input_tokens_estimate
+            entry["ai_rows_skipped_unchanged"] = result.ai_rows_skipped_unchanged
+            prompt_source = getattr(result, "ai_prompt_source", None)
+            if isinstance(prompt_source, dict):
+                entry["ai_prompt_source"] = dict(prompt_source)
         if result.watermark_source:
             entry["watermark_source"] = result.watermark_source
         if result.cursor_value_used is not None:
@@ -365,9 +290,22 @@ def _run_one(
             entry["watermark_lag"] = result.watermark_lag
         if result.limit_applied is not None:
             entry["limit"] = result.limit_applied
+        hook_outcomes = getattr(result, "hook_outcomes", [])
+        if hook_outcomes:
+            entry["hook_outcomes"] = [dict(outcome) for outcome in hook_outcomes]
         guards_outcome = getattr(result, "guards", None)
         if guards_outcome is not None:
             entry["guards"] = guards_outcome
+        result_ddl = list(getattr(result, "ddl", []))
+        if result_ddl:
+            entry["ddl"] = result_ddl
+        # ADR 0021 slice 4: a windowed backfill reports its plan summary and one entry per
+        # window (bounds, row counts, outcome, checkpoint state). Counts and bounds only,
+        # never row data or error text, so it is as safe to persist as the rest of the entry.
+        backfill_summary = getattr(result, "backfill", None)
+        if backfill_summary is not None:
+            entry["backfill"] = dict(backfill_summary)
+            entry["windows"] = [dict(window) for window in getattr(result, "windows", [])]
         if ctx.log_json:
             logging.info(
                 "sync_complete",
@@ -382,7 +320,28 @@ def _run_one(
             )
         if not ctx.json_mode and not ctx.quiet:
             if ctx.dry_run:
-                print_dry_run_summary(sync, profile, result.success, dest)
+                if getattr(result, "backfill", None) is not None:
+                    print_backfill_window_preview(result)
+                else:
+                    print_dry_run_summary(
+                        sync,
+                        profile,
+                        result.success,
+                        dest,
+                        ai_rows=getattr(result, "ai_rows", 0),
+                        ai_input_tokens_estimate=getattr(result, "ai_input_tokens_estimate", 0),
+                        ai_rows_skipped_unchanged=getattr(result, "ai_rows_skipped_unchanged", 0),
+                        ai_prompt_source=getattr(result, "ai_prompt_source", None),
+                        ai_prompt_previews=(
+                            getattr(result, "ai_prompt_previews", []) if ctx.verbose else []
+                        ),
+                    )
+                for error in getattr(result, "errors", [])[:5]:
+                    print_error(error)
+                if result_ddl:
+                    from drt.cli.output import print_ddl_preview
+
+                    print_ddl_preview(result_ddl)
             else:
                 print_sync_result(sync.name, result, elapsed)
         if not ctx.json_mode and ctx.verbose and not ctx.quiet and result.row_errors:
@@ -404,51 +363,28 @@ def _run_one(
                 print_diff_table(diff_value, sync.name)
 
         # Degraded-sync conditions (#784): evaluated here at the CLI seam — the
-        # one place with both the finished SyncResult and the DLQ store — so the
-        # engine (Rust boundary) stays untouched and `drt build` inherits this
-        # for free. Skipped on dry runs (nothing really ran). on_failure is
-        # unaffected; conditions are orthogonal degradation signals.
-        if not ctx.dry_run and sync.alerts is not None and sync.alerts.on_degraded is not None:
-            # Best-effort: a monitoring feature must never fail the run it
-            # monitors. The DLQ read (a filesystem op on .drt/dlq/) and dispatch
-            # are wrapped so a permission/OS error degrades to a logged warning
-            # rather than sinking an otherwise-successful sync — same posture as
-            # dispatch_targets, which already swallows per-channel send errors.
-            try:
-                from drt.alerts import (
-                    build_degraded_context,
-                    dispatch_targets,
-                    evaluate_conditions,
-                )
+        # one place with both the finished aggregate SyncResult and the DLQ
+        # store.  MCP uses the same completion helper, while the engine (Rust
+        # boundary) remains free of this I/O.
+        from drt.alerts import complete_degraded_alerts
 
-                dlq_depth = ctx.dlq_store.depth(sync.name)
-                tripped = evaluate_conditions(result, dlq_depth, sync.alerts.on_degraded.conditions)
-                if tripped:
-                    entry["conditions_tripped"] = [
-                        {
-                            "metric": t.metric,
-                            "operator": t.operator,
-                            "threshold": t.threshold,
-                            "actual": t.actual,
-                        }
-                        for t in tripped
-                    ]
-                    dispatch_targets(
-                        sync.alerts.on_degraded.channels,
-                        build_degraded_context(
-                            sync_name=sync.name,
-                            result=result,
-                            duration_s=elapsed,
-                            started_at=started_at,
-                            tripped=tripped,
-                        ),
-                    )
-            except Exception as exc:  # noqa: BLE001 — degraded eval must never fail the run
-                logging.getLogger(__name__).warning(
-                    "Degraded-condition evaluation failed for %r: %s", sync.name, exc
-                )
+        conditions_tripped = complete_degraded_alerts(
+            sync_name=sync.name,
+            alerts=sync.alerts,
+            result=result,
+            dlq_store=ctx.dlq_store,
+            duration_s=elapsed,
+            started_at=started_at,
+            dry_run=ctx.dry_run,
+        )
+        if conditions_tripped:
+            entry["conditions_tripped"] = conditions_tripped
 
-        return_value = (sync.name, entry, result.failed > 0)
+        return_value = (
+            sync.name,
+            entry,
+            result.failed > 0 or getattr(result, "interrupted", False),
+        )
         return return_value
     finally:
         if not ctx.dry_run:
@@ -541,6 +477,8 @@ def _sanitize_entry_for_artifact(entry: dict[str, object]) -> dict[str, object]:
       existing consumers, unredacted, same as always -- this only stops
       duplicating it into a file this project documents uploading to CI
       artifact storage.
+    - ``ai_prompt_previews`` are local ``--verbose`` diagnostics and are
+      removed even if a caller supplies them in an entry.
     - ``diff.delete_preview_unavailable_reason`` (a failed mirror-delete
       preview read) is replaced with a fixed placeholder rather than
       dropped or set to null -- unlike ``error``, null already means
@@ -554,7 +492,7 @@ def _sanitize_entry_for_artifact(entry: dict[str, object]) -> dict[str, object]:
       always-safe diagnostic value for the common non-queryable-destination
       path.
     """
-    sanitized = {k: v for k, v in entry.items() if k != "error"}
+    sanitized = {k: v for k, v in entry.items() if k not in {"error", "ai_prompt_previews"}}
     diff_value = sanitized.get("diff")
     if isinstance(diff_value, dict) and diff_value.get("delete_preview_unavailable_reason"):
         sanitized["diff"] = {
@@ -680,6 +618,50 @@ def _write_run_results(
 # ---------------------------------------------------------------------------
 
 
+def _validate_backfill_range_flags(
+    syncs: list[SyncConfig],
+    backfill_start: str | None,
+    backfill_end: str | None,
+    *,
+    cursor_value: str | None,
+    full_refresh: bool,
+    limit: int | None,
+) -> None:
+    """Refuse every combination where a range override could mislead (ADR 0021 s5).
+
+    The flags carry one range, so they are accepted only when exactly one sync is
+    selected and that sync declares ``sync.backfill``; otherwise the same text would
+    be applied to unrelated syncs or silently ignored by them.
+    """
+    from drt.engine.backfill import canonicalize_bound, parse_cli_range
+
+    for flag, active in (
+        ("--cursor-value", cursor_value is not None),
+        ("--full-refresh", full_refresh),
+        ("--limit", limit is not None),
+    ):
+        if active:
+            print_error(f"--backfill-start/--backfill-end and {flag} are mutually exclusive.")
+            raise typer.Exit(1)
+    if len(syncs) != 1 or syncs[0].sync.backfill is None:
+        selected = ", ".join(s.name for s in syncs) or "none"
+        print_error(
+            "--backfill-start/--backfill-end need exactly one selected sync, and it must "
+            f"declare sync.backfill (selected: {selected})."
+        )
+        raise typer.Exit(1)
+    backfill = syncs[0].sync.backfill
+    try:
+        parse_cli_range(
+            canonicalize_bound(backfill.start, field_name="sync.backfill.start"),
+            backfill_start,
+            backfill_end,
+        )
+    except ValueError as exc:
+        print_error(str(exc))
+        raise typer.Exit(1) from exc
+
+
 def _reset_watermarks_for(
     syncs: list[SyncConfig],
     state_mgr: StateStore,
@@ -794,7 +776,11 @@ def run(
         ),
     ),
     threads: int = typer.Option(1, "--threads", "-t", help="Parallel execution threads."),
-    dry_run: bool = typer.Option(False, "--dry-run", help="Preview without writing data."),
+    dry_run: bool = typer.Option(
+        False,
+        "--dry-run",
+        help="Preview without writing data; sync.backfill lists bounds without querying rows.",
+    ),
     verbose: bool = typer.Option(False, "--verbose", help="Show row-level error details."),
     quiet: bool = typer.Option(
         False,
@@ -805,6 +791,11 @@ def run(
     output: str = typer.Option("text", "--output", "-o", help="Output format: text or json."),
     profile_name: str = typer.Option(
         None, "--profile", "-p", help="Override profile (default: drt_project.yml or DRT_PROFILE)."
+    ),
+    manifest_path: Path | None = typer.Option(
+        None,
+        "--manifest-path",
+        help="dbt manifest for contract.source: dbt (default: target/manifest.json).",
     ),
     log_format: LogFormat = typer.Option(
         LogFormat.TEXT,
@@ -817,7 +808,30 @@ def run(
     cursor_value: str = typer.Option(
         None,
         "--cursor-value",
-        help="Override cursor/watermark value for incremental syncs (backfill/recovery).",
+        help=(
+            "Override the cursor/watermark for legacy/ad-hoc one-bound recovery "
+            "(refused for sync.backfill)."
+        ),
+    ),
+    backfill_start: str = typer.Option(
+        None,
+        "--backfill-start",
+        help=(
+            "Start the windows of a sync.backfill here instead of at the stored "
+            "checkpoint or the configured start: an integer for a numeric backfill, "
+            "an ISO-8601 timestamp for a timestamp one. A start below the checkpoint "
+            "is a bounded replay and never moves the checkpoint back. Needs exactly "
+            "one selected sync, which must declare sync.backfill."
+        ),
+    ),
+    backfill_end: str = typer.Option(
+        None,
+        "--backfill-end",
+        help=(
+            "Exclusive upper bound for the windows of a sync.backfill, replacing the "
+            "configured or automatic ceiling. Same format and constraints as "
+            "--backfill-start."
+        ),
     ),
     full_refresh: bool = typer.Option(
         False,
@@ -849,6 +863,14 @@ def run(
         20,
         "--diff-limit",
         help="Maximum number of records to show per diff category (default 20).",
+    ),
+    diff_fields: str | None = typer.Option(
+        None,
+        "--diff-fields",
+        help=(
+            "Comma-separated fields to display in the diff; upsert key columns are "
+            "always included. Comparison still uses all columns."
+        ),
     ),
     target_path: Path = typer.Option(
         Path("target/drt"),
@@ -898,11 +920,25 @@ def run(
     if diff and not dry_run:
         print_error("--diff requires --dry-run")
         raise typer.Exit(1)
+    if diff_fields is not None and not diff:
+        print_error("--diff-fields requires --diff")
+        raise typer.Exit(1)
+    parsed_diff_fields: list[str] | None = None
+    if diff_fields is not None:
+        from drt.engine.diff import normalize_diff_fields
+
+        try:
+            parsed_diff_fields = normalize_diff_fields(diff_fields)
+        except ValueError as e:
+            print_error(str(e))
+            raise typer.Exit(1) from e
     from concurrent.futures import Future, ThreadPoolExecutor, as_completed
 
+    from pydantic import ValidationError
+
     from drt.config.credentials import load_profile
-    from drt.config.parser import load_project, load_syncs
-    from drt.state.factory import build_state_bundle
+    from drt.config.parser import format_validation_error, load_project, load_syncs
+    from drt.state.factory import StateBundle, build_state_bundle
 
     if log_format is LogFormat.JSON:
         _configure_json_logging()
@@ -914,8 +950,12 @@ def run(
     except FileNotFoundError as e:
         print_error(str(e))
         raise typer.Exit(1)
-
-    state_bundle = build_state_bundle(project, Path("."))
+    except ValidationError as e:
+        print_error(format_validation_error(e))
+        raise typer.Exit(1)
+    except ValueError as e:
+        print_error(str(e))
+        raise typer.Exit(1)
 
     resolved = resolve_profile_name(profile_name, project.profile)
     try:
@@ -931,7 +971,7 @@ def run(
     try:
         cli_vars = parse_cli_vars(vars_raw) if vars_raw else None
         project_vars = resolve_vars(project.vars, cli_vars)
-    except VarError as e:
+    except (VarError, ValueError) as e:
         print_error(str(e))
         raise typer.Exit(1)
 
@@ -945,8 +985,14 @@ def run(
         )
 
     try:
-        syncs = load_syncs(Path("."), vars=project_vars)
-    except VarError as e:
+        if manifest_path is None:
+            syncs = load_syncs(Path("."), vars=project_vars)
+        else:
+            syncs = load_syncs(Path("."), vars=project_vars, manifest_path=manifest_path)
+    except ValidationError as e:
+        print_error(format_validation_error(e))
+        raise typer.Exit(1)
+    except (VarError, ValueError) as e:
         print_error(str(e))
         raise typer.Exit(1)
 
@@ -973,9 +1019,19 @@ def run(
     # never attempts a sync -- both would otherwise write byte-identical
     # empty-results artifacts.
     exit_code = 0
+    range_override = backfill_start is not None or backfill_end is not None
 
     try:
         if not syncs:
+            if range_override:
+                _validate_backfill_range_flags(
+                    [],
+                    backfill_start,
+                    backfill_end,
+                    cursor_value=cursor_value,
+                    full_refresh=full_refresh,
+                    limit=limit,
+                )
             if not json_mode:
                 console.print("[dim]No syncs found in syncs/. Add .yml files to get started.[/dim]")
             raise typer.Exit()
@@ -991,18 +1047,16 @@ def run(
         except SelectionError as e:
             print_error(str(e))
             raise typer.Exit(1)
-        if not syncs:
-            if is_state_only_select(select):
-                # Nothing changed relative to the baseline — the normal, healthy
-                # outcome for a CI job on a PR that touched no sync definitions,
-                # not an error the way a dud tag:/bare-name selector would be.
-                if not json_mode:
-                    console.print(
-                        "[dim]No syncs changed relative to the baseline — nothing to run.[/dim]"
-                    )
-                raise typer.Exit()
-            print_error("Selection matched no syncs (after --exclude).")
-            raise typer.Exit(1)
+        selection_was_empty = not syncs
+        state_only_selection_was_empty = selection_was_empty and is_state_only_select(select)
+
+        # --failed needs state before the AI gate because it supplies the
+        # previous run status used to narrow that selection. Ordinary runs
+        # initialize state only after the fail-closed gate below.
+        state_bundle: StateBundle | None = None
+        if failed_only:
+            failed_state_bundle = build_state_bundle(project, Path("."))
+            state_bundle = failed_state_bundle
 
         # --failed (#773): sync-level re-run of the previous invocation's
         # failures. Applied after --select/--exclude (intersection semantics).
@@ -1011,11 +1065,59 @@ def run(
         if failed_only:
 
             def _last_run_failed(sync_cfg: SyncConfig) -> bool:
-                prev = state_bundle.state.get_last_sync(sync_cfg.name)
+                prev = failed_state_bundle.state.get_last_sync(sync_cfg.name)
                 return prev is not None and prev.status != "success"
 
             syncs = [s for s in syncs if _last_run_failed(s)]
-            if not syncs:
+            if syncs and not json_mode and not quiet:
+                console.print(
+                    f"[dim]--failed: re-running {len(syncs)} sync(s): "
+                    f"{', '.join(s.name for s in syncs)}[/dim]"
+                )
+
+        from drt.ai import ensure_ai_execution_allowed
+
+        try:
+            for selected_sync in syncs:
+                ensure_ai_execution_allowed(
+                    selected_sync,
+                    dry_run=dry_run,
+                    entrypoint="run",
+                    execution_enabled=not dry_run,
+                )
+        except ValueError as e:
+            print_error(str(e))
+            raise typer.Exit(1) from e
+
+        if state_bundle is None:
+            state_bundle = build_state_bundle(project, Path("."))
+        assert state_bundle is not None
+
+        # Range safety is evaluated against the final selection, after every
+        # selector, exclusion and --failed intersection, but before any healthy
+        # zero-selection exit. The mutual exclusions live inside this helper and
+        # deliberately fire even when the final selection is empty or ambiguous.
+        if range_override:
+            _validate_backfill_range_flags(
+                syncs,
+                backfill_start,
+                backfill_end,
+                cursor_value=cursor_value,
+                full_refresh=full_refresh,
+                limit=limit,
+            )
+
+        if not syncs:
+            if state_only_selection_was_empty:
+                # Nothing changed relative to the baseline — the normal, healthy
+                # outcome for a CI job on a PR that touched no sync definitions,
+                # not an error the way a dud tag:/bare-name selector would be.
+                if not json_mode:
+                    console.print(
+                        "[dim]No syncs changed relative to the baseline — nothing to run.[/dim]"
+                    )
+                raise typer.Exit()
+            if failed_only and not selection_was_empty:
                 if json_mode:
                     print(
                         json.dumps(
@@ -1033,11 +1135,33 @@ def run(
                         "[green]Nothing failed in the previous run — nothing to re-run.[/green]"
                     )
                 raise typer.Exit(0)
-            if not json_mode and not quiet:
-                console.print(
-                    f"[dim]--failed: re-running {len(syncs)} sync(s): "
-                    f"{', '.join(s.name for s in syncs)}[/dim]"
+            print_error("Selection matched no syncs (after --exclude).")
+            raise typer.Exit(1)
+
+        # Hook conflicts and connector eligibility are invocation properties:
+        # validate project source hooks once, and sync/backfill/destination
+        # rules only for the final selection after every selector and --failed.
+        from drt.config.hooks import ensure_hook_configuration
+        from drt.engine.sync import ensure_sync_hooks_allowed
+
+        try:
+            # The entry-point gate must run before --full-refresh can clear a
+            # watermark, and before source/destination setup or worker
+            # submission. Keep this at invocation scope so a rejected run is
+            # side-effect free even when --full-refresh was requested.
+            for sync in syncs:
+                ensure_sync_hooks_allowed(
+                    sync,
+                    allow_hooks=True,
+                    entry_point="drt run",
+                    project=project,
+                    source_type=getattr(profile, "type", ""),
+                    full_refresh=full_refresh,
                 )
+            ensure_hook_configuration(project, syncs, source_type=getattr(profile, "type", ""))
+        except ValueError as e:
+            print_error(str(e))
+            raise typer.Exit(1)
 
         # --limit (#774): sampled run guards. A sampled mirror would DELETE the
         # destination rows the sample skipped; a sampled replace would truncate
@@ -1053,6 +1177,13 @@ def run(
                     f"(a sample would delete or replace real rows): {', '.join(guarded)}"
                 )
                 raise typer.Exit(1)
+            backfills = [s.name for s in syncs if s.sync.backfill is not None]
+            if backfills:
+                print_error(
+                    "--limit is not allowed with sync.backfill because a sampled window "
+                    f"cannot be checkpointed as complete: {', '.join(backfills)}"
+                )
+                raise typer.Exit(1)
             if not json_mode and not quiet:
                 console.print(
                     f"[yellow]--limit {limit}: sampled run — watermarks will not advance.[/yellow]"
@@ -1062,6 +1193,24 @@ def run(
             # One says "start from nothing", the other "start from here". Silently
             # picking a winner would make a backfill look like it worked.
             print_error("--full-refresh and --cursor-value are mutually exclusive.")
+            raise typer.Exit(1)
+
+        backfills = [s.name for s in syncs if s.sync.backfill is not None]
+        if full_refresh and backfills:
+            print_error("--full-refresh is not allowed with sync.backfill: " + ", ".join(backfills))
+            raise typer.Exit(1)
+        if cursor_value is not None and backfills:
+            print_error(
+                "--cursor-value is not allowed with sync.backfill; use --backfill-start and "
+                "--backfill-end to override the range: " + ", ".join(backfills)
+            )
+            raise typer.Exit(1)
+        if dry_run and diff and backfills:
+            print_error(
+                "--dry-run --diff is not supported with sync.backfill; the safe preview "
+                "lists window bounds only and never queries source rows or the destination: "
+                + ", ".join(backfills)
+            )
             raise typer.Exit(1)
 
         if full_refresh:
@@ -1126,7 +1275,7 @@ def run(
                     f"Finishing current batch — force-exit in 30s.[/yellow]"
                 )
             # Watchdog: if shutdown takes > 30s, hard-exit.
-            timer = threading.Timer(30.0, lambda: os._exit(_exit_code_for_signal(signum)))
+            timer = threading.Timer(30.0, _force_exit, args=(signum,))
             timer.daemon = True
             timer.start()
             force_timer["t"] = timer
@@ -1147,18 +1296,30 @@ def run(
             quiet=quiet,
             log_json=log_format is LogFormat.JSON,
             cursor_value=cursor_value,
+            backfill_start=backfill_start,
+            backfill_end=backfill_end,
             stop_event=stop_event,
+            full_refresh=full_refresh,
             compute_diff=diff,
             diff_limit=diff_limit,
+            diff_fields=parsed_diff_fields,
             extract_limit=limit,
             vars=project_vars,
+            project_vars=project.vars,
             query_tagging=project.query_tagging,
             run_id=run_id,
             idempotency_ledger=state_bundle.ledger,
+            ai_cache=state_bundle.ai_cache,
             audit_trail=state_bundle.audit_trail,
             audit_fields=project.state.audit_trail.fields,
             audit_retain_days=project.state.audit_trail.retain_days or 30,
             force_guards=force_guards,
+            allow_hooks=True,
+            hook_entry_point="drt run",
+            allow_ai_execution=True,
+            ai_entry_point="run",
+            allow_backfill_execution=True,
+            project=project,
         )
 
         # Execute syncs — parallel if threads > 1, sequential otherwise

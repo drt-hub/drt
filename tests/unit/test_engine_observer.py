@@ -9,6 +9,7 @@ guarantee: ``engine/sync.py`` no longer imports ``logging`` and the
 from __future__ import annotations
 
 import logging
+import os
 import re
 from pathlib import Path
 from unittest.mock import MagicMock
@@ -24,6 +25,7 @@ from drt.engine.observer import (
     NullObserver,
     StatePersistingObserver,
     SyncObserver,
+    _has_sync_method,
     _reset_extra_observers,
     register_extra_observer,
     registered_extra_observers,
@@ -370,6 +372,51 @@ def test_composite_observer_forwards_every_event_method() -> None:
     child.on_interrupted.assert_called_once_with("s", 4)
     child.on_sync_completed.assert_called_once_with("s", SyncResult(), "ts", None, None)
     child.on_sync_ended.assert_called_once_with("s")
+
+
+def test_logging_observer_logs_hook_outcome(caplog: pytest.LogCaptureFixture) -> None:
+    obs = LoggingObserver()
+
+    with caplog.at_level(logging.INFO, logger="drt"):
+        obs.on_hook_outcome("sync", "pre_extract", 2, "timeout")
+
+    assert any(
+        "sync='sync'" in record.message
+        and "hook_phase=pre_extract" in record.message
+        and "hook_statement=2" in record.message
+        and "hook_status=timeout" in record.message
+        for record in caplog.records
+    )
+
+
+def test_composite_observer_forwards_optional_hook_events_and_swallows_failures(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    class MissingHook:
+        pass
+
+    class BadHook:
+        def on_hook_outcome(self, *args: object) -> None:
+            raise RuntimeError("hook observer failed")
+
+    good = MagicMock()
+    obs = CompositeObserver([MissingHook(), BadHook(), good])
+
+    with caplog.at_level(logging.WARNING, logger="drt"):
+        obs.on_hook_outcome("sync", "pre_extract", 1, "failed")
+
+    good.on_hook_outcome.assert_called_once_with("sync", "pre_extract", 1, "failed")
+    assert any("BadHook.on_hook_outcome raised" in record.message for record in caplog.records)
+
+
+def test_sync_method_capability_returns_false_when_signature_cannot_be_inspected() -> None:
+    class Uninspectable:
+        def on_event(self, value: object) -> None:
+            pass
+
+    Uninspectable.on_event.__signature__ = object()  # type: ignore[attr-defined]
+
+    assert not _has_sync_method(Uninspectable(), "on_event", 1)
 
 
 def test_logging_observer_on_sync_started_is_silent(
@@ -728,6 +775,100 @@ def test_dlq_observer_swallows_store_errors(caplog: pytest.LogCaptureFixture) ->
         obs.on_sync_ended("s")  # must not raise
 
     assert any("DLQ persist failure" in r.message for r in caplog.records)
+
+
+def test_dlq_observer_backfill_cleanup_never_uses_capped_append(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    store = MagicMock()
+    store._append_strict.side_effect = OSError("strict write failed")
+    observer = DlqObserver(store)
+    observer.begin_backfill("s")
+    observer.on_records_failed("s", [_dead(1)])
+
+    with caplog.at_level(logging.WARNING, logger="drt"):
+        observer.on_sync_ended("s")
+
+    store._append_strict.assert_called_once()
+    store.append.assert_not_called()
+    assert any("strict write failed" in record.message for record in caplog.records)
+
+
+def test_dlq_observer_strict_local_append_keeps_old_file_on_fsync_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = DlqStore(tmp_path)
+    store.append("s", [_dead(1)])
+    path = tmp_path / ".drt" / "dlq" / "s.jsonl"
+    original = path.read_bytes()
+    observer = DlqObserver(store)
+    observer.on_records_failed("s", [_dead(2)])
+
+    def fail_fsync(_fd: int) -> None:
+        raise OSError("injected fsync failure")
+
+    monkeypatch.setattr("drt.state.dlq.os.fsync", fail_fsync)
+
+    with pytest.raises(RuntimeError, match="injected fsync failure"):
+        observer.flush_window("s")
+
+    assert path.read_bytes() == original
+    assert [entry.record["id"] for entry in store.read("s")] == [1]
+    assert [entry.record["id"] for entry in observer._buffer["s"]] == [2]
+    assert list(path.parent.glob(".s.jsonl.*")) == []
+
+
+def test_dlq_observer_strict_local_append_tolerates_unsupported_directory_open(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = DlqStore(tmp_path)
+    observer = DlqObserver(store)
+    observer.on_records_failed("s", [_dead(1)])
+    path = tmp_path / ".drt" / "dlq" / "s.jsonl"
+    real_open = os.open
+
+    def fail_directory_open(target: str | bytes | os.PathLike[str], flags: int, *args: int) -> int:
+        if Path(target) == path.parent:
+            raise OSError("directory open unsupported")
+        return real_open(target, flags, *args)
+
+    monkeypatch.setattr("drt.state._atomic.os.open", fail_directory_open)
+
+    observer.flush_window("s")
+
+    assert [entry.record["id"] for entry in store.read("s")] == [1]
+    assert "s" not in observer._buffer
+
+
+def test_dlq_observer_strict_local_append_tolerates_directory_fsync_failure(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    store = DlqStore(tmp_path)
+    observer = DlqObserver(store)
+    observer.on_records_failed("s", [_dead(1)])
+    path = tmp_path / ".drt" / "dlq" / "s.jsonl"
+    real_open = os.open
+    real_fsync = os.fsync
+    directory_fds: set[int] = set()
+
+    def track_directory_open(target: str | bytes | os.PathLike[str], flags: int, *args: int) -> int:
+        fd = real_open(target, flags, *args)
+        if Path(target) == path.parent:
+            directory_fds.add(fd)
+        return fd
+
+    def fail_directory_fsync(fd: int) -> None:
+        if fd in directory_fds:
+            raise OSError("directory fsync unsupported")
+        real_fsync(fd)
+
+    monkeypatch.setattr("drt.state._atomic.os.open", track_directory_open)
+    monkeypatch.setattr("drt.state._atomic.os.fsync", fail_directory_fsync)
+
+    observer.flush_window("s")
+
+    assert [entry.record["id"] for entry in store.read("s")] == [1]
+    assert "s" not in observer._buffer
 
 
 def test_dlq_observer_flushes_only_buffered_failures_on_completion(tmp_path: Path) -> None:

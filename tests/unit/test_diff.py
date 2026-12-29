@@ -11,7 +11,7 @@ Covers compute_diff() across:
 from __future__ import annotations
 
 import importlib.util
-from typing import Any
+from typing import Any, Literal
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -20,6 +20,7 @@ from drt.config.models import (
     BigQueryDestinationConfig,
     ClickHouseDestinationConfig,
     DatabricksDestinationConfig,
+    DuckDBDestinationConfig,
     MySQLDestinationConfig,
     PostgresDestinationConfig,
     RestApiDestinationConfig,
@@ -28,7 +29,16 @@ from drt.config.models import (
     SyncOptions,
 )
 from drt.destinations._mirror_state import key_hash, key_json
-from drt.engine.diff import RESET_TO_DESTINATION_DEFAULT, DiffResult, compute_diff
+from drt.destinations.duckdb import DuckDBDestination
+from drt.engine.diff import (
+    RESET_TO_DESTINATION_DEFAULT,
+    DiffResult,
+    _align_case_insensitive,
+    _preview_tracked_mirror_deletes,
+    _resolve_key_columns,
+    compute_diff,
+    normalize_diff_fields,
+)
 
 
 def _has_psycopg2() -> bool:
@@ -50,6 +60,20 @@ def _pg_config(
 ) -> PostgresDestinationConfig:
     return PostgresDestinationConfig(
         type="postgres",
+        host="localhost",
+        dbname="test",
+        user="test",
+        password="test",
+        table=table,
+        upsert_key=upsert_key or ["id"],
+    )
+
+
+def _mysql_config(
+    table: str = "users", upsert_key: list[str] | None = None
+) -> MySQLDestinationConfig:
+    return MySQLDestinationConfig(
+        type="mysql",
         host="localhost",
         dbname="test",
         user="test",
@@ -88,6 +112,16 @@ def _databricks_config(
     )
 
 
+def _duckdb_config(table: str = "users") -> DuckDBDestinationConfig:
+    return DuckDBDestinationConfig(
+        type="duckdb",
+        database="warehouse.duckdb",
+        table=table,
+        mode="merge",
+        upsert_key=["id"],
+    )
+
+
 def _options(mode: str = "full") -> SyncOptions:
     return SyncOptions(mode=mode)  # type: ignore[arg-type]
 
@@ -98,6 +132,15 @@ def _options(mode: str = "full") -> SyncOptions:
 
 
 class TestComputeDiffSampleMode:
+    @pytest.mark.parametrize("value", ["-score", "!score", " , "])
+    def test_diff_fields_rejects_negation_and_empty_values(self, value: str) -> None:
+        with pytest.raises(ValueError, match="positive field names|at least one"):
+            normalize_diff_fields(value)
+
+    def test_diff_fields_rejects_an_empty_list(self) -> None:
+        with pytest.raises(ValueError, match="at least one"):
+            normalize_diff_fields([])
+
     def test_rest_api_returns_sample(self) -> None:
         config = RestApiDestinationConfig(type="rest_api", url="https://x", method="POST")
         records = [{"id": i, "name": f"u{i}"} for i in range(50)]
@@ -136,12 +179,173 @@ class TestComputeDiffSampleMode:
         assert result.total_source_rows == 100
 
 
+def test_duckdb_read_back_failure_is_unavailable_not_no_changes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class _FailingConnection:
+        def execute(self, *_args: Any, **_kwargs: Any) -> Any:
+            raise RuntimeError("secret connection details")
+
+        def close(self) -> None:
+            pass
+
+    def fail_read(_cls: Any, _config: DuckDBDestinationConfig) -> _FailingConnection:
+        return _FailingConnection()
+
+    monkeypatch.setattr(DuckDBDestination, "_connect_read_only", classmethod(fail_read))
+
+    result = compute_diff([{"id": 1, "name": "Ada"}], _duckdb_config(), _options())
+
+    assert result.supported is False
+    assert result.added == []
+    assert result.updated == []
+    assert result.deleted == []
+    assert result.fallback_reason == (
+        "could not read the DuckDB destination for the diff: RuntimeError"
+    )
+    assert "secret connection details" not in result.fallback_reason
+
+
+def test_duckdb_diff_helper_edge_cases(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Exercise defensive branches used by DuckDB's keyed diff path."""
+    assert _resolve_key_columns({"id": 1}, ["id"], case_insensitive=False) == ["id"]
+    with pytest.raises(ValueError, match="ambiguous"):
+        _align_case_insensitive({"ID": 1, "id": 2}, {"Id": 3})
+
+    options = SyncOptions(mode="mirror", mirror={"strategy": "tracked"})  # type: ignore[arg-type]
+    config = _duckdb_config()
+    with patch("drt.engine.diff.fetch_tracked_state", return_value={"bad": "{"}):
+        deleted, reason, baseline = _preview_tracked_mirror_deletes(
+            config, options, ["id"], {(1,)}, [{"id": 1}]
+        )
+    assert deleted == []
+    assert reason is not None
+    assert baseline is None
+
+    monkeypatch.setattr("drt.engine.diff.fetch_tracked_state", lambda *_args: {})
+    assert _preview_tracked_mirror_deletes(config, options, ["id"], {(1,)}, [{"id": 1}]) == (
+        [],
+        None,
+        0,
+    )
+    monkeypatch.setattr(
+        "drt.engine.diff.fetch_tracked_state",
+        lambda *_args: {key_hash((2,)): key_json((2,))},
+    )
+    assert _preview_tracked_mirror_deletes(config, options, ["id"], {(1,)}, [{"id": 1}]) == (
+        [{"id": 2}],
+        None,
+        1,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Queryable destinations: true diff
 # ---------------------------------------------------------------------------
 
 
 class TestComputeDiffQueryable:
+    @pytest.mark.parametrize("config", [_pg_config(), _mysql_config()])
+    @patch("drt.engine.diff.fetch_rows_by_keys")
+    def test_create_only_previews_repeated_missing_key_once(
+        self,
+        mock_fetch_keys: Any,
+        config: PostgresDestinationConfig | MySQLDestinationConfig,
+    ) -> None:
+        """The first create makes later same-key source rows expected skips."""
+        mock_fetch_keys.return_value = []
+
+        result = compute_diff(
+            [{"id": 1, "score": 0.7}, {"id": 1, "score": 0.8}],
+            config,
+            SyncOptions(mode="upsert", match_policy="create_only"),
+            limit=20,
+        )
+
+        assert result.added == [{"id": 1, "score": 0.7}]
+        assert result.updated == []
+
+    @pytest.mark.parametrize("config", [_pg_config(), _mysql_config()])
+    @pytest.mark.parametrize("policy", ["update_only", "create_only"])
+    @patch("drt.engine.diff.fetch_rows_by_keys")
+    def test_supported_match_policy_filters_rows_the_destination_skips(
+        self,
+        mock_fetch_keys: Any,
+        policy: Literal["update_only", "create_only"],
+        config: PostgresDestinationConfig | MySQLDestinationConfig,
+    ) -> None:
+        """The preview uses the same existing/missing-row policy as the write."""
+        mock_fetch_keys.return_value = [{"id": 1, "score": 0.5}]
+        options = SyncOptions(mode="upsert", match_policy=policy)
+
+        result = compute_diff(
+            [{"id": 1, "score": 0.95}, {"id": 2, "score": 0.7}],
+            config,
+            options,
+            limit=20,
+        )
+
+        if policy == "update_only":
+            assert result.added == []
+            assert [new["id"] for _, new in result.updated] == [1]
+        else:
+            assert [row["id"] for row in result.added] == [2]
+            assert result.updated == []
+
+    @patch("drt.engine.diff.fetch_rows_by_keys")
+    def test_unsupported_match_policy_capability_keeps_normal_diff_shape(
+        self, mock_fetch_keys: Any
+    ) -> None:
+        """Only destinations declaring the capability get policy-specific filtering."""
+        mock_fetch_keys.return_value = []
+
+        result = compute_diff(
+            [{"id": 1, "score": 0.7}],
+            _clickhouse_config(),
+            SyncOptions(mode="upsert", match_policy="update_only"),
+            limit=20,
+        )
+
+        assert [row["id"] for row in result.inserted] == [1]
+
+    @patch("drt.engine.diff.fetch_rows_by_keys")
+    def test_diff_fields_only_change_display_projection(self, mock_fetch_keys: Any) -> None:
+        """An unlisted change still produces an update for the renderer."""
+        mock_fetch_keys.return_value = [
+            {"id": 1, "score": 0.5, "updated_at": "2026-12-19", "secret": "old"}
+        ]
+
+        result = compute_diff(
+            [{"id": 1, "score": 0.5, "updated_at": "2026-12-20", "secret": "new"}],
+            _pg_config(),
+            _options("full"),
+            diff_fields="id,score,updated_at",
+        )
+
+        assert result.display_fields == ["id", "score", "updated_at"]
+        assert len(result.updated) == 1
+        old, new = result.updated[0]
+        assert old["secret"] == "old" and new["secret"] == "new"
+
+    @patch("drt.engine.diff.fetch_rows_by_keys")
+    def test_unknown_diff_field_lists_columns_without_row_values(
+        self, mock_fetch_keys: Any
+    ) -> None:
+        mock_fetch_keys.return_value = []
+
+        with pytest.raises(ValueError, match=r"Unknown --diff-fields field\(s\)") as exc_info:
+            compute_diff(
+                [{"id": 42, "score": 0.5, "updated_at": "2026-12-20"}],
+                _pg_config(),
+                _options("full"),
+                diff_fields="missing",
+            )
+
+        message = str(exc_info.value)
+        assert "Available columns: id, score, updated_at" in message
+        assert "42" not in message
+        mock_fetch_keys.assert_not_called()
+
     @patch("drt.engine.diff.fetch_rows")
     def test_added_only(self, mock_fetch: Any) -> None:
         """Source has rows that destination doesn't — all added."""
@@ -1061,6 +1265,22 @@ def _mirror_destination_options(scope: list[str] | None = None) -> SyncOptions:
 
 
 class TestComputeDiffMirrorDestination:
+    @pytest.mark.parametrize("config", [_pg_config(), _mysql_config()], ids=["postgres", "mysql"])
+    def test_null_destination_keys_are_not_delete_candidates(
+        self, config: PostgresDestinationConfig | MySQLDestinationConfig
+    ) -> None:
+        """Mirror preview matches SQL NOT IN for nullable UNIQUE keys."""
+        with (
+            patch("drt.engine.diff.fetch_rows_by_keys", return_value=[]),
+            patch(
+                "drt.engine.diff.fetch_all_keys",
+                return_value=[(None,), ("live",), ("stale",)],
+            ),
+        ):
+            result = compute_diff([{"id": "live"}], config, _mirror_destination_options(), limit=20)
+
+        assert result.deleted == [{"id": "stale"}]
+
     @patch("drt.engine.diff.fetch_all_keys")
     @patch("drt.engine.diff.fetch_rows_by_keys")
     def test_previews_destination_mirror_deletes(

@@ -58,6 +58,10 @@ alerts:
 - **Multiple tripped conditions coalesce into one alert** per sync per run. `--output json` gains `conditions_tripped: [{metric, operator, threshold, actual}, …]` so CI can react without parsing Slack.
 - **`channels` defaults to empty** — conditions can be JSON-only (surfaced in `--output json`) with no paging target, handy for CI gates.
 - Evaluated at the CLI seam, so `drt build` inherits it, and — like `on_failure` — it's **best-effort**: a failure while reading the DLQ or dispatching degrades to a logged warning and never sinks the run it monitors. `on_failure` is unchanged and orthogonal.
+- A windowed backfill still emits at most one `on_failure` alert and one
+  coalesced `on_degraded` alert for the aggregate execution, never one per
+  window. When a window failed, both contexts include its half-open bounds and
+  the last completed checkpoint; no row data is attached.
 
 ## Targets
 
@@ -130,6 +134,10 @@ Available in both `slack.message` and `webhook.body_template`:
 | `rows_processed` | int | `success + failed` row counts at time of failure. |
 | `duration_s` | float | Elapsed wall-clock seconds. |
 | `started_at` | str | ISO-8601 UTC timestamp when the sync started. |
+| `failed_window_index` | int | Backfill-only zero-based failed window index. |
+| `failed_window_low` | str/int | Backfill-only inclusive lower bound. |
+| `failed_window_high` | str/int | Backfill-only exclusive upper bound. |
+| `last_completed_checkpoint` | str/null | Backfill-only durable checkpoint before/after the failed window. |
 
 Use `str.format()` syntax: `{sync_name}`, `{error}`, etc. Unknown variables raise `KeyError` at dispatch time and are logged but do not crash the sync.
 

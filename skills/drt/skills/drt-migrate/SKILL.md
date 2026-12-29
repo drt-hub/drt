@@ -54,8 +54,8 @@ Help the user migrate from an existing Reverse ETL tool (Census, Hightouch, Poly
 | Destination connection | `destination.type` + auth config |
 | Sync behavior: Full | `sync.mode: full` (every run, no dedup) |
 | Sync behavior: Append (incremental) | Cursor: `sync.mode: incremental` + `cursor_field`. No reliable cursor on a Postgres/Snowflake/Databricks/BigQuery source: `mode: upsert` + `incremental_strategy: diff` + destination `upsert_key` (source snapshots in `managed_schema`). |
-| Sync behavior: Mirror (upsert + delete-removed) | `sync.mode: mirror` + `upsert_key` — Postgres / MySQL / ClickHouse / Snowflake / Databricks / BigQuery. `strategy: destination` compares with the target; `tracked` protects co-written rows and combines with `scope` on all except BigQuery; `diff` deletes exact removals produced by `incremental_strategy: diff` on all six and rejects `scope`. |
-| Sync behavior: Replace (overwrite table) | `sync.mode: replace` (TRUNCATE + INSERT, zero-downtime via `replace_strategy: swap` on supported DWHs) |
+| Sync behavior: Mirror (upsert + delete-removed) | `sync.mode: mirror` + `upsert_key` — Postgres / MySQL / ClickHouse / Snowflake / Databricks / BigQuery. SQL Server rejects mirror; `strategy: destination` compares with the target, while `tracked` protects co-written rows and combines with `scope` on all except BigQuery. `diff` deletes exact removals produced by `incremental_strategy: diff` and rejects `scope`. |
+| Sync behavior: Replace (overwrite table) | `sync.mode: replace` (TRUNCATE + INSERT, zero-downtime via `replace_strategy: swap` on supported DWHs). SQL Server supports truncate only, but not mirror. |
 | Field mappings (rename columns) | `sync.field_mappings: {source_column: destination_field}` (v0.7.9, #415) — first-class column rename applied just before the destination; use instead of aliasing in SQL |
 | Field mappings (compute / reshape a value) | `sync.computed_fields: {name: "<jinja>"}` (#763) — derived columns for **every** destination, applied before `field_mappings` / `mask`; a single-expression template keeps the value's Python type. `body_template` / `properties_template` remain for shaping the whole payload of the destinations that have them |
 | PII masking on a synced column | `sync.mask: {field: hash \| redact}` or `{field: {strategy: truncate, length: N}}` (v0.7.10, #427/#660) — obscures a field just before the destination without touching the source SQL |
@@ -68,11 +68,11 @@ Help the user migrate from an existing Reverse ETL tool (Census, Hightouch, Poly
 | User wants | drt mode | Notes |
 |------------|----------|-------|
 | "Re-send everything every run" | `full` | Default. Idempotent destinations only — REST API / Slack / file outputs. |
-| "Append new rows since last run" | `incremental` + `cursor_field` | Watermark-based. `--cursor-value` overrides for backfill. |
+| "Append new rows since last run" | `incremental` + `cursor_field` | Watermark-based. `--cursor-value` is for legacy/ad-hoc one-bound recovery and is refused when `sync.backfill` is configured. |
 | "Send added/changed rows without a cursor" | `upsert` + `incremental_strategy: diff` + `upsert_key` | Postgres/Snowflake/Databricks/BigQuery sources. Needs writable `managed_schema`; same-sync runs must not overlap; `--limit` never advances the baseline. |
 | "Upsert by key" | `upsert` + `upsert_key` | Census's most common "Update" shape. |
-| "Upsert by key AND delete rows removed from source" | `mirror` + `upsert_key` | Census's "Full Sync with Deletion" / Hightouch's "Mirror" semantic. All six SQL warehouse destinations. Use `tracked` for co-written tables (not BigQuery), or pair source diff with `mirror.strategy: diff` for exact removal keys. |
-| "Overwrite the destination table each run" | `replace` | Full rebuild on all six SQL warehouse destinations. `replace_strategy: swap` uses an atomic shadow-table cutover, including BigQuery copy jobs. |
+| "Upsert by key AND delete rows removed from source" | `mirror` + `upsert_key` | Census's "Full Sync with Deletion" / Hightouch's "Mirror" semantic. Supported on Postgres, MySQL, ClickHouse, Snowflake, Databricks, and BigQuery; SQL Server rejects mirror. Use `tracked` for co-written tables where supported, or pair source diff with `mirror.strategy: diff` where supported. |
+| "Overwrite the destination table each run" | `replace` | Full rebuild on Postgres, MySQL, ClickHouse, Snowflake, Databricks, BigQuery, and SQL Server. `replace_strategy: swap` uses an atomic shadow-table cutover on destinations that support it; SQL Server uses truncate only. |
 
 ### Auth migration
 
@@ -114,3 +114,7 @@ Then summarize:
 - `docs/llm/API_REFERENCE.md` — all destination types and fields
 - `docs/connectors/` — per-destination details (auth, supported modes)
 - `examples/postgres_to_postgres_mirror/` — runnable example for the `mirror` mode shape
+
+## Windowed backfill rollout
+
+`sync.backfill: {window, start, end?}` is only for `mode: incremental` cursor syncs using a non-empty `destination.upsert_key` and the proven keyed merge/upsert backfill capability on PostgreSQL, MySQL, Snowflake, Databricks, or BigQuery; Snowflake, Databricks, and BigQuery also require `destination.mode: merge`. It is not for `incremental_strategy: diff`, blind/API/message/file destinations, or unsupported connectors. It executes only through `drt run` and MCP `drt_run_sync`. Dry-run/diff, `--limit`, `--cursor-value`, `--full-refresh`, build, serve, library calls, Airflow/Prefect/Dagster, test, plan/apply, exact replay, and retry are unsupported and must be reported as refusals, not workarounds. Use `drt state reset`, never hand-edit checkpoint files; same-sync concurrent runs and downgrading against backfill-written state are unsupported.

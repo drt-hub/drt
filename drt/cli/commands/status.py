@@ -157,10 +157,12 @@ def _check_freshness(
     being rolled out. Selected syncs without ``on_stale`` are listed as
     *unmonitored* so a partial rollout is visible.
     """
+    from pydantic import ValidationError
+
     from drt.alerts.dispatcher import dispatch_targets
     from drt.cli._selection import SelectionError, select_syncs
     from drt.config.models import SlackAlertConfig
-    from drt.config.parser import load_project, load_syncs
+    from drt.config.parser import format_validation_error, load_project, load_syncs
     from drt.engine.freshness import evaluate_freshness, has_failure
     from drt.state._integrity import collect_unreadable as collect_unreadable_evidence
     from drt.state.factory import build_state_bundle
@@ -169,6 +171,9 @@ def _check_freshness(
     try:
         project = load_project(project_dir)
         syncs = select_syncs(load_syncs(project_dir), select)
+    except ValidationError as e:
+        typer.echo(f"drt status --check: ValidationError: {format_validation_error(e)}", err=True)
+        raise typer.Exit(1) from e
     except (FileNotFoundError, ValueError, SelectionError) as e:
         typer.echo(f"drt status --check: {type(e).__name__}: {e}", err=True)
         raise typer.Exit(1) from e
@@ -261,8 +266,6 @@ def _check_freshness(
 
 def _print_history(*, sync_name: str | None, limit: int, output: str) -> None:
     """Render ``drt status --history`` output for one or all syncs."""
-    from dataclasses import asdict
-
     from drt.config.base import ProjectConfig
     from drt.config.parser import load_project
     from drt.state.factory import build_state_bundle
@@ -280,7 +283,7 @@ def _print_history(*, sync_name: str | None, limit: int, output: str) -> None:
     if output == "json":
         print(
             json.dumps(
-                {"entries": [asdict(e) for e in entries]},
+                {"entries": [e.to_json_dict() for e in entries]},
                 indent=2,
                 default=str,
             )

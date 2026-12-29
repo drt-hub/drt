@@ -12,7 +12,8 @@ replay verbatim) — no source extraction or profile resolution involved.
 from __future__ import annotations
 
 import logging
-from collections.abc import Iterator
+import time
+from collections.abc import Callable, Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -30,9 +31,27 @@ if TYPE_CHECKING:
     from drt.state.idempotency import IdempotencyLedger
 
 
+class RetryNotSupportedError(ValueError):
+    """The sync's configuration has no safe Dead Letter Queue replay."""
+
+
 def _chunks(items: list[DeadLetter], size: int) -> list[list[DeadLetter]]:
     size = max(1, size)
     return [items[i : i + size] for i in range(0, len(items), size)]
+
+
+def _hook_source_type(project: ProjectConfig | None, sync: SyncConfig) -> str | None:
+    """Resolve only the source type needed for a BigQuery hook rejection."""
+    if project is None or not (
+        sync.sync.hooks is not None or project.on_run_start or project.on_run_end
+    ):
+        return None
+    try:
+        from drt.config.credentials import load_profile
+
+        return load_profile(project.profile).type
+    except Exception:  # noqa: BLE001 - retry must retain its existing fallback
+        return None
 
 
 def replay_dead_letters(
@@ -43,6 +62,69 @@ def replay_dead_letters(
     dry_run: bool = False,
     clear: bool = False,
     project_dir: Path = Path("."),
+    hook_entry_point: str = "drt retry",
+) -> dict[str, Any]:
+    """Inspect / replay / clear a sync's Dead Letter Queue (see ``_replay_dead_letters``).
+
+    Closes the destination's per-run write state afterwards, on success and on
+    error alike — the same ``reset_write_state`` hook ``run_sync`` calls from its
+    ``finally``. A destination that holds a client across ``load()`` calls
+    (e.g. Kafka's producer) would otherwise never release it. Only the reset
+    hook runs here, deliberately not ``finalize_sync``: that hook performs the
+    sync's end-of-run work (mirror deletes, swap cutover, managed-table DDL),
+    which must not be driven by a replay of a handful of dead letters.
+    """
+    from drt.engine.sync import ensure_sync_hooks_allowed
+
+    ensure_sync_hooks_allowed(
+        sync,
+        allow_hooks=False,
+        entry_point=hook_entry_point,
+        project=project,
+        source_type=_hook_source_type(project, sync),
+    )
+    from drt.cli._helpers import get_destination
+
+    acquired: list[Any] = []
+
+    def acquire() -> Any:
+        destination = get_destination(sync)
+        acquired.append(destination)
+        return destination
+
+    try:
+        return _replay_dead_letters(
+            sync,
+            acquire,
+            project=project,
+            limit=limit,
+            dry_run=dry_run,
+            clear=clear,
+            project_dir=project_dir,
+            hook_entry_point=hook_entry_point,
+        )
+    finally:
+        for destination in acquired:
+            resetter = getattr(destination, "reset_write_state", None)
+            if callable(resetter):
+                try:
+                    resetter(sync.destination, sync.sync)
+                except Exception as exc:  # noqa: BLE001 — best-effort, as in run_sync
+                    logging.getLogger(__name__).warning(
+                        "Write-state reset after retry failed for sync=%r: %s", sync.name, exc
+                    )
+
+
+def _replay_dead_letters(
+    sync: SyncConfig,
+    acquire_destination: Callable[[], Any],
+    *,
+    project: ProjectConfig | None = None,
+    limit: int | None = None,
+    dry_run: bool = False,
+    clear: bool = False,
+    project_dir: Path = Path("."),
+    hook_entry_point: str = "drt retry",
 ) -> dict[str, Any]:
     """Inspect / replay / clear a sync's Dead Letter Queue.
 
@@ -57,7 +139,14 @@ def replay_dead_letters(
         - ``"ok"``       — records replayed; see ``succeeded`` / ``still_failing``
         - ``"failed"``   — a staged destination failed during ``finalize()``
     """
-    from drt.cli._helpers import get_destination
+    from drt.ai import ensure_ai_execution_allowed
+
+    ensure_ai_execution_allowed(sync, dry_run=dry_run, entrypoint="retry")
+    if sync.sync.backfill is not None and not dry_run and not clear:
+        raise ValueError(
+            "drt retry does not support sync.backfill yet; rerun the sync so it resumes "
+            "from its last completed window checkpoint (ADR 0021 slice 6 adds replay support)."
+        )
     from drt.config.base import ProjectConfig
     from drt.config.parser import load_project
     from drt.destinations.base import StagedDestination
@@ -76,6 +165,15 @@ def replay_dead_letters(
             if (project_dir / "drt_project.yml").exists()
             else ProjectConfig(name="drt")
         )
+    from drt.engine.sync import ensure_sync_hooks_allowed
+
+    ensure_sync_hooks_allowed(
+        sync,
+        allow_hooks=False,
+        entry_point=hook_entry_point,
+        project=project,
+        source_type=_hook_source_type(project, sync),
+    )
     bundle = build_state_bundle(project, project_dir)
     store = bundle.dlq
     entries = store.read(sync.name)
@@ -91,6 +189,18 @@ def replay_dead_letters(
             "status": "cleared",
         }
 
+    if sync.sync.mode == "replace":
+        # ADR 0030: the queue is a subset of the source. A fresh destination would
+        # truncate the target again before its first batch (deleting every row the
+        # run delivered), or fill a swap shadow that a retry never cuts over.
+        raise RetryNotSupportedError(
+            f"drt retry does not support sync.mode: replace (sync '{sync.name}', "
+            f"{len(entries)} queued record(s)). Replaying only the queued records would "
+            "empty the table first, or never reach it with replace_strategy: swap. Fix the "
+            f"cause and run `drt run --select {sync.name}` instead, which reloads every row, "
+            f"then discard the queue with `drt retry {sync.name} --clear`."
+        )
+
     to_retry = entries if limit is None else entries[:limit]
     untouched = [] if limit is None else entries[limit:]
 
@@ -103,17 +213,50 @@ def replay_dead_letters(
             "status": "dry_run",
         }
 
-    dest = get_destination(sync)
+    dest = acquire_destination()
+    from drt.engine.contract import declared_destination_types
+
+    retry_started_at = datetime.now(timezone.utc).isoformat()
+    retry_t0 = time.perf_counter()
+    sync.sync._executed_ddl = []
+    sync.sync._source_column_types = declared_destination_types(
+        sync.columns, sync.sync.field_mappings, sync.sync.mask
+    )
+
+    def record_retry_ddl(status: str, synced: int, failed: int, errors: list[str]) -> None:
+        """Audit only retries that actually changed destination schema."""
+        if not sync.sync._executed_ddl:
+            return
+        from drt.state.history import HistoryEntry
+
+        try:
+            bundle.history.append(
+                HistoryEntry(
+                    sync_name=sync.name,
+                    started_at=retry_started_at,
+                    completed_at=datetime.now(timezone.utc).isoformat(),
+                    duration_seconds=time.perf_counter() - retry_t0,
+                    status=status,
+                    records_synced=synced,
+                    records_failed=failed,
+                    errors=errors[:5],
+                    ddl=list(sync.sync._executed_ddl),
+                )
+            )
+            bundle.history.prune(sync.name, project.history.retention_days)
+        except Exception as exc:  # noqa: BLE001 — history is best-effort
+            logging.getLogger(__name__).warning(
+                "history append for DLQ retry DDL failed for sync=%r: %s", sync.name, exc
+            )
 
     # Idempotency ledger + compliance audit log (#1099/#1100 via #1118).
     # Mirrors run_sync()'s own exclusion (drt/engine/sync.py): a staged
-    # destination's or swap-mode replace's per-call "success" isn't a
-    # trustworthy delivery signal until finalize()/the shadow-table cutover,
-    # so neither feature applies to those destination shapes here either —
-    # applying them where the engine itself refuses would be an asymmetry
-    # baked into audit rows that's much harder to unwind later.
-    _swap_mode = sync.sync.mode == "replace" and sync.sync.replace_strategy == "swap"
-    ledger_audit_applicable = not isinstance(dest, StagedDestination) and not _swap_mode
+    # destination's per-call "success" isn't a trustworthy delivery signal until
+    # finalize(), so neither feature applies here either — applying them where
+    # the engine itself refuses would be an asymmetry baked into audit rows
+    # that's much harder to unwind later. (Swap-mode replace, the engine's other
+    # exclusion, was refused above.)
+    ledger_audit_applicable = not isinstance(dest, StagedDestination)
     idempotency_ledger: IdempotencyLedger | None = (
         bundle.ledger if ledger_audit_applicable else None
     )
@@ -194,9 +337,10 @@ def replay_dead_letters(
         # finalize() covers the full accumulated staging set. Whether
         # RowError.batch_index is global across to_retry or local to the
         # individual stage() chunk it came from is not defined by the
-        # StagedDestination Protocol — the correlation loop below only trusts
-        # it when this whole set was staged in a single chunk, where the two
-        # conventions coincide (see the guard there for the multi-chunk case).
+        # StagedDestination Protocol. Salesforce match policies are the
+        # explicit exception: their Bulk failed-results rows are correlated to
+        # the full staged input by SalesforceBulkDestination, so its strict
+        # update_only/create_only indices are globally meaningful.
         retry_groups = iter([(to_retry, result)])
     else:
         # Keep load() result processing interleaved with each call, preserving
@@ -285,9 +429,34 @@ def replay_dead_letters(
                     for e in result.row_errors
                     if 0 <= e.batch_index < len(retry_group)
                 }
-                pinpointed = len(failed_idx) == result.failed
+                pinpointed = len(failed_idx) == result.failed and result.total == len(retry_group)
+                # A destination that stops after a failure (``on_error: fail``)
+                # can name never-attempted records through ``unattempted``. Trust
+                # that attribution only when it exactly accounts for every skip
+                # not explained by ``skipped_no_match``; otherwise retain the
+                # whole group, preserving the legacy fail-closed behavior.
+                unattempted_skip_count = result.skipped - result.skipped_no_match
+                unattempted_skips = unattempted_skip_count > 0
+                unattempted_idx = set(result.unattempted)
+                attributed_unattempted = (
+                    unattempted_skips
+                    and len(unattempted_idx) == len(result.unattempted)
+                    and len(unattempted_idx) == unattempted_skip_count
+                    and all(0 <= i < len(retry_group) for i in unattempted_idx)
+                    and unattempted_idx.isdisjoint(failed_idx)
+                )
+                if unattempted_skips and not attributed_unattempted:
+                    pinpointed = False
+                    unattempted_idx.clear()
                 if isinstance(dest, StagedDestination):
-                    if len(retry_group) > sync.sync.batch_size:
+                    if sync.destination.type == "salesforce_bulk":
+                        # Salesforce Bulk sets this only after mapping every
+                        # failed-results row to exactly one global staged
+                        # index. This lets the default upsert path retain
+                        # successful append rows while duplicate or malformed
+                        # results stay fail-closed in the DLQ.
+                        pinpointed = pinpointed and result.row_error_indices_trustworthy
+                    elif len(retry_group) > sync.sync.batch_size:
                         # StagedDestination's Protocol (drt/destinations/base.py)
                         # does not define whether RowError.batch_index from
                         # finalize() is local to the individual stage() call it
@@ -304,18 +473,10 @@ def replay_dead_letters(
                         # when there was only one stage() call — so only the
                         # multi-chunk case falls back here.
                         pinpointed = False
-                    elif sync.destination.type == "salesforce_bulk":
-                        # Salesforce's failed-results CSV does not expose the
-                        # original accumulated-list position; its destination
-                        # currently emits 0 for every RowError.batch_index
-                        # regardless of chunk count. Even a single-chunk retry's
-                        # one such error therefore cannot safely identify record
-                        # 0 as the failed source row.
-                        pinpointed = False
                 err_by_idx = {e.batch_index: e for e in result.row_errors}
 
                 for i, entry in enumerate(retry_group):
-                    if pinpointed and i not in failed_idx:
+                    if pinpointed and i not in failed_idx and i not in unattempted_idx:
                         succeeded += 1
                         remove_ids.add(entry.id)
                         if i in confirmed_idx:
@@ -328,11 +489,22 @@ def replay_dead_letters(
                         error_message=(
                             err.error_message
                             if err is not None
-                            else (result.errors[0] if result.errors else "retry failed")
+                            else (
+                                "not attempted: the destination stopped after a failure"
+                                if i in unattempted_idx
+                                or (unattempted_skips and not attributed_unattempted)
+                                else (result.errors[0] if result.errors else "retry failed")
+                            )
                         ),
                         http_status=err.http_status if err is not None else None,
                         timestamp=entry.timestamp,  # preserve first-seen time
-                        attempts=entry.attempts + 1,
+                        # A row the destination never reached (attributed unattempted)
+                        # was not retried, so it must not look closer to "unrecoverable".
+                        attempts=(
+                            entry.attempts
+                            if pinpointed and err is None and i in unattempted_idx
+                            else entry.attempts + 1
+                        ),
                         # Preserve the *original* failure's run correlation, not
                         # this retry's (there isn't one — retry has no
                         # sync_run_id of its own) — matches metadata_columns'
@@ -399,7 +571,7 @@ def replay_dead_letters(
             # above -- does it count as processed for the except block's
             # legacy-duplicate-id guard.
             processed_count += len(retry_group)
-    except Exception:
+    except Exception as exc:
         # A later chunk's dest.load() raised (documented, uncaught contract --
         # drt/destinations/base.py) before the final reconcile() below could
         # run. Persist whatever remove_ids/updates were already accumulated
@@ -436,6 +608,12 @@ def replay_dead_letters(
                 sync.name,
                 reconcile_exc,
             )
+        record_retry_ddl(
+            "partial" if succeeded else "failed",
+            succeeded,
+            max(len(to_retry) - succeeded, 1),
+            [f"{type(exc).__name__}: {exc}"],
+        )
         raise
 
     # reconcile() (#955) re-reads the queue itself rather than trusting the
@@ -453,7 +631,9 @@ def replay_dead_letters(
     final = store.reconcile(
         sync.name, remove_ids=remove_ids - {e.id for e in untouched}, updates=updates
     )
-    return {
+    status = "success" if failed_again == 0 else ("partial" if succeeded else "failed")
+    record_retry_ddl(status, succeeded, failed_again, [])
+    summary = {
         "sync": sync.name,
         "queued": len(entries),
         "retried": len(to_retry),
@@ -463,6 +643,9 @@ def replay_dead_letters(
         "remaining_depth": len(final),
         "status": "ok",
     }
+    if sync.sync._executed_ddl:
+        summary["ddl"] = list(sync.sync._executed_ddl)
+    return summary
 
 
 @app.command()
@@ -503,13 +686,17 @@ def retry(
     # same fallback every other state/DLQ surface (MCP's
     # load_project_for_state()) already gives a directory that only has
     # syncs/ + .drt/dlq/ with no project file.
-    summary = replay_dead_letters(
-        sync,
-        limit=limit,
-        dry_run=dry_run,
-        clear=clear,
-        project_dir=Path("."),
-    )
+    try:
+        summary = replay_dead_letters(
+            sync,
+            limit=limit,
+            dry_run=dry_run,
+            clear=clear,
+            project_dir=Path("."),
+        )
+    except RetryNotSupportedError as exc:
+        print_error(str(exc))
+        raise typer.Exit(1) from exc
     status = summary["status"]
 
     if status == "empty":
@@ -542,6 +729,8 @@ def retry(
         f"[{style}]Retry complete for '{sync_name}': "
         f"{summary['succeeded']} succeeded, {summary['still_failing']} still failing.[/{style}]"
     )
+    for statement in summary.get("ddl", []):
+        console.print(f"  DDL executed: {statement}", markup=False)
     if summary.get("skipped_duplicate"):
         console.print(
             f"[dim]{summary['skipped_duplicate']} record(s) skipped (already delivered) "

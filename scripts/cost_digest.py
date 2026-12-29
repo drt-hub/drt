@@ -63,9 +63,7 @@ def snowflake_mtd_credits() -> float | None:
         # Key-pair auth (TYPE = SERVICE user) — the connector wants DER bytes.
         from cryptography.hazmat.primitives import serialization
 
-        key = serialization.load_pem_private_key(
-            private_key_pem.encode(), password=None
-        )
+        key = serialization.load_pem_private_key(private_key_pem.encode(), password=None)
         auth["private_key"] = key.private_bytes(
             encoding=serialization.Encoding.DER,
             format=serialization.PrivateFormat.PKCS8,
@@ -74,9 +72,7 @@ def snowflake_mtd_credits() -> float | None:
     else:
         auth["password"] = password
 
-    conn = snowflake.connector.connect(
-        account=account, user=user, warehouse=warehouse, **auth
-    )
+    conn = snowflake.connector.connect(account=account, user=user, warehouse=warehouse, **auth)
     try:
         cur = conn.cursor()
         cur.execute(

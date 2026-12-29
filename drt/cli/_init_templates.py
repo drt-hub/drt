@@ -57,6 +57,18 @@ TEMPLATES: dict[str, TemplateInfo] = {
             "Run for real: `drt run`",
         ),
     ),
+    "ai_enrich_dry_run": TemplateInfo(
+        name="ai_enrich_dry_run",
+        description="DuckDB → AI enrichment preview (Anthropic; dry-run before spend)",
+        next_steps=(
+            "Install the optional dependencies: `pip install 'drt-core\\[duckdb,ai]'`.",
+            "Configure a `duckdb` profile named `default` or edit the generated project profile.",
+            "Seed the source table named `customers` before validating the sync.",
+            "Set `ANTHROPIC_API_KEY` for Anthropic token counting; `drt run --dry-run` "
+            "never generates model output.",
+            "Run for real only after review: `drt run` (Anthropic usage can cost money).",
+        ),
+    ),
     "postgres_to_slack": TemplateInfo(
         name="postgres_to_slack",
         description="PostgreSQL → Slack webhook (operational alerts)",

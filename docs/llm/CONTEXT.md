@@ -2,6 +2,9 @@
 
 This document is optimized for LLM consumption. It gives you the full context needed to help users configure, debug, and extend drt.
 
+For the generated SQL/warehouse destination capability matrix, including test evidence tiers,
+see [`docs/guides/destination-capability-matrix.md`](../guides/destination-capability-matrix.md).
+
 ## What is drt?
 
 **drt** (data reverse tool) is a CLI tool that syncs data from a data warehouse to external services, declaratively via YAML.
@@ -14,7 +17,14 @@ dlt (load into DWH) → dbt (transform) → drt (activate out of DWH)
 - **Tagline:** "Reverse ETL as code — no UI, no lock-in, no per-row bill."
 - **Install:** `pip install drt-core` or `uv add drt-core`
 - **Package name:** `drt-core` (PyPI) — CLI command is `drt`
-- **Current version:** v1.2.1
+- **Current version:** v1.5
+
+## What shipped in v1.5
+
+- `sync.ai` supports Anthropic realtime enrichment on `drt run`; `drt run --dry-run` renders prompts and estimates input tokens without generating model output, with `max_rows` and `max_input_tokens` guards.
+- `sync.hooks.pre_extract` runs ordered SQL before extraction on the normal `drt run` path for supported SQL sources.
+- DuckDB supports a local destination with `insert`, keyed `merge`, and destination-strategy `mirror`, plus opt-in managed tables with `manage_table` / `on_schema_change`.
+- SQL Server supports a keyed destination `merge` using env-var credentials and a matching PRIMARY KEY or UNIQUE constraint, plus opt-in managed tables with `manage_table` / `on_schema_change`.
 
 ## What drt is NOT
 
@@ -71,7 +81,7 @@ my-project/
 | Source | Extra | Notes |
 |--------|-------|-------|
 | BigQuery | `drt-core[bigquery]` | Uses ADC or keyfile. Supports `location` and `managed_schema` |
-| DuckDB | (core) | Local `.duckdb` file |
+| DuckDB | `drt-core[duckdb]` | Local `.duckdb` source file; destination supports `insert`, keyed `merge`, destination-strategy `mirror`, and optional managed tables |
 | SQLite | (core) | Built-in `sqlite3`, no extra dependencies. Local `.sqlite` files or `:memory:` |
 | PostgreSQL | `drt-core[postgres]` | Supports `managed_schema` for drt-owned bookkeeping tables |
 | Redshift | `drt-core[redshift]` | PostgreSQL wire protocol via psycopg2. Supports `schema` (search_path). Port defaults to 5439. |
@@ -108,6 +118,8 @@ default:
 | Google Sheets | `google_sheets` | Overwrite or append. Requires `drt-core[sheets]` |
 | PostgreSQL (upsert) | `postgres` | INSERT ... ON CONFLICT DO UPDATE. Requires `drt-core[postgres]` |
 | MySQL (upsert) | `mysql` | INSERT ... ON DUPLICATE KEY UPDATE. Requires `drt-core[mysql]` |
+| SQL Server (upsert) | `sqlserver` | Transaction-scoped keyed merge. Requires `drt-core[sqlserver]` and a PRIMARY KEY or UNIQUE constraint on `upsert_key` |
+| DuckDB (local) | `duckdb` | Local table with `insert`, keyed `merge`, or destination-strategy `mirror`; managed tables are optional. Requires `drt-core[duckdb]` |
 | ClickHouse | `clickhouse` | HTTP client via clickhouse-connect. Requires `drt-core[clickhouse]` |
 | Parquet file | `parquet` | Local Parquet files. Requires `drt-core[parquet]` |
 | CSV/JSON/JSONL file | `file` | Local files, no extra dependencies |
@@ -146,10 +158,15 @@ drt validate                      # validate all sync YAMLs
 drt run                           # run all syncs
 drt run --select <sync-name>      # run one sync
 drt run --dry-run                 # preview without writing data
+                                   # pre_extract SQL hooks are skipped in dry-run/plan/exact/backfill
 drt plan <sync> --out plan.json   # save the full, reviewable change set (read-only; v1.2, #1216)
 drt apply plan.json               # apply a plan only if recomputing it gives the same change set (#1217)
 drt plan --all --out-dir plans    # plan every sync (CI); `drt apply plans/` applies the directory (#1219)
 drt deploy github-actions --with-plan  # scaffold the PR plan comment + apply-on-merge workflows (#1219)
+drt plan <sync> --include-values --recipient age1...  # also write an age-encrypted payload next to the plan (opt-in, v1.3, #1221)
+drt apply plan.json --exact        # write exactly the staged rows (CLI only, not MCP); sidecar deleted after success
+drt status --check                 # exit 1 when a sync is stale or never ran (alerts.on_stale, v1.3, #1224)
+drt deploy cloud-run-job | k8s-cronjob  # scheduler scaffolds + docs/guides/scheduling.md (v1.3, #1225)
 drt run --verbose                 # show row-level error details on failure
 drt run --output json             # structured JSON output for CI/scripting
 drt run --log-format json         # structured JSON logging to stderr
@@ -163,7 +180,8 @@ drt run --failed                  # re-run only syncs whose last status != succe
 drt run --limit 10                # sampled run (#774): extract at most N rows; watermark does NOT advance; refused for mirror/replace
 drt run --fail-fast               # stop scheduling after first failure (#775); remaining syncs report status=skipped; also on drt test
 drt run --threads 4               # parallel sync execution
-drt run --cursor-value '2026-01-01 00:00:00'  # override watermark cursor for backfill
+drt run --cursor-value '2026-01-01 00:00:00'  # legacy/ad-hoc one-bound recovery; refused by sync.backfill
+drt run --select <sync> --backfill-start 2026-01-01T00:00:00Z --backfill-end 2026-02-01T00:00:00Z  # range override for exactly one sync.backfill sync (ADR 0021 s5); never moves the checkpoint back
 # drt run also writes target/drt/run_results.json (#778) -- dbt run_results.json-style durable per-invocation record, independent of --output (written in text mode too), for every invocation that resolves a sync list (including no-op runs) -- NOT written for a preflight failure before syncs are known (bad project/profile/vars, --diff without --dry-run), matching dbt's own run_results.json. Reuses the same per-sync entries --output json's syncs array builds, minus raw error text (dropped, not redacted -- error_type/error_stage/error_suggestion stay). --target-path <dir> relocates it (default target/drt/, deliberately not dbt's own target/)
 drt test                          # run post-sync validation tests
 drt test --select <sync-name>     # test a specific sync
@@ -176,12 +194,16 @@ drt destinations                  # list available destination connectors
 drt plugins list                  # list installed entry-point plugins and load failures (#297/#997)
 drt status                        # show recent sync results
 drt status --output json          # JSON output for status
-drt mcp run                       # start MCP server (requires drt-core[mcp])
+drt mcp run                       # start MCP server (requires drt-core[mcp]); hooks/AI are off by default
+drt mcp run --allow-hooks         # server-owner opt-in for configured SQL hooks; not an MCP tool argument
+drt mcp run --allow-ai-execution  # server-owner opt-in for configured realtime AI calls; not an MCP tool argument
 drt serve --port 8080             # HTTP webhook endpoint — POST /sync/<name> answers 202 + run id (poll GET /runs/<id>, or ?wait=true for the result); same-sync triggers coalesce, different syncs run concurrently, nothing accepted is dropped (#854). Auth: --auth none|bearer|hmac|oidc, applied to every route except GET /health (GET /runs/<id> included; under hmac a POST signs its raw body while a GET signs the request path under a derived key, so a signature is bound to one run id and cannot be replayed as a POST, #936)
+drt serve --allow-hooks          # server-owner opt-in for configured SQL hooks; off by default
+drt serve --allow-ai-execution   # server-owner opt-in for configured realtime AI calls; off by default
 drt serve --auth oidc --oidc-audience <aud> --oidc-email <email>  # OIDC JWT verification for Pub/Sub push (#903) — needs drt-core[serve-oidc]; verifies signature against Google's rotating public keys, requires email_verified:true for --oidc-email, fails closed (401) if the extra isn't installed. Google-specific: no --oidc-issuer override, since verify_oauth2_token only ever fetches Google's own certs
 drt docs generate                 # static docs site to target/docs/ (html; also --format mermaid|json|dbt-exposures). dbt-exposures prints deterministic ref()-only dbt exposure YAML to stdout (#781). Destination labels are docs-safe by default (#696): object identity (table/channel/sheet/bucket) stays, endpoints/hosts/phones/emails do not
 drt docs generate --full-labels   # verbatim describe() labels + unredacted error text + runs[].approved_by — trusted/internal hosting only (#696/#698/#1222)
-drt docs generate --history-depth 20  # recent runs per sync embedded in the manifest from .drt/history (schema v2, #698; default 10, 0 disables, --no-state omits)
+drt docs generate --history-depth 20  # recent runs per sync embedded in the manifest from .drt/history (schema v2, #698; default 10, 0 disables, --no-state omits). Since v1.3.1 (manifest schema v7, ADR 0019) sync pages show that history (status, rows, plan_id, guard outcome, exact replay; approver only with --full-labels), destination and sync pages show `drt plan` coverage, the sync page says whether its column contract is hand-written or dbt-derived and shows manage_table / on_schema_change, and projects with 8+ syncs get an owner/maturity/tag filter. From v1.3.2 the Overview lists every sync in a table (name, destination, status, last run, plan coverage; cards on narrow screens) with the 8+ sync filter directly above it. With `source.type: postgres` (and `pip install drt-core[docs]`), v1.3.3 also lists the physical tables a raw-SQL model reads (manifest schema v8, `syncs[].sources`). `drt_get_manifest` returns the same manifest
 drt docs generate --inline        # html only: emit the whole catalog as ONE self-contained navigable HTML object — inlined CSS/JS + in-page (#hash) navigation (Elementary single-file model), zero sub-resource AND zero inter-object requests — so it renders and navigates on an authenticated object store (GCS storage.cloud.google.com / S3 presigned URLs) where per-object auth breaks the multi-file output's assets and cross-links (#818/#821). Display byte-identical to the default; default output stays multi-file
 drt deploy github-actions --schedule "40 3 * * *"  # scaffold .github/workflows/drt-sync.yml — drt-action wired, extras inferred, required secrets enumerated (#785)
 ```
@@ -200,20 +222,20 @@ drt mcp run   # starts stdio MCP server
 | Tool | Description |
 |------|-------------|
 | `drt_list_syncs` | Returns all sync definitions (name, model, destination type, mode) |
-| `drt_run_sync(sync_name, dry_run=False)` | Runs a sync; returns success/failed counts and errors |
-| `drt_run_test(sync_name=None, unit=False)` | Runs destination tests, or offline `unit_tests` when `unit=True` |
-| `drt_get_status(sync_name=None)` | Returns last run result(s); omit sync_name for all |
-| `drt_state_show(sync_name=None)` | Returns stored watermark and last-run state |
+| `drt_run_sync(sync_name, dry_run=False)` | Runs a sync; returns success/failed counts and errors. Configured SQL hooks and realtime AI require the MCP server to be started with the server-owner `--allow-hooks`/`--allow-ai-execution` flags; clients cannot enable them per call. Dry-run skips hooks; with the AI setting enabled, it may call the provider's token-count endpoint for rendered prompts but never generates model output. |
+| `drt_run_test(sync_name=None, unit=False)` | Runs destination tests, or offline `unit_tests` when `unit=True`; runtime values and raw errors are removed from the response |
+| `drt_get_status(sync_name=None)` | Returns last run result(s); cursor values and raw errors are redacted |
+| `drt_state_show(sync_name=None)` | Returns last-run state without the stored cursor value |
 | `drt_state_reset(...)` | Explicitly resets watermark, run, and/or tracked-mirror state |
 | `drt_plan(sync_name, redact_keys=False, max_entries=100)` | Read-only change set (keys, actions, counts, tripped guards) + `plan_id`; never row values |
 | `drt_apply(plan_id, approved_by, ...)` | Applies a plan fetched with `drt_plan` only if recomputing it matches; `approved_by` is mandatory; call only after a human approved |
-| `drt_get_history(sync_name=None, limit=20)` | Returns past execution entries |
-| `drt_validate()` | Validates all sync YAMLs; returns valid list and errors dict |
+| `drt_get_history(sync_name=None, limit=20)` | Returns past execution entries with cursor values removed and errors reduced to runtime categories |
+| `drt_validate()` | Validates all sync YAMLs; returns valid list and errors dict. `manifest_path`, when supplied, must resolve to a file inside the MCP project. |
 | `drt_get_schema(schema_type="sync")` | Returns JSON Schema for "sync" or "project" config |
 | `drt_list_connectors()` | Lists all available sources and destinations |
 | `drt_dlq(sync_name=None)` | Inspects failed records persisted for replay |
 | `drt_retry(sync_name, ...)` | Replays or clears a sync's DLQ |
-| `drt_get_manifest(...)` | Returns the machine-readable docs/lineage manifest |
+| `drt_get_manifest(...)` | Returns the machine-readable docs/lineage manifest. Runtime cursor values and error text stay redacted, even with `full_labels`; unsafe paths return a structured content-free error. |
 | `drt_list_profiles()` | Lists credential profile names and source types without secrets |
 | `drt_test_profile(name)` | Tests a source profile connection |
 | `drt_doctor()` | Returns structured environment diagnostics |
@@ -236,10 +258,12 @@ Community-maintained Dagster integration. Install: `pip install dagster-drt`
 from dagster import AssetExecutionContext, Definitions
 from dagster_drt import drt_assets, DagsterDrtResource, DagsterDrtTranslator
 
+
 # Basic usage — @drt_assets decorator + DagsterDrtResource
 @drt_assets(project_dir="path/to/drt-project")
 def my_syncs(context: AssetExecutionContext, drt: DagsterDrtResource):
     yield from drt.run(context=context)
+
 
 defs = Definitions(
     assets=[my_syncs],
@@ -248,6 +272,7 @@ defs = Definitions(
 
 # Pipes-based remote execution (Cloud Run, K8s, etc.)
 from dagster_drt import build_drt_asset_specs
+
 specs = build_drt_asset_specs(project_dir=".")
 # Use specs with @multi_asset + PipesClient
 ```
@@ -301,6 +326,7 @@ Slash command versions also available in `.claude/commands/` for manual installa
 - **Template variable**: Use `{{ cursor_value }}` (or `{{ watermark }}`) in model SQL for flexible WHERE placement. When present, auto-injection is skipped.
 - **Remote watermark storage**: For stateless environments (e.g., Cloud Run Jobs), set `sync.watermark.storage` to `gcs` or `bigquery` to persist cursor values externally instead of `.drt/state.json`.
 - **Overlap window** (#759): `sync.watermark.lag` re-reads a window behind the stored watermark (`"1 hour"` for timestamp cursors — same grammar as `freshness.max_age` — or a positive int for numeric cursors) so late-arriving rows are re-synced. Applies only to storage-sourced watermarks (never `--cursor-value` or `default_value`), and the persisted watermark itself is never lagged. Overlap rows are re-sent every run, so the destination must tolerate duplicates (e.g. `upsert_key`).
+- **Windowed backfill** (ADR 0021 slice 3): `sync.backfill: {window, start, end?}` on a cursor-based incremental sync executes sequential half-open `[low, high)` ranges and checkpoints the exclusive `high` only after complete extraction, exact destination outcome accounting, finalization, DLQ flush, and optional async acknowledgement. Empty windows advance; missing/null/out-of-range source cursors always fail. Resume reads the same store the checkpoint observer writes. Only `drt run` and MCP `drt_run_sync` execute it today. Dry-run/diff, limit/cursor/full-refresh overrides, build, serve, library default, Airflow/Prefect/Dagster, test, plan/apply, exact replay, and retry refuse before extraction. Same-sync concurrent runs and downgrade against backfill-written state are unsupported. Use `drt state reset`, not hand editing: `--runs` retains the cursor/boundary pair and `--watermark` clears both. A timestamp lag beyond the enabled ledger's seven-day retention warns about possible duplicate overlap delivery.
 - **REST API source** (#767): set `incremental: {start_param: updated_since}` on the `rest_api` profile — the engine hands the watermark to the source, which sends it as a request query param so the API filters server-side. Without `start_param`, `mode: incremental` re-extracts the full endpoint every run (warning logged).
 
 **Snapshot-diff incremental** (#755): For a model without a reliable cursor, set
@@ -321,27 +347,27 @@ same-sync runs must not overlap.
 - Set `sync.mode: replace`
 - `upsert_key` is not required (no conflict resolution needed)
 - Useful for junction/mapping tables where deleted source rows must be removed from destination
-- Supported by Postgres, MySQL, ClickHouse, Snowflake, Databricks, and
-  BigQuery. BigQuery uses load/copy jobs rather than `TRUNCATE TABLE`.
+- Supported by Postgres, MySQL, ClickHouse, Snowflake, Databricks, BigQuery, and
+  SQL Server. SQL Server's truncate strategy commits batches independently.
 - `replace_strategy: swap` uses a staging/shadow table for an atomic cutover
-  on supported warehouse destinations.
+  on supported warehouse destinations. SQL Server does not support it.
 
 **Mirror mode** (#340 — v0.7.7): Upsert every source row, then DELETE destination rows whose `upsert_key` tuple was not observed in the source — application-side differential delete. Lighter than `replace` (no TRUNCATE / re-insert), heavier than `upsert` (extra DELETE pass).
 - Set `sync.mode: mirror`
 - `destination.upsert_key` is **required** (used to identify which rows to DELETE)
-- Supported destinations: Postgres, MySQL, ClickHouse, Snowflake,
-  Databricks, and BigQuery.
+- Supported destinations: Postgres, MySQL, ClickHouse, Snowflake, Databricks,
+  and BigQuery.
 - **`strategy: destination` (default):** compares with the destination and is
   correct when drt owns the whole target. `scope: [parent_id]` can narrow
   deletes to parents observed in this run.
 - **`strategy: tracked`:** deletes only rows drt previously synced, using
   `_drt_synced_keys`; safe for co-written tables. It can be combined with
   `scope` on Postgres, MySQL, Snowflake, ClickHouse, and Databricks, but is
-  unsupported on BigQuery.
+  unsupported on BigQuery and SQL Server.
 - **`strategy: diff`:** deletes exactly the removal keys produced by
   `incremental_strategy: diff`; supported on every mirror-capable SQL
-  destination. It requires that incremental strategy and rejects `scope`
-  because the source removal set is already exact.
+  destination except SQL Server. It requires that incremental strategy and
+  rejects `scope` because the source removal set is already exact.
 - Safety: if the source produces no batches with records, the DELETE is skipped — a transient empty source can't wipe the destination
 
 ### Managed bookkeeping and shared state

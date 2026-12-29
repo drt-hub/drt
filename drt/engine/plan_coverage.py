@@ -15,8 +15,8 @@ unavailable whatever the destination.
 Status values:
 
 ``available``
-    The destination can be read back, so every sync mode (append, upsert/merge,
-    mirror, replace) can be planned with a true create/update/delete change set.
+    The destination can be read back, so every sync mode it implements can be
+    planned with a true create/update/delete change set.
 ``partial``
     Only some write shapes can be planned (an append-only ``mode: insert``, whose
     write is known exactly without reading the target).
@@ -64,13 +64,44 @@ _SQL_READ = PlanCoverage("available")
 _EVENT = "Event/message sink: there is no stored target state to diff."
 _OBJECT = "Writes whole files or objects; there are no keyed target rows to diff."
 _API = "Records live behind an API that could be read back by key (API-based diff, #472)."
+_PROFILE_EVENT_API = (
+    "Events and user/people profiles are written through an API that drt cannot read back "
+    "by key, so there is no plan."
+)
 
 PLAN_COVERAGE: dict[str, PlanCoverage] = {
-    "postgres": _SQL_READ,
-    "mysql": _SQL_READ,
+    "postgres": PlanCoverage(
+        "available", "Managed-table CREATE/ALTER statements are previewed without execution."
+    ),
+    "mysql": PlanCoverage(
+        "available", "Managed-table CREATE/ALTER statements are previewed without execution."
+    ),
     "snowflake": _SQL_READ,
     "databricks": _SQL_READ,
-    "clickhouse": _SQL_READ,
+    "sqlserver": PlanCoverage(
+        "partial",
+        "Append-only insert and merge can be planned; managed-table CREATE/ALTER statements "
+        "are previewed without execution. Truncate replace and runtime mirror are supported, "
+        "but mirror is not a target-read planning capability. "
+        "Merge diffs use exact-match-only "
+        "key comparisons for string keys; SQL Server collation-equivalent keys are not "
+        "identified in the dry-run diff.",
+    ),
+    "duckdb": PlanCoverage(
+        "available",
+        "Read-only keyed target rows make plans available for DuckDB's supported "
+        "destination modes (`insert` and `merge`) and sync modes (`full`, "
+        "`incremental`, `upsert`, and destination-strategy `mirror`); managed "
+        "CREATE/ALTER DDL is previewed without execution; `replace` remains "
+        "unsupported.",
+    ),
+    "clickhouse": PlanCoverage(
+        "available",
+        "Managed-table CREATE/ALTER statements are previewed for append/upsert-family syncs; "
+        "ClickHouse supports on_schema_change: fail, ignore, and append_new_columns; managed "
+        "mirror and replace configurations are rejected. Keyed dry-run reads are not supported; "
+        "the diff falls back to a full-table scan.",
+    ),
     "bigquery": PlanCoverage(
         "partial",
         "Only `mode: insert` (append-only) can be planned. `merge`, mirror and replace need a "
@@ -93,9 +124,9 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     "pipedrive": PlanCoverage("needs-api-diff", _API),
     "salesforce_bulk": PlanCoverage("needs-api-diff", _API),
     "zendesk": PlanCoverage("needs-api-diff", _API),
-    "amplitude": PlanCoverage("unavailable", _EVENT),
-    "mixpanel": PlanCoverage("unavailable", _EVENT),
-    "klaviyo": PlanCoverage("unavailable", _EVENT),
+    "amplitude": PlanCoverage("unavailable", _PROFILE_EVENT_API),
+    "mixpanel": PlanCoverage("unavailable", _PROFILE_EVENT_API),
+    "klaviyo": PlanCoverage("unavailable", _PROFILE_EVENT_API),
     "meta_conversions": PlanCoverage("unavailable", _EVENT),
     "google_ads": PlanCoverage("unavailable", "Conversion upload: " + _EVENT),
     "discord": PlanCoverage("unavailable", _EVENT),
@@ -105,6 +136,7 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     "sendgrid": PlanCoverage("unavailable", _EVENT),
     "twilio": PlanCoverage("unavailable", _EVENT),
     "sqs": PlanCoverage("unavailable", "Queue: " + _EVENT),
+    "kafka": PlanCoverage("unavailable", "Topic: " + _EVENT),
     "github_actions": PlanCoverage("unavailable", "Triggers a workflow run; " + _EVENT),
     "rest_api": PlanCoverage(
         "unavailable", "Generic HTTP endpoint: drt has no read-back contract for it."

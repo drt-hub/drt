@@ -43,6 +43,7 @@ class _World:
         self.deleted: list[dict[str, Any]] = []
         self.baseline: int | None = None
         self.api_reads: dict[str, int] | None = None
+        self.ddl: list[str] = []
         self.real_run_sync: Any = None
 
     def diff(self) -> DiffResult:
@@ -76,6 +77,7 @@ class _Result:
         self.failed = 1 if world.fail_writes and not dry_run else 0
         self.diff = world.diff()
         self.cursor_value_used = world.cursor
+        self.ddl = list(world.ddl)
         self._plan_payload_records = list(world.added)
 
 
@@ -559,6 +561,74 @@ def test_compute_plan_from_records_reports_missing_and_duplicate_syncs(
         compute_plan_from_records("orders_to_pg", [], project_dir=project)
 
 
+def test_compute_plan_from_records_reports_missing_project(tmp_path: Path) -> None:
+    from drt.cli._plan_runner import PlanCliError, compute_plan_from_records
+
+    with pytest.raises(PlanCliError) as exc_info:
+        compute_plan_from_records("orders_to_pg", [], project_dir=tmp_path)
+
+    assert str(exc_info.value) == (
+        f"drt_project.yml not found in {tmp_path}. Run `drt init` first."
+    )
+
+
+def test_compute_plan_from_records_wraps_profile_load_failure(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.cli._plan_runner import PlanCliError, compute_plan_from_records
+
+    def fail_profile(_name: str) -> None:
+        raise ValueError("profile configuration exploded")
+
+    monkeypatch.setattr("drt.config.credentials.load_profile", fail_profile)
+
+    with pytest.raises(PlanCliError) as exc_info:
+        compute_plan_from_records("orders_to_pg", [], project_dir=project)
+
+    assert str(exc_info.value) == "profile configuration exploded"
+
+
+def test_compute_plan_from_records_wraps_sync_load_failure(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.cli._plan_runner import PlanCliError, compute_plan_from_records
+
+    def fail_syncs(*_args: Any, **_kwargs: Any) -> None:
+        raise ValueError("sync configuration exploded")
+
+    monkeypatch.setattr("drt.config.parser.load_syncs", fail_syncs)
+
+    with pytest.raises(PlanCliError) as exc_info:
+        compute_plan_from_records("orders_to_pg", [], project_dir=project)
+
+    assert str(exc_info.value) == "sync configuration exploded"
+
+
+@pytest.mark.parametrize("planner_name", ["compute_plan", "compute_plan_from_records"])
+def test_plan_entry_points_wrap_hook_capability_errors_with_phase_and_connector(
+    project: Path, planner_name: str
+) -> None:
+    from drt.cli import _plan_runner
+
+    config = {
+        **SYNC_YML,
+        "destination": {"type": "rest_api", "url": "https://example.test"},
+        "sync": {"hooks": {"post_load": [{"sql": "SELECT 1"}]}},
+    }
+    (project / "syncs" / "orders_to_pg.yml").write_text(yaml.dump(config))
+
+    planner = getattr(_plan_runner, planner_name)
+    args = (
+        ("orders_to_pg", []) if planner_name == "compute_plan_from_records" else ("orders_to_pg",)
+    )
+    with pytest.raises(_plan_runner.PlanCliError) as exc_info:
+        planner(*args, project_dir=project)
+
+    assert str(exc_info.value) == (
+        "Invalid hook configuration: orders_to_pg: post_load is not supported for rest_api yet."
+    )
+
+
 def test_compute_plan_from_records_wraps_destination_diff_failure(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -584,6 +654,87 @@ def test_compute_plan_from_records_returns_known_unavailable_result(project: Pat
 
     assert not context.plan.available
     assert "match_policy" in str(context.plan.unavailable_reason)
+
+
+def test_compute_plan_from_records_reproduces_contract_declared_typed_ddl(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.cli import _plan_runner
+    from drt.destinations.base import TablePreparation
+    from drt.engine import diff as diff_module
+
+    cfg = {
+        **SYNC_YML,
+        "columns": [
+            {"name": "id", "type": "integer"},
+            {"name": "score", "type": "number"},
+        ],
+        "destination": {**SYNC_YML["destination"], "manage_table": True},
+        "sync": {"mode": "upsert", "batch_size": 1},
+    }
+    (project / "syncs" / "orders_to_pg.yml").write_text(yaml.dump(cfg))
+
+    class ManagedDestination:
+        calls = 0
+
+        def prepare_table(
+            self,
+            records: list[dict[str, Any]],
+            config: Any,
+            sync_options: Any,
+            *,
+            dry_run: bool,
+        ) -> TablePreparation:
+            del config
+            assert dry_run is True
+            assert sync_options._source_column_types == {
+                "id": "integer",
+                "score": "number",
+            }
+            self.calls += 1
+            ddl = (
+                ['CREATE TABLE IF NOT EXISTS "orders" ("id" BIGINT PRIMARY KEY)']
+                if self.calls == 1
+                else ['ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS "score" NUMERIC NULL']
+            )
+            return TablePreparation(records, ddl=ddl)
+
+        def reset_write_state(self, config: Any, sync_options: Any) -> None:
+            del config, sync_options
+
+    monkeypatch.setattr(_plan_runner, "get_destination", lambda _sync: ManagedDestination())
+    monkeypatch.setattr(
+        diff_module,
+        "compute_diff",
+        lambda records, *_a, **_k: DiffResult(
+            added=records, total_source_rows=len(records), total_destination_rows=0
+        ),
+    )
+
+    context = _plan_runner.compute_plan_from_records(
+        "orders_to_pg", [{"id": 1}, {"id": 2, "score": 3.5}], project_dir=project
+    )
+    assert context.plan.ddl == [
+        'CREATE TABLE IF NOT EXISTS "orders" ("id" BIGINT PRIMARY KEY)',
+        'ALTER TABLE "orders" ADD COLUMN IF NOT EXISTS "score" NUMERIC NULL',
+    ]
+
+
+def test_exact_apply_clearly_refuses_unreproducible_source_metadata_ddl(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.engine import diff as diff_module
+
+    world.ddl = ['CREATE TABLE IF NOT EXISTS "orders" ("id" BIGINT PRIMARY KEY)']
+    _exact_plan(project, monkeypatch)
+    monkeypatch.setattr(diff_module, "fetch_rows_by_keys", lambda *_a, **_k: [])
+
+    result = runner.invoke(app, ["apply", "plan.json", "--exact", "--auto-approve"])
+
+    assert result.exit_code == 1
+    assert "not stored in the replay payload" in result.output
+    assert "sync.columns" in result.output
+    assert _writes(world) == []
 
 
 def test_apply_artifact_drops_raw_exception_and_is_private(
@@ -738,6 +889,18 @@ def test_drift_aborts_before_any_write_and_reports_the_keys(project: Path, world
     assert result.exit_code == 1
     assert "no longer matches" in result.output
     assert '"id": 3' in result.output
+    assert _writes(world) == []
+
+
+def test_ddl_drift_aborts_before_any_write(project: Path, world: _World) -> None:
+    world.ddl = ['ALTER TABLE "orders" ADD COLUMN "region" TEXT']
+    _plan(project)
+    world.ddl = []
+
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 1
+    assert "destination schema changed" in result.output
     assert _writes(world) == []
 
 
@@ -1113,6 +1276,37 @@ def test_metadata_columns_do_not_break_planning_or_apply(project: Path, world: _
     _plan(project)
 
     assert runner.invoke(app, ["apply", "plan.json", "--auto-approve"]).exit_code == 0
+
+
+def test_apply_accepts_a_plan_with_the_legacy_no_hook_environment_hash(
+    project: Path, world: _World
+) -> None:
+    from drt.cli import _plan_runner
+    from drt.engine.plan import hash_value
+
+    _plan(project)
+    context = _plan_runner.compute_plan("orders_to_pg", project_dir=project)
+    legacy_sync = context.sync.model_dump(mode="json")
+    legacy_sync["sync"].pop("hooks", None)
+    legacy_sync["sync"].pop("ai", None)
+    legacy_environment_hash = hash_value(
+        {
+            "sync": legacy_sync,
+            "vars": context.project_vars or {},
+            "profile": _plan_runner._canonical_profile(context.profile),
+        },
+        context.plan.plan_key,
+    )
+
+    _forge(
+        project,
+        lambda document: document["fingerprints"].update(environment_hash=legacy_environment_hash),
+    )
+
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 0, result.output
+    assert len(_writes(world)) == 1
 
 
 @pytest.mark.parametrize("value", ["nan", "inf", "-1", "101"])

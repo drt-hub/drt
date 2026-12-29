@@ -7,6 +7,7 @@ the three ``destinations_*`` modules and consumed by :class:`SyncConfig`.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from difflib import get_close_matches
 from typing import Annotated, Any, Literal, get_args
 
 from pydantic import (
@@ -14,12 +15,16 @@ from pydantic import (
     ConfigDict,
     Discriminator,
     Field,
+    GetJsonSchemaHandler,
     PrivateAttr,
     SerializeAsAny,
     Tag,
     field_validator,
     model_validator,
 )
+from pydantic.json_schema import JsonSchemaValue
+
+from drt.config.ai import AiConfig
 
 # RateLimitConfig is defined in base.py (beside RetryConfig) because the
 # destination configs imported below now carry a rate_limit override; it is
@@ -44,6 +49,7 @@ from drt.config.destinations_saas import (
     HubSpotDestinationConfig,
     IntercomDestinationConfig,
     JiraDestinationConfig,
+    KafkaDestinationConfig,
     KlaviyoDestinationConfig,
     LinearDestinationConfig,
     MetaConversionsDestinationConfig,
@@ -64,10 +70,12 @@ from drt.config.destinations_sql import (
     BigQueryDestinationConfig,
     ClickHouseDestinationConfig,
     DatabricksDestinationConfig,
+    DuckDBDestinationConfig,
     ElasticsearchDestinationConfig,
     MySQLDestinationConfig,
     PostgresDestinationConfig,
     SnowflakeDestinationConfig,
+    SQLServerDestinationConfig,
 )
 from drt.config.destinations_storage import (
     AzureBlobDestinationConfig,
@@ -76,8 +84,171 @@ from drt.config.destinations_storage import (
     ParquetDestinationConfig,
     S3DestinationConfig,
 )
-from drt.config.duration import parse_duration
-from drt.templates.renderer import validate_template_syntax
+from drt.config.duration import DURATION_JSON_PATTERN, parse_duration
+from drt.config.hooks import SyncHooksConfig
+
+_DURATION_JSON_PATTERN = DURATION_JSON_PATTERN
+
+
+def _find_backfill_like_unknown_key(value: Any, known_fields: Iterable[str]) -> str | None:
+    """Return a likely misspelling of backfill without making models strict."""
+    if not isinstance(value, dict):
+        return None
+    known = set(known_fields)
+    for key in value:
+        if not isinstance(key, str) or key in known:
+            continue
+        normalized = key.casefold().rstrip("s_")
+        if get_close_matches(normalized, ("backfill",), n=1, cutoff=0.75):
+            return key
+    return None
+
+
+class BackfillConfig(BaseModel):
+    """Fixed-width cursor windows for an incremental backfill (ADR 0021).
+
+    Mode, incremental strategy, and watermark.default_value eligibility are
+    enforced at validation time by ``drt validate``.
+    """
+
+    model_config = ConfigDict(extra="forbid")
+
+    window: str | Annotated[int, Field(strict=True, gt=0)]
+    start: str | Annotated[int, Field(strict=True)]
+    end: str | Annotated[int, Field(strict=True)] | None = None
+
+    @classmethod
+    def __get_pydantic_json_schema__(
+        cls, core_schema: Any, handler: GetJsonSchemaHandler
+    ) -> JsonSchemaValue:
+        """Describe the two valid arithmetic families instead of loose unions."""
+        from drt.engine.backfill import MAX_INT64, MIN_INT64
+
+        schema = handler(core_schema)
+        for key in ("additionalProperties", "properties", "required", "type"):
+            schema.pop(key, None)
+        schema["oneOf"] = [
+            {
+                "title": "Timestamp backfill",
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "window": {
+                        "type": "string",
+                        "pattern": _DURATION_JSON_PATTERN,
+                        "description": "Positive compact or long duration.",
+                    },
+                    "start": {"type": "string", "format": "date-time"},
+                    "end": {
+                        "anyOf": [
+                            {"type": "string", "format": "date-time"},
+                            {"type": "null"},
+                        ],
+                        "default": None,
+                    },
+                },
+                "required": ["window", "start"],
+            },
+            {
+                "title": "Integer backfill",
+                "type": "object",
+                "additionalProperties": False,
+                "properties": {
+                    "window": {"type": "integer", "exclusiveMinimum": 0},
+                    "start": {
+                        "type": "integer",
+                        "minimum": MIN_INT64,
+                        "maximum": MAX_INT64,
+                    },
+                    "end": {
+                        "anyOf": [
+                            {
+                                "type": "integer",
+                                "minimum": MIN_INT64,
+                                "maximum": MAX_INT64,
+                            },
+                            {"type": "null"},
+                        ],
+                        "default": None,
+                    },
+                },
+                "required": ["window", "start"],
+            },
+        ]
+        return schema
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_non_integral_scalars(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        for field_name in ("window", "start", "end"):
+            field_value = value.get(field_name)
+            if field_value is None and field_name == "end":
+                continue
+            if isinstance(field_value, bool) or isinstance(field_value, float):
+                raise ValueError(
+                    f"sync.backfill.{field_name} must not be a boolean or float; "
+                    "use an ISO-8601 timestamp string or exact integer as appropriate."
+                )
+            if field_name == "window" and isinstance(field_value, int) and field_value <= 0:
+                raise ValueError(
+                    "sync.backfill.window must be a positive duration or positive integer."
+                )
+        return value
+
+    @model_validator(mode="after")
+    def _check_range_types_and_values(self) -> BackfillConfig:
+        from drt.engine.backfill import canonicalize_bound
+
+        if isinstance(self.window, bool):
+            raise ValueError(
+                "sync.backfill.window must be a positive duration or positive integer, not bool."
+            )
+
+        if isinstance(self.window, int):
+            if self.window <= 0:
+                raise ValueError("sync.backfill.window must be a positive integer.")
+            if isinstance(self.start, bool) or not isinstance(self.start, int):
+                raise ValueError(
+                    "sync.backfill.start must be an integer when sync.backfill.window is integer."
+                )
+            if self.end is not None and (
+                isinstance(self.end, bool) or not isinstance(self.end, int)
+            ):
+                raise ValueError(
+                    "sync.backfill.end must be an integer when sync.backfill.window is integer."
+                )
+            canonicalize_bound(self.start, field_name="sync.backfill.start")
+            if self.end is not None:
+                canonicalize_bound(self.end, field_name="sync.backfill.end")
+            if self.end is not None and self.start >= self.end:
+                raise ValueError(
+                    "sync.backfill.start must be less than sync.backfill.end (exclusive)."
+                )
+        else:
+            parse_duration(self.window, field_name="sync.backfill.window")
+            if not isinstance(self.start, str):
+                raise ValueError(
+                    "sync.backfill.start must be an ISO-8601 timestamp when "
+                    "sync.backfill.window is a duration."
+                )
+            if self.end is not None and not isinstance(self.end, str):
+                raise ValueError(
+                    "sync.backfill.end must be an ISO-8601 timestamp when "
+                    "sync.backfill.window is a duration."
+                )
+            canonical_start = canonicalize_bound(self.start, field_name="sync.backfill.start")
+            canonical_end = (
+                canonicalize_bound(self.end, field_name="sync.backfill.end")
+                if self.end is not None
+                else None
+            )
+            if canonical_end is not None and canonical_start >= canonical_end:
+                raise ValueError(
+                    "sync.backfill.start must be less than sync.backfill.end (exclusive)."
+                )
+        return self
 
 
 class WatermarkConfig(BaseModel):
@@ -183,6 +354,7 @@ class ColumnConfig(BaseModel):
     name: str = Field(min_length=1, json_schema_extra={"pattern": r"\S"})
     type: Literal["string", "number", "integer", "boolean", "timestamp", "date", "json"]
     description: str | None = None
+    _diagnostic_name: str | None = PrivateAttr(default=None)
 
     @field_validator("name")
     @classmethod
@@ -199,6 +371,10 @@ class ContractConfig(BaseModel):
 
     enforced: bool
     on_extra_columns: Literal["fail", "ignore", "drop"] = "fail"
+    # Omit for the existing hand-written ``columns:`` behavior. ``dbt`` is
+    # resolved by the config loader into that same columns structure before
+    # the engine sees the sync (#896).
+    source: Literal["dbt"] | None = None
 
 
 class GuardsConfig(BaseModel):
@@ -399,6 +575,8 @@ class SyncOptions(BaseModel):
     incremental_strategy: Literal["cursor", "diff"] = "cursor"
     diff: DiffConfig | None = None
     watermark: WatermarkConfig | None = None
+    backfill: BackfillConfig | None = None
+    hooks: SyncHooksConfig | None = None
     batch_size: int = Field(default=100, gt=0)
     rate_limit: RateLimitConfig = Field(default_factory=RateLimitConfig)
     retry: RetryConfig = Field(default_factory=RetryConfig)
@@ -426,6 +604,9 @@ class SyncOptions(BaseModel):
     # "truncate" = the first `length` characters. Null passes through; non-strings
     # are stringified first.
     mask: dict[str, MaskSpec] | None = None
+    # Declarative AI enrichment. Realtime execution is opt-in through the
+    # normal ``drt run`` path; skip_unchanged uses the additive state sidecar.
+    ai: AiConfig | None = None
     # Opt-in engine metadata columns (#762): see MetadataColumnsConfig.
     # Applied in the engine *last* of the payload transforms — after
     # computed_fields, field_mappings, and mask — since the column names
@@ -453,10 +634,14 @@ class SyncOptions(BaseModel):
     # touches the destination. When unset, the engine falls back to
     # `{{ row[upsert_key[0]] }}` (joined on ":" for a composite key) if the
     # destination config has one — this field's explicit value always wins.
+    # There is no default for a destination that overwrites by that key
+    # (postgres, mysql, `mode: merge`): it would skip every later change.
     # Deliberately excludes `run_id` from any default: the whole point of a
     # warehouse-persisted ledger is to recognize a duplicate *across*
     # separate `drt run` invocations (a retry tomorrow of a row sent today),
     # and folding run_id into the key would make every run's rows look new.
+    # Ignored with mode: replace and mode: mirror, which delete the rows a run
+    # does not send.
     idempotency_key: str | None = None
 
     # The owning sync's name, injected by SyncConfig after validation (not a
@@ -485,6 +670,11 @@ class SyncOptions(BaseModel):
     # prefix without changing the frozen hook signatures.
     _interrupted: bool = PrivateAttr(default=False)
 
+    # End-of-sync destructive finalization is opt-in only after the engine has
+    # seen a complete, failure-free load. This remains private so the frozen
+    # destination hook signature does not grow another argument.
+    _mirror_finalize_allowed: bool = PrivateAttr(default=True)
+
     # Run-time guard controls/results, injected by the engine for one run.
     # Kept private so neither is accepted from YAML and the frozen destination
     # hook signature does not grow another parameter.
@@ -500,11 +690,60 @@ class SyncOptions(BaseModel):
     # snapshot (including metadata_columns) in memory so it can be encrypted
     # directly into an exact-replay sidecar (#1221).
     _capture_plan_payload: bool = PrivateAttr(default=False)
+    # Managed destination table preview/execution state (#760). These are
+    # per-run signals shared with the diff/plan path without widening the
+    # frozen Destination Protocol.
+    _planning: bool = PrivateAttr(default=False)
+    _managed_table_missing: bool = PrivateAttr(default=False)
+    _managed_new_columns: set[str] = PrivateAttr(default_factory=set)
+    _managed_table_unavailable_reason: str | None = PrivateAttr(default=None)
+    _executed_ddl: list[str] = PrivateAttr(default_factory=list)
+    _source_column_types: dict[str, str] = PrivateAttr(default_factory=dict)
+    _source_column_metadata_loaded: bool = PrivateAttr(default=False)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_backfill_like_unknown_keys(cls, value: Any) -> Any:
+        key = _find_backfill_like_unknown_key(value, cls.model_fields)
+        if key is not None:
+            raise ValueError(f"Unknown sync key {key!r}; did you mean sync.backfill?")
+        return value
 
     @model_validator(mode="after")
     def _check_incremental_cursor(self) -> SyncOptions:
         if self.mode == "incremental" and not self.cursor_field:
             raise ValueError("cursor_field is required when mode is 'incremental'.")
+        return self
+
+    @model_validator(mode="after")
+    def _check_backfill_eligibility(self) -> SyncOptions:
+        if self.backfill is None:
+            return self
+        if self.hooks is not None:
+            raise ValueError(
+                "sync.backfill cannot be combined with sync.hooks in hook v1; "
+                "both features require incompatible checkpoint ordering."
+            )
+        if self.mode != "incremental":
+            raise ValueError("sync.backfill is valid only with mode: incremental.")
+        if self.incremental_strategy != "cursor":
+            raise ValueError(
+                "sync.backfill is not compatible with sync.incremental_strategy: diff; "
+                "use the default cursor strategy."
+            )
+        if self.watermark is not None and self.watermark.default_value is not None:
+            raise ValueError(
+                "sync.backfill cannot be combined with watermark.default_value; "
+                "sync.backfill.start is the first-run bound."
+            )
+        if self.cursor_field is not None and "." in self.cursor_field:
+            raise ValueError(
+                "nested cursor paths are not supported for windowed backfill; "
+                "expose the field as a top-level column in the model."
+            )
+        # CLI/MCP reject --limit with sync.backfill. The config model cannot
+        # see invocation flags, so the entry-point and engine checks own that
+        # range/option validation.
         return self
 
     @model_validator(mode="after")
@@ -540,6 +779,9 @@ class SyncOptions(BaseModel):
         ``on_error``. An empty field name is rejected too: it would produce a
         record key of ``""`` that no destination can address.
         """
+        if self.computed_fields:
+            from drt.templates.renderer import validate_template_syntax
+
         for name, template in (self.computed_fields or {}).items():
             if not name.strip():
                 raise ValueError("computed_fields keys must be non-empty field names.")
@@ -950,6 +1192,7 @@ DestinationConfig = Annotated[
     Annotated[RestApiDestinationConfig, Tag("rest_api")]
     | Annotated[SlackDestinationConfig, Tag("slack")]
     | Annotated[SQSDestinationConfig, Tag("sqs")]
+    | Annotated[KafkaDestinationConfig, Tag("kafka")]
     | Annotated[DiscordDestinationConfig, Tag("discord")]
     | Annotated[GitHubActionsDestinationConfig, Tag("github_actions")]
     | Annotated[HubSpotDestinationConfig, Tag("hubspot")]
@@ -962,6 +1205,7 @@ DestinationConfig = Annotated[
     | Annotated[GoogleSheetsDestinationConfig, Tag("google_sheets")]
     | Annotated[PostgresDestinationConfig, Tag("postgres")]
     | Annotated[MySQLDestinationConfig, Tag("mysql")]
+    | Annotated[SQLServerDestinationConfig, Tag("sqlserver")]
     | Annotated[TeamsDestinationConfig, Tag("teams")]
     | Annotated[JiraDestinationConfig, Tag("jira")]
     | Annotated[ClickHouseDestinationConfig, Tag("clickhouse")]
@@ -980,6 +1224,7 @@ DestinationConfig = Annotated[
     | Annotated[TwilioDestinationConfig, Tag("twilio")]
     | Annotated[SnowflakeDestinationConfig, Tag("snowflake")]
     | Annotated[DatabricksDestinationConfig, Tag("databricks")]
+    | Annotated[DuckDBDestinationConfig, Tag("duckdb")]
     | Annotated[ElasticsearchDestinationConfig, Tag("elasticsearch")]
     | Annotated[BigQueryDestinationConfig, Tag("bigquery")]
     | Annotated[AirtableDestinationConfig, Tag("airtable")]
@@ -1063,7 +1308,14 @@ class SyncConfig(BaseModel):
     model_config = ConfigDict(
         json_schema_extra={
             "if": {
-                "properties": {"contract": {"type": "object"}},
+                "properties": {
+                    "contract": {
+                        "not": {
+                            "properties": {"source": {"const": "dbt"}},
+                            "required": ["source"],
+                        }
+                    }
+                },
                 "required": ["contract"],
             },
             "then": {
@@ -1125,9 +1377,29 @@ class SyncConfig(BaseModel):
             )
         return self
 
+    # Snapshot of the dbt resolution performed by config loading. It prevents
+    # ``run``/``plan`` from re-reading a manifest that changes after the sync
+    # was loaded, while keeping derived data out of the public YAML model.
+    _dbt_relation_name: str | None = PrivateAttr(default=None)
+    _dbt_contract_resolved: bool = PrivateAttr(default=False)
+    # Documentation provenance for the resolved ``columns`` list. A dbt-source
+    # contract can still have an authored ``columns:`` block, which wins; the
+    # public catalog must describe the columns that actually won resolution.
+    _columns_source: Literal["dbt", "declared"] | None = PrivateAttr(default=None)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_misplaced_backfill_keys(cls, value: Any) -> Any:
+        key = _find_backfill_like_unknown_key(value, cls.model_fields)
+        if key is not None:
+            raise ValueError(
+                f"Top-level key {key!r} belongs under sync:; did you mean sync.backfill?"
+            )
+        return value
+
     @model_validator(mode="after")
     def _check_column_contract(self) -> SyncConfig:
-        if self.contract is not None and self.columns is None:
+        if self.contract is not None and self.contract.source != "dbt" and self.columns is None:
             raise ValueError("contract requires a non-empty columns declaration.")
         if self.columns is not None:
             names = [column.name for column in self.columns]
@@ -1139,11 +1411,116 @@ class SyncConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _check_ai_namespace_and_identity(self) -> SyncConfig:
+        """Reserve the nested ``row.ai`` output namespace before extraction."""
+        ai = self.sync.ai
+        if ai is None:
+            return self
+        if self.sync.mode in ("replace", "mirror"):
+            raise ValueError(
+                f"sync.ai cannot be combined with sync.mode: {self.sync.mode}; "
+                "replace/mirror can change the destination before an AI row failure "
+                "can be detected."
+            )
+        if self.sync.mode == "incremental" and getattr(self.destination, "mode", None) == "insert":
+            raise ValueError(
+                "sync.ai cannot be combined with mode: incremental and destination.mode: "
+                "insert; append-only AI replay is not idempotent. Use destination.mode: "
+                "merge with destination.upsert_key."
+            )
+        if ai.mode == "batch" and getattr(self.destination, "mode", None) == "insert":
+            raise ValueError(
+                "sync.ai mode: batch cannot be combined with append-only "
+                "destination.mode: insert; batch recovery requires a keyed/replay-safe "
+                "destination."
+            )
+        if self.sync.backfill is not None:
+            raise ValueError(
+                "sync.ai cannot be combined with sync.backfill; windowed backfill "
+                "does not support AI prompt preflight."
+            )
+        if ai.skip_unchanged and not ai.key and not getattr(self.destination, "upsert_key", None):
+            raise ValueError(
+                "sync.ai.skip_unchanged requires a stable row identity: set "
+                "sync.ai.key or destination.upsert_key; drt will not hash the whole row."
+            )
+
+        declared_names = {
+            *(column.name for column in self.columns or []),
+            *(self.sync.computed_fields or {}),
+            *(self.sync.field_mappings or {}),
+            *(self.sync.field_mappings or {}).values(),
+            *(getattr(self.destination, "upsert_key", None) or []),
+        }
+        metadata_columns = self.sync.metadata_columns
+        if metadata_columns is not None:
+            declared_names.update(
+                value
+                for value in (
+                    metadata_columns.synced_at,
+                    metadata_columns.run_id,
+                    metadata_columns.sync_name,
+                )
+                if value is not None
+            )
+        reserved_names = {name for name in declared_names if name == "ai" or name.startswith("ai.")}
+        if reserved_names or ai.key == "ai":
+            raise ValueError(
+                "sync.ai cannot be used when the row already declares the reserved 'ai' key "
+                "or namespace."
+            )
+        return self
+
+    @model_validator(mode="before")
+    @classmethod
+    def _reject_unsupported_managed_table_keys(cls, value: Any) -> Any:
+        """Reserve #760's DDL keys for the two dialects that implement them.
+
+        Most destination models intentionally predate strict-extra validation.
+        A root validator is therefore the one place that can prevent a SaaS or
+        not-yet-supported warehouse destination from silently discarding a
+        schema policy. Third-party destinations are rejected too: support must
+        be explicit rather than inferred from a similarly named plugin field.
+        """
+        if not isinstance(value, dict):
+            return value
+        destination = value.get("destination")
+        if not isinstance(destination, dict):
+            return value
+        reserved = sorted(
+            {"manage_table", "on_schema_change", "version_column"} & destination.keys()
+        )
+        destination_type = destination.get("type")
+        if reserved and destination_type not in {
+            "postgres",
+            "mysql",
+            "clickhouse",
+            "sqlserver",
+            "duckdb",
+        }:
+            keys = ", ".join(reserved)
+            raise ValueError(
+                f"destination key(s) {keys} are supported only for postgres, mysql, clickhouse, "
+                "for built-in managed-table destinations; remove them for destination "
+                f"type {destination_type!r}."
+            )
+        if "version_column" in destination and destination_type != "clickhouse":
+            raise ValueError(
+                "destination key version_column is supported only for clickhouse "
+                "managed destination tables."
+            )
+        return value
+
+    @model_validator(mode="after")
     def _check_write_policy_destination_mode(self) -> SyncConfig:
         if not self.sync.uses_fill_empty:
             return self
 
         destination_type = destination_type_of(self.destination)
+        if destination_type == "duckdb":
+            raise ValueError(
+                "sync.write_policy: fill_empty is not supported by the duckdb destination yet."
+            )
         if destination_type not in _WRITE_POLICY_SQL_DESTINATION_TYPES:
             return self
 
@@ -1156,6 +1533,122 @@ class SyncConfig(BaseModel):
                 "sync.write_policy: fill_empty needs destination.mode: merge "
                 "(or sync.mode: mirror); destination.mode: insert appends rows "
                 "and would ignore the policy."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_duckdb_supported_shape(self) -> SyncConfig:
+        """Keep DuckDB's first advanced-mode slice explicit and fail-closed."""
+        if not isinstance(self.destination, DuckDBDestinationConfig):
+            return self
+
+        if self.sync.mode == "replace":
+            raise ValueError(
+                "DuckDB sync.mode: replace is not supported yet; use full/upsert or wait "
+                "for the DuckDB replace implementation."
+            )
+        if self.sync.mode != "mirror":
+            return self
+
+        if not self.destination.upsert_key:
+            raise ValueError(
+                "DuckDB sync.mode: mirror requires destination.upsert_key (needed to "
+                "identify which rows to DELETE)."
+            )
+        mirror = self.sync.mirror
+        if mirror is not None and mirror.strategy != "destination":
+            raise ValueError(
+                "DuckDB sync.mode: mirror supports only mirror.strategy: destination; "
+                "tracked and diff strategies are not supported yet."
+            )
+        if mirror is not None and mirror.scope:
+            raise ValueError("DuckDB sync.mode: mirror does not support mirror.scope yet.")
+        if self.sync.incremental_strategy == "diff":
+            raise ValueError(
+                "DuckDB sync.mode: mirror cannot be combined with "
+                "sync.incremental_strategy: diff yet."
+            )
+        if self.sync.backfill is not None:
+            raise ValueError("DuckDB sync.mode: mirror cannot be combined with sync.backfill yet.")
+        return self
+
+    @model_validator(mode="after")
+    def _check_clickhouse_managed_table_mode(self) -> SyncConfig:
+        """Keep ClickHouse managed-table DDL on the append/upsert path."""
+        if destination_type_of(self.destination) != "clickhouse":
+            return self
+        managed_requested = bool(
+            getattr(self.destination, "manage_table", False)
+            or getattr(self.destination, "version_column", None)
+            or "on_schema_change" in getattr(self.destination, "model_fields_set", set())
+            or getattr(self.destination, "on_schema_change", "fail") != "fail"
+        )
+        if managed_requested and self.sync.mode in {"mirror", "replace"}:
+            raise ValueError(
+                "ClickHouse managed destination tables (manage_table, on_schema_change, or "
+                "version_column) are not supported with sync.mode: "
+                f"{self.sync.mode}; use an append/upsert mode or manage the table separately."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_sqlserver_supported_shape(self) -> SyncConfig:
+        if not isinstance(self.destination, SQLServerDestinationConfig):
+            return self
+        if self.sync.mode == "replace" and self.sync.replace_strategy == "swap":
+            raise ValueError(
+                "SQL Server replace_strategy: swap is not supported yet; use "
+                "replace_strategy: truncate."
+            )
+        if self.sync.mode == "replace" and (
+            self.destination.manage_table or "on_schema_change" in self.destination.model_fields_set
+        ):
+            # Managed DDL commits before the replace safety check could refuse.
+            raise ValueError(
+                "SQL Server managed tables (manage_table or on_schema_change) are not "
+                "supported with sync.mode: replace yet; create or alter the table separately."
+            )
+        if self.sync.mode == "mirror":
+            if not self.destination.upsert_key:
+                raise ValueError("SQL Server sync.mode: mirror requires destination.upsert_key.")
+            if self.sync.mirror is not None and self.sync.mirror.strategy != "destination":
+                raise ValueError(
+                    "SQL Server sync.mode: mirror supports only sync.mirror.strategy: destination."
+                )
+            if self.sync.mirror is not None and self.sync.mirror.scope:
+                raise ValueError(
+                    "SQL Server sync.mode: mirror does not support sync.mirror.scope yet."
+                )
+            if self.sync.incremental_strategy == "diff":
+                raise ValueError(
+                    "SQL Server sync.mode: mirror does not support sync.incremental_strategy: diff."
+                )
+            if self.sync.uses_fill_empty:
+                raise ValueError(
+                    "SQL Server sync.write_policy: fill_empty is not supported with "
+                    "sync.mode: mirror yet."
+                )
+        return self
+
+    @model_validator(mode="after")
+    def _check_salesforce_bulk_match_policy(self) -> SyncConfig:
+        """Validate Salesforce's match-policy/write-operation pairing eagerly."""
+        if not isinstance(self.destination, SalesforceBulkDestinationConfig):
+            return self
+
+        policy = self.sync.match_policy
+        if policy == "upsert":
+            return self
+        if self.destination.operation != "upsert":
+            raise ValueError(
+                "Salesforce Bulk destination: sync.match_policy requires "
+                "destination.operation: upsert. Remove match_policy when using "
+                f"operation: {self.destination.operation}."
+            )
+        if policy == "create_only" and self.destination.external_id_field == "Id":
+            raise ValueError(
+                "Salesforce Bulk destination: sync.match_policy: create_only requires "
+                "a writable custom external_id_field, not the read-only Salesforce Id."
             )
         return self
 

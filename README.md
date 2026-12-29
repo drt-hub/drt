@@ -38,7 +38,7 @@ dlt loads data in, dbt transforms it, and **drt** activates it back out — reve
 </p>
 
 ```bash
-pip install drt-core          # core (DuckDB included)
+pip install drt-core          # core; install drt-core[duckdb] for DuckDB
 drt init && drt run
 ```
 
@@ -135,6 +135,13 @@ See [examples/](examples/) for the full collection (Discord, Google
 Sheets, GitHub Actions, MySQL, ClickHouse, BigQuery, …) and
 [docs/connectors/](docs/connectors/) for per-connector reference.
 
+### What's new in v1.5
+
+- `sync.ai` can preview rendered prompts, eligible-row counts, and input-token estimates with `drt run --dry-run`; a real run uses the user's Anthropic API key.
+- `sync.hooks.pre_extract` can refresh a supported source before extraction on the normal `drt run` path.
+- DuckDB is available as a local keyed-merge destination.
+- SQL Server is available as a keyed-merge destination with env-var credentials.
+
 ### Customizing your sync
 
 For a guided wizard that walks you through profile + project setup:
@@ -174,6 +181,8 @@ In the demo above (Docker + pip, no cloud accounts), a CRM table already has an 
 - **Try it:** [`examples/review-demo`](examples/review-demo) — one script, a 60-second walkthrough, with copy-paste prompts for an AI agent (`drt_plan` → human approval → `drt_apply`).
 - **In CI:** `drt deploy github-actions --with-plan` scaffolds a plan comment on the pull request and an apply on merge.
 - **Read the guide:** [plan / apply](docs/guides/plan.md), including what it guarantees and what it does not (it is a guard in front of a normal run, not a transaction; plan needs a destination drt can read back, which today means SQL databases and warehouses).
+- **Declare and protect the schema:** [column contracts](docs/guides/column-contracts.md) (fail before a renamed or retyped model column reaches a destination; derive them from an enforced dbt contract) and opt-in [managed destination tables](docs/guides/managed-destination-tables.md) for PostgreSQL, MySQL, SQL Server, DuckDB, and ClickHouse.
+- **Exact replay:** `drt plan --include-values --recipient ...` + `drt apply --exact` (CLI only) write exactly the rows an approver staged, through an age-encrypted payload; see [plan / apply](docs/guides/plan.md).
 
 ## CLI Reference
 
@@ -199,7 +208,8 @@ drt run --verbose           # show row-level error details
 drt run --output json       # structured JSON output for CI/scripting
 drt run --log-format json   # structured JSON logging to stderr
 drt run --profile prd       # override profile (or DRT_PROFILE env var)
-drt run --cursor-value '…'  # override watermark cursor for backfill
+drt run --cursor-value '…'  # legacy/ad-hoc one-bound recovery; refused by sync.backfill
+drt run --select <sync> --backfill-start … --backfill-end …  # range override for one sync.backfill sync
 drt run --force-guards      # explicitly override a tripped run-time delete guard
 drt test                    # run post-sync validation tests
 drt test --select <name>    # test a specific sync
@@ -232,7 +242,19 @@ See the [scheduling decision guide](docs/guides/scheduling.md) before choosing
 between warehouse-native scheduling, Dagster sensors, `drt serve`, or a deploy
 scaffold.
 
+To send one model to several destinations, use independently named syncs with
+a shared tag. The [fan-out guide](docs/guides/fan-out.md) covers per-leg state,
+watermarks, retries, partial failures, concurrency, and when ordering belongs
+in an orchestrator.
+
 ### Visualize your syncs
+
+See the [generated docs site guide](docs/guides/docs-site.md) for the HTML,
+single-object `--inline`, safe-label, run-history and large-catalog modes.
+
+See the generated [destination capability matrix](docs/guides/destination-capability-matrix.md)
+for write modes, read-back, managed tables, hooks, state backends, and test evidence by
+SQL/warehouse destination.
 
 Generate a Mermaid DAG from your local `drt_project.yml` and `syncs/*.yml` files:
 
@@ -364,7 +386,7 @@ Copy the files from `.claude/commands/` into your drt project's `.claude/command
 | Connector  | Status    | Install                            | Auth                                          |
 | ---------- | --------- | ---------------------------------- | --------------------------------------------- |
 | BigQuery   | ✅ v0.1   | `pip install drt-core[bigquery]`   | Application Default / Service Account Keyfile |
-| DuckDB     | ✅ v0.1   | (core)                             | File path                                     |
+| DuckDB     | ✅ v0.1   | `pip install drt-core[duckdb]`     | File path                                     |
 | PostgreSQL | ✅ v0.1   | `pip install drt-core[postgres]`   | Password (env var)                            |
 | Snowflake  | ✅ v0.5   | `pip install drt-core[snowflake]`  | Password (env var)                            |
 | SQLite     | ✅ v0.4.2 | (core)                             | File path                                     |
@@ -380,7 +402,7 @@ Copy the files from `.claude/commands/` into your drt project's `.claude/command
 ### Destinations
 
 <details>
-<summary><b>37 destinations</b> — warehouses, SaaS APIs, cloud storage, files &amp; webhooks (click to expand)</summary>
+<summary><b>39 destinations</b> — warehouses, SaaS APIs, cloud storage, files &amp; webhooks (click to expand)</summary>
 
 | Connector               | Status    | Install                            | Auth                              |
 | ----------------------- | --------- | ---------------------------------- | --------------------------------- |
@@ -399,10 +421,12 @@ Copy the files from `.claude/commands/` into your drt project's `.claude/command
 | Google Sheets           | ✅ v0.4   | `pip install drt-core[sheets]`     | Service Account Keyfile           |
 | PostgreSQL (upsert)     | ✅ v0.4   | `pip install drt-core[postgres]`   | Password (env var)                |
 | MySQL (upsert)          | ✅ v0.4   | `pip install drt-core[mysql]`      | Password (env var)                |
+| [SQL Server (insert / merge / replace)](docs/connectors/sqlserver.md) | ✅ v1.5 | `pip install drt-core[sqlserver]` | SQL username + password (env var) |
 | ClickHouse              | ✅ v0.5   | `pip install drt-core[clickhouse]` | Password (env var)                |
 | Parquet file            | ✅ v0.5   | `pip install drt-core[parquet]`    | File path                         |
 | Amazon S3               | ✅ v0.7.9 | `pip install drt-core[s3]`         | AWS credential chain / env vars   |
 | [Amazon SQS](docs/connectors/sqs.md) | ✅ next | `pip install drt-core[sqs]`       | AWS credential chain / env vars   |
+| [Apache Kafka](docs/connectors/kafka.md) | ✅ next | `pip install drt-core[kafka]` | Explicit none / TLS / SASL over TLS |
 | Google Cloud Storage    | ✅ v0.7.9 | `pip install drt-core[gcs]`        | Application Default / Service Account Keyfile |
 | Azure Blob Storage      | ✅ v0.7.9 | `pip install drt-core[azure]`      | Connection string env / DefaultAzureCredential |
 | Microsoft Teams Webhook | ✅ v0.5   | (core)                             | Webhook URL                       |
@@ -421,6 +445,7 @@ Copy the files from `.claude/commands/` into your drt project's `.claude/command
 | Snowflake               | ✅ v0.7   | `pip install drt-core[snowflake]`  | Password (env var)                |
 | Databricks Delta Lake   | ✅ v0.7.9 | `pip install drt-core[databricks]` | Personal Access Token (env var)   |
 | BigQuery                | ✅ v0.8   | `pip install drt-core[bigquery]`   | ADC / Service Account keyfile     |
+| DuckDB (local destination) | ✅ v1.5 | `pip install drt-core[duckdb]` | Local file path; managed or pre-created table |
 
 </details>
 

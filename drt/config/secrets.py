@@ -56,10 +56,23 @@ def find_hardcoded_secrets(project_dir: Path = Path(".")) -> list[SecretFinding]
     references are treated as safe even when the environment value is secret.
     """
     syncs_dir = project_dir / "syncs"
-    if not syncs_dir.exists():
-        return []
-
     findings: list[SecretFinding] = []
+    project_path = project_dir / "drt_project.yml"
+    if project_path.is_file():
+        try:
+            with project_path.open() as f:
+                project_data = yaml.safe_load(f)
+        except yaml.YAMLError:
+            project_data = None
+        if isinstance(project_data, dict):
+            project_hooks = {
+                phase: project_data[phase]
+                for phase in ("on_run_start", "on_run_end")
+                if phase in project_data
+            }
+            findings.extend(_find_in_value(project_hooks, "drt_project", project_path.name, ()))
+    if not syncs_dir.exists():
+        return findings
     for path in sorted(syncs_dir.glob("*.yml")):
         try:
             with path.open() as f:
@@ -95,6 +108,17 @@ def _find_in_value(
                             reason=reason,
                         )
                     )
+            if key_str == "sql" and isinstance(child, str) and _is_hook_sql_path(child_path):
+                reason = _known_secret_reason(child)
+                if reason is not None:
+                    findings.append(
+                        SecretFinding(
+                            sync_name=sync_name,
+                            file=filename,
+                            path=".".join(child_path),
+                            reason=reason,
+                        )
+                    )
             findings.extend(_find_in_value(child, sync_name, filename, child_path))
         return findings
 
@@ -105,6 +129,20 @@ def _find_in_value(
         return findings
 
     return []
+
+
+def _is_hook_sql_path(path_parts: tuple[str, ...]) -> bool:
+    if len(path_parts) < 3 or path_parts[-1] != "sql":
+        return False
+    return path_parts[0] in {"on_run_start", "on_run_end"} or path_parts[:2] == ("sync", "hooks")
+
+
+def _known_secret_reason(value: str) -> str | None:
+    """Known credential signatures only; arbitrary SQL is not entropy-scanned."""
+    for name, pattern in _KNOWN_SECRET_PATTERNS:
+        if pattern.search(value):
+            return name
+    return None
 
 
 def _is_secret_field(field_name: str) -> bool:
@@ -133,9 +171,8 @@ def _secret_reason(value: str) -> str | None:
     # `{{ jinja }}` reference must still be caught, precise regex matches
     # have effectively no false-positive rate regardless of what else is in
     # the string (#897, Codex review of PR #1150).
-    for name, pattern in _KNOWN_SECRET_PATTERNS:
-        if pattern.search(stripped):
-            return name
+    if known := _known_secret_reason(stripped):
+        return known
 
     # Strip env-var/Jinja template expressions before the entropy fallback:
     # a rendered `${VAR}` or `{{ row.customer_uuid }}` reads as dense text

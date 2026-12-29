@@ -44,13 +44,18 @@ change detector, not a whole-project one.
 from __future__ import annotations
 
 import hashlib
+import json
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import yaml
 
+from drt.config.ai_prompt import context_text_info, load_context_file, load_prompt_file
 from drt.config.parser import expand_env_vars, expand_sync_vars, project_vars
 from drt.engine.resolver import parse_ref
+
+if TYPE_CHECKING:
+    from drt.config.models import SyncConfig
 
 # Long enough that collisions are not a practical concern, short enough to read
 # in a manifest diff or a CI log line.
@@ -59,6 +64,7 @@ _DIGEST_CHARS = 16
 # Keeps the two inputs from running together — without it, a yaml file ending in
 # "x" plus SQL "y" would hash identically to one ending "xy" with empty SQL.
 _SEPARATOR = b"\x00drt-model\x00"
+_PROMPT_FILE_SEPARATOR = b"\x00drt-prompt-file\x00"
 
 
 def sync_fingerprints(project_dir: Path | str = Path(".")) -> dict[str, str]:
@@ -93,9 +99,37 @@ def sync_fingerprints(project_dir: Path | str = Path(".")) -> dict[str, str]:
         name = _resolved_name(data, variables)
         if name is None:
             continue
-        fingerprints[name] = _digest(raw, _model_bytes(data, root))
+        fingerprints[name] = _digest(
+            raw,
+            _model_bytes(data, root),
+            _prompt_file_digest(data, root),
+        )
 
     return fingerprints
+
+
+def resolved_sync_fingerprint(sync: SyncConfig, project_dir: Path | str = Path(".")) -> str | None:
+    """Fingerprint one sync, including a dbt-derived contract snapshot.
+
+    Ordinary syncs retain #772's exact file-byte fingerprint. A
+    ``contract.source: dbt`` sync additionally hashes only the resolved dbt
+    facts that affect execution (columns and relation), never the whole
+    manifest. Thus a stale plan/baseline is invalidated when dbt changes the
+    contract without pulling unrelated manifest churn or resolved secrets into
+    the hash.
+    """
+    base = sync_fingerprints(project_dir).get(sync.name)
+    if base is None:
+        return None
+    if sync.contract is None or sync.contract.source != "dbt":
+        return base
+    derived = {
+        "base": base,
+        "columns": [column.model_dump(mode="json") for column in (sync.columns or [])],
+        "relation_name": sync._dbt_relation_name,
+    }
+    encoded = json.dumps(derived, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()[:_DIGEST_CHARS]
 
 
 def _parse(raw: bytes) -> dict[str, Any] | None:
@@ -160,5 +194,65 @@ def _model_bytes(data: dict[str, Any], project_dir: Path) -> bytes:
     return sql_file.read_bytes() if sql_file.exists() else b""
 
 
-def _digest(yaml_bytes: bytes, model_bytes: bytes) -> str:
-    return hashlib.sha256(yaml_bytes + _SEPARATOR + model_bytes).hexdigest()[:_DIGEST_CHARS]
+def _prompt_file_digest(data: dict[str, Any], project_dir: Path) -> str | None:
+    """Return content hashes for prompt and static context file dependencies.
+
+    Fingerprinting is also used by ``state:modified`` before a fully validated
+    config is necessarily available.  An unreadable prompt therefore gets a
+    stable unavailable marker rather than being silently treated as an empty
+    file; normal config loading still reports the actionable validation error.
+    """
+    sync = data.get("sync")
+    ai = sync.get("ai") if isinstance(sync, dict) else None
+    prompt_file = ai.get("prompt_file") if isinstance(ai, dict) else None
+    context = ai.get("context") if isinstance(ai, dict) else None
+    if prompt_file is None and not context:
+        return None
+    descriptors: list[dict[str, str]] = []
+    if prompt_file is not None:
+        if not isinstance(prompt_file, str):
+            return "unavailable"
+        try:
+            descriptors.append(
+                {"kind": "prompt", "sha256": load_prompt_file(project_dir, prompt_file).sha256}
+            )
+        except ValueError:
+            return "unavailable"
+    if context is None:
+        context = []
+    if not isinstance(context, list):
+        return "unavailable"
+    for block in context:
+        if not isinstance(block, dict):
+            return "unavailable"
+        name = block.get("name")
+        if not isinstance(name, str):
+            return "unavailable"
+        if isinstance(block.get("text"), str):
+            info = context_text_info(name, block["text"])
+            descriptors.append(info.descriptor)
+        elif isinstance(block.get("file"), str):
+            try:
+                file_info = load_context_file(project_dir, block["file"])
+            except ValueError:
+                return "unavailable"
+            descriptors.append(
+                {
+                    "name": name,
+                    "kind": "file",
+                    "path": file_info.path,
+                    "sha256": file_info.sha256,
+                }
+            )
+        else:
+            return "unavailable"
+    return hashlib.sha256(
+        json.dumps(descriptors, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
+
+def _digest(yaml_bytes: bytes, model_bytes: bytes, prompt_file_hash: str | None = None) -> str:
+    payload = yaml_bytes + _SEPARATOR + model_bytes
+    if prompt_file_hash is not None:
+        payload += _PROMPT_FILE_SEPARATOR + prompt_file_hash.encode("ascii")
+    return hashlib.sha256(payload).hexdigest()[:_DIGEST_CHARS]

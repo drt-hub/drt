@@ -4,11 +4,161 @@ Designed with Rust-compatibility in mind: clear boundaries, no magic.
 Future PyO3 bindings will implement this same protocol.
 """
 
-from collections.abc import Iterator
+import re
+from collections.abc import Iterator, Mapping, Sequence
 from dataclasses import dataclass
-from typing import Any, Literal, Protocol, runtime_checkable
+from inspect import Parameter, isasyncgenfunction, iscoroutinefunction, signature
+from typing import Any, Literal, Protocol, TypeGuard, runtime_checkable
 
 from drt.config.profiles import ProfileConfigLike
+
+WINDOWED_BACKFILL_QUERY_MARKER = "/* drt:windowed-backfill */"
+
+
+@dataclass(frozen=True)
+class HookExecutionStatement:
+    """A rendered hook statement passed across the source capability boundary."""
+
+    sql: str
+    timeout_seconds: float
+
+
+@dataclass(frozen=True)
+class HookStatementOutcome:
+    """Content-free outcome for one hook statement."""
+
+    phase: str
+    index: int
+    status: Literal["success", "failed", "timeout", "unknown", "skipped"]
+    duration_seconds: float
+    error_code: str | None = None
+
+
+class SqlHookExecutionError(RuntimeError):
+    """A hook failure whose text cannot contain SQL or driver diagnostics."""
+
+    _SAFE_ERROR_CODE = re.compile(r"^[A-Za-z0-9_.:-]{1,64}$")
+    _INVALID_ERROR_CODE = "invalid_hook_error_code"
+
+    def __init__(self, outcome: HookStatementOutcome) -> None:
+        error_code = outcome.error_code
+        if error_code is not None and (
+            not isinstance(error_code, str) or not self._SAFE_ERROR_CODE.fullmatch(error_code)
+        ):
+            error_code = self._INVALID_ERROR_CODE
+        self.outcome = HookStatementOutcome(
+            phase=outcome.phase,
+            index=outcome.index,
+            status=outcome.status,
+            duration_seconds=outcome.duration_seconds,
+            error_code=error_code,
+        )
+        if self.outcome.error_code == "timeout_cancellation_failed":
+            detail = "unknown; timeout not enforceable; the statement may still be running"
+        elif self.outcome.error_code == "timeout_unenforceable":
+            detail = "timeout not enforceable; the statement may still be running"
+        elif self.outcome.error_code == "timeout_cancellation_unconfirmed":
+            detail = (
+                "unknown; cancellation was requested but not confirmed; "
+                "the statement may still be running"
+            )
+        elif self.outcome.error_code == "hook_timed_out":
+            detail = "hook_timed_out; the statement may have committed; do not blindly retry"
+        elif self.outcome.error_code == "hook_refresh_concurrently_not_allowed":
+            detail = (
+                "REFRESH MATERIALIZED VIEW CONCURRENTLY is not supported in hooks because "
+                "hooks run inside a transaction block"
+            )
+        elif self.outcome.error_code == "hook_leading_comment_not_allowed":
+            detail = (
+                "PostgreSQL hook statements must not start with a SQL comment; "
+                "put the statement keyword first"
+            )
+        else:
+            detail = self.outcome.error_code or self.outcome.status
+        super().__init__(
+            f"{self.outcome.phase} hook statement {self.outcome.index} "
+            f"{self.outcome.status} ({detail})."
+        )
+
+
+@runtime_checkable
+class SqlHookSource(Protocol):
+    """Optional arbitrary-SQL hook capability for SQL-shaped sources.
+
+    This is deliberately separate from the frozen :class:`Source` Protocol.
+    Implementations open and close a fresh connection for one phase and never
+    retry a hook statement.
+    """
+
+    def execute_hook(
+        self,
+        statements: Sequence[HookExecutionStatement],
+        profile: ProfileConfigLike,
+        context: Mapping[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        """Execute one ordered hook phase and return safe statement outcomes."""
+
+
+def is_sql_hook_capable(source: object) -> TypeGuard[SqlHookSource]:
+    """Reject lookalike async or incompatible hook methods defensively."""
+    method = getattr(source, "execute_hook", None)
+    if not callable(method):
+        return False
+    if iscoroutinefunction(method) or isasyncgenfunction(method):
+        return False
+    try:
+        parameters = list(signature(method).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    required = ("statements", "profile", "context", "query_tags")
+    if len(parameters) < len(required):
+        return False
+    for parameter, name in zip(parameters[: len(required)], required):
+        if parameter.name != name or parameter.default is not Parameter.empty:
+            return False
+        if parameter.kind not in {Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD}:
+            return False
+    return all(
+        parameter.default is not Parameter.empty
+        and parameter.kind not in {Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD}
+        for parameter in parameters[len(required) :]
+    )
+
+
+def is_sql_hook_source_class(source_class: type[Any]) -> bool:
+    """Return whether a source class declares the SQL-hook capability.
+
+    Registry validation has the class, not an instantiated connector.  Keep
+    this check aligned with :func:`is_sql_hook_capable` without constructing a
+    plugin source (constructors may need credentials or other runtime state).
+    """
+    method = getattr(source_class, "execute_hook", None)
+    if not callable(method):
+        return False
+    try:
+        parameters = list(signature(method).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    required = ("self", "statements", "profile", "context", "query_tags")
+    if len(parameters) < len(required):
+        return False
+    for parameter, name in zip(parameters[: len(required)], required):
+        if parameter.name != name or parameter.default is not Parameter.empty:
+            return False
+        if parameter.kind not in {Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD}:
+            return False
+    return all(
+        parameter.default is not Parameter.empty
+        and parameter.kind not in {Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD}
+        for parameter in parameters[len(required) :]
+    )
+
+
+def is_windowed_backfill_query(query: str) -> bool:
+    """Return whether ``query`` is drt's generated bounded extraction query."""
+    return WINDOWED_BACKFILL_QUERY_MARKER in query
 
 
 @runtime_checkable
@@ -65,6 +215,22 @@ class Source(Protocol):
 
 
 @runtime_checkable
+class SourceColumnMetadata(Protocol):
+    """Optional post-extraction column-type metadata for managed tables.
+
+    Implementations return database-neutral or SQL type names after the first
+    row has been yielded. Sources without this additive capability use the
+    portable destination fallback type; the frozen :class:`Source` Protocol is
+    unchanged.
+    """
+
+    def source_column_types(self) -> dict[str, str]:
+        """Return source column names mapped to type names for this query."""
+
+        ...
+
+
+@runtime_checkable
 class IncrementalSource(Protocol):
     """Optional source capability — receive the resolved watermark directly (#767).
 
@@ -96,6 +262,76 @@ class IncrementalSource(Protocol):
                 contract.
         """
         ...
+
+
+@runtime_checkable
+class WindowedIncrementalSource(Protocol):
+    """Optional source capability for a bounded ``[low, high)`` extract.
+
+    SQL-shaped sources do not implement this Protocol: the engine carries
+    their bounds in the centrally rendered SQL query. API-shaped sources have
+    no SQL predicate surface, so they opt in here without changing the frozen
+    :class:`Source` or :class:`IncrementalSource` signatures (ADR 0007).
+
+    ``runtime_checkable`` verifies attribute presence only; callers must use
+    :func:`is_window_capable` to reject lookalikes with an incompatible
+    ``extract_window`` signature.
+
+    Stability: New in ADR 0021 — not yet frozen.
+    """
+
+    def extract_window(
+        self,
+        query: str,
+        profile: ProfileConfigLike,
+        low: str | int,
+        high: str | int,
+        *,
+        query_tags: dict[str, str] | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        """Yield records whose cursor belongs to the half-open window.
+
+        Implementations must filter server-side with an inclusive lower bound
+        and exclusive upper bound. The engine independently validates every
+        returned cursor before loading, so a source that violates this
+        contract fails closed.
+        """
+
+        ...
+
+
+def is_window_capable(source: object) -> TypeGuard[WindowedIncrementalSource]:
+    """Return whether ``source`` has the exact callable window capability.
+
+    The bound method must accept the four required positional parameters
+    ``query``, ``profile``, ``low`` and ``high``. Any additional parameter
+    must have a default, keeping engine calls compatible with optional
+    keyword-only extensions such as ``query_tags``.
+    """
+    if not isinstance(source, WindowedIncrementalSource):
+        return False
+    if iscoroutinefunction(source.extract_window) or isasyncgenfunction(source.extract_window):
+        return False
+    try:
+        parameters = list(signature(source.extract_window).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    required_names = ("query", "profile", "low", "high")
+    if len(parameters) < len(required_names):
+        return False
+    for parameter, name in zip(parameters, required_names):
+        if parameter.name != name or parameter.kind not in {
+            Parameter.POSITIONAL_ONLY,
+            Parameter.POSITIONAL_OR_KEYWORD,
+        }:
+            return False
+        if parameter.default is not Parameter.empty:
+            return False
+    return all(
+        parameter.default is not Parameter.empty
+        and parameter.kind not in {Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD}
+        for parameter in parameters[len(required_names) :]
+    )
 
 
 @runtime_checkable

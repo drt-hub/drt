@@ -6,19 +6,23 @@ import re
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
+from typing import TYPE_CHECKING, Any, cast
 
 from drt import __version__
 from drt._redaction import redact_error_text as _redact_error_text
 from drt.config.duration import parse_max_age
-from drt.config.fingerprint import sync_fingerprints
+from drt.config.fingerprint import resolved_sync_fingerprint
 from drt.config.models import SyncConfig
 from drt.config.parser import load_project, load_syncs_safe
 from drt.docs.manifest import (
     SCHEMA_VERSION,
+    ColumnsSource,
     Destination,
+    DestinationPlan,
     Edge,
     Manifest,
     Project,
+    SchemaChangePolicy,
     Source,
     Sync,
     SyncColumn,
@@ -28,11 +32,18 @@ from drt.docs.manifest import (
     SyncRun,
     SyncStateSnapshot,
 )
+from drt.engine.plan import unsupported_reason
+from drt.engine.plan_coverage import plan_coverage
+from drt.engine.resolver import parse_ref
 from drt.state.factory import build_state_bundle
 from drt.state.history import HistoryEntry, HistoryStore
 from drt.state.manager import SyncState
 
+if TYPE_CHECKING:
+    from drt.mcp._context import DescriptorSafeManifestPath
+
 _SLUG_RE = re.compile(r"[^A-Za-z0-9_]+")
+_UNRENDERED_VAR_RE = re.compile(r"\bvar\s*\(", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -143,6 +154,133 @@ def _table_aliases(table: str) -> tuple[str, ...]:
     return tuple(dict.fromkeys(aliases))
 
 
+def _raw_model_sql(sync_cfg: SyncConfig, project_dir: Path) -> str | None:
+    """Return executable hand-written SQL, never a dbt/profile ``ref()``.
+
+    A local ``syncs/models/<ref>.sql`` takes precedence at run time, so it is
+    raw SQL for lineage purposes too. A bare ``ref()`` without that override is
+    deliberately left alone: resolving it would require a dbt manifest or a
+    profile and could claim a relation this docs build has not inspected.
+    """
+    model_ref = parse_ref(sync_cfg.model)
+    if model_ref is None:
+        return sync_cfg.model
+
+    sql_file = project_dir / "syncs" / "models" / f"{model_ref}.sql"
+    if not sql_file.is_file():
+        return None
+    try:
+        return sql_file.read_text(encoding="utf-8")
+    except (OSError, UnicodeError):
+        # Keep docs generation available if a local model disappears between
+        # config loading and this best-effort catalog pass.
+        return None
+
+
+def _postgres_relation_name(table: Any, exp: Any) -> str | None:
+    """Return a table identity from identifiers only, never SQL comments.
+
+    SQLGlot keeps trailing comments on the ``Table`` expression, so rendering
+    the table expression itself can accidentally publish text from the model.
+    Rebuild the catalog/database/name path from fresh identifier expressions
+    instead. Quoting is preserved, comments and aliases are not.
+    """
+    identifiers = [
+        table.args[key] for key in ("catalog", "db", "this") if table.args.get(key) is not None
+    ]
+    if not identifiers or not all(
+        isinstance(identifier, exp.Identifier) for identifier in identifiers
+    ):
+        return None
+    return ".".join(
+        exp.Identifier(
+            this=identifier.this,
+            quoted=bool(identifier.args.get("quoted")),
+        ).sql(dialect="postgres")
+        for identifier in identifiers
+    )
+
+
+def _is_read_only_query(statement: Any, exp: Any) -> bool:
+    """Accept one query only when its complete expression tree is read-only."""
+    if not isinstance(statement, exp.Query):
+        return False
+    write_types = tuple(
+        getattr(exp, name)
+        for name in (
+            "Into",
+            "Insert",
+            "Update",
+            "Delete",
+            "Merge",
+            "Create",
+            "Drop",
+            "Alter",
+            "Copy",
+            "Transaction",
+            "TruncateTable",
+        )
+        if hasattr(exp, name)
+    )
+    return not any(isinstance(node, write_types) for node in statement.walk())
+
+
+def _postgres_source_relations(sql: str | None) -> tuple[str, ...]:
+    """Extract physical Postgres relations from one read-only SQL statement.
+
+    SQLGlot's scope walker, rather than a regex over ``FROM``/``JOIN``, keeps
+    nested queries and CTE references straight: CTEs become nested ``Scope``
+    objects while only real tables remain :class:`~sqlglot.exp.Table` sources.
+    Parser failure, unavailable optional parser support, unrendered ``var()``
+    calls, a non-read-only query, an empty model, or multiple statements
+    produces no partial lineage — callers retain the established generic
+    profile source instead.
+    """
+    if not sql or _UNRENDERED_VAR_RE.search(sql):
+        return ()
+
+    # SQL parsing is an optional docs enhancement. A regular drt installation
+    # still generates the pre-#1045 profile-level lineage when it is absent.
+    try:
+        from sqlglot import exp, parse
+        from sqlglot.errors import SqlglotError
+        from sqlglot.optimizer.scope import traverse_scope
+    except ModuleNotFoundError:
+        return ()
+
+    try:
+        statements = [
+            statement for statement in parse(sql, read="postgres") if statement is not None
+        ]
+        if len(statements) != 1 or not _is_read_only_query(statements[0], exp):
+            return ()
+
+        relations: set[str] = set()
+        for scope in traverse_scope(statements[0]):
+            for source in scope.sources.values():
+                # CTEs and derived tables are scopes, not physical source tables.
+                # Table-valued functions do not carry an Identifier and are not
+                # relations that the manifest can name truthfully.
+                if not isinstance(source, exp.Table):
+                    continue
+                relation = _postgres_relation_name(source, exp)
+                if relation is not None:
+                    relations.add(relation)
+        return tuple(sorted(relations))
+    except (SqlglotError, RecursionError):
+        return ()
+
+
+def _profile_source_name(profile: str, relation_names: set[str]) -> str:
+    """Keep a profile source distinct when a physical relation has its name."""
+    if profile not in relation_names:
+        return profile
+    # A colon cannot occur in an unquoted Postgres identifier, and quoted
+    # identifiers retain quotes, so this namespace cannot collide with the
+    # canonical relation names emitted by ``_postgres_relation_name``.
+    return f"profile:{profile}"
+
+
 def _state_snapshot(state: SyncState, redact: bool) -> SyncStateSnapshot:
     """Rename internal SyncState fields to the public manifest schema.
 
@@ -181,6 +319,7 @@ def _sync_runs(entries: list[HistoryEntry], redact: bool) -> tuple[SyncRun, ...]
                 guards=e.guards,
                 # A person's name: same opt-in as the other redacted labels (#696).
                 approved_by=None if redact else e.approved_by,
+                exact=e.exact,
             )
         )
     return tuple(runs)
@@ -241,7 +380,34 @@ def _declared_columns(sync_cfg: SyncConfig) -> tuple[SyncColumn, ...]:
     )
 
 
-def collect_dbt_exposure_inputs(project_dir: Path = Path(".")) -> DbtExposureInputs:
+def _columns_source(sync_cfg: SyncConfig) -> ColumnsSource | None:
+    """Where the effective column declaration came from (schema v7)."""
+    if not sync_cfg.columns:
+        return None
+    return sync_cfg._columns_source or "declared"
+
+
+def _managed_table_declaration(
+    sync_cfg: SyncConfig,
+) -> tuple[bool | None, SchemaChangePolicy | None]:
+    """Explicitly authored managed-table settings, never Pydantic defaults."""
+    destination = sync_cfg.destination
+    fields_set: set[str] = getattr(destination, "model_fields_set", set())
+    manage_table = (
+        bool(getattr(destination, "manage_table")) if "manage_table" in fields_set else None
+    )
+    on_schema_change = (
+        cast(SchemaChangePolicy, getattr(destination, "on_schema_change"))
+        if "on_schema_change" in fields_set
+        else None
+    )
+    return manage_table, on_schema_change
+
+
+def collect_dbt_exposure_inputs(
+    project_dir: Path = Path("."),
+    manifest_path: Path | DescriptorSafeManifestPath | None = None,
+) -> DbtExposureInputs:
     """Collect deterministic, ref-only inputs for dbt exposure generation.
 
     ``Sync.model`` is intentionally absent from the public docs manifest: raw
@@ -254,7 +420,11 @@ def collect_dbt_exposure_inputs(project_dir: Path = Path(".")) -> DbtExposureInp
 
     model_refs: dict[str, str] = {}
     skipped: dict[str, str] = {}
-    result = load_syncs_safe(project_dir)
+    result = (
+        load_syncs_safe(project_dir)
+        if manifest_path is None
+        else load_syncs_safe(project_dir, manifest_path=manifest_path)
+    )
     for sync in sorted(result.syncs, key=lambda item: item.name):
         model_ref = parse_ref(sync.model)
         if model_ref is None:
@@ -275,6 +445,7 @@ def build_manifest(
     include_state: bool = False,
     full_labels: bool = False,
     history_depth: int = 10,
+    manifest_path: Path | DescriptorSafeManifestPath | None = None,
 ) -> Manifest:
     """Build a `Manifest` from sync YAMLs + project config under *project_dir*.
 
@@ -295,8 +466,14 @@ def build_manifest(
     repo like the rest of the catalog, so they are always emitted.
     """
     project = load_project(project_dir)
-    syncs_result = load_syncs_safe(project_dir)
-    fingerprints = sync_fingerprints(project_dir)
+    syncs_result = (
+        load_syncs_safe(project_dir)
+        if manifest_path is None
+        else load_syncs_safe(project_dir, manifest_path=manifest_path)
+    )
+    fingerprints = {
+        sync.name: resolved_sync_fingerprint(sync, project_dir) for sync in syncs_result.syncs
+    }
 
     states: dict[str, SyncState] = {}
     dlq_depths: dict[str, int] = {}
@@ -311,28 +488,67 @@ def build_manifest(
     # Source: project.profile is authoritative; type from inline ProjectConfig.source if present,
     # else "configured" because profiles.yml resolves the concrete type later.
     source_type = project.source.type if project.source else "configured"
-    source = Source(name=project.profile, type=source_type)
 
+    # Parse before allocating source nodes so a generic profile source cannot
+    # overwrite a physical relation with the same name (for example profile
+    # ``users`` and a raw ``FROM users`` model in the same catalog).
+    relations_by_sync = {
+        sync_cfg.name: (
+            _postgres_source_relations(_raw_model_sql(sync_cfg, project_dir))
+            if source_type == "postgres"
+            else ()
+        )
+        for sync_cfg in syncs_result.syncs
+    }
+    relation_names = {
+        relation for relations in relations_by_sync.values() for relation in relations
+    }
+    source = Source(
+        name=_profile_source_name(project.profile, relation_names),
+        type=source_type,
+    )
+
+    sources: dict[str, Source] = {}
     destinations: dict[str, Destination] = {}
     syncs: list[Sync] = []
     edges: list[Edge] = []
     dest_ids = _allocate_destination_ids(syncs_result.syncs)
 
     for sync_cfg in syncs_result.syncs:
+        relations = relations_by_sync[sync_cfg.name]
+        input_sources = relations or (source.name,)
+        for source_name in input_sources:
+            sources.setdefault(
+                source_name,
+                Source(name=source_name, type="postgres" if relations else source_type),
+            )
+
         dest = sync_cfg.destination
         dest_id = dest_ids[f"{dest.type}|{dest.describe()}"]
+        coverage = plan_coverage(sync_cfg.destination.type)
+        destination_plan = (
+            DestinationPlan(status=coverage.status, reason=coverage.reason)
+            if coverage is not None
+            else None
+        )
         if dest_id not in destinations:
             destinations[dest_id] = Destination(
                 name=dest_id,
                 type=sync_cfg.destination.type,
                 label=_destination_label(sync_cfg, full_labels),
+                plan=destination_plan,
             )
 
         sync_state = states.get(sync_cfg.name)
+        blocker = unsupported_reason(sync_cfg)
+        manage_table, on_schema_change = _managed_table_declaration(sync_cfg)
         syncs.append(
             Sync(
                 name=sync_cfg.name,
-                source=source.name,
+                # ``source`` stays populated for existing consumers. ``sources``
+                # is the complete, deterministic list when raw SQL yielded more
+                # than one physical Postgres relation (schema v8).
+                source=input_sources[0],
                 destination=dest_id,
                 mode=sync_cfg.sync.mode,
                 description=sync_cfg.description,
@@ -349,10 +565,22 @@ def build_manifest(
                 meta=_sync_meta(sync_cfg, full_labels),
                 freshness=_sync_freshness(sync_cfg),
                 columns=_declared_columns(sync_cfg),
+                columns_source=_columns_source(sync_cfg),
+                plan=(
+                    DestinationPlan(status="unavailable", reason=blocker)
+                    if blocker is not None
+                    else destination_plan
+                ),
+                manage_table=manage_table,
+                on_schema_change=on_schema_change,
+                sources=relations,
             )
         )
 
-        edges.append(Edge(kind="source_to_sync", from_=source.name, to=sync_cfg.name))
+        edges.extend(
+            Edge(kind="source_to_sync", from_=source_name, to=sync_cfg.name)
+            for source_name in input_sources
+        )
         edges.append(Edge(kind="sync_to_destination", from_=sync_cfg.name, to=dest_id))
 
     # Heuristic lookup edges: if sync A's destination has lookups pointing at a table
@@ -388,7 +616,7 @@ def build_manifest(
         .replace("+00:00", "Z"),
         project=Project(name=project.name, profile=project.profile),
         syncs=syncs,
-        sources=[source],
+        sources=[sources[name] for name in sorted(sources)],
         destinations=list(destinations.values()),
         edges=edges,
     )
@@ -422,6 +650,7 @@ _REDACTION = "'« redacted »'"
 # `key: value` pairs inside a one-line flow mapping, e.g. `meta: {owner: A, owner_email: b@c}`.
 _FLOW_PAIR_RE = re.compile(r"([A-Za-z0-9_.\-]+)(\s*:\s*)([^,{}\[\]]+)")
 _MAX_YAML_BYTES = 64 * 1024  # a sync definition beyond this is pathological
+_HOOK_SQL_OMISSION = "« hook SQL omitted »"
 
 
 def _mask_flow_pair(match: re.Match[str]) -> str:
@@ -461,6 +690,59 @@ def _redact_sensitive_yaml(raw: str) -> tuple[str, bool]:
         else:
             out.append(line)
     return "\n".join(out), redacted
+
+
+def _omit_hook_sql(raw: str, parsed: dict[str, Any]) -> tuple[str, bool]:
+    """Structurally remove sync hook SQL before it reaches any docs renderer.
+
+    Re-serializing only hook-bearing files is intentional: line redaction
+    cannot safely cover block scalars, flow mappings, anchors, or aliases. A
+    hook SQL scalar may also be defined outside ``sync.hooks`` and referenced
+    by an alias, so every copied node with the same identity is replaced.
+    """
+    import copy
+
+    import yaml
+
+    sync = parsed.get("sync")
+    hooks = sync.get("hooks") if isinstance(sync, dict) else None
+    if not isinstance(hooks, dict):
+        return raw, False
+    safe = copy.deepcopy(parsed)
+    safe_hooks = safe["sync"]["hooks"]
+    hook_sql_nodes: set[int] = set()
+    for phase in ("pre_extract", "post_load"):
+        statements = safe_hooks.get(phase)
+        if not isinstance(statements, list):
+            continue
+        for statement in statements:
+            if isinstance(statement, dict) and "sql" in statement:
+                hook_sql_nodes.add(id(statement["sql"]))
+    if not hook_sql_nodes:
+        return raw, False
+
+    def replace_aliases(value: Any, seen: set[int]) -> Any:
+        if id(value) in hook_sql_nodes:
+            return _HOOK_SQL_OMISSION
+        if isinstance(value, dict):
+            identity = id(value)
+            if identity in seen:
+                return value
+            seen.add(identity)
+            items = list(value.items())
+            value.clear()
+            for key, item in items:
+                value[replace_aliases(key, seen)] = replace_aliases(item, seen)
+        elif isinstance(value, list):
+            identity = id(value)
+            if identity in seen:
+                return value
+            seen.add(identity)
+            value[:] = [replace_aliases(item, seen) for item in value]
+        return value
+
+    replace_aliases(safe, set())
+    return yaml.safe_dump(safe, sort_keys=False, allow_unicode=True), True
 
 
 def collect_sync_yaml_texts(project_dir: Path = Path(".")) -> dict[str, tuple[str, str]]:
@@ -504,12 +786,14 @@ def collect_sync_yaml_texts(project_dir: Path = Path(".")) -> dict[str, tuple[st
         if not (isinstance(name, str) and name):
             continue
 
-        display = raw.rstrip("\n")
+        display, hook_sql_omitted = _omit_hook_sql(raw, parsed)
+        display = display.rstrip("\n")
         encoded = display.encode("utf-8")
         if len(encoded) > _MAX_YAML_BYTES:
             display = encoded[:_MAX_YAML_BYTES].decode("utf-8", "ignore").rstrip()
             display += f"\n# … truncated by drt docs (file exceeds {_MAX_YAML_BYTES // 1024} KiB)"
         display, redacted = _redact_sensitive_yaml(display)
+        redacted = redacted or hook_sql_omitted
         # Belt and braces: the line rules cannot see every YAML shape (anchors, block
         # scalars, odd flow layouts), so the owner's e-mail address is also removed by value.
         meta_block = parsed.get("meta")

@@ -21,6 +21,22 @@ def test_find_hardcoded_secrets_skips_bad_and_non_mapping_yaml(tmp_path: Path) -
     assert find_hardcoded_secrets(tmp_path) == []
 
 
+def test_find_hardcoded_secrets_skips_malformed_project_yaml(tmp_path: Path) -> None:
+    (tmp_path / "drt_project.yml").write_text("on_run_start: [")
+
+    assert find_hardcoded_secrets(tmp_path) == []
+
+
+def test_find_hardcoded_secrets_does_not_treat_unrelated_sql_as_hook_sql(tmp_path: Path) -> None:
+    syncs_dir = tmp_path / "syncs"
+    syncs_dir.mkdir()
+    (syncs_dir / "not-a-hook.yml").write_text(
+        "name: not-a-hook\nsql: SELECT 'ghp_" + "A" * 24 + "'\n"
+    )
+
+    assert find_hardcoded_secrets(tmp_path) == []
+
+
 def test_find_hardcoded_secrets_recurses_lists_and_uses_filename_fallback(
     tmp_path: Path,
 ) -> None:

@@ -84,24 +84,33 @@ def plan(
     redact_keys: bool = False,
     cursor_value: str | None = None,
     profile_name: str | None = None,
+    manifest_path: str | None = None,
     vars: dict[str, Any] | None = None,
     max_entries: int = 100,
 ) -> dict[str, Any]:
     from drt.cli._plan_runner import PlanCliError, compute_plan, load_plan_key
+    from drt.mcp._context import ManifestPathError, resolve_manifest_path_for_context
 
     if max_entries < 0 or max_entries > _MAX_ENTRIES_CAP:
         return {"error": f"max_entries must be between 0 and {_MAX_ENTRIES_CAP}."}
 
     try:
-        planned = compute_plan(
-            sync_name,
-            redact_keys=redact_keys,
-            cursor_value=cursor_value,
-            cli_vars=vars,
-            profile_name=profile_name,
-            project_dir=ctx.project_dir,
-            preflight=_refuse_api_reads,
-        ).plan
+        safe_manifest_path = resolve_manifest_path_for_context(ctx, manifest_path)
+        try:
+            planned = compute_plan(
+                sync_name,
+                redact_keys=redact_keys,
+                cursor_value=cursor_value,
+                cli_vars=vars,
+                profile_name=profile_name,
+                manifest_path=safe_manifest_path,
+                project_dir=ctx.project_dir,
+                preflight=_refuse_api_reads,
+            ).plan
+        finally:
+            safe_manifest_path.close()
+    except ManifestPathError as e:
+        return {"error": str(e), "code": "invalid_manifest_path"}
     except PlanCliError as e:
         return {
             "error": message(str(e), load_plan_key(ctx.project_dir)),
@@ -137,6 +146,7 @@ def plan(
         "has_changes": planned.has_changes,
         "summary": document["summary"],
         "guards": document["guards"],
+        "ddl": document.get("ddl", []),
         "destination": shorten(planned.destination, plan_key),
         "created_at": planned.created_at,
         "digest": planned.digest,

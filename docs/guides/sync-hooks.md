@@ -1,0 +1,181 @@
+# SQL hooks configuration
+
+`pre_extract` is executed once, on a fresh connection to the configured source,
+after the sync watermark/model/query tags are resolved and before extraction.
+`post_load` is executed once, on a fresh connection to the configured
+destination, after destination finalizers and guards but before diff/state and
+watermark promotion. Both phases execute on the normal write path of `drt run`,
+or through MCP/`drt serve` when the server owner explicitly enables hooks;
+`drt run --dry-run` and server dry-runs record them as skipped and do not
+execute SQL. `drt run --limit` loads only part of the rows, so it records
+`post_load` as skipped too (`pre_extract` still runs).
+Statements run in order, do not retry internally, and use the configured
+per-statement timeout (default `5m`, maximum `1h`). A failure or timeout fails
+`pre_extract` before extraction and does not advance state or the watermark. A
+`post_load` failure is a partial failure: destination work may already be
+committed, but state, diff baseline, and watermark are not advanced. PostgreSQL
+destination hooks set `SET LOCAL statement_timeout = <ms>` inside the hook
+transaction before each statement. PostgreSQL's `57014` (`query_canceled`) is
+reported as a timeout outcome. The destination path deliberately has no client
+watchdog or cancellation worker; a stuck network call may outlast the timeout,
+subject to the driver's connection/keepalive settings. BigQuery source hooks
+submit one query job per statement with both a server-side `job_timeout_ms` and
+a client-side `result(timeout=...)` bound. On a client timeout or interrupt drt
+requests cancellation and confirms `done()` before reporting a timeout. If
+BigQuery does not confirm a terminal state, the outcome is failed/unknown and
+the hook is never automatically retried.
+MySQL's `max_execution_time` covers read-only `SELECT` only, so MySQL uses a
+second, short-lived connection to issue `KILL QUERY` against the hook session for
+DML and other supported statements. The killer connection has bounded
+connect/read/write timeouts. If it cannot issue the kill, drt closes the active
+connection and reports an unknown outcome because the statement may still be
+running. Check the database before replaying it. MySQL rollback only applies to
+transactional tables such as InnoDB; drt does not inspect table engines, so use
+transactional tables when rollback is required.
+
+Hook statements receive the same base query-tag payload as the sync's extract
+and write queries. The `post_load` comment additionally includes the execution
+`sync_run_id`; connectors with a native query-tag mechanism receive the same
+payload. Tag keys and values are sanitised before rendering so comment terminators,
+newlines, and semicolons cannot change the statement sent to the driver.
+PostgreSQL validates the final tagged statement, not only the raw template, so
+a tag cannot bypass its single-statement guard.
+
+Hooks are at-least-once. If a `post_load` hook completes and a later step in
+the sync fails, the result carries a warning that retry or replay may execute
+the hook's committed side effects again, and the observer surfaces the same
+warning. Make hook SQL idempotent when a retry could repeat its side effects.
+Source hook capability is available for BigQuery, Databricks, DuckDB, MySQL,
+PostgreSQL, Redshift, SQLite, and SQL Server.
+If the connection drops during `COMMIT`, drt reports the hook as failed although
+the database may already have committed it.
+Registered plugin source types may opt in by implementing the optional
+`SqlHookSource.execute_hook` capability; built-in connector eligibility remains
+the static matrix below and does not import optional drivers during validation.
+SQLite and DuckDB `:memory:` profiles are rejected for source hooks because
+the hook and extraction open separate connections and therefore see different
+in-memory databases. Use a file-backed profile when hooks are needed.
+
+`--full-refresh` is rejected for a sync with `sync.hooks.pre_extract` or
+project hooks. Use `drt run` without `--full-refresh`; reset the watermark
+explicitly first if you need to.
+
+Configured `sync.hooks` are rejected before extraction through `drt build`,
+`drt plan`, `drt apply`, Airflow/Prefect, Dagster resources/assets/sensors,
+`drt retry`, and direct library calls. MCP and `drt serve` also reject them
+unless their server process was started with the server-owner `--allow-hooks`
+setting. These entry points report `sync.hooks are not supported through
+<entry point> yet (ADR 0022 PR 4)`; they do not silently skip hooks. The MCP
+and serve opt-ins use the shared invocation runner; the setting is never a
+client/request argument.
+
+`on_run_start` and `on_run_end` remain rejected as not executed yet. `post_load`
+is supported for PostgreSQL, MySQL, and registered plugin destinations that
+declare the `SqlHookDestination.execute_hook` capability in this slice.
+Destinations without the SQL-hook capability are rejected during validation and
+again before a direct engine run with `post_load is not supported for <type>
+yet.`
+
+MySQL follows PostgreSQL's one-statement, transactional DML/`SELECT` contract.
+`CREATE`, `ALTER`, `DROP`, `TRUNCATE`, transaction-control, and other utility
+statements are rejected before execution: MySQL DDL can implicitly commit, so
+allowing it would make rollback and replay semantics differ. MySQL supports
+`INSERT`, `UPDATE`, `DELETE`, `REPLACE`, `VALUES`, `SELECT`, and `WITH` forms
+that the server accepts as one statement, but all `SELECT ... INTO` forms are
+rejected. A failed `post_load` still leaves
+state and watermark promotion untouched, while already-committed destination
+work and a completed hook remain at-least-once on retry.
+
+Sync hooks use ordered object lists under `sync.hooks`:
+
+```yaml
+sync:
+  hooks:
+    pre_extract:
+      - sql: "CALL refresh_stage('{{ sync_name }}', '{{ run_id }}')"
+        timeout: 5m
+    post_load:
+      - sql: "CALL publish('{{ sync_name }}', {{ rows_synced }})"
+        timeout: 2m
+```
+
+Project hooks are top-level `drt_project.yml` fields and target the project
+source profile:
+
+```yaml
+on_run_start:
+  - sql: "CALL begin_run('{{ run_id }}')"
+on_run_end:
+  - sql: "CALL finish_run('{{ run_id }}', '{{ status }}')"
+    timeout: 10m
+```
+
+Every list item must be an object with non-blank `sql`. `timeout` uses drt's
+duration vocabulary (`30s`, `5m`, `1 hour`), defaults to `5m`, applies per
+statement, and may not exceed `1h`. Scalar SQL entries and empty phase lists
+are invalid.
+
+Hook SQL is operator-authored trusted code, with the same trust boundary as the
+sync YAML and raw model SQL. The guard is an accident-prevention measure, not a
+defense against a malicious operator or SQL: it prevents an accidental
+transaction-control command, timeout change, or second statement from ending
+the hook transaction or changing its timeout. It is not a complete SQL
+security boundary. For example, `SELECT set_config('statement_timeout', '0',
+true)`, functions that perform their own transaction control, and `DO`/`CALL`
+bodies remain residual risks and are documented rather than claimed to be
+prevented. Use code review and least-privilege database roles accordingly.
+
+For PostgreSQL destinations, the server validates each ordinary hook statement
+with `PREPARE`, `EXECUTE`, and `DEALLOCATE`. PostgreSQL therefore accepts only
+one prepared `SELECT`, `INSERT`, `UPDATE`, `DELETE`, `MERGE`, or `VALUES`
+statement; `COMMIT`, `ROLLBACK`, `BEGIN`, `SET`, `RESET`, and multi-statement
+strings are rejected without exposing SQL text in the outcome. A hook statement
+may have one semicolon only as its final non-whitespace character. A semicolon
+anywhere else is rejected textually, including inside a string literal, comment,
+or dollar-quoted body; drt does not try to parse or tokenize hook SQL. Anything
+that needs semicolons should live in a SQL function or view that the hook calls.
+The one supported utility form is `REFRESH MATERIALIZED VIEW` followed by one
+or two plain or double-quoted identifiers, with no comment, backslash, or other
+extra syntax. `REFRESH MATERIALIZED VIEW CONCURRENTLY` is rejected because
+hooks run inside a transaction block. `CALL`, `DO`, DDL, `VACUUM`, and other
+utility statements are not supported for PostgreSQL destinations yet. Other
+source connectors retain their backend-specific SQL behavior.
+
+Configuration validation does only cheap, parser-free checks: SQL must be
+non-blank, no longer than 64 KiB, and a statement beginning with `REFRESH` must
+match the supported utility form. It does not attempt to tokenize SQL.
+
+Templates are strict. Every phase receives `run_id`, `rows_synced`, `status`,
+and `var('name', default)`. Sync phases also receive `sync_name` and
+`sync_run_id`; those names are undefined in run-level hooks. Hook `var()` reads
+only checked-in project `vars:` plus process-owned `DRT_VAR_*` values. CLI
+`--vars` and MCP invocation vars cannot alter hook SQL. `${ENV_VAR}` expansion
+is supported.
+
+The accepted connector matrix is deliberately narrow:
+
+- `pre_extract`: BigQuery, Databricks, DuckDB, MySQL, PostgreSQL, Redshift,
+  SQLite, SQL Server.
+- `on_run_start` and `on_run_end`: not executed in this slice.
+- `post_load`: PostgreSQL, MySQL, and registered plugin destinations that declare the
+  `SqlHookDestination.execute_hook` capability.
+
+REST API, Delta Lake, and Iceberg sources are rejected for source/run hooks.
+Destinations without the SQL-hook capability are rejected for `post_load` in
+this slice; warehouse destinations are follow-ups. Hook
+configuration cannot be combined with `sync.backfill` in v1.
+
+When `post_load` runs, its template receives `status: success` for a clean load
+or `status: partial` when `on_error: skip` allowed row failures to continue.
+It runs after a successful zero-row load and after a partial `on_error: skip`
+load. It is skipped after interruption, contract failure, a fatal lookup or
+`on_error: fail`, a finalizer exception, or an unforced guard trip.
+
+Raw hook SQL is omitted from generated docs artifacts. Plans and fingerprints
+carry digests and phase names only. `drt validate` scans hook SQL for known
+hardcoded credential patterns; use `${ENV_VAR}` references instead. Hook
+outcomes expose only phase, statement index, and status; SQL and driver error
+text are never included.
+
+See [ADR 0022](../adr/0022-sync-hooks.md) for the complete lifecycle and future
+execution contract.

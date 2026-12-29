@@ -18,6 +18,34 @@ from drt.destinations.base import SyncResult
 logger = logging.getLogger(__name__)
 
 
+def _backfill_alert_fields(result: SyncResult) -> dict[str, Any]:
+    """Bounds-only aggregate context for one failed/degraded backfill alert."""
+    summary = result.backfill
+    if summary is None:
+        return {}
+    fields: dict[str, Any] = {
+        "last_completed_checkpoint": summary.get("final_checkpoint"),
+    }
+    failed = summary.get("failed_window")
+    if failed is not None:
+        fields["failed_window_index"] = failed
+    bounds = summary.get("failed_window_bounds")
+    if isinstance(bounds, dict):
+        fields["failed_window_low"] = bounds.get("low")
+        fields["failed_window_high"] = bounds.get("high")
+    return fields
+
+
+def _backfill_alert_suffix(fields: dict[str, Any]) -> str:
+    if "failed_window_low" not in fields or "failed_window_high" not in fields:
+        return ""
+    checkpoint = fields.get("last_completed_checkpoint")
+    return (
+        f"; backfill window [{fields['failed_window_low']}, "
+        f"{fields['failed_window_high']}) failed; last checkpoint {checkpoint}"
+    )
+
+
 def build_context(
     sync_name: str,
     result: SyncResult,
@@ -31,14 +59,16 @@ def build_context(
         error = result.errors[0]
     else:
         error = "<no error message>"
+    backfill_fields = _backfill_alert_fields(result)
     return {
         "sync_name": sync_name,
-        "error": error,
+        "error": error + _backfill_alert_suffix(backfill_fields),
         "rows_processed": result.success + result.failed,
         "duration_s": duration_s,
         "started_at": started_at,
         "run_id": result.run_id,
         "sync_run_id": result.sync_run_id,
+        **backfill_fields,
     }
 
 
@@ -56,10 +86,11 @@ def build_degraded_context(
     the structured detail for webhook JSON bodies.
     """
     summary = ", ".join(f"{t.metric} {t.actual} ({t.operator} {t.threshold})" for t in tripped)
+    backfill_fields = _backfill_alert_fields(result)
     return {
         "sync_name": sync_name,
         "status": "degraded",
-        "error": f"degraded — {summary}",
+        "error": f"degraded — {summary}" + _backfill_alert_suffix(backfill_fields),
         "conditions_tripped": [
             {
                 "metric": t.metric,
@@ -74,6 +105,7 @@ def build_degraded_context(
         "started_at": started_at,
         "run_id": result.run_id,
         "sync_run_id": result.sync_run_id,
+        **backfill_fields,
     }
 
 

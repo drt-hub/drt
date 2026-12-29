@@ -1,0 +1,4 @@
+name: sqlserver-merge
+version: "0.1"
+profile: local
+

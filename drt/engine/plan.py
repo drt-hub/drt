@@ -26,10 +26,12 @@ import re
 from collections import Counter
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
-from typing import Any
+from typing import Any, cast
 
+from drt.config.ai_prompt import context_descriptors
 from drt.engine.diff import DiffResult
 from drt.engine.guards import GuardTrip, evaluate_guards
+from drt.engine.key_safety import destination_key_overlaps
 
 PLAN_SCHEMA_VERSION = 2
 API_READS_PLAN_SCHEMA_VERSION = 3
@@ -85,6 +87,9 @@ class Plan:
     guards_configured: dict[str, Any] | None = None
     guard_trips: list[GuardTrip] = field(default_factory=list)
     entries: list[PlanEntry] = field(default_factory=list)
+    # Read-only schema reconciliation preview (#760). Statements contain only
+    # safely quoted identifiers and type names selected by drt.
+    ddl: list[str] = field(default_factory=list)
     # Metadata only. The real rows stay in an adjacent age-encrypted sidecar.
     payload: dict[str, Any] | None = None
     plan_key: bytes = field(default=b"", repr=False)
@@ -98,7 +103,7 @@ class Plan:
 
     @property
     def has_changes(self) -> bool:
-        return bool(self.entries)
+        return bool(self.entries or self.ddl)
 
     @property
     def digest(self) -> str:
@@ -166,6 +171,8 @@ class Plan:
             # Additive and sealed. Comparison is conservative by design (ADR 0018): a vendor
             # normalises values, so an "update" can be a formatting difference.
             body["api_reads"] = {**self.api_reads, "fidelity": "conservative"}
+        if self.ddl:
+            body["ddl"] = self.ddl
         return body
 
     def to_json(self) -> str:
@@ -235,7 +242,31 @@ def key_id_of(plan_key: bytes) -> str:
 
 def config_hash(sync_config: Any) -> str:
     """Fingerprint of the parsed sync definition (a changed sync invalidates a plan)."""
-    return "sha256:" + _sha256(_canonical(sync_config.model_dump(mode="json")))
+    return "sha256:" + _sha256(_canonical(canonical_sync_dump(sync_config)))
+
+
+def canonical_sync_dump(sync_config: Any) -> dict[str, Any]:
+    """Return the plan-era JSON shape for a parsed sync config.
+
+    ``SyncOptions.hooks`` was added after plans were already persisted.  A
+    default ``None`` must therefore not become a new serialized key: doing so
+    would reject every pre-hooks plan for an otherwise unchanged sync. The same
+    compatibility rule applies to the additive phase-one ``ai`` block; a
+    configured AI block remains in the dump and therefore changes its hash.
+    """
+    dumped = cast(dict[str, Any], sync_config.model_dump(mode="json"))
+    options = dumped.get("sync")
+    if isinstance(options, dict):
+        for optional_surface in ("hooks", "ai"):
+            if options.get(optional_surface) is None:
+                options.pop(optional_surface, None)
+        ai = sync_config.sync.ai
+        prompt_file_info = getattr(ai, "_prompt_file_info", None) if ai is not None else None
+        if prompt_file_info is not None and isinstance(options.get("ai"), dict):
+            options["ai"]["prompt_source"] = prompt_file_info.descriptor
+        if ai is not None and getattr(ai, "context", None) and isinstance(options.get("ai"), dict):
+            options["ai"]["context"] = context_descriptors(ai)
+    return dumped
 
 
 def _key_of(
@@ -285,6 +316,7 @@ def build_plan(
     guards: Any = None,
     cursor_value: str | None = None,
     created_at: str | None = None,
+    ddl: list[str] | None = None,
 ) -> Plan:
     """Build a :class:`Plan` from a *complete* (un-truncated) diff.
 
@@ -310,6 +342,7 @@ def build_plan(
         delete_baseline=diff.delete_baseline,
         kept_values=diff.kept_values,
         api_reads=diff.api_reads,
+        ddl=list(ddl or []),
     )
 
     if not diff.supported:
@@ -336,9 +369,10 @@ def build_plan(
         return plan
 
     hashed = mask_columns or set()
+    effective_key_columns = diff.resolved_key_columns or key_columns
 
     def key(record: dict[str, Any]) -> dict[str, Any]:
-        return _key_of(record, key_columns, hashed, redact_keys, plan_key)
+        return _key_of(record, effective_key_columns, hashed, redact_keys, plan_key)
 
     skipped_columns = exclude_columns or set()
 
@@ -440,6 +474,9 @@ def load_plan_document(text: str, plan_key: bytes) -> dict[str, Any]:
         doc["options"]["redact_keys"]
         doc["options"]["key_id"]
         doc["drt_version"]
+        ddl = doc.get("ddl", [])
+        if not isinstance(ddl, list) or any(not isinstance(item, str) for item in ddl):
+            raise PlanDocumentError("plan ddl must be an array of SQL strings")
     except (KeyError, TypeError) as e:
         raise PlanDocumentError(f"plan file is missing or malformed field: {e}") from e
     return doc
@@ -513,6 +550,11 @@ def unsupported_reason(sync: Any) -> str | None:
     the answer is "unavailable, with a reason" rather than a best effort.
     """
     options = sync.sync
+    if getattr(options, "backfill", None) is not None:
+        return (
+            "sync.backfill is not supported by drt plan/apply yet "
+            "(ADR 0021 slices 5-6 will seal and verify complete window ranges)"
+        )
     policy = getattr(options, "match_policy", "upsert")
     if policy != "upsert":
         return (
@@ -524,19 +566,14 @@ def unsupported_reason(sync: Any) -> str | None:
             "incremental_strategy: diff is not supported by drt plan yet "
             "(snapshot extraction writes scratch tables, so it is not read-only)"
         )
-    metadata = getattr(options, "metadata_columns", None)
-    if metadata is not None:
-        targets = {
-            getattr(metadata, name)
-            for name in ("synced_at", "run_id", "sync_name")
-            if getattr(metadata, name, None)
-        }
-        overlap = sorted(targets & set(getattr(sync.destination, "upsert_key", None) or []))
-        if overlap:
-            return (
-                f"upsert_key includes engine-written metadata column(s) {overlap}; "
-                "their values differ between a plan and a real run"
-            )
+    overlap = destination_key_overlaps(
+        options, getattr(sync.destination, "upsert_key", None)
+    ).run_varying_metadata
+    if overlap:
+        return (
+            f"upsert_key includes engine-written metadata column(s) {list(overlap)}; "
+            "their values differ between a plan and a real run"
+        )
     return None
 
 
@@ -650,6 +687,7 @@ PLAN_JSON_SCHEMA: dict[str, Any] = {
             },
             "additionalProperties": False,
         },
+        "ddl": {"type": "array", "items": {"type": "string"}},
         "entries": {
             "type": "array",
             "items": {
@@ -727,6 +765,9 @@ def render_markdown(plan: Plan) -> str:
             )
     if plan.kept_values:
         lines += ["", f"{plan.kept_values} existing value(s) kept (`write_policy: fill_empty`)."]
+    if plan.ddl:
+        lines += ["", "DDL that would run:"]
+        lines += [f"- {_code(statement, _MARKDOWN_REASON_LIMIT)}" for statement in plan.ddl]
     for trip in plan.guard_trips:
         lines += ["", f"**Guard tripped:** {_code(trip.message, _MARKDOWN_REASON_LIMIT)}"]
     lines += ["", f"{_code(plan.plan_id)} - digest {_code(plan.digest[:23])}", ""]
@@ -744,6 +785,8 @@ def render_text(plan: Plan) -> str:
     lines.append("  " + (", ".join(parts) if parts else "No changes."))
     if plan.kept_values:
         lines.append(f"  {plan.kept_values} existing value(s) kept (write_policy: fill_empty)")
+    for statement in plan.ddl:
+        lines.append(f"  DDL: {statement}")
     lines.append(f"  Source rows: {plan.total_source_rows}")
     if plan.total_destination_rows is not None:
         lines.append(f"  Destination rows read: {plan.total_destination_rows}")

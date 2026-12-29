@@ -20,7 +20,13 @@ from typing import Any, Literal
 from drt.config.credentials import PostgresProfile, ProfileConfigLike, resolve_env
 from drt.config.models import RetryConfig
 from drt.destinations.retry import with_retry
-from drt.sources.base import SnapshotDiffResult
+from drt.sources.base import (
+    HookExecutionStatement,
+    HookStatementOutcome,
+    SnapshotDiffResult,
+    is_windowed_backfill_query,
+)
+from drt.sources.hooks import dbapi_hook_executor
 
 # Sentinels for the #755 diff-hash concatenation (see extract_snapshot_diff).
 # Control characters, not printable text, so no real column value collides
@@ -54,13 +60,17 @@ def _reraise_diff_concurrency_race(e: BaseException, sync_name: str) -> None:
     this with their own bare ``raise`` to re-propagate the original.
     """
     if getattr(e, "pgcode", None) in _DIFF_CONCURRENT_RACE_PGCODES:
-        raise RuntimeError(
-            f"sync.incremental_strategy: diff — another run of sync "
-            f"{sync_name!r} appears to be building the same snapshot table "
-            f"concurrently. diff-strategy syncs must not run concurrently "
-            f"for the same sync — see drt serve's request coalescing (#854) "
-            f"or your scheduler's own overlap protection."
-        ) from e
+        raise _diff_concurrency_error(sync_name) from e
+
+
+def _diff_concurrency_error(sync_name: str) -> RuntimeError:
+    return RuntimeError(
+        f"sync.incremental_strategy: diff — another run of sync "
+        f"{sync_name!r} appears to be building the same snapshot table "
+        f"concurrently. diff-strategy syncs must not run concurrently "
+        f"for the same sync — see drt serve's request coalescing (#854) "
+        f"or your scheduler's own overlap protection."
+    )
 
 
 def _key_join_condition(key_columns: list[str], left: str, right: str) -> Any:
@@ -205,6 +215,9 @@ class PostgresSource:
         def _connect_and_execute() -> tuple[Any, Any]:
             conn = self._connect(config)
             try:
+                if is_windowed_backfill_query(query):
+                    with conn.cursor() as setup:
+                        setup.execute("SET TIME ZONE 'UTC'")
                 # Named cursor => server-side. The name only has to be unique
                 # within the session, and each extract() gets its own
                 # connection, so a fixed name is safe.
@@ -247,6 +260,27 @@ class PostgresSource:
             return True
         except Exception:
             return False
+
+    def execute_hook(
+        self,
+        statements: list[HookExecutionStatement],
+        profile: ProfileConfigLike,
+        context: dict[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        assert isinstance(profile, PostgresProfile)
+
+        def configure_timeout(_conn: Any, cur: Any, timeout: float) -> None:
+            cur.execute("SET LOCAL statement_timeout = %s", (int(timeout * 1000),))
+
+        return dbapi_hook_executor(
+            statements,
+            context,
+            query_tags,
+            connect=lambda: self._connect(profile),
+            cursor=lambda conn: conn.cursor(),
+            configure_timeout=configure_timeout,
+        )
 
     def _connect(self, config: PostgresProfile) -> Any:
         try:
@@ -440,6 +474,12 @@ class PostgresSource:
                 (config.managed_schema, scratch_table),
             )
             all_columns = [row[0] for row in cur.fetchall()]
+            if not all_columns:
+                # ``CREATE TABLE ... AS`` always yields at least one column, so
+                # an empty introspection means a concurrent run for the same
+                # sync dropped this scratch table between our CREATE and this
+                # read. Report that, not a misleading upsert_key ValueError (#1330).
+                raise _diff_concurrency_error(sync_name)
 
             missing_keys = [k for k in key_columns if k not in all_columns]
             if missing_keys:

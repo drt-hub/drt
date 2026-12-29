@@ -32,6 +32,26 @@ destination:
 | `ssl` | SslConfig \| null | null | SSL/TLS config |
 | `json_columns` | list[str] \| null | null | Columns containing JSON values (encoded as JSON strings via `_serializer`) |
 
+## `post_load` SQL hooks
+
+MySQL supports `sync.hooks.post_load` with the same one-statement transactional
+contract as PostgreSQL for DML and `SELECT`. MySQL's `max_execution_time` does
+not cover DML, so drt starts a watchdog and uses a second connection to issue
+`KILL QUERY` for the hook session at the configured deadline. The second
+connection has bounded network timeouts; if cancellation cannot be issued, drt
+closes the active connection and reports an unknown hook outcome: the statement
+may still be running. Check the database before replaying it.
+
+Rollback only applies to transactional tables, such as InnoDB tables. A failed
+hook can leave changes in a non-transactional table. drt does not inspect table
+engines for hooks; use transactional tables when rollback is required.
+
+DDL and transaction-control statements are rejected before execution. MySQL DDL
+may implicitly commit, which would violate the rollback contract. Use a stored
+routine only when its behavior is known to remain within the transactional
+contract; hook SQL is trusted operator code and should be idempotent because a
+completed hook can run again on retry or replay.
+
 ## Authentication
 
 **Option 1: Individual fields (recommended)**
@@ -68,6 +88,10 @@ upsert_key: [user_id, skill_id]
 The MySQL connector serialises `dict` / `list` values to JSON strings via the shared `_serializer` module (consolidated in v0.7.5 alongside Postgres) — both encode through `json.dumps`.
 
 **Schema-aware by default (`introspect_schema: true`).** At sync start drt reads `INFORMATION_SCHEMA.COLUMNS` for the target table once and routes each value by the column's real type — so a `dict`/`list` lands as JSON in a `JSON` column with **no configuration**. Introspection is best-effort: if `information_schema` isn't readable (locked-down grants) or the table doesn't exist yet, drt silently falls back to encoding every complex value. Set `introspect_schema: false` to disable it.
+
+MySQL is supported by [managed destination tables](../guides/managed-destination-tables.md): opt-in
+create-if-missing, pre-load drift checks, and nullable column appends. The guide lists the required
+`CREATE` / `ALTER` privileges and explains why a fallback-typed primary key uses `VARCHAR(255)`.
 
 Use `json_columns` to **override** introspection with an explicit allowlist — it always takes priority and surfaces an early error when an unlisted column carries a complex value:
 
@@ -129,13 +153,46 @@ sync:
   replace_strategy: swap   # default: truncate
 ```
 
-drt creates a shadow table `{table}__drt_swap`, populates it across batches, then issues a single atomic `RENAME TABLE` from `finalize_sync` — MySQL guarantees the multi-table `RENAME TABLE original TO old, shadow TO original` is atomic in one statement, so readers of the original table never see an empty or half-populated state.
+drt creates a shadow table `{table}__drt_swap`, populates it across batches, then issues a single atomic `RENAME TABLE` from `finalize_sync` — MySQL guarantees the multi-table `RENAME TABLE original TO old, shadow TO original` is atomic in one statement, so readers of the original table never see an empty or half-populated state. Immediately before the rename, drt reads the live target's next `AUTO_INCREMENT` value and applies it to the shadow, so generated IDs do not restart after a swap.
 
 Requirements: the destination user needs `CREATE`, `ALTER`, `DROP`, and `RENAME` privileges on the schema.
 
 Caveats:
-- Tables with dependent views or triggers are **not recommended** for swap mode — the rename can break dependent objects.
-- If a sync is killed before completion, an orphan shadow may remain. Drop manually with `DROP TABLE {table}__drt_swap`. Auto-cleanup is tracked in [#433](https://github.com/drt-hub/drt/issues/433).
+- Only one swap per table runs at a time: drt holds a `GET_LOCK` named lock until the cutover, and a second run fails before writing.
+- `CREATE TABLE ... LIKE` does not keep the `DATA DIRECTORY` or `INDEX DIRECTORY` table options, so a swap moves such a table to the default location. Use `replace_strategy: truncate` for it.
+- Views are resolved by name, so a view on the table reads the new table after the swap.
+- Swap is refused when the target has incoming or outgoing foreign keys, or any triggers. `CREATE TABLE ... LIKE` does not copy foreign keys or triggers, and an incoming foreign key follows the renamed target to `{table}__drt_old`, where it prevents the cleanup drop. For outgoing foreign keys or triggers, use `replace_strategy: truncate`; for an incoming foreign key, truncate is not safe either — use `sync.mode: upsert` / `full`, or remove/change the dependency. MySQL shows a trigger only to a user with the `TRIGGER` privilege on the table. Without that privilege drt cannot detect triggers, and a swap drops them: grant `TRIGGER` to the destination user, or check with `SHOW TRIGGERS` as an administrator before using swap.
+- drt checks those objects before staging and again immediately before the rename. A stale `{table}__drt_old` from an older failed run is also refused before staging.
+- If a post-rename `DROP TABLE {table}__drt_old` fails, drt attempts to rename the tables back and remove the shadow. If that recovery fails, stop concurrent runs and inspect both tables before retrying.
+
+### Recovering a stuck swap
+
+Versions before this guard could publish the new table and leave the original as
+`{table}__drt_old`, with child foreign keys pointing at the old name. Stop the
+sync and take an administrative backup first. Inspect both objects with:
+
+```sql
+SHOW CREATE TABLE {table};
+SHOW CREATE TABLE {table}__drt_old;
+```
+
+If the old data should be restored, put the original object back and then remove
+the replacement after checking it:
+
+```sql
+RENAME TABLE {table} TO {table}__drt_recovery,
+             {table}__drt_old TO {table};
+DROP TABLE {table}__drt_recovery;
+```
+
+If the new data should be kept, first recreate on `{table}` every required
+foreign key and trigger shown by `SHOW CREATE TABLE {table}__drt_old`. Then
+change each child constraint that still references `{table}__drt_old` to
+reference `{table}`, verify the application reads the new table, and only then
+drop `{table}__drt_old`. Have a DBA perform this step: the exact
+`ALTER TABLE ... DROP FOREIGN KEY ... ADD CONSTRAINT ...` definitions must come
+from the affected child tables, and dropping the old table first can destroy the
+only copy of the original constraints/triggers.
 
 Same `replace_strategy: swap` is supported on Postgres (transactional `ALTER TABLE ... RENAME`) and ClickHouse (atomic `EXCHANGE TABLES`, requires CH 21.8+).
 

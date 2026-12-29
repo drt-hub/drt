@@ -188,6 +188,14 @@ class WebhookDestination:
 6. **`on_error` handling** -- if `"fail"`, return immediately on first error. If `"skip"` (default), log the error and continue.
 7. **Empty records** -- return `SyncResult()` early if `records` is empty (optional but clean).
 
+For `sync.backfill`, every submitted record must have exactly one reported
+outcome (`success + failed + skipped == len(records)`), and `success` means the
+target has durably accepted the record before `load()` or staged `finalize()`
+returns. A connector that queues/asynchronously sends work implements the
+additive `PendingFlushCapable.flush_pending()` hook; drt calls and acknowledges
+it before each window checkpoint. A raised flush leaves the window resumable.
+`reset_write_state()` is cleanup only and must not be used as acknowledgement.
+
 ### Database destinations
 
 For database connectors, the pattern differs slightly:
@@ -385,7 +393,7 @@ make test       # all tests
 - [ ] Respects `on_error` ("fail" returns early, "skip" continues)
 - [ ] Config and destination imported and registered with `register_destination()` in `drt/connectors/registry.py`
 - [ ] Tests cover: success, skip, fail-stops-early, missing config
-- [ ] `drt plan` coverage declared in `drt/engine/plan_coverage.py` (`available`, `partial`, `needs-api-diff` or `unavailable`, with a reason), then `python scripts/gen_plan_coverage.py` ([coverage](plan-coverage.md)); CI fails without it
+- [ ] `drt plan` coverage declared in `drt/engine/plan_coverage.py` (`available`, `partial`, `api-reads`, `needs-api-diff` or `unavailable`, with a reason), then `python scripts/gen_plan_coverage.py` ([coverage](plan-coverage.md)); CI fails without it
 - [ ] Connector documentation added under `docs/connectors/`
 - [ ] Optional dependency extra added to `pyproject.toml` (if needed)
 - [ ] `CHANGELOG.md` updated under `[Unreleased]`

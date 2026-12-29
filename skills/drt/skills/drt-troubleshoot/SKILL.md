@@ -99,6 +99,7 @@ drt list                         # confirm your sync is actually discovered
 ```bash
 drt run --select <name> --dry-run            # config parses, rows extract, nothing is written
 drt run --select <name> --dry-run --diff     # record-level preview for queryable destinations (v0.7.1+)
+drt run --select <name> --dry-run --diff --diff-fields id,score # display-only field filter; keys stay visible
 ```
 
 This is the single most useful step for "the sync runs but the data looks
@@ -114,7 +115,8 @@ An explicit null remains a real null write (#1138).
 - **🔴 common failures:** 0 rows (the source query / `model` filters
   everything out, or `mode: incremental` already consumed the watermark —
   inspect it with `drt state show <name>`, which also covers remote
-  watermark backends; probe a value with `--cursor-value`, or start over
+  watermark backends; for a legacy/ad-hoc one-bound recovery probe use
+  `--cursor-value` (refused when `sync.backfill` is configured), or start over
   with `drt run --full-refresh` when the stored cursor is wrong rather than
   merely advanced, v0.8.4+); `{{ row.field }}`
   referencing a column the source doesn't return (use `tojson_safe` for
@@ -161,6 +163,20 @@ burning quota — skipped syncs report `status: "skipped"` in `--output json`.
   persist to `.drt/dlq/<sync>.jsonl` instead of being dropped. `drt status`
   shows the queue depth; `drt retry <sync>` re-sends just the failures once
   you've fixed the root cause. See `docs/guides/dead-letter-queue.md`.
+- **`drt retry` refuses `sync.mode: replace` (v1.4.3+):** a replay would empty
+  the table and load only the failed rows. Reload everything with
+  `drt run --select <sync>`, then discard the queue with
+  `drt retry <sync> --clear`. Versions up to 1.4.2 do not refuse and can delete
+  delivered rows, so never retry a replace sync there.
+- **Delivery unknown:** a row error that says delivery is unknown means the
+  destination may already have accepted the create. Search the destination
+  before replaying that DLQ row; do not blindly run `drt retry`. The default
+  `destination.retry_creates: false` prevents an automatic second attempt after
+  an ambiguous create; it does not prevent an explicit `drt retry` DLQ replay.
+  Set it to `true` only as an explicit duplicate-risk opt-in. Use the
+  per-destination table in
+  `docs/guides/retry-safety.md` to classify the write as blind, keyed, or
+  reconcilable.
 - **Re-running whole syncs that failed:** `drt retry` replays *records* from
   the DLQ; `drt run --failed` (#773) re-runs the *syncs* whose last status
   wasn't `success` — the sync-level recovery loop after you've fixed config.
@@ -208,3 +224,7 @@ drt test --unit --select <name>              # offline unit_tests fixtures throu
 - `docs/connectors/` — per-connector auth, sync modes, and gotchas
 - `/drt-debug` — the companion skill for fixing a specific error once this
   checklist has localised it
+
+## Windowed backfill rollout
+
+`sync.backfill: {window, start, end?}` is only for `mode: incremental` cursor syncs using a non-empty `destination.upsert_key` and the proven keyed merge/upsert backfill capability on PostgreSQL, MySQL, Snowflake, Databricks, or BigQuery; Snowflake, Databricks, and BigQuery also require `destination.mode: merge`. It is not for `incremental_strategy: diff`, blind/API/message/file destinations, or unsupported connectors. It executes only through `drt run` and MCP `drt_run_sync`. Dry-run/diff, `--limit`, `--cursor-value`, `--full-refresh`, build, serve, library calls, Airflow/Prefect/Dagster, test, plan/apply, exact replay, and retry are unsupported and must be reported as refusals, not workarounds. Use `drt state reset`, never hand-edit checkpoint files; same-sync concurrent runs and downgrading against backfill-written state are unsupported.

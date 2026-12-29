@@ -25,6 +25,7 @@ _RESULT_KEYS = (
     "error",
     "run_id",
     "guards",
+    "ddl",
 )
 
 
@@ -37,10 +38,12 @@ def apply(
     force_guards: bool = False,
     cursor_value: str | None = None,
     profile_name: str | None = None,
+    manifest_path: str | None = None,
     vars: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     from drt.cli._apply_flow import PLAN_ID_PATTERN, ApplyRefused, apply_plan, parse_duration
     from drt.cli._plan_runner import load_plan_key
+    from drt.mcp._context import ManifestPathError, resolve_manifest_path_for_context
     from drt.mcp.tools.plan import API_READS_REFUSAL, load_stored_plan
 
     who = (approved_by or "").strip()
@@ -56,58 +59,64 @@ def apply(
     except ValueError as e:
         return {"applied": False, "error": f"max_age: {e}"}
 
-    text = load_stored_plan(ctx.project_dir, plan_id)
-    if text is None:
-        return {
-            "applied": False,
-            "error": (
-                f"No plan {plan_id} was fetched with drt_plan on this project. Call drt_plan first."
-            ),
-        }
+    try:
+        safe_manifest_path = resolve_manifest_path_for_context(ctx, manifest_path)
+    except ManifestPathError as e:
+        return {"applied": False, "error": str(e), "code": "invalid_manifest_path"}
 
     try:
-        stored_document = json.loads(text)
-    except json.JSONDecodeError:
-        stored_document = None
-    if isinstance(stored_document, dict) and "api_reads" in stored_document:
-        # A plan that read the destination through vendor API calls is re-verified by
-        # reading again; that spends quota, so it is a CLI-only workflow (ADR 0018).
-        return {"applied": False, "plan_id": plan_id, "error": API_READS_REFUSAL}
-    if isinstance(stored_document, dict) and _current_sync_uses_api_reads(
-        ctx, stored_document, vars
-    ):
-        # The stored plan may predate a config change that opts into vendor reads.
-        # Refuse before apply_plan replans and spends that newly configured quota.
-        return {"applied": False, "plan_id": plan_id, "error": API_READS_REFUSAL}
+        text = load_stored_plan(ctx.project_dir, plan_id)
+        if text is None:
+            return {
+                "applied": False,
+                "error": (
+                    f"No plan {plan_id} was fetched with drt_plan on this project. "
+                    "Call drt_plan first."
+                ),
+            }
 
-    notes: list[str] = []
-    try:
-        outcome = apply_plan(
-            text,
-            project_dir=ctx.project_dir,
-            # The human approval is the MCP client's permission prompt for this
-            # tool plus the named approver; both are recorded with the run.
-            approved=True,
-            approved_by=who,
-            max_age=max_age_delta,
-            allow_drift_pct=allow_drift_pct,
-            force_guards=force_guards,
-            cursor_value=cursor_value,
-            cli_vars=vars,
-            profile_name=profile_name,
-            json_output=True,
-            notify=notes.append,
-            expect_plan_id=plan_id,
-        )
-    except ApplyRefused as e:
-        plan_key = load_plan_key(ctx.project_dir)
-        return {
-            "applied": False,
-            "plan_id": plan_id,
-            "error": message(str(e), plan_key),
-            "notes": [message(n, plan_key, 400) for n in notes],
-            "data_notice": DATA_NOTICE,
-        }
+        try:
+            stored_document = json.loads(text)
+        except json.JSONDecodeError:
+            stored_document = None
+        if isinstance(stored_document, dict) and "api_reads" in stored_document:
+            return {"applied": False, "plan_id": plan_id, "error": API_READS_REFUSAL}
+        if isinstance(stored_document, dict) and _current_sync_uses_api_reads(
+            ctx, stored_document, vars
+        ):
+            return {"applied": False, "plan_id": plan_id, "error": API_READS_REFUSAL}
+
+        notes: list[str] = []
+        try:
+            outcome = apply_plan(
+                text,
+                project_dir=ctx.project_dir,
+                # The human approval is the MCP client's permission prompt for this
+                # tool plus the named approver; both are recorded with the run.
+                approved=True,
+                approved_by=who,
+                max_age=max_age_delta,
+                allow_drift_pct=allow_drift_pct,
+                force_guards=force_guards,
+                cursor_value=cursor_value,
+                cli_vars=vars,
+                profile_name=profile_name,
+                manifest_path=safe_manifest_path,
+                json_output=True,
+                notify=notes.append,
+                expect_plan_id=plan_id,
+            )
+        except ApplyRefused as e:
+            plan_key = load_plan_key(ctx.project_dir)
+            return {
+                "applied": False,
+                "plan_id": plan_id,
+                "error": message(str(e), plan_key),
+                "notes": [message(n, plan_key, 400) for n in notes],
+                "data_notice": DATA_NOTICE,
+            }
+    finally:
+        safe_manifest_path.close()
 
     if not outcome.applied:
         return {"applied": False, "plan_id": plan_id, "message": outcome.message}

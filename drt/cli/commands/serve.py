@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from typing import Any
 
 import typer
 
@@ -84,6 +85,16 @@ def serve(
             "with any audience for any Google Cloud principal."
         ),
     ),
+    allow_hooks: bool = typer.Option(
+        False,
+        "--allow-hooks",
+        help="Server-owner opt-in: execute configured SQL hooks for webhook-triggered syncs.",
+    ),
+    allow_ai_execution: bool = typer.Option(
+        False,
+        "--allow-ai-execution",
+        help="Server-owner opt-in: allow configured AI provider calls for webhook syncs.",
+    ),
 ) -> None:
     """Start an HTTP endpoint that triggers drt syncs on demand.
 
@@ -129,7 +140,7 @@ def serve(
             "--hmac-tolerance must be a positive number of seconds",
             param_hint="--hmac-tolerance",
         )
-    serve_impl(
+    serve_kwargs: dict[str, Any] = dict(
         host=host,
         port=port,
         token=token,
@@ -142,3 +153,10 @@ def serve(
         oidc_audience=oidc_audience or None,
         oidc_email=oidc_email or None,
     )
+    # Keep the historical call shape when both new safety switches are off;
+    # these settings are operator-owned and never come from a webhook request.
+    if allow_hooks:
+        serve_kwargs["allow_hooks"] = True
+    if allow_ai_execution:
+        serve_kwargs["allow_ai_execution"] = True
+    serve_impl(**serve_kwargs)

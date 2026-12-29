@@ -79,8 +79,9 @@ HubSpot uses a read-then-filter path because its Objects API has no conditional
 MERGE expression. Before each group of at most 100 rendered records, drt sends
 one `batch/read` request for only the fill-only properties present in that group.
 For an existing object, non-empty fill-only properties are removed from the
-PATCH while overwrite properties and `id_property` remain. A new object is
-POSTed in full. A 207 partial read is valid only when every absent result is
+PATCH while overwrite properties remain; `id_property` addresses the object in
+the URL and is never part of a PATCH body (HubSpot rejects read-only properties
+such as `hs_object_id` in an update). A new object is POSTed in full. A 207 partial read is valid only when every absent result is
 reported by `OBJECT_NOT_FOUND`; one error may group multiple IDs, but its
 non-empty ID list must contain only requested inputs. Any other batch error,
 status absent or not exactly `COMPLETE`, or missing/malformed `results` fails the
@@ -156,6 +157,24 @@ BigQuery uses
 for scalar `STRING` columns and omits the `TRIM` branch for every other type.
 
 ## Seeing what is kept
+
+`drt run --dry-run --diff` applies `sync.match_policy` when it compares
+queryable PostgreSQL and MySQL destinations, using the same existing-row test
+as the write path. `update_only` therefore omits source rows with no target
+match instead of previewing them as creates; `create_only` omits rows that
+already exist instead of previewing them as updates. This is limited to those
+two destinations because they can read the target rows for a true diff. The
+other destinations that support `match_policy` (HubSpot, Intercom, Klaviyo,
+Pipedrive, and Salesforce Bulk) do not have destination diff read-back, and
+`drt plan` remains unavailable for every non-`upsert` match policy. SQL Server
+and DuckDB remain unsupported for `match_policy`.
+
+Key matching in this preview uses Python tuple equality on the values returned
+by the destination read, as it did before `match_policy` filtering was added.
+It does not reproduce every database equality rule, so type coercion,
+case-insensitive collations, and `NULL` key semantics can make a preview's
+classification differ from the live PostgreSQL/MySQL write. Treat the keyed
+diff as a best-effort preview for those schemas.
 
 For PostgreSQL, MySQL, Snowflake, and Databricks, `drt run --dry-run --diff` and
 `drt plan` apply the policy when they compare: a column the destination already

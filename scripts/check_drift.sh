@@ -26,6 +26,7 @@
 #      same command (#871, via scripts/check_cli_mcp_parity.py)
 #  10. Every registered destination declares its `drt plan` coverage and the
 #      generated docs/guides/plan-coverage.md is current (#1223)
+#  11. The generated destination capability matrix is current
 #
 # Baseline: scripts/drift_baseline.txt holds known-accepted gaps, one
 # `check_id:item` per line (e.g. `dest-doc:discord`). Baselined items
@@ -109,8 +110,11 @@ mentions() {
 # Registrations may span multiple lines (e.g. salesforce_bulk), so collapse
 # newlines before matching — a single-line regex silently drops those entries
 # and skips every downstream check for them (doc / skill / README / MCP).
-destinations=$(tr '\n' ' ' < "$REGISTRY" | grep -oE 'register_destination\(\s*"[a-z_0-9]+"' | grep -oE '"[a-z_0-9]+"' | tr -d '"' | sort)
-sources=$(tr '\n' ' ' < "$REGISTRY" | grep -oE 'register_source\(\s*"[a-z_0-9]+"' | grep -oE '"[a-z_0-9]+"' | tr -d '"' | sort)
+# Built-ins are registered from tables (lazy imports), so ask the registry itself
+# rather than grepping call sites. Private dicts are read on purpose: the public
+# listing helpers also load third-party plugins, which are not repo surfaces.
+destinations=$(PYTHONPATH="$PWD" python -c 'from drt.connectors import registry as r; print("\n".join(sorted(r._destination_registry)))')
+sources=$(PYTHONPATH="$PWD" python -c 'from drt.connectors import registry as r; print("\n".join(sorted(r._source_registry)))')
 mcp_tools=$(grep -oE '    def (drt_[a-z_]+)\(' "$MCP_SERVER" | grep -oE 'drt_[a-z_]+' | sort)
 
 echo "== drift check: $(echo "$destinations" | wc -l | tr -d ' ') destinations, $(echo "$sources" | wc -l | tr -d ' ') sources, $(echo "$mcp_tools" | wc -l | tr -d ' ') MCP tools =="
@@ -264,6 +268,14 @@ for dest in $destinations; do
 done
 if ! PYTHONPATH="$REPO_ROOT" python3 scripts/gen_plan_coverage.py --check 2>/dev/null; then
     report "plan-coverage-doc" "stale" "docs/guides/plan-coverage.md is stale (run scripts/gen_plan_coverage.py)"
+fi
+
+# ---------------------------------------------------------------------------
+# Check 11: the generated destination capability matrix is current.
+# ---------------------------------------------------------------------------
+if ! PYTHONPATH="$REPO_ROOT" python3 scripts/gen_capability_matrix.py --check 2>/dev/null; then
+    report "capability-matrix-doc" "stale" \
+        "docs/guides/destination-capability-matrix.md is stale (run scripts/gen_capability_matrix.py)"
 fi
 
 # ---------------------------------------------------------------------------

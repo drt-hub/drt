@@ -63,7 +63,10 @@ I'll clean up a few minor things after merge ([list items]). No action needed fr
 Thanks for the contribution! If you enjoy using drt, a ⭐ would be appreciated 🙏
 ```
 
-- Merge with `gh pr merge --squash --admin`
+- Merge with `gh pr merge --squash --admin` only when **all three** conditions hold. `--admin` bypasses branch protection, so nothing else enforces them. If one is missing, stop at the drafted comment and say which:
+  1. Every check on the PR's latest commit has finished and passed (`gh pr checks <number>`) — none failing, none pending
+  2. Every review finding, from people and from review bots, has been answered: fixed, or replied to with the reason it is not being fixed
+  3. The maintainer has explicitly said to merge this PR. Approving the review comment, or the merge of another PR, does not count
 - Fix lint, trailing newlines, import ordering yourself in a follow-up commit
 - Always run `ruff check --fix`, `ruff format`, `mypy`, and tests before pushing fixes
 

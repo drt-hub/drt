@@ -80,6 +80,8 @@ from dagster import (
     sensor,
 )
 
+from dagster_drt._secrets import project_secrets_scope
+
 if TYPE_CHECKING:
     # dagster's own CoercibleToAssetSelection type alias isn't exported from
     # the top-level dagster package — spelled out inline below instead.
@@ -89,6 +91,21 @@ if TYPE_CHECKING:
 
 
 def _current_signal(
+    project_dir: Path,
+    *,
+    watch_table: str | None = None,
+    minimum_interval_seconds: int | None = None,
+) -> str:
+    """Read the change signal with the project's ``.drt/secrets.toml`` in scope."""
+    with project_secrets_scope(project_dir):
+        return _current_signal_unscoped(
+            project_dir,
+            watch_table=watch_table,
+            minimum_interval_seconds=minimum_interval_seconds,
+        )
+
+
+def _current_signal_unscoped(
     project_dir: Path,
     *,
     watch_table: str | None = None,
@@ -412,6 +429,14 @@ def build_drt_change_sensor(
     """
     project_path = Path(project_dir)
 
+    def reject_configured_hooks() -> None:
+        """Sensors trigger Dagster work; PR 2 cannot execute its hooks."""
+        from drt.config.parser import load_syncs
+        from drt.engine.sync import ensure_sync_hooks_allowed
+
+        for sync_config in load_syncs(project_path):
+            ensure_sync_hooks_allowed(sync_config, allow_hooks=False, entry_point="Dagster sensors")
+
     @sensor(
         name=name,
         minimum_interval_seconds=minimum_interval_seconds,
@@ -423,6 +448,7 @@ def build_drt_change_sensor(
         previous_signal = context.cursor
 
         try:
+            reject_configured_hooks()
             current_signal = _current_signal(
                 project_path,
                 watch_table=watch_table,

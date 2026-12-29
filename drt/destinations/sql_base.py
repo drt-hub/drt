@@ -24,10 +24,12 @@ import json
 import logging
 from collections.abc import Iterator
 from contextlib import contextmanager, nullcontext
+from dataclasses import dataclass
 from typing import Any, NoReturn
 
+from drt._redaction import redact_error_text
 from drt.config.models import DestinationConfig, SyncOptions
-from drt.destinations.base import SyncResult
+from drt.destinations.base import SyncResult, TablePreparation
 from drt.destinations.row_errors import RowError
 from drt.destinations.sql_utils import tagged_cursor as _tagged_cursor
 from drt.engine.guards import GuardTripped
@@ -38,6 +40,56 @@ from drt.engine.guards import GuardTripped
 # failure; verified against a real Postgres that reuse after RELEASE
 # doesn't grow the savepoint stack across a large batch.
 _ROW_SAVEPOINT = "drt_row_sp"
+
+
+@dataclass(frozen=True)
+class DestinationTableColumn:
+    """One target-column definition needed by ADR 0016 reconciliation."""
+
+    name: str
+    data_type: str
+    nullable: bool
+    has_default: bool
+
+
+def _sql_type_family(type_name: str) -> str:
+    """Small, conservative compatibility vocabulary for cursor metadata."""
+    normalized = type_name.strip().lower().replace("_", " ")
+    if not normalized:
+        return ""
+    if "array" in normalized or normalized.endswith("[]"):
+        return "array"
+    if any(token in normalized for token in ("char", "text", "string", "uuid")):
+        return "text"
+    base_type = normalized.split("(", 1)[0].split()[0]
+    if base_type in {
+        "smallint",
+        "int2",
+        "integer",
+        "int",
+        "int4",
+        "bigint",
+        "int8",
+        "tinyint",
+        "mediumint",
+        "smallserial",
+        "serial",
+        "bigserial",
+    }:
+        return "integer"
+    if normalized.startswith(("numeric", "decimal", "real", "double", "float")):
+        return "number"
+    if "bool" in normalized or normalized == "bit":
+        return "boolean"
+    if "timestamp" in normalized or "datetime" in normalized:
+        return "timestamp"
+    if normalized == "date":
+        return "date"
+    if "json" in normalized or "variant" in normalized or "object" in normalized:
+        return "json"
+    if any(token in normalized for token in ("binary", "bytea", "blob")):
+        return "binary"
+    return normalized
 
 
 def _attach_exception_detail(error: BaseException, detail: str) -> None:
@@ -108,6 +160,544 @@ class BaseSqlDestination:
         # sync. ``None`` value = introspection ran but is unavailable; the key
         # being absent = not yet fetched.
         self._schema_cache: dict[str, dict[str, str] | None] = {}
+        # Managed destination tables (#760): retain every source column seen
+        # across batches. A genuinely new key triggers another reconciliation
+        # before that batch is written; stable batches stay on the fast path.
+        self._managed_table_checked = False
+        self._managed_known_columns: dict[str, str] = {}
+        self._managed_required_columns: dict[str, str] = {}
+        self._managed_allowed_columns: set[str] | None = None
+        self._managed_dry_run_created = False
+
+    def prepare_table(
+        self,
+        records: list[dict[str, Any]],
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+        *,
+        dry_run: bool,
+    ) -> TablePreparation:
+        """Reconcile a Postgres/MySQL table before each new batch shape (#760).
+
+        The method is also the read-only engine capability used by ``--dry-run``
+        and ``drt plan``. Other SQL destinations inherit this base but have no
+        managed-table config fields yet, so they return unchanged records and
+        never reach a dialect DDL hook.
+        """
+        configured_fields: set[str] = set(getattr(config, "model_fields_set", set()))
+        managed_keys_present = bool({"manage_table", "on_schema_change"} & set(configured_fields))
+        if not records or not hasattr(config, "manage_table") or not managed_keys_present:
+            return TablePreparation(records)
+        cfg: Any = config
+        batch_columns = _union_columns(records)
+        normalized_batch: dict[str, str] = {}
+        collisions: dict[str, list[str]] = {}
+        for column in batch_columns:
+            normalized = self._managed_normalize_identifier(column)
+            previous = normalized_batch.get(normalized)
+            if previous is not None and previous != column:
+                collisions.setdefault(normalized, [previous]).append(column)
+            else:
+                normalized_batch[normalized] = column
+        if collisions:
+            names = sorted({name for values in collisions.values() for name in values})
+            raise ValueError(
+                f"Source column names {names} collide under the destination's "
+                "case-insensitive identifier rules. Rename them before loading."
+            )
+
+        # Keep the first-seen source/batch order.  A set here makes a dry-run's
+        # follow-up ALTER list depend on PYTHONHASHSEED, which in turn makes an
+        # otherwise unchanged plan fail exact apply.
+        unseen = [name for name in normalized_batch if name not in self._managed_known_columns]
+        if self._managed_table_checked:
+            self._managed_validate_required_columns(
+                records, self._managed_required_columns, cfg.table
+            )
+            if not unseen:
+                return TablePreparation(self._filter_managed_columns(records))
+
+        source_by_name = dict(self._managed_known_columns)
+        source_by_name.update(normalized_batch)
+        source_columns = list(source_by_name.values())
+        active_upsert_keys = list(cfg.upsert_key or []) if sync_options.mode != "replace" else []
+        effective_mode = "merge" if sync_options.mode == "mirror" else getattr(cfg, "mode", None)
+        missing_keys = [
+            column
+            for column in active_upsert_keys
+            if self._managed_normalize_identifier(column) not in source_by_name
+        ]
+        if missing_keys:
+            raise ValueError(
+                f"destination.upsert_key column(s) {missing_keys} are absent from the "
+                "source batch; refusing schema reconciliation before any DDL or write."
+            )
+
+        conn = self._dialect_connect(config, getattr(sync_options, "_query_tags", None))
+        cur = None
+        ddl: list[str] = []
+        warnings: list[str] = []
+        ddl_transaction_started = False
+        executed_ddl_start = len(sync_options._executed_ddl)
+        try:
+            cur = _tagged_cursor(conn.cursor(), sync_options)
+            destination_columns = self._managed_describe_table(cur, cfg)
+            if not destination_columns and self._managed_dry_run_created:
+                # Earlier dry-run DDL is intentionally not visible through
+                # information_schema. Simulate that approved CREATE and plan
+                # the same policy for this later batch shape.
+                new_columns = [normalized_batch[name] for name in unseen]
+                sync_options._managed_new_columns.update(new_columns)
+                if cfg.on_schema_change == "fail":
+                    raise ValueError(
+                        f"Source has new column(s) {sorted(new_columns)} not present in the "
+                        f"planned destination table {cfg.table!r}. Set "
+                        "destination.on_schema_change to ignore or append_new_columns, or "
+                        "declare/migrate the complete schema before planning."
+                    )
+                if cfg.on_schema_change == "ignore":
+                    self._managed_allowed_columns = set(self._managed_known_columns)
+                    warnings.append(
+                        f"Ignoring new source column(s) {sorted(new_columns)} for destination "
+                        f"table {cfg.table!r}; only columns in the planned table will be loaded."
+                    )
+                else:
+                    for column in new_columns:
+                        ddl.append(
+                            self._managed_build_add_column(
+                                cfg,
+                                column,
+                                self._managed_source_type(
+                                    column, sync_options._source_column_types
+                                ),
+                            )
+                        )
+                self._managed_known_columns.update(normalized_batch)
+                self._managed_table_checked = True
+                return TablePreparation(
+                    self._filter_managed_columns(records), ddl=ddl, warnings=warnings
+                )
+
+            if not destination_columns:
+                sync_options._managed_table_missing = True
+                if not cfg.manage_table:
+                    message = (
+                        f"Destination table {cfg.table!r} does not exist. Create it first, "
+                        "or set destination.manage_table: true to let drt create it."
+                    )
+                    if sync_options._planning:
+                        sync_options._managed_table_unavailable_reason = message
+                        self._managed_known_columns.update(normalized_batch)
+                        self._managed_table_checked = True
+                        return TablePreparation(records)
+                    raise ValueError(message)
+                statement = self._managed_build_create_table(
+                    cfg,
+                    source_columns,
+                    sync_options._source_column_types,
+                    active_upsert_keys,
+                )
+                ddl.append(statement)
+                if dry_run:
+                    self._managed_dry_run_created = True
+                    self._managed_required_columns = {
+                        self._managed_normalize_identifier(column): column
+                        for column in active_upsert_keys
+                    }
+                    self._managed_validate_required_columns(
+                        records, self._managed_required_columns, cfg.table
+                    )
+                    self._managed_known_columns.update(normalized_batch)
+                    self._managed_table_checked = True
+                    return TablePreparation(records, ddl=ddl)
+
+                if (
+                    not dry_run
+                    and self._managed_ddl_transactional()
+                    and not ddl_transaction_started
+                ):
+                    ddl_transaction_started = True
+                if self._execute_managed_ddl(conn, cur, statement, "CREATE", cfg.table):
+                    sync_options._executed_ddl.append(statement)
+                # CREATE IF NOT EXISTS may have lost a race to a differently
+                # shaped table. Never trust the attempted definition: inspect
+                # the table that now exists and reconcile it below.
+                destination_columns = self._managed_describe_table(cur, cfg)
+                if not destination_columns:
+                    raise RuntimeError(
+                        f"Destination table {cfg.table!r} is still unavailable after CREATE."
+                    )
+                self._schema_cache.pop(cfg.table, None)
+
+            by_name = {
+                self._managed_normalize_identifier(column.name): column
+                for column in destination_columns
+            }
+            self._managed_required_columns = {
+                key: column.name
+                for key, column in by_name.items()
+                if not column.nullable and not column.has_default
+            }
+            missing_upsert_columns = [
+                column
+                for column in active_upsert_keys
+                if self._managed_normalize_identifier(column) not in by_name
+            ]
+            if missing_upsert_columns:
+                raise ValueError(
+                    f"Destination table {cfg.table!r} is missing upsert_key column(s) "
+                    f"{missing_upsert_columns}. Add the columns and the required primary/unique "
+                    "constraint manually; drt never adds constraints to an existing table."
+                )
+            self._managed_validate_upsert_constraint(
+                cur, cfg, active_upsert_keys, effective_mode=effective_mode
+            )
+            self._managed_validate_required_columns(
+                records, self._managed_required_columns, cfg.table
+            )
+
+            new_columns = [
+                column
+                for column in source_columns
+                if self._managed_normalize_identifier(column) not in by_name
+            ]
+            sync_options._managed_new_columns.update(new_columns)
+            if new_columns and cfg.on_schema_change == "fail":
+                raise ValueError(
+                    f"Source has new column(s) {sorted(new_columns)} not present in destination "
+                    f"table {cfg.table!r}. Set destination.on_schema_change to ignore or "
+                    "append_new_columns, or migrate the table manually. drt never drops, "
+                    "renames, or retypes columns."
+                )
+
+            if cfg.on_schema_change != "ignore" or self._managed_check_shared_types_on_ignore():
+                incompatible = self._managed_incompatible_columns(
+                    source_columns,
+                    source_by_name,
+                    by_name,
+                    sync_options._source_column_types,
+                )
+                if incompatible:
+                    raise ValueError(
+                        f"Source and destination types are incompatible for column(s) "
+                        f"{incompatible} in {cfg.table!r}. Migrate the table or cast/rename the "
+                        "model output; drt never retypes destination columns."
+                    )
+
+            if new_columns and cfg.on_schema_change == "ignore":
+                self._managed_allowed_columns = set(by_name)
+                warning = (
+                    f"Ignoring new source column(s) {sorted(new_columns)} for destination table "
+                    f"{cfg.table!r}; only columns already shared with the table will be loaded."
+                )
+                warnings.append(warning)
+            elif new_columns:
+                for column in new_columns:
+                    statement = self._managed_build_add_column(
+                        cfg,
+                        column,
+                        self._managed_source_type(column, sync_options._source_column_types),
+                    )
+                    executed = False
+                    if dry_run:
+                        ddl.append(statement)
+                    else:
+                        if self._managed_ddl_transactional() and not ddl_transaction_started:
+                            ddl_transaction_started = True
+                        executed = self._execute_managed_ddl(
+                            conn, cur, statement, "ALTER", cfg.table, column=column, config=cfg
+                        )
+                    if not dry_run and executed:
+                        ddl.append(statement)
+                        sync_options._executed_ddl.append(statement)
+                if not dry_run:
+                    destination_columns = self._managed_describe_table(cur, cfg)
+                    by_name = {
+                        self._managed_normalize_identifier(existing.name): existing
+                        for existing in destination_columns
+                    }
+                    self._managed_required_columns = {
+                        key: existing.name
+                        for key, existing in by_name.items()
+                        if not existing.nullable and not existing.has_default
+                    }
+                    self._managed_validate_required_columns(
+                        records, self._managed_required_columns, cfg.table
+                    )
+                    missing_after_add = sorted(
+                        column
+                        for column in new_columns
+                        if self._managed_normalize_identifier(column) not in by_name
+                    )
+                    if missing_after_add:
+                        raise RuntimeError(
+                            f"Destination table {cfg.table!r} is still missing column(s) "
+                            f"{missing_after_add} after ALTER."
+                        )
+                    incompatible = self._managed_incompatible_columns(
+                        source_columns,
+                        source_by_name,
+                        by_name,
+                        sync_options._source_column_types,
+                    )
+                    if incompatible:
+                        raise ValueError(
+                            f"Source and destination types are incompatible for column(s) "
+                            f"{incompatible} in {cfg.table!r}. Migrate the table or cast/rename "
+                            "the model output; drt never retypes destination columns."
+                        )
+                self._schema_cache.pop(cfg.table, None)
+
+            if ddl_transaction_started:
+                # Once commit is attempted the server may have applied the DDL even
+                # if the call fails, so keep it in the run's DDL record.
+                ddl_transaction_started = False
+                self._managed_commit_ddl(conn)
+            self._managed_known_columns.update(normalized_batch)
+            self._managed_table_checked = True
+            return TablePreparation(
+                self._filter_managed_columns(records),
+                ddl=ddl,
+                warnings=warnings,
+            )
+        except BaseException:
+            if ddl_transaction_started:
+                try:
+                    conn.rollback()
+                except Exception:  # noqa: BLE001 — preserve the original reconciliation error
+                    pass
+                del sync_options._executed_ddl[executed_ddl_start:]
+            raise
+        finally:
+            if cur is not None:
+                cur.close()
+            conn.close()
+
+    def _execute_managed_ddl(
+        self,
+        conn: Any,
+        cur: Any,
+        statement: str,
+        privilege: str,
+        table: str,
+        *,
+        column: str | None = None,
+        config: Any = None,
+    ) -> bool:
+        """Execute and commit one DDL statement with actionable privilege context."""
+        message: str
+        try:
+            cur.execute(statement)
+            if not self._managed_ddl_transactional():
+                # Intentionally commit each compatible DDL before loading. This
+                # gives Postgres and MySQL the same documented non-atomic contract.
+                conn.commit()
+            return True
+        except Exception as exc:
+            try:
+                conn.rollback()
+            except Exception:  # noqa: BLE001 — preserve the original DDL failure
+                pass
+            if column is not None and self._managed_is_duplicate_column_error(exc):
+                return False
+            if self._managed_is_permission_error(exc):
+                message = (
+                    f"Could not {privilege} destination table {table!r} before loading. "
+                    f"Grant {privilege} on the target schema/table or pre-provision the change."
+                )
+            else:
+                detail = redact_error_text(f"{type(exc).__name__}: {exc}")
+                message = (
+                    f"Could not {privilege} destination table {table!r} before loading: {detail}"
+                )
+        raise RuntimeError(message) from None
+
+    def _managed_ddl_transactional(self) -> bool:
+        """Whether one reconciliation batch owns one DDL transaction."""
+        return False
+
+    def _managed_commit_ddl(self, conn: Any) -> None:
+        """Commit a completed reconciliation transaction."""
+        conn.commit()
+
+    def _managed_validate_required_columns(
+        self,
+        records: list[dict[str, Any]],
+        required_columns: dict[str, str],
+        table: str,
+    ) -> None:
+        missing = sorted(
+            {
+                name
+                for record in records
+                for normalized, name in required_columns.items()
+                if self._managed_record_column(record, normalized) is None
+            }
+        )
+        if missing:
+            raise ValueError(
+                f"Destination table {table!r} has required column(s) {missing} missing from one "
+                "or more source records. Make them nullable, add a default, or include them in "
+                "every record; drt will not drop or weaken columns."
+            )
+
+    def _filter_managed_columns(self, records: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        if self._managed_allowed_columns is None:
+            return records
+        normalize = self._managed_normalize_identifier
+        allowed = self._managed_allowed_columns
+        return [
+            {key: value for key, value in record.items() if normalize(key) in allowed}
+            for record in records
+        ]
+
+    def _managed_incompatible_columns(
+        self,
+        source_columns: list[str],
+        source_by_name: dict[str, str],
+        destination_by_name: dict[str, DestinationTableColumn],
+        source_types: dict[str, str],
+    ) -> list[str]:
+        del source_columns
+        incompatible: list[str] = []
+        for normalized, source_name in source_by_name.items():
+            destination = destination_by_name.get(normalized)
+            source_type = self._managed_source_type(source_name, source_types)
+            if (
+                destination is not None
+                and source_type is not None
+                and not self._managed_types_compatible(source_type, destination.data_type)
+            ):
+                incompatible.append(f"{source_name} ({source_type} -> {destination.data_type})")
+        return sorted(incompatible)
+
+    def _managed_check_shared_types_on_ignore(self) -> bool:
+        """Whether ``ignore`` still validates types of shared columns.
+
+        The original shared SQL managed-table contract deliberately leaves
+        ``ignore`` unchanged for the destinations that already rely on it.
+        Dialects with a stricter existing-table write contract can opt in.
+        """
+        return False
+
+    @staticmethod
+    def _managed_normalize_identifier(identifier: str) -> str:
+        """Postgres quoted identifiers are case-sensitive; dialects may override."""
+        return identifier
+
+    def _managed_source_type(self, column: str, source_types: dict[str, str]) -> str | None:
+        """Resolve source metadata using the destination's identifier rules."""
+        normalized = self._managed_normalize_identifier(column)
+        # The engine puts declared types after source metadata, so on a name that
+        # differs only by case the last match is the declaration, which wins.
+        for source_name, source_type in reversed(list(source_types.items())):
+            if self._managed_normalize_identifier(source_name) == normalized:
+                return source_type
+        return None
+
+    def _managed_record_column(self, record: dict[str, Any], column: str) -> str | None:
+        """Return the record key matching ``column`` under the dialect's rules."""
+        normalized = self._managed_normalize_identifier(column)
+        for record_column in record:
+            if self._managed_normalize_identifier(record_column) == normalized:
+                return record_column
+        return None
+
+    def _managed_record_value(self, record: dict[str, Any], column: str) -> Any:
+        """Read a record value through the destination's column-name rules."""
+        record_column = self._managed_record_column(record, column)
+        return record[column] if record_column is None else record[record_column]
+
+    def _managed_validate_source_column_names(self, records: list[dict[str, Any]]) -> None:
+        """Reject source columns that collapse under the destination's name rules."""
+        seen: dict[str, str] = {}
+        collisions: set[str] = set()
+        for column in _union_columns(records):
+            normalized = self._managed_normalize_identifier(column)
+            previous = seen.get(normalized)
+            if previous is not None and previous != column:
+                collisions.update((previous, column))
+            else:
+                seen[normalized] = column
+        if collisions:
+            names = sorted(collisions)
+            raise ValueError(
+                f"Source column names {names} collide under the destination's "
+                "identifier rules. Rename them before loading."
+            )
+
+    @staticmethod
+    def _managed_types_compatible(source_type: str, destination_type: str) -> bool:
+        source_family = _sql_type_family(source_type)
+        destination_family = _sql_type_family(destination_type)
+        # Integers are safely writable to a wider numeric destination; the
+        # reverse can truncate and is rejected.
+        return (
+            source_family == destination_family
+            or (source_family == "integer" and destination_family == "number")
+            or (
+                # Cursor metadata may describe structured arrays even though the
+                # first-release portable destination representation is JSON.
+                source_family == "array" and destination_family == "json"
+            )
+        )
+
+    def _managed_describe_table(self, cur: Any, config: Any) -> list[DestinationTableColumn]:
+        raise NotImplementedError
+
+    def _managed_validate_upsert_constraint(
+        self,
+        cur: Any,
+        config: Any,
+        upsert_keys: list[str],
+        *,
+        effective_mode: str | None = None,
+    ) -> None:
+        del cur, config, upsert_keys, effective_mode
+
+    @staticmethod
+    def _managed_is_duplicate_column_error(exc: Exception) -> bool:
+        del exc
+        return False
+
+    @staticmethod
+    def _managed_is_permission_error(exc: Exception) -> bool:
+        if isinstance(exc, PermissionError):
+            return True
+        errno = exc.args[0] if exc.args and isinstance(exc.args[0], int) else None
+        sqlstate = getattr(exc, "sqlstate", None) or getattr(exc, "pgcode", None)
+        return errno in {1044, 1045, 1142, 1143, 1227} or sqlstate == "42501"
+
+    def _managed_build_create_table(
+        self,
+        config: Any,
+        columns: list[str],
+        source_types: dict[str, str],
+        upsert_keys: list[str],
+    ) -> str:
+        raise NotImplementedError
+
+    def _managed_build_add_column(
+        self,
+        config: Any,
+        column: str,
+        source_type: str | None,
+    ) -> str:
+        raise NotImplementedError
+
+    def reset_write_state(
+        self,
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> None:
+        """Clear per-run schema state, including after a failed first write."""
+        del config, sync_options
+        self._managed_table_checked = False
+        self._managed_known_columns = {}
+        self._managed_required_columns = {}
+        self._managed_allowed_columns = None
+        self._managed_dry_run_created = False
+        self._schema_cache.clear()
 
     def load(
         self,
@@ -126,6 +716,18 @@ class BaseSqlDestination:
         """
         if not records:
             return SyncResult()
+
+        preparation = self.prepare_table(
+            records,
+            config,
+            sync_options,
+            dry_run=False,
+        )
+        records = preparation.records
+        for warning in preparation.warnings:
+            logging.getLogger(__name__).warning(warning)
+        if not records:
+            return SyncResult(ddl=preparation.ddl)
 
         # ``config`` is the ``DestinationConfig`` union (the Protocol signature);
         # the fields read below (``table``) live on the concrete SQL subclass
@@ -182,6 +784,7 @@ class BaseSqlDestination:
                 cur.close()
             conn.close()
 
+        result.ddl.extend(preparation.ddl)
         return result
 
     def _contiguous_signature_runs(
@@ -576,7 +1179,9 @@ class BaseSqlDestination:
             and sync_options.mirror.scope
         ):
             missing = [
-                c for c in sync_options.mirror.scope if not all(c in record for record in records)
+                c
+                for c in sync_options.mirror.scope
+                if not all(self._managed_record_column(record, c) is not None for record in records)
             ]
             if missing:
                 raise ValueError(
@@ -639,7 +1244,11 @@ class BaseSqlDestination:
             effective_mode = "merge" if sync_options.mode == "mirror" else dialect_mode
             if effective_mode != "merge":
                 return
-        missing = [c for c in upsert_key if not all(c in record for record in records)]
+        missing = [
+            c
+            for c in upsert_key
+            if not all(self._managed_record_column(record, c) is not None for record in records)
+        ]
         if missing:
             raise ValueError(
                 f"upsert_key columns missing from the model output: {missing} "

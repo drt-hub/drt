@@ -63,6 +63,19 @@ def test_safe_table_rejects_injection() -> None:
         build_test_query(t, "users; DROP TABLE")
 
 
+def test_build_unique_composite_query_uses_tsql_compatible_exists() -> None:
+    test = SyncTest(unique=UniqueTest(columns=["tenant_id", "user_id"]))
+    query, _ = build_test_query(test, "dbo.subscriptions")
+    assert query == (
+        "SELECT COUNT(*) FROM (SELECT * FROM dbo.subscriptions WHERE "
+        "EXISTS (SELECT 1 FROM dbo.subscriptions AS _drt_duplicate "
+        "WHERE _drt_duplicate.tenant_id = dbo.subscriptions.tenant_id "
+        "AND _drt_duplicate.user_id = dbo.subscriptions.user_id "
+        "GROUP BY tenant_id, user_id "
+        "HAVING COUNT(*) > 1)) AS _drt_row_test"
+    )
+
+
 # ---------------------------------------------------------------------------
 # query test type (#779)
 # ---------------------------------------------------------------------------

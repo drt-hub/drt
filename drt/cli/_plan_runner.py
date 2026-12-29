@@ -13,7 +13,9 @@ import sys
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
+
+from pydantic import ValidationError
 
 from drt import __version__
 from drt.cli._helpers import (
@@ -24,7 +26,17 @@ from drt.cli._helpers import (
 )
 from drt.config.models import SyncConfig
 from drt.engine.diff import DiffResult
-from drt.engine.plan import Plan, build_plan, config_hash, hash_value, unsupported_reason
+from drt.engine.plan import (
+    Plan,
+    build_plan,
+    canonical_sync_dump,
+    config_hash,
+    hash_value,
+    unsupported_reason,
+)
+
+if TYPE_CHECKING:
+    from drt.mcp._context import DescriptorSafeManifestPath
 
 
 class PlanCliError(Exception):
@@ -48,12 +60,32 @@ class PlanContext:
     payload_records: list[dict[str, Any]] | None = None
 
 
-def sync_fingerprint(sync: SyncConfig, project_dir: Path = Path(".")) -> str:
-    """Hash of the sync file *and* the model SQL it references (#772's fingerprint)."""
-    from drt.config.fingerprint import sync_fingerprints
+def sync_fingerprint(
+    sync: SyncConfig,
+    project_dir: Path = Path("."),
+    *,
+    project: Any | None = None,
+    plan_key: bytes | None = None,
+) -> str:
+    """Hash config without ever storing hook SQL in the plan artifact."""
+    from drt.config.fingerprint import resolved_sync_fingerprint
+    from drt.config.hooks import configured_hook_phases, hook_config_digest
 
-    from_files = sync_fingerprints(project_dir).get(sync.name)
-    return f"sha256:{from_files}" if from_files else config_hash(sync)
+    from_files = resolved_sync_fingerprint(sync, project_dir)
+    base = f"sha256:{from_files}" if from_files else config_hash(sync)
+    if project is None or plan_key is None:
+        return base
+    hook_digest = hook_config_digest(project, sync, key=plan_key)
+    if hook_digest is None:
+        return base
+    return hash_value(
+        {
+            "config": base,
+            "hook_digest": hook_digest,
+            "hook_phases": configured_hook_phases(project, sync),
+        },
+        plan_key,
+    )
 
 
 def load_plan_key(project_dir: Path = Path(".")) -> bytes:
@@ -109,7 +141,7 @@ def environment_fingerprint(
     treated as a different environment.
     """
     body = {
-        "sync": sync.model_dump(mode="json"),
+        "sync": canonical_sync_dump(sync),
         "vars": project_vars or {},
         "profile": _canonical_profile(profile),
     }
@@ -150,6 +182,7 @@ def compute_plan(
     cursor_value: str | None = None,
     cli_vars: dict[str, Any] | None = None,
     profile_name: str | None = None,
+    manifest_path: Path | DescriptorSafeManifestPath | None = None,
     project_dir: Path = Path("."),
     preflight: Callable[[Any, Any, SyncConfig], None] | None = None,
     include_values: bool = False,
@@ -163,25 +196,36 @@ def compute_plan(
     ``preflight(project, state_bundle, sync)`` may raise :class:`PlanCliError` to
     stop before anything is extracted.
     """
-    from drt.config.credentials import load_profile
-    from drt.config.parser import load_project, load_syncs
+    from drt.config.credentials import load_profile, resolve_profile_paths
+    from drt.config.parser import format_validation_error, load_project, load_syncs
     from drt.config.vars import VarError, resolve_vars
     from drt.engine.sync import run_sync
     from drt.state.factory import build_state_bundle
 
     try:
         project = load_project(project_dir)
+    except ValidationError as e:
+        raise PlanCliError(format_validation_error(e)) from None
     except FileNotFoundError as e:
         raise PlanCliError(str(e)) from e
 
     try:
-        profile = load_profile(resolve_profile_name(profile_name, project.profile))
+        profile = resolve_profile_paths(
+            load_profile(resolve_profile_name(profile_name, project.profile)),
+            project_dir,
+        )
     except (FileNotFoundError, KeyError, ValueError) as e:
         raise PlanCliError(str(e)) from e
 
     try:
         project_vars = resolve_vars(project.vars, cli_vars)
-        syncs = load_syncs(project_dir, vars=project_vars)
+        syncs = (
+            load_syncs(project_dir, vars=project_vars)
+            if manifest_path is None
+            else load_syncs(project_dir, vars=project_vars, manifest_path=manifest_path)
+        )
+    except ValidationError as e:
+        raise PlanCliError(format_validation_error(e)) from None
     except (VarError, ValueError) as e:
         raise PlanCliError(str(e)) from e
 
@@ -193,6 +237,18 @@ def compute_plan(
             f"Sync name '{sync_name}' is defined more than once; sync names must be unique."
         )
     sync = matches[0]
+    from drt.ai import ensure_ai_execution_allowed
+
+    try:
+        ensure_ai_execution_allowed(sync, dry_run=True, entrypoint="plan")
+    except ValueError as exc:
+        raise PlanCliError(str(exc)) from None
+    from drt.config.hooks import ensure_hook_configuration
+
+    try:
+        ensure_hook_configuration(project, [sync], source_type=getattr(profile, "type", ""))
+    except ValueError as exc:
+        raise PlanCliError(str(exc)) from exc
 
     blocker = unsupported_reason(sync)
     state_bundle = build_state_bundle(project, project_dir)
@@ -201,34 +257,53 @@ def compute_plan(
         # unavailable and carries on, and MCP answers `available: false`.
         diff = DiffResult(supported=False, fallback_reason=blocker)
         cursor_value_used = None
+        planned_ddl: list[str] = []
     else:
         if preflight is not None:
             # Cheap checks that must run before the (possibly expensive) extraction.
             preflight(project, state_bundle, sync)
+        result: Any | None = None
         try:
             sync.sync._capture_plan_payload = include_values
-            result = run_sync(
-                sync,
-                get_source(profile),
-                get_destination(sync),
-                profile,
-                project_dir,
-                True,
-                state_bundle.state,
-                watermark_storage=get_watermark_storage(sync, project_dir),
-                cursor_value_override=cursor_value if sync.sync.mode == "incremental" else None,
-                compute_diff=True,
-                # Not a sample: a plan needs every changed key.
-                diff_limit=sys.maxsize,
-                vars=project_vars,
-                query_tagging=project.query_tagging,
-            )
+            sync.sync._planning = True
+            try:
+                result = run_sync(
+                    sync,
+                    get_source(profile),
+                    get_destination(sync),
+                    profile,
+                    project_dir,
+                    True,
+                    state_bundle.state,
+                    watermark_storage=get_watermark_storage(sync, project_dir),
+                    cursor_value_override=(
+                        cursor_value if sync.sync.mode == "incremental" else None
+                    ),
+                    compute_diff=True,
+                    # Not a sample: a plan needs every changed key.
+                    diff_limit=sys.maxsize,
+                    vars=project_vars,
+                    project=project,
+                    query_tagging=project.query_tagging,
+                    hook_entry_point="drt plan",
+                )
+            finally:
+                sync.sync._planning = False
+        except FileNotFoundError as e:
+            if not str(e).startswith("DuckDB destination database file"):
+                raise PlanCliError(f"Could not compute a plan for '{sync_name}': {e}") from e
+            # A missing local DuckDB file is a destination precondition, not a
+            # planner crash. Keep the reason in the normal unavailable-plan
+            # result, matching an unavailable destination table.
+            diff = DiffResult(supported=False, fallback_reason=str(e))
+            cursor_value_used = None
+            planned_ddl = []
         except Exception as e:
             raise PlanCliError(f"Could not compute a plan for '{sync_name}': {e}") from e
 
-        if result.diff is None:
+        if result is not None and result.diff is None:
             raise PlanCliError(f"No diff was produced for '{sync_name}'.")
-        if result.failed or result.interrupted:
+        if result is not None and (result.failed or result.interrupted):
             # A diff over a partial extraction would read as "nothing else changes".
             errors = getattr(result, "errors", [])
             if errors and errors[0].startswith("Column contract violation:"):
@@ -239,11 +314,13 @@ def compute_plan(
                 f"({result.failed} failed row(s)"
                 f"{', interrupted' if result.interrupted else ''}){detail}."
             )
-        diff = result.diff
-        cursor_value_used = result.cursor_value_used
+        if result is not None:
+            diff = result.diff
+            cursor_value_used = result.cursor_value_used
+            planned_ddl = list(getattr(result, "ddl", []))
     payload_records = (
         getattr(result, "_plan_payload_records", None)
-        if blocker is None and include_values
+        if blocker is None and include_values and result is not None
         else None
     )
 
@@ -255,7 +332,7 @@ def compute_plan(
         sync_mode=sync.sync.mode,
         match_policy=sync.sync.match_policy,
         destination=getattr(destination, "describe_safe", lambda: str(destination.type))(),
-        config_fingerprint=sync_fingerprint(sync, project_dir),
+        config_fingerprint=sync_fingerprint(sync, project_dir, project=project, plan_key=plan_key),
         environment_fingerprint=environment_fingerprint(sync, project_vars, profile, plan_key),
         plan_key=plan_key,
         drt_version=__version__,
@@ -265,6 +342,7 @@ def compute_plan(
         exclude_columns=_engine_written_columns(sync),
         guards=sync.sync.guards,
         cursor_value=cursor_value_used,
+        ddl=planned_ddl,
     )
     return PlanContext(
         plan,
@@ -285,27 +363,39 @@ def compute_plan_from_records(
     redact_keys: bool = False,
     cli_vars: dict[str, Any] | None = None,
     profile_name: str | None = None,
+    manifest_path: Path | DescriptorSafeManifestPath | None = None,
     project_dir: Path = Path("."),
     preflight: Callable[[Any, Any, SyncConfig], None] | None = None,
 ) -> PlanContext:
     """Recompute a plan from decrypted destination-facing rows without reading the source."""
-    from drt.config.credentials import load_profile
-    from drt.config.parser import load_project, load_syncs
+    from drt.config.credentials import load_profile, resolve_profile_paths
+    from drt.config.parser import format_validation_error, load_project, load_syncs
     from drt.config.vars import VarError, resolve_vars
     from drt.engine.diff import compute_diff
     from drt.state.factory import build_state_bundle
 
     try:
         project = load_project(project_dir)
+    except ValidationError as e:
+        raise PlanCliError(format_validation_error(e)) from None
     except FileNotFoundError as e:
         raise PlanCliError(str(e)) from e
     try:
-        profile = load_profile(resolve_profile_name(profile_name, project.profile))
+        profile = resolve_profile_paths(
+            load_profile(resolve_profile_name(profile_name, project.profile)),
+            project_dir,
+        )
     except (FileNotFoundError, KeyError, ValueError) as e:
         raise PlanCliError(str(e)) from e
     try:
         project_vars = resolve_vars(project.vars, cli_vars)
-        syncs = load_syncs(project_dir, vars=project_vars)
+        syncs = (
+            load_syncs(project_dir, vars=project_vars)
+            if manifest_path is None
+            else load_syncs(project_dir, vars=project_vars, manifest_path=manifest_path)
+        )
+    except ValidationError as e:
+        raise PlanCliError(format_validation_error(e)) from None
     except (VarError, ValueError) as e:
         raise PlanCliError(str(e)) from e
 
@@ -317,14 +407,49 @@ def compute_plan_from_records(
             f"Sync name '{sync_name}' is defined more than once; sync names must be unique."
         )
     sync = matches[0]
+    from drt.ai import ensure_ai_execution_allowed
+
+    try:
+        ensure_ai_execution_allowed(sync, dry_run=True, entrypoint="apply")
+    except ValueError as exc:
+        raise PlanCliError(str(exc)) from None
+    from drt.config.hooks import ensure_hook_configuration
+
+    try:
+        ensure_hook_configuration(project, [sync], source_type=getattr(profile, "type", ""))
+    except ValueError as exc:
+        raise PlanCliError(str(exc)) from exc
+    from drt.engine.contract import declared_destination_types
+
+    sync.sync._source_column_types = declared_destination_types(
+        sync.columns, sync.sync.field_mappings, sync.sync.mask
+    )
     state_bundle = build_state_bundle(project, project_dir)
     blocker = unsupported_reason(sync)
+    planned_ddl: list[str] = []
     if blocker is not None:
         diff = DiffResult(supported=False, fallback_reason=blocker)
     else:
         if preflight is not None:
             preflight(project, state_bundle, sync)
+        from drt.destinations.base import ManagedDestinationTableCapable
+
+        destination_impl: Any = None
         try:
+            destination_impl = get_destination(sync)
+            sync.sync._planning = True
+            if isinstance(destination_impl, ManagedDestinationTableCapable):
+                prepared_records: list[dict[str, Any]] = []
+                for offset in range(0, len(records), sync.sync.batch_size):
+                    preparation = destination_impl.prepare_table(
+                        records[offset : offset + sync.sync.batch_size],
+                        sync.destination,
+                        sync.sync,
+                        dry_run=True,
+                    )
+                    prepared_records.extend(preparation.records)
+                    planned_ddl.extend(preparation.ddl)
+                records = prepared_records
             diff = compute_diff(
                 records,
                 sync.destination,
@@ -334,6 +459,10 @@ def compute_plan_from_records(
             )
         except Exception as e:
             raise PlanCliError(f"Could not verify exact replay for '{sync_name}': {e}") from e
+        finally:
+            if isinstance(destination_impl, ManagedDestinationTableCapable):
+                destination_impl.reset_write_state(sync.destination, sync.sync)
+            sync.sync._planning = False
 
     plan_key = load_plan_key(project_dir)
     destination = sync.destination
@@ -343,7 +472,7 @@ def compute_plan_from_records(
         sync_mode=sync.sync.mode,
         match_policy=sync.sync.match_policy,
         destination=getattr(destination, "describe_safe", lambda: str(destination.type))(),
-        config_fingerprint=sync_fingerprint(sync, project_dir),
+        config_fingerprint=sync_fingerprint(sync, project_dir, project=project, plan_key=plan_key),
         environment_fingerprint=environment_fingerprint(sync, project_vars, profile, plan_key),
         plan_key=plan_key,
         drt_version=__version__,
@@ -352,6 +481,7 @@ def compute_plan_from_records(
         redact_keys=redact_keys,
         exclude_columns=_engine_written_columns(sync),
         guards=sync.sync.guards,
+        ddl=planned_ddl,
     )
     return PlanContext(plan, sync, project, profile, state_bundle, project_vars)
 

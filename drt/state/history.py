@@ -34,6 +34,22 @@ from drt.state._integrity import report_unreadable
 logger = logging.getLogger(__name__)
 
 
+def _history_order_key(entry: HistoryEntry) -> tuple[str, bool, str, bool, str]:
+    """Stable recency key shared by local and object-store history.
+
+    Mirrors the warehouse stores' ``ORDER BY started_at DESC, run_id DESC NULLS LAST,
+    sync_run_id DESC NULLS LAST``: a missing id sorts below any present id (even an
+    empty string), so every store keeps and shows the same tied rows.
+    """
+    return (
+        entry.started_at,
+        entry.run_id is not None,
+        entry.run_id or "",
+        entry.sync_run_id is not None,
+        entry.sync_run_id or "",
+    )
+
+
 @dataclass
 class HistoryEntry:
     """One execution of one sync."""
@@ -63,11 +79,19 @@ class HistoryEntry:
     approved_by: str | None = None
     # Exact-replay lineage (#1221, ADR 0014). Omitted for ordinary applies.
     exact: bool | None = None
+    # Managed destination-table DDL executed before this run's first write
+    # (#760). Omitted for ordinary runs and dry runs.
+    ddl: list[str] | None = None
+    # ADR 0021 windowed-backfill aggregate. Detailed per-window rows stay in
+    # run_results.json/OTel; history deliberately keeps one entry per overall
+    # execution. Omitted for ordinary runs and tolerated as missing on legacy
+    # rows by the dataclass default.
+    backfill: dict[str, Any] | None = None
 
     # Optional additive fields are left out of the serialized line when absent
     # (ADR 0013), so ordinary runs and re-written retained history stay as small
     # and as unchanged as before.
-    _OMIT_WHEN_NONE = ("guards", "plan_id", "approved_by", "exact")
+    _OMIT_WHEN_NONE = ("guards", "plan_id", "approved_by", "exact", "ddl", "backfill")
 
     def to_json_dict(self) -> dict[str, Any]:
         data = asdict(self)
@@ -159,7 +183,7 @@ class LocalHistoryManager:
         """Return up to ``limit`` most recent entries, newest first.
 
         If ``sync_name`` is given, only that sync's history is read; otherwise
-        all syncs are merged and re-sorted by ``started_at``.
+        all syncs are merged and re-sorted by ``started_at`` and ``run_id``.
         """
         if not self._dir.exists():
             return []
@@ -175,7 +199,7 @@ class LocalHistoryManager:
         for path in files:
             entries.extend(_read_jsonl(path))
 
-        entries.sort(key=lambda e: e.started_at, reverse=True)
+        entries.sort(key=_history_order_key, reverse=True)
         return entries[:limit]
 
     def prune(self, sync_name: str, retention_days: int) -> int:

@@ -18,6 +18,7 @@ from drt.docs.manifest import (
     Source,
     Sync,
     SyncColumn,
+    SyncRun,
     SyncStateSnapshot,
 )
 
@@ -117,6 +118,188 @@ def test_sync_page_has_highlighted_yaml_and_state(site: Path) -> None:
     assert "Primary identifier" in html
     assert "<code>score</code>" in html
     assert "<code>number</code>" in html
+
+
+def test_overview_sync_table_lists_every_sync_with_deterministic_operational_fields(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    from drt.docs.manifest import DestinationPlan
+
+    manifest = _manifest()
+    manifest.syncs[0] = replace(
+        manifest.syncs[0], plan=DestinationPlan(status="available", reason="")
+    )
+    manifest.destinations[1] = replace(
+        manifest.destinations[1],
+        plan=DestinationPlan(status="partial", reason="Append-only planning."),
+    )
+    out = tmp_path / "docs"
+    render_html(manifest, out)
+
+    html = (out / "index.html").read_text(encoding="utf-8")
+    table = re.search(r'<table class="overview-sync-table"[^>]*>(.*?)</table>', html, re.S).group(1)
+    rows = re.findall(r'<tr class="overview-sync-row".*?</tr>', table, re.S)
+
+    assert len(rows) == len(manifest.syncs) == 2
+    for column in ("Name", "Sources", "Destination", "Status", "Last run", "Plan coverage"):
+        assert f'<th scope="col" role="columnheader">{column}</th>' in table
+    assert 'href="sync/customers-to-discord.html"' in rows[0]
+    assert 'href="source/default.html">default</a>' in rows[0]
+    assert "discord (webhook)" in rows[0]
+    assert "success" in rows[0]
+    assert "2026-06-27T06:47:32Z" in rows[0]
+    assert "available" in rows[0]
+    assert 'href="sync/users-to-pg.html"' in rows[1]
+    assert "postgres (public.users)" in rows[1]
+    assert rows[1].count("—") >= 2  # no state: status and last run
+    assert "partial" in rows[1]  # destination coverage is the fallback
+    assert not re.search(r"\b(?:ago|just now|yesterday)\b", table, re.I)
+
+
+def _first_overview_row(manifest: Manifest, tmp_path: Path) -> str:
+    out = tmp_path / "docs"
+    render_html(manifest, out)
+    html = (out / "index.html").read_text(encoding="utf-8")
+    return re.search(r'<tr class="overview-sync-row".*?</tr>', html, re.S).group(0)
+
+
+def test_overview_sync_table_prefers_newer_failed_history_over_state(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    run = SyncRun(
+        started_at="2026-11-07T01:00:04Z",
+        completed_at="2026-11-07T01:00:05Z",
+        duration_seconds=1.0,
+        status="failed",
+        records_synced=0,
+        records_failed=1,
+    )
+    old_state = SyncStateSnapshot(
+        # Same instant as 01:00 UTC, in a different valid ISO form. Comparison
+        # must use parsed UTC datetimes while preserving the chosen run string.
+        last_sync_at="2026-11-07T10:00:00+09:00",
+        last_cursor_value=None,
+        rows_synced=3,
+        last_status="success",
+        last_error=None,
+    )
+    manifest = _manifest()
+    manifest.syncs[0] = replace(manifest.syncs[0], state=old_state, runs=(run,))
+
+    row = _first_overview_row(manifest, tmp_path)
+
+    assert "2026-11-07T01:00:05Z" in row
+    assert "2026-11-07T10:00:00+09:00" not in row
+    assert "status-failed" in row
+    assert "status-success" not in row
+
+
+def test_overview_sync_table_uses_state_when_history_is_absent(tmp_path: Path) -> None:
+    row = _first_overview_row(_manifest(), tmp_path)
+
+    assert "2026-06-27T06:47:32Z" in row
+    assert "status-success" in row
+
+
+def test_overview_sync_table_uses_history_when_state_is_absent(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    run = SyncRun(
+        started_at="2026-11-07 01:00:00+00:00",
+        completed_at="2026-11-07 01:00:03+00:00",
+        duration_seconds=3.0,
+        status="partial",
+        records_synced=2,
+        records_failed=1,
+    )
+    manifest = _manifest()
+    manifest.syncs[0] = replace(manifest.syncs[0], state=None, runs=(run,))
+
+    row = _first_overview_row(manifest, tmp_path)
+
+    assert "2026-11-07 01:00:03+00:00" in row
+    assert "status-partial" in row
+
+
+def test_overview_sync_table_uses_em_dash_without_state_or_history(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    manifest = _manifest()
+    manifest.syncs[0] = replace(manifest.syncs[0], state=None, runs=())
+
+    row = _first_overview_row(manifest, tmp_path)
+
+    assert re.search(r'data-label="Status">.*?—.*?</td>', row, re.S)
+    assert re.search(r'data-label="Last run"[^>]*>—</td>', row)
+
+
+def test_overview_sync_table_has_one_responsive_dom_shape(site: Path) -> None:
+    html = (site / "index.html").read_text(encoding="utf-8")
+    css = (site / "assets/style.css").read_text(encoding="utf-8")
+
+    assert html.count('class="overview-sync-row"') == 2
+    assert html.count('data-label="Name"') == 2
+    assert html.count('data-label="Sources"') == 2
+    assert '<table class="overview-sync-table" role="table">' in html
+    assert '<thead role="rowgroup"><tr role="row">' in html
+    assert '<tbody role="rowgroup">' in html
+    assert html.count('role="columnheader"') == 6
+    assert '<th scope="col" role="columnheader">Name</th>' in html
+    assert '<th scope="col" role="columnheader">Sources</th>' in html
+    assert html.count('class="overview-sync-row" role="row"') == 2
+    assert html.count('role="cell" data-label=') == 12
+    assert ".overview-sync-table tr" in css
+    assert "content:attr(data-label)" in css
+    assert ".overview-sync-table tr[hidden]" in css
+    assert ".overview-sync-table thead {\n    position:absolute" in css
+    assert ".overview-sync-table thead { display:none; }" not in css
+    widths = [
+        int(width)
+        for width in re.findall(r"\.overview-sync-table th:nth-child\(\d\) \{ width:(\d+)%", css)
+    ]
+    assert len(widths) == 6
+    assert sum(widths) == 100
+
+
+def _contrast_ratio(foreground: str, background: str) -> float:
+    def luminance(value: str) -> float:
+        channels = [int(value[index : index + 2], 16) / 255 for index in (1, 3, 5)]
+        linear = [
+            channel / 12.92 if channel <= 0.04045 else ((channel + 0.055) / 1.055) ** 2.4
+            for channel in channels
+        ]
+        return 0.2126 * linear[0] + 0.7152 * linear[1] + 0.0722 * linear[2]
+
+    lighter, darker = sorted((luminance(foreground), luminance(background)), reverse=True)
+    return (lighter + 0.05) / (darker + 0.05)
+
+
+def test_overview_sync_links_meet_dark_theme_contrast(site: Path) -> None:
+    css = (site / "assets/style.css").read_text(encoding="utf-8")
+
+    assert css.count(".overview-sync-table a { color:var(--brand-400); }") == 2
+    assert ':root[data-theme="dark"] .overview-sync-table a' in css
+    brand = re.search(r"--brand-400:(#[0-9a-f]{6})", css).group(1)
+    page = re.search(r"--ink-900:(#[0-9a-f]{6})", css).group(1)
+    card = re.search(r"--ink-800:(#[0-9a-f]{6})", css).group(1)
+
+    assert _contrast_ratio(brand, page) >= 4.5
+    assert _contrast_ratio(brand, card) >= 4.5
+
+
+def test_overview_sync_responsive_cards_are_screen_only_and_filter_does_not_print(
+    site: Path,
+) -> None:
+    css = (site / "assets/style.css").read_text(encoding="utf-8")
+    print_rules = re.search(r"@media print \{(.*?)\n\}", css, re.S).group(1)
+
+    assert "@media screen and (max-width:860px)" in css
+    assert "@media (max-width:860px)" not in css
+    assert ".overview-sync-filter" in print_rules
 
 
 def test_dag_is_static_svg(site: Path) -> None:
@@ -222,10 +405,10 @@ def test_removed_sync_leaves_no_orphan_page(tmp_path: Path) -> None:
     assert not (out / "destination/dest-pg-users.html").exists()
 
 
-# --- #703 hardening: slug-collision, rmtree guard, ImportError hint ------------
+# --- #703 hardening: slug allocation, rmtree guard, ImportError hint ------------
 
 
-def test_slug_collision_fails_fast(tmp_path: Path) -> None:
+def test_slug_collision_gets_stable_suffixes(tmp_path: Path) -> None:
     manifest = Manifest(
         schema_version=SCHEMA_VERSION,
         drt_version="9.9.9",
@@ -234,12 +417,17 @@ def test_slug_collision_fails_fast(tmp_path: Path) -> None:
         sources=[Source(name="default", type="duckdb")],
         destinations=[Destination(name="d", type="discord", label="discord")],
         syncs=[
-            Sync(name="a_b", source="default", destination="d", mode="full"),
-            Sync(name="a__b", source="default", destination="d", mode="full"),
+            Sync(name="sales-data", source="default", destination="d", mode="full"),
+            Sync(name="sales_data", source="default", destination="d", mode="full"),
+            Sync(name="sales-data-2", source="default", destination="d", mode="full"),
         ],
     )
-    with pytest.raises(ValueError, match="slugify to the same page"):
-        render_html(manifest, tmp_path / "docs")
+    output = tmp_path / "docs"
+    render_html(manifest, output)
+
+    assert (output / "sync/sales-data.html").exists()
+    assert (output / "sync/sales-data-2.html").exists()
+    assert (output / "sync/sales-data-3.html").exists()
 
 
 def test_rmtree_guard_refuses_non_docs_directory(tmp_path: Path) -> None:
@@ -625,6 +813,228 @@ def test_sync_page_shows_owner_declared_freshness_and_last_plan(tmp_path: Path) 
     assert "last applied plan: sha256:abc123" in html
 
 
+def test_sync_run_history_plan_coverage_provenance_and_managed_table_render(
+    tmp_path: Path,
+) -> None:
+    from dataclasses import replace
+
+    from drt.docs.manifest import DestinationPlan, SyncRun
+
+    base = _manifest()
+    destination = replace(
+        base.destinations[0],
+        plan=DestinationPlan("needs-api-diff", "Records require bounded API reads."),
+    )
+    run = SyncRun(
+        started_at="2026-11-07T01:00:00+00:00",
+        completed_at="2026-11-07T01:00:05+00:00",
+        duration_seconds=5.0,
+        status="partial",
+        records_synced=8,
+        records_failed=2,
+        plan_id="sha256:reviewed",
+        guards={"tripped": [{"guard": "max_deletes"}], "forced": True},
+        approved_by="alice",
+        exact=True,
+    )
+    sync = replace(
+        base.syncs[0],
+        runs=(run,),
+        columns_source="dbt",
+        plan=DestinationPlan("unavailable", "This sync has a planner blocker."),
+        manage_table=True,
+        on_schema_change="append_new_columns",
+    )
+    manifest = replace(base, destinations=[destination, *base.destinations[1:]], syncs=[sync])
+
+    first, second = tmp_path / "first", tmp_path / "second"
+    render_html(manifest, first)
+    render_html(manifest, second)
+
+    sync_html = (first / "sync/customers-to-discord.html").read_text(encoding="utf-8")
+    destination_html = (first / "destination/dest-discord-x.html").read_text(encoding="utf-8")
+    assert "Run history" in sync_html and "Time (UTC)" in sync_html
+    assert "8 synced · 2 failed" in sync_html
+    assert "sha256:reviewed" in sync_html
+    assert "tripped: max_deletes (forced)" in sync_html
+    assert ">exact<" in sync_html and ">alice<" in sync_html
+    assert "dbt-derived" in sync_html
+    assert "drt plan:" in sync_html and "unavailable" in sync_html
+    assert "This sync has a planner blocker." in sync_html
+    assert "manage_table: true" in sync_html
+    assert "on_schema_change: append_new_columns" in sync_html
+    assert "drt plan:" in destination_html
+    assert "Records require bounded API reads." in destination_html
+    assert "Managed table:" not in destination_html
+    assert "manage_table" not in destination_html
+    assert (first / "sync/customers-to-discord.html").read_bytes() == (
+        second / "sync/customers-to-discord.html"
+    ).read_bytes()
+
+
+def test_run_history_omits_approver_column_when_no_run_has_one(tmp_path: Path) -> None:
+    from drt.docs.manifest import SyncRun
+
+    run = SyncRun(
+        started_at="2026-11-07T01:00:00Z",
+        completed_at="2026-11-07T01:00:01Z",
+        duration_seconds=1.0,
+        status="success",
+        records_synced=1,
+        records_failed=0,
+        guards={"tripped": [], "forced": False},
+    )
+    out = tmp_path / "docs"
+    render_html(_ops_manifest(runs=(run,)), out)
+
+    html = (out / "sync/customers-to-discord.html").read_text(encoding="utf-8")
+    history = html[html.index("Run history") :]
+    assert "<th>Approver</th>" not in history
+    assert "passed" in history
+
+
+def _scale_manifest(sync_count: int) -> Manifest:
+    from dataclasses import replace
+
+    from drt.docs.manifest import SyncMeta
+
+    base = _manifest()
+    syncs = [
+        replace(
+            base.syncs[0],
+            name=f"sync_{index}",
+            description=f"Description {index}",
+            tags=("growth",) if index % 2 == 0 else ("ops",),
+            meta=SyncMeta(owner="Growth" if index % 2 == 0 else "Platform", maturity="medium"),
+        )
+        for index in range(sync_count)
+    ]
+    return replace(base, syncs=syncs, edges=[])
+
+
+def test_scale_mode_threshold_and_facets(tmp_path: Path) -> None:
+    from drt.docs.html import SCALE_MODE_SYNC_THRESHOLD
+
+    assert SCALE_MODE_SYNC_THRESHOLD == 8
+    small, large, inline = tmp_path / "small", tmp_path / "large", tmp_path / "inline"
+    render_html(_scale_manifest(SCALE_MODE_SYNC_THRESHOLD - 1), small)
+    render_html(_scale_manifest(SCALE_MODE_SYNC_THRESHOLD), large)
+    render_html(_scale_manifest(SCALE_MODE_SYNC_THRESHOLD), inline, inline_assets=True)
+
+    small_html = (small / "index.html").read_text(encoding="utf-8")
+    large_html = (large / "index.html").read_text(encoding="utf-8")
+    inline_html = (inline / "index.html").read_text(encoding="utf-8")
+    assert "data-scale-filter-root" not in small_html
+    assert "data-scale-sync" not in small_html
+    assert small_html.count('class="overview-sync-row"') == SCALE_MODE_SYNC_THRESHOLD - 1
+    assert "data-scale-filter-root" in large_html
+    assert large_html.count("data-scale-sync") == SCALE_MODE_SYNC_THRESHOLD
+    assert large_html.count('class="overview-sync-row"') == SCALE_MODE_SYNC_THRESHOLD
+    assert 'id="drt-scale-filters" hidden' in large_html
+    assert "All owners" in large_html
+    assert "All maturities" in large_html
+    assert "All tags" in large_html
+    assert (
+        'data-search="sync_0 description 0 discord (webhook) default growth growth"' in large_html
+    )
+    assert large_html.index("data-scale-filter-root") < large_html.index(
+        'class="overview-sync-table"'
+    )
+    topbar = large_html[large_html.index('<header class="topbar">') : large_html.index("</header>")]
+    sidebar = large_html[large_html.index('<aside class="sidebar">') : large_html.index("</aside>")]
+    assert "data-scale-filter-root" not in topbar
+    assert "data-scale-sync" not in sidebar
+    assert "applyScaleFilters" in (large / "assets/app.js").read_text(encoding="utf-8")
+    assert "data-scale-filter-root" in inline_html and "applyScaleFilters" in inline_html
+    assert inline_html.count('class="overview-sync-row"') == SCALE_MODE_SYNC_THRESHOLD
+    assert 'href="#sync-sync-0"' in inline_html
+
+
+def test_scale_metadata_stays_on_overview_and_output_does_not_grow_quadratically(
+    tmp_path: Path,
+) -> None:
+    out = tmp_path / "large"
+    render_html(_scale_manifest(200), out)
+
+    sync_page = (out / "sync/sync-0.html").read_text(encoding="utf-8")
+    overview = (out / "index.html").read_text(encoding="utf-8")
+
+    assert "Description 199" not in sync_page
+    assert '"search_text"' not in sync_page
+    assert "description 199" in overview
+
+
+def test_scale_filter_tags_are_json_arrays_and_preserve_pipe_characters(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    manifest = _scale_manifest(8)
+    manifest.syncs[0] = replace(manifest.syncs[0], tags=("customer|vip",))
+    out = tmp_path / "pipe-tag"
+    render_html(manifest, out)
+
+    overview = (out / "index.html").read_text(encoding="utf-8")
+    app_js = (out / "assets/app.js").read_text(encoding="utf-8")
+
+    assert "customer|vip" in overview
+    assert 'data-tags="[&#34;customer|vip&#34;]"' in overview
+    assert 'JSON.parse(row.getAttribute("data-tags") || "[]")' in app_js
+
+
+def test_overview_sync_name_and_scale_filter_tag_are_escaped(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    manifest = _scale_manifest(8)
+    manifest.syncs[0] = replace(manifest.syncs[0], name="<sync_0>", tags=("<customer>",))
+    out = tmp_path / "escaped"
+    render_html(manifest, out)
+
+    overview = (out / "index.html").read_text(encoding="utf-8")
+
+    assert "<sync_0>" not in overview
+    assert "<customer>" not in overview
+    assert "&lt;sync_0&gt;" in overview
+    assert "&lt;customer&gt;" in overview
+    assert 'data-tags="[&#34;&lt;customer&gt;&#34;]"' in overview
+
+
+def test_overview_lists_and_searches_all_sources_with_escaped_names(tmp_path: Path) -> None:
+    from dataclasses import replace
+
+    source_names = ("sales.orders", 'table <raw> & "quoted"')
+    manifest = _scale_manifest(8)
+    manifest.sources = [
+        *manifest.sources,
+        *(Source(name=name, type="postgres") for name in source_names),
+    ]
+    manifest.syncs[0] = replace(
+        manifest.syncs[0],
+        source=source_names[0],
+        sources=source_names,
+    )
+    first, second = tmp_path / "first", tmp_path / "second"
+    render_html(manifest, first)
+    render_html(manifest, second)
+
+    overview = (first / "index.html").read_text(encoding="utf-8")
+    row = re.search(r'<tr class="overview-sync-row".*?</tr>', overview, re.S).group(0)
+
+    assert 'href="source/sales-orders.html">sales.orders</a>' in row
+    assert 'href="source/table-raw-quoted.html">table &lt;raw&gt; &amp; &#34;quoted&#34;</a>' in row
+    assert 'data-label="Sources"' in row
+    assert "sales.orders table &lt;raw&gt; &amp; &#34;quoted&#34;" in row
+    assert "table <raw>" not in row
+    assert (first / "index.html").read_bytes() == (second / "index.html").read_bytes()
+
+
+def test_escape_focus_guard_prevents_the_facet_panel_from_reopening(site: Path) -> None:
+    app_js = (site / "assets/app.js").read_text(encoding="utf-8")
+
+    assert "if (suppressPanelOpen) return;" in app_js
+    escape_handler = app_js[app_js.index('if (event.key === "Escape")') :]
+    assert escape_handler.index("suppressPanelOpen = true") < escape_handler.index("input.focus()")
+    assert escape_handler.index("input.focus()") < escape_handler.index("suppressPanelOpen = false")
+
+
 def test_sync_page_is_unchanged_without_operational_metadata(site: Path) -> None:
     html = (site / "sync/customers-to-discord.html").read_text(encoding="utf-8")
 
@@ -678,3 +1088,15 @@ def test_a_sensitive_key_inside_any_flow_mapping_is_masked(tmp_path: Path) -> No
     _path, shown = collect_sync_yaml_texts(tmp_path)["s"]
 
     assert "hunter2" not in shown and "pw9" not in shown
+
+
+def test_native_search_escape_does_not_reopen_the_facet_panel(site: Path) -> None:
+    # A search input's native Escape clears its value and fires `input` right after the
+    # keydown (verified in a browser against the generated fixture). The input handler must
+    # skip openPanel() for that event, and the flag must be released on the next task.
+    app_js = (site / "assets/app.js").read_text(encoding="utf-8")
+
+    assert "if (!escaping) openPanel();" in app_js
+    escape_handler = app_js[app_js.index('if (event.key === "Escape")') :]
+    assert "escaping = true;" in escape_handler
+    assert "setTimeout(function () { escaping = false; }, 0);" in escape_handler

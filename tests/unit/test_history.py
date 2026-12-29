@@ -6,6 +6,8 @@ import json
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
+import pytest
+
 from drt.state.history import HistoryEntry, HistoryManager
 from tests.conftest import public_methods
 
@@ -72,6 +74,48 @@ class TestHistoryAppendAndRead:
                 )
             )
         assert len(mgr.read(sync_name="s", limit=3)) == 3
+
+    @pytest.mark.parametrize("append_newer_first", [True, False])
+    def test_read_breaks_started_at_ties_by_run_id(
+        self, tmp_path: Path, append_newer_first: bool
+    ) -> None:
+        # Both insertion orders: the tie-break, not append order, decides the survivor.
+        mgr = HistoryManager(tmp_path)
+        started_at = "2026-05-01T10:00:00+00:00"
+        older_tie = _entry(sync_name="s", started_at=started_at)
+        older_tie.run_id = "run-a"
+        newer_tie = _entry(sync_name="s", started_at=started_at)
+        newer_tie.run_id = "run-b"
+        for entry in (newer_tie, older_tie) if append_newer_first else (older_tie, newer_tie):
+            mgr.append(entry)
+
+        assert [entry.run_id for entry in mgr.read("s", limit=1)] == ["run-b"]
+
+    def test_a_missing_run_id_sorts_below_an_empty_one_like_nulls_last(
+        self, tmp_path: Path
+    ) -> None:
+        mgr = HistoryManager(tmp_path)
+        started_at = "2026-05-01T10:00:00+00:00"
+        missing = _entry(sync_name="s", started_at=started_at)
+        missing.run_id = None
+        empty = _entry(sync_name="s", started_at=started_at)
+        empty.run_id = ""
+        mgr.append(missing)
+        mgr.append(empty)
+
+        assert [entry.run_id for entry in mgr.read("s", limit=1)] == [""]
+
+    def test_sync_run_id_breaks_ties_when_run_ids_are_missing(self, tmp_path: Path) -> None:
+        mgr = HistoryManager(tmp_path)
+        started_at = "2026-05-01T10:00:00+00:00"
+        first = _entry(sync_name="s", started_at=started_at)
+        first.sync_run_id = "sync-a"
+        second = _entry(sync_name="s", started_at=started_at)
+        second.sync_run_id = "sync-b"
+        mgr.append(second)
+        mgr.append(first)
+
+        assert [entry.sync_run_id for entry in mgr.read("s", limit=1)] == ["sync-b"]
 
     def test_read_all_syncs_merges_and_sorts(self, tmp_path: Path) -> None:
         mgr = HistoryManager(tmp_path)
@@ -257,6 +301,61 @@ class TestEngineHistoryIntegration:
         assert (applied.plan_id, applied.approved_by) == ("sha256:abc", "alice")
         assert (plain.plan_id, plain.approved_by) == (None, None)
 
+    def test_executed_ddl_lands_on_history_and_is_omitted_otherwise(self, tmp_path: Path) -> None:
+        from drt.config.models import DestinationConfig, SyncOptions
+        from drt.destinations.base import SyncResult, TablePreparation
+        from drt.engine.sync import run_sync
+
+        source, _dest, sync, profile = self._setup_sync()
+
+        class ManagedFakeDestination:
+            def prepare_table(
+                self,
+                records: list[dict],
+                config: DestinationConfig,
+                sync_options: SyncOptions,
+                *,
+                dry_run: bool,
+            ) -> TablePreparation:
+                assert sync_options._source_column_types == {}
+                statement = "ALTER TABLE users ADD COLUMN score TEXT NULL"
+                if not dry_run and not sync_options._executed_ddl:
+                    sync_options._executed_ddl.append(statement)
+                    return TablePreparation(
+                        records,
+                        ddl=[statement],
+                        warnings=["managed table warning"],
+                    )
+                return TablePreparation(records)
+
+            def reset_write_state(
+                self, config: DestinationConfig, sync_options: SyncOptions
+            ) -> None:
+                pass
+
+            def load(
+                self,
+                records: list[dict],
+                config: DestinationConfig,
+                sync_options: SyncOptions,
+            ) -> SyncResult:
+                return SyncResult(success=len(records))
+
+        mgr = HistoryManager(tmp_path)
+        run_sync(
+            sync,
+            source,
+            ManagedFakeDestination(),
+            profile,
+            tmp_path,
+            history_manager=mgr,
+        )
+
+        entry = mgr.read(sync_name="history_demo")[0]
+        assert entry.ddl == ["ALTER TABLE users ADD COLUMN score TEXT NULL"]
+        raw = json.loads((tmp_path / ".drt" / "history" / "history_demo.jsonl").read_text())
+        assert raw["ddl"] == entry.ddl
+
     def test_history_skipped_on_dry_run(self, tmp_path: Path) -> None:
         from drt.engine.sync import run_sync
 
@@ -399,7 +498,27 @@ class TestHistoryEntryCorrelationIds:
             (tmp_path / ".drt" / "history" / f"{entry.sync_name}.jsonl").read_text().splitlines()
         )
 
-        assert not {"guards", "plan_id", "approved_by", "exact"} & set(json.loads(line))
+        assert not {"guards", "plan_id", "approved_by", "exact", "ddl", "backfill"} & set(
+            json.loads(line)
+        )
+
+    def test_backfill_summary_round_trips_without_window_rows(self, tmp_path: Path) -> None:
+        mgr = HistoryManager(tmp_path)
+        entry = _entry()
+        entry.backfill = {
+            "effective_start": 0,
+            "ceiling": 6,
+            "windows_planned": 2,
+            "windows_completed": 1,
+            "failed_window": 1,
+            "failed_window_bounds": {"low": 3, "high": 6},
+            "final_checkpoint": "3",
+        }
+        mgr.append(entry)
+
+        [loaded] = mgr.read(sync_name=entry.sync_name)
+        assert loaded.backfill == entry.backfill
+        assert "windows" not in loaded.to_json_dict()
 
     def test_a_pre_762_jsonl_line_still_loads(self, tmp_path: Path) -> None:
         """The reader unpacks each line via HistoryEntry(**data); a line
@@ -426,3 +545,4 @@ class TestHistoryEntryCorrelationIds:
         [loaded] = mgr.read(sync_name="s")
         assert loaded.run_id is None
         assert loaded.sync_run_id is None
+        assert loaded.backfill is None

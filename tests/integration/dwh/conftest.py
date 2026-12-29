@@ -36,6 +36,8 @@ SEED_ROWS = [
     (3, "Carol", "carol@example.com"),
 ]
 
+BACKFILL_ROWS = [(value, f"row-{value}") for value in range(30)]
+
 
 def require_env(*names: str) -> dict[str, str]:
     """Return the requested env vars, or skip the test if any are unset.
@@ -97,6 +99,19 @@ def seed_duckdb_children(tmp_path: Path) -> tuple[DuckDBSource, DuckDBProfile]:
             "INSERT INTO children VALUES (?, ?, ?)",
             [(1, "a", "kept"), (1, "b", "kept")],
         )
+    finally:
+        conn.close()
+    return DuckDBSource(), DuckDBProfile(type="duckdb", database=db_path)
+
+
+def seed_duckdb_backfill(tmp_path: Path) -> tuple[DuckDBSource, DuckDBProfile]:
+    """Seed the small numeric-cursor source used by live backfill smoke tests."""
+    duckdb = pytest.importorskip("duckdb")
+    db_path = str(tmp_path / "backfill_source.duckdb")
+    conn = duckdb.connect(db_path)
+    try:
+        conn.execute("CREATE TABLE events (id INTEGER, value VARCHAR)")
+        conn.executemany("INSERT INTO events VALUES (?, ?)", BACKFILL_ROWS)
     finally:
         conn.close()
     return DuckDBSource(), DuckDBProfile(type="duckdb", database=db_path)

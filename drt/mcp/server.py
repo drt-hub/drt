@@ -34,9 +34,15 @@ that used to be duplicated inline in every closure.
 
 from __future__ import annotations
 
+import inspect
+from collections.abc import Callable
+from functools import wraps
 from pathlib import Path
 from typing import Any
 
+from pydantic import ValidationError
+
+from drt.config.credentials import secrets_project_dir
 from drt.mcp._context import _load_ctx
 from drt.mcp.tools.apply import apply as _apply
 from drt.mcp.tools.dlq import dlq as _dlq
@@ -58,15 +64,25 @@ from drt.mcp.tools.test_profile import test_profile as _test_profile
 from drt.mcp.tools.validate import validate as _validate
 
 
-def create_server(project_dir: Path | None = None) -> Any:
-    """Create and return a configured FastMCP server instance."""
+def create_server(
+    project_dir: Path | None = None,
+    *,
+    allow_hooks: bool = False,
+    allow_ai_execution: bool = False,
+) -> Any:
+    """Create a configured MCP server.
+
+    ``allow_hooks`` and ``allow_ai_execution`` are server-owner settings, not
+    MCP tool arguments.  Both default to false so connecting a client cannot
+    enable SQL hooks or paid provider calls by itself.
+    """
     try:
         from fastmcp import FastMCP
     except ImportError as e:
         raise ImportError("MCP server requires: pip install drt-core[mcp]") from e
 
-    _project_dir = project_dir or Path(".")
-    ctx = _load_ctx(_project_dir)
+    ctx = _load_ctx(project_dir or Path("."))
+    _project_dir = ctx.project_dir
 
     mcp: Any = FastMCP(
         "drt",
@@ -83,11 +99,45 @@ def create_server(project_dir: Path | None = None) -> Any:
         ),
     )
 
+    def scoped_tool(*args: Any, **kwargs: Any) -> Callable[[Callable[..., Any]], Any]:
+        """Register a tool whose whole operation uses this server's project secrets."""
+
+        def register(fn: Callable[..., Any]) -> Any:
+            if inspect.iscoroutinefunction(fn):
+
+                @wraps(fn)
+                async def async_scoped(*fn_args: Any, **fn_kwargs: Any) -> Any:
+                    try:
+                        with secrets_project_dir(_project_dir):
+                            return await fn(*fn_args, **fn_kwargs)
+                    except ValidationError as exc:
+                        from drt.config.parser import format_validation_error
+
+                        raise ValueError(format_validation_error(exc)) from None
+
+                scoped = async_scoped
+            else:
+
+                @wraps(fn)
+                def sync_scoped(*fn_args: Any, **fn_kwargs: Any) -> Any:
+                    try:
+                        with secrets_project_dir(_project_dir):
+                            return fn(*fn_args, **fn_kwargs)
+                    except ValidationError as exc:
+                        from drt.config.parser import format_validation_error
+
+                        raise ValueError(format_validation_error(exc)) from None
+
+                scoped = sync_scoped
+            return mcp.tool(*args, **kwargs)(scoped)
+
+        return register
+
     # -----------------------------------------------------------------------
     # drt_list_syncs
     # -----------------------------------------------------------------------
 
-    @mcp.tool()
+    @scoped_tool()
     def drt_list_syncs() -> list[dict[str, str]]:
         """List all sync definitions in the current drt project.
 
@@ -100,40 +150,55 @@ def create_server(project_dir: Path | None = None) -> Any:
     # drt_run_sync
     # -----------------------------------------------------------------------
 
-    @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True})
+    @scoped_tool(annotations={"readOnlyHint": False, "destructiveHint": True})
     def drt_run_sync(
         sync_name: str,
         dry_run: bool = False,
         compute_diff: bool = False,
         diff_limit: int = 20,
+        diff_fields: str | None = None,
         cursor_value: str | None = None,
         profile_name: str | None = None,
+        manifest_path: str | None = None,
         full_refresh: bool = False,
         limit: int | None = None,
         vars: dict[str, Any] | None = None,
         force_guards: bool = False,
         approved_by: str | None = None,
+        backfill_start: str | None = None,
+        backfill_end: str | None = None,
     ) -> dict[str, Any]:
         """Run a specific drt sync.
 
         Args:
             sync_name: Name of the sync to run (from drt_list_syncs).
-            dry_run: If True, extracts data but does not write to destination.
+            dry_run: If True, preview without writing. For ``sync.backfill``
+                this is a bounds-only window plan: it does not query source
+                rows, write the destination, or checkpoint progress.
             compute_diff: When True (requires ``dry_run=True``), compute a
                 record-level diff (added / updated / deleted / unchanged)
                 against the destination. Queryable destinations get a true
                 diff; non-queryable destinations get a sample preview.
+                Refused for ``sync.backfill`` because its preview is deliberately
+                bounds-only and source-query-free.
                 Missing fields keep write semantics: partial upserts preserve
                 them, replace reports ``<default>``, and append-only writes
                 report INSERT. Snapshot-diff mirror previews use the exact
                 removed-key set without a destination delete scan.
                 Mirrors ``drt run --dry-run --diff`` (v0.7.1+).
             diff_limit: Cap on records per diff category (default 20).
-            cursor_value: Override the incremental watermark for a bounded
-                backfill (mirrors ``drt run --cursor-value``, v0.6.2). Ignored
-                for non-incremental syncs.
+            diff_fields: Optional comma-separated positive list of fields to
+                display in the diff. Upsert key columns are always included;
+                comparison still uses every column.
+            cursor_value: Override the legacy incremental watermark for
+                one-bound recovery (mirrors ``drt run --cursor-value``,
+                v0.6.2). Refused when ``sync.backfill`` is configured and
+                ignored for non-incremental syncs.
             profile_name: Override the profile resolved from drt_project.yml /
                 ``DRT_PROFILE`` (mirrors ``drt run --profile``).
+            manifest_path: dbt manifest used by ``contract.source: dbt``;
+                defaults to ``target/manifest.json`` in the project. MCP paths
+                must be relative and resolve inside the project directory.
             full_refresh: Clear the stored watermark first, so this run
                 re-reads everything and then persists a fresh watermark
                 (mirrors ``drt run --full-refresh``, #776). Mutually exclusive
@@ -155,6 +220,16 @@ def create_server(project_dir: Path | None = None) -> Any:
                 ``approved_by``.
             approved_by: Person who approved a forced guard override. Required
                 when ``force_guards=True`` and recorded in the result.
+            backfill_start: For a sync with ``sync.backfill`` only: start the
+                windows here instead of at the durable checkpoint or the
+                configured start (mirrors ``drt run --backfill-start``). An
+                integer for a numeric backfill, an ISO-8601 timestamp for a
+                timestamp one. A start below the checkpoint is a bounded
+                replay; the checkpoint never moves backwards. Mutually
+                exclusive with ``cursor_value``, ``full_refresh`` and ``limit``.
+            backfill_end: Exclusive ceiling override for the same sync
+                (mirrors ``drt run --backfill-end``); same format and
+                exclusions as ``backfill_start``.
 
         Returns:
             Result summary with success count, failed count, errors, and
@@ -167,21 +242,28 @@ def create_server(project_dir: Path | None = None) -> Any:
             dry_run=dry_run,
             compute_diff=compute_diff,
             diff_limit=diff_limit,
+            diff_fields=diff_fields,
             cursor_value=cursor_value,
             profile_name=profile_name,
+            manifest_path=manifest_path,
             full_refresh=full_refresh,
             limit=limit,
             vars=vars,
             force_guards=force_guards,
             approved_by=approved_by,
+            backfill_start=backfill_start,
+            backfill_end=backfill_end,
+            allow_hooks=allow_hooks,
+            allow_ai_execution=allow_ai_execution,
         )
 
-    @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": False})
+    @scoped_tool(annotations={"readOnlyHint": False, "destructiveHint": False})
     def drt_plan(
         sync_name: str,
         redact_keys: bool = False,
         cursor_value: str | None = None,
         profile_name: str | None = None,
+        manifest_path: str | None = None,
         vars: dict[str, Any] | None = None,
         max_entries: int = 100,
     ) -> dict[str, Any]:
@@ -204,6 +286,9 @@ def create_server(project_dir: Path | None = None) -> Any:
             cursor_value: Override the incremental watermark, as for
                 ``drt_run_sync``; pass the same value to ``drt_apply``.
             profile_name: Override the profile (mirrors ``drt plan --profile``).
+            manifest_path: dbt manifest used by ``contract.source: dbt``;
+                defaults to ``target/manifest.json`` in the project. MCP paths
+                must be relative and resolve inside the project directory.
             vars: Override project vars, already parsed (mirrors ``--vars``).
             max_entries: How many changed keys to return (0-1000, default 100);
                 ``entries_total`` and ``entries_truncated`` say what was cut.
@@ -221,11 +306,12 @@ def create_server(project_dir: Path | None = None) -> Any:
             redact_keys=redact_keys,
             cursor_value=cursor_value,
             profile_name=profile_name,
+            manifest_path=manifest_path,
             vars=vars,
             max_entries=max_entries,
         )
 
-    @mcp.tool(annotations={"readOnlyHint": False, "destructiveHint": True})
+    @scoped_tool(annotations={"readOnlyHint": False, "destructiveHint": True})
     def drt_apply(
         plan_id: str,
         approved_by: str,
@@ -234,6 +320,7 @@ def create_server(project_dir: Path | None = None) -> Any:
         force_guards: bool = False,
         cursor_value: str | None = None,
         profile_name: str | None = None,
+        manifest_path: str | None = None,
         vars: dict[str, Any] | None = None,
     ) -> dict[str, Any]:
         """Apply a plan from ``drt_plan``, only if the world still matches.
@@ -258,6 +345,9 @@ def create_server(project_dir: Path | None = None) -> Any:
                 explicitly accepted the tripped guard.
             cursor_value: The cursor override the plan was made with, if any.
             profile_name: Override the profile (mirrors ``drt apply --profile``).
+            manifest_path: dbt manifest used by ``contract.source: dbt``;
+                must match the path used to create the plan and resolve inside
+                the project directory.
             vars: Override project vars, already parsed (mirrors ``--vars``).
 
         Returns:
@@ -273,6 +363,7 @@ def create_server(project_dir: Path | None = None) -> Any:
             force_guards=force_guards,
             cursor_value=cursor_value,
             profile_name=profile_name,
+            manifest_path=manifest_path,
             vars=vars,
         )
 
@@ -280,7 +371,7 @@ def create_server(project_dir: Path | None = None) -> Any:
     # drt_run_test
     # -----------------------------------------------------------------------
 
-    @mcp.tool()
+    @scoped_tool()
     def drt_run_test(
         sync_name: str | None = None,
         unit: bool = False,
@@ -327,18 +418,20 @@ def create_server(project_dir: Path | None = None) -> Any:
             Dict with `status` ("passed" | "failed" | "no_tests" | "no_syncs"),
             and `results` — a list of per-sync result objects.
 
-            When `unit` is false, each `tests` entry is
-            {name, passed, value, severity} or
-            {name, passed: false, error, severity} — severity is
-            "warn" | "error" (#779); a "warn" failure is reported here
-            but never flips the top-level `status` to "failed". A sync may
-            also carry `skipped` + `reason` when its destination type isn't
-            queryable.
+            When `unit` is false, each `tests` entry reports
+            {name, passed, severity}; completed checks add
+            `value_category: "runtime"` instead of the runtime value.
+            Execution failures carry an error category and count, not
+            exception text. Severity is "warn" | "error" (#779); a
+            "warn" failure is reported here but never flips the top-level
+            `status` to "failed". A sync may also carry `skipped` + `reason`
+            when its destination type isn't queryable.
 
             When `unit` is true, each `tests` entry is instead
-            {name, passed, mismatches} — `mismatches` is a list of
-            human-readable strings, empty when `passed` is true. There is no
-            `severity` tier and no `skipped` state for unit tests.
+            {name, passed, mismatches} when passed or
+            {name, passed, mismatch_count} when failed. Record values in
+            mismatch text are not returned. There is no `severity` tier and
+            no `skipped` state for unit tests.
         """
         return _run_test(
             ctx,
@@ -354,7 +447,7 @@ def create_server(project_dir: Path | None = None) -> Any:
     # drt_get_status
     # -----------------------------------------------------------------------
 
-    @mcp.tool()
+    @scoped_tool()
     def drt_get_status(
         sync_name: str | None = None, check: bool = False, allow_empty: bool = False
     ) -> dict[str, Any]:
@@ -372,7 +465,8 @@ def create_server(project_dir: Path | None = None) -> Any:
 
         Returns:
             Dict of sync_name → last run status (last_run_at, records_synced,
-            status, last_cursor_value); with ``check``, the freshness verdict.
+            status, redacted last_cursor_value, has_cursor, and an error
+            category); with ``check``, the freshness verdict.
         """
         return _get_status(ctx, sync_name, check, allow_empty)
 
@@ -380,7 +474,7 @@ def create_server(project_dir: Path | None = None) -> Any:
     # drt_state_show / drt_state_reset (#776)
     # -----------------------------------------------------------------------
 
-    @mcp.tool()
+    @scoped_tool()
     def drt_state_show(sync_name: str | None = None) -> dict[str, Any]:
         """Show drt's stored state for a sync (watermark + last run).
 
@@ -391,11 +485,12 @@ def create_server(project_dir: Path | None = None) -> Any:
             sync_name: Sync to inspect. If omitted, returns all syncs.
 
         Returns:
-            The stored watermark, last run time, status and row count.
+            The last run time, status and row count. The stored watermark is
+            intentionally represented as ``null`` in this untrusted view.
         """
         return _state_show(ctx, sync_name)
 
-    @mcp.tool()
+    @scoped_tool()
     def drt_state_reset(
         sync_name: str,
         watermark: bool = False,
@@ -429,7 +524,7 @@ def create_server(project_dir: Path | None = None) -> Any:
     # drt_get_history
     # -----------------------------------------------------------------------
 
-    @mcp.tool()
+    @scoped_tool()
     def drt_get_history(
         sync_name: str | None = None,
         limit: int = 20,
@@ -448,8 +543,9 @@ def create_server(project_dir: Path | None = None) -> Any:
         Returns:
             Dict with ``entries`` list, each entry containing sync_name,
             started_at, completed_at, duration_seconds, status, records_synced,
-            records_failed, errors (truncated), and cursor_value_used. Runs
-            applied from a reviewed plan also carry ``plan_id`` and
+            records_failed, categorized errors (truncated), and a redacted
+            cursor_value_used. Runs applied from a reviewed plan also carry
+            ``plan_id`` and
             ``approved_by``; runs that tripped or forced a change guard carry
             ``guards``.
         """
@@ -459,10 +555,13 @@ def create_server(project_dir: Path | None = None) -> Any:
     # drt_validate
     # -----------------------------------------------------------------------
 
-    @mcp.tool()
+    @scoped_tool()
     def drt_validate(
         check_connection: bool = False,
         strict: bool = False,
+        manifest_path: str | None = None,
+        select: list[str] | None = None,
+        exclude: list[str] | None = None,
     ) -> dict[str, Any]:
         """Validate all sync YAML configs in the current project.
 
@@ -475,6 +574,12 @@ def create_server(project_dir: Path | None = None) -> Any:
             strict: Treat hardcoded-secret warnings as validation errors —
                 a sync with a warning moves from 'valid' into 'errors' and
                 its messages appear there instead of in 'warnings'.
+            manifest_path: dbt manifest used by ``contract.source: dbt``;
+                defaults to ``target/manifest.json`` in the project. MCP paths
+                must be relative and resolve inside the project directory.
+            select: Optional sync selectors (name/glob, tag, or destination),
+                unioned with the same grammar as the CLI.
+            exclude: Optional sync selectors to subtract after selection.
 
         Returns:
             Dict with 'valid' list of sync names, 'errors' dict of
@@ -489,13 +594,20 @@ def create_server(project_dir: Path | None = None) -> Any:
             'connection_tests' keyed by sync name, each a dict with
             success/error/skipped.
         """
-        return _validate(ctx, check_connection=check_connection, strict=strict)
+        return _validate(
+            ctx,
+            check_connection=check_connection,
+            strict=strict,
+            manifest_path=manifest_path,
+            select=select,
+            exclude=exclude,
+        )
 
     # -----------------------------------------------------------------------
     # drt_get_schema
     # -----------------------------------------------------------------------
 
-    @mcp.tool()
+    @scoped_tool()
     def drt_get_schema(schema_type: str = "sync") -> dict[str, Any]:
         """Return the JSON Schema for drt configuration files.
 
@@ -515,7 +627,7 @@ def create_server(project_dir: Path | None = None) -> Any:
     # drt_list_connectors
     # -----------------------------------------------------------------------
 
-    @mcp.tool()
+    @scoped_tool()
     def drt_list_connectors() -> dict[str, list[dict[str, str]]]:
         """List drt-core's built-in source and destination connector inventory.
 
@@ -535,7 +647,7 @@ def create_server(project_dir: Path | None = None) -> Any:
     # drt_dlq
     # -----------------------------------------------------------------------
 
-    @mcp.tool()
+    @scoped_tool()
     def drt_dlq(sync_name: str | None = None, limit: int = 20) -> dict[str, Any]:
         """Inspect a sync's Dead Letter Queue — records that failed to load and
         are persisted for replay (``sync.dlq.enabled: true``, v0.7.9).
@@ -557,7 +669,7 @@ def create_server(project_dir: Path | None = None) -> Any:
     # drt_retry
     # -----------------------------------------------------------------------
 
-    @mcp.tool()
+    @scoped_tool()
     def drt_retry(
         sync_name: str,
         limit: int | None = None,
@@ -569,6 +681,7 @@ def create_server(project_dir: Path | None = None) -> Any:
         Re-sends queued records (stored post-mapping, so they replay verbatim),
         drops the ones that now succeed, and writes the rest back with a bumped
         attempt count.
+        Refuses ``sync.mode: replace``: rerun the sync instead.
 
         Args:
             sync_name: Sync whose DLQ to replay.
@@ -588,9 +701,12 @@ def create_server(project_dir: Path | None = None) -> Any:
     # drt_get_manifest
     # -----------------------------------------------------------------------
 
-    @mcp.tool()
+    @scoped_tool()
     def drt_get_manifest(
-        include_state: bool = False, full_labels: bool = False, history_depth: int = 10
+        include_state: bool = False,
+        full_labels: bool = False,
+        history_depth: int = 10,
+        manifest_path: str | None = None,
     ) -> dict[str, Any]:
         """Return the drt docs manifest — the machine-readable sync catalog and
         lineage graph (the ``--format json`` artifact of ``drt docs generate``).
@@ -604,12 +720,16 @@ def create_server(project_dir: Path | None = None) -> Any:
                 last-run state (status, records synced, timestamps), recent
                 run history (``runs``), and DLQ depth.
             full_labels: Keep verbatim connection details (endpoints, senders,
-                buckets) in destination labels and embedded error text.
-                Defaults to the same docs-safe output as the CLI (#696/#698);
-                enable only when the manifest stays in a trusted context,
-                mirroring ``drt docs generate --full-labels``.
+                buckets) in destination labels and include personal-data fields
+                such as ``owner_email`` and run-history ``approved_by``. Runtime
+                error and cursor values remain redacted in this MCP view.
+                Defaults to the same docs-safe output as the CLI (#696/#698),
+                mirroring ``drt docs generate --full-labels`` for labels only.
             history_depth: Recent runs per sync to embed when *include_state*
                 (newest first; 0 disables). Mirrors ``--history-depth``.
+            manifest_path: dbt manifest used by ``contract.source: dbt``;
+                defaults to ``target/manifest.json`` in the project. MCP paths
+                must be relative and resolve inside the project directory.
 
         Returns:
             The manifest as a JSON-serializable dict (schema-versioned).
@@ -619,13 +739,14 @@ def create_server(project_dir: Path | None = None) -> Any:
             include_state=include_state,
             full_labels=full_labels,
             history_depth=history_depth,
+            manifest_path=manifest_path,
         )
 
     # -----------------------------------------------------------------------
     # drt_list_profiles
     # -----------------------------------------------------------------------
 
-    @mcp.tool()
+    @scoped_tool()
     def drt_list_profiles() -> dict[str, Any]:
         """List credential profiles from ``~/.drt/profiles.yml`` (v0.7.9).
 
@@ -641,7 +762,7 @@ def create_server(project_dir: Path | None = None) -> Any:
     # drt_test_profile
     # -----------------------------------------------------------------------
 
-    @mcp.tool()
+    @scoped_tool()
     def drt_test_profile(name: str) -> dict[str, Any]:
         """Check connectivity for a credential profile (mirrors ``drt profile test``).
 
@@ -655,13 +776,13 @@ def create_server(project_dir: Path | None = None) -> Any:
             ``{"name": ..., "type": ..., "ok": bool}`` and, on failure, an
             ``error`` message.
         """
-        return _test_profile(name)
+        return _test_profile(name, project_dir=_project_dir)
 
     # -----------------------------------------------------------------------
     # drt_doctor
     # -----------------------------------------------------------------------
 
-    @mcp.tool()
+    @scoped_tool()
     def drt_doctor() -> dict[str, Any]:
         """Run environment diagnostics — the MCP equivalent of ``drt doctor``.
 
@@ -680,7 +801,7 @@ def create_server(project_dir: Path | None = None) -> Any:
     return mcp
 
 
-def run() -> None:
-    """Entry point for `drt mcp run`."""
-    server = create_server()
+def run(*, allow_hooks: bool = False, allow_ai_execution: bool = False) -> None:
+    """Entry point for `drt mcp run` with server-owner execution settings."""
+    server = create_server(allow_hooks=allow_hooks, allow_ai_execution=allow_ai_execution)
     server.run()

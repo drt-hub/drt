@@ -1,4 +1,172 @@
-# SQL Server Source
+# SQL Server
+
+SQL Server is available as both a source and a destination. The destination uses
+the existing `pymssql` extra and SQL authentication only; Azure AD, managed
+identity, ODBC/DSN, and drt-level TLS flags are not claimed.
+
+## Destination
+
+```yaml
+destination:
+  type: sqlserver
+  host_env: SQLSERVER_HOST
+  port: 1433
+  database_env: SQLSERVER_DATABASE
+  user_env: SQLSERVER_USER
+  password_env: SQLSERVER_PASSWORD
+  schema: dbo
+  table: activation.users
+  mode: merge                 # insert | merge
+  upsert_key: [user_id]       # required for merge
+  manage_table: true          # optional; create/reconcile the table before loading
+  on_schema_change: append_new_columns  # fail | ignore | append_new_columns
+```
+
+`table` is a one- or two-part database-local name. Unqualified names use
+`schema` (default `dbo`); three- and four-part names are rejected. Identifiers
+are bracket-quoted and values are parameterized.
+
+`mode: merge` performs a transaction-scoped `UPDATE` with `UPDLOCK, HOLDLOCK`
+followed by `INSERT` only when no row was updated. `MERGE` is intentionally not
+used. Duplicate or NULL keyed records are rejected before the first write.
+The target must already have an unfiltered PRIMARY KEY or UNIQUE constraint
+whose key columns are exactly `upsert_key`; drt checks this through SQL Server
+metadata before every merge. This constraint check is mandatory even when
+`introspect_schema: false` (that setting only disables type/schema inspection),
+so merge performs this one key-metadata read before writing.
+`mode: insert` is append-only and does not imply idempotency.
+
+The sync-level `mode: replace` supports `replace_strategy: truncate` only:
+
+```yaml
+sync:
+  mode: replace
+  replace_strategy: truncate  # the only SQL Server strategy
+```
+
+`replace_strategy: swap` is rejected during sync configuration validation with a
+`not supported yet` error. The SQL Server destination does not stage or rename a
+shadow table. `manage_table` and `on_schema_change` are also rejected with
+`mode: replace`.
+
+Each batch commits separately, so readers can see a partly loaded table while the
+sync runs. With `on_error: skip`, rows that fail are missing from the table until a
+later run succeeds, and the run reports them as failed.
+
+A model that returns no rows leaves the table as it is, like `mode: replace` on every
+other destination.
+
+### Managed destination tables
+
+`manage_table` and `on_schema_change` follow the shared managed-table contract: a missing table
+is created only when `manage_table: true`, and `append_new_columns` adds nullable columns with
+`ALTER TABLE ... ADD`. drt never drops, renames, retypes, or changes constraints. SQL Server uses
+bracket-quoted, schema-qualified DDL; declared `sync.columns` types take precedence over source
+cursor metadata, with a conservative `NVARCHAR(MAX)` fallback. String, JSON, and fallback key
+columns are bounded to `NVARCHAR(450)` so a generated PRIMARY KEY remains indexable. Existing
+`mode: merge` tables must already have an exact, unfiltered PRIMARY KEY or UNIQUE index covering
+`upsert_key`; drt verifies it but never creates or changes it. Identity, computed, rowversion, and
+temporal generated columns are treated as destination-generated and cannot be supplied by the
+model output. SQL Server identifiers are matched case-insensitively, while key-value duplicate
+checks also respect the target column collation.
+
+`drt run --dry-run` and `drt plan` show managed `CREATE TABLE` / `ALTER TABLE` statements without
+executing them. SQL Server remains partial plan coverage because mirror and full target diff
+support are not implemented.
+
+With `on_error: skip`, SQL Server writes the batch in one transaction first. If
+one row fails, the batch is rolled back and replayed row by row, with one
+transaction and commit per row. Successful rows are retained, failed rows are
+reported with their original batch index, and merge rows replay both the locked
+`UPDATE` and conditional `INSERT` together. A commit failure, rollback failure,
+or lost connection during replay is delivery-unknown: the load stops, the
+connection is reset, and no ordinary skippable row error is recorded. This
+replay is required because some SQL Server errors can roll back the whole
+transaction even with `XACT_ABORT OFF`, so named-transaction recovery is not
+reliable for this destination.
+
+Only these SQL Server error numbers are treated as row-level failures during
+replay: `245` (conversion), `8115` (arithmetic overflow), `8152` and `2628`
+(string or binary truncation), `515` (NULL in a non-nullable column), `547`
+(constraint), and `2601` and `2627` (duplicate keys). The number is read from
+`pymssql`'s `exception.args[0]`; the DB-Lib message text is not used as the
+classification key. Deadlocks (`1205`), invalid objects or columns (`208`,
+`207`), permission failures (`229`, `230`), syntax errors (`102`, `156`), and
+unknown SQL Server numbers abort the batch without attributing the same error
+to every row. Connection/timeout failures, including `OperationalError`,
+`InterfaceError`, `MSSQLDriverException`, `20003`, `20006`, `20047`, and
+`08S01`, are delivery-unknown and reset the connection.
+
+`replace_strategy: truncate` first performs a read-only preflight. It refuses
+before issuing any destructive statement, naming the reason, when the target is
+referenced by a foreign key, has a security policy, is system-versioned/temporal,
+or the executing principal lacks the `ALTER` permission required by
+`TRUNCATE TABLE`. If the safety or permission metadata cannot be verified, drt
+also refuses; it never falls back silently to `DELETE`.
+
+After the preflight, drt issues `TRUNCATE TABLE` once and inserts each batch in
+its own transaction. The resulting failure/interruption contract is explicit:
+
+- A preflight refusal leaves the existing table and its rows unchanged.
+- If the first batch fails before its transaction commits, a confirmed rollback
+  leaves the existing table unchanged. If transaction delivery is unknown, the
+  table may contain either the old rows or a partial replacement and must be
+  inspected before replay.
+- Once a batch commits, those rows are durable. A later failed or interrupted
+  run leaves the committed replacement prefix in the table; it does not restore
+  earlier rows. With `on_error: skip`, rows that replay successfully in the
+  failed batch may also be committed, while failed rows are omitted. The old
+  rows are gone even if every new row fails, and an interruption during this
+  row-by-row retry can leave the table empty or partly filled.
+- An interruption never triggers a finalize-time repair or a hidden `DELETE`.
+  Resume deliberately with another replace run after inspecting the table.
+
+`sync.mode: mirror` uses the destination strategy only. It requires
+`destination.upsert_key`, forces the keyed update-then-insert path even when
+`destination.mode: insert` is configured, and stages observed keys in a
+collision-safe per-run table. Staging inserts are chunked under the
+conservative 2,000-bound-value budget; finalization uses a `NOT EXISTS` delete
+against that table and drops it on success or refusal. `tracked`, `diff`,
+`mirror.scope`, incremental snapshot diff, `fill_empty`, and windowed backfill
+are rejected during configuration validation.
+
+Mirror finalization runs only after a complete, failure-free, non-`--limit`
+extraction. Empty sources, partial row failures, and interruptions leave the
+destination rows untouched. `sync.guards.max_deletes` and
+`sync.guards.max_delete_pct` are checked in the same transaction as the
+delete, like the PostgreSQL and MySQL mirror implementations.
+
+The mirror `DELETE` is an ordinary SQL Server `DELETE`: foreign keys with
+`ON DELETE CASCADE` / `SET NULL` and DELETE triggers on the target still apply,
+so it can change other tables. The delete guards count only rows deleted from
+the target itself. Check the target's foreign keys and triggers before you
+enable mirror.
+
+Do not run two mirror syncs of the same table at once. SQL Server does not take
+a per-table mirror lock: two runs can each finish their upserts and then delete
+rows observed by the other run. PostgreSQL and MySQL have the same limitation;
+the per-run staging table only prevents staging-table name collisions.
+
+If the process is killed, loses power, or otherwise cannot run its cleanup hook,
+one staging table can remain. Find orphaned SQL Server mirror tables by name
+(after stopping mirror runs for the database):
+
+```sql
+SELECT SCHEMA_NAME(schema_id) AS schema_name, name
+FROM sys.tables
+WHERE CHARINDEX('__drt_mirror_keys_', name) > 0;
+```
+
+The tables are named like `<target>__drt_mirror_keys_<uuid>`. Inspect an orphan
+before dropping it with `DROP TABLE [schema].[name]`.
+
+The connector reserves a conservative 2,000 bound-value budget. Complex Python
+dict/list values are encoded as canonical JSON text; SQL Server has no native
+JSON type claim here.
+
+Requires: `pip install drt-core[sqlserver]`.
+
+## Source
 
 > Read from a Microsoft SQL Server database as a drt sync **source** (via
 > `pymssql`).

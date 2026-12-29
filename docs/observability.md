@@ -83,6 +83,25 @@ drt.sync.run                       attrs: sync.name, source.type,
 └── drt.sync.load   (batch N)
 ```
 
+A windowed backfill inserts one child per half-open window:
+
+```
+drt.sync.run
+├── drt.sync.backfill.window       attrs: backfill.window.index/low/high,
+│   ├── drt.sync.extract                  rows_extracted/synced/failed/skipped
+│   └── drt.sync.load (per batch)
+└── drt.sync.backfill.window
+    ├── drt.sync.extract
+    └── drt.sync.load (per batch)
+```
+
+Window spans contain bounds and aggregate counts only. They never attach source
+queries, cursor-field names, row values, or error text; failures use span status
+without recording the exception on the window span. The existing aggregate run
+span retains its normal failure behavior. A bounds-only backfill dry-run emits
+window spans with zero counts and no extract/load children. As elsewhere, all of
+these calls resolve to no-ops when OpenTelemetry is absent or unconfigured.
+
 - **`drt.sync.run`** wraps the whole sync. Its status is `OK` on a clean return
   and `ERROR` (with the exception recorded on the span) when the sync raises.
 - **`drt.sync.extract`** is a child of `drt.sync.run` covering source
@@ -93,6 +112,39 @@ drt.sync.run                       attrs: sync.name, source.type,
   carrying the batch position and the per-batch outcome counts from the returned
   `SyncResult`. Staged destinations (`stage()`/`finalize()`) are not wrapped by a
   load span.
+
+### AI generation spans
+
+Realtime `sync.ai` generation calls add one child span beneath `drt.sync.run`
+for each actual provider call. The span represents the logical call, so engine
+HTTP retries do not create additional generation spans. Cache hits do not call
+the provider and do not create a span. Names are `chat <model>` for Anthropic,
+OpenAI and OpenAI-compatible calls, and `generate_content <model>` for
+Gemini.
+
+The spans use the metadata-only allowlist from ADR 0028, targeting the
+OpenTelemetry GenAI Development convention snapshot
+`development-2026-12-19`: operation/provider/model, provider host and port,
+structured output type, configured output-token limit, normalized finish
+reason, provider-reported usage, bounded `error.type`, and `drt.ai.outcome`.
+Finish reasons are mapped to a fixed enum (`stop`, `length`, `tool_call`,
+`content_filter`, `refusal`, or `other`) for every provider; provider strings
+are never copied as raw finish reasons into spans. Compatible endpoints use
+`drt.ai.provider: openai_compatible` and never claim
+`gen_ai.provider.name: openai`. Because an OpenAI-compatible server is not a
+verified backend, its response model, response ID, and raw finish reason are
+omitted entirely. A compatible endpoint may only produce the normalized
+fixed-enum finish reason; otherwise, only drt-determined
+metadata and non-negative integer token counts are retained. The provider
+mappings are centralized in `drt.observability.ai_spans`.
+
+Prompts, static context, model output, `row.ai`, customer keys (including
+hashes), headers, full URLs, provider bodies and raw exception text are never
+span attributes or exception events. Tracing is best effort: absent OTel,
+invalid exporter setup, span API failures and exporter failures become a
+bounded warning/no-op and cannot change retries, DLQ handling, watermark,
+destination writes or cache behavior. Batch lifecycle spans and content
+tracing are not implemented by this release.
 
 When `--threads` runs syncs in parallel, each sync executes on its own thread
 and produces its own independent `drt.sync.run` trace.

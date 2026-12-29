@@ -37,6 +37,7 @@ from drt.config.models import (
     ClickHouseDestinationConfig,
     DatabricksDestinationConfig,
     DiscordDestinationConfig,
+    DuckDBDestinationConfig,
     EmailSmtpDestinationConfig,
     FileDestinationConfig,
     GitHubActionsDestinationConfig,
@@ -45,6 +46,7 @@ from drt.config.models import (
     HubSpotDestinationConfig,
     IntercomDestinationConfig,
     JiraDestinationConfig,
+    KafkaDestinationConfig,
     KlaviyoDestinationConfig,
     LinearDestinationConfig,
     MetaConversionsDestinationConfig,
@@ -59,6 +61,7 @@ from drt.config.models import (
     SendGridDestinationConfig,
     SlackDestinationConfig,
     SnowflakeDestinationConfig,
+    SQLServerDestinationConfig,
     SQSDestinationConfig,
     StagedUploadDestinationConfig,
     TeamsDestinationConfig,
@@ -144,6 +147,9 @@ SAMPLES: dict[str, object] = {
         client_user_agent_field="user_agent",
         email_field="email",
     ),
+    "duckdb": DuckDBDestinationConfig(
+        type="duckdb", database=f"/home/{S}/warehouse.duckdb", table="scores", upsert_key=["id"]
+    ),
     "mixpanel": MixpanelDestinationConfig(type="mixpanel", token_env="T"),
     "mysql": MySQLDestinationConfig(
         type="mysql", host=f"{S}.corp", dbname="app", table="scores", upsert_key=["id"]
@@ -153,6 +159,9 @@ SAMPLES: dict[str, object] = {
     "pipedrive": PipedriveDestinationConfig(type="pipedrive", api_token_env=f"{S}_TOKEN"),
     "postgres": PostgresDestinationConfig(
         type="postgres", host=f"{S}.corp", dbname="app", table="public.users", upsert_key=["id"]
+    ),
+    "sqlserver": SQLServerDestinationConfig(
+        type="sqlserver", host=f"{S}.corp", database="app", table="dbo.users", upsert_key=["id"]
     ),
     "rest_api": RestApiDestinationConfig(type="rest_api", url=f"https://{S}.corp/api"),
     "s3": S3DestinationConfig(type="s3", bucket=f"{S}-datalake", prefix="crm/"),
@@ -183,6 +192,12 @@ SAMPLES: dict[str, object] = {
         warehouse="WH",
     ),
     "sqs": SQSDestinationConfig(type="sqs", queue_url_env=f"{S}_QUEUE_URL"),
+    "kafka": KafkaDestinationConfig(
+        type="kafka",
+        topic="orders",
+        bootstrap_servers_env=f"{S}_BOOTSTRAP",
+        auth={"type": "none"},
+    ),
     "staged_upload": StagedUploadDestinationConfig(
         type="staged_upload",
         stage={"url": f"https://{S}.corp/upload"},
@@ -225,6 +240,7 @@ EXPECTED_SAFE: dict[str, str] = {
     "linear": "linear (issue)",
     "meta_conversions": "meta_conversions",  # Pixel id dropped
     "mixpanel": "mixpanel",  # endpoint/region dropped
+    "duckdb": "duckdb (scores)",
     "mysql": "mysql (scores)",
     "notion": "notion (database)",  # database uuid dropped
     "parquet": "parquet (users.parquet)",  # directory dropped
@@ -233,10 +249,12 @@ EXPECTED_SAFE: dict[str, str] = {
     "rest_api": "rest_api",  # full endpoint URL dropped
     "s3": "s3 (crm/)",  # bucket dropped, per-sync routing prefix kept
     "sqs": "sqs",
+    "kafka": "kafka",
     "salesforce_bulk": "salesforce_bulk (Contact)",
     "sendgrid": "sendgrid (…@corp.example)",  # local part masked, org domain kept
     "slack": "slack (webhook)",
     "snowflake": "snowflake (DB.PUBLIC.USERS)",
+    "sqlserver": "sqlserver (dbo.users)",
     "staged_upload": "staged_upload",
     "teams": "teams (webhook)",
     "twilio": "twilio (+81…)",  # country-code prefix only

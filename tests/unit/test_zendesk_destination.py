@@ -37,6 +37,23 @@ def _response(status_code: int = 200, text: str = "{}") -> MagicMock:
     response.status_code = status_code
     response.text = text
     response.raise_for_status.return_value = None
+    response.json.return_value = {
+        "job_status": {
+            "id": "job-1",
+            "status": "completed",
+            "total": 100,
+            "progress": 100,
+            "results": [
+                {
+                    "action": "update",
+                    "id": 1000 + index,
+                    "status": "Updated",
+                    "success": True,
+                }
+                for index in range(100)
+            ],
+        }
+    }
     return response
 
 
@@ -51,6 +68,21 @@ def _http_error(status_code: int, text: str) -> httpx.HTTPStatusError:
         request=response.request,
         response=response,
     )
+
+
+class _DeadlineAwareLimiter:
+    def __init__(self) -> None:
+        self.acquire_calls = 0
+
+    def acquire(self) -> None:
+        self.acquire_calls += 1
+
+    def tighten_to(self, requests_per_second: float, burst: int | None) -> None:
+        del requests_per_second, burst
+
+    def try_acquire(self, *, max_wait: float) -> bool:
+        del max_wait
+        return True
 
 
 class TestZendeskDestination:
@@ -237,6 +269,8 @@ class TestZendeskDestination:
             )
 
         assert result.failed == 1
+        assert result.skipped == 1
+        assert result.unattempted == [1]
         mock_client.post.assert_not_called()
 
     def test_http_error_marks_each_row_in_failed_user_batch(self) -> None:
@@ -275,6 +309,8 @@ class TestZendeskDestination:
 
         assert result.success == 0
         assert result.failed == 100
+        assert result.skipped == 1
+        assert result.unattempted == [100]
         assert mock_client.post.call_count == 1
 
     def test_generic_user_batch_error_marks_batch_failed(self) -> None:
@@ -297,6 +333,8 @@ class TestZendeskDestination:
             )
 
         assert result.failed == 100
+        assert result.skipped == 1
+        assert result.unattempted == [100]
         assert mock_client.post.call_count == 1
         assert result.row_errors[0].error_message == "boom"
 
@@ -336,6 +374,8 @@ class TestZendeskDestination:
             )
 
         assert result.failed == 1
+        assert result.skipped == 1
+        assert result.unattempted == [1]
         mock_client.post.assert_not_called()
 
     def test_organization_http_error_fail_stops(self) -> None:
@@ -353,6 +393,8 @@ class TestZendeskDestination:
             )
 
         assert result.failed == 1
+        assert result.skipped == 1
+        assert result.unattempted == [1]
         assert result.row_errors[0].http_status == 400
         assert mock_client.post.call_count == 1
 
@@ -373,6 +415,8 @@ class TestZendeskDestination:
             )
 
         assert result.failed == 1
+        assert result.skipped == 1
+        assert result.unattempted == [1]
         assert result.row_errors[0].error_message == "boom"
         assert mock_client.post.call_count == 1
 
@@ -383,7 +427,7 @@ class TestZendeskDestination:
         ]
 
         with patch("drt.destinations.zendesk.RateLimiter") as mock_limiter_cls:
-            limiter = MagicMock()
+            limiter = _DeadlineAwareLimiter()
             mock_limiter_cls.return_value = limiter
             with patch("drt.destinations.zendesk.httpx.Client") as mock_client_cls:
                 mock_client = MagicMock()
@@ -392,4 +436,4 @@ class TestZendeskDestination:
 
                 ZendeskDestination().load(records, _config(), _options())
 
-        assert limiter.acquire.call_count == 2
+        assert limiter.acquire_calls == 2

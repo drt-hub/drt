@@ -23,6 +23,16 @@ For every non-dry-run sync, drt appends one JSON object to `.drt/history/<sync_n
 
 `status` is one of `success` / `partial` / `failed`. `errors` is truncated to the first 5 messages to bound disk growth on long-failing syncs.
 
+Windowed backfills still append exactly one entry for the overall execution, not
+one entry per window. That entry adds an optional `backfill` object containing
+requested/effective bounds, window size, planned/completed counts, failed-window
+bounds when applicable, and the final checkpoint. Detailed `windows[]` rows stay
+in `target/drt/run_results.json` and OTel spans, so bounded history and freshness
+continue to mean “one invocation, one run.” Older local/object-store rows without
+the key still load normally. Warehouse-backed PostgreSQL, Snowflake, Databricks,
+and BigQuery stores treat `backfill` as an optional additive text/JSON column and
+continue without it when a pre-provisioned legacy table cannot be altered.
+
 The `.drt/history/` path above describes the default **local** state backend.
 With a remote `state.backend`, the same `history/<sync_name>.jsonl` path lives
 under the configured bucket and prefix. Remote history also applies
@@ -82,7 +92,7 @@ The `entries` array is always newest-first.
 
 ## MCP tool: `drt_get_history`
 
-When `drt mcp run` is connected to Claude / Cursor / any MCP client, the `drt_get_history` tool exposes the same data programmatically:
+When `drt mcp run` is connected to Claude / Cursor / any MCP client, the `drt_get_history` tool exposes a safe projection of the history:
 
 ```jsonc
 // MCP request
@@ -98,6 +108,11 @@ When `drt mcp run` is connected to Claude / Cursor / any MCP client, the `drt_ge
 ```
 
 This makes "did the daily user_sync run last night?" a question your AI assistant can answer without leaving the chat.
+
+The MCP response does not expose runtime cursor values or raw error text.
+Cursor fields are `null`, and error entries are reduced to the `runtime`
+category. The local history file and CLI output retain their documented
+operator-facing fields.
 
 ## Operational tips
 

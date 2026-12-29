@@ -91,6 +91,32 @@ class TestEnsureTableExists:
 
 
 class TestDatabricksWarehouseStateStore:
+    def test_transient_marker_read_error_does_not_fall_back(self) -> None:
+        class TransientError(Exception):
+            sqlstate = "08006"
+            error_code = "TEMPORARY_UNAVAILABLE"
+
+        conn = _mock_conn()
+        conn.cursor.return_value.execute.side_effect = TransientError("connection lost")
+        with (
+            patch("drt.state.warehouse_databricks._table_exists", return_value=True),
+            patch("drt.state.warehouse_databricks._connect", return_value=conn),
+            pytest.raises(TransientError, match="connection lost"),
+        ):
+            DatabricksWarehouseStateStore(_profile()).get_last_sync("s")
+        assert conn.cursor.return_value.execute.call_count == 1
+
+    def test_undefined_marker_error_is_the_only_legacy_fallback(self) -> None:
+        from drt.state.warehouse_databricks import _is_undefined_cursor_boundary
+
+        server_error = type("ServerOperationError", (Exception,), {})
+        assert _is_undefined_cursor_boundary(
+            server_error("[UNRESOLVED_COLUMN.WITH_SUGGESTION] cursor_boundary; SQLSTATE: 42703")
+        )
+        assert not _is_undefined_cursor_boundary(
+            server_error("[UNRESOLVED_COLUMN.WITH_SUGGESTION] some_other_column; SQLSTATE: 42703")
+        )
+
     def test_get_last_sync_returns_none_before_any_table_exists(self) -> None:
         with patch("drt.state.warehouse_databricks._table_exists", return_value=False):
             assert DatabricksWarehouseStateStore(_profile()).get_last_sync("s") is None
@@ -251,6 +277,27 @@ class TestDatabricksWarehouseHistoryStore:
         assert len(entries) == 1
         sql = str(conn.cursor.return_value.execute.call_args.args[0])
         assert "WHERE sync_name" not in sql
+        assert (
+            "ORDER BY started_at DESC, run_id DESC NULLS LAST, "
+            "sync_run_id DESC NULLS LAST LIMIT" in sql
+        )
+
+    def test_read_breaks_started_at_ties_by_run_id_before_limit(self) -> None:
+        row_b = ("s", "t0", "t1", 1.5, "success", 2, 0, [], None, False, "run-b", "sr-b")
+        row_a = ("s", "t0", "t1", 1.5, "success", 1, 0, [], None, False, "run-a", "sr-a")
+        conn = _mock_conn(fetchall=[row_b, row_a])
+        with (
+            patch("drt.state.warehouse_databricks._table_exists", return_value=True),
+            patch("drt.state.warehouse_databricks._connect", return_value=conn),
+        ):
+            entries = DatabricksWarehouseHistoryStore(_profile()).read("s", limit=2)
+
+        assert [entry.run_id for entry in entries] == ["run-b", "run-a"]
+        sql = str(conn.cursor.return_value.execute.call_args.args[0])
+        assert (
+            "ORDER BY started_at DESC, run_id DESC NULLS LAST, "
+            "sync_run_id DESC NULLS LAST LIMIT" in sql
+        )
 
     def test_prune_returns_zero_before_any_table_exists(self) -> None:
         with patch("drt.state.warehouse_databricks._table_exists", return_value=False):
@@ -329,8 +376,8 @@ class TestDatabricksWarehouseHistoryStore:
         assert "VALUES" not in sql
         # The mock probe reports no ``guards`` column and ALTER "succeeds", so the
         # optional column is written (the dedicated suite covers every branch).
-        assert ", guards, plan_id, approved_by, exact)" in sql
-        assert len(conn.cursor.return_value.execute.call_args.args[1]) == 16
+        assert ", guards)" in sql
+        assert len(conn.cursor.return_value.execute.call_args.args[1]) == 13
 
     def test_read_reconstructs_history_entry_from_a_json_string_variant(self) -> None:
         row = ("s", "t0", "t1", 1.5, "success", 3, 0, "[]", None, False, "run-1", "sync-run-1")
@@ -834,14 +881,14 @@ class TestDatabricksHistoryOptionalColumns:
         return next((s, p) for s, p in conn.cursor.return_value.statements if "INSERT" in s)
 
     def test_writes_guards_json_when_the_column_exists(self) -> None:
-        conn = self._conn([*self._BASE, "guards", "plan_id", "approved_by", "exact"])
+        conn = self._conn([*self._BASE, "guards", "plan_id", "approved_by", "exact", "ddl"])
         guards = {"forced": True, "tripped": [{"guard": "max_deletes"}]}
 
         self._append(conn, self._entry(guards=guards))
 
         sql, params = self._insert(conn)
-        assert ", guards, plan_id, approved_by, exact)" in sql and len(params) == 16
-        assert json.loads(params[-4]) == guards
+        assert ", guards, plan_id, approved_by, exact, ddl)" in sql and len(params) == 17
+        assert json.loads(params[-5]) == guards
         assert not any("ALTER TABLE" in s for s, _ in conn.cursor.return_value.statements)
 
     def test_adds_the_missing_column_to_a_legacy_table_before_the_insert(self) -> None:
@@ -851,14 +898,14 @@ class TestDatabricksHistoryOptionalColumns:
 
         statements = [s for s, _ in conn.cursor.return_value.statements]
         alters = [s for s in statements if "ALTER TABLE" in s]
-        assert len(alters) == 4 and "ADD COLUMNS (guards STRING)" in alters[0]
+        assert len(alters) == 1 and "ADD COLUMNS (guards STRING)" in alters[0]
         assert statements.index(alters[0]) < next(
             i for i, s in enumerate(statements) if "INSERT" in s
         )
-        assert len(self._insert(conn)[1]) == 16
+        assert len(self._insert(conn)[1]) == 13
 
     def test_stores_null_without_guards(self) -> None:
-        conn = self._conn([*self._BASE, "guards", "plan_id", "approved_by", "exact"])
+        conn = self._conn([*self._BASE, "guards", "plan_id", "approved_by", "exact", "ddl"])
 
         self._append(conn, self._entry())
 
@@ -903,7 +950,7 @@ class TestDatabricksHistoryOptionalColumns:
         assert not any("guards" in s for s in statements if "ORDER BY" in s)
 
     def test_resolution_is_cached_per_store_instance(self) -> None:
-        conn = self._conn([*self._BASE, "guards", "plan_id", "approved_by", "exact"])
+        conn = self._conn([*self._BASE, "guards", "plan_id", "approved_by", "exact", "ddl"])
         src = "drt.sources.databricks.DatabricksSource"
         store = DatabricksWarehouseHistoryStore(_profile())
         with (
@@ -918,3 +965,220 @@ class TestDatabricksHistoryOptionalColumns:
 
         probes = [s for s, _ in conn.cursor.return_value.statements if "information_schema" in s]
         assert len(probes) == 1
+
+    def test_information_schema_probe_retries_deadlock_then_succeeds(self) -> None:
+        conn = MagicMock()
+        cur = conn.cursor.return_value
+        cur.fetchall.return_value = [("guards",)]
+        calls = 0
+
+        def execute(sql: Any, params: Any = None) -> None:
+            nonlocal calls
+            calls += 1
+            if "information_schema.columns" in str(sql) and calls == 1:
+                raise Exception("Deadlock found when trying to get lock")
+
+        cur.execute.side_effect = execute
+        store = DatabricksWarehouseHistoryStore(_profile())
+        with patch("drt.destinations.retry.time.sleep") as sleep:
+            assert store._optional_columns(conn, allow_alter=False) == ("guards",)
+
+        assert calls == 2
+        assert [call.args[0] for call in sleep.call_args_list] == [0.1]
+
+
+class _MissingBoundaryError(Exception):
+    """Databricks SQL unresolved-column error (SQLSTATE 42703) for cursor_boundary."""
+
+    sqlstate = "42703"
+
+    def __init__(self) -> None:
+        super().__init__("[UNRESOLVED_COLUMN] cannot resolve cursor_boundary")
+
+
+def _executed_sql(conn: MagicMock) -> list[str]:
+    return [str(call.args[0]) for call in conn.cursor.return_value.execute.call_args_list]
+
+
+def _letter(letter_id: str) -> DeadLetter:
+    return DeadLetter(
+        id=letter_id,
+        record={"id": letter_id},
+        error_message="boom",
+        http_status=500,
+        timestamp="2026-11-24T00:00:00+00:00",
+        attempts=1,
+        sync_run_id="run-1",
+    )
+
+
+class TestDatabricksBackfillMarkerAndStrictDlq:
+    """Exclusive-boundary marker and strict non-evicting DLQ append (ADR 0021)."""
+
+    def test_is_undefined_cursor_boundary_is_specific(self) -> None:
+        from drt.state.warehouse_databricks import _is_undefined_cursor_boundary
+
+        assert _is_undefined_cursor_boundary(_MissingBoundaryError())
+        assert not _is_undefined_cursor_boundary(ValueError("unresolved cursor_boundary"))
+
+        class _OtherColumn(_MissingBoundaryError):
+            def __init__(self) -> None:
+                Exception.__init__(self, "[UNRESOLVED_COLUMN] cannot resolve other")
+
+        assert not _is_undefined_cursor_boundary(_OtherColumn())
+
+    def test_get_last_sync_falls_back_to_the_legacy_select(self) -> None:
+        conn = _mock_conn(fetchone=("2026-11-24T00:00:00+00:00", 3, "success", None, "7"))
+        conn.cursor.return_value.execute.side_effect = [_MissingBoundaryError(), None]
+        with (
+            patch("drt.state.warehouse_databricks._table_exists", return_value=True),
+            patch("drt.state.warehouse_databricks._connect", return_value=conn),
+        ):
+            state = DatabricksWarehouseStateStore(_profile()).get_last_sync("s")
+
+        first, second = _executed_sql(conn)
+        assert "cursor_boundary" in first and "cursor_boundary" not in second
+        assert state is not None and state.last_cursor_value == "7"
+        assert state.cursor_boundary is None
+
+    def test_get_last_sync_reraises_unrelated_errors(self) -> None:
+        conn = _mock_conn()
+        conn.cursor.return_value.execute.side_effect = RuntimeError("boom")
+        with (
+            patch("drt.state.warehouse_databricks._table_exists", return_value=True),
+            patch("drt.state.warehouse_databricks._connect", return_value=conn),
+            pytest.raises(RuntimeError, match="boom"),
+        ):
+            DatabricksWarehouseStateStore(_profile()).get_last_sync("s")
+
+    def test_get_all_falls_back_to_the_legacy_select(self) -> None:
+        conn = _mock_conn(fetchall=[("s", "2026-11-24T00:00:00+00:00", 3, "success", None, "7")])
+        conn.cursor.return_value.execute.side_effect = [_MissingBoundaryError(), None]
+        with (
+            patch("drt.state.warehouse_databricks._table_exists", return_value=True),
+            patch("drt.state.warehouse_databricks._connect", return_value=conn),
+        ):
+            states = DatabricksWarehouseStateStore(_profile()).get_all()
+
+        assert "cursor_boundary" not in _executed_sql(conn)[1]
+        assert states["s"].last_cursor_value == "7"
+
+    def test_get_all_reraises_unrelated_errors(self) -> None:
+        conn = _mock_conn()
+        conn.cursor.return_value.execute.side_effect = RuntimeError("boom")
+        with (
+            patch("drt.state.warehouse_databricks._table_exists", return_value=True),
+            patch("drt.state.warehouse_databricks._connect", return_value=conn),
+            pytest.raises(RuntimeError, match="boom"),
+        ):
+            DatabricksWarehouseStateStore(_profile()).get_all()
+
+    def test_save_sync_adds_the_column_then_inserts_the_boundary(self) -> None:
+        conn = _mock_conn(fetchone=None)
+        store = DatabricksWarehouseStateStore(_profile())
+        state = SyncState("s", "t", 1, "success", last_cursor_value="10", cursor_boundary="excl")
+        with (
+            patch("drt.state.warehouse_databricks._connect", return_value=conn),
+            patch.object(store, "_ensure_table"),
+        ):
+            store.save_sync(state)
+
+        sqls = _executed_sql(conn)
+        assert "ADD COLUMNS (cursor_boundary STRING)" in sqls[0]
+        insert = next(
+            call
+            for call in conn.cursor.return_value.execute.call_args_list
+            if str(call.args[0]).startswith("INSERT INTO")
+        )
+        assert "cursor_boundary" in insert.args[0]
+        assert insert.args[1][-2:] == ["10", "excl"]
+
+    def test_save_sync_updates_the_boundary_when_the_row_exists(self) -> None:
+        conn = _mock_conn(fetchone=(1,))
+        store = DatabricksWarehouseStateStore(_profile())
+        state = SyncState("s", "t", 1, "success", last_cursor_value="10", cursor_boundary="excl")
+        with (
+            patch("drt.state.warehouse_databricks._connect", return_value=conn),
+            patch.object(store, "_ensure_table"),
+        ):
+            store.save_sync(state)
+
+        update = next(
+            call
+            for call in conn.cursor.return_value.execute.call_args_list
+            if str(call.args[0]).startswith("UPDATE")
+        )
+        assert "cursor_boundary = ?" in update.args[0]
+        assert update.args[1][-2:] == ["excl", "s"]
+
+    def test_save_sync_tolerates_an_already_added_column_only(self) -> None:
+        conn = _mock_conn(fetchone=None)
+        cur = conn.cursor.return_value
+        real = cur.execute
+
+        def execute(sql: str, *args: object) -> None:
+            if "ADD COLUMNS" in sql:
+                raise RuntimeError("FIELD_ALREADY_EXISTS: column cursor_boundary")
+            return real(sql, *args)
+
+        cur.execute = execute
+        store = DatabricksWarehouseStateStore(_profile())
+        with (
+            patch("drt.state.warehouse_databricks._connect", return_value=conn),
+            patch.object(store, "_ensure_table"),
+        ):
+            store.save_sync(SyncState("s", "t", 1, "success", cursor_boundary="excl"))
+
+        def refuse(sql: str, *args: object) -> None:
+            if "ADD COLUMNS" in sql:
+                raise RuntimeError("permission denied")
+
+        cur.execute = refuse
+        with (
+            patch("drt.state.warehouse_databricks._connect", return_value=conn),
+            patch.object(store, "_ensure_table"),
+            pytest.raises(RuntimeError, match="permission denied"),
+        ):
+            store.save_sync(SyncState("s", "t", 1, "success", cursor_boundary="excl"))
+
+    def test_strict_append_merges_without_deleting(self) -> None:
+        conn = _mock_conn(fetchall=[("old",)])
+        backend = DatabricksWarehouseDlqBackend(_profile())
+        with (
+            patch("drt.state.warehouse_databricks._connect", return_value=conn),
+            patch.object(backend, "_ensure_table"),
+        ):
+            depth = backend._append_strict("s", [_letter("a"), _letter("a")], max_records=3)
+
+        sqls = _executed_sql(conn)
+        assert "SELECT id FROM" in sqls[0]
+        assert sqls[1].startswith("MERGE INTO")
+        assert not any("DELETE" in sql for sql in sqls)
+        assert depth == 2
+
+    def test_strict_append_over_capacity_fails_before_any_write(self) -> None:
+        from drt.state.dlq import DlqCapacityExceeded
+
+        conn = _mock_conn(fetchall=[("old",)])
+        backend = DatabricksWarehouseDlqBackend(_profile())
+        with (
+            patch("drt.state.warehouse_databricks._connect", return_value=conn),
+            patch.object(backend, "_ensure_table"),
+            pytest.raises(DlqCapacityExceeded),
+        ):
+            backend._append_strict("s", [_letter("new")], max_records=1)
+
+        assert len(_executed_sql(conn)) == 1
+        conn.close.assert_called_once()
+
+    def test_strict_append_replacing_an_existing_id_consumes_no_capacity(self) -> None:
+        conn = _mock_conn(fetchall=[("same",)])
+        backend = DatabricksWarehouseDlqBackend(_profile())
+        with (
+            patch("drt.state.warehouse_databricks._connect", return_value=conn),
+            patch.object(backend, "_ensure_table"),
+        ):
+            depth = backend._append_strict("s", [_letter("same")], max_records=1)
+
+        assert depth == 1
+        assert _executed_sql(conn)[1].startswith("MERGE INTO")

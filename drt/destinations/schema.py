@@ -16,7 +16,7 @@ The JSON-serialization design space has three layers:
 locked-down ``information_schema``, or a table that doesn't exist yet on a
 first run — returns ``None`` so the caller silently keeps its prior behaviour.
 
-Implemented for Postgres, MySQL, Snowflake, and Databricks. For Snowflake,
+Implemented for Postgres, MySQL, Snowflake, Databricks, and SQL Server. For Snowflake,
 VARIANT / OBJECT / ARRAY map to the ``json`` category — semi-structured columns
 load via ``PARSE_JSON``, so the destination wraps those bind sites accordingly.
 Databricks introspection lands here too (STRUCT / MAP / ARRAY / VARIANT →
@@ -49,6 +49,7 @@ if TYPE_CHECKING:
         MySQLDestinationConfig,
         PostgresDestinationConfig,
         SnowflakeDestinationConfig,
+        SQLServerDestinationConfig,
     )
 
 # Category vocabulary shared with the serializer.
@@ -263,6 +264,35 @@ def _categorize_databricks(data_type: str | None) -> str:
     return SCALAR
 
 
+# ---------------------------------------------------------------------------
+# SQL Server
+# ---------------------------------------------------------------------------
+
+
+def _connect_sqlserver(config: SQLServerDestinationConfig) -> Any:
+    from drt.destinations.sqlserver import SQLServerDestination
+
+    return SQLServerDestination._connect(config)
+
+
+def _query_sqlserver(config: SQLServerDestinationConfig) -> tuple[str, list[Any]]:
+    from drt.destinations.sqlserver import _split_table
+
+    schema, table = _split_table(config.table, config.schema_)
+    return (
+        "SELECT column_name, data_type FROM INFORMATION_SCHEMA.COLUMNS "
+        "WHERE table_schema = %s AND table_name = %s",
+        [schema, table],
+    )
+
+
+def _categorize_sqlserver(data_type: str | None) -> str:
+    # SQL Server has no native JSON column type. JSON objects/lists are stored
+    # as text by the destination, so metadata never claims a typed JSON route.
+    del data_type
+    return SCALAR
+
+
 # Keyed by the config's ``type`` discriminator (same convention as
 # drt/connectors/registry.py) — equivalent to the original isinstance chain
 # since every DestinationConfig's Pydantic-validated `type` literal always
@@ -274,6 +304,7 @@ _DESCRIBE_SPECS: dict[str, _DescribeSpec] = {
     "databricks": _DescribeSpec(
         _connect_databricks, _query_databricks, _categorize_databricks, True
     ),
+    "sqlserver": _DescribeSpec(_connect_sqlserver, _query_sqlserver, _categorize_sqlserver, False),
 }
 
 

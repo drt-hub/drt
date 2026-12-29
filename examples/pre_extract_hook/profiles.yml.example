@@ -1,0 +1,4 @@
+local:
+  type: duckdb
+  database: ./data/source.duckdb
+

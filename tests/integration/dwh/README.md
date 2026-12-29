@@ -77,6 +77,9 @@ Snowflake prerequisites (#671):
   snapshot-diff incremental (#1112), including `NULL` → `''` change detection
   and crash-before-commit recovery. Every test drops its target, shadow, and
   managed snapshot tables in `finally`.
+- `test_snowflake_backfill_smoke.py` drives the ADR 0021 numeric windowed
+  backfill: 30 DuckDB rows, 10-row windows, one injected mid-run source
+  failure, checkpoint resume, and an idempotent range replay through MERGE.
 
 **Databricks** (#672)
 | Secret | Notes |
@@ -116,6 +119,8 @@ Databricks prerequisites (#672):
 - The `insert` + `replace_strategy: swap` + complex-type (`from_json` /
   `parse_json`) + `test_connection` legs all run against the same throwaway
   schema and drop everything they create in `finally`.
+- `test_databricks_backfill_smoke.py` drives the same 30-row, 10-row-window
+  ADR 0021 resume/replay check through a Delta MERGE target.
 
 **BigQuery** (#673)
 | Secret | Notes |
@@ -145,6 +150,8 @@ BigQuery prerequisites (#673):
 - Caveat: if the org enforces the `iam.disableServiceAccountKeyCreation`
   constraint, a keyfile can't be minted for the SA — provision the key in a
   project/folder where that policy is not enforced, or use an exempted SA.
+- `test_bigquery_backfill_smoke.py` drives the same 30-row, 10-row-window
+  ADR 0021 resume/replay check through a BigQuery MERGE target.
 
 ## Adding a warehouse leg
 

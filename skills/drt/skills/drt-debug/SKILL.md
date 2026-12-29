@@ -24,7 +24,7 @@ Debug a failing drt sync.
 3. Reproduce with more signal — pick the right verbosity:
    - `drt run --select <name> --verbose` — row-level error details
    - `drt run --select <name> --dry-run` — config parses, no data sent
-   - `drt run --select <name> --dry-run --diff` — record-level preview for queryable destinations. It distinguishes omitted fields from explicit nulls: partial updates preserve them, replace shows `<default>`, and append-only writes show INSERT (#1138)
+   - `drt run --select <name> --dry-run --diff` — record-level preview for queryable destinations. Add `--diff-fields id,score` to limit displayed columns (upsert keys remain visible); comparison still uses all columns. It distinguishes omitted fields from explicit nulls: partial updates preserve them, replace shows `<default>`, and append-only writes show INSERT (#1138, #471)
    - `drt run --output json` / `drt status --output json` — structured output for CI / scripting (v0.7+)
    - `drt run --log-format json` — JSON Lines logs to stderr (separate from `--output`)
    - `drt run --select <name> --limit 10` — really load ≤10 rows (#774) to reproduce with a small, inspectable send; cursor watermarks and snapshot-diff baselines do not advance (refused for `mode: mirror` / `replace`)
@@ -47,8 +47,13 @@ Debug a failing drt sync.
 - **Cause**: Sending too fast for the destination's limits.
 - **Fix**: Lower `sync.rate_limit.requests_per_second`. HubSpot max: 9 req/s. GitHub Actions: 5 req/s.
 - **Also**: Add retry config — 429 is retryable by default; in v0.7+ you can also set a per-destination retry override.
-- **Recover the rows that still failed**: enable the dead letter queue (`sync.dlq.enabled: true` + `on_error: skip`, v0.7.9+) so per-record failures persist to `.drt/dlq/<sync>.jsonl` instead of being dropped, then `drt retry <sync>` re-sends just those once the limit clears. `drt status` shows the queue depth.
+- **Recover the rows that still failed**: enable the dead letter queue (`sync.dlq.enabled: true` + `on_error: skip`, v0.7.9+) so per-record failures persist to `.drt/dlq/<sync>.jsonl` instead of being dropped, then `drt retry <sync>` re-sends just those once the limit clears. `sync.mode: replace` is refused (v1.4.3+), because a replay would empty the table and load only the failed rows: use `drt run --select <sync>`, then `drt retry <sync> --clear`. `drt status` shows the queue depth.
 - **Staged Upload**: when one vendor quota spans multiple hosts, or separate accounts share one host, set `destination.rate_limit_key` to the real stable quota identity; this public YAML field overrides the host-derived key (`rate_limit_key_override` is internal, not YAML).
+
+### Delivery unknown after a create
+- **Meaning**: delivery-unknown is not universal: it means drt could not prove that an attempted write did not reach the destination. The built-in paths that intentionally surface it are the blind or reconcilable HTTP creates in the retry-safety matrix (`rest_api` POSTs without a native key; incomplete-key Airtable, Elasticsearch/OpenSearch, and Google Ads writes; blind creates in Discord, GitHub Actions, Jira, Linear, Notion, SendGrid, Slack, Teams, and Twilio; HubSpot and Intercom creates without a usable reconciliation key or with a reconciliation miss; Pipedrive reconciliation misses; and the applicable Klaviyo profile/list-membership paths), unkeyed Zendesk user/organization creates, accepted-job poll failures in Zendesk user bulk, Salesforce Bulk, and `staged_upload`, ambiguous SQL Server transaction commit/connection failures, and DuckDB transaction begin/commit/rollback failures that hit its fail-closed path.
+- **Fix**: search the destination first using safe business context or the configured natural key. Do not call `drt retry` blindly: it is an explicit replay action that may duplicate an accepted remote job. For destinations whose load path uses it, `destination.retry_creates` is passed through on both the original sync and a DLQ replay, so it can authorize another ambiguous create attempt in either invocation; it does not start the operator's DLQ replay. Use the per-destination matrix in `docs/guides/retry-safety.md` to distinguish blind, keyed, and reconcilable writes.
+- **Other paths**: keyed/idempotent operations and destinations not listed above retain their connector-specific retry behavior. Kafka delivery timeouts are row errors, not this delivery-unknown classification, but purged work can still have reached the broker. Within one load, Zendesk user-bulk polling never re-posts an accepted job; Salesforce Bulk and `staged_upload` likewise do not submit a second job automatically. Salesforce Bulk `match_policy` requires `operation: upsert` and a non-empty external ID field.
 
 ### Connection errors / timeouts
 - **Cause**: Wrong URL, network issue, or destination is down.
@@ -65,20 +70,20 @@ Debug a failing drt sync.
 
 ### Incremental sync not filtering
 - **Cursor strategy cause**: `mode: incremental` has no saved cursor yet, so the first run syncs all rows.
-- **Cursor fix**: Check `drt status` after the first run — `last_cursor_value` should be set. To probe a backfill boundary, use `drt run --cursor-value '<value>' --select <name>`.
+- **Cursor fix**: Check `drt status` after the first run — `last_cursor_value` should be set. For legacy/ad-hoc one-bound recovery, use `drt run --cursor-value '<value>' --select <name>`. It is refused when the sync declares `sync.backfill`; let that sync resume its durable windows instead.
 - **Snapshot-diff strategy**: `incremental_strategy: diff` deliberately reads the full model into a warehouse snapshot, then emits only added/changed rows. It requires `mode: upsert|mirror`, a destination `upsert_key`, no `cursor_field`, and a Postgres/Snowflake/Databricks/BigQuery source profile with writable `managed_schema`. A first run has no prior baseline, so every row is added. Same-sync overlapping runs are unsupported. `--limit` does not promote the baseline.
 
 ### Poisoned or stuck watermark
 - **Cause**: a bad cursor value got persisted (a timezone bug, a bad backfill, a rebuilt source table), so the sync now filters out rows it should send — or sends nothing at all.
 - **Diagnose**: `drt state show <name>` — shows the stored watermark, last status and row count. Works for remote watermark backends (GCS / BigQuery) too, which `.drt/*.json` inspection does not.
 - **Fix**: `drt run --select <name> --full-refresh` re-reads everything and persists a fresh watermark (v0.8.4+). Prefer this over hand-editing `.drt/watermarks.json`, which does nothing when a remote backend is configured.
-- **Note**: `--cursor-value` is a *probe* — it overrides one run and leaves stored state untouched. `--full-refresh` is the reset.
+- **Note**: `--cursor-value` is a legacy/ad-hoc one-bound recovery *probe* — it overrides one run and leaves stored state untouched. It is refused for `sync.backfill`. `--full-refresh` is the reset for a legacy incremental sync.
 - **Not included**: `--full-refresh` does not reset tracked-mirror state. If mirror deletes look wrong, that is `drt state reset <name> --tracked-mirror` — read its warning first, since re-baselining makes rows written by other systems into deletion candidates.
 
 ### `on_error: fail` stopping early
 - **Cause**: Default behavior for some destinations — first failure stops the sync.
 - **Fix**: Change to `on_error: skip` to continue past failures and see the full error count via `drt run --verbose` or `drt status`.
-- **Recover the failures**: pair `on_error: skip` with `sync.dlq.enabled: true` (v0.7.9+) so the skipped records land in `.drt/dlq/<sync>.jsonl`; `drt retry <sync>` replays just them after you fix the root cause. To re-run whole syncs that failed (not individual records), use `drt run --failed` (#773). See `docs/guides/dead-letter-queue.md`.
+- **Recover the failures**: pair `on_error: skip` with `sync.dlq.enabled: true` (v0.7.9+) so the skipped records land in `.drt/dlq/<sync>.jsonl`; `drt retry <sync>` replays just them after you fix the root cause. `sync.mode: replace` is refused (v1.4.3+), because a replay would empty the table and load only the failed rows: use `drt run --select <sync>`, then `drt retry <sync> --clear`. To re-run whole syncs that failed (not individual records), use `drt run --failed` (#773). See `docs/guides/dead-letter-queue.md`.
 
 ### Profile not found
 - **Cause**: `~/.drt/profiles.yml` missing or profile name mismatch.
@@ -135,3 +140,13 @@ drt ships anonymous opt-in telemetry (PostHog Cloud EU, off by default, v0.7.2+)
 - `docs/llm/CONTEXT.md` for architecture and key concepts.
 - `docs/llm/API_REFERENCE.md` for all config fields.
 - `docs/connectors/` for per-connector details (auth, sync modes, gotchas).
+
+## v1.3 errors and checks
+
+- **`Column contract violation: ...`**: the model's output no longer matches the sync's `columns:` (missing, extra or retyped column). Fix the model or the declaration; with `contract.source: dbt` the manifest may be stale (`dbt build`), or the dbt model has no *enforced* contract.
+- **`on_schema_change` / managed-table errors**: with `on_schema_change: fail` a new source column is refused before any write; use `ignore` to warn and omit it, `append_new_columns` to add it (nullable), or add the column yourself. This applies to PostgreSQL, MySQL, ClickHouse, SQL Server, and DuckDB, and `ignore` does not type-check omitted columns. With `manage_table: false`, the table must already exist; with `true`, drt can create it. A missing SQL `CREATE`/`ALTER` privilege or DuckDB file permission is named in the message. drt never drops or retypes a column.
+- **`drt status --check`**: exit 1 means a sync is stale (older than `alerts.on_stale.max_age`) or has never run; read the per-sync lines before re-running anything. An unreadable state or history store is reported, not hidden.
+
+## Windowed backfill rollout
+
+`sync.backfill: {window, start, end?}` is only for `mode: incremental` cursor syncs using a non-empty `destination.upsert_key` and the proven keyed merge/upsert backfill capability on PostgreSQL, MySQL, Snowflake, Databricks, or BigQuery; Snowflake, Databricks, and BigQuery also require `destination.mode: merge`. It is not for `incremental_strategy: diff`, blind/API/message/file destinations, or unsupported connectors. It executes only through `drt run` and MCP `drt_run_sync`. Dry-run/diff, `--limit`, `--cursor-value`, `--full-refresh`, build, serve, library calls, Airflow/Prefect/Dagster, test, plan/apply, exact replay, and retry are unsupported and must be reported as refusals, not workarounds. Use `drt state reset`, never hand-edit checkpoint files; same-sync concurrent runs and downgrading against backfill-written state are unsupported.

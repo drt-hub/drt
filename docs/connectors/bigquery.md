@@ -68,6 +68,22 @@ scratch tables in the target dataset, so they need `bigquery.tables.create`,
 copy, query, and cleanup jobs. `roles/bigquery.dataEditor` on the dataset plus
 `roles/bigquery.jobUser` on the project covers the normal setup.
 
+### Source SQL hooks
+
+BigQuery supports `sync.hooks.pre_extract` when it is configured as the source.
+Each hook statement is an independent query job. drt sets BigQuery's
+server-side `job_timeout_ms` from the statement timeout and also bounds the
+client wait with `QueryJob.result(timeout=...)`. A client timeout or interrupt
+requests `QueryJob.cancel()` and polls `done()` to confirm termination. If the
+job's terminal state cannot be confirmed, drt reports a failed unknown outcome;
+it never retries the statement because the hook may have committed. Use an
+idempotent statement or stored procedure for any external side effect. After an
+unknown outcome (`hook_job_outcome_unknown`) the job may still be running and
+commit later: drt logs the job ID, so check it in BigQuery before running the
+sync again. drt does not block the next run. Hook jobs
+are bounded by time, not by billed bytes: this timeout does not set or enforce
+BigQuery's `maximum_bytes_billed` limit.
+
 ## Write modes
 
 ### `mode: insert` (append)

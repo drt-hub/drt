@@ -12,6 +12,22 @@ if TYPE_CHECKING:
     from drt.mcp._context import McpContext
 
 
+def _state_to_mcp_dict(state: Any) -> dict[str, Any]:
+    """Project stored state without exposing runtime error/cursor values."""
+    return {
+        "last_run_at": state.last_run_at,
+        "records_synced": state.records_synced,
+        "status": state.status,
+        # Keep the old field for clients that know the status shape, but never
+        # return its value.  ``has_cursor`` preserves the useful fact that an
+        # incremental checkpoint exists without disclosing the checkpoint.
+        "last_cursor_value": None,
+        "has_cursor": state.last_cursor_value is not None,
+        "error": None,
+        "error_category": "runtime" if state.error else None,
+    }
+
+
 def get_status(
     ctx: McpContext,
     sync_name: str | None = None,
@@ -53,24 +69,6 @@ def get_status(
     if sync_name:
         if sync_name not in states:
             return {"error": f"No state found for sync '{sync_name}'."}
-        s = states[sync_name]
-        return {
-            sync_name: {
-                "last_run_at": s.last_run_at,
-                "records_synced": s.records_synced,
-                "status": s.status,
-                "last_cursor_value": s.last_cursor_value,
-                "error": s.error,
-            }
-        }
+        return {sync_name: _state_to_mcp_dict(states[sync_name])}
 
-    return {
-        name: {
-            "last_run_at": s.last_run_at,
-            "records_synced": s.records_synced,
-            "status": s.status,
-            "last_cursor_value": s.last_cursor_value,
-            "error": s.error,
-        }
-        for name, s in states.items()
-    }
+    return {name: _state_to_mcp_dict(s) for name, s in states.items()}

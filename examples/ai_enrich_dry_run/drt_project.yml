@@ -1,0 +1,4 @@
+name: ai-enrich-dry-run
+version: "0.1"
+profile: local
+

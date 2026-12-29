@@ -14,15 +14,26 @@ import random
 import sys
 import threading
 import time
-from collections.abc import Collection, Mapping
+from collections.abc import Callable, Collection, Mapping
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from typing import Any, Protocol, runtime_checkable
+from urllib.parse import quote
 
 from drt.state._integrity import report_unreadable
-from drt.state.dlq import DeadLetter, decode_dead_letter_lines
+from drt.state.ai import AiCacheEntry, _decode_entries, _entry_expired
+from drt.state.ai_batch import (
+    AiBatchCorruptError,
+    AiBatchRecord,
+    _BatchStoreMixin,
+    _record_from_json,
+    _record_to_json,
+    _ResultT,
+    _Update,
+)
+from drt.state.dlq import DeadLetter, decode_dead_letter_lines, prepare_strict_dlq_append
 from drt.state.errors import StateContentionError
-from drt.state.history import HistoryEntry
+from drt.state.history import HistoryEntry, _history_order_key
 from drt.state.manager import SyncState
 
 logger = logging.getLogger(__name__)
@@ -74,10 +85,17 @@ class _ObjectStoreBase:
     _BASE_BACKOFF_SECONDS = 0.01
     _MAX_BACKOFF_SECONDS = 0.25
 
-    def __init__(self, client: ObjectClient, *, prefix: str | None = None) -> None:
+    def __init__(
+        self,
+        client: ObjectClient,
+        *,
+        prefix: str | None = None,
+        clock: Callable[[], datetime] | None = None,
+    ) -> None:
         self._client = client
         self._prefix = prefix.strip("/") if prefix else ""
         self._lock = threading.Lock()
+        self._clock = clock or (lambda: datetime.now(timezone.utc))
 
     def _key(self, relative: str) -> str:
         return f"{self._prefix}/{relative}" if self._prefix else relative
@@ -175,6 +193,143 @@ class ObjectStoreStateStore(_ObjectStoreBase):
         return datetime.now(timezone.utc).isoformat()
 
 
+class ObjectStoreAiCacheStore(_ObjectStoreBase):
+    """AI cache sidecars using the same conditional object primitive as state."""
+
+    def _ai_key(self, sync_name: str) -> str:
+        return self._key(f"state/ai/{sync_name}.json")
+
+    @staticmethod
+    def _decode(body: bytes | None) -> dict[str, AiCacheEntry]:
+        if body is None:
+            return {}
+        try:
+            return _decode_entries(json.loads(body.decode()))
+        except (json.JSONDecodeError, UnicodeDecodeError):
+            return {}
+
+    @staticmethod
+    def _encode(entries: dict[str, AiCacheEntry]) -> bytes:
+        return json.dumps({key: vars(value) for key, value in entries.items()}).encode()
+
+    def get(
+        self, sync_name: str, identity: str, *, ttl_seconds: float | None
+    ) -> AiCacheEntry | None:
+        try:
+            with self._lock:
+                body, _ = self._client.read_for_update(self._ai_key(sync_name))
+                entry = self._decode(body).get(identity)
+            if entry is None or _entry_expired(entry, ttl_seconds):
+                return None
+            return entry
+        except Exception:  # noqa: BLE001 - a cache read error is a miss
+            return None
+
+    def _rewrite(self, sync_name: str, update: Any) -> bool:
+        key = self._ai_key(sync_name)
+        with self._lock:
+            for attempt in range(1, self.MAX_WRITE_ATTEMPTS + 1):
+                try:
+                    body, token = self._client.read_for_update(key)
+                    entries = self._decode(body)
+                    changed = bool(update(entries))
+                    if changed:
+                        self._client.write_if(key, self._encode(entries), token)
+                    return changed
+                except ObjectPreconditionError:
+                    if attempt == self.MAX_WRITE_ATTEMPTS:
+                        raise StateContentionError(
+                            f"AI cache update for '{sync_name}' exhausted "
+                            f"{self.MAX_WRITE_ATTEMPTS} conditional-write attempts"
+                        )
+                    self._backoff(attempt)
+        return False  # pragma: no cover
+
+    def put(self, sync_name: str, identity: str, entry: AiCacheEntry) -> None:
+        self.put_many(sync_name, {identity: entry})
+
+    def put_many(self, sync_name: str, updates: dict[str, AiCacheEntry]) -> None:
+        if not updates:
+            return
+
+        def update(current: dict[str, AiCacheEntry]) -> bool:
+            current.update(updates)
+            return True
+
+        self._rewrite(sync_name, update)
+
+    def prune(self, sync_name: str, identities: set[str]) -> None:
+        def update(entries: dict[str, AiCacheEntry]) -> bool:
+            stale = set(entries) - identities
+            for identity in stale:
+                del entries[identity]
+            return bool(stale)
+
+        self._rewrite(sync_name, update)
+
+    def reset(self, sync_name: str) -> bool:
+        def update(entries: dict[str, AiCacheEntry]) -> bool:
+            existed = bool(entries)
+            entries.clear()
+            return existed
+
+        return self._rewrite(sync_name, update)
+
+
+class ObjectStoreAiBatchStore(_BatchStoreMixin, _ObjectStoreBase):
+    """Durable batch records using the same GCS/S3 conditional primitive."""
+
+    def _batch_key(self, sync_name: str) -> str:
+        return self._key(f"state/ai-batch/{quote(sync_name, safe='-_.~')}.json")
+
+    @staticmethod
+    def _decode(body: bytes | None) -> AiBatchRecord | None:
+        if body is None:
+            return None
+        try:
+            return _record_from_json(json.loads(body.decode()))
+        except AiBatchCorruptError:
+            raise
+        except (
+            json.JSONDecodeError,
+            UnicodeDecodeError,
+            TypeError,
+            ValueError,
+            RecursionError,
+        ) as exc:
+            raise AiBatchCorruptError("remote AI batch sidecar is corrupt") from exc
+
+    @staticmethod
+    def _encode(record: AiBatchRecord) -> bytes:
+        return json.dumps(_record_to_json(record), allow_nan=False).encode()
+
+    def _get_loaded(self, sync_name: str) -> AiBatchRecord | None:
+        with self._lock:
+            body, _ = self._client.read_for_update(self._batch_key(sync_name))
+            return self._decode(body)
+
+    def _atomic_update(self, sync_name: str, update: _Update[_ResultT]) -> _ResultT:
+        key = self._batch_key(sync_name)
+        with self._lock:
+            for attempt in range(1, self.MAX_WRITE_ATTEMPTS + 1):
+                try:
+                    body, token = self._client.read_for_update(key)
+                    current = self._decode(body)
+                    if current is not None and current.sync_name != sync_name:
+                        raise AiBatchCorruptError("batch sidecar sync name does not match its path")
+                    record, result = update(current)
+                    self._client.write_if(key, self._encode(record), token)
+                    return result
+                except ObjectPreconditionError as exc:
+                    if attempt == self.MAX_WRITE_ATTEMPTS:
+                        raise StateContentionError(
+                            f"AI batch sidecar update for '{sync_name}' exhausted "
+                            f"{self.MAX_WRITE_ATTEMPTS} conditional-write attempts"
+                        ) from exc
+                    self._backoff(attempt)
+        raise StateContentionError(f"AI batch sidecar update for '{sync_name}' failed")
+
+
 @dataclass
 class _AppendSnapshot:
     entries: list[HistoryEntry]
@@ -263,7 +418,7 @@ class ObjectStoreHistoryStore(_ObjectStoreBase):
             for key in keys:
                 body, _ = self._client.read_for_update(key)
                 entries.extend(self._decode(body, key))
-        entries.sort(key=lambda item: item.started_at, reverse=True)
+        entries.sort(key=_history_order_key, reverse=True)
         return entries[:limit]
 
     def _pruned(
@@ -281,12 +436,12 @@ class ObjectStoreHistoryStore(_ObjectStoreBase):
                 kept.append(entry)
 
         if len(kept) > self._max_entries:
-            # Cap by recency (started_at), not append/file order: two
+            # Cap by the same recency key read() uses, not append/file order: two
             # overlapping runs of the same sync can complete out of start
-            # order, and read() itself defines "newest" by started_at, not
-            # by position in the object. Sorting ascending first makes the
-            # tail slice below the actual newest max_entries.
-            kept.sort(key=lambda item: item.started_at)
+            # order, and equal timestamps need the same run_id tie-break at
+            # the keep boundary. Sorting ascending first makes the tail slice
+            # below the actual newest max_entries.
+            kept.sort(key=_history_order_key)
             kept = kept[-self._max_entries :]
         return kept, len(entries) - len(kept)
 
@@ -361,36 +516,65 @@ class ObjectStoreDlqBackend(_ObjectStoreBase):
         *,
         max_records: int = 10_000,
     ) -> int:
+        try:
+            return self._append_strict(
+                sync_name, entries, max_records=max_records, _allow_eviction=True
+            )
+        except Exception as exc:  # noqa: BLE001 — legacy best-effort DLQ contract
+            logger.warning("DLQ append failed for sync=%s: %s", sync_name, exc)
+            return self.depth(sync_name)
+
+    def _append_strict(
+        self,
+        sync_name: str,
+        entries: list[DeadLetter],
+        *,
+        max_records: int = 10_000,
+        incoming_ids: Collection[str] | None = None,
+        _allow_eviction: bool = False,
+    ) -> int:
+        """Append or raise; used before an ADR 0021 window checkpoint."""
         key = self._dlq_key(sync_name)
         with self._lock:
             if not entries:
                 body, _ = self._client.read_for_update(key)
                 return len(self._decode(body))
             last_depth = 0
-            existing_depth = 0
             for attempt in range(1, self.MAX_WRITE_ATTEMPTS + 1):
                 try:
                     body, token = self._client.read_for_update(key)
                     combined = self._decode(body)
-                    existing_depth = len(combined)
-                    combined.extend(entries)
-                    if max_records > 0 and len(combined) > max_records:
+                    if _allow_eviction:
+                        strict_entries = list({entry.id: entry for entry in entries}.values())
+                    else:
+                        strict_entries = prepare_strict_dlq_append(
+                            sync_name,
+                            {entry.id for entry in combined},
+                            len(combined),
+                            entries,
+                            max_records=max_records,
+                            incoming_ids=incoming_ids,
+                        )
+                    positions = {entry.id: index for index, entry in enumerate(combined)}
+                    for entry in strict_entries:
+                        index = positions.get(entry.id)
+                        if index is None:
+                            positions[entry.id] = len(combined)
+                            combined.append(entry)
+                        else:
+                            combined[index] = entry
+                    if _allow_eviction and max_records > 0 and len(combined) > max_records:
                         combined = combined[-max_records:]
                     last_depth = len(combined)
                     self._client.write_if(key, self._encode(combined), token)
                     return last_depth
                 except ObjectPreconditionError:
                     if attempt == self.MAX_WRITE_ATTEMPTS:
-                        logger.warning(
-                            "DLQ append failed for sync=%s after %s contention attempts",
-                            sync_name,
-                            self.MAX_WRITE_ATTEMPTS,
+                        raise ObjectPreconditionError(
+                            f"DLQ append for '{sync_name}' exhausted "
+                            f"{self.MAX_WRITE_ATTEMPTS} contention attempts"
                         )
-                        return existing_depth
                     self._backoff(attempt)
-                except Exception as exc:  # noqa: BLE001 — best-effort DLQ contract
-                    logger.warning("DLQ append failed for sync=%s: %s", sync_name, exc)
-                    return existing_depth
         return last_depth  # pragma: no cover
 
     def replace(self, sync_name: str, entries: list[DeadLetter]) -> None:

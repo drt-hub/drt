@@ -24,6 +24,12 @@ from typing import Any
 from drt.config.credentials import ProfileConfigLike, RedshiftProfile, resolve_env
 from drt.config.models import RetryConfig
 from drt.destinations.retry import with_retry
+from drt.sources.base import (
+    HookExecutionStatement,
+    HookStatementOutcome,
+    is_windowed_backfill_query,
+)
+from drt.sources.hooks import dbapi_hook_executor
 
 
 class RedshiftSource:
@@ -117,11 +123,14 @@ class RedshiftSource:
         def _connect_and_execute() -> tuple[Any, Any]:
             conn = self._connect(config)
             try:
-                if config.schema:
+                if config.schema or is_windowed_backfill_query(query):
                     # Plain cursor: this is session state, and DECLARE ... FOR
                     # SET is not valid SQL.
                     with conn.cursor() as setup:
-                        setup.execute("SET search_path TO %s", (config.schema,))
+                        if config.schema:
+                            setup.execute("SET search_path TO %s", (config.schema,))
+                        if is_windowed_backfill_query(query):
+                            setup.execute("SET TIME ZONE 'UTC'")
                 cur = conn.cursor(name="drt_extract")
                 cur.itersize = config.fetch_size
                 cur.execute(query)
@@ -159,6 +168,27 @@ class RedshiftSource:
             return True
         except Exception:
             return False
+
+    def execute_hook(
+        self,
+        statements: list[HookExecutionStatement],
+        profile: ProfileConfigLike,
+        context: dict[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        assert isinstance(profile, RedshiftProfile)
+
+        def configure_timeout(_conn: Any, cur: Any, timeout: float) -> None:
+            cur.execute("SET statement_timeout = %s", (int(timeout * 1000),))
+
+        return dbapi_hook_executor(
+            statements,
+            context,
+            query_tags,
+            connect=lambda: self._connect(profile),
+            cursor=lambda conn: conn.cursor(),
+            configure_timeout=configure_timeout,
+        )
 
     def _connect(self, config: RedshiftProfile) -> Any:
         """Create a connection to Redshift using psycopg2."""

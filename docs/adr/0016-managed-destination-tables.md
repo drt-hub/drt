@@ -36,9 +36,10 @@ warning: silently ignoring a drift policy is how drift gets through).
 
 ### 2. The check runs before any record is loaded
 
-After the first extracted batch (the same point ADR 0017's contract check uses) drt compares the
-record keys with the table's columns from `introspect_schema()` and decides *before* the first
-write:
+For each new batch shape (at the same point ADR 0017's contract check uses) drt compares the
+destination-facing record keys with the table's columns and decides before writing that batch.
+The known column set is retained across the run, so a sparse late column triggers reconciliation
+once without making stable batches repeat the probe:
 
 | Situation | `fail` | `ignore` | `append_new_columns` |
 |---|---|---|---|
@@ -53,9 +54,31 @@ line that keeps this safe enough to be opt-in rather than dangerous.
 
 ### 3. Types
 
-Created columns take their type from the declared contract (ADR 0017) when there is one, otherwise
-from the source cursor metadata, otherwise a portable fallback (`TEXT` / `VARIANT` / `STRING`).
-Nothing is inferred by sampling values. Added columns are always nullable.
+Created PostgreSQL and MySQL columns take their type from the declared contract (ADR 0017) when
+there is one, otherwise from source cursor metadata, otherwise a portable fallback (`TEXT` /
+`VARIANT` / `STRING`). ClickHouse additionally infers its small supported type set from Python
+batch values because its HTTP path has no portable text fallback: Decimal batches become bounded
+`Decimal(P,S)` values and unrepresentable Decimals become String values. Added columns are always
+nullable.
+
+Compatibility remains a coarse type-family check. For ClickHouse it covers string, integer, float,
+boolean, date, datetime, decimal, and JSON-as-String families and runs before any ALTER or INSERT,
+including under `ignore`; drt never retypes an existing column. Postgres and MySQL retain their
+existing `ignore` behavior for type checks. Width, precision/scale, and
+timestamp timezone semantics are intentionally not compared; the operator and database retain
+responsibility for narrower pre-provisioned types. A ClickHouse upsert key must be present and
+non-null in every source record before CREATE or ALTER. Dict/list values for an existing String
+column require a declared JSON column type so a fresh destination instance can reconstruct the
+managed encoding safely.
+
+SQL Server managed tables are supported only when the target database catalog collation is
+case-insensitive. drt probes the database default collation once per run and fails before DDL on a
+case-sensitive database; it does not maintain a second case-sensitive matching implementation.
+SQL Server accepts standard conversion targets such as `uniqueidentifier`, `money`, and
+`smallmoney` when the conversion is a known-safe pair and leaves value-level conversion to the
+write. A generated SQL Server primary key is checked against the 900-byte clustered-key limit by
+summing its declared widths; over-limit keys fail in preview and creation with guidance to
+pre-create the table. No nonclustered fallback is generated.
 
 ### 4. Dry-run, plan and privileges
 
@@ -65,12 +88,17 @@ Nothing is inferred by sampling values. Added columns are always nullable.
   pre-load error naming it, extending the #695 guide.
 - Executed DDL is recorded on the run (additive history field, omit-when-absent, ADR 0013 style)
   so "who added this column, when" is answerable.
+- Exact replay can reproduce contract-declared types because they remain in config. It refuses
+  typed DDL that depended only on ephemeral source cursor metadata, which is not stored in the
+  replay payload.
 
 ### 5. Phasing
 
-Postgres and MySQL first, then Snowflake, BigQuery, Databricks (the order #317 and #340 used).
-`plan_coverage` gets a line per destination as it lands. Each warehouse's DDL dialect is behind the
-existing `sql_base` seam; no new abstraction.
+Postgres and MySQL first, with ClickHouse following through the same additive capability while
+keeping its HTTP insert path separate, and SQL Server now following through the DB-API SQL base
+with bracket-quoted T-SQL DDL. Snowflake, BigQuery, and Databricks remain future phases.
+`plan_coverage` gets a line per destination as it lands. Each SQL dialect keeps its DDL behind its
+existing destination seam; ClickHouse intentionally does not inherit the DB-API `sql_base` path.
 
 ## Non-goals
 
@@ -78,7 +106,10 @@ existing `sql_base` seam; no new abstraction.
   already be a constraint the engine can use; creating one is out of scope).
 - DDL for SaaS destinations (HubSpot properties etc.) — future per-connector work.
 - Atomicity of DDL with the load: most warehouses auto-commit DDL, so the order is
-  check → DDL → load, and a failed load leaves the (compatible) new columns in place.
+  check → DDL → load, and a failed load leaves the (compatible) new columns in place. SQL Server
+  is the deliberate exception for reconciliation: its batch's `CREATE`/`ALTER` statements run in
+  one explicit transaction and roll back together on failure, but that transaction still commits
+  before row loading begins.
 
 ## Consequences
 
@@ -93,5 +124,7 @@ Confirmed by the maintainer on 2026-10-28, all as proposed:
 
 1. `on_schema_change` defaults to `fail`.
 2. A missing table with `manage_table: false` is a clear pre-load error.
-3. First release: Postgres + MySQL.
+3. Initial release: Postgres + MySQL; ClickHouse follows as a dialect-specific implementation
+   with value inference, family checks, nullable-only additions, and the same shared-column
+   filtering semantics for `on_schema_change: ignore`.
 4. Executed DDL is recorded in run history (additive).

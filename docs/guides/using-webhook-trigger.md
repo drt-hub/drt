@@ -18,6 +18,16 @@ drt serve --port 8080 --token-env DRT_WEBHOOK_TOKEN
 - `--hmac-header` (defaults to `X-Hub-Signature-256`, or `Stripe-Signature` under `--hmac-scheme stripe`) — header carrying the HMAC signature
 - `--hmac-scheme` (default `generic`) — `generic` (HMAC of the body: GitHub, Shopify, bare hex) or `stripe` (timestamped `t=...,v1=...`)
 - `--hmac-tolerance` (default `300`) — replay window in seconds for `--hmac-scheme stripe`
+- `--allow-hooks` (default off) — server-owner opt-in to execute configured SQL `pre_extract`/`post_load` hooks
+- `--allow-ai-execution` (default off) — server-owner opt-in to execute configured realtime AI calls
+
+The last two options are process settings, not webhook fields. A caller cannot
+turn them on per request. They are deliberately off by default because hooks
+run SQL and AI execution may incur provider charges. Airflow, Prefect and
+dagster-drt remain fail-closed for these features. Dry-run requests never run
+hooks. With `--allow-ai-execution`, an AI dry run may call the provider's
+token-count endpoint for rendered prompts, but never generates model output;
+without the setting, `sync.ai` is rejected before source extraction.
 
 ```bash
 export DRT_WEBHOOK_TOKEN="$(openssl rand -hex 32)"

@@ -90,3 +90,66 @@ def test_run_dry_run_summary(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) ->
     assert "Sync mode: full" in result.output
     # Header should be suppressed
     assert "→ my_sync" not in result.output
+
+
+def test_backfill_dry_run_renders_window_plan(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    runner = CliRunner()
+    monkeypatch.chdir(tmp_path)
+    (tmp_path / "drt_project.yml").write_text("name: p\nprofile: default\n")
+    drt_dir = tmp_path / ".drt"
+    drt_dir.mkdir()
+    (drt_dir / "profiles.yml").write_text(
+        "default:\n  type: bigquery\n  project: p\n  dataset: d\n"
+    )
+    monkeypatch.setattr("drt.config.credentials._config_dir", lambda override=None: drt_dir)
+    syncs = tmp_path / "syncs"
+    syncs.mkdir()
+    (syncs / "events.yml").write_text(
+        "name: events\n"
+        "model: ref('events')\n"
+        "sync:\n"
+        "  mode: incremental\n"
+        "  cursor_field: id\n"
+        "  backfill: {window: 3, start: 0, end: 6}\n"
+        "destination:\n"
+        "  type: postgres\n"
+        "  host: localhost\n"
+        "  dbname: db\n"
+        "  table: events\n"
+        "  upsert_key: [id]\n"
+    )
+
+    from drt.destinations.base import SyncResult
+
+    seen: dict[str, object] = {}
+
+    def fake_run(*args, **kwargs):  # noqa: ANN002, ANN003, ANN202
+        seen["dry_run"] = args[5]
+        seen["allow_backfill_execution"] = kwargs["allow_backfill_execution"]
+        result = SyncResult(dry_run=True)
+        result.backfill = {
+            "effective_start": 0,
+            "ceiling": 6,
+            "window": 3,
+            "windows_planned": 2,
+        }
+        result.windows = [
+            {"index": 0, "low": 0, "high": 3},
+            {"index": 1, "low": 3, "high": 6},
+        ]
+        return result
+
+    monkeypatch.setattr("drt.engine.sync.run_sync", fake_run)
+    monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: object())
+    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: object())
+
+    result = runner.invoke(app, ["run", "--select", "events", "--dry-run"])
+
+    assert result.exit_code == 0, result.output
+    assert seen == {"dry_run": True, "allow_backfill_execution": True}
+    assert "Backfill window plan" in result.output
+    assert "[0] [0, 3)" in result.output
+    assert "[1] [3, 6)" in result.output
+    assert "Rows to sync" not in result.output

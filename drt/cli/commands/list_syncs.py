@@ -8,7 +8,7 @@ from pathlib import Path
 import typer
 
 from drt.cli._app import app
-from drt.cli.output import print_sync_table
+from drt.cli.output import print_error, print_sync_table
 
 
 @app.command(name="list")
@@ -21,9 +21,18 @@ def list_syncs(
       drt list
       drt list --output json
     """
-    from drt.config.parser import load_syncs
+    from pydantic import ValidationError
 
-    syncs = load_syncs(Path("."))
+    from drt.config.parser import format_validation_error, load_syncs
+
+    try:
+        syncs = load_syncs(Path("."))
+    except ValidationError as e:
+        print_error(format_validation_error(e))
+        raise typer.Exit(1)
+    except ValueError as e:
+        print_error(str(e))
+        raise typer.Exit(1)
 
     if output == "json":
         print(

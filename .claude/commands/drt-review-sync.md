@@ -42,6 +42,13 @@ Nothing was written. Read the reason and tell the human; do not retry blindly.
 | "environment differs" / "different plan key" | planned somewhere else | plan here, or use the same `DRT_PLAN_KEY` in both places |
 | "sync definition changed" | the YAML or model SQL changed | plan again |
 
+## v1.3 additions to review
+
+- **Exact replay (CLI only).** `drt plan --include-values --recipient age1...` writes an age-encrypted sidecar next to `plan.json`; `drt apply plan.json --exact` writes exactly the rows that were staged, ignores source drift, still refuses destination drift and deletes the sidecar after a successful apply (`--keep-payload` keeps it). It is deliberately **not** available through MCP: an agent should not stage or replay row values. Never print a decrypted row.
+- **Column contracts.** A sync with `contract.enforced: true` fails the run (and the plan) with `Column contract violation: ...` before anything is written; name the offending columns from the message.
+- **Managed tables.** With `manage_table` / `on_schema_change`, `drt_plan` and `drt_apply` results include the DDL that would run or did run; read it to the human before approval (a `CREATE TABLE` or `ADD COLUMN` is part of the change).
+- **Lineage.** Run history and the docs manifest record `plan_id` and `approved_by` for applied plans.
+
 ## Things to know
 
 - A plan is a **guard in front of a normal run**, not a transaction: apply recomputes the plan and refuses on any difference, then runs the sync, which writes every extracted row. The source can still change in the short window after verification.
@@ -55,5 +62,14 @@ Nothing was written. Read the reason and tell the human; do not retry blindly.
 - Direct MCP `drt_run_sync(force_guards=true)` requires a non-empty
   `approved_by` and records that name in the result.
 - Plans never contain row values; keys can be hashed with `redact_keys` (or `--redact-keys`).
-- Apply is not for backfills or one-off fixes you have not planned; use `drt run --dry-run --diff` for exploration.
+- **Retry safety checklist.** For every create, decide whether it is blind, keyed,
+  or reconcilable. A plan cannot prove a blind create safe to replay. If a run
+  reports delivery unknown, search the destination before replaying its DLQ row;
+  `destination.retry_creates` is an explicit duplicate-risk opt-in, not a review
+  default. See `docs/guides/retry-safety.md` for the destination matrix.
+- Plan/apply and dry-run/diff do not support `sync.backfill` in ADR 0021 slice 3; do not query windows as an exploratory workaround.
 - Recommended client setup: allow `drt_plan` freely and put `drt_apply` behind an approval prompt.
+
+## Windowed backfill rollout
+
+`sync.backfill: {window, start, end?}` is only for `mode: incremental` cursor syncs using a non-empty `destination.upsert_key` and the proven keyed merge/upsert backfill capability on PostgreSQL, MySQL, Snowflake, Databricks, or BigQuery; Snowflake, Databricks, and BigQuery also require `destination.mode: merge`. It is not for `incremental_strategy: diff`, blind/API/message/file destinations, or unsupported connectors. It executes only through `drt run` and MCP `drt_run_sync`. Dry-run/diff, `--limit`, `--cursor-value`, `--full-refresh`, build, serve, library calls, Airflow/Prefect/Dagster, test, plan/apply, exact replay, and retry are unsupported and must be reported as refusals, not workarounds. Use `drt state reset`, never hand-edit checkpoint files; same-sync concurrent runs and downgrading against backfill-written state are unsupported.

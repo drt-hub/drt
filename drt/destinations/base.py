@@ -5,15 +5,19 @@ Designed with Rust-compatibility in mind: clear boundaries, no magic.
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from inspect import Parameter, isasyncgenfunction, iscoroutinefunction, signature
+from typing import TYPE_CHECKING, Any, Protocol, TypeGuard, runtime_checkable
 
 from drt.config.models import DestinationConfig, SyncOptions
+from drt.sources.base import HookExecutionStatement, HookStatementOutcome
 
 if TYPE_CHECKING:
     from drt.destinations.row_errors import RowError
     from drt.engine.diff import DiffResult
+    from drt.state.audit_trail import AuditEntry
 
 
 @dataclass
@@ -93,6 +97,63 @@ class SyncResult:
     # and was explicitly forced; refusal raises before a SyncResult returns.
     # Dict-shaped to keep this protocol result independent of engine types.
     guards: dict[str, Any] | None = None
+    # Destination DDL executed by this run, or (for a dry run / plan) the DDL
+    # that would execute. Additive and empty by default so existing result
+    # serialization remains unchanged unless managed tables are involved.
+    ddl: list[str] = field(default_factory=list)
+    # ADR 0021 windowed-backfill bookkeeping.  Both are absent/empty for
+    # ordinary runs so existing result serialization remains unchanged.
+    backfill: dict[str, Any] | None = None
+    windows: list[dict[str, Any]] = field(default_factory=list)
+    # Batch-local indices of rows counted in ``skipped`` that the destination
+    # did not attempt because ``on_error: fail`` stopped processing early.
+    # Empty by default for backwards compatibility; destinations that can
+    # attribute these skips let DLQ replay distinguish them from confirmed
+    # successes without changing the frozen Destination Protocol (ADR 0007).
+    unattempted: list[int] = field(default_factory=list)
+    # Safe SQL-hook outcomes for ADR 0022. SQL, rendered values and driver
+    # messages never cross into the result object. Appended for positional
+    # constructor compatibility.
+    hook_outcomes: list[dict[str, Any]] = field(default_factory=list)
+    # A staged destination may use row_errors.batch_index to identify failures
+    # in one accumulated record set.  Most staged destinations do not promise
+    # whether those indices are local to a stage() call or global, so retry
+    # treats them conservatively.  Salesforce Bulk sets this only when every
+    # failed-results CSV row mapped to exactly one submitted record; the
+    # engine and retry can then safely use the corresponding record indices
+    # even across chunks. When false, row_errors remain diagnostics only: the
+    # engine must not use their best-effort indices to select an individual
+    # record for the DLQ. False is the backwards-compatible, fail-closed
+    # default.
+    row_error_indices_trustworthy: bool = False
+    # AI dry-run accounting (#1406). Prompt text is retained only when the
+    # caller explicitly requests a local verbose preview, and is bounded and
+    # redacted by the adapter helper.
+    ai_rows: int = 0
+    ai_input_tokens_estimate: int = 0
+    ai_prompt_previews: list[str] = field(default_factory=list)
+    # Safe prompt-source metadata for dry-run / JSON output. Never contains
+    # prompt text or rendered rows.
+    ai_prompt_source: dict[str, object] | None = None
+    # AI model calls avoided by a matching durable sidecar entry (#1406).
+    ai_rows_skipped_unchanged: int = 0
+    # Non-fatal run warnings that must travel with the result. Appended after
+    # all pre-existing fields so positional SyncResult construction remains
+    # compatible.
+    warnings: list[str] = field(default_factory=list)
+    # Internal signal used by the sequential window driver.  It distinguishes
+    # a fully consumed stream from an on_error=fail/contract/interruption break.
+    _stream_consumed: bool = field(default=True, init=False, repr=False, compare=False)
+    # PendingFlushCapable destinations have not durably accepted a successful
+    # backfill batch until the window-boundary flush returns.  The engine keeps
+    # ledger/audit mutations here until that acknowledgement succeeds; ordinary
+    # destinations continue writing those records per batch.
+    _deferred_ledger_keys: list[str] = field(
+        default_factory=list, init=False, repr=False, compare=False
+    )
+    _deferred_audit_entries: list[AuditEntry] = field(
+        default_factory=list, init=False, repr=False, compare=False
+    )
 
     @property
     def total(self) -> int:
@@ -131,6 +192,109 @@ class Destination(Protocol):
                 than silently continuing past a failure the operator asked
                 to be fatal.
         """
+        ...
+
+
+@runtime_checkable
+class PendingFlushCapable(Protocol):
+    """Optional acknowledgement hook for destinations with asynchronous sends.
+
+    For windowed backfill, ``SyncResult.success`` means durably accepted by the
+    target before ``load()``/``finalize()`` returns. A destination that buffers
+    or asynchronously acknowledges writes implements this additive capability;
+    the engine calls it before every window checkpoint. This stays separate
+    from the frozen :class:`Destination` Protocol per ADR 0007.
+    """
+
+    def flush_pending(self) -> None:
+        """Wait for pending target acknowledgements, raising on any failure."""
+        ...
+
+
+@runtime_checkable
+class WindowedBackfillCapable(Protocol):
+    """Destination whose replay behavior is safe for windowed backfill.
+
+    This is an additive capability rather than a change to the frozen
+    :class:`Destination` Protocol (ADR 0007). Destinations are unsupported by
+    default: built-ins and plugins must explicitly declare the capability and
+    may reject unsafe configuration modes with a specific reason.
+    """
+
+    @classmethod
+    def backfill_unsupported_reason(cls, config: DestinationConfig) -> str | None:
+        """Return ``None`` when ``config`` is replay-safe, otherwise why not."""
+
+        ...
+
+
+def windowed_backfill_unsupported_reason(
+    destination: object, config: DestinationConfig
+) -> str | None:
+    """Return a fail-closed windowed-backfill support decision."""
+    if not isinstance(destination, WindowedBackfillCapable):
+        return (
+            "the destination does not declare the WindowedBackfillCapable safety "
+            "capability; built-ins and plugins default to unsupported"
+        )
+    reason = destination.backfill_unsupported_reason(config)
+    if reason is not None and not isinstance(reason, str):
+        return "the destination returned an invalid windowed-backfill capability decision"
+    return reason
+
+
+def ensure_windowed_backfill_destination(destination: object, config: DestinationConfig) -> None:
+    """Raise with the destination type, reason, and declared support list."""
+    reason = windowed_backfill_unsupported_reason(destination, config)
+    if reason is None:
+        return
+
+    from drt.connectors.registry import windowed_backfill_destination_types
+
+    supported = ", ".join(windowed_backfill_destination_types()) or "none"
+    raise ValueError(
+        f"Windowed backfill does not support destination type {config.type!r}: "
+        f"{reason}. Supported destination types: {supported}."
+    )
+
+
+@dataclass
+class TablePreparation:
+    """Result of a read-only or executing managed-table pre-load check."""
+
+    records: list[dict[str, Any]]
+    ddl: list[str] = field(default_factory=list)
+    warnings: list[str] = field(default_factory=list)
+
+
+@runtime_checkable
+class ManagedDestinationTableCapable(Protocol):
+    """Additive #760 capability for schema checks before the first write.
+
+    This deliberately does not widen the frozen :class:`Destination` Protocol
+    (ADR 0007). The engine discovers it structurally, just like the existing
+    mode/write-policy capabilities.
+    """
+
+    def prepare_table(
+        self,
+        records: list[dict[str, Any]],
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+        *,
+        dry_run: bool,
+    ) -> TablePreparation:
+        """Check/reconcile the table and return the records safe to write."""
+
+        ...
+
+    def reset_write_state(
+        self,
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> None:
+        """Clear schema-preparation state after any real or preview run."""
+
         ...
 
 
@@ -368,6 +532,79 @@ class QueryableDestination(Protocol):
             Exception: connection or query failure.
         """
         ...
+
+
+@runtime_checkable
+class SqlHookDestination(Protocol):
+    """Optional arbitrary-SQL hook capability for destinations.
+
+    This is deliberately separate from the frozen :class:`Destination` and
+    :class:`QueryableDestination` protocols.  A hook phase needs ordered
+    statement execution, transaction handling, timeout and cancellation
+    semantics; a scalar validation query is not that capability.
+    """
+
+    def execute_hook(
+        self,
+        statements: Sequence[HookExecutionStatement],
+        config: DestinationConfig,
+        context: Mapping[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        """Execute one ordered hook phase and return safe statement outcomes."""
+
+
+def is_sql_hook_destination(destination: object) -> TypeGuard[SqlHookDestination]:
+    """Reject async or incompatible destination hook lookalikes defensively."""
+    method = getattr(destination, "execute_hook", None)
+    if not callable(method) or iscoroutinefunction(method) or isasyncgenfunction(method):
+        return False
+    try:
+        parameters = list(signature(method).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    required = ("statements", "config", "context", "query_tags")
+    if len(parameters) < len(required):
+        return False
+    for parameter, name in zip(parameters[: len(required)], required):
+        if parameter.name != name or parameter.default is not Parameter.empty:
+            return False
+        if parameter.kind not in {Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD}:
+            return False
+    return all(
+        parameter.default is not Parameter.empty
+        and parameter.kind not in {Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD}
+        for parameter in parameters[len(required) :]
+    )
+
+
+def is_sql_hook_destination_class(destination_class: type[Any]) -> bool:
+    """Return whether a destination class declares the SQL-hook capability.
+
+    The connector registry has the plugin class before it has an instance, so
+    this mirrors :func:`is_sql_hook_destination` without constructing a
+    destination (which may require credentials or network configuration).
+    """
+    method = getattr(destination_class, "execute_hook", None)
+    if not callable(method) or iscoroutinefunction(method) or isasyncgenfunction(method):
+        return False
+    try:
+        parameters = list(signature(method).parameters.values())
+    except (TypeError, ValueError):
+        return False
+    required = ("self", "statements", "config", "context", "query_tags")
+    if len(parameters) < len(required):
+        return False
+    for parameter, name in zip(parameters[: len(required)], required):
+        if parameter.name != name or parameter.default is not Parameter.empty:
+            return False
+        if parameter.kind not in {Parameter.POSITIONAL_ONLY, Parameter.POSITIONAL_OR_KEYWORD}:
+            return False
+    return all(
+        parameter.default is not Parameter.empty
+        and parameter.kind not in {Parameter.VAR_POSITIONAL, Parameter.VAR_KEYWORD}
+        for parameter in parameters[len(required) :]
+    )
 
 
 @runtime_checkable

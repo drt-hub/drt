@@ -12,6 +12,7 @@ import pytest
 from drt.config.credentials import BigQueryProfile, ProfileConfig
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
 from drt.destinations.base import SyncResult
+from drt.destinations.salesforce_bulk import SalesforceBulkDestination
 from drt.engine.observer import StatePersistingObserver
 from drt.engine.sync import batch, run_sync
 
@@ -600,6 +601,257 @@ class FakeStagedDestination:
         if self._fail:
             return SyncResult(failed=len(self.staged), errors=["finalize failed"])
         return SyncResult(success=len(self.staged))
+
+
+class SkippingStagedDestination(FakeStagedDestination):
+    """Staged destination whose final decision excludes known rows normally."""
+
+    def __init__(self, successful: int, skipped_no_match: int) -> None:
+        super().__init__(fail=False)
+        self._successful = successful
+        self._skipped_no_match = skipped_no_match
+
+    def finalize(self, config: DestinationConfig, sync_options: SyncOptions) -> SyncResult:
+        assert len(self.staged) == self._successful + self._skipped_no_match
+        return SyncResult(
+            success=self._successful,
+            skipped=self._skipped_no_match,
+            skipped_no_match=self._skipped_no_match,
+        )
+
+
+def test_staged_finalize_preserves_partial_match_policy_skips(tmp_path: Path) -> None:
+    result = run_sync(
+        _make_sync(),
+        FakeSource([{"id": 1}, {"id": 2}]),
+        SkippingStagedDestination(successful=1, skipped_no_match=1),
+        _make_profile(),
+        tmp_path,
+    )
+
+    assert (result.rows_extracted, result.success, result.skipped, result.skipped_no_match) == (
+        2,
+        1,
+        1,
+        1,
+    )
+
+
+def test_staged_finalize_preserves_all_match_policy_skips(tmp_path: Path) -> None:
+    result = run_sync(
+        _make_sync(),
+        FakeSource([{"id": 1}, {"id": 2}]),
+        SkippingStagedDestination(successful=0, skipped_no_match=2),
+        _make_profile(),
+        tmp_path,
+    )
+
+    assert (result.rows_extracted, result.success, result.failed, result.skipped) == (2, 0, 0, 2)
+    assert result.skipped_no_match == 2
+
+
+def test_staged_salesforce_ambiguous_failure_retains_every_record_in_dlq(tmp_path: Path) -> None:
+    """A best-effort Salesforce RowError must not choose one DLQ record.
+
+    Default Bulk upserts keep a diagnostic RowError for backward compatibility
+    when failed-results cannot distinguish duplicate or malformed submissions.
+    Its index is deliberately not a safe source identity, so the engine must
+    retain every staged record rather than omit the actual failed one.
+    """
+    from drt.destinations.row_errors import RowError
+    from drt.engine.observer import DlqObserver
+    from drt.state.dlq import DlqStore
+
+    class AmbiguousSalesforceDestination:
+        def __init__(self) -> None:
+            self.staged: list[dict] = []
+
+        def stage(
+            self, records: list[dict], config: DestinationConfig, sync_options: SyncOptions
+        ) -> None:
+            self.staged.extend(records)
+
+        def finalize(self, config: DestinationConfig, sync_options: SyncOptions) -> SyncResult:
+            return SyncResult(
+                success=len(self.staged) - 1,
+                failed=1,
+                row_errors=[
+                    RowError(
+                        batch_index=0,  # best-effort only; the real failure is unknown
+                        record_preview="{}",
+                        http_status=None,
+                        error_message="FIELD_ERROR",
+                    )
+                ],
+                row_error_indices_trustworthy=False,
+            )
+
+    sync = SyncConfig.model_validate(
+        {
+            "name": "salesforce_sync",
+            "model": "ref('contacts')",
+            "destination": {
+                "type": "salesforce_bulk",
+                "instance_url": "https://test.salesforce.com",
+                "object_name": "Contact",
+                "client_id_env": "SF_CLIENT_ID",
+                "client_secret_env": "SF_CLIENT_SECRET",
+                "username_env": "SF_USERNAME",
+                "password_env": "SF_PASSWORD",
+            },
+            "sync": {"batch_size": 2, "on_error": "skip"},
+        }
+    )
+    store = DlqStore(tmp_path)
+
+    result = run_sync(
+        sync,
+        FakeSource([{"id": 1}, {"id": 2}]),
+        AmbiguousSalesforceDestination(),
+        _make_profile(),
+        tmp_path,
+        observer=DlqObserver(store, max_records=100),
+    )
+
+    assert (result.success, result.failed) == (1, 1)
+    entries = store.read("salesforce_sync")
+    assert [entry.record["id"] for entry in entries] == [1, 2]
+    assert all("could not be uniquely attributed" in entry.error_message for entry in entries)
+
+
+@pytest.mark.parametrize(
+    ("policy", "failed_results", "expected_dlq", "expected_batch_index"),
+    [
+        (
+            "update_only",
+            "sf__Id,External_Id__c,Name,Id\n,existing,Ada,003\n",
+            ["existing", "new"],
+            -1,
+        ),
+        (
+            "create_only",
+            "sf__Id,External_Id__c,Name\n,new,Bea\n",
+            ["existing", "new"],
+            -1,
+        ),
+        (
+            "update_only",
+            "sf__Id,sf__Error,External_Id__c,Name,Id\n,FIELD_ERROR,existing,Ada,003,EXTRA\n",
+            ["existing", "new"],
+            -1,
+        ),
+        (
+            "create_only",
+            "sf__Id,sf__Error,External_Id__c,Name\n,FIELD_ERROR,new,Bea,EXTRA\n",
+            ["existing", "new"],
+            -1,
+        ),
+        (
+            "update_only",
+            "sf__Id,sf__Error,External_Id__c,Name,Id\n,FIELD_ERROR,existing,Ada,003\n",
+            ["existing"],
+            0,
+        ),
+        (
+            "create_only",
+            "sf__Id,sf__Error,External_Id__c,Name\n,FIELD_ERROR,new,Bea\n",
+            ["new"],
+            1,
+        ),
+    ],
+)
+def test_staged_salesforce_failed_results_preserve_or_pinpoint_dlq(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    policy: str,
+    failed_results: str,
+    expected_dlq: list[str],
+    expected_batch_index: int,
+) -> None:
+    """Malformed strict results keep the group; valid results pinpoint one row.
+
+    The destination must return an untrusted SyncResult instead of raising, so
+    the engine can retain the whole staged group rather than losing a
+    potentially failed narrowed-write row.
+    """
+    from drt.engine.observer import DlqObserver
+    from drt.state.dlq import DlqStore
+
+    monkeypatch.setenv("SF_CLIENT_ID", "client-id")
+    monkeypatch.setenv("SF_CLIENT_SECRET", "client-secret")
+    monkeypatch.setenv("SF_USERNAME", "integration@example.com")
+    monkeypatch.setenv("SF_PASSWORD", "password")
+    sync = SyncConfig.model_validate(
+        {
+            "name": "salesforce_sync",
+            "model": "ref('contacts')",
+            "destination": {
+                "type": "salesforce_bulk",
+                "instance_url": "https://test.salesforce.com",
+                "object_name": "Contact",
+                "operation": "upsert",
+                "external_id_field": "External_Id__c",
+                "poll_interval_seconds": 0,
+                "client_id_env": "SF_CLIENT_ID",
+                "client_secret_env": "SF_CLIENT_SECRET",
+                "username_env": "SF_USERNAME",
+                "password_env": "SF_PASSWORD",
+            },
+            "sync": {"batch_size": 2, "on_error": "skip", "match_policy": policy},
+        }
+    )
+    source_records = [
+        {"External_Id__c": "existing", "Name": "Ada"},
+        {"External_Id__c": "new", "Name": "Bea"},
+    ]
+    client = MagicMock()
+
+    def response(
+        status_code: int, json_body: dict[str, object] | None = None, text: str = ""
+    ) -> MagicMock:
+        result = MagicMock()
+        result.status_code = status_code
+        result.text = text
+        result.headers = {}
+        result.json.return_value = json_body or {}
+        return result
+
+    query_results = response(200, text="Id,External_Id__c\n003,existing\n")
+    query_results.headers = {"Sforce-Locator": "null"}
+    client.post.side_effect = [
+        response(200, {"access_token": "token"}),
+        response(200, {"id": "query-1"}),
+        response(200, {"id": "ingest-1"}),
+    ]
+    client.put.return_value = response(201)
+    client.patch.return_value = response(200)
+    client.get.side_effect = [
+        response(200, {"state": "JobComplete", "numberRecordsProcessed": 0}),
+        query_results,
+        response(
+            200,
+            {"state": "JobComplete", "numberRecordsProcessed": 1, "numberRecordsFailed": 1},
+        ),
+        response(200, text=failed_results),
+    ]
+    store = DlqStore(tmp_path)
+
+    with patch("drt.destinations.salesforce_bulk.httpx.Client") as client_cls:
+        client_cls.return_value.__enter__.return_value = client
+        result = run_sync(
+            sync,
+            FakeSource(source_records),
+            SalesforceBulkDestination(),
+            _make_profile(),
+            tmp_path,
+            observer=DlqObserver(store, max_records=100),
+        )
+
+    assert (result.success, result.failed, result.skipped, result.skipped_no_match) == (0, 1, 1, 1)
+    assert result.row_errors[0].batch_index == expected_batch_index
+    assert [
+        entry.record["External_Id__c"] for entry in store.read("salesforce_sync")
+    ] == expected_dlq
 
 
 def test_incremental_staged_finalize_failure_reverts_cursor(tmp_path: Path) -> None:
@@ -2042,6 +2294,57 @@ class TestGracefulShutdown:
         assert result.success == 5
         assert result.interrupted is True
 
+    def test_interrupted_unordered_source_loses_no_rows(self, tmp_path: Path) -> None:
+        """The unread rows hold lower cursors than the batch already delivered."""
+        from drt.state.manager import StateManager
+
+        class _CursorSource:
+            def __init__(self) -> None:
+                self.floor = 0
+
+            def extract(
+                self, query: str, config: ProfileConfig, **_kwargs: object
+            ) -> Iterator[dict]:
+                for cursor in (3, 1, 2):
+                    if cursor > self.floor:
+                        yield {"id": cursor, "updated_at": cursor}
+
+            def test_connection(self, config: ProfileConfig) -> bool:
+                return True
+
+        sync = _make_sync(batch_size=1)
+        sync = sync.model_copy(
+            update={
+                "sync": sync.sync.model_copy(
+                    update={"mode": "incremental", "cursor_field": "updated_at"}
+                )
+            }
+        )
+        state = StateManager(tmp_path)
+        source = _CursorSource()
+        stop_event = threading.Event()
+        delivered: list[int] = []
+
+        for dest in (_StopAfterBatchDestination(1, stop_event), FakeDestination()):
+            saved = state.get_last_sync(sync.name)
+            source.floor = int((saved and saved.last_cursor_value) or 0)
+            run_sync(
+                sync,
+                source,
+                dest,
+                _make_profile(),
+                tmp_path,
+                state_manager=state,
+                observer=StatePersistingObserver(state, None),
+                stop_event=stop_event,
+            )
+            delivered += [row["id"] for call in dest.calls for row in call]
+            stop_event.clear()
+
+        assert set(delivered) == {1, 2, 3}
+        saved = state.get_last_sync(sync.name)
+        assert saved is not None and saved.last_cursor_value == "3"
+
     def test_stop_event_none_default_no_behavior_change(self, tmp_path: Path) -> None:
         """Backward compat: stop_event default (None) must not change behavior."""
         rows = [{"id": i} for i in range(7)]
@@ -2080,6 +2383,108 @@ class TestGracefulShutdown:
         saved = state_mgr.get_last_sync(sync.name)
         assert saved is not None
         assert saved.records_synced == 5  # partial
+
+    def test_staged_shutdown_between_batches_replays_all_rows_from_durable_cursor(
+        self, tmp_path: Path
+    ) -> None:
+        from drt.state.manager import StateManager, SyncState
+
+        stop_event = threading.Event()
+
+        class ReplayableStagedDestination:
+            def __init__(self) -> None:
+                self.records: list[dict] = []
+                self.delivered: list[dict] = []
+                self.finalize_calls = 0
+                self._stop_requested = False
+
+            def stage(
+                self,
+                records: list[dict],
+                config: DestinationConfig,
+                sync_options: SyncOptions,
+            ) -> None:
+                del config, sync_options
+                self.records.extend(records)
+                if not self._stop_requested:
+                    self._stop_requested = True
+                    stop_event.set()
+
+            def finalize(
+                self,
+                config: DestinationConfig,
+                sync_options: SyncOptions,
+            ) -> SyncResult:
+                del config, sync_options
+                self.finalize_calls += 1
+                self.delivered.extend(self.records)
+                count = len(self.records)
+                self.records.clear()
+                return SyncResult(success=count)
+
+            def reset_write_state(
+                self,
+                config: DestinationConfig,
+                sync_options: SyncOptions,
+            ) -> None:
+                del config, sync_options
+                self.records.clear()
+
+        state = StateManager(tmp_path)
+        state.save_sync(
+            SyncState(
+                sync_name="test_sync",
+                last_run_at="2026-01-01T00:00:00Z",
+                records_synced=0,
+                status="success",
+                last_cursor_value="0",
+            )
+        )
+        sync = _make_sync(batch_size=1)
+        sync = sync.model_copy(
+            update={
+                "sync": sync.sync.model_copy(
+                    update={"mode": "incremental", "cursor_field": "updated_at"}
+                )
+            }
+        )
+        destination = ReplayableStagedDestination()
+        rows = [{"id": 1, "updated_at": 1}, {"id": 2, "updated_at": 2}]
+
+        first = run_sync(
+            sync,
+            FakeSource(rows),
+            destination,
+            _make_profile(),
+            tmp_path,
+            state_manager=state,
+            observer=StatePersistingObserver(state, None),
+            stop_event=stop_event,
+        )
+
+        assert first.interrupted is True
+        assert first.success == 0  # stage() did not durably deliver anything
+        assert destination.finalize_calls == 0
+        saved = state.get_last_sync(sync.name)
+        assert saved is not None and saved.last_cursor_value == "0"
+
+        stop_event.clear()
+        second = run_sync(
+            sync,
+            FakeSource(rows),
+            destination,
+            _make_profile(),
+            tmp_path,
+            state_manager=state,
+            observer=StatePersistingObserver(state, None),
+            stop_event=stop_event,
+        )
+
+        assert second.interrupted is False
+        assert second.success == 2
+        assert [row["id"] for row in destination.delivered] == [1, 2]
+        saved = state.get_last_sync(sync.name)
+        assert saved is not None and saved.last_cursor_value == "2"
 
 
 # ---------------------------------------------------------------------------
@@ -2507,3 +2912,30 @@ class TestRunIdCorrelation:
         context = args[2] if len(args) > 2 else kwargs.get("context")
         assert context["run_id"] == "cli-77"
         assert context["sync_run_id"]  # generated, and not the placeholder ""
+
+
+class _ReplaceCapableDestination(FakeDestination):
+    def supported_modes(self) -> frozenset[str]:
+        return frozenset({"replace"})
+
+
+def test_extract_limit_refuses_replace_before_touching_the_destination(tmp_path: Path) -> None:
+    sync = _make_sync()
+    sync.sync.mode = "replace"
+    source, dest = FakeSource([{"id": 1}]), _ReplaceCapableDestination()
+
+    with pytest.raises(ValueError, match="not allowed with sync.mode: replace"):
+        run_sync(sync, source, dest, _make_profile(), tmp_path, extract_limit=1)
+
+    assert dest.calls == []
+
+
+def test_extract_limit_still_previews_a_replace_dry_run(tmp_path: Path) -> None:
+    sync = _make_sync()
+    sync.sync.mode = "replace"
+    source, dest = FakeSource([{"id": 1}, {"id": 2}]), _ReplaceCapableDestination()
+
+    result = run_sync(sync, source, dest, _make_profile(), tmp_path, dry_run=True, extract_limit=1)
+
+    assert result.failed == 0
+    assert dest.calls == []

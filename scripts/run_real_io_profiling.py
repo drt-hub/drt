@@ -61,8 +61,7 @@ def _print_artifact(artifact: RealIOProfileArtifact) -> None:
     )
     for name, bucket in result.measurements.buckets.items():
         print(
-            f"  {name} ({bucket.classification}): "
-            f"{bucket.seconds:.6f}s ({bucket.percentage:.2f}%)"
+            f"  {name} ({bucket.classification}): {bucket.seconds:.6f}s ({bucket.percentage:.2f}%)"
         )
     print(f"  {artifact.path}")
 

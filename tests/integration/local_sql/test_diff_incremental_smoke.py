@@ -569,7 +569,9 @@ def test_concurrent_runs_of_the_same_sync_never_corrupt_the_snapshot() -> None:
                 # residual window can still surface Postgres's own
                 # concurrent-DDL error class directly. Either is acceptable
                 # here; anything else would be a genuinely new failure mode.
-                _KNOWN_RACE_PGCODES = {"23505", "42P07", "42710", "42P01"}
+                # 40P01 (deadlock) is Postgres aborting one of the racing runs,
+                # which rolls that run back.
+                _KNOWN_RACE_PGCODES = {"23505", "42P07", "42710", "42P01", "40P01"}
                 for e in errors:
                     if isinstance(e, RuntimeError) and "another run of sync" in str(e):
                         continue

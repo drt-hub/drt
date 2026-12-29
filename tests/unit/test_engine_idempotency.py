@@ -15,11 +15,14 @@ from __future__ import annotations
 from collections.abc import Collection
 from pathlib import Path
 
+import pytest
+
 from drt.config.credentials import BigQueryProfile
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
 from drt.destinations.base import SyncResult
 from drt.destinations.row_errors import RowError
 from drt.engine.sync import run_sync
+from drt.state.idempotency import resolve_idempotency_key_template
 
 from .test_engine import FakeDestination, FakeSource, FakeStagedDestination
 
@@ -363,6 +366,138 @@ def test_swap_mode_replace_never_uses_the_ledger(tmp_path: Path) -> None:
     )
 
     assert not any(call[0] in ("already_delivered", "mark_delivered") for call in ledger.calls)
+
+
+@pytest.mark.parametrize(
+    "options", [{"mode": "replace"}, {"mode": "mirror"}, {"mode": "replace", "batch_size": 1}]
+)
+@pytest.mark.parametrize("explicit_key", [None, "{{ row.id }}"])
+def test_full_snapshot_modes_ignore_the_ledger(
+    tmp_path: Path, options: dict[str, object], explicit_key: str | None
+) -> None:
+    """A row hidden from replace or mirror is a row deleted from the target."""
+
+    class _Snapshot(ReplaceCapableDestination):
+        def __init__(self) -> None:
+            self.rows: list[dict] = []
+
+        def supported_modes(self) -> frozenset[str]:
+            return frozenset({"replace", "mirror"})
+
+        def load(
+            self, records: list[dict], config: DestinationConfig, sync_options: SyncOptions
+        ) -> SyncResult:
+            self.rows.extend(records)
+            return SyncResult(success=len(records))
+
+    ledger = FakeLedger(pre_delivered={"1", "2"})
+    destination = _Snapshot()
+    sync = SyncConfig.model_validate(
+        {
+            "name": "test_sync",
+            "model": "ref('table')",
+            "destination": {
+                "type": "postgres",
+                "host": "h",
+                "dbname": "d",
+                "table": "t",
+                "upsert_key": ["id"],
+            },
+            "sync": {"idempotency_key": explicit_key, **options},
+        }
+    )
+    rows = [{"id": 1}, {"id": 2}, {"id": 3}]
+    result = run_sync(
+        sync,
+        FakeSource(rows),
+        destination,
+        _make_profile(),
+        tmp_path,
+        idempotency_ledger=ledger,
+    )
+    assert destination.rows == rows
+    assert result.skipped_duplicate == 0
+    assert not any(call[0] in ("already_delivered", "mark_delivered") for call in ledger.calls)
+
+
+@pytest.mark.parametrize(
+    "destination",
+    [
+        {"type": "postgres", "host": "h", "dbname": "d", "table": "t"},
+        {"type": "mysql", "host": "h", "dbname": "d", "table": "t"},
+        {
+            "type": "bigquery",
+            "project": "p",
+            "dataset": "d",
+            "table": "t",
+            "mode": "merge",
+        },
+    ],
+    ids=lambda destination: str(destination["type"]),
+)
+def test_keyed_overwrite_delivers_every_version_of_a_row(
+    tmp_path: Path, destination: dict[str, object]
+) -> None:
+    """The default key is the upsert key, which cannot tell a changed row from an
+    unchanged one. The last step goes back to an earlier version on purpose: a key made
+    of the upsert key plus a content hash would skip it."""
+    sync = SyncConfig.model_validate(
+        {
+            "name": "test_sync",
+            "model": "ref('table')",
+            "destination": {**destination, "upsert_key": ["id"]},
+            "sync": {"mode": "upsert"},
+        }
+    )
+    ledger = FakeLedger()
+    fake = FakeDestination()
+    for plan in ("free", "team", "free"):
+        result = run_sync(
+            sync,
+            FakeSource([{"id": 1, "plan": plan}]),
+            fake,
+            _make_profile(),
+            tmp_path,
+            idempotency_ledger=ledger,
+        )
+        assert (result.success, result.skipped_duplicate) == (1, 0)
+    assert not any(call[0] in ("already_delivered", "mark_delivered") for call in ledger.calls)
+
+
+def test_explicit_key_still_applies_to_a_keyed_overwrite() -> None:
+    sync = SyncConfig.model_validate(
+        {
+            "name": "test_sync",
+            "model": "ref('table')",
+            "destination": {
+                "type": "postgres",
+                "host": "h",
+                "dbname": "d",
+                "table": "t",
+                "upsert_key": ["id"],
+            },
+            "sync": {"idempotency_key": "{{ row.id }}:{{ row.updated_at }}"},
+        }
+    )
+    assert resolve_idempotency_key_template(sync) == "{{ row.id }}:{{ row.updated_at }}"
+
+
+def test_append_with_an_upsert_key_keeps_the_default_key() -> None:
+    sync = SyncConfig.model_validate(
+        {
+            "name": "test_sync",
+            "model": "ref('table')",
+            "destination": {
+                "type": "bigquery",
+                "project": "p",
+                "dataset": "d",
+                "table": "t",
+                "mode": "insert",
+                "upsert_key": ["id"],
+            },
+        }
+    )
+    assert resolve_idempotency_key_template(sync) == "{{ row['id'] }}"
 
 
 def test_mark_delivered_never_called_when_load_raises(tmp_path: Path) -> None:

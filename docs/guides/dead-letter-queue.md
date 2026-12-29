@@ -105,6 +105,9 @@ recognise a re-sent record:
 - **Elasticsearch / OpenSearch** — set `id_field` so each document gets a
   stable `_id`; a replay re-indexes the same document (`op_type: index`)
   rather than creating a new one with an auto-generated id.
+- **Kafka** — an append-only topic cannot deduplicate a replay. A compacted topic
+  with `key_field` retains the latest value per key eventually, but live consumers
+  can still observe duplicates; use consumer deduplication or reconcile downstream.
 - **REST API and other HTTP destinations** — prefer an endpoint that upserts on
   a natural key, or one that honours an idempotency key, so a duplicate POST is
   a no-op server-side.
@@ -121,8 +124,11 @@ records what it receives) can't dedupe a replay — there, treat a re-send as
   Discord, Teams, HubSpot, Notion, Intercom, Linear, Jira, the SQL
   destinations, …). A whole-batch failure with no per-record attribution
   (e.g. a connection drop) is a re-run-the-sync situation, not a DLQ one.
-- **Staged destinations and lookup-filtered rows are not captured** in this
-  version — their original records aren't available at the point of failure.
+- Staged destinations that report per-row delivery-unknown outcomes (including
+  Salesforce Bulk and staged-upload poll timeouts) are captured in the DLQ;
+  their source watermark may advance because replay is an explicit operator
+  action. Whole-batch failures without per-record attribution still require a
+  re-run of the sync rather than a DLQ replay.
 - **`max_records` is a FIFO cap.** Past the cap, the oldest entries are
   dropped so the newest failures are always retained.
 

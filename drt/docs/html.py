@@ -16,6 +16,7 @@ import json
 import re
 import shutil
 from collections import Counter
+from datetime import datetime, timezone
 from html import escape
 from pathlib import Path
 
@@ -30,6 +31,15 @@ from drt.docs._svg import _badge, _marker_defs, _node_card, _slug, _slug_map
 from drt.docs.dag import render_dag_svg
 from drt.docs.manifest import Manifest, Sync
 
+# Large catalogs need faceted navigation; small ones are faster to scan as-is.
+# Keep this single threshold shared by rendering and tests (ADR 0019).
+SCALE_MODE_SYNC_THRESHOLD = 8
+
+
+def _source_names(sync: Sync) -> tuple[str, ...]:
+    """Authoritative source nodes, with the pre-v8 scalar as a fallback."""
+    return sync.sources or (sync.source,)
+
 
 def _ego_svg(
     sync: Sync,
@@ -40,7 +50,7 @@ def _ego_svg(
 ) -> str:
     """Static ego-graph for one sync: reads on the left, writes on the right.
 
-    Deterministic single-fan layout (no crossing possible), emitted as inline
+    Deterministic source fan-in / lookup fan-out layout, emitted as inline
     themeable SVG. Names are escaped here — the template injects with |safe.
     """
     dest_by_id = {d.name: d for d in manifest.destinations}
@@ -50,28 +60,39 @@ def _ego_svg(
     upstream = [e.from_ for e in manifest.edges if e.kind == "lookup" and e.to == sync.name]
     downstream = [e.to for e in manifest.edges if e.kind == "lookup" and e.from_ == sync.name]
 
+    source_names = _source_names(sync)
     w_card, x_l, x_m, x_r = 230, 10, 330, 650
-    rows = max(len(upstream), len(downstream))
-    height = 84 + 84 * rows
+    left_rows = len(source_names) + len(upstream)
+    rows = max(left_rows, len(downstream) + 1, 1)
+    height = 84 * rows
+    y0 = 16
     parts: list[str] = [
         f'<svg viewBox="0 0 890 {height}" width="890" height="{height}" role="img" '
         f'aria-label="Lineage for {escape(sync.name, quote=True)}">',
         _marker_defs("ego"),
     ]
 
-    # main row: source → sync → destination
-    y0 = 16
-    parts.append(
-        _node_card(
-            x_l,
-            y0,
-            w_card,
-            src_type.get(sync.source, "configured"),
-            sync.source,
-            src_type.get(sync.source, "source"),
-            f"../source/{source_slugs.get(sync.source, _slug(sync.source))}.html",
+    # Physical sources fan into the sync. A pre-v8 manifest falls back to its
+    # one scalar source, while a v8 raw-SQL model can draw every input table.
+    for i, source_name in enumerate(source_names):
+        y = 16 + 84 * i
+        parts.append(
+            _node_card(
+                x_l,
+                y,
+                w_card,
+                src_type.get(source_name, "configured"),
+                source_name,
+                src_type.get(source_name, "source"),
+                f"../source/{source_slugs.get(source_name, _slug(source_name))}.html",
+            )
         )
-    )
+        parts.append(
+            f'<path d="M{x_l + w_card},{y + 27} C{x_l + w_card + 70},{y + 27} '
+            f'{x_m - 70},{y0 + 27} {x_m - 2},{y0 + 27}" fill="none" '
+            'stroke="var(--edge)" stroke-width="1.5" marker-end="url(#ego-arr)"/>'
+        )
+
     parts.append(_node_card(x_m, y0, w_card, "", sync.name, sync.mode, None, code=True))
     dest = dest_by_id.get(sync.destination)
     dest_label = dest.label if dest else sync.destination
@@ -88,14 +109,14 @@ def _ego_svg(
         )
     )
     parts.append(
-        f'<g fill="none" stroke="var(--edge)" stroke-width="1.5" marker-end="url(#ego-arr)">'
-        f'<line x1="{x_l + w_card}" y1="{y0 + 27}" x2="{x_m - 2}" y2="{y0 + 27}"/>'
-        f'<line x1="{x_m + w_card}" y1="{y0 + 27}" x2="{x_r - 2}" y2="{y0 + 27}"/></g>'
+        f'<line x1="{x_m + w_card}" y1="{y0 + 27}" x2="{x_r - 2}" '
+        f'y2="{y0 + 27}" fill="none" stroke="var(--edge)" stroke-width="1.5" '
+        'marker-end="url(#ego-arr)"/>'
     )
 
     # upstream lookups: destination tables this sync reads, below the source column
     for i, producer in enumerate(upstream):
-        y = y0 + 84 * (i + 1)
+        y = 16 + 84 * (len(source_names) + i)
         p_sync = sync_by_name.get(producer)
         p_dest = dest_by_id.get(p_sync.destination) if p_sync else None
         label = p_dest.label if p_dest else producer
@@ -154,6 +175,8 @@ def _sync_yaml(sync: Sync) -> str:
         "destination": sync.destination,
         "mode": sync.mode,
     }
+    if sync.sources:
+        doc["sources"] = list(sync.sources)
     if sync.description:
         doc["description"] = sync.description
     if sync.tags:
@@ -198,7 +221,7 @@ _BASE = """\
        href="{{ root }}index.html">Overview</a>
     <a class="navbtn {{ 'active' if active=='dag' }}" href="{{ root }}dag.html">DAG</a>
   </nav>
-  <span class="search"><input id="drt-search" type="search" placeholder="Filter…" autocomplete="off"></span>
+  {% if active != 'overview' %}<span class="search"><input id="drt-search" type="search" placeholder="Filter…" autocomplete="off"></span>{% endif %}
 </header>
 <div class="shell">
   <aside class="sidebar">
@@ -287,6 +310,42 @@ drt docs generate # rebuild this site</pre>
   <div class="card"><div class="num">{{ nav.sources|length }}</div><div class="lbl">Sources</div></div>
   <div class="card"><div class="num">{{ nav.destinations|length }}</div><div class="lbl">Destinations</div></div>
 </div>
+<h2>Syncs</h2>
+{% if scale_mode %}
+<div class="overview-sync-filter" data-scale-filter-root>
+  <input id="drt-search" type="search" placeholder="Filter syncs…" autocomplete="off"
+    aria-label="Search syncs" aria-controls="drt-scale-filters" aria-expanded="false">
+  <div class="scale-filter-panel" id="drt-scale-filters" hidden>
+    <label>Owner
+      <select data-scale-owner><option value="">All owners</option>{% for value in scale_owners %}<option value="{{ value }}">{{ value }}</option>{% endfor %}</select>
+    </label>
+    <label>Maturity
+      <select data-scale-maturity><option value="">All maturities</option>{% for value in scale_maturities %}<option value="{{ value }}">{{ value }}</option>{% endfor %}</select>
+    </label>
+    <label>Tag
+      <select data-scale-tag><option value="">All tags</option>{% for value in scale_tags %}<option value="{{ value }}">#{{ value }}</option>{% endfor %}</select>
+    </label>
+    <button type="button" class="scale-filter-clear">Clear</button>
+    <span class="scale-filter-result" role="status" aria-live="polite"></span>
+  </div>
+</div>
+{% endif %}
+<table class="overview-sync-table" role="table">
+  <thead role="rowgroup"><tr role="row"><th scope="col" role="columnheader">Name</th><th scope="col" role="columnheader">Sources</th><th scope="col" role="columnheader">Destination</th><th scope="col" role="columnheader">Status</th><th scope="col" role="columnheader">Last run</th><th scope="col" role="columnheader">Plan coverage</th></tr></thead>
+  <tbody role="rowgroup">
+  {% for s in overview_syncs %}
+  <tr class="overview-sync-row" role="row"{% if scale_mode %} data-scale-sync data-search="{{ s.search_text }}" data-owner="{{ s.owner }}" data-maturity="{{ s.maturity }}" data-tags="{{ s.tags_json }}"{% endif %}>
+    <td role="cell" data-label="Name"><a href="sync/{{ s.slug }}.html">{{ s.name }}</a></td>
+    <td role="cell" data-label="Sources">{% for source in s.source_links %}<a href="source/{{ source.slug }}.html">{{ source.name }}</a>{{ ", " if not loop.last }}{% endfor %}</td>
+    <td role="cell" data-label="Destination">{{ s.destination_label }}</td>
+    <td role="cell" data-label="Status">{% if s.status %}<span><span class="dot" style="background:var(--{{ s.status_var }})"></span><span class="status-{{ s.status }}">{{ s.status }}</span></span>{% else %}<span class="font-mono">—</span>{% endif %}</td>
+    <td role="cell" data-label="Last run" class="font-mono">{{ s.last_run or "—" }}</td>
+    <td role="cell" data-label="Plan coverage"><span class="font-mono">{{ s.plan_status or "—" }}</span></td>
+  </tr>
+  {% endfor %}
+  </tbody>
+</table>
+{% if scale_mode %}<div class="empty overview-sync-empty" data-scale-empty hidden>No matching syncs.</div>{% endif %}
 <div class="two-col">
   <div>
     <h2>Source types</h2>
@@ -379,16 +438,17 @@ _SYNC = """\
   </div>
   <div class="kpi">
     <div class="kpi__label">Configuration</div>
-    <div>source: <code>{{ sync.source }}</code> &middot; mode: <code>{{ sync.mode }}</code></div>
+    <div>sources: {% for source in source_names %}<code>{{ source }}</code>{{ ", " if not loop.last }}{% endfor %} &middot; mode: <code>{{ sync.mode }}</code></div>
     <div class="font-mono">&rarr; {{ destination_label }}</div>
     {% if sync.meta %}<div>owner: {{ sync.meta.owner or '&mdash;'|safe }} &middot; maturity: <code>{{ sync.meta.maturity }}</code></div>{% endif %}
     {% if sync.freshness %}<div>freshness: last success within <code>{{ freshness_label }}</code></div>{% endif %}
     {% if last_plan %}<div class="font-mono">last applied plan: {{ last_plan }}</div>{% endif %}
+    {% if sync.manage_table is not none or sync.on_schema_change is not none %}<div>managed table:{% if sync.manage_table is not none %} <code>manage_table: {{ sync.manage_table|string|lower }}</code>{% endif %}{% if sync.on_schema_change is not none %} &middot; <code>on_schema_change: {{ sync.on_schema_change }}</code>{% endif %}</div>{% endif %}
   </div>
 </div>
 
 {% if sync.columns %}
-<h2>Column contract</h2>
+<h2>Column contract{% if sync.columns_source %} <span class="provenance">{{ "dbt-derived" if sync.columns_source == "dbt" else "declared" }}</span>{% endif %}</h2>
 <table>
   <tr><th>Name</th><th>Type</th><th>Description</th></tr>
   {% for column in sync.columns %}
@@ -421,7 +481,7 @@ _SYNC = """\
   <h2>Lineage</h2>
   <div class="ego">{{ ego_svg|safe }}</div>
   <p class="lede" style="font-size:12.5px;margin-top:10px">
-    Reads <a href="../source/{{ source_slug }}.html">{{ sync.source }}</a>
+    Reads {% for source in source_links %}<a href="../source/{{ source.slug }}.html">{{ source.name }}</a>{{ ", " if not loop.last }}{% endfor %}
     {%- for up in upstream %} + <a href="../destination/{{ up.slug }}.html">{{ up.label }}</a> (lookup){% endfor %} &middot;
     writes <a href="../destination/{{ destination_slug }}.html">{{ destination_label }}</a>
     {%- if downstream %} &middot; read by {% for d in downstream %}<a href="../sync/{{ d.slug }}.html">{{ d.name }}</a>{{ ", " if not loop.last }}{% endfor %}{% endif %}.
@@ -429,6 +489,10 @@ _SYNC = """\
 </div>
 
 <div class="tab-panel" data-tab="state">
+  {% if sync.plan %}
+  <h2>Planning</h2>
+  <p class="plan-coverage"><strong>drt plan:</strong> <code>{{ sync.plan.status }}</code>{% if sync.plan.reason %} &middot; {{ sync.plan.reason }}{% endif %}</p>
+  {% endif %}
   <h2>State</h2>
   {% if state %}
   <table>
@@ -440,6 +504,23 @@ _SYNC = """\
   </table>
   {% else %}
   <div class="empty">No state recorded yet. Run <code>drt run --select {{ sync.name }}</code> to populate.</div>
+  {% endif %}
+  {% if sync.runs %}
+  <h2>Run history</h2>
+  <table class="run-history">
+    <tr><th>Time (UTC)</th><th>Status</th><th>Rows</th><th>Plan ID</th><th>Guards</th><th>Replay</th>{% if show_approver %}<th>Approver</th>{% endif %}</tr>
+    {% for run in run_rows %}
+    <tr>
+      <td class="font-mono">{{ run.started_at }}</td>
+      <td><span class="status-{{ run.status }}">{{ run.status }}</span></td>
+      <td class="font-mono">{{ run.rows }}</td>
+      <td class="font-mono">{{ run.plan_id or "—" }}</td>
+      <td>{{ run.guards }}</td>
+      <td>{{ "exact" if run.exact else "—" }}</td>
+      {% if show_approver %}<td>{{ run.approved_by or "—" }}</td>{% endif %}
+    </tr>
+    {% endfor %}
+  </table>
   {% endif %}
 </div>
 {% endblock %}
@@ -480,6 +561,7 @@ _DESTINATION = (
 <div class="crumb"><a href="../index.html">Destinations</a> / {{ destination.label }}</div>
 <h1><span class="badge" style="background:{{ badge.bg }};color:{{ badge.fg }}">{{ badge.initials }}</span> {{ destination.label }}</h1>
 <p class="lede">{{ destination.type }} &middot; external &middot; fed by {{ syncs|length }} sync{{ 's' if syncs|length != 1 }}</p>
+{% if destination.plan %}<p class="plan-coverage"><strong>drt plan:</strong> <code>{{ destination.plan.status }}</code>{% if destination.plan.reason %} &middot; {{ destination.plan.reason }}{% endif %}</p>{% endif %}
 <h2>Fed by</h2>
 <table>
   <tr><th>Sync</th><th>Source</th><th>Mode</th><th>Last status</th></tr>
@@ -565,8 +647,54 @@ def render_html(
     def _status_fields(s: Sync) -> dict[str, str | None]:
         if s.state is None:
             return {"status": None, "status_var": None}
-        st = s.state.last_status
-        return {"status": st, "status_var": _status_vars.get(st, "muted")}
+        status = s.state.last_status
+        return {"status": status, "status_var": _status_vars.get(status, "muted")}
+
+    def _parse_utc(value: str | None) -> datetime | None:
+        """Parse common ISO-8601 forms for comparison without rewriting output."""
+        if not value:
+            return None
+        try:
+            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
+        except ValueError:
+            return None
+        if parsed.tzinfo is None:
+            parsed = parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+
+    def _overview_run_fields(s: Sync) -> dict[str, str | None]:
+        state_timestamp = s.state.last_sync_at if s.state else None
+        state_parsed = _parse_utc(state_timestamp)
+
+        run = s.runs[0] if s.runs else None
+        run_timestamps = (run.started_at, run.completed_at) if run else ()
+        parsed_run_timestamps = [
+            (parsed, timestamp)
+            for timestamp in run_timestamps
+            if (parsed := _parse_utc(timestamp)) is not None
+        ]
+        run_parsed, run_timestamp = (
+            max(parsed_run_timestamps, key=lambda item: item[0])
+            if parsed_run_timestamps
+            else (None, run.completed_at or run.started_at)
+            if run
+            else (None, None)
+        )
+
+        # A history entry wins ties: unlike state, it is also persisted when a
+        # failed run exits before the state observer can update its snapshot.
+        use_run = run is not None and (
+            state_timestamp is None
+            or state_parsed is None
+            or (run_parsed is not None and run_parsed >= state_parsed)
+        )
+        status = run.status if use_run and run else s.state.last_status if s.state else None
+        timestamp = run_timestamp if use_run else state_timestamp
+        return {
+            "last_run": timestamp,
+            "status": status,
+            "status_var": _status_vars.get(status, "muted") if status else None,
+        }
 
     def _badge_dict(conn_type: str) -> dict[str, str]:
         initials, bg, fg = _badge(conn_type)
@@ -594,6 +722,26 @@ def render_html(
             {"name": t, "slug": tag_slugs[t], "count": len(tag_syncs[t])} for t in sorted(tag_syncs)
         ],
     }
+    scale_syncs = {
+        s.name: {
+            "search_text": " ".join(
+                (
+                    s.name,
+                    s.description,
+                    dest_by_id[s.destination].label
+                    if s.destination in dest_by_id
+                    else s.destination,
+                    " ".join(_source_names(s)),
+                    " ".join(s.tags),
+                    s.meta.owner if s.meta and s.meta.owner else "",
+                )
+            ).lower(),
+            "owner": s.meta.owner if s.meta and s.meta.owner else "",
+            "maturity": s.meta.maturity if s.meta else "high",
+            "tags_json": json.dumps(list(s.tags), separators=(",", ":")),
+        }
+        for s in manifest.syncs
+    }
 
     # Asset payloads, shared by the default asset files and --inline embedding
     # (#818). Deterministic (constants + pygments style defs), so inline output
@@ -612,6 +760,14 @@ def render_html(
         "schema_version": manifest.schema_version,
         "profile": manifest.project.profile if manifest.project else "",
         "nav": nav,
+        "scale_mode": len(manifest.syncs) >= SCALE_MODE_SYNC_THRESHOLD,
+        "scale_owners": sorted(
+            {s.meta.owner for s in manifest.syncs if s.meta is not None and s.meta.owner}
+        ),
+        "scale_maturities": sorted(
+            {s.meta.maturity if s.meta is not None else "high" for s in manifest.syncs}
+        ),
+        "scale_tags": sorted(tag_syncs),
         # Single-object bundle (#821): pages render as fragments (main only) so
         # the builder can assemble them into one document; default is the full
         # per-page "base" layout.
@@ -694,13 +850,21 @@ def render_html(
             .replace("&", "\\u0026")
         )
 
-    # index.html — overview with type-distribution bars + recent runs.
+    # index.html — overview with sync catalog, type-distribution bars + recent runs.
     # Bars count *syncs* by the type of their source / destination (how many
     # syncs read from bigquery, write to postgres, …) — more telling than the
     # bare node count, and matches the ADR #500 mockup.
     src_type = {s.name: s.type for s in manifest.sources}
     dst_type = {d.name: d.type for d in manifest.destinations}
-    source_type_counts = dict(Counter(src_type.get(s.source, s.source) for s in manifest.syncs))
+    source_type_counts = dict(
+        Counter(
+            source_type
+            for sync in manifest.syncs
+            for source_type in dict.fromkeys(
+                src_type.get(source_name, source_name) for source_name in _source_names(sync)
+            )
+        )
+    )
     destination_type_counts = dict(
         Counter(dst_type.get(s.destination, s.destination) for s in manifest.syncs)
     )
@@ -719,6 +883,28 @@ def render_html(
         }
         for s in runs_with_state[:10]
     ]
+    overview_syncs = []
+    for s in manifest.syncs:
+        destination = dest_by_id.get(s.destination)
+        scale = scale_syncs[s.name]
+        plan = s.plan if s.plan is not None else (destination.plan if destination else None)
+        overview_syncs.append(
+            {
+                "name": s.name,
+                "slug": sync_slugs[s.name],
+                "source_links": [
+                    {
+                        "name": source_name,
+                        "slug": source_slugs.get(source_name, _slug(source_name)),
+                    }
+                    for source_name in _source_names(s)
+                ],
+                "destination_label": destination.label if destination else s.destination,
+                "plan_status": plan.status if plan else None,
+                **_overview_run_fields(s),
+                **scale,
+            }
+        )
     emit(
         "index.html",
         env.get_template("index").render(
@@ -729,6 +915,7 @@ def render_html(
             source_type_counts=source_type_counts,
             destination_type_counts=destination_type_counts,
             recent_runs=recent_runs,
+            overview_syncs=overview_syncs,
             data_json=dumps(
                 {
                     "project": common["project_name"],
@@ -763,6 +950,13 @@ def render_html(
     yaml_texts = sync_yaml_texts or {}
     yaml_formatter = HtmlFormatter(cssclass="highlight", linenos="table")
     for s in manifest.syncs:
+        source_links = [
+            {
+                "name": source_name,
+                "slug": source_slugs.get(source_name, _slug(source_name)),
+            }
+            for source_name in _source_names(s)
+        ]
         entry = yaml_texts.get(s.name)
         yaml_path, raw_yaml = entry if entry is not None else (None, None)
         yaml_text = raw_yaml if raw_yaml is not None else _sync_yaml(s)
@@ -796,6 +990,32 @@ def render_html(
             for e in manifest.edges
             if e.kind == "lookup" and e.from_ == s.name
         ]
+        run_rows: list[dict[str, object]] = []
+        for run in s.runs:
+            tripped = run.guards.get("tripped", []) if run.guards else []
+            guard_names = [str(item.get("guard", "guard")) for item in tripped]
+            if guard_names:
+                guard_outcome = "tripped: " + ", ".join(guard_names)
+                if run.guards and run.guards.get("forced"):
+                    guard_outcome += " (forced)"
+            elif run.guards is not None:
+                guard_outcome = "passed"
+            else:
+                guard_outcome = "—"
+            rows = f"{run.records_synced} synced"
+            if run.records_failed:
+                rows += f" · {run.records_failed} failed"
+            run_rows.append(
+                {
+                    "started_at": run.started_at,
+                    "status": run.status,
+                    "rows": rows,
+                    "plan_id": run.plan_id,
+                    "guards": guard_outcome,
+                    "exact": run.exact,
+                    "approved_by": run.approved_by,
+                }
+            )
         emit(
             f"sync/{sync_slugs[s.name]}.html",
             env.get_template("sync").render(
@@ -804,11 +1024,14 @@ def render_html(
                 root="../",
                 current_slug=sync_slugs[s.name],
                 sync=s,
-                source_slug=source_slugs.get(s.source, _slug(s.source)),
+                source_links=source_links,
+                source_names=[source["name"] for source in source_links],
                 destination_slug=dest_slugs.get(s.destination, _slug(s.destination)),
                 destination_label=dest.label if dest else s.destination,
                 freshness_label=_duration_label(s.freshness.max_age_seconds) if s.freshness else "",
                 last_plan=next((run.plan_id for run in s.runs if run.plan_id), None),
+                run_rows=run_rows,
+                show_approver=any(run.approved_by for run in s.runs),
                 yaml_html=yaml_html,
                 yaml_is_raw=raw_yaml is not None,
                 yaml_path=yaml_path,
@@ -835,7 +1058,7 @@ def render_html(
                 **_status_fields(s),
             }
             for s in manifest.syncs
-            if s.source == src.name
+            if src.name in _source_names(s)
         ]
         emit(
             f"source/{source_slugs[src.name]}.html",
@@ -858,7 +1081,7 @@ def render_html(
             {
                 "name": s.name,
                 "slug": sync_slugs[s.name],
-                "source": s.source,
+                "source": ", ".join(_source_names(s)),
                 "mode": s.mode,
                 **_status_fields(s),
             }

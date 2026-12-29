@@ -702,6 +702,8 @@ def serve(
     hmac_tolerance: int = 300,
     oidc_audience: str | None = None,
     oidc_email: str | None = None,
+    allow_hooks: bool = False,
+    allow_ai_execution: bool = False,
 ) -> None:
     """Start the webhook server (blocking).
 
@@ -710,8 +712,11 @@ def serve(
     """
     from pathlib import Path
 
+    from pydantic import ValidationError
+
     from drt.config.base import ProjectConfig
-    from drt.config.parser import load_project
+    from drt.config.credentials import secrets_project_dir
+    from drt.config.parser import format_validation_error, load_project
     from drt.state.factory import build_state_bundle
 
     if auth_scheme == "auto":
@@ -727,28 +732,38 @@ def serve(
         oidc_email=oidc_email,
     )
 
-    project_path = Path(project_dir)
-    project = (
-        load_project(project_path)
-        if (project_path / "drt_project.yml").exists()
-        else ProjectConfig(name="drt")
-    )
-    state_manager = build_state_bundle(project, project_path).state
+    project_path = Path(project_dir).resolve()
+    with secrets_project_dir(project_path):
+        try:
+            project = (
+                load_project(project_path)
+                if (project_path / "drt_project.yml").exists()
+                else ProjectConfig(name="drt")
+            )
+        except ValidationError as exc:
+            raise ValueError(format_validation_error(exc)) from None
+        state_manager = build_state_bundle(project, project_path).state
 
     def runner(sync_name: str, dry_run: bool) -> dict[str, Any]:
-        from drt.integrations._runner import run_drt_sync
+        from drt.integrations._runner import run_served_sync
 
-        return run_drt_sync(
+        return run_served_sync(
             sync_name=sync_name,
-            project_dir=project_dir,
+            project_dir=str(project_path),
             dry_run=dry_run,
+            profile=None,
             state_manager=state_manager,
+            allow_hooks=allow_hooks,
+            allow_ai_execution=allow_ai_execution,
         )
 
     def sync_exists(name: str) -> bool:
-        from drt.config.parser import load_syncs
+        from drt.config.parser import format_validation_error, load_syncs
 
-        return any(s.name == name for s in load_syncs(Path(project_dir)))
+        try:
+            return any(s.name == name for s in load_syncs(project_path))
+        except ValidationError as exc:
+            raise ValueError(format_validation_error(exc)) from None
 
     scheduler = SyncScheduler(runner)
     handler = make_handler(auth, scheduler, sync_exists)

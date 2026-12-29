@@ -80,7 +80,7 @@ Three tables, created under `managed_schema`, one per persistence surface:
 These are drt-managed tables — do not write to them directly except for read-only observability
 queries. Their exact columns are not a stable public API.
 
-### Optional history columns (`guards`, `plan_id`, `approved_by`, `exact`)
+### Optional history columns (`guards`, `plan_id`, `approved_by`, `exact`, `ddl`)
 
 `_drt_history` can carry **optional, additive columns** for fields that were added to
 `HistoryEntry` after your table was created. The first is `guards` (a `TEXT`/`STRING` column holding
@@ -88,7 +88,8 @@ JSON): a forced run-time change-guard override, recorded as `{"tripped": [...], 
 is also kept in `target/drt/run_results.json` and in local or GCS/S3 object-store history. `plan_id` and
 `approved_by` (same column type) record which reviewed plan a `drt apply` run applied and who approved it;
 `exact` is JSON text (`true`) when that apply replayed an encrypted payload. They stay empty for an
-ordinary `drt run`.
+ordinary `drt run`. `ddl` is JSON text containing the managed-destination-table statements that the
+run executed; it is absent when the run executed no DDL.
 
 How an existing table is handled — it is *your* table, and the role drt connects with may not be
 allowed to alter it:
@@ -100,7 +101,7 @@ allowed to alter it:
 - **Cannot be added** (no `ALTER` privilege): drt logs one warning and carries on without the column.
   History is best-effort, so this never fails a sync or `drt status --history`. To record it anyway,
   add a `TEXT` (`STRING` on Databricks and BigQuery) column named `guards`, `plan_id`, `approved_by`
-  or `exact` yourself.
+  `exact` or `ddl` yourself.
 - Pre-provisioned tables (the escape hatch below) need no change: the columns in the `CREATE TABLE`
   examples still work as they are, and these columns are simply optional extras.
 
@@ -382,6 +383,34 @@ against `gcs`/`s3`'s own behavior rather than solved here:
   statements. `drt/engine/observer.py`'s single-process monotonicity check does not close this
   cross-process window for any backend; it needs a compare-and-set primitive none of the four
   backends' `StateStore` implementations currently have.
+
+### The idempotency ledger and full snapshots
+
+`state.idempotency` skips rows that an earlier run already delivered. `mode: replace` and
+`mode: mirror` delete every row a run does not send, so drt does not use the ledger for
+them. Versions 1.0.0 to 1.4.3 did use it with `mirror` and with `replace_strategy:
+truncate`: the second run removed the rows it had skipped and still reported success. If
+you used that combination, upgrade and run the sync once more; the full snapshot restores
+the missing rows.
+
+### The idempotency ledger and destinations that overwrite by key
+
+The ledger prevents duplicates at destinations that append or send messages. PostgreSQL,
+MySQL and any destination with `mode: merge` overwrite by `upsert_key`, so sending a row
+again is harmless, and drt does not use the ledger for them by default. Versions 1.0.0 to
+1.4.3 did, with `upsert_key` as the ledger key: once a row had been delivered, later
+changes to it were skipped until the ledger entry expired after seven days. If you used
+that combination, upgrade and run the sync once more. A sync that extracts only changes
+(`mode: incremental` or `incremental_strategy: diff`) does not read the skipped changes
+again by itself, so reload those rows with a full run.
+
+Outside `replace` and `mirror`, an explicit `sync.idempotency_key` still applies, and so
+does the `upsert_key` default for destinations that append. The exceptions are
+`staged_upload` and `salesforce_bulk`, which never use the ledger: they confirm delivery
+only once, for the whole job. A row whose key was already delivered is skipped even when
+other columns changed. To deliver changes too, put a
+column that changes with the row in the key:
+`idempotency_key: "{{ row.id }}:{{ row.updated_at }}"`.
 
 ## Project state and sync watermarks are independent
 

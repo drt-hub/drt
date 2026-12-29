@@ -12,7 +12,7 @@ Guide the user through initializing a new drt project.
    pip install drt-core[clickhouse]     # ClickHouse source
    pip install drt-core[snowflake]      # Snowflake source
    pip install drt-core[databricks]     # Databricks source
-   pip install drt-core[sqlserver]      # SQL Server source
+   pip install drt-core[sqlserver]      # SQL Server source or destination
    pip install drt-core[deltalake]     # Delta Lake source
    pip install drt-core[iceberg]       # Iceberg source
    ```
@@ -117,6 +117,20 @@ Guide the user through initializing a new drt project.
 - `drt status` shows recent run results; `drt status --output json` is the CI-friendly form.
 - Every `drt run` that resolves syncs also writes `target/drt/run_results.json`; `--target-path` relocates it for CI artifact upload.
 - PR CI can generate a schema-v3 manifest and run only changed definitions with `--select state:modified --state <manifest.json>` (also valid on build/test/validate).
-- `drt docs generate` (v0.7.11+) renders a static HTML catalog of your project — every sync, its model, destination, and a lineage DAG — to `target/docs/`. Labels are docs-safe by default (endpoints/emails/phones stripped, #696); add `--format mermaid` or `--format json` for other outputs.
+- `drt docs generate` (v0.7.11+) renders a static HTML catalog of your project — every sync, its model, destination, and a lineage DAG — to `target/docs/`. Labels are docs-safe by default (endpoints/emails/phones stripped, #696); add `--format mermaid` or `--format json` for other outputs. Since v1.3.1 each sync page also shows recent run history, `drt plan` coverage and whether its column contract is hand-written or dbt-derived; large projects get an owner/maturity/tag filter.
 - For non-US BigQuery datasets, set `location` in `profiles.yml` (e.g. `"EU"`, `"asia-northeast1"`).
 - Want to try drt without installing locally? Open the repo in GitHub Codespaces — the devcontainer ships drt + a seeded DuckDB warehouse + the `duckdb_to_rest` template pre-scaffolded.
+
+## Windowed backfill rollout
+
+`sync.backfill: {window, start, end?}` is only for `mode: incremental` cursor syncs using a non-empty `destination.upsert_key` and the proven keyed merge/upsert backfill capability on PostgreSQL, MySQL, Snowflake, Databricks, or BigQuery; Snowflake, Databricks, and BigQuery also require `destination.mode: merge`. It is not for `incremental_strategy: diff`, blind/API/message/file destinations, or unsupported connectors. It executes only through `drt run` and MCP `drt_run_sync`. Dry-run/diff, `--limit`, `--cursor-value`, `--full-refresh`, build, serve, library calls, Airflow/Prefect/Dagster, test, plan/apply, exact replay, and retry are unsupported and must be reported as refusals, not workarounds. Use `drt state reset`, never hand-edit checkpoint files; same-sync concurrent runs and downgrading against backfill-written state are unsupported.
+
+SQL hooks and realtime AI use the shared invocation preparation in `drt run`,
+MCP `drt_run_sync`, and `drt serve`. MCP and serve require server-owner
+process flags (`--allow-hooks` and/or `--allow-ai-execution`); those flags are
+not request arguments and default to off. Never ask a client to provide an
+opt-in in the MCP payload. Airflow, Prefect and dagster-drt remain fail-closed,
+and dry-run never executes hooks. With `--allow-ai-execution`, an AI dry-run may
+call the provider's token-count endpoint for rendered prompts but never
+generates model output; without that setting, `sync.ai` is rejected before
+source extraction.

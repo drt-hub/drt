@@ -28,9 +28,12 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from drt import __version__
+
+if TYPE_CHECKING:
+    from drt.mcp._context import DescriptorSafeManifestPath
 
 _DURATION = re.compile(r"^(\d+)([smhd])$")
 _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
@@ -72,8 +75,9 @@ class LoadedExactPayload:
 class _ExactReplaySource:
     """In-memory source whose rows already passed source-side transforms."""
 
-    def __init__(self, rows: list[dict[str, Any]]) -> None:
+    def __init__(self, rows: list[dict[str, Any]], column_types: dict[str, str]) -> None:
         self._rows = rows
+        self._column_types = column_types
 
     def extract(
         self,
@@ -88,6 +92,10 @@ class _ExactReplaySource:
 
     def test_connection(self, _config: Any) -> bool:
         return True
+
+    def source_column_types(self) -> dict[str, str]:
+        """Reproduce only config-declared types; cursor metadata was not sealed."""
+        return dict(self._column_types)
 
 
 def _exact_replay_sync(sync: Any) -> Any:
@@ -419,6 +427,7 @@ def apply_plan(
     cursor_value: str | None = None,
     cli_vars: dict[str, Any] | None = None,
     profile_name: str | None = None,
+    manifest_path: Path | DescriptorSafeManifestPath | None = None,
     json_output: bool = False,
     notify: Callable[[str], None] | None = None,
     expect_plan_id: str | None = None,
@@ -475,6 +484,7 @@ def apply_plan(
                 redact_keys=bool(doc["options"]["redact_keys"]),
                 cli_vars=cli_vars,
                 profile_name=profile_name,
+                manifest_path=manifest_path,
                 project_dir=project_dir,
                 preflight=preflight,
             )
@@ -485,6 +495,7 @@ def apply_plan(
                 cursor_value=cursor_value,
                 cli_vars=cli_vars,
                 profile_name=profile_name,
+                manifest_path=manifest_path,
                 project_dir=project_dir,
                 preflight=preflight,
             )
@@ -509,6 +520,18 @@ def apply_plan(
         raise ApplyRefused(
             "The incremental watermark moved since the plan was made, so the plan covers a "
             "different window. Re-run `drt plan`."
+        )
+    if current.ddl != doc.get("ddl", []):
+        if exact:
+            raise ApplyRefused(
+                "Exact replay could not reproduce the plan's DDL. The destination schema may "
+                "have changed, or the plan may have depended on source cursor type metadata, "
+                "which is not stored in the replay payload. Declare managed columns and portable "
+                "types in sync.columns, then re-run `drt plan --include-values`."
+            )
+        raise ApplyRefused(
+            "The destination schema changed since the plan was made, so the DDL preview no "
+            "longer matches. Re-run `drt plan`."
         )
 
     planned_api_reads = doc.get("api_reads")
@@ -619,9 +642,20 @@ def apply_plan(
 
     started_at = datetime.now(timezone.utc).isoformat()
     t0 = time.monotonic()
+    from drt.engine.contract import declared_destination_types
+
+    exact_column_types = declared_destination_types(
+        ctx_plan.sync.columns,
+        ctx_plan.sync.sync.field_mappings,
+        ctx_plan.sync.sync.mask,
+    )
     replay_sync = _exact_replay_sync(ctx_plan.sync) if exact else ctx_plan.sync
     ctx = _RunContext(
-        source=_ExactReplaySource(exact_records or []) if exact else get_source(ctx_plan.profile),
+        source=(
+            _ExactReplaySource(exact_records or [], exact_column_types)
+            if exact
+            else get_source(ctx_plan.profile)
+        ),
         state_mgr=state_bundle.state,
         history_mgr=state_bundle.history,
         dlq_store=state_bundle.dlq,
@@ -636,6 +670,7 @@ def apply_plan(
         vars=ctx_plan.project_vars,
         query_tagging=project.query_tagging,
         run_id=run_id,
+        hook_entry_point="drt apply",
         # Verification already re-diffed these exact rows against the live
         # destination. Ledger filtering would make delivery disagree with the
         # verified plan and could turn a required write into a silent skip.
@@ -651,6 +686,7 @@ def apply_plan(
         approved_by=approved_by or None,
         exact=True if exact else None,
         project_dir=project_dir,
+        project=project,
     )
     try:
         _name, entry, had_error = _run_one(replay_sync, ctx, ctx_plan.profile)

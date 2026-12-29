@@ -75,6 +75,25 @@ code,pre,.mono { font-family:var(--mono); }
   border:1px solid var(--line); background:var(--surface); color:var(--fg);
   border-radius:6px; padding:5px 10px; font-size:13px; width:240px;
 }
+.overview-sync-filter { position:relative; margin:0 0 12px; width:min(100%, 320px); }
+.overview-sync-filter > input {
+  border:1px solid var(--line); background:var(--surface); color:var(--fg);
+  border-radius:6px; padding:7px 10px; font-size:13px; width:100%;
+}
+.scale-filter-panel {
+  position:absolute; left:0; top:calc(100% + 8px); z-index:5;
+  width:min(680px, calc(100vw - 32px));
+  display:flex; align-items:end; gap:10px; padding:12px; border:1px solid var(--line);
+  border-radius:var(--radius); background:var(--surface); box-shadow:0 10px 30px rgba(15,17,21,.12);
+}
+.scale-filter-panel[hidden] { display:none; }
+.scale-filter-panel label { display:grid; gap:3px; color:var(--muted); font-size:11px; font-weight:600; }
+.scale-filter-panel select, .scale-filter-clear {
+  border:1px solid var(--line); border-radius:6px; background:var(--surface); color:var(--fg);
+  padding:5px 8px; font:12px var(--sans);
+}
+.scale-filter-clear { cursor:pointer; }
+.scale-filter-result { margin-left:auto; align-self:center; color:var(--muted); font-size:12px; white-space:nowrap; }
 
 /* layout */
 .shell { display:flex; }
@@ -126,7 +145,7 @@ pre.code { background:var(--surface); border:1px solid var(--line); border-radiu
 .search-empty { color:var(--muted); font-size:12.5px; font-style:italic; padding:2px 4px; }
 
 @media print {
-  .topbar, .sidebar, .skip, .copy-btn, .expand-btn, .tabs { display:none !important; }
+  .topbar, .sidebar, .skip, .copy-btn, .expand-btn, .tabs, .overview-sync-filter { display:none !important; }
   .js .tab-panel:not(.active) { display:block !important; }
   .js .collapsible:not(.open) .codebody { max-height:none !important; }
   .js .collapsible:not(.open) .codebody::after { display:none !important; }
@@ -155,6 +174,23 @@ td.right, th.right { text-align:right; }
 .kpi__error { font-family:var(--mono); font-size:11.5px; color:var(--error); margin-top:4px;
   overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
 .yaml-note { font-size:12px; color:var(--muted); font-style:italic; margin-top:8px; }
+.provenance { font-size:10px; text-transform:none; letter-spacing:0; color:var(--brand-700);
+  background:var(--brand-50); border-radius:999px; padding:2px 7px; vertical-align:1px; }
+.plan-coverage, .managed-table { color:var(--muted); font-size:12.5px; }
+.overview-sync-table { table-layout:fixed; }
+.overview-sync-table th:nth-child(1) { width:17%; }
+.overview-sync-table th:nth-child(2) { width:13%; }
+.overview-sync-table th:nth-child(3) { width:22%; }
+.overview-sync-table th:nth-child(4) { width:11%; }
+.overview-sync-table th:nth-child(5) { width:20%; }
+.overview-sync-table th:nth-child(6) { width:17%; }
+.overview-sync-table td { overflow-wrap:anywhere; }
+.overview-sync-row[hidden] { display:none; }
+.overview-sync-empty { padding:18px; }
+@media (prefers-color-scheme: dark) {
+  .overview-sync-table a { color:var(--brand-400); }
+}
+:root[data-theme="dark"] .overview-sync-table a { color:var(--brand-400); }
 
 /* code block chrome — header bar + line numbers + collapse */
 .codeblock { border:1px solid var(--line); border-radius:var(--radius); overflow:hidden; position:relative; }
@@ -211,7 +247,7 @@ td.right, th.right { text-align:right; }
 .dag svg .mono { font-family:var(--mono); }
 .group a .count { float:right; }
 
-@media (max-width:860px) {
+@media screen and (max-width:860px) {
   .cards, .two-col { grid-template-columns:1fr; }
   .sidebar { display:none; }
   .topbar { flex-wrap:wrap; row-gap:6px; padding:10px 12px; }
@@ -219,6 +255,30 @@ td.right, th.right { text-align:right; }
   .search { display:none; }  /* filters the sidebar, which is hidden here — restore with the real search UX */
   .main { padding:20px 14px; }
   table { display:block; overflow-x:auto; white-space:nowrap; }
+  .overview-sync-filter { width:100%; }
+  .scale-filter-panel { align-items:stretch; flex-direction:column; width:100%; }
+  .scale-filter-panel label { width:100%; }
+  .scale-filter-result { margin-left:0; align-self:auto; }
+  .overview-sync-table { display:block; white-space:normal; overflow:visible; }
+  .overview-sync-table thead {
+    position:absolute; width:1px; height:1px; padding:0; margin:-1px;
+    overflow:hidden; clip:rect(0, 0, 0, 0); white-space:nowrap; border:0;
+  }
+  .overview-sync-table tbody { display:grid; gap:10px; }
+  .overview-sync-table tr {
+    display:block; border:1px solid var(--line); border-radius:var(--radius);
+    padding:6px 12px; background:var(--surface);
+  }
+  .overview-sync-table tr[hidden] { display:none; }
+  .overview-sync-table td {
+    display:grid; grid-template-columns:108px minmax(0, 1fr); gap:10px;
+    padding:7px 0; border-bottom:1px solid var(--line); min-width:0;
+  }
+  .overview-sync-table td:last-child { border-bottom:0; }
+  .overview-sync-table td::before {
+    content:attr(data-label); color:var(--muted); font-weight:600;
+  }
+  .overview-sync-table a { overflow-wrap:anywhere; }
   .kv { grid-template-columns:120px 1fr; }
 }
 """
@@ -247,11 +307,77 @@ APP_JS = """\
     });
   }
 
-  // Filter sidebar links by text.
+  // Filter the overview sync table in scale mode; elsewhere filter sidebar links.
   function wireSearch() {
     var input = document.getElementById("drt-search");
     if (!input) return;
+    var scaleRoot = input.closest("[data-scale-filter-root]");
     var sidebar = document.querySelector(".sidebar");
+    if (scaleRoot) {
+      var emptyMsg = document.querySelector("[data-scale-empty]");
+      var panel = scaleRoot.querySelector(".scale-filter-panel");
+      var owner = scaleRoot.querySelector("[data-scale-owner]");
+      var maturity = scaleRoot.querySelector("[data-scale-maturity]");
+      var tag = scaleRoot.querySelector("[data-scale-tag]");
+      var result = scaleRoot.querySelector(".scale-filter-result");
+      var clear = scaleRoot.querySelector(".scale-filter-clear");
+      var suppressPanelOpen = false;
+      var escaping = false;
+      function openPanel() {
+        if (suppressPanelOpen) return;
+        panel.hidden = false;
+        input.setAttribute("aria-expanded", "true");
+      }
+      function applyScaleFilters() {
+        var q = input.value.trim().toLowerCase();
+        var ownerValue = owner.value;
+        var maturityValue = maturity.value;
+        var tagValue = tag.value;
+        var visible = 0;
+        document.querySelectorAll(".overview-sync-table [data-scale-sync]").forEach(function (row) {
+          var tags = JSON.parse(row.getAttribute("data-tags") || "[]");
+          var hit = (!q || (row.getAttribute("data-search") || "").indexOf(q) !== -1) &&
+            (!ownerValue || row.getAttribute("data-owner") === ownerValue) &&
+            (!maturityValue || row.getAttribute("data-maturity") === maturityValue) &&
+            (!tagValue || tags.indexOf(tagValue) !== -1);
+          row.hidden = !hit;
+          if (hit) visible += 1;
+        });
+        result.textContent = visible + (visible === 1 ? " sync" : " syncs");
+        if (emptyMsg) emptyMsg.hidden = visible > 0;
+      }
+      input.addEventListener("focus", openPanel);
+      input.addEventListener("input", function () {
+        // A search input's native Escape clears its value and fires `input` right after the
+        // keydown; that must not reopen the panel the same Escape just closed.
+        if (!escaping) openPanel();
+        applyScaleFilters();
+      });
+      [owner, maturity, tag].forEach(function (select) {
+        select.addEventListener("change", applyScaleFilters);
+      });
+      clear.addEventListener("click", function () {
+        input.value = "";
+        owner.value = "";
+        maturity.value = "";
+        tag.value = "";
+        applyScaleFilters();
+        input.focus();
+      });
+      scaleRoot.addEventListener("keydown", function (event) {
+        if (event.key === "Escape") {
+          panel.hidden = true;
+          input.setAttribute("aria-expanded", "false");
+          suppressPanelOpen = true;
+          escaping = true;
+          setTimeout(function () { escaping = false; }, 0);
+          input.focus();
+          suppressPanelOpen = false;
+        }
+      });
+      applyScaleFilters();
+      return;
+    }
     var emptyMsg = null;
     if (sidebar) {
       emptyMsg = document.createElement("div");
@@ -333,6 +459,8 @@ APP_JS = """\
         target = document.getElementById("overview");
       }
       pages.forEach(function (p) { p.classList.toggle("active", p === target); });
+      var scaleRoot = document.querySelector("[data-scale-filter-root]");
+      if (scaleRoot) scaleRoot.hidden = id !== "overview";
       document.querySelectorAll(".sidebar a, .topnav a").forEach(function (a) {
         a.classList.toggle("current", a.getAttribute("href") === "#" + id);
       });

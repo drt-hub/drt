@@ -53,6 +53,7 @@ _TYPE_TO_EXTRA: dict[str, str] = {
     "s3": "s3",
     "snowflake": "snowflake",
     "sqlserver": "sqlserver",
+    "kafka": "kafka",
     "sqs": "sqs",
 }
 

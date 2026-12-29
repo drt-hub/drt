@@ -11,10 +11,12 @@ import pytest
 from drt.config.models import (
     ClickHouseDestinationConfig,
     DatabricksDestinationConfig,
+    DuckDBDestinationConfig,
     MySQLDestinationConfig,
     PostgresDestinationConfig,
     RestApiDestinationConfig,
     SnowflakeDestinationConfig,
+    SQLServerDestinationConfig,
 )
 from drt.destinations.query import (
     execute_test_query,
@@ -38,10 +40,11 @@ from drt.destinations.query import (
 # ---------------------------------------------------------------------------
 
 
-def test_queryable_destination_isinstance_all_five_sql_dialects() -> None:
+def test_queryable_destination_isinstance_all_sql_destinations() -> None:
     from drt.destinations.base import QueryableDestination
     from drt.destinations.clickhouse import ClickHouseDestination
     from drt.destinations.databricks import DatabricksDestination
+    from drt.destinations.duckdb import DuckDBDestination
     from drt.destinations.mysql import MySQLDestination
     from drt.destinations.postgres import PostgresDestination
     from drt.destinations.snowflake import SnowflakeDestination
@@ -51,6 +54,19 @@ def test_queryable_destination_isinstance_all_five_sql_dialects() -> None:
     assert isinstance(ClickHouseDestination(), QueryableDestination)
     assert isinstance(SnowflakeDestination(), QueryableDestination)
     assert isinstance(DatabricksDestination(), QueryableDestination)
+    assert isinstance(DuckDBDestination(), QueryableDestination)
+
+
+def test_duckdb_is_queryable_and_quotes_table_name() -> None:
+    config = DuckDBDestinationConfig(
+        type="duckdb",
+        database="warehouse.duckdb",
+        table="analytics.users",
+        mode="merge",
+        upsert_key=["id"],
+    )
+    assert is_queryable(config) is True
+    assert get_table_name(config) == '"analytics"."users"'
 
 
 def test_queryable_destination_isinstance_false_for_non_sql_destination() -> None:
@@ -416,6 +432,19 @@ def _databricks_config(**overrides: Any) -> DatabricksDestinationConfig:
     return DatabricksDestinationConfig.model_validate(defaults)
 
 
+def _sqlserver_config(**overrides: Any) -> SQLServerDestinationConfig:
+    defaults: dict[str, Any] = {
+        "type": "sqlserver",
+        "host": "localhost",
+        "database": "test",
+        "table": "dbo.users",
+        "upsert_key": ["id"],
+        "introspect_schema": False,
+    }
+    defaults.update(overrides)
+    return SQLServerDestinationConfig.model_validate(defaults)
+
+
 def _plain_conn(cursor: MagicMock) -> MagicMock:
     """Fake conn whose .cursor() returns the cursor directly (pg / mysql)."""
     conn = MagicMock()
@@ -540,6 +569,129 @@ def test_fetch_rows_clickhouse_empty_columns_uses_result_column_names() -> None:
         )
 
     assert rows == [{"id": 1, "name": "alice"}, {"id": 2, "name": "bob"}]
+
+
+def test_fetch_failing_rows_sqlserver_uses_top_and_cursor_metadata() -> None:
+    cursor = MagicMock()
+    cursor.description = [("id", None), ("name", None)]
+    cursor.fetchall.return_value = [(1, "alice")]
+    conn = _plain_conn(cursor)
+
+    with patch("drt.destinations.sqlserver.SQLServerDestination._connect", return_value=conn):
+        rows = fetch_failing_rows(_sqlserver_config(), "SELECT * FROM users", 3)
+
+    assert rows == [{"id": 1, "name": "alice"}]
+    assert cursor.execute.call_args.args[0] == (
+        "SELECT TOP 3 * FROM (SELECT * FROM users) AS _drt_sample"
+    )
+    conn.close.assert_called_once()
+
+
+def test_fetch_rows_sqlserver_uses_explicit_or_cursor_columns() -> None:
+    cursor = MagicMock()
+    cursor.description = [("id", None), ("name", None)]
+    cursor.fetchall.side_effect = [[(1, "alice")], [(2, "bob")]]
+    conn = _plain_conn(cursor)
+
+    with patch("drt.destinations.sqlserver.SQLServerDestination._connect", return_value=conn):
+        assert fetch_rows(_sqlserver_config(), "SELECT * FROM users", []) == [
+            {"id": 1, "name": "alice"}
+        ]
+        assert fetch_rows(_sqlserver_config(), "SELECT id, name FROM users", ["id", "name"]) == [
+            {"id": 2, "name": "bob"}
+        ]
+    assert conn.close.call_count == 2
+
+
+def test_fetch_rows_by_keys_sqlserver_is_parameterized_batched_and_quoted() -> None:
+    cursor = MagicMock()
+    cursor.fetchall.side_effect = [[(1, "alice"), (2, "bob")], [(3, "carol")]]
+    conn = _plain_conn(cursor)
+
+    with patch("drt.destinations.sqlserver.SQLServerDestination._connect", return_value=conn):
+        rows = fetch_rows_by_keys(
+            _sqlserver_config(),
+            key_cols=["id"],
+            key_tuples=[(1,), (2,), (3,)],
+            columns=["id", "name"],
+            batch_size=2,
+        )
+
+    assert rows == [
+        {"id": 1, "name": "alice"},
+        {"id": 2, "name": "bob"},
+        {"id": 3, "name": "carol"},
+    ]
+    first_sql, first_params = cursor.execute.call_args_list[0].args
+    assert first_sql == "SELECT [id], [name] FROM [dbo].[users] WHERE [id] IN (%s, %s)"
+    assert first_params == [1, 2]
+    second_sql, second_params = cursor.execute.call_args_list[1].args
+    assert "[id] IN (%s)" in second_sql
+    assert second_params == [3]
+    assert conn.close.call_count == 1
+
+
+def test_fetch_rows_by_keys_sqlserver_composite_key_shape() -> None:
+    cursor = MagicMock()
+    cursor.fetchall.return_value = [(1, "eu", "alice")]
+    conn = _plain_conn(cursor)
+
+    with patch("drt.destinations.sqlserver.SQLServerDestination._connect", return_value=conn):
+        rows = fetch_rows_by_keys(
+            _sqlserver_config(upsert_key=["id", "region"]),
+            key_cols=["id", "region"],
+            key_tuples=[(1, "eu"), (2, "us")],
+            columns=["id", "region", "name"],
+        )
+
+    sql, params = cursor.execute.call_args.args
+    assert sql == (
+        "SELECT [id], [region], [name] FROM [dbo].[users] WHERE "
+        "([id] = %s AND [region] = %s) OR ([id] = %s AND [region] = %s)"
+    )
+    assert params == [1, "eu", 2, "us"]
+    assert rows == [{"id": 1, "region": "eu", "name": "alice"}]
+
+
+def test_fetch_all_keys_sqlserver_scope_clause_and_no_scope() -> None:
+    cursor = MagicMock()
+    cursor.fetchall.side_effect = [[(1,), (2,)], [(3,)]]
+    conn = _plain_conn(cursor)
+
+    with patch("drt.destinations.sqlserver.SQLServerDestination._connect", return_value=conn):
+        scoped = fetch_all_keys(_sqlserver_config(), ["id"], ["tenant_id"], [(7,), (8,)])
+        unscoped = fetch_all_keys(_sqlserver_config(), ["id"], None, None)
+
+    assert scoped == [(1,), (2,)]
+    assert unscoped == [(3,)]
+    scoped_sql, scoped_params = cursor.execute.call_args_list[0].args
+    assert scoped_sql == "SELECT [id] FROM [dbo].[users] WHERE [tenant_id] IN (%s, %s)"
+    assert scoped_params == [7, 8]
+    unscoped_sql, unscoped_params = cursor.execute.call_args_list[1].args
+    assert unscoped_sql == "SELECT [id] FROM [dbo].[users]"
+    assert unscoped_params == []
+    assert conn.close.call_count == 2
+
+
+def test_fetch_all_keys_sqlserver_composite_scope_is_quoted() -> None:
+    cursor = MagicMock()
+    cursor.fetchall.return_value = [(1, "eu")]
+    conn = _plain_conn(cursor)
+
+    with patch("drt.destinations.sqlserver.SQLServerDestination._connect", return_value=conn):
+        rows = fetch_all_keys(
+            _sqlserver_config(upsert_key=["id", "region"]),
+            ["id", "region"],
+            ["tenant_id", "account_id"],
+            [(7, 9)],
+        )
+
+    sql, params = cursor.execute.call_args.args
+    assert sql == (
+        "SELECT [id], [region] FROM [dbo].[users] WHERE ([tenant_id], [account_id]) IN ((%s, %s))"
+    )
+    assert params == [7, 9]
+    assert rows == [(1, "eu")]
 
 
 def _render_pg(composed: Any) -> str:

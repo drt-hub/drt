@@ -14,6 +14,7 @@ so single-file type-checking would pass while the 135 import sites fail. Keep
 
 from __future__ import annotations
 
+from drt.config.ai import AiAuthConfig, AiBatchConfig, AiConfig
 from drt.config.base import (
     ApiKeyAuth,
     AuthConfig,
@@ -47,6 +48,8 @@ from drt.config.destinations_saas import (
     HubSpotDestinationConfig,
     IntercomDestinationConfig,
     JiraDestinationConfig,
+    KafkaAuthConfig,
+    KafkaDestinationConfig,
     KlaviyoDestinationConfig,
     LinearDestinationConfig,
     MetaConversionsDestinationConfig,
@@ -70,10 +73,12 @@ from drt.config.destinations_sql import (
     BigQueryDestinationConfig,
     ClickHouseDestinationConfig,
     DatabricksDestinationConfig,
+    DuckDBDestinationConfig,
     ElasticsearchDestinationConfig,
     MySQLDestinationConfig,
     PostgresDestinationConfig,
     SnowflakeDestinationConfig,
+    SQLServerDestinationConfig,
 )
 from drt.config.destinations_storage import (
     AzureBlobDestinationConfig,
@@ -82,10 +87,12 @@ from drt.config.destinations_storage import (
     ParquetDestinationConfig,
     S3DestinationConfig,
 )
+from drt.config.hooks import HookStatement, SyncHooksConfig
 from drt.config.sync_options import (
     AcceptedValuesTest,
     AlertItem,
     AlertsConfig,
+    BackfillConfig,
     ColumnConfig,
     ConditionThreshold,
     ContractConfig,
@@ -113,10 +120,14 @@ from drt.config.sync_options import (
 )
 
 __all__ = [
+    "AiAuthConfig",
+    "AiBatchConfig",
+    "AiConfig",
     "AcceptedValuesTest",
     "AirtableDestinationConfig",
     "AlertItem",
     "AlertsConfig",
+    "BackfillConfig",
     "ConditionThreshold",
     "ColumnConfig",
     "ContractConfig",
@@ -136,6 +147,7 @@ __all__ = [
     "CursorPaginationConfig",
     "DLQConfig",
     "DatabricksDestinationConfig",
+    "DuckDBDestinationConfig",
     "DestinationConfig",
     "GenericDestinationConfig",
     "DiscordDestinationConfig",
@@ -148,9 +160,12 @@ __all__ = [
     "GoogleAdsDestinationConfig",
     "GoogleSheetsDestinationConfig",
     "HistoryConfig",
+    "HookStatement",
     "HubSpotDestinationConfig",
     "IntercomDestinationConfig",
     "JiraDestinationConfig",
+    "KafkaAuthConfig",
+    "KafkaDestinationConfig",
     "KlaviyoDestinationConfig",
     "LinearDestinationConfig",
     "LinkHeaderPaginationConfig",
@@ -170,6 +185,7 @@ __all__ = [
     "ParquetDestinationConfig",
     "PipedriveDestinationConfig",
     "PostgresDestinationConfig",
+    "SQLServerDestinationConfig",
     "ProjectConfig",
     "QueryTaggingConfig",
     "RateLimitConfig",
@@ -191,6 +207,7 @@ __all__ = [
     "StagedUploadPhaseConfig",
     "StagedUploadPollConfig",
     "SyncConfig",
+    "SyncHooksConfig",
     "SyncOptions",
     "SyncTest",
     "TeamsDestinationConfig",

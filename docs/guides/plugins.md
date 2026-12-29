@@ -67,6 +67,13 @@ distributed implementation. See [Rate limiting](rate-limiting.md) for the
 Protocol shape, the cross-process caveat, and the zero-code
 `state:modified` mitigation.
 
+The frozen backend methods are sufficient for ordinary request pacing. If a
+plugin is used by Zendesk user polling, it must also implement the optional
+`DeadlineAwareRateLimiter.try_acquire(*, max_wait: float) -> bool` capability.
+Zendesk refuses a backend without it before sending a user POST; use the
+built-in limiter or implement the capability in the plugin. See the
+[rate-limiting guide](rate-limiting.md) for the bounded-wait contract.
+
 ## Connectors: `drt.sources` / `drt.destinations`
 
 `drt.sources` and `drt.destinations` entry points are discovered, their registration callables are invoked (so `register_source()` / `register_destination()` in `drt/connectors/registry.py` runs), and **the registered type can be named in a sync YAML like any built-in**:

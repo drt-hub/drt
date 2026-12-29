@@ -82,7 +82,10 @@ def test_diff_with_dry_run_runs(project: Path, monkeypatch: pytest.MonkeyPatch) 
             fallback_reason="rest_api: no comparison available",
         )
 
-    def fake_run_sync(*_args: Any, **_kwargs: Any) -> _FakeResult:
+    calls: dict[str, Any] = {}
+
+    def fake_run_sync(*_args: Any, **kwargs: Any) -> _FakeResult:
+        calls.update(kwargs)
         return _FakeResult()
 
     monkeypatch.setattr(sync_module, "run_sync", fake_run_sync, raising=False)
@@ -99,6 +102,64 @@ def test_diff_with_dry_run_runs(project: Path, monkeypatch: pytest.MonkeyPatch) 
     assert result.exit_code == 0
     # The fallback reason should appear in the rendered preview
     assert "no comparison available" in result.output
+
+    result = runner.invoke(app, ["run", "--dry-run", "--diff", "--diff-fields", "id, name"])
+    assert result.exit_code == 0
+    assert calls["diff_fields"] == ["id", "name"]
+
+
+def test_diff_fields_requires_diff(project: Path) -> None:
+    result = runner.invoke(app, ["run", "--dry-run", "--diff-fields", "id"])
+    assert result.exit_code == 1
+    assert "--diff-fields requires --diff" in result.output
+
+
+def test_diff_fields_rejects_negated_names(project: Path) -> None:
+    result = runner.invoke(app, ["run", "--dry-run", "--diff", "--diff-fields=-secret"])
+    assert result.exit_code == 1
+    assert "positive field names" in result.output
+
+
+def test_dry_run_contract_failure_is_rendered_with_category_and_column(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.cli import main as cli_main
+    from drt.config import credentials as creds
+    from drt.engine import sync as sync_module
+
+    class _FakeResult:
+        success = 0
+        failed = 1
+        skipped = 0
+        skipped_no_match = 0
+        rows_extracted = 1
+        row_errors: list[Any] = []
+        errors = ["Column contract violation: 'email' expected string, actual integer."]
+        watermark_source: str | None = None
+        cursor_value_used: str | None = None
+        watermark_lag: str | None = None
+        limit_applied: int | None = None
+        duration_seconds = 0.01
+        interrupted = False
+        run_id: str | None = None
+        sync_run_id: str | None = "fake-sync-run-id"
+
+    monkeypatch.setattr(sync_module, "run_sync", lambda *_a, **_k: _FakeResult())
+    monkeypatch.setattr(
+        creds,
+        "load_profile",
+        lambda *_a, **_k: creds.DuckDBProfile(type="duckdb"),
+        raising=False,
+    )
+    monkeypatch.setattr(cli_main, "_get_source", lambda *_a, **_k: object(), raising=False)
+    monkeypatch.setattr(cli_main, "_get_destination", lambda *_a, **_k: object(), raising=False)
+
+    result = runner.invoke(app, ["run", "--dry-run"])
+
+    assert result.exit_code == 1
+    assert "Column contract violation" in result.output
+    assert "email" in result.output
+    assert "integer" in result.output
 
 
 def test_diff_json_mode_embeds_diff(project: Path, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -158,6 +219,128 @@ def test_diff_json_mode_embeds_diff(project: Path, monkeypatch: pytest.MonkeyPat
     assert sync_entry["diff"]["sample"] == [{"id": 1, "msg": "ping"}]
 
 
+def test_diff_fields_filter_text_and_json_but_keep_unlisted_updates() -> None:
+    from drt.cli.output import diff_to_dict
+    from drt.engine import diff as diff_mod
+
+    diff = diff_mod.DiffResult(
+        updated=[
+            (
+                {
+                    "id": 1,
+                    "score": 0.5,
+                    "updated_at": "old",
+                    "secret": "before",
+                    "private_note": "before",
+                },
+                {
+                    "id": 1,
+                    "score": 0.7,
+                    "updated_at": "old",
+                    "secret": "after",
+                    "private_note": "after",
+                },
+            )
+        ],
+        total_source_rows=1,
+        total_destination_rows=1,
+        supported=True,
+        resolved_key_columns=["id"],
+        display_fields=["score", "updated_at"],
+    )
+
+    out = _rendered(diff)
+    payload = diff_to_dict(diff)
+
+    assert "~ Updated (1)" in out
+    assert "id=1" in out
+    assert "score: 0.5 → 0.7" in out
+    assert "2 unselected fields changed" in out
+    assert "secret" not in out
+    assert "private_note" not in out
+    updated = cast("list[dict[str, Any]]", payload["updated"])[0]
+    assert updated["old"] == {"id": 1, "score": 0.5, "updated_at": "old"}
+    assert updated["new"] == {"id": 1, "score": 0.7, "updated_at": "old"}
+    assert updated["changed_fields"] == ["score"]
+    assert updated["unselected_changed_count"] == 2
+    assert "secret" not in str(payload)
+    assert "private_note" not in str(payload)
+
+    replaced = diff_mod.DiffResult(
+        replaced=[
+            (
+                {"id": 1, "score": 0.5, "secret": "before", "private_note": "before"},
+                {"id": 1, "score": 0.7, "secret": "after", "private_note": "after"},
+            )
+        ],
+        total_source_rows=1,
+        total_destination_rows=1,
+        supported=True,
+        resolved_key_columns=["id"],
+        display_fields=["score"],
+    )
+    replaced_out = _rendered(replaced)
+    assert "score: 0.5 → 0.7" in replaced_out
+    assert "2 unselected fields changed" in replaced_out
+    replaced_payload = cast("list[dict[str, Any]]", diff_to_dict(replaced)["replaced"])[0]
+    assert replaced_payload["changed_fields"] == ["score"]
+    assert replaced_payload["unselected_changed_count"] == 2
+    assert "secret" not in str(replaced_payload)
+    assert "private_note" not in str(replaced_payload)
+
+
+def test_diff_fields_count_only_unselected_update_without_leaking_values() -> None:
+    from drt.cli.output import diff_to_dict
+    from drt.engine import diff as diff_mod
+
+    diff = diff_mod.DiffResult(
+        updated=[
+            (
+                {"id": 1, "score": 0.5, "secret": "before"},
+                {"id": 1, "score": 0.5, "secret": "after"},
+            )
+        ],
+        total_source_rows=1,
+        total_destination_rows=1,
+        supported=True,
+        resolved_key_columns=["id"],
+        display_fields=["score"],
+    )
+
+    out = _rendered(diff)
+    updated = cast("list[dict[str, Any]]", diff_to_dict(diff)["updated"])[0]
+    assert "~ Updated (1)" in out
+    assert "1 unselected field changed" in out
+    assert "other columns changed" not in out
+    assert updated["changed_fields"] == []
+    assert updated["unselected_changed_count"] == 1
+    assert "secret" not in out
+    assert "secret" not in str(updated)
+
+
+def test_diff_fields_always_include_key_columns_in_text_and_json() -> None:
+    from drt.cli.output import diff_to_dict
+    from drt.engine import diff as diff_mod
+
+    diff = diff_mod.DiffResult(
+        added=[{"id": 7, "score": 0.9, "name": "Ada"}],
+        deleted=[{"id": 8, "score": 0.2, "name": "Bea"}],
+        total_source_rows=1,
+        total_destination_rows=2,
+        supported=True,
+        resolved_key_columns=["id"],
+        display_fields=["score"],
+    )
+
+    out = _rendered(diff)
+    payload = diff_to_dict(diff)
+
+    assert "+ id=7, score=0.9" in out
+    assert "name" not in out
+    assert payload["added"] == [{"id": 7, "score": 0.9}]
+    assert payload["deleted"] == [{"id": 8, "score": 0.2}]
+
+
 # ---------------------------------------------------------------------------
 # Delete-provenance rendering (#693, Task B2)
 #
@@ -188,6 +371,38 @@ def _deleting_diff(delete_reason: str | None) -> Any:
         supported=True,
         delete_reason=delete_reason,
     )
+
+
+def test_print_diff_table_renders_sql_null_literally() -> None:
+    from drt.engine import diff as diff_mod
+
+    diff = diff_mod.DiffResult(
+        updated=[({"id": 1, "payload": None}, {"id": 1, "payload": "null"})],
+        total_source_rows=1,
+        total_destination_rows=1,
+        supported=True,
+    )
+
+    out = _rendered(diff)
+    assert "payload: SQL NULL → null" in out
+
+
+def test_duckdb_diff_output_formats_null_keys_and_full_row_changes() -> None:
+    from drt.engine import diff as diff_mod
+
+    diff = diff_mod.DiffResult(
+        added=[{"id": 2, "name": None}],
+        updated=[({"id": 1, "name": None}, {"id": 1, "name": "Ada"})],
+        replaced=[({"id": 3, "name": "Bea"}, {"id": 3, "name": None})],
+        total_source_rows=3,
+        total_destination_rows=3,
+        supported=True,
+    )
+
+    out = _rendered(diff)
+    assert "+ id=2, name=SQL NULL" in out
+    assert "id=1 — name: SQL NULL → Ada" in out
+    assert "id=3 — name: Bea → SQL NULL" in out
 
 
 def test_print_diff_table_labels_append_only_rows_as_inserts() -> None:

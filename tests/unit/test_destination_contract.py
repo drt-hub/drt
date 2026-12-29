@@ -11,6 +11,7 @@ from drt.destinations.base import ConnectionTestable, Destination, SyncResult
 from drt.destinations.bigquery import BigQueryDestination
 from drt.destinations.clickhouse import ClickHouseDestination
 from drt.destinations.discord import DiscordDestination
+from drt.destinations.duckdb import DuckDBDestination
 from drt.destinations.file import FileDestination
 from drt.destinations.github_actions import GitHubActionsDestination
 from drt.destinations.google_sheets import GoogleSheetsDestination
@@ -33,6 +34,7 @@ ALL_DESTINATIONS = [
     AirtableDestination,
     ClickHouseDestination,
     DiscordDestination,
+    DuckDBDestination,
     FileDestination,
     GitHubActionsDestination,
     GoogleSheetsDestination,
@@ -55,6 +57,7 @@ CONNECTION_TESTABLE_DESTINATIONS = [
     AirtableDestination,
     BigQueryDestination,
     ClickHouseDestination,
+    DuckDBDestination,
     KlaviyoDestination,
     MySQLDestination,
     PostgresDestination,

@@ -565,6 +565,46 @@ def test_load_profile_missing_key(tmp_path: Path) -> None:
         load_profile("dev", config_dir=tmp_path)
 
 
+def test_load_rest_profile_rejects_window_pagination_parameter_collision(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "profiles.yml").write_text(
+        "api:\n"
+        "  type: rest_api\n"
+        "  url: https://api.example.com/events\n"
+        "  pagination:\n"
+        "    type: offset\n"
+        "  incremental:\n"
+        "    start_param: updated_since\n"
+        "    end_param: offset\n"
+    )
+
+    with pytest.raises(ValueError, match=r"must not collide.*'offset'"):
+        load_profile("api", config_dir=tmp_path)
+
+
+@pytest.mark.parametrize(
+    "pagination_yaml",
+    [
+        "type: offset\n    offset_param: page\n    limit_param: page",
+        "type: cursor\n    cursor_param: page\n    limit_param: page\n    cursor_field: next",
+    ],
+)
+def test_load_rest_profile_rejects_internal_pagination_collision_without_incremental(
+    tmp_path: Path, pagination_yaml: str
+) -> None:
+    (tmp_path / "profiles.yml").write_text(
+        "api:\n"
+        "  type: rest_api\n"
+        "  url: https://api.example.com/events\n"
+        "  pagination:\n"
+        f"    {pagination_yaml}\n"
+    )
+
+    with pytest.raises(ValueError, match=r"pagination\..*_param must differ"):
+        load_profile("api", config_dir=tmp_path)
+
+
 # One representative instance per built-in profile type (#402 refactor
 # baseline), populated with non-default values wherever the type has one so a
 # round trip actually exercises every optional field save_profile() knows how
@@ -663,9 +703,9 @@ _ALL_BUILTIN_PROFILES: list[object] = [
         type="rest_api",
         url="https://api.example.com/v1",
         auth={"type": "bearer", "token_env": "API_TOKEN"},
-        pagination={"type": "cursor", "cursor_param": "next"},
+        pagination={"type": "cursor", "cursor_param": "next", "cursor_field": "next"},
         result_path="data.items",
-        incremental={"start_param": "updated_since"},
+        incremental={"start_param": "updated_since", "end_param": "updated_before"},
     ),
 ]
 
@@ -1203,6 +1243,77 @@ def test_sync_config_without_tests() -> None:
     }
     sync = SyncConfig.model_validate(data)
     assert sync.tests == []
+
+
+@pytest.mark.parametrize(
+    ("destination_updates", "match_policy", "message"),
+    [
+        (
+            {"operation": "insert", "external_id_field": "External_Id__c"},
+            "update_only",
+            "destination.operation: upsert",
+        ),
+        (
+            {"operation": "upsert", "external_id_field": "Id"},
+            "create_only",
+            "writable custom external_id_field",
+        ),
+    ],
+)
+def test_salesforce_match_policy_cross_field_constraints_are_model_validated(
+    destination_updates: dict[str, str], match_policy: str, message: str
+) -> None:
+    destination = {
+        "type": "salesforce_bulk",
+        "instance_url_env": "SF_INSTANCE_URL",
+        "object_name": "Contact",
+        "client_id_env": "SF_CLIENT_ID",
+        "client_secret_env": "SF_CLIENT_SECRET",
+        "username_env": "SF_USERNAME",
+        "password_env": "SF_PASSWORD",
+        **destination_updates,
+    }
+
+    with pytest.raises(ValidationError, match=message):
+        SyncConfig.model_validate(
+            {
+                "name": "salesforce",
+                "model": "SELECT 1",
+                "destination": destination,
+                "sync": {"match_policy": match_policy},
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    ("destination_updates", "match_policy"),
+    [
+        ({"operation": "insert", "external_id_field": "Id"}, "upsert"),
+        ({"operation": "upsert", "external_id_field": "External_Id__c"}, "update_only"),
+    ],
+)
+def test_salesforce_valid_match_policy_combinations_remain_accepted(
+    destination_updates: dict[str, str], match_policy: str
+) -> None:
+    sync = SyncConfig.model_validate(
+        {
+            "name": "salesforce",
+            "model": "SELECT 1",
+            "destination": {
+                "type": "salesforce_bulk",
+                "instance_url_env": "SF_INSTANCE_URL",
+                "object_name": "Contact",
+                "client_id_env": "SF_CLIENT_ID",
+                "client_secret_env": "SF_CLIENT_SECRET",
+                "username_env": "SF_USERNAME",
+                "password_env": "SF_PASSWORD",
+                **destination_updates,
+            },
+            "sync": {"match_policy": match_policy},
+        }
+    )
+
+    assert sync.sync.match_policy == match_policy
 
 
 # ---------------------------------------------------------------------------
@@ -2249,10 +2360,10 @@ class TestDestinationRateLimitOverride:
         this fails loudly instead.
         """
         with_retry = _configs_with_retry()
-        # 24 built-in connectors, plus GenericDestinationConfig (#997), which
+        # 25 built-in connectors, plus GenericDestinationConfig (#997), which
         # carries both fields precisely so a plugin destination keeps working
         # with `resolve_retry()` and the rate-limiter registry.
-        assert len(with_retry) == 25, "expected 25 retry-capable configs; update the sweep"
+        assert len(with_retry) == 26, "expected 26 retry-capable configs; update the sweep"
 
         missing = [m.__name__ for m in with_retry if "rate_limit" not in m.model_fields]
         assert missing == []

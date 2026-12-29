@@ -46,6 +46,30 @@ def test_drt_test_no_tests_defined(tmp_path: Path, monkeypatch: pytest.MonkeyPat
     assert "No tests defined" in result.output
 
 
+def test_drt_test_fails_closed_for_ai_sync(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.chdir(tmp_path)
+    _write_sync(
+        tmp_path,
+        {
+            "name": "ai-sync",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "http://example.com"},
+            "sync": {
+                "ai": {
+                    "model": "claude-sonnet-test",
+                    "prompt": "classify {{ row.id }}",
+                    "output_schema": {"type": "object"},
+                }
+            },
+            "tests": [{"row_count": {"min": 1}}],
+        },
+    )
+
+    result = runner.invoke(app, ["test"])
+    assert result.exit_code == 1
+    assert "not executed yet" in result.output
+
+
 def test_drt_test_skips_non_queryable(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.chdir(tmp_path)
     _write_sync(

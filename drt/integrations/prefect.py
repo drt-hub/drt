@@ -39,6 +39,9 @@ def drt_sync_task(
     project_dir: str = ".",
     dry_run: bool = False,
     profile: str | None = None,
+    *,
+    allow_hooks: bool = False,
+    allow_ai_execution: bool = False,
 ) -> dict[str, Any]:
     """Run a drt sync as a Prefect task.
 
@@ -66,6 +69,8 @@ def drt_sync_task(
         project_dir=project_dir,
         dry_run=dry_run,
         profile=profile,
+        allow_hooks=allow_hooks,
+        allow_ai_execution=allow_ai_execution,
     )
     return result
 

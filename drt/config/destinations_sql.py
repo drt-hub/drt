@@ -7,9 +7,10 @@ of the :data:`~drt.config.sync_options.DestinationConfig` union.
 
 from __future__ import annotations
 
+import re
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, StrictBool, model_validator
 
 from drt.config.base import (
     DescribableConfig,
@@ -18,6 +19,62 @@ from drt.config.base import (
     RetryConfig,
     SslConfig,
 )
+
+_DUCKDB_REMOTE_DATABASE = re.compile(
+    r"^(?:md|motherduck):|^[A-Za-z][A-Za-z0-9+.-]*://", re.IGNORECASE
+)
+_DUCKDB_MEMORY_DATABASES = {"", ":memory:"}
+
+
+class DuckDBDestinationConfig(DescribableConfig):
+    """Local-file DuckDB destination configuration (ADR 0026).
+
+    ``sync.mode: mirror`` uses this destination's keyed merge path and requires
+    ``upsert_key``; replace and the other mirror strategies are rejected by the
+    enclosing sync config.
+    """
+
+    _detail_is_public = True
+
+    type: Literal["duckdb"]
+    database: str
+    table: str
+    mode: Literal["insert", "merge"] = "insert"
+    # Required for mode: merge and sync.mode: mirror.
+    upsert_key: list[str] | None = None
+    manage_table: StrictBool = False
+    on_schema_change: Literal["fail", "ignore", "append_new_columns"] = "fail"
+
+    @model_validator(mode="after")
+    def _check_local_database(self) -> DuckDBDestinationConfig:
+        if self.database != self.database.strip():
+            raise ValueError(
+                "DuckDB destination database must not have leading or trailing whitespace."
+            )
+        database = self.database.strip()
+        if database in _DUCKDB_MEMORY_DATABASES:
+            raise ValueError(
+                "DuckDB destination requires a local file path; in-memory databases are not "
+                "supported because each load opens a fresh connection."
+            )
+        if _DUCKDB_REMOTE_DATABASE.match(database) or database.casefold().startswith("file:"):
+            raise ValueError(
+                "DuckDB destination supports local file paths only; MotherDuck support "
+                "lands after live verification (ADR 0026 PR 7)."
+            )
+        if len(self.table.split(".")) > 2:
+            raise ValueError(
+                "DuckDB destination.table must be a table or schema.table; "
+                "catalog.schema.table is not supported."
+            )
+        if self.mode == "merge" and not self.upsert_key:
+            raise ValueError("DuckDB destination mode 'merge' requires a non-empty upsert_key.")
+        if self.upsert_key is not None and not self.upsert_key:
+            raise ValueError("DuckDB destination upsert_key must contain at least one column.")
+        return self
+
+    def _describe_detail(self) -> str:
+        return self.table
 
 
 class SnowflakeDestinationConfig(DescribableConfig):
@@ -171,6 +228,8 @@ class ElasticsearchDestinationConfig(DescribableConfig):
     # TLS verification. Set False for self-signed dev clusters (local
     # OpenSearch / Elasticsearch with the bundled cert).
     verify_tls: bool = True
+    # Auto-id bulk writes are blind creates; ambiguous replay is opt-in.
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
 
@@ -226,6 +285,11 @@ class PostgresDestinationConfig(BaseSqlDestinationConfig):
     upsert_key: list[str]  # columns for ON CONFLICT
     ssl: SslConfig | None = None
     json_columns: list[str] | None = None  # columns that hold JSON/JSONB data
+    # Managed destination tables (#760, ADR 0016). StrictBool deliberately
+    # rejects YAML strings such as ``"false"`` whose truthiness would be a
+    # dangerous surprise on an option that grants drt permission to run DDL.
+    manage_table: StrictBool = False
+    on_schema_change: Literal["fail", "ignore", "append_new_columns"] = "fail"
 
     def _describe_detail(self) -> str:
         return f"{self.table}"
@@ -250,6 +314,8 @@ class MySQLDestinationConfig(BaseSqlDestinationConfig):
     upsert_key: list[str]  # columns for ON DUPLICATE KEY
     ssl: SslConfig | None = None
     json_columns: list[str] | None = None  # columns that hold JSON data
+    manage_table: StrictBool = False
+    on_schema_change: Literal["fail", "ignore", "append_new_columns"] = "fail"
 
     def _describe_detail(self) -> str:
         return f"{self.table}"
@@ -265,6 +331,67 @@ class MySQLDestinationConfig(BaseSqlDestinationConfig):
         return self
 
 
+class SQLServerDestinationConfig(DescribableConfig):
+    """SQL Server destination using the repository's ``pymssql`` stack.
+
+    ``sync.mode: mirror`` is supported by the destination implementation with
+    a staged destination diff; it requires ``upsert_key`` and uses the
+    destination strategy without scope.
+    """
+
+    _detail_is_public = True
+
+    type: Literal["sqlserver"]
+    host: str | None = None
+    host_env: str | None = None
+    port: int = 1433
+    database: str | None = None
+    database_env: str | None = None
+    user: str | None = None
+    user_env: str | None = None
+    password: str | None = None
+    password_env: str | None = None
+    schema_: str = Field(default="dbo", alias="schema")
+    table: str
+    mode: Literal["insert", "merge"] = "insert"
+    upsert_key: list[str] | None = None
+    manage_table: StrictBool = False
+    on_schema_change: Literal["fail", "ignore", "append_new_columns"] = "fail"
+    introspect_schema: bool = True
+    json_columns: list[str] | None = None
+
+    @model_validator(mode="after")
+    def _check_connection(self) -> SQLServerDestinationConfig:
+        if not self.host and not self.host_env:
+            raise ValueError("Either host or host_env is required.")
+        if not self.database and not self.database_env:
+            raise ValueError("Either database or database_env is required.")
+        if not self.schema_:
+            raise ValueError("SQL Server destination.schema must not be empty.")
+        parts = self.table.split(".")
+        if len(parts) > 2 or any(not part for part in parts):
+            raise ValueError(
+                "SQL Server destination.table must be a one- or two-part name; "
+                "three- and four-part names are not supported."
+            )
+        if self.mode == "merge" and not self.upsert_key:
+            raise ValueError("SQL Server destination.mode=merge requires upsert_key.")
+        if self.upsert_key is not None:
+            if any(not column for column in self.upsert_key):
+                raise ValueError(
+                    "SQL Server destination.upsert_key must contain non-empty columns."
+                )
+            if len(set(self.upsert_key)) != len(self.upsert_key):
+                raise ValueError("SQL Server destination.upsert_key must not contain duplicates.")
+        return self
+
+    def _describe_detail(self) -> str:
+        schema, table = (
+            self.table.rsplit(".", 1) if "." in self.table else (self.schema_, self.table)
+        )
+        return f"{schema}.{table}"
+
+
 class ClickHouseDestinationConfig(BaseSqlDestinationConfig):
     type: Literal["clickhouse"]
     port: int = 8123  # ClickHouse HTTP interface; use 8443 for HTTPS
@@ -272,10 +399,24 @@ class ClickHouseDestinationConfig(BaseSqlDestinationConfig):
     database_env: str | None = None
     table: str  # unqualified table name (database set via database/database_env)
 
-    # Informational only for ClickHouse. drt does not enforce/create
-    # ReplacingMergeTree tables or apply upsert semantics from this field.
+    # Used by the managed INSERT path's ReplacingMergeTree ordering; this is
+    # still not an update-in-place guarantee.
     upsert_key: list[str] | None = None
+    # Optional monotonic version for deterministic ReplacingMergeTree merges.
+    version_column: str | None = Field(
+        default=None,
+        min_length=1,
+        description=(
+            "Optional monotonic UInt/Int/DateTime column passed to "
+            "ReplacingMergeTree; without it, duplicate-key replacement is "
+            "merge-time and nondeterministic."
+        ),
+    )
     secure: bool = False  # use HTTPS/TLS; set port explicitly for your deployment (commonly 8443)
+    # Managed destination tables (#760, ADR 0016). StrictBool prevents YAML
+    # strings such as "false" from accidentally granting DDL permission.
+    manage_table: StrictBool = False
+    on_schema_change: Literal["fail", "ignore", "append_new_columns"] = "fail"
 
     def _describe_detail(self) -> str:
         return f"{self.table}"
@@ -288,4 +429,13 @@ class ClickHouseDestinationConfig(BaseSqlDestinationConfig):
             raise ValueError("Either host, host_env, or connection_string_env is required.")
         if not self.database and not self.database_env:
             raise ValueError("Either database, database_env, or connection_string_env is required.")
+        return self
+
+    @model_validator(mode="after")
+    def _check_version_column_requires_upsert_key(self) -> ClickHouseDestinationConfig:
+        if self.version_column and not self.upsert_key:
+            raise ValueError(
+                "destination.version_column requires destination.upsert_key; configure "
+                "upsert_key to use deterministic ReplacingMergeTree versions."
+            )
         return self

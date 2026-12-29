@@ -80,6 +80,8 @@ class RestApiDestinationConfig(DescribableConfig):
     error_path: str | None = None
     auth: AuthConfig | None = None
     pagination: PaginationConfig | None = None
+    # Blind POST replay is an explicit duplicate-risk opt-in (ADR 0023).
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
     # Retry-safety for fire-and-forget destinations (#897): a Jinja template
@@ -155,6 +157,8 @@ class SlackDestinationConfig(DescribableConfig):
     message_template: str = "{{ row }}"
     # If True, treat message_template as a Block Kit JSON payload
     block_kit: bool = False
+    # Incoming-webhook messages have no documented replay key (ADR 0023).
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
     # (#897) Accepted but a no-op: Slack Incoming Webhooks have no native
@@ -191,6 +195,8 @@ class TwilioDestinationConfig(DescribableConfig):
 
     # Jinja2 template → SMS body
     message_template: str
+    # Classic Messages API creates have no documented replay key (ADR 0023).
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
     # (#897) Accepted but a no-op: Twilio's `I-Twilio-Idempotency-Token` is
@@ -235,6 +241,8 @@ class DiscordDestinationConfig(DescribableConfig):
     message_template: str = "{{ row }}"
     # If True, treat message_template as a JSON payload with embeds
     embeds: bool = False
+    # Webhook message creates have no documented replay key (ADR 0023).
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
     # (#897) Accepted but a no-op: no documented native idempotency mechanism
@@ -262,6 +270,8 @@ class GitHubActionsDestinationConfig(DescribableConfig):
     # Example: '{"environment": "{{ row.env }}", "version": "{{ row.version }}"}'
     inputs_template: str | None = None
     auth: BearerAuth = Field(default_factory=lambda: BearerAuth(type="bearer"))
+    # workflow_dispatch has no documented replay key; a replay can start a second run (ADR 0023).
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
     # (#897) Accepted but a no-op: `workflow_dispatch` has no idempotency
@@ -297,13 +307,16 @@ class GoogleSheetsDestinationConfig(DescribableConfig):
 class HubSpotDestinationConfig(DescribableConfig):
     _detail_is_public = True  # object identity only (#696) — safe for hosted docs
     type: Literal["hubspot"]
-    object_type: Literal["contacts", "deals", "companies"] = "contacts"
+    # Standard names or a custom object's fully qualified name / object type ID.
+    object_type: str = "contacts"
     # Property used as upsert key (contacts → email, deals → dealname, etc.)
     id_property: str = "email"
     # Jinja2 template → JSON object of HubSpot properties
     # Example: '{"email": "{{ row.email }}", "firstname": "{{ row.name }}"}'
     properties_template: str | None = None
     auth: BearerAuth = Field(default_factory=lambda: BearerAuth(type="bearer"))
+    # Blind replay after create reconciliation misses is an explicit duplicate-risk opt-in.
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
 
@@ -334,6 +347,8 @@ class PipedriveDestinationConfig(DescribableConfig):
     base_url: str | None = None
     object: Literal["person"] = "person"  # organization / deal come in follow-up PRs
     match_field: Literal["email", "name", "phone"] = "email"
+    # Blind replay after create reconciliation misses is an explicit duplicate-risk opt-in.
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
 
@@ -377,6 +392,11 @@ class ZendeskDestinationConfig(DescribableConfig):
     object: Literal["user", "organization"] = "user"
     id_field: str | None = None
     custom_fields_template: str | None = None
+    # Polling budget: no new poll starts after it elapses and request timeouts are bounded by
+    # what remains; a request already in flight is bounded per network operation, not in total.
+    poll_timeout_seconds: int = Field(default=120, gt=0)
+    # Rows without an identity (id / external_id / user email) are blind creates (ADR 0023).
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
 
@@ -449,6 +469,8 @@ class AirtableDestinationConfig(BaseModel):
     # When set, records are upserted by matching this field (Airtable
     # performUpsert / fieldsToMergeOn). Omit for append-only.
     primary_key: str | None = None
+    # Append POSTs have no replay key; allow ambiguous retries only by explicit opt-in.
+    retry_creates: bool = False
     retry: RetryConfig | None = None
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
 
@@ -512,6 +534,9 @@ class KlaviyoDestinationConfig(BaseModel):
     # for events that already happened. The event still counts toward
     # metrics/segmentation -- only flow triggering is suppressed.
     backfill: bool = False
+    # Blind replay after a profile-create or list-membership reconciliation miss is an
+    # explicit duplicate-risk opt-in. Native profile-import upserts do not need this.
+    retry_creates: bool = False
     retry: RetryConfig | None = None
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
 
@@ -659,6 +684,8 @@ class IntercomDestinationConfig(DescribableConfig):
     # Jinja2 JSON template for contact payload
     properties_template: str
 
+    # Blind replay after create reconciliation misses is an explicit duplicate-risk opt-in.
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
 
@@ -682,6 +709,8 @@ class SendGridDestinationConfig(BaseModel):
     to_email_field: str = "email"
     list_ids: list[str] | None = None
     auth: BearerAuth = Field(default_factory=lambda: BearerAuth(type="bearer"))
+    # Mail Send has no documented replay key; batch_id is not dedup (ADR 0023).
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
     # (#897) Accepted but a no-op: SendGrid v3 `mail/send` has no
@@ -713,6 +742,8 @@ class LinearDestinationConfig(BaseModel):
     label_ids: list[str] = []
     assignee_id: str | None = None
     auth: BearerAuth = Field(default_factory=lambda: BearerAuth(type="bearer"))
+    # issueCreate has no verified replay key; a replay can create a second issue (ADR 0023).
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
     # (#897) Accepted but a no-op: Linear's GraphQL API documents no
@@ -743,6 +774,8 @@ class TeamsDestinationConfig(DescribableConfig):
     message_template: str = "{{ row }}"
     # If True, treat message_template as an Adaptive Card JSON payload
     adaptive_card: bool = False
+    # Incoming-webhook messages have no documented replay key (ADR 0023).
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
     # (#897) Accepted but a no-op: Microsoft's own community threads describe
@@ -771,6 +804,8 @@ class JiraDestinationConfig(BaseModel):
     summary_template: str
     description_template: str
     issue_id_field: str = "issue_id"  # row key that indicates update mode
+    # POST /rest/api/3/issue has no documented replay key (ADR 0023).
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
     # (#897) Accepted but a no-op: Jira Cloud's create-issue endpoint has no
@@ -829,6 +864,8 @@ class NotionDestinationConfig(DescribableConfig):
     # Example: see https://developers.notion.com/reference/post-page for template format
     properties_template: str | None = None
     auth: BearerAuth = Field(default_factory=lambda: BearerAuth(type="bearer"))
+    # Page creation has no documented replay key (ADR 0023).
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
     # (#897) Accepted but a no-op: Notion always creates a new page (no
@@ -861,6 +898,8 @@ class GoogleAdsDestinationConfig(BaseModel):
     currency_code: str = "USD"
     developer_token_env: str = "GOOGLE_ADS_DEVELOPER_TOKEN"
     auth: AuthConfig | None = None  # typically oauth2_client_credentials
+    # Uploads without an orderId are blind creates; ambiguous replay is opt-in.
+    retry_creates: bool = False
     retry: RetryConfig | None = None  # destination-level override of sync.retry
     rate_limit: RateLimitConfig | None = None  # destination-level override of sync.rate_limit
     # (#897) Rendered per record and sent as ClickConversion's `orderId`
@@ -923,8 +962,8 @@ class GoogleAdsDestinationConfig(BaseModel):
           limiters.
 
         Per this codebase's own over-sharing-is-safe / under-sharing-can-429
-        policy (see the process-wide rate-limiter registry note in
-        AGENTS.md), a ``google_ads`` config without an explicit
+        policy (see ``DescribableConfig.rate_limit_key`` in
+        ``drt/config/base.py``), a ``google_ads`` config without an explicit
         ``cloud_project_id`` falls back to sharing a bucket with every other
         config naming the same ``developer_token_env`` (tokenless or not)
         rather than guessing at a finer split -- **not** with every
@@ -978,7 +1017,10 @@ class MetaConversionsDestinationConfig(BaseModel):
     @model_validator(mode="after")
     def _check_event_id_field(self) -> MetaConversionsDestinationConfig:
         if self.event_id_field is None:
-            raise ValueError("event_id_field is required to deduplicate retried conversions.")
+            raise ValueError(
+                "event_id_field is required: Meta deduplicates events by event_name + event_id "
+                "(documented between the browser Pixel and the server API)."
+            )
         return self
 
     @field_validator("event_time_field", mode="before")
@@ -1181,3 +1223,65 @@ class SalesforceBulkDestinationConfig(BaseModel):
         if not self.instance_url and not self.instance_url_env:
             raise ValueError("Either instance_url or instance_url_env is required.")
         return self
+
+
+class KafkaAuthConfig(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["none", "sasl_plain", "sasl_scram", "ssl"]
+    username_env: str | None = None
+    password_env: str | None = None
+    scram_mechanism: Literal["SCRAM-SHA-256", "SCRAM-SHA-512"] = "SCRAM-SHA-512"
+    ca_env: str | None = None
+    cert_env: str | None = None
+    key_env: str | None = None
+
+    @field_validator("username_env", "password_env", "ca_env", "cert_env", "key_env")
+    @classmethod
+    def _check_reference(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("Credential and certificate references must not be blank.")
+        return value
+
+    @model_validator(mode="after")
+    def _check_auth_fields(self) -> KafkaAuthConfig:
+        for name in ("username_env", "password_env"):
+            value = getattr(self, name)
+            if self.type in {"sasl_plain", "sasl_scram"}:
+                if value is None:
+                    raise ValueError(f"{name} is required for {self.type} authentication.")
+            elif value is not None:
+                raise ValueError(f"{name} is not supported with auth.type: {self.type}.")
+
+        if (self.cert_env is None) != (self.key_env is None):
+            raise ValueError("cert_env and key_env must be supplied together.")
+        if self.type == "none":
+            for name in ("ca_env", "cert_env", "key_env"):
+                if getattr(self, name) is not None:
+                    raise ValueError(f"{name} is not supported with auth.type: none.")
+        return self
+
+
+class KafkaDestinationConfig(DescribableConfig):
+    type: Literal["kafka"]
+    bootstrap_servers_env: str = Field(min_length=1)
+    topic: str = Field(min_length=1)
+    key_field: str | None = Field(default=None, min_length=1)
+    value_format: Literal["json"] = "json"
+    headers: dict[str, str] = Field(default_factory=dict)
+    auth: KafkaAuthConfig
+    # librdkafka uses signed 32-bit milliseconds; zero means no timeout.
+    delivery_timeout_s: float = Field(default=30.0, ge=0.001, le=2_147_483.647, allow_inf_nan=False)
+    enable_idempotence: bool = True
+    retry: RetryConfig | None = None
+    rate_limit: RateLimitConfig | None = None
+
+    @field_validator("bootstrap_servers_env", "topic", "key_field")
+    @classmethod
+    def _check_name(cls, value: str | None) -> str | None:
+        if value is not None and not value.strip():
+            raise ValueError("Kafka field names and references must not be blank.")
+        return value
+
+    def describe(self) -> str:
+        return self.describe_safe()
