@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, cast
 
 from drt.config.models import (
@@ -125,32 +126,13 @@ def _duckdb_diff_key_type_error(column: str, column_type: str) -> str | None:
 def _duckdb_varchar_key_has_binary_collation(conn: Any, schema: str, table: str) -> bool:
     """Return whether a VARCHAR key is provably using DuckDB's binary collation.
 
-    DuckDB versions that expose column collation metadata are checked first.
-    Older versions do not expose it, but do persist explicit COLLATE clauses in
-    the CREATE TABLE SQL. The fallback scanner deliberately ignores quoted
-    identifiers, string literals, and comments so names such as
-    ``collate_users`` cannot make keyed read-back unavailable. We fail closed
-    for any actual COLLATE clause (even on a non-key column), and for a
-    non-empty connection default.
+    DuckDB's column metadata exposes the logical VARCHAR type but not its
+    collation. The persisted CREATE TABLE SQL does expose explicit COLLATE
+    clauses. We fail closed for any such clause (even on a non-key column).
+    A non-empty connection default is also refused.
     """
     setting = conn.execute("SELECT current_setting('default_collation')").fetchone()
-    if not setting or setting[0] is None or str(setting[0]).strip():
-        return False
-
-    # ``collation_name`` is not populated by all DuckDB releases, but when a
-    # release does expose a real column collation here it is authoritative.
-    # Keep the SQL fallback below because current releases can return NULL even
-    # for an explicit column COLLATE clause.
-    try:
-        metadata = conn.execute(
-            """SELECT collation_name
-            FROM information_schema.columns
-            WHERE lower(table_schema) = lower(?) AND lower(table_name) = lower(?)""",
-            [schema, table],
-        ).fetchall()
-    except Exception:
-        metadata = []
-    if any(row and row[0] is not None and str(row[0]).strip() for row in metadata):
+    if setting and str(setting[0] or "").strip():
         return False
 
     result = conn.execute(
@@ -166,72 +148,17 @@ def _duckdb_varchar_key_has_binary_collation(conn: Any, schema: str, table: str)
 
 
 def _sql_has_collate_clause(sql: str) -> bool:
-    """Return whether *sql* has a COLLATE keyword outside ignored SQL tokens."""
-    index = 0
-    length = len(sql)
-    while index < length:
-        if sql.startswith("--", index):
-            newline = sql.find("\n", index + 2)
-            index = length if newline < 0 else newline + 1
-            continue
-        if sql.startswith("/*", index):
-            end = sql.find("*/", index + 2)
-            # Catalog SQL should be complete. Treat malformed comments as
-            # unsafe rather than accidentally allowing an unknown collation.
-            if end < 0:
-                return True
-            index = end + 2
-            continue
+    """Return whether DuckDB's own tokenizer sees a COLLATE keyword in *sql*."""
+    import duckdb
 
-        character = sql[index]
-        if character in "'\"`":
-            quote = character
-            index += 1
-            while index < length:
-                # A backslash is an ordinary character in DuckDB literals;
-                # only a doubled quote escapes the quote.
-                if sql[index] == quote:
-                    if index + 1 < length and sql[index + 1] == quote:
-                        index += 2
-                        continue
-                    index += 1
-                    break
-                index += 1
-            else:
-                return True
-            continue
-
-        if character == "$":
-            delimiter_end = index + 1
-            if delimiter_end < length and sql[delimiter_end] == "$":
-                delimiter_end += 1
-            else:
-                while delimiter_end < length and (
-                    sql[delimiter_end].isalnum() or sql[delimiter_end] in "_$"
-                ):
-                    delimiter_end += 1
-                if delimiter_end >= length or sql[delimiter_end] != "$":
-                    index += 1
-                    continue
-                delimiter_end += 1
-            delimiter = sql[index:delimiter_end]
-            end = sql.find(delimiter, delimiter_end)
-            if end < 0:
-                return True
-            index = end + len(delimiter)
-            continue
-
-        if character.isalpha() or character == "_":
-            start = index
-            index += 1
-            while index < length and (sql[index].isalnum() or sql[index] in "_$"):
-                index += 1
-            if sql[start:index].casefold() == "collate":
-                return True
-            continue
-
-        index += 1
-    return False
+    # Token offsets are byte offsets. Identifiers, literals and comments get
+    # their own token types, so only a real keyword can match.
+    data = sql.encode()
+    return any(
+        kind == duckdb.token_type.keyword
+        and re.match(rb"collate(?![A-Za-z0-9_$])", data[offset:], re.IGNORECASE) is not None
+        for offset, kind in duckdb.tokenize(sql)
+    )
 
 
 def validate_read_back_keys(config: DestinationConfig, key_cols: list[str]) -> list[str]:
