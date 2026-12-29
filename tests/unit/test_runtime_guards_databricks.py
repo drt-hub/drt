@@ -364,6 +364,7 @@ def test_replace_swap_trip_drops_shadow_and_never_overwrites_then_force_overwrit
     destination = DatabricksDestination()
     destination._swap_shadow_created = True
     destination._swap_table = "main.default.scores"
+    destination._swap_shadow = "main.default.scores__drt_swap_0123456789abcdef"
     options = SyncOptions(mode="replace", replace_strategy="swap", guards={"max_deletes": 1})  # type: ignore[arg-type]
     cur = _Cursor([5, 3])
 
@@ -373,10 +374,13 @@ def test_replace_swap_trip_drops_shadow_and_never_overwrites_then_force_overwrit
     assert cur.statements[0] == "SELECT COUNT(*) FROM main.default.scores"
     assert "l.id <=> s.id" in cur.statements[1]
     assert not any(s.startswith("INSERT OVERWRITE") for s in cur.statements)
-    assert cur.statements[-1] == "DROP TABLE IF EXISTS main.default.scores__drt_swap"
+    assert (
+        cur.statements[-1] == "DROP TABLE IF EXISTS main.default.scores__drt_swap_0123456789abcdef"
+    )
 
     destination._swap_shadow_created = True
     destination._swap_table = "main.default.scores"
+    destination._swap_shadow = "main.default.scores__drt_swap_0123456789abcdef"
     options._force_guards = True
     cur = _Cursor([5, 3])
     _run(destination, _config(), options, cur)

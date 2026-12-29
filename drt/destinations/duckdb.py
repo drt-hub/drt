@@ -1,9 +1,9 @@
-"""Local-file DuckDB destination (ADR 0026, PRs 1-4).
+"""Local-file DuckDB destination (ADR 0026, PRs 1-5).
 
 This first slice deliberately keeps the contract small: pre-created local DuckDB
-tables, append-only INSERT, keyed INSERT ... ON CONFLICT DO UPDATE, and
-read-only target queries for validation and planning. Managed tables, advanced
-sync modes and remote URIs are later ADR 0026 slices.
+tables, append-only INSERT, keyed INSERT ... ON CONFLICT DO UPDATE, a
+destination-strategy mirror pass, and read-only target queries for validation
+and planning. Tracked/diff mirror, replace, and remote URIs remain unsupported.
 """
 
 from __future__ import annotations
@@ -26,7 +26,13 @@ from drt.destinations.duckdb_types import (
     value_fits,
 )
 from drt.destinations.row_errors import RowError, record_preview
-from drt.destinations.sql_utils import double_quote_ident, double_quote_ident_part, tag_query
+from drt.destinations.sql_utils import (
+    MIRROR_UPSERT_KEY_MSG,
+    double_quote_ident,
+    double_quote_ident_part,
+    tag_query,
+)
+from drt.engine.guards import delete_guards_enabled, judge_delete_guards
 
 _LOCKS: dict[str, threading.Lock] = {}
 _LOCKS_GUARD = threading.Lock()
@@ -105,6 +111,7 @@ class DuckDBDestination:
     """Write rows to, and read back rows from, a pre-created local DuckDB table."""
 
     identifiers_case_insensitive = True
+    _MIRROR_UNSUPPORTED_STRATEGIES = frozenset({"tracked", "diff"})
 
     def __init__(self) -> None:
         self._connection: Any | None = None
@@ -118,6 +125,8 @@ class DuckDBDestination:
         self._managed_known_types: dict[str, str] = {}
         self._managed_allowed_columns: set[str] | None = None
         self._managed_dry_run_created = False
+        self._mirror_keys: list[tuple[Any, ...]] | None = None
+        self._mirror_load_failed = False
 
     @staticmethod
     def _driver() -> Any:
@@ -610,6 +619,7 @@ class DuckDBDestination:
         run is failed and cannot be reported as a successful delivery.
         """
         assert isinstance(config, DuckDBDestinationConfig)
+        effective_mode = "merge" if sync_options.mode == "mirror" else config.mode
         configured = set(getattr(config, "model_fields_set", set()))
         if not records or not ("manage_table" in configured or "on_schema_change" in configured):
             return TablePreparation(records)
@@ -650,7 +660,7 @@ class DuckDBDestination:
             cur = connection.cursor()
             try:
                 info = self._managed_table_info(cur, config, sync_options)
-                if info and config.mode == "merge":
+                if info and effective_mode == "merge":
                     # Constraint and required-column validation must happen
                     # before any ALTER is prepared or applied. The same
                     # validator runs again from load() when no managed prep is
@@ -681,7 +691,7 @@ class DuckDBDestination:
         }
         active_keys = (
             self._managed_key_columns(list(config.upsert_key or []), columns)
-            if config.mode == "merge"
+            if effective_mode == "merge"
             else []
         )
 
@@ -968,6 +978,67 @@ class DuckDBDestination:
         )
         return f"{query} ON CONFLICT ({key_sql}) DO UPDATE SET {updates_sql}"
 
+    def supported_modes(self) -> frozenset[str]:
+        """Declare DuckDB's tested advanced sync mode (#1460)."""
+        return frozenset({"mirror"})
+
+    @staticmethod
+    def _mirror_predicate(
+        table: str,
+        upsert_cols: list[str],
+        keys: list[tuple[Any, ...]],
+        *,
+        negate: bool = True,
+    ) -> tuple[str, list[Any]]:
+        if not keys:
+            raise ValueError("DuckDB mirror finalization requires at least one observed key.")
+        operator = "NOT IN" if negate else "IN"
+        columns = [double_quote_ident_part(column) for column in upsert_cols]
+        if len(columns) == 1:
+            placeholders = ", ".join("?" for _ in keys)
+            predicate = f"{columns[0]} {operator} ({placeholders})"
+            params = [key[0] for key in keys]
+        else:
+            column_tuple = "(" + ", ".join(columns) + ")"
+            row_placeholder = "(" + ", ".join("?" for _ in columns) + ")"
+            placeholders = ", ".join(row_placeholder for _ in keys)
+            predicate = f"{column_tuple} {operator} ({placeholders})"
+            params = [value for key in keys for value in key]
+        return predicate, params
+
+    def _build_mirror_delete(
+        self,
+        table: str,
+        upsert_cols: list[str],
+        keys: list[tuple[Any, ...]],
+        scope_cols: list[str] | None = None,
+        scopes: list[tuple[Any, ...]] | None = None,
+        negate: bool = True,
+    ) -> tuple[str, list[Any]]:
+        """Build DuckDB's parameterized destination-strategy mirror DELETE."""
+        if scope_cols or scopes:
+            raise ValueError("DuckDB mirror scope is not supported yet.")
+        predicate, params = self._mirror_predicate(table, upsert_cols, keys, negate=negate)
+        return f"DELETE FROM {double_quote_ident(table)} WHERE {predicate}", params
+
+    def _build_mirror_count(
+        self,
+        table: str,
+        upsert_cols: list[str],
+        keys: list[tuple[Any, ...]],
+        scope_cols: list[str] | None = None,
+        scopes: list[tuple[Any, ...]] | None = None,
+        negate: bool = True,
+        *,
+        baseline: bool = False,
+    ) -> tuple[str, list[Any]]:
+        if scope_cols or scopes:
+            raise ValueError("DuckDB mirror scope is not supported yet.")
+        if baseline:
+            return f"SELECT COUNT(*) FROM {double_quote_ident(table)}", []
+        predicate, params = self._mirror_predicate(table, upsert_cols, keys, negate=negate)
+        return f"SELECT COUNT(*) FROM {double_quote_ident(table)} WHERE {predicate}", params
+
     def _record_error(
         self, result: SyncResult, index: int, record: dict[str, Any], exc: Exception
     ) -> None:
@@ -1166,6 +1237,11 @@ class DuckDBDestination:
         if not records:
             return SyncResult()
 
+        mirror_mode = sync_options.mode == "mirror"
+        effective_mode = "merge" if mirror_mode else config.mode
+        if mirror_mode and not config.upsert_key:
+            raise ValueError(MIRROR_UPSERT_KEY_MSG)
+
         managed_fields = set(getattr(config, "model_fields_set", set()))
         preparation = TablePreparation(records)
         if {"manage_table", "on_schema_change"} & managed_fields:
@@ -1179,7 +1255,7 @@ class DuckDBDestination:
         cur = conn.cursor()
         try:
             record_indexes = list(range(len(records)))
-            if config.mode == "merge":
+            if effective_mode == "merge":
                 self._validate_merge_target(cur, config, sync_options)
                 canonical_records: list[dict[str, Any]] = []
                 invalid_rows: dict[int, ValueError] = {}
@@ -1285,7 +1361,7 @@ class DuckDBDestination:
                 columns = list(run_records[0])
                 if not columns:
                     raise ValueError(f"records at index {run_start} have no fields to write")
-                query = self._write_sql(config.table, columns, config.mode)
+                query = self._write_sql(config.table, columns, effective_mode)
                 values = [
                     [self._bind_value(column, record[column]) for column in columns]
                     for record in run_records
@@ -1293,9 +1369,90 @@ class DuckDBDestination:
                 runs.append((query, values, run_start))
                 run_start = run_end
             self._write_batch(cur, runs, records, record_indexes, sync_options, result, config)
+            if mirror_mode and result.failed == 0:
+                assert self._upsert_key is not None
+                self._mirror_keys = (self._mirror_keys or []) + [
+                    tuple(self._bind_value(column, record[column]) for column in self._upsert_key)
+                    for record in records
+                ]
             return result
         finally:
+            if mirror_mode and result.failed > 0:
+                self._mirror_load_failed = True
             cur.close()
+
+    def finalize_sync(
+        self,
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult | None:
+        """Delete rows absent from a completely successful mirror load."""
+        assert isinstance(config, DuckDBDestinationConfig)
+        if sync_options.mode != "mirror":
+            return None
+        try:
+            if (
+                not sync_options._mirror_finalize_allowed
+                or sync_options._interrupted
+                or self._mirror_load_failed
+            ):
+                return None
+            return self._finalize_mirror(config, sync_options)
+        finally:
+            self._mirror_keys = None
+            self._mirror_load_failed = False
+
+    def _finalize_mirror(
+        self,
+        config: DuckDBDestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult | None:
+        if not self._mirror_keys:
+            return None
+        if not config.upsert_key:
+            raise ValueError(MIRROR_UPSERT_KEY_MSG)
+
+        keys = list({tuple(key) for key in self._mirror_keys})
+        delete_sql, delete_params = self._build_mirror_delete(
+            config.table,
+            config.upsert_key,
+            keys,
+        )
+        conn = self._connection
+        if conn is None:
+            raise RuntimeError("DuckDB mirror finalization requires a prior load connection.")
+        cur = conn.cursor()
+        try:
+            baseline: int | None = None
+            guards_enabled = delete_guards_enabled(sync_options)
+            if guards_enabled:
+                count_sql, count_params = self._build_mirror_count(
+                    config.table,
+                    config.upsert_key,
+                    keys,
+                    baseline=True,
+                )
+                self._execute(cur, count_sql, sync_options, count_params)
+                baseline = int(cur.fetchone()[0])
+
+            self._execute(cur, "BEGIN", sync_options)
+            try:
+                if guards_enabled:
+                    self._execute(cur, f"{delete_sql} RETURNING 1", sync_options, delete_params)
+                    deleted = len(cur.fetchall())
+                    judge_delete_guards(sync_options, deletes=deleted, baseline=baseline)
+                else:
+                    self._execute(cur, delete_sql, sync_options, delete_params)
+                self._execute(cur, "COMMIT", sync_options)
+            except BaseException:
+                try:
+                    self._execute(cur, "ROLLBACK", sync_options)
+                except Exception:
+                    pass
+                raise
+        finally:
+            cur.close()
+        return SyncResult()
 
     def reset_write_state(
         self,
@@ -1314,6 +1471,8 @@ class DuckDBDestination:
         self._managed_known_types = {}
         self._managed_allowed_columns = None
         self._managed_dry_run_created = False
+        self._mirror_keys = None
+        self._mirror_load_failed = False
         path_lock = self._path_lock
         self._path_lock = None
         if connection is not None:

@@ -15,9 +15,7 @@ from typer.testing import CliRunner
 from drt.cli._plan_runner import environment_fingerprint
 from drt.cli.main import app
 from drt.config.hooks import (
-    BIGQUERY_SOURCE_HOOKS_UNSUPPORTED,
     DESTINATION_HOOK_TYPES,
-    MYSQL_DESTINATION_HOOKS_UNSUPPORTED,
     SOURCE_HOOK_TYPES,
     HookSqlValidationError,
     HookStatement,
@@ -31,7 +29,9 @@ from drt.config.hooks import (
     project_hook_validation_errors,
     render_hook_sql,
     source_hook_type_supported,
+    sync_hook_capability_errors,
     validate_hook_sql_shape,
+    validate_mysql_hook_sql_shape,
     validate_postgres_hook_sql_shape,
 )
 from drt.config.models import ProjectConfig, SyncConfig
@@ -390,6 +390,7 @@ sync:
 
 def test_source_and_destination_capability_matrices_are_exact() -> None:
     assert SOURCE_HOOK_TYPES == {
+        "bigquery",
         "databricks",
         "duckdb",
         "mysql",
@@ -399,25 +400,26 @@ def test_source_and_destination_capability_matrices_are_exact() -> None:
         "sqlserver",
     }
     assert DESTINATION_HOOK_TYPES == {
+        "mysql",
         "postgres",
     }
 
 
-def test_bigquery_source_hooks_are_not_a_capability() -> None:
+def test_bigquery_source_hooks_are_a_capability() -> None:
     sync = _sync(hooks={"pre_extract": [{"sql": "SELECT 1"}]})
 
     errors = hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="bigquery")
 
-    assert source_hook_type_supported("bigquery") is False
-    assert errors == {"users": [BIGQUERY_SOURCE_HOOKS_UNSUPPORTED]}
+    assert source_hook_type_supported("bigquery") is True
+    assert errors == {}
 
 
-def test_bigquery_project_hooks_are_rejected_by_validation() -> None:
+def test_bigquery_project_hooks_remain_rejected_until_run_hooks_are_implemented() -> None:
     project = ProjectConfig.model_validate({"name": "demo", "on_run_start": [{"sql": "SELECT 1"}]})
 
     errors = hook_validation_errors(project, [_sync()], source_type="bigquery")
 
-    assert errors == {"drt_project": [BIGQUERY_SOURCE_HOOKS_UNSUPPORTED]}
+    assert errors == {"drt_project": ["on_run_start hooks are not executed yet."]}
 
 
 @pytest.mark.parametrize("source_type", sorted(SOURCE_HOOK_TYPES))
@@ -491,7 +493,7 @@ def test_registered_plugin_destination_can_opt_into_post_load_hooks(
 def test_destination_hook_support_is_fail_closed_for_unknown_and_builtin_types() -> None:
     assert destination_hook_type_supported(None) is False
     assert destination_hook_type_supported("not_registered") is False
-    assert destination_hook_type_supported("mysql") is False
+    assert destination_hook_type_supported("mysql") is True
 
 
 def test_run_hook_validation_names_phase_and_source_connector() -> None:
@@ -521,9 +523,7 @@ def test_destination_validation_names_phase_and_connector() -> None:
     )
 
     mysql = _sync(hooks={"post_load": [{"sql": "SELECT 1"}]}, destination_type="mysql")
-    assert hook_validation_errors(ProjectConfig(name="demo"), [mysql], source_type="postgres") == {
-        "users": [MYSQL_DESTINATION_HOOKS_UNSUPPORTED]
-    }
+    assert not hook_validation_errors(ProjectConfig(name="demo"), [mysql], source_type="postgres")
 
 
 @pytest.mark.parametrize(
@@ -581,6 +581,58 @@ def test_postgres_destination_hook_validation_accepts_one_trailing_semicolon() -
     assert not hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="postgres")
 
 
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "CREATE TABLE audit (id INT)",
+        "ALTER TABLE audit ADD COLUMN value INT",
+        "DROP TABLE audit",
+        "COMMIT",
+        "UPDATE audit SET value = 1; DELETE FROM audit",
+    ],
+)
+def test_mysql_destination_hook_validation_rejects_ddl_transaction_control_and_multistatements(
+    sql: str,
+) -> None:
+    sync = _sync(hooks={"post_load": [{"sql": sql}]}, destination_type="mysql")
+
+    errors = hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="mysql")
+
+    assert errors["users"]
+    assert "sync.hooks.post_load[1]" in errors["users"][0]
+
+
+def test_mysql_destination_hook_validation_accepts_transactional_dml() -> None:
+    sync = _sync(
+        hooks={"post_load": [{"sql": "UPDATE users SET name = 'x';"}]},
+        destination_type="mysql",
+    )
+
+    assert not hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="mysql")
+    validate_mysql_hook_sql_shape("DELETE FROM users")
+
+
+@pytest.mark.parametrize(
+    "sql",
+    [
+        "SELECT * FROM users INTO OUTFILE '/tmp/users.csv'",
+        "select /* between keywords */ * from users\nINTO dumpfile '/tmp/users.bin'",
+        "SELECT id INTO @user_id FROM users",
+        "WITH rows AS (SELECT id FROM users) SELECT * FROM rows /* x */ INTO OUTFILE 'x'",
+    ],
+)
+def test_mysql_destination_hook_rejects_all_select_into_forms(sql: str) -> None:
+    with pytest.raises(HookSqlValidationError, match=r"SELECT \.\.\. INTO"):
+        validate_mysql_hook_sql_shape(sql)
+
+
+def test_mysql_destination_hook_does_not_find_into_in_literals_comments_or_identifiers() -> None:
+    validate_mysql_hook_sql_shape(
+        "SELECT `INTO`, 'INTO OUTFILE', \"INTO DUMPFILE\" /* INTO */ FROM users"
+    )
+    validate_mysql_hook_sql_shape("INSERT INTO audit VALUES (1)")
+
+
 def test_direct_engine_call_repeats_capability_validation_before_connectors(
     tmp_path: Path,
 ) -> None:
@@ -597,20 +649,9 @@ def test_direct_engine_call_repeats_capability_validation_before_connectors(
         )
 
 
-def test_direct_engine_call_rejects_mysql_post_load_before_connectors(tmp_path: Path) -> None:
+def test_direct_engine_call_accepts_mysql_post_load_capability(tmp_path: Path) -> None:
     sync = _sync(hooks={"post_load": [{"sql": "SELECT 1"}]}, destination_type="mysql")
-
-    with pytest.raises(ValueError, match=r"post_load is not supported for mysql yet") as raised:
-        run_sync(
-            sync,
-            object(),  # type: ignore[arg-type]
-            object(),  # type: ignore[arg-type]
-            RestApiProfile(type="rest_api", url="https://example.test"),
-            tmp_path,
-            allow_hooks=True,
-        )
-
-    assert "MySQL has no server-side statement timeout for DML" in str(raised.value)
+    assert not sync_hook_capability_errors(sync, source_type="postgres")
 
 
 def test_backfill_rejects_sync_and_project_hooks_naming_both_features() -> None:

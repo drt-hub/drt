@@ -22,9 +22,11 @@ Example sync YAML:
 from __future__ import annotations
 
 import json
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 from drt.config.credentials import resolve_env
+from drt.config.hooks import HookSqlValidationError, validate_mysql_hook_sql_shape
 from drt.config.models import DestinationConfig, MySQLDestinationConfig, SyncOptions
 from drt.destinations._serializer import serialize_complex_value
 from drt.destinations.base import SyncResult
@@ -35,6 +37,8 @@ from drt.destinations.sql_base import (
     _sql_type_family,
 )
 from drt.destinations.sql_utils import backtick_quote_ident_part
+from drt.sources.base import HookExecutionStatement, HookStatementOutcome
+from drt.sources.hooks import dbapi_hook_executor, safe_error_code
 
 _MYSQL_DUPLICATE_ENTRY = 1062
 _MYSQL_DUPLICATE_COLUMN = 1060
@@ -46,6 +50,47 @@ _BACKFILL_KEY_TYPES = {
     "smallint",
     "tinyint",
 }
+_SERVER_TIMEOUT_GRACE_SECONDS = 2.0
+_KILL_CONNECTION_TIMEOUT_SECONDS = 5.0
+_MYSQL_QUERY_INTERRUPTED = 1317
+_MYSQL_MAX_EXECUTION_TIME_EXCEEDED = 3024
+_MYSQL_CONNECTION_LOST = {2006, 2013, 2055}
+
+
+class _MySQLHookStatementNotAllowed(Exception):
+    """Marker for a hook statement outside MySQL's transactional subset."""
+
+
+def _is_mysql_statement_timeout(exc: BaseException) -> bool:
+    """Recognize MySQL interruption and MAX_EXECUTION_TIME errors."""
+    errno = getattr(exc, "errno", None)
+    if errno in {_MYSQL_QUERY_INTERRUPTED, _MYSQL_MAX_EXECUTION_TIME_EXCEEDED}:
+        return True
+    args: Any = getattr(exc, "args", ())
+    return bool(args) and args[0] in {
+        _MYSQL_QUERY_INTERRUPTED,
+        _MYSQL_MAX_EXECUTION_TIME_EXCEEDED,
+    }
+
+
+def _is_mysql_hook_timeout(exc: BaseException) -> bool:
+    """Recognize a server or client timeout from a hook connection."""
+    return _is_mysql_statement_timeout(exc) or _is_mysql_read_timeout(exc)
+
+
+def _is_mysql_read_timeout(exc: BaseException) -> bool:
+    """Recognize a read timeout or lost connection from a hook connection."""
+    if isinstance(exc, (ConnectionError, TimeoutError)):
+        return True
+    errno = getattr(exc, "errno", None)
+    args: Any = getattr(exc, "args", ())
+    return errno in _MYSQL_CONNECTION_LOST or bool(args) and args[0] in _MYSQL_CONNECTION_LOST
+
+
+def _mysql_hook_error_code(exc: BaseException) -> str:
+    if isinstance(exc, _MySQLHookStatementNotAllowed):
+        return "hook_statement_not_allowed"
+    return safe_error_code(exc)
 
 
 def _is_duplicate_entry(exc: Exception) -> bool:
@@ -102,7 +147,116 @@ class MySQLDestination(BaseSqlDestination):
     resolution, and mirror bookkeeping come from ``BaseSqlDestination``.
     """
 
-    @classmethod
+    def __init__(self) -> None:
+        super().__init__()
+        self._swap_lock_conn: Any | None = None
+        self._swap_lock_table: str | None = None
+        self._swap_lock_name: str | None = None
+
+    def reset_write_state(
+        self,
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> None:
+        super().reset_write_state(config, sync_options)
+        self._reset_swap_state()
+
+    def _reset_swap_state(self) -> None:
+        super()._reset_swap_state()
+        self._swap_lock_table = None
+        self._swap_lock_name = None
+        lock_conn = self._swap_lock_conn
+        self._swap_lock_conn = None
+        if lock_conn is not None:
+            try:
+                lock_conn.close()  # closing the session releases the lock
+            except Exception:  # pragma: no cover - best-effort lock cleanup
+                pass
+
+    def _acquire_swap_lock(self, config: MySQLDestinationConfig, table: str) -> None:
+        """Keep two runs from sharing the fixed-name shadow of one table."""
+        if self._swap_lock_conn is not None:
+            if self._swap_lock_table == table:
+                # Another run may own the shadow if this session died.
+                self._verify_swap_lock(table)
+                return
+            self._reset_swap_state()
+
+        schema, name = self._mysql_table_parts(table)
+        lock_conn = self._connect(config)
+        try:
+            cur = lock_conn.cursor()
+            # DATABASE() covers dbname_env and connection strings.
+            cur.execute(
+                "SELECT CONCAT('drt_swap:', SHA1(LOWER(CONCAT("
+                "COALESCE(%s, DATABASE()), '.', %s))))",
+                (schema, name),
+            )
+            lock_name = str(self._first_value(cur.fetchone()))
+            cur.execute("SELECT GET_LOCK(%s, 0)", (lock_name,))
+            if self._first_value(cur.fetchone()) == 0:
+                raise ValueError(
+                    f"MySQL replace_strategy: swap is already running for {table!r}; "
+                    "wait for the other run to finish"
+                )
+            lock_conn.commit()
+        except Exception:
+            lock_conn.close()
+            raise
+        self._swap_lock_conn = lock_conn
+        self._swap_lock_table = table
+        self._swap_lock_name = lock_name
+
+    @staticmethod
+    def _first_value(row: Any) -> Any:
+        if isinstance(row, dict):
+            return next(iter(row.values()), None)
+        return None if row is None else row[0]
+
+    def _verify_swap_lock(self, table: str) -> None:
+        """The lock session idles for the whole sync; make sure it survived."""
+        if self._swap_lock_conn is None:
+            return
+        held = False
+        try:
+            cur = self._swap_lock_conn.cursor()
+            cur.execute("SELECT IS_USED_LOCK(%s) = CONNECTION_ID()", (self._swap_lock_name,))
+            held = bool(self._first_value(cur.fetchone()))
+        except Exception:  # noqa: BLE001 — a dead session no longer holds it
+            pass
+        if not held:
+            raise RuntimeError(
+                f"MySQL replace_strategy: swap refused for {table!r}: the swap lock was "
+                "lost during the sync, so another run may have changed the shadow. "
+                "The live table was not changed; run the sync again."
+            )
+
+    def _verify_shadow_columns(self, cur: Any, table: str, shadow: str) -> None:
+        """Refuse to publish a shadow whose columns or indexes no longer match."""
+        queries = (
+            "SELECT column_name, column_type, is_nullable, column_default, extra, "
+            "collation_name FROM information_schema.columns "
+            "WHERE table_schema = COALESCE(%s, DATABASE()) AND table_name = %s "
+            "ORDER BY ordinal_position",
+            "SELECT index_name, non_unique, seq_in_index, column_name, sub_part, index_type "
+            "FROM information_schema.statistics "
+            "WHERE table_schema = COALESCE(%s, DATABASE()) AND table_name = %s "
+            "ORDER BY index_name, seq_in_index",
+        )
+        for query in queries:
+            definitions = []
+            for relation in (table, shadow):
+                cur.execute(query, self._mysql_table_parts(relation))
+                definitions.append(
+                    [tuple(r.values()) if isinstance(r, dict) else tuple(r) for r in cur.fetchall()]
+                )
+            if definitions[0] != definitions[1]:
+                raise RuntimeError(
+                    f"MySQL replace_strategy: swap refused for {table!r}: its columns or "
+                    "indexes changed during the sync. The live table was not changed; "
+                    "run the sync again."
+                )
+
     def backfill_unsupported_reason(cls, config: DestinationConfig) -> str | None:
         """MySQL keyed upserts are replay-safe when the key is configured."""
         if not isinstance(config, MySQLDestinationConfig):
@@ -185,6 +339,7 @@ class MySQLDestination(BaseSqlDestination):
         config: MySQLDestinationConfig,
         upsert_keys: list[str],
         *,
+        effective_mode: str | None = None,
         require_exact_comparison: bool = False,
     ) -> None:
         """Require an exact PRIMARY/UNIQUE key for MySQL's upsert semantics."""
@@ -354,6 +509,97 @@ class MySQLDestination(BaseSqlDestination):
         finally:
             conn.close()
 
+    def execute_hook(
+        self,
+        statements: Sequence[HookExecutionStatement],
+        config: DestinationConfig,
+        context: Mapping[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        """Execute transactional MySQL hooks with a bounded KILL watchdog.
+
+        MySQL's ``max_execution_time`` applies only to read-only SELECTs.  A
+        second, short-lived connection therefore issues ``KILL QUERY`` against
+        the hook session when the local deadline expires.  If that cancellation
+        path cannot connect or execute, the active connection is closed and the
+        executor reports an unknown outcome; the statement may still be
+        running.
+        """
+        assert isinstance(config, MySQLDestinationConfig)
+        hook_read_timeout = (
+            max((statement.timeout_seconds for statement in statements), default=0.0)
+            + _SERVER_TIMEOUT_GRACE_SECONDS
+        )
+
+        def configure_timeout(_conn: Any, cur: Any, timeout: float) -> None:
+            # Keep the native SELECT timeout behind the watchdog.  The grace
+            # prevents a SELECT from being reported as successful when MySQL's
+            # own timeout and KILL QUERY race at the same instant.  DML is
+            # bounded by the watchdog because this variable does not cover it.
+            cur.execute(
+                "SET SESSION MAX_EXECUTION_TIME = %s",
+                (int((timeout + _SERVER_TIMEOUT_GRACE_SECONDS) * 1000),),
+            )
+
+        def validate_statement(statement: HookExecutionStatement) -> None:
+            try:
+                validate_mysql_hook_sql_shape(statement.sql)
+            except HookSqlValidationError:
+                raise _MySQLHookStatementNotAllowed from None
+
+        def cancel(conn: Any) -> None:
+            # PyMySQL has no safe cross-thread cancel on the active connection.
+            # KILL QUERY leaves the session alive, so the executor can roll
+            # back the hook transaction and close it normally.  Every network
+            # operation on the killer session has a finite timeout.
+            killer = None
+            killer_cursor = None
+            try:
+                connection_id = int(conn.thread_id())
+                killer = self._connect(
+                    config,
+                    connect_timeout=_KILL_CONNECTION_TIMEOUT_SECONDS,
+                    read_timeout=_KILL_CONNECTION_TIMEOUT_SECONDS,
+                    write_timeout=_KILL_CONNECTION_TIMEOUT_SECONDS,
+                )
+                killer_cursor = killer.cursor()
+                killer_cursor.execute(f"KILL QUERY {connection_id}")
+            except Exception:
+                # Closing the active socket is the bounded local fallback.  It
+                # is deliberately still reported as failed cancellation: a
+                # dropped client connection is not proof that the server has
+                # finished terminating the statement.
+                try:
+                    conn.close()
+                except Exception:
+                    pass
+                raise
+            finally:
+                if killer_cursor is not None:
+                    try:
+                        killer_cursor.close()
+                    except Exception:
+                        pass
+                if killer is not None:
+                    try:
+                        killer.close()
+                    except Exception:
+                        pass
+
+        return dbapi_hook_executor(
+            statements,
+            context,
+            query_tags,
+            connect=lambda: self._connect(config, read_timeout=hook_read_timeout),
+            cursor=lambda conn: conn.cursor(),
+            configure_timeout=configure_timeout,
+            validate_statement=validate_statement,
+            cancel=cancel,
+            is_timeout=_is_mysql_hook_timeout,
+            is_unknown_timeout=_is_mysql_read_timeout,
+            map_error_code=_mysql_hook_error_code,
+        )
+
     @staticmethod
     def _quote_ident(table: str) -> str:
         """Backtick-quote a (possibly schema-qualified) identifier.
@@ -474,6 +720,26 @@ class MySQLDestination(BaseSqlDestination):
         sync_options: SyncOptions,
         config: MySQLDestinationConfig,
     ) -> SyncResult:
+        """Run one swap batch while holding the per-table swap lock."""
+        try:
+            self._acquire_swap_lock(config, table)
+            return self._load_swap_batch(conn, cur, records, columns, table, sync_options, config)
+        except Exception:
+            # finalize_sync must not promote a partly staged shadow, and the
+            # lock must not outlive the run.
+            self._reset_swap_state()
+            raise
+
+    def _load_swap_batch(
+        self,
+        conn: Any,
+        cur: Any,
+        records: list[dict[str, Any]],
+        columns: list[str],
+        table: str,
+        sync_options: SyncOptions,
+        config: MySQLDestinationConfig,
+    ) -> SyncResult:
         """Build a shadow table per sync; atomic rename happens in finalize_sync.
 
         Each row's INSERT runs inside its own SAVEPOINT under ``on_error:
@@ -507,9 +773,13 @@ class MySQLDestination(BaseSqlDestination):
         shadow_preexisted = self._swap_shadow_created
 
         if not self._swap_shadow_created:
+            # CREATE TABLE ... LIKE deliberately omits foreign keys and
+            # triggers.  Refuse before creating anything so a later RENAME
+            # cannot publish a table with silently different semantics.
+            self._validate_swap_target(cur, table)
             cur.execute(f"DROP TABLE IF EXISTS {shadow_q}")
             # MySQL: CREATE TABLE ... LIKE ... copies columns + indexes
-            # + AUTO_INCREMENT default — no extra clause needed.
+            # + the AUTO_INCREMENT attribute, but not its current counter.
             cur.execute(f"CREATE TABLE {shadow_q} LIKE {table_q}")
             self._swap_shadow_created = True
             self._swap_table = table
@@ -557,8 +827,7 @@ class MySQLDestination(BaseSqlDestination):
                         cur = conn.cursor()
                         cur.execute(f"DROP TABLE IF EXISTS {shadow_q}")
                         conn.commit()
-                        self._swap_shadow_created = False
-                        self._swap_table = None
+                        self._reset_swap_state()
                         return result
                     if not self._recover_row_savepoint(conn, cur):
                         # conn.rollback() already ran inside
@@ -579,8 +848,7 @@ class MySQLDestination(BaseSqlDestination):
                             cur = conn.cursor()
                             cur.execute(f"DROP TABLE IF EXISTS {shadow_q}")
                             conn.commit()
-                            self._swap_shadow_created = False
-                            self._swap_table = None
+                            self._reset_swap_state()
                         return result
             base_index += len(run_records)
 
@@ -605,20 +873,250 @@ class MySQLDestination(BaseSqlDestination):
     def _old_name(self, table: str) -> str:
         return f"{table}__drt_old"
 
+    @staticmethod
+    def _mysql_table_parts(table: str) -> tuple[str | None, str]:
+        if "." in table:
+            schema, name = table.rsplit(".", 1)
+            return schema, name
+        return None, table
+
+    def _validate_swap_target(self, cur: Any, table: str) -> None:
+        """Fail closed when a MySQL swap would lose or strand dependencies.
+
+        ``CREATE TABLE ... LIKE`` does not copy foreign keys or triggers.  An
+        incoming foreign key is also dangerous after ``RENAME TABLE``: MySQL
+        follows the child constraint to ``__drt_old``, making the old table
+        impossible to drop.  These are deliberately fresh catalog reads on
+        every call; they are not part of the per-sync schema cache.
+        """
+        schema, name = self._mysql_table_parts(table)
+        if schema is None:
+            fk_where = (
+                "((table_schema = DATABASE() AND table_name = %s) OR "
+                "(referenced_table_schema = DATABASE() AND referenced_table_name = %s))"
+            )
+            fk_params: tuple[Any, ...] = (name, name)
+            table_where = "event_object_schema = DATABASE() AND event_object_table = %s"
+            table_params: tuple[Any, ...] = (name,)
+        else:
+            fk_where = (
+                "((table_schema = %s AND table_name = %s) OR "
+                "(referenced_table_schema = %s AND referenced_table_name = %s))"
+            )
+            fk_params = (schema, name, schema, name)
+            table_where = "event_object_schema = %s AND event_object_table = %s"
+            table_params = (schema, name)
+
+        try:
+            cur.execute(
+                "SELECT constraint_name, table_schema, table_name, "
+                "referenced_table_schema, referenced_table_name "
+                "FROM information_schema.key_column_usage "
+                f"WHERE referenced_table_name IS NOT NULL AND {fk_where} "
+                "GROUP BY constraint_name, table_schema, table_name, "
+                "referenced_table_schema, referenced_table_name",
+                fk_params,
+            )
+            foreign_keys = cur.fetchall()
+            if not isinstance(foreign_keys, (tuple, list)):
+                raise RuntimeError("foreign-key metadata returned an unsupported result shape")
+            cur.execute(
+                "SELECT trigger_name FROM information_schema.triggers "
+                f"WHERE {table_where} ORDER BY trigger_name",
+                table_params,
+            )
+            triggers = cur.fetchall()
+            if not isinstance(triggers, (tuple, list)):
+                raise RuntimeError("trigger metadata returned an unsupported result shape")
+            old = self._old_name(table)
+            old_schema, old_name = self._mysql_table_parts(old)
+            if old_schema is None:
+                cur.execute(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema = DATABASE() AND table_name = %s",
+                    (old_name,),
+                )
+            else:
+                cur.execute(
+                    "SELECT table_name FROM information_schema.tables "
+                    "WHERE table_schema = %s AND table_name = %s",
+                    (old_schema, old_name),
+                )
+            old_rows = cur.fetchall()
+            if not isinstance(old_rows, (tuple, list)):
+                raise RuntimeError("prior-swap metadata returned an unsupported result shape")
+            old_exists = bool(old_rows)
+        except Exception as exc:  # noqa: BLE001 — safety checks must fail closed
+            raise RuntimeError(
+                f"MySQL replace_strategy: swap refused for {table!r}: could not verify "
+                "foreign keys, triggers, and prior swap state. Grant the destination "
+                "user read access to the relevant information_schema metadata, or use "
+                "replace_strategy: truncate / sync.mode: upsert as appropriate."
+            ) from exc
+
+        target_schema = (schema or "").casefold()
+        target_name = name.casefold()
+        incoming: list[str] = []
+        outgoing: list[str] = []
+        for row in foreign_keys:
+            values = list(row.values()) if isinstance(row, dict) else list(row)
+            constraint_name = str(values[0])
+            child_schema = str(values[1]).casefold()
+            child_name = str(values[2]).casefold()
+            parent_schema = str(values[3]).casefold()
+            parent_name = str(values[4]).casefold()
+            child_is_target = child_name == target_name and (
+                not target_schema or child_schema == target_schema
+            )
+            parent_is_target = parent_name == target_name and (
+                not target_schema or parent_schema == target_schema
+            )
+            if child_is_target:
+                outgoing.append(constraint_name)
+            if parent_is_target:
+                incoming.append(constraint_name)
+
+        trigger_names = [
+            str(row.get("trigger_name") if isinstance(row, dict) else row[0]) for row in triggers
+        ]
+        if old_exists:
+            raise RuntimeError(
+                f"MySQL replace_strategy: swap refused for {table!r}: "
+                f"{self._old_name(table)!r} already exists from an incomplete prior swap. "
+                "Stop concurrent runs and recover the old table before retrying; see the "
+                "MySQL connector guide's 'Recovering a stuck swap' section."
+            )
+        if incoming or outgoing or trigger_names:
+            details: list[str] = []
+            if incoming:
+                details.append(f"incoming foreign key(s) {sorted(set(incoming))}")
+            if outgoing:
+                details.append(f"outgoing foreign key(s) {sorted(set(outgoing))}")
+            if trigger_names:
+                details.append(f"trigger(s) {sorted(trigger_names)}")
+            if incoming:
+                action = (
+                    "Use sync.mode: upsert/full or remove/change the incoming foreign keys; "
+                    "TRUNCATE is not safe while another table references "
+                    "this table."
+                )
+            else:
+                action = (
+                    "Use replace_strategy: truncate (it preserves outgoing foreign keys and "
+                    "triggers), or remove/change those objects before using swap."
+                )
+            raise ValueError(
+                f"MySQL replace_strategy: swap refused for {table!r}: "
+                + ", ".join(details)
+                + ". "
+                + action
+            )
+
+    def _fresh_auto_increment(self, cur: Any, table: str) -> int | None:
+        """Read the target's current next AUTO_INCREMENT value at cutover."""
+        schema, name = self._mysql_table_parts(table)
+        # MySQL can cache INFORMATION_SCHEMA table statistics for the session.
+        # This is a metadata handoff, not a best-effort statistic: make this
+        # one read fresh without requiring any additional privilege.
+        try:
+            cur.execute("SET SESSION information_schema_stats_expiry = 0")
+        except Exception as exc:  # noqa: BLE001
+            # 1193: MySQL 5.7 and MariaDB have no such variable and no cache.
+            if not exc.args or exc.args[0] != 1193:
+                raise
+        if schema is None:
+            cur.execute(
+                "SELECT AUTO_INCREMENT FROM information_schema.tables "
+                "WHERE table_schema = DATABASE() AND table_name = %s",
+                (name,),
+            )
+        else:
+            cur.execute(
+                "SELECT AUTO_INCREMENT FROM information_schema.tables "
+                "WHERE table_schema = %s AND table_name = %s",
+                (schema, name),
+            )
+        row = cur.fetchone()
+        if isinstance(row, dict):
+            value = row.get("AUTO_INCREMENT")
+            if value is None:
+                value = row.get("auto_increment")
+        elif isinstance(row, (tuple, list)) and row:
+            value = row[0]
+        else:
+            value = None
+        return int(value) if value is not None else None
+
+    def _drop_shadow_after_refusal(self, conn: Any, cur: Any, shadow: str) -> None:
+        try:
+            cur.execute(f"DROP TABLE IF EXISTS {self._quote_ident(shadow)}")
+            conn.commit()
+        except Exception:
+            try:
+                conn.rollback()
+            except Exception:
+                pass
+
     def _complete_swap(self, conn: Any, cur: Any, table: str, shadow: str) -> None:
         """MySQL swap rename: one atomic multi-table ``RENAME TABLE`` + commit,
-        then a separate DROP+commit for the old table."""
+        then a separate DROP+commit for the old table.
+
+        The old-table DROP is not assumed infallible.  If it fails after the
+        rename, put the original table name back and remove the shadow so a
+        transient lock or privilege issue does not strand the next run.
+        """
         old = self._old_name(table)
         table_q = self._quote_ident(table)
         shadow_q = self._quote_ident(shadow)
         old_q = self._quote_ident(old)
 
-        # MySQL's multi-table RENAME is atomic in a single statement.
-        cur.execute(f"RENAME TABLE {table_q} TO {old_q}, {shadow_q} TO {table_q}")
-        conn.commit()
-        # DROP old in separate tx (failure here doesn't break the swap).
-        cur.execute(f"DROP TABLE {old_q}")
-        conn.commit()
+        # Outside the cleanup below: without the lock the shadow may belong
+        # to another run and must not be dropped.
+        self._verify_swap_lock(table)
+        try:
+            # This is intentionally repeated immediately before RENAME: a
+            # dependency can be added while a multi-batch sync is staging.
+            self._validate_swap_target(cur, table)
+            self._verify_shadow_columns(cur, table, shadow)
+            auto_increment = self._fresh_auto_increment(cur, table)
+            if auto_increment is not None:
+                cur.execute(f"ALTER TABLE {shadow_q} AUTO_INCREMENT = {auto_increment}")
+
+            self._verify_swap_lock(table)
+            # MySQL's multi-table RENAME is atomic in a single statement.
+            cur.execute(f"RENAME TABLE {table_q} TO {old_q}, {shadow_q} TO {table_q}")
+            conn.commit()
+        except Exception:
+            self._drop_shadow_after_refusal(conn, cur, shadow)
+            raise
+
+        try:
+            cur.execute(f"DROP TABLE {old_q}")
+            conn.commit()
+        except Exception as drop_error:
+            rollback_error: Exception | None = None
+            try:
+                conn.rollback()
+                cur.execute(f"RENAME TABLE {table_q} TO {shadow_q}, {old_q} TO {table_q}")
+                conn.commit()
+                cur.execute(f"DROP TABLE {shadow_q}")
+                conn.commit()
+            except Exception as exc:  # noqa: BLE001 — preserve both failure causes
+                rollback_error = exc
+                try:
+                    conn.rollback()
+                except Exception:
+                    pass
+            if rollback_error is not None:
+                raise RuntimeError(
+                    f"MySQL replace-swap dropped neither {old!r} nor its replacement. "
+                    f"Original DROP failed: {drop_error}. Recovery rename failed: "
+                    f"{rollback_error}. Inspect {table!r} and {old!r} before retrying."
+                ) from drop_error
+            raise RuntimeError(
+                f"MySQL replace-swap could not drop {old!r} after cutover; the cutover "
+                f"was rolled back and {table!r} was restored. Original error: {drop_error}"
+            ) from drop_error
 
     def _build_mirror_delete(
         self,

@@ -32,6 +32,7 @@ from drt.ai import (
     AnthropicAdapter,
     BatchCapableAiClient,
     FakeAiClient,
+    OpenAIAdapter,
     ensure_ai_execution_allowed,
     get_ai_client,
     redact_prompt_preview,
@@ -1079,6 +1080,91 @@ def test_ai_skip_unchanged_fingerprint_is_unique_per_provider() -> None:
 
     assert {request.provider for request in requests.values()} == set(requests)
     assert len(set(fingerprints.values())) == len(requests)
+
+
+def _openai_compatible_sync(**overrides: Any) -> SyncConfig:
+    return _sync(
+        **_ai(
+            provider="openai_compatible",
+            model="compatible-test",
+            base_url="https://llm.example.test/v1",
+            compatible_profile={"strict_json_schema": True},
+            auth={"api_key_env": "COMPATIBLE_API_KEY"},
+            prompt="classify {{ row.name }}",
+            output_schema={
+                "type": "object",
+                "properties": {"label": {"type": "string"}},
+                "required": ["label"],
+                "additionalProperties": False,
+            },
+            **overrides,
+        )
+    )
+
+
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_openai_compatible_full_sync_omits_token_counting_when_limit_is_defaulted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, dry_run: bool
+) -> None:
+    monkeypatch.setenv("COMPATIBLE_API_KEY", "test-key")
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(
+            200,
+            json={
+                "choices": [{"finish_reason": "stop", "message": {"content": '{"label":"ok"}'}}],
+                "usage": {"prompt_tokens": 11, "completion_tokens": 3},
+            },
+            request=request,
+        )
+
+    sync = _openai_compatible_sync()
+    destination = _Destination()
+    result = run_sync(
+        sync,
+        _Source([{"name": "Ada"}]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=OpenAIAdapter(
+            client=httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True)
+        ),
+        allow_ai_execution=True,
+        dry_run=dry_run,
+    )
+
+    assert paths == ([] if dry_run else ["/v1/chat/completions"])
+    expected_calls = [] if dry_run else [[{"name": "Ada", "ai": {"label": "ok"}}]]
+    assert destination.calls == expected_calls
+    assert result.ai_input_tokens_estimate == 0
+
+
+def test_openai_compatible_full_sync_rejects_explicit_token_limit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("COMPATIBLE_API_KEY", "test-key")
+    paths: list[str] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        paths.append(request.url.path)
+        return httpx.Response(200, json={}, request=request)
+
+    with pytest.raises(ValueError, match="max_input_tokens.*openai_compatible.*omit"):
+        run_sync(
+            _openai_compatible_sync(max_input_tokens=100),
+            _Source([{"name": "Ada"}]),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            ai_client=OpenAIAdapter(
+                client=httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True)
+            ),
+            allow_ai_execution=True,
+        )
+
+    assert paths == []
 
 
 def test_ai_skip_unchanged_corrupt_state_is_a_cache_miss(

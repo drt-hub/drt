@@ -510,6 +510,25 @@ def test_post_load_skip_records_each_statement(tmp_path: Path) -> None:
     ]
 
 
+def test_post_load_is_skipped_for_a_limited_run(tmp_path: Path) -> None:
+    destination = _Destination()
+
+    result = run_sync(
+        _sync(),
+        _Source([{"id": 1}, {"id": 2}]),  # type: ignore[arg-type]
+        destination,  # type: ignore[arg-type]
+        SQLiteProfile(type="sqlite", database=":memory:"),
+        tmp_path,
+        extract_limit=1,
+        allow_hooks=True,
+        hook_entry_point="test",
+    )
+
+    assert result.success == 1
+    assert result.hook_outcomes == [{"phase": "post_load", "index": 1, "status": "skipped"}]
+    assert "post_load" not in destination.events
+
+
 @pytest.mark.parametrize("hook_mode", ["generic_error", "invalid_outcomes"])
 def test_post_load_rejections_are_destination_stage_and_content_free(
     tmp_path: Path, hook_mode: str
