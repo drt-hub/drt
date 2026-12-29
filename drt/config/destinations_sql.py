@@ -333,7 +333,10 @@ class RedshiftDestinationConfig(DescribableConfig):
 
     # Secure defaults. ssl_insecure is intentionally not exposed.
     ssl: StrictBool = True
-    sslmode: Literal["verify-full", "verify-ca", "require"] = "verify-full"
+    # redshift_connector supports only certificate-verifying modes here;
+    # ``require`` is a PostgreSQL/Redshift SQL-client mode that the Python
+    # connector does not accept.
+    sslmode: Literal["verify-full", "verify-ca"] = "verify-full"
 
     mode: Literal["insert", "merge"] = "insert"
     upsert_key: list[str] | None = None

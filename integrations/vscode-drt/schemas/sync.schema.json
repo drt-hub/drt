@@ -4829,8 +4829,7 @@
           "default": "verify-full",
           "enum": [
             "verify-full",
-            "verify-ca",
-            "require"
+            "verify-ca"
           ],
           "title": "Sslmode",
           "type": "string"

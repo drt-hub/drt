@@ -3,19 +3,26 @@
 from __future__ import annotations
 
 import sys
+from collections.abc import Iterator
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
 
+from drt.config.credentials import BigQueryProfile
 from drt.config.models import RedshiftDestinationConfig, SyncConfig, SyncOptions
+from drt.config.profiles import ProfileConfigLike
 from drt.connectors.registry import get_destination
 from drt.destinations.redshift import (
     RedshiftDestination,
     redshift_quote_ident,
     redshift_quote_ident_part,
 )
+from drt.engine.observer import CompositeObserver, StatePersistingObserver, SyncObserver
+from drt.engine.sync import run_sync
+from drt.state.manager import StateManager
 
 
 def _password_config(**overrides: object) -> RedshiftDestinationConfig:
@@ -56,6 +63,12 @@ def test_password_config_defaults_and_secret_safe_round_trip() -> None:
     dumped = config.model_dump(by_alias=True)
     assert dumped["password_env"] == "REDSHIFT_PASSWORD"
     assert "password" not in dumped
+
+
+def test_sslmode_accepts_only_redshift_connector_verifying_modes() -> None:
+    assert _password_config(sslmode="verify-ca").sslmode == "verify-ca"
+    with pytest.raises(ValueError):
+        _password_config(sslmode="require")
 
 
 def test_iam_config_requires_identity_and_rejects_password_env() -> None:
@@ -105,6 +118,74 @@ def test_load_fails_closed_before_connection() -> None:
         with pytest.raises(RuntimeError, match="not implemented.*no connection was opened"):
             destination.load([], _password_config(), SyncOptions())
     connect.assert_not_called()
+
+
+class _CountingSource:
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        self.rows = rows
+        self.extract_calls = 0
+
+    def extract(
+        self,
+        query: str,
+        config: ProfileConfigLike,
+        *,
+        query_tags: dict[str, str] | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        self.extract_calls += 1
+        yield from self.rows
+
+    def test_connection(self, config: ProfileConfigLike) -> bool:
+        return True
+
+
+def _redshift_sync() -> SyncConfig:
+    return SyncConfig.model_validate(
+        {
+            "name": "redshift_sync",
+            "model": "SELECT id, updated_at FROM source_table",
+            "destination": _password_config().model_dump(by_alias=True),
+            "sync": {
+                "mode": "incremental",
+                "cursor_field": "updated_at",
+                "idempotency_key": "{{ row.id }}",
+            },
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "rows",
+    [[], [{"id": 1, "updated_at": "2026-01-01"}]],
+    ids=["zero-row", "all-filtered"],
+)
+def test_non_dry_run_redshift_refuses_before_empty_or_filtered_run(
+    tmp_path: Path,
+    rows: list[dict[str, Any]],
+) -> None:
+    source = _CountingSource(rows)
+    state_manager = StateManager(tmp_path)
+    recording_observer = Mock(spec=SyncObserver)
+    observer = CompositeObserver([recording_observer, StatePersistingObserver(state_manager, None)])
+    ledger = Mock()
+    ledger.already_delivered.return_value = {"1"}
+
+    with pytest.raises(RuntimeError, match="does not support writes"):
+        run_sync(
+            _redshift_sync(),
+            source,
+            RedshiftDestination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            state_manager=state_manager,
+            observer=observer,
+            idempotency_ledger=ledger,
+        )
+
+    assert source.extract_calls == 0
+    recording_observer.on_sync_completed.assert_not_called()
+    ledger.already_delivered.assert_not_called()
+    assert state_manager.get_last_sync("redshift_sync") is None
 
 
 def test_password_connection_uses_lazy_driver_and_ssl_defaults(
