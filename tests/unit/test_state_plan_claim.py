@@ -100,6 +100,62 @@ def test_corrupt_shared_claim_fails_closed() -> None:
         store.read("plan-0123456789abcdef")
 
 
+@pytest.mark.parametrize("body", [b"{", b"\xff"])
+def test_malformed_shared_claim_fails_closed(body: bytes) -> None:
+    client = FakeObjectClient()
+    client.objects["applied_plans/plan-0123456789abcdef.json"] = (body, 1)
+    store = ObjectStorePlanClaimStore(client)
+
+    with pytest.raises(PlanClaimError, match="valid JSON"):
+        store.read("plan-0123456789abcdef")
+
+
+@pytest.mark.parametrize(
+    "claim",
+    [
+        {"plan_id": "plan-0123456789abcdef", "value": object()},
+        {"plan_id": "plan-0123456789abcdef", "value": float("nan")},
+    ],
+)
+def test_non_serializable_shared_claim_is_rejected(claim: dict[str, object]) -> None:
+    client = FakeObjectClient()
+    store = ObjectStorePlanClaimStore(client)
+
+    with pytest.raises(PlanClaimError, match="not JSON-serializable"):
+        store.create(claim)
+    assert client.objects == {}
+
+
+def test_shared_claim_create_requires_a_plan_id() -> None:
+    store = ObjectStorePlanClaimStore(FakeObjectClient())
+
+    with pytest.raises(PlanClaimError, match="has no plan_id"):
+        store.create({"state": "pending"})
+
+
+def test_shared_claim_finish_fails_if_the_object_disappeared() -> None:
+    store = ObjectStorePlanClaimStore(FakeObjectClient())
+
+    with pytest.raises(PlanClaimError, match="disappeared"):
+        store.finish("plan-0123456789abcdef", "failed")
+
+
+def test_shared_claim_finish_rejects_a_concurrent_change() -> None:
+    client = FakeObjectClient()
+    store = ObjectStorePlanClaimStore(client)
+    claim = {"plan_id": "plan-0123456789abcdef", "state": "pending"}
+    store.create(claim)
+    original = client.write_if
+
+    def race(key: str, body: bytes, token: Token) -> Token:
+        client.objects[key] = (b'{"state":"changed"}', token + 1)
+        return original(key, body, token)
+
+    setattr(client, "write_if", race)
+    with pytest.raises(PlanClaimError, match="changed before finalization"):
+        store.finish(claim["plan_id"], "failed")
+
+
 def test_fake_object_client_conditional_create_loses_race() -> None:
     client = FakeObjectClient()
     store = ObjectStorePlanClaimStore(client)
