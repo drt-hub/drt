@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any, cast
 
 from drt.config.models import (
@@ -119,6 +120,44 @@ def _duckdb_diff_key_type_error(column: str, column_type: str) -> str | None:
         f"DuckDB destination read-back key column {column!r} has unsupported {column_type} "
         "type; diff keys support only exact integer, DECIMAL, BOOLEAN, DATE, TIME, UUID, "
         "BLOB, and timestamp columns."
+    )
+
+
+def _duckdb_varchar_key_has_binary_collation(conn: Any, schema: str, table: str) -> bool:
+    """Return whether a VARCHAR key is provably using DuckDB's binary collation.
+
+    DuckDB's column metadata exposes the logical VARCHAR type but not its
+    collation. The persisted CREATE TABLE SQL does expose explicit COLLATE
+    clauses. We fail closed for any such clause (even on a non-key column).
+    A non-empty connection default is also refused.
+    """
+    setting = conn.execute("SELECT current_setting('default_collation')").fetchone()
+    if setting and str(setting[0] or "").strip():
+        return False
+
+    result = conn.execute(
+        """SELECT sql
+        FROM duckdb_tables()
+        WHERE database_name = current_database()
+          AND lower(schema_name) = lower(?) AND lower(table_name) = lower(?)""",
+        [schema, table],
+    ).fetchone()
+    return (
+        result is not None and result[0] is not None and not _sql_has_collate_clause(str(result[0]))
+    )
+
+
+def _sql_has_collate_clause(sql: str) -> bool:
+    """Return whether DuckDB's own tokenizer sees a COLLATE keyword in *sql*."""
+    import duckdb
+
+    # Token offsets are byte offsets. Identifiers, literals and comments get
+    # their own token types, so only a real keyword can match.
+    data = sql.encode()
+    return any(
+        kind == duckdb.token_type.keyword
+        and re.match(rb"collate(?![A-Za-z0-9_$])", data[offset:], re.IGNORECASE) is not None
+        for offset, kind in duckdb.tokenize(sql)
     )
 
 

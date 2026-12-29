@@ -955,6 +955,20 @@ class DuckDBDestination:
                     f"{unsupported_types!r} are not integer or VARCHAR columns."
                 )
 
+            varchar_keys = [column for column in key_columns if types[column] == "VARCHAR"]
+            if varchar_keys:
+                from drt.destinations.query import _duckdb_varchar_key_has_binary_collation
+
+                if not _duckdb_varchar_key_has_binary_collation(
+                    connection, actual_schema, actual_table
+                ):
+                    raise ValueError(
+                        f"DuckDB destination table {config.table!r} cannot safely run a "
+                        "windowed backfill: destination.upsert_key VARCHAR columns "
+                        f"{varchar_keys!r} must use the binary collation and the connection "
+                        "default_collation must be empty."
+                    )
+
             nullable_keys = [
                 column
                 for column, nullable, _default in self._catalog_required_columns(

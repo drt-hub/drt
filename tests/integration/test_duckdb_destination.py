@@ -238,6 +238,36 @@ def test_windowed_backfill_rejects_unsafe_keys_before_real_duckdb_write(
     assert _rows(path, "SELECT COUNT(*) FROM users")[0][0] == 0
 
 
+@pytest.mark.parametrize("collation", ["NOCASE", "NOACCENT"])
+def test_windowed_backfill_rejects_collated_varchar_keys_before_real_duckdb_write(
+    tmp_path: Path, collation: str
+) -> None:
+    path = tmp_path / f"backfill-collated-key-{collation.lower()}.duckdb"
+    _seed(
+        path,
+        f"CREATE TABLE users (id VARCHAR COLLATE {collation} PRIMARY KEY, name VARCHAR);",
+    )
+    config = _config(path, table="users", mode="merge", key=["id"])
+
+    with pytest.raises(ValueError, match="VARCHAR.*binary collation"):
+        DuckDBDestination().validate_backfill_target(config)
+
+    assert _rows(path, "SELECT COUNT(*) FROM users")[0][0] == 0
+
+
+def test_duckdb_varchar_collation_guard_rejects_non_empty_default_collation() -> None:
+    from drt.destinations.query import _duckdb_varchar_key_has_binary_collation
+
+    conn = duckdb.connect()
+    try:
+        conn.execute("CREATE TABLE users (id VARCHAR)")
+        assert _duckdb_varchar_key_has_binary_collation(conn, "main", "users")
+        conn.execute("SET default_collation = 'nocase'")
+        assert not _duckdb_varchar_key_has_binary_collation(conn, "main", "users")
+    finally:
+        conn.close()
+
+
 def test_windowed_backfill_rejects_duplicate_keys_before_real_duckdb_write(
     tmp_path: Path,
 ) -> None:
