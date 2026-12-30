@@ -118,6 +118,7 @@ def _lifecycle(
         cache=cache,
         retry_config=RetryConfig(max_attempts=1, initial_backoff=0, max_backoff=0),
         identity_fields=["id"],
+        upsert_key=["id"],
         request_fingerprint=lambda request: request.prompt,
         identity_digest=lambda row, fields: (
             hashlib.sha256(str(row[fields[0]]).encode()).hexdigest() if fields else None
@@ -131,7 +132,7 @@ def _lifecycle(
     )
 
 
-def _row(identifier: int = 1, secret: str = "masked-only") -> PreparedAiBatchRow:
+def _row(identifier: int | None = 1, secret: str = "masked-only") -> PreparedAiBatchRow:
     return PreparedAiBatchRow(
         {"id": identifier, "secret": secret},
         {"id": identifier, "secret": "raw-secret"},
@@ -151,6 +152,22 @@ def test_batch_persists_id_and_resumes_without_a_second_submission(tmp_path: Pat
     assert resumed.successes[0].row["ai"]["label"]
     assert client.submit_calls == 1
     assert client.result_calls == 2
+
+
+@pytest.mark.parametrize(
+    ("rows", "message"),
+    [
+        ([_row(None)], "non-NULL"),
+        ([_row(1), _row(1)], "duplicate"),
+    ],
+)
+def test_invalid_upsert_keys_are_refused_before_provider_submission(
+    tmp_path: Path, rows: list[PreparedAiBatchRow], message: str
+) -> None:
+    client = _BatchClient()
+    with pytest.raises(ValueError, match=message):
+        _lifecycle(tmp_path, client).execute(rows)
+    assert client.submit_calls == 0
 
 
 def test_polling_with_main_sidecar_claim_completes_within_lease(tmp_path: Path) -> None:

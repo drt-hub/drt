@@ -86,6 +86,11 @@ saved before polling; a crash or destination failure resumes that same batch
 and never creates a replacement. An ambiguous create becomes
 `submission_unknown` and remains blocked until the sidecar is reconciled.
 
+Before creating a new provider batch, drt refuses the complete input when any
+`destination.upsert_key` column is NULL or when two rows have the same key
+tuple. The refusal happens before the provider submission, so it cannot create
+a paid batch. This check applies to composite keys as one tuple.
+
 `sync.hooks` cannot be combined with `sync.ai.mode: batch`. This is rejected
 during configuration validation and again at the engine boundary, before source
 extraction or any AI provider call.
@@ -93,14 +98,16 @@ extraction or any AI provider call.
 Delivery is at-least-once into the keyed target. A crash after a destination
 write, or a lease expiring during a long load, may replay a result; the
 allowlisted keyed upsert/merge target makes that replay converge. Under
-`on_error: fail`, drt still delivers every successful provider result it can,
-but keeps the `ended` sidecar pending whenever any row failed. The next run
-resumes that same provider batch and does not submit a new paid batch. Failed
-rows are recorded in the DLQ and the run emits a pending-batch warning; fix the
-cause and rerun, or explicitly discard the sidecar only after accepting that
-those failed rows will not be delivered. There is no dedicated discard command
-yet: for local state, remove `.drt/state/ai-batch/<sync>.json`; for GCS/S3,
-remove the equivalent object through the state backend after operator review.
+The `ended` sidecar is marked `applied` and cleaned only after every successful
+AI result has been delivered by the destination. Any destination failure keeps
+the paid batch pending, regardless of `on_error: skip` or `on_error: fail`; the
+watermark does not advance. The next run resumes that same provider batch and
+does not submit a new paid batch. Failed rows are recorded in the DLQ and the
+run emits a pending-batch warning; fix the cause and rerun, or explicitly
+discard the sidecar only after accepting that those failed rows will not be
+delivered. There is no dedicated discard command yet: for local state, remove
+`.drt/state/ai-batch/<sync>.json`; for GCS/S3, remove the equivalent object
+through the state backend after operator review.
 
 `drt run --dry-run` does not submit or poll a batch. Recovery CLI commands and
 live Anthropic smoke tests are not part of this engine slice. All automated

@@ -1333,7 +1333,6 @@ def _deliver_ai_batch_execution(
     window_bounds: BackfillWindow | None,
     window_upsert_key: list[str] | None,
     lifecycle: AiBatchLifecycle | None = None,
-    watermark_ceiling: str | None = None,
 ) -> _AiBatchDelivery:
     """Deliver completed batch rows through the ordinary destination surface."""
     failures = list(execution.failures)
@@ -1372,6 +1371,7 @@ def _deliver_ai_batch_execution(
     for failure in failures:
         add_failure(failure.row, failure.cursor, failure.outcome)
     ai_failures_require_replay = bool(failures and sync.sync.on_error == "fail")
+    destination_failed = False
 
     rows = list(execution.successes)
     delivered_cursors: list[str | None] = []
@@ -1405,7 +1405,8 @@ def _deliver_ai_batch_execution(
         successful = set(successful_indices(records, result))
         if result.failed and not row_errors:
             failed_indices = set(range(len(records))) - successful
-        if row_errors or result.failed:
+        if row_errors or result.failed or result.errors:
+            destination_failed = True
             for index in sorted(failed_indices):
                 if not 0 <= index < len(chunk):
                     continue
@@ -1458,15 +1459,24 @@ def _deliver_ai_batch_execution(
                 except Exception:  # noqa: BLE001 - cache is best effort like realtime
                     pass
         if result.failed and sync.sync.on_error == "fail":
-            # The results are paid for: keep the record so a rerun redelivers them.
-            return _AiBatchDelivery(
-                False,
-                durable_cursor_value,
-                consumed=False,
-                lowest_failed_cursor=_lowest_cursor(failed_cursors),
-            )
+            # Stop this delivery pass, but use the same pending outcome as
+            # on_error=skip below. The paid batch must remain replayable either way.
+            break
 
     lowest_failed = _lowest_cursor(failed_cursors)
+    if destination_failed:
+        total_result.warnings.append(
+            "AI batch remains pending because the destination reported a failure; "
+            "successful results will be replayed from the same provider batch and no "
+            "watermark will advance."
+        )
+        return _AiBatchDelivery(
+            False,
+            durable_cursor_value,
+            notify_completion=False,
+            consumed=False,
+            lowest_failed_cursor=_lowest_cursor(failed_cursors),
+        )
     if ai_failures_require_replay:
         total_result.warnings.append(
             "AI batch remains pending because on_error=fail found failed rows; "
@@ -1481,10 +1491,11 @@ def _deliver_ai_batch_execution(
             consumed=False,
             lowest_failed_cursor=lowest_failed,
         )
-    ceiling = _lowest_cursor([lowest_failed, watermark_ceiling])
     safe_cursor = durable_cursor_value
     for candidate in delivered_cursors:
-        if candidate is None or (ceiling is not None and not _cursor_gt(ceiling, candidate)):
+        if candidate is None or (
+            lowest_failed is not None and not _cursor_gt(lowest_failed, candidate)
+        ):
             continue
         if safe_cursor is None or _cursor_gt(candidate, safe_cursor):
             safe_cursor = candidate
@@ -4464,7 +4475,6 @@ def _run_sync_body(
                 window_bounds=window_bounds,
                 window_upsert_key=window_upsert_key,
                 lifecycle=lifecycle,
-                watermark_ceiling=execution.watermark_ceiling,
             )
 
         def deliver_cached_rows(cached: tuple[AiBatchOutputRow, ...]) -> tuple[bool, str | None]:
@@ -4481,6 +4491,7 @@ def _run_sync_body(
             cache=ai_cache,
             retry_config=sync.sync.retry,
             identity_fields=ai_identity_fields,
+            upsert_key=list(getattr(sync.destination, "upsert_key", [])),
             request_fingerprint=lambda request: _ai_request_fingerprint(
                 ai_config, request, ai_prompt_source
             ),

@@ -215,20 +215,22 @@ def _run_recovery_case(
     )
 
 
-class _RejectingDestination(DuckDBDestination):
+class _RejectSecondDestination(DuckDBDestination):
     def load(self, records: list[dict[str, Any]], config: Any, options: Any) -> SyncResult:
-        return SyncResult(
-            failed=len(records),
-            row_errors=[
-                RowError(
-                    batch_index=index,
-                    record_preview="",
-                    http_status=None,
-                    error_message="rejected",
-                )
-                for index in range(len(records))
-            ],
-        )
+        if any(record.get("id") == 2 for record in records):
+            return SyncResult(
+                failed=len(records),
+                row_errors=[
+                    RowError(
+                        batch_index=index,
+                        record_preview="",
+                        http_status=None,
+                        error_message="rejected",
+                    )
+                    for index in range(len(records))
+                ],
+            )
+        return super().load(records, config, options)
 
 
 def _adapter(handler: Any) -> AnthropicAdapter:
@@ -360,6 +362,27 @@ def _prepare_database(path: Path) -> None:
         connection.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, secret VARCHAR, ai JSON)")
     finally:
         connection.close()
+
+
+@pytest.mark.parametrize(
+    ("rows", "message"),
+    [
+        ([{"id": None, "secret": "one"}], "non-NULL"),
+        ([{"id": 1, "secret": "one"}, {"id": 1, "secret": "two"}], "duplicate"),
+    ],
+)
+def test_batch_key_guard_refuses_before_provider_submission(
+    tmp_path: Path, rows: list[dict[str, Any]], message: str
+) -> None:
+    database = tmp_path / "invalid-keys.duckdb"
+    _prepare_database(database)
+    handler, counts = _batch_handler([])
+
+    with pytest.raises(ValueError, match=message):
+        _run_recovery_case(tmp_path, _incremental_sync(database), _adapter(handler), rows=rows)
+
+    assert counts["post"] == 0
+    assert LocalAiBatchStore(tmp_path).get("enrich") is None
 
 
 def _assert_two_rows_and_watermark(database: Path, state: LocalStateManager) -> None:
@@ -730,21 +753,24 @@ def test_a_limited_run_never_moves_the_watermark(tmp_path: Path) -> None:
     assert _saved_cursor(tmp_path) is None
 
 
-def test_a_destination_failure_redelivers_paid_results_without_a_new_batch(tmp_path: Path) -> None:
+@pytest.mark.parametrize("on_error", ["skip", "fail"])
+def test_any_destination_failure_keeps_paid_batch_pending(tmp_path: Path, on_error: str) -> None:
     database = tmp_path / "destination-failure.duckdb"
     _prepare_database(database)
     clock = [datetime(2000, 1, 1, tzinfo=timezone.utc)]
     handler, counts = _batch_handler([])
-    sync = _incremental_sync(database)
+    sync = _incremental_sync(database, batch_size=1, on_error=on_error)
     first = _run_recovery_case(
         tmp_path,
         sync,
         _adapter(handler),
-        destination=_RejectingDestination(),
+        destination=_RejectSecondDestination(),
         clock=lambda: clock[0],
     )
-    assert first.success == 0 and first.failed > 0
+    assert first.success == 1 and first.failed == 1
     assert _saved_cursor(tmp_path) is None
+    sidecar = LocalAiBatchStore(tmp_path).get("enrich")
+    assert sidecar is not None and sidecar.state == "ended"
 
     clock[0] += timedelta(hours=1)
     second = _run_recovery_case(tmp_path, sync, _adapter(handler), clock=lambda: clock[0])

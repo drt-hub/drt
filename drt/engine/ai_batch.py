@@ -77,7 +77,6 @@ class AiBatchExecution:
     # Delivering cached rows stopped the run before anything was submitted.
     halted: bool = False
     lifecycle: AiBatchLifecycle | None = None
-    watermark_ceiling: Any | None = None
 
 
 _NON_DELIVERY_OPTIONS = {
@@ -174,6 +173,24 @@ def load_pending_batch(
     return record
 
 
+def validate_batch_keys(rows: Iterable[PreparedAiBatchRow], upsert_key: list[str]) -> None:
+    """Refuse a new paid batch whose destination keys cannot replay safely."""
+    seen: list[tuple[Any, ...]] = []
+    for row in rows:
+        key = tuple(row.row.get(column) for column in upsert_key)
+        if any(value is None for value in key):
+            raise ValueError(
+                "sync.ai mode: batch requires every upsert_key column to be non-NULL; "
+                "no provider batch was submitted."
+            )
+        if key in seen:
+            raise ValueError(
+                "sync.ai mode: batch contains duplicate upsert_key values; "
+                "no provider batch was submitted."
+            )
+        seen.append(key)
+
+
 def _proves_no_batch_was_created(exc: Exception) -> bool:
     """Allowlist of failures after which no provider batch can exist."""
     if not isinstance(exc, AiProviderError):
@@ -252,6 +269,7 @@ class AiBatchLifecycle:
         cache: AiCacheStore | None,
         retry_config: Any,
         identity_fields: list[str] | None,
+        upsert_key: list[str],
         request_fingerprint: Callable[[AiRequest], str],
         identity_digest: Callable[[dict[str, Any], list[str] | None], str | None],
         output_is_valid: Callable[[Any, dict[str, Any]], bool],
@@ -279,6 +297,7 @@ class AiBatchLifecycle:
         self.cache = cache
         self.retry_config = retry_config
         self.identity_fields = identity_fields
+        self.upsert_key = upsert_key
         self.request_fingerprint = request_fingerprint
         self.identity_digest = identity_digest
         self.output_is_valid = output_is_valid
@@ -545,6 +564,7 @@ class AiBatchLifecycle:
         if pending is not None:
             return self._finish(self._claim(pending))
 
+        validate_batch_keys(rows, self.upsert_key)
         rendered, cached_rows = self._render_rows(rows)
         if self.stop_requested():
             return AiBatchExecution((), (), interrupted=True)
@@ -554,7 +574,6 @@ class AiBatchLifecycle:
                 "sidecar supports one crash-safe batch per sync, so the run is refused "
                 "before submission. Reduce the source or increase batch.max_requests."
             )
-        ceiling: str | None = None
         if cached_rows:
             if not rendered or self.deliver_cached is None:
                 if rendered:
@@ -562,7 +581,7 @@ class AiBatchLifecycle:
                 return AiBatchExecution(tuple(cached_rows), ())
             # Cached rows are not part of the provider batch, so a resumed run
             # could not deliver them. Deliver them before anything is submitted.
-            completed, ceiling = self.deliver_cached(tuple(cached_rows))
+            completed, _ = self.deliver_cached(tuple(cached_rows))
             if not completed:
                 return AiBatchExecution((), (), interrupted=self.stop_requested(), halted=True)
         if not rendered:
