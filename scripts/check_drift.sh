@@ -92,6 +92,7 @@ fuzzy_term() {
 display_alias() {
     case "$1" in
         file)   echo "CSV" ;;       # README/skill row is "CSV / JSON / JSONL file"
+        deltalake) echo "Delta Lake" ;;
         *)      echo "" ;;
     esac
 }

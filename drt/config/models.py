@@ -37,6 +37,7 @@ from drt.config.base import (
     SslConfig,
     StateConfig,
 )
+from drt.config.destinations_lakehouse import DeltaLakeDestinationConfig
 from drt.config.destinations_saas import (
     AirtableDestinationConfig,
     AmplitudeDestinationConfig,
@@ -147,6 +148,7 @@ __all__ = [
     "CursorPaginationConfig",
     "DLQConfig",
     "DatabricksDestinationConfig",
+    "DeltaLakeDestinationConfig",
     "DuckDBDestinationConfig",
     "DestinationConfig",
     "GenericDestinationConfig",

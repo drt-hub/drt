@@ -36,6 +36,7 @@ from drt.config.models import (
     BigQueryDestinationConfig,
     ClickHouseDestinationConfig,
     DatabricksDestinationConfig,
+    DeltaLakeDestinationConfig,
     DiscordDestinationConfig,
     DuckDBDestinationConfig,
     EmailSmtpDestinationConfig,
@@ -94,6 +95,13 @@ SAMPLES: dict[str, object] = {
         catalog="cat",
         schema="silver",
         table="users",
+    ),
+    "deltalake": DeltaLakeDestinationConfig(
+        type="deltalake",
+        location=f"/srv/{S}/delta/users",
+        table="users",
+        storage_options={"AWS_ACCESS_KEY_ID": S},
+        mode="insert",
     ),
     "discord": DiscordDestinationConfig(
         type="discord", webhook_url=f"https://{S}.discord.com/api/webhooks/1"
@@ -225,6 +233,7 @@ EXPECTED_SAFE: dict[str, str] = {
     "bigquery": "bigquery (proj.mart.users)",
     "clickhouse": "clickhouse (events)",
     "databricks": "databricks (cat.silver.users)",
+    "deltalake": "deltalake",  # location and storage options dropped
     "discord": "discord (webhook)",
     "elasticsearch": "elasticsearch (events)",  # url dropped by describe() already
     "email_smtp": "email_smtp",  # host dropped

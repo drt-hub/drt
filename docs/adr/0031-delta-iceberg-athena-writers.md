@@ -264,24 +264,24 @@ mutating commit.
 
 ### Delta
 
-Each drt batch should carry a deterministic application transaction marker,
-for example:
+Each drt load should carry a fresh marker in Delta commit custom metadata,
+including a UUID and run ID, for example:
 
 ```text
-app_id = drt/<project>/<sync>/<destination-table>
-version = monotonically increasing logical batch number within that sync
+drt.app_id = drt/delta/<fresh-uuid>
+drt.run_id = <run-id>
 ```
 
-The marker must be attached to the same Delta commit as the data. A retry after
-a pre-commit failure can retry. A conflict should refresh the table, inspect
-the application transaction version, and either treat the batch as already
-delivered or fail for operator replay. A response lost after commit is
-delivery-known only when the marker is read back from the same table snapshot;
-otherwise it is delivery-unknown and follows ADR 0023. Do not use wall-clock
-attempt time as the version.
+The marker must be attached to the same Delta commit as the data. It is never
+used to skip a fresh load before its commit attempt, because a later run may
+have the same batch number and content as an earlier run. A response lost after
+commit is delivery-known only when the exact marker is read from bounded fresh
+table history; otherwise it is delivery-unknown and follows ADR 0023. Delta
+application transaction IDs are not added per batch, avoiding unbounded txn
+metadata growth.
 
-The marker does not make two different `app_id` values idempotent, does not
-provide a multi-table transaction, and does not repair an S3 deployment that
+The marker does not make two different UUIDs idempotent, does not provide a
+multi-table transaction, and does not repair an S3 deployment that
 has opted out of safe concurrent commit primitives.
 
 ### Iceberg
@@ -419,11 +419,13 @@ providers, but these tests do not prove a writer.
 ### Tier 1 — real local files and engines, no cloud
 
 Run on every PR that touches the writers, with the real `deltalake`, PyArrow,
-PyIceberg, and a real DuckDB/SQL engine where used.
+PyIceberg, and a real DuckDB/SQL engine where used. The table lists what can be
+proven locally, not what has shipped: the first Delta writer covers insert and
+keyed merge into existing tables only, without plan/diff read-back.
 
 | Locally provable | Not locally provable |
 |---|---|
-| Delta create, append, overwrite, keyed merge, delete, empty input, schema add/fail, Arrow type round trip, local commit marker read-back, and plan/diff read-back | S3 atomic rename/locking, IAM, cloud credential refresh, object-store consistency, and behavior of every Delta backend |
+| Delta create, append, overwrite, keyed merge, delete, empty input, schema add/fail, Arrow type round trip, local custom-metadata marker read-back, and plan/diff read-back | S3 atomic rename/locking, IAM, cloud credential refresh, object-store consistency, and behavior of every Delta backend |
 | Iceberg local `file://` warehouse, SQLite SQL catalog, append, overwrite, upsert, delete, snapshot properties, schema evolution, identifier/composite-key validation, and plan/diff read-back | SQLite concurrency, REST/Glue auth, cloud catalog commit behavior, S3 orphan cleanup, and production concurrent-writer guarantees |
 | Pre-commit versus post-commit exception policy using a controlled test seam; no automatic replay after an unknown commit | That a real network timeout happened after a provider committed; that requires live fault injection or provider evidence |
 
