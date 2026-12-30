@@ -74,6 +74,7 @@ from drt.config.destinations_sql import (
     ElasticsearchDestinationConfig,
     MySQLDestinationConfig,
     PostgresDestinationConfig,
+    RedshiftDestinationConfig,
     SnowflakeDestinationConfig,
     SQLServerDestinationConfig,
 )
@@ -1204,6 +1205,7 @@ DestinationConfig = Annotated[
     | Annotated[LinearDestinationConfig, Tag("linear")]
     | Annotated[GoogleSheetsDestinationConfig, Tag("google_sheets")]
     | Annotated[PostgresDestinationConfig, Tag("postgres")]
+    | Annotated[RedshiftDestinationConfig, Tag("redshift")]
     | Annotated[MySQLDestinationConfig, Tag("mysql")]
     | Annotated[SQLServerDestinationConfig, Tag("sqlserver")]
     | Annotated[TeamsDestinationConfig, Tag("teams")]
@@ -1251,7 +1253,7 @@ _BUILTIN_DESTINATION_TAGS: frozenset[str] = frozenset(
 # Keep the destination-mode compatibility rule here, where both halves of the
 # config are visible, so validation, plan, dry-run, and a real run all agree.
 _WRITE_POLICY_SQL_DESTINATION_TYPES = frozenset(
-    {"postgres", "mysql", "snowflake", "databricks", "bigquery", "duckdb"}
+    {"postgres", "mysql", "snowflake", "databricks", "bigquery", "sqlserver", "duckdb"}
 )
 
 
@@ -1349,6 +1351,15 @@ class SyncConfig(BaseModel):
                 raise ValueError(
                     "columns contains duplicate name(s): " + ", ".join(repr(n) for n in duplicates)
                 )
+        return self
+
+    @model_validator(mode="after")
+    def _check_databricks_post_load_cardinality(self) -> SyncConfig:
+        """Keep Databricks hooks to the one statement its contract can prove."""
+        hooks = self.sync.hooks
+        if self.destination.type == "databricks" and hooks is not None and hooks.post_load:
+            if len(hooks.post_load) != 1:
+                raise ValueError("Databricks post_load requires exactly one hook item.")
         return self
 
     @model_validator(mode="after")
@@ -1482,11 +1493,30 @@ class SyncConfig(BaseModel):
         if not isinstance(self.destination, DuckDBDestinationConfig):
             return self
 
+        if self.sync.mode not in {"mirror", "replace"}:
+            if self.sync.backfill is not None:
+                if self.destination.mode != "merge":
+                    raise ValueError(
+                        "DuckDB sync.backfill requires destination.mode: merge; "
+                        "destination.mode: insert is append-only."
+                    )
+                if self.destination.manage_table:
+                    raise ValueError(
+                        "DuckDB sync.backfill requires a pre-existing keyed target; "
+                        "destination.manage_table is not supported with windowed backfill."
+                    )
         if self.sync.mode == "replace":
-            raise ValueError(
-                "DuckDB sync.mode: replace is not supported yet; use full/upsert or wait "
-                "for the DuckDB replace implementation."
-            )
+            if self.sync.match_policy != "upsert":
+                raise ValueError(
+                    f"sync.match_policy: {self.sync.match_policy} is not compatible with "
+                    "DuckDB sync.mode: replace."
+                )
+            if self.sync.uses_fill_empty:
+                raise ValueError(
+                    "sync.write_policy: fill_empty is not compatible with DuckDB "
+                    "sync.mode: replace."
+                )
+            return self
 
         if self.sync.mode == "mirror":
             if not self.destination.upsert_key:
@@ -1511,6 +1541,15 @@ class SyncConfig(BaseModel):
                 raise ValueError(
                     "DuckDB sync.mode: mirror cannot be combined with sync.backfill yet."
                 )
+            if self.sync.match_policy != "upsert":
+                raise ValueError(
+                    f"sync.match_policy: {self.sync.match_policy} is not compatible with "
+                    "DuckDB sync.mode: mirror."
+                )
+            if self.sync.uses_fill_empty:
+                raise ValueError(
+                    "sync.write_policy: fill_empty is not compatible with DuckDB sync.mode: mirror."
+                )
             return self
 
         if (
@@ -1530,6 +1569,18 @@ class SyncConfig(BaseModel):
     def _check_duckdb_supported_shape(self) -> SyncConfig:
         """Compatibility entry point for direct validation tests and callers."""
         return self._validate_duckdb_shape()
+
+    @model_validator(mode="after")
+    def _check_redshift_supported_shape(self) -> SyncConfig:
+        """Reject Redshift sync modes outside ADR 0029 slice 1."""
+        if not isinstance(self.destination, RedshiftDestinationConfig):
+            return self
+        if self.sync.mode in {"replace", "mirror"}:
+            raise ValueError(
+                f"Redshift sync.mode: {self.sync.mode} is not supported yet; "
+                "the Redshift destination is read-only in PR slice 1."
+            )
+        return self
 
     @model_validator(mode="after")
     def _check_clickhouse_managed_table_mode(self) -> SyncConfig:
@@ -1554,11 +1605,6 @@ class SyncConfig(BaseModel):
     def _check_sqlserver_supported_shape(self) -> SyncConfig:
         if not isinstance(self.destination, SQLServerDestinationConfig):
             return self
-        if self.sync.mode == "replace" and self.sync.replace_strategy == "swap":
-            raise ValueError(
-                "SQL Server replace_strategy: swap is not supported yet; use "
-                "replace_strategy: truncate."
-            )
         if self.sync.mode == "replace" and (
             self.destination.manage_table or "on_schema_change" in self.destination.model_fields_set
         ):
@@ -1587,6 +1633,24 @@ class SyncConfig(BaseModel):
                     "SQL Server sync.write_policy: fill_empty is not supported with "
                     "sync.mode: mirror yet."
                 )
+        if self.sync.match_policy != "upsert" and self.destination.mode != "merge":
+            raise ValueError(
+                f"SQL Server sync.match_policy: {self.sync.match_policy} requires "
+                "destination.mode: merge; mode: insert cannot narrow keyed writes."
+            )
+        return self
+
+    @model_validator(mode="after")
+    def _check_duckdb_replace_strategy(self) -> SyncConfig:
+        if (
+            isinstance(self.destination, DuckDBDestinationConfig)
+            and self.sync.mode == "replace"
+            and self.sync.replace_strategy != "truncate"
+        ):
+            raise ValueError(
+                "DuckDB sync.mode: replace supports replace_strategy: truncate only. It already "
+                "keeps the old rows until the whole run has succeeded."
+            )
         return self
 
     @model_validator(mode="after")

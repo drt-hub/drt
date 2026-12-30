@@ -46,7 +46,6 @@ from drt.config.ai_prompt import (
 from drt.config.base import QueryTaggingConfig
 from drt.config.duration import parse_duration
 from drt.config.hooks import (
-    BIGQUERY_SOURCE_HOOKS_UNSUPPORTED,
     HookPhase,
     destination_hook_type_supported,
     ensure_sync_hook_capabilities,
@@ -65,6 +64,7 @@ from drt.destinations.base import (
     SyncResult,
     ensure_windowed_backfill_destination,
     is_sql_hook_destination,
+    writes_disabled_reason,
 )
 from drt.destinations.lookup import (
     apply_lookups,
@@ -188,8 +188,6 @@ def ensure_sync_hooks_allowed(
     has_project_hooks = project is not None and bool(project.on_run_start or project.on_run_end)
     has_pre_extract_hook = bool(sync.sync.hooks is not None and sync.sync.hooks.pre_extract)
     has_post_load_hook = bool(sync.sync.hooks is not None and sync.sync.hooks.post_load)
-    if source_type == "bigquery" and (has_project_hooks or has_pre_extract_hook):
-        raise ValueError(BIGQUERY_SOURCE_HOOKS_UNSUPPORTED)
     if full_refresh and (has_project_hooks or has_pre_extract_hook):
         raise ValueError(
             f"--full-refresh is not allowed for sync {sync.name!r} when source hooks "
@@ -331,7 +329,7 @@ def _check_match_policy_supported(
             f"sync.match_policy: {match_policy} is not supported by "
             f"{dest_name}. Supported here: "
             f"{', '.join(sorted(supported)) or 'upsert only'}. "
-            "match_policy currently ships on the Postgres, MySQL, HubSpot, Intercom, "
+            "match_policy currently ships on the Postgres, MySQL, SQL Server, HubSpot, Intercom, "
             "Klaviyo, Pipedrive, and Salesforce Bulk destinations (update_only / "
             "create_only); other "
             "destinations follow (#757)."
@@ -1493,11 +1491,28 @@ def run_sync(
         Aggregated SyncResult across all batches, with ``run_id`` and
         ``sync_run_id`` stamped on it.
     """
+    # A config-only destination can be reached without destination.load() when
+    # extraction yields no rows or every row is filtered before loading. Fail
+    # closed before touching the source so an unsupported write path cannot be
+    # reported as a successful run or advance state through the observer.
+    writes_blocker = writes_disabled_reason(destination, sync.destination.type)
+    if writes_blocker is not None:
+        raise RuntimeError(
+            f"{writes_blocker} {('dry-run and ' if dry_run else '')}execution is unavailable."
+        )
+
     # ``load_syncs`` validates and records this metadata, but run_sync is also
     # a public library/orchestrator entry point.  Re-validate there before any
     # source extraction or model setup so an unvalidated or changed prompt file
     # always fails closed before provider spend.
     ai_config = sync.sync.ai
+    if ai_config is not None and ai_config.narrative is not None:
+        ensure_ai_execution_allowed(
+            sync,
+            dry_run=dry_run,
+            entrypoint="run" if allow_ai_execution else "library",
+            execution_enabled=allow_ai_execution,
+        )
     if ai_config is not None and ai_config.prompt_file is not None:
         load_prompt_file(
             project_dir,
@@ -3221,9 +3236,16 @@ def _run_sync_body(
     # Compliance audit trail (#1100) — same exclusions as the ledger above,
     # for the same reason: a batch's reported success under `is_staged` or
     # swap-mode replace isn't the same thing as "actually delivered", and
-    # this table's whole purpose is an accurate delivery record.
+    # this table's whole purpose is an accurate delivery record. DuckDB replace
+    # writes the target in finalize_sync() whatever its replace_strategy is.
+    _cutover_in_finalize = _swap_mode or (
+        sync.sync.mode == "replace" and sync.destination.type == "duckdb"
+    )
     _audit_enabled = (
-        audit_trail is not None and bool(audit_fields) and not is_staged and not _swap_mode
+        audit_trail is not None
+        and bool(audit_fields)
+        and not is_staged
+        and not _cutover_in_finalize
     )
 
     # Build lookup maps (one query per lookup, before the batch loop).
@@ -4235,7 +4257,7 @@ def _run_sync_body(
             new_cursor_value = durable_cursor_value
 
     # Duck-typed end-of-sync hook for non-staged destinations
-    # (e.g. swap-finalize for replace_strategy=swap on Postgres/MySQL/ClickHouse).
+    # (e.g. swap-finalize for replace_strategy=swap on Postgres/MySQL/ClickHouse/SQL Server).
     # The hook is intentionally NOT a Protocol — destinations opt in by simply
     # defining a finalize_sync() method.
     if not is_staged and not dry_run and stream_consumed and not contract_failed:

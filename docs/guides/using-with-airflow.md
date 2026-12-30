@@ -89,6 +89,27 @@ with DAG(...) as dag:
 
 `DrtRunOperator` supports Airflow's `template_fields` for `sync_name`, `project_dir`, and `profile`.
 
+### Owner opt-in for SQL hooks and realtime AI
+
+Both features remain refused by default. The Airflow owner can explicitly
+approve them in the task code; these are integration parameters, not sync YAML
+settings:
+
+```python
+DrtRunOperator(
+    task_id="sync_users",
+    sync_name="sync_users",
+    project_dir="/path/to/drt-project",
+    allow_hooks=True,
+    allow_ai_execution=True,
+)
+```
+
+The same keyword arguments are available on `run_drt_sync()` for a
+`PythonOperator`. Dry-runs never execute hooks or generate AI output, and the
+integration result contains only safe counts/statuses and hook outcome
+metadata. `claude_code` remains refused outside `drt run`.
+
 ## Google Cloud Composer
 
 For Cloud Composer, install `drt-core` in your Composer environment:
