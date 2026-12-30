@@ -475,6 +475,10 @@ def apply_plan(
     def preflight(_project: Any, _state_bundle: Any, _sync: Any) -> None:
         _refuse_if_claimed(project_dir, plan_id)
 
+    # Only a plan that was built with API reads may spend quota again while being
+    # verified; anything else is refused on its fingerprints without a vendor call.
+    spend_reads = doc.get("api_reads") is not None
+
     try:
         if exact:
             assert exact_records is not None
@@ -487,7 +491,7 @@ def apply_plan(
                 manifest_path=manifest_path,
                 project_dir=project_dir,
                 preflight=preflight,
-                allow_api_reads=True,
+                allow_api_reads=spend_reads,
             )
         else:
             ctx_plan = compute_plan(
@@ -499,7 +503,7 @@ def apply_plan(
                 manifest_path=manifest_path,
                 project_dir=project_dir,
                 preflight=preflight,
-                allow_api_reads=True,
+                allow_api_reads=spend_reads,
             )
     except PlanCliError as e:
         raise ApplyRefused(str(e)) from e

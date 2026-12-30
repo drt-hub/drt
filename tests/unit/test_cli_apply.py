@@ -937,6 +937,21 @@ def test_changed_api_read_cost_is_refused_even_when_entries_match(
     assert _writes(world) == []
 
 
+@pytest.mark.parametrize("api_reads", [None, {"calls": 1, "rows": 2}])
+def test_apply_spends_api_reads_only_for_a_plan_that_recorded_them(
+    project: Path, world: _World, api_reads: dict[str, int] | None
+) -> None:
+    world.api_reads = api_reads
+    _plan(project)
+    world.calls.clear()
+
+    runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    verification = [c for c in world.calls if c["dry_run"]]
+    assert verification
+    assert all(c["allow_api_reads"] is (api_reads is not None) for c in verification)
+
+
 def _claim_file(project: Path, plan_id: str, state: str) -> None:
     folder = project / ".drt" / "applied_plans"
     folder.mkdir(parents=True, exist_ok=True)
