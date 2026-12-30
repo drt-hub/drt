@@ -101,6 +101,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   requires an explicit terminal-provider confirmation recorded in the audit
   trail. It never submits anything and has no CLI surface in this PR. Batch
   execution and provider calls remain fail-closed.
+- **ADR 0028 third-amendment PR 3 — Anthropic Message Batches adapter:** adds
+  isolated plain-HTTP create, status, streamed JSONL results, and cancel
+  operations behind the existing batch capability seam. Request count and
+  serialized body bounds are checked before creation; results are mapped by
+  `custom_id` with duplicate, unknown, and missing IDs rejected; `errored`,
+  `expired`, and `canceled` entries become delivery-unknown outcomes. A create
+  whose outcome may be ambiguous is reported as delivery-unknown and is never
+  retried. API keys, prompts, outputs, and provider response bodies are not
+  copied into errors. SDK retries remain disabled, and all contract tests use
+  `httpx.MockTransport`; `sync.ai.mode: batch` remains fail-closed with no
+  engine wiring.
 - **Experimental `claude_code` provider** ([#1425](https://github.com/drt-hub/drt/pull/1425)): explicit `enabled` and `acknowledge_experimental` settings run the installed Claude Code binary once per row with the documented safety restrictions. It runs only through normal `drt run`; MCP and `drt serve` refuse it even when realtime AI execution is enabled.
 
 ### Destinations
