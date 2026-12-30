@@ -119,6 +119,7 @@ def test_clickhouse_tagged_queries_work_for_readonly_users() -> None:
         .with_exposed_ports(8123)
         .with_env("CLICKHOUSE_USER", "default")
         .with_env("CLICKHOUSE_PASSWORD", "chpass")
+        .with_env("CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT", "1")
     )
     with container:
         host = container.get_container_host_ip()
