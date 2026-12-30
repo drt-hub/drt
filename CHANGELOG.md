@@ -101,7 +101,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **OpenAI-compatible AI execution**: omitting `max_input_tokens` no longer invokes the unsupported compatible-endpoint token counter; explicit limits still fail closed, while `max_rows` remains enforced.
 - **Realtime AI metadata spans** ([#1475](https://github.com/drt-hub/drt/pull/1475)): uncached provider generations emit one child span under the sync span with bounded, safe metadata, usage and outcome fields. Prompts, outputs, row values, keys, full URLs and raw exception text are excluded, and tracing cannot change sync results.
 - **AI prompt files and static context** ([#1462](https://github.com/drt-hub/drt/pull/1462), [#1471](https://github.com/drt-hub/drt/pull/1471)): `prompt_file` provides a bounded, repository-relative Jinja template, while `sync.ai.context` provides ordered literal text or file blocks as provider system content. Both are fingerprinted and exposed only through safe metadata; traversal, symlinks, interpolation and remote paths are rejected.
-- **Anthropic batch configuration seam** ([#1464](https://github.com/drt-hub/drt/pull/1464)): `sync.ai.mode: batch` and its bounded settings are accepted and validated for Anthropic, but batch execution is not implemented and fails closed before extraction or provider calls. This is configuration only, not an executable batch mode.
+- **Anthropic batch configuration seam** ([#1464](https://github.com/drt-hub/drt/pull/1464)): `sync.ai.mode: batch` and its bounded settings are accepted and validated for Anthropic; the engine integration is described in the entry below.
+- **Anthropic Message Batches engine integration (ADR 0028 third amendment):** `drt run` can now read the complete source, guard and persist one masked manifest, submit one Anthropic Message Batch, poll it, and deliver mapped results through the normal destination path. Known batch IDs are saved before polling so interrupted runs resume without a second paid submission; ambiguous creation becomes blocking `submission_unknown`. Unsupported combinations fail before provider calls, including backfill, parallel runs, staged/manage-table destinations, idempotency/audit state, diff incremental strategy, and multi-batch input. Coverage uses fake clients and `httpx.MockTransport`; recovery CLI and live smoke remain out of scope.
 - **Run-level AI narrative configuration seam** (ADR 0032, PR 1): strict `sync.ai.narrative` configuration accepts prepared-row input, safe inline or project-relative prompt files, structured output schemas, deterministic ordering, bounded chunk/call/token budgets, and an explicit run-artifact delivery shape. Narrative execution is not implemented and fails closed before extraction or provider calls; no frozen source, destination, state, or AI Protocol changes were made.
 - **ADR 0028 third-amendment PR 2 — durable Anthropic batch sidecar**: adds an
   atomic, sync-scoped recovery record beside the AI cache for local, GCS, and
@@ -115,8 +116,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   marks it never submitted/expired; accepted recovery restores the original
   polling window, while recycling an expired record with a known provider batch
   requires an explicit terminal-provider confirmation recorded in the audit
-  trail. It never submits anything and has no CLI surface in this PR. Batch
-  execution and provider calls remain fail-closed.
+  trail. It never submits anything and has no CLI surface in this PR; the
+  engine consumes this sidecar through the entry above.
 - **ADR 0028 third-amendment PR 3 — Anthropic Message Batches adapter:** adds
   isolated plain-HTTP create, status, streamed JSONL results, and cancel
   operations behind the existing batch capability seam. Request count and
@@ -126,8 +127,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose outcome may be ambiguous is reported as delivery-unknown and is never
   retried. API keys, prompts, outputs, and provider response bodies are not
   copied into errors. SDK retries remain disabled, and all contract tests use
-  `httpx.MockTransport`; `sync.ai.mode: batch` remains fail-closed with no
-  engine wiring.
+  `httpx.MockTransport`; engine wiring is covered by the entry above and has
+  no live-provider smoke test.
 - **Experimental `claude_code` provider** ([#1425](https://github.com/drt-hub/drt/pull/1425)): explicit `enabled` and `acknowledge_experimental` settings run the installed Claude Code binary once per row with the documented safety restrictions. It runs only through normal `drt run`; MCP and `drt serve` refuse it even when realtime AI execution is enabled.
 
 ### Destinations

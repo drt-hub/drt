@@ -290,6 +290,9 @@ def _run_one(
             entry["watermark_lag"] = result.watermark_lag
         if result.limit_applied is not None:
             entry["limit"] = result.limit_applied
+        warnings = getattr(result, "warnings", [])
+        if warnings:
+            entry["warnings"] = list(warnings)
         hook_outcomes = getattr(result, "hook_outcomes", [])
         if hook_outcomes:
             entry["hook_outcomes"] = [dict(outcome) for outcome in hook_outcomes]
@@ -338,6 +341,10 @@ def _run_one(
                     )
                 for error in getattr(result, "errors", [])[:5]:
                     print_error(error)
+                from rich.markup import escape
+
+                for warning in getattr(result, "warnings", []):
+                    console.print(f"  [yellow]⚠ {escape(warning)}[/yellow]")
                 if result_ddl:
                     from drt.cli.output import print_ddl_preview
 
@@ -1036,6 +1043,15 @@ def run(
                 console.print("[dim]No syncs found in syncs/. Add .yml files to get started.[/dim]")
             raise typer.Exit()
 
+        if threads > 1 and any(
+            selected.sync.ai is not None and selected.sync.ai.mode == "batch" for selected in syncs
+        ):
+            print_error(
+                "sync.ai mode: batch refuses `drt run --threads > 1`; provider batches "
+                "must have one sync in flight at a time."
+            )
+            raise typer.Exit(1)
+
         try:
             if state is not None:
                 from drt.cli._state_selection import load_state_diff
@@ -1310,6 +1326,7 @@ def run(
             run_id=run_id,
             idempotency_ledger=state_bundle.ledger,
             ai_cache=state_bundle.ai_cache,
+            ai_batch=state_bundle.ai_batch,
             audit_trail=state_bundle.audit_trail,
             audit_fields=project.state.audit_trail.fields,
             audit_retain_days=project.state.audit_trail.retain_days or 30,

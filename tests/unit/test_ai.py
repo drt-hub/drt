@@ -3082,10 +3082,12 @@ def test_ai_batch_rejects_append_only_destination() -> None:
         )
 
 
-def test_ai_batch_fails_closed_before_extraction_or_provider_call(tmp_path: Path) -> None:
+def test_ai_batch_rejects_non_run_entry_point_before_extraction_or_provider_call(
+    tmp_path: Path,
+) -> None:
     source = _Source([{"id": 1}])
     client = FakeAiClient()
-    with pytest.raises(ValueError, match="batch execution not implemented yet"):
+    with pytest.raises(ValueError, match="supported only by `drt run`"):
         run_sync(
             _sync(**_ai(mode="batch")),
             source,
@@ -3100,10 +3102,10 @@ def test_ai_batch_fails_closed_before_extraction_or_provider_call(tmp_path: Path
     assert client.generated == 0
 
 
-def test_ai_batch_capability_still_fails_closed_before_provider_call(tmp_path: Path) -> None:
+def test_ai_batch_rejects_library_entry_point_before_provider_call(tmp_path: Path) -> None:
     from drt.state.ai import LocalAiCacheStore
 
-    with pytest.raises(ValueError, match="batch execution not implemented yet"):
+    with pytest.raises(ValueError, match="supported only by `drt run`"):
         run_sync(
             _sync(**_ai(mode="batch")),
             _Source([{"id": 1}]),
@@ -3131,6 +3133,7 @@ def test_ai_batch_rejects_state_without_atomic_sidecar_before_provider_call(
             state_manager=object(),
             ai_client=_BatchCapableFakeAiClient(),
             allow_ai_execution=True,
+            ai_entry_point="run",
         )
 
 
