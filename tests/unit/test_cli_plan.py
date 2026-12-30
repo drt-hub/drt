@@ -125,6 +125,7 @@ def test_redshift_plan_is_unavailable_before_source_or_diff(
             "table": "orders",
             "password_env": "REDSHIFT_PASSWORD",
         },
+        "sync": {"mode": "full"},
     }
     (project / "syncs" / "orders_to_pg.yml").write_text(yaml.dump(redshift_sync))
     monkeypatch.setattr(
