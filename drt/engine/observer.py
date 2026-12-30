@@ -195,15 +195,18 @@ class WindowBoundaryFlusher(Protocol):
 
 @runtime_checkable
 class HookObserver(Protocol):
-    """Optional safe hook outcome events.
-
-    ``on_hook_outcome`` is the backwards-compatible compact event. Observers
-    that want duration and the bounded error code can additionally implement
-    ``on_hook_outcome_detail``; its mapping is structurally safe and contains
-    no SQL, parameters, results, or driver text.
-    """
+    """Optional compact hook outcome event."""
 
     def on_hook_outcome(self, sync_name: str, phase: str, index: int, status: str) -> None: ...
+
+
+@runtime_checkable
+class HookDetailObserver(Protocol):
+    """Optional detailed hook outcome event, separate from :class:`HookObserver`.
+
+    The mapping adds duration and the bounded error code; it contains no SQL,
+    parameters, results, or driver text.
+    """
 
     def on_hook_outcome_detail(self, sync_name: str, outcome: Mapping[str, object]) -> None: ...
 

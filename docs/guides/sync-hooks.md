@@ -232,9 +232,10 @@ spans expose only `phase`, one-based `index`, `status`,
 `duration_seconds`, and an optional bounded `error_code`. Rendered SQL,
 template values, parameters, query results, and driver error text are never
 included. Project run-hook outcomes are grouped under the invocation-level
-`hooks` object in `run_results.json`. `HookObserver` remains an optional
-capability; its detail callback receives the same safe mapping without
-changing the frozen `SyncObserver` Protocol.
+`hooks` object in `run_results.json`. `HookObserver` (compact event) and
+`HookDetailObserver` (the same safe mapping) are separate optional
+capabilities; neither changes the frozen `SyncObserver` Protocol, and an
+observer failure never changes the sync outcome.
 
 See [ADR 0022](../adr/0022-sync-hooks.md) for the complete lifecycle and future
 execution contract.

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import threading
@@ -2603,18 +2604,26 @@ def _record_hook_outcome(
         hook_span.set_attribute("hook.duration_seconds", outcome.duration_seconds)
         if outcome.error_code is not None:
             hook_span.set_attribute("hook.error_code", outcome.error_code)
-    hook_event = getattr(observer, "on_hook_outcome", None)
-    if callable(hook_event):
+    _notify_hook_observer(
+        observer, "on_hook_outcome", sync_name, outcome.phase, outcome.index, outcome.status
+    )
+    _notify_hook_observer(observer, "on_hook_outcome_detail", sync_name, outcome.to_safe_dict())
+
+
+def _notify_hook_observer(
+    observer: SyncObserver, method: str, sync_name: str, *args: object
+) -> None:
+    """Deliver an optional hook event; an observer failure never affects the sync."""
+    event = getattr(observer, method, None)
+    if not callable(event):
+        return
+    try:
+        event(sync_name, *args)
+    except Exception as exc:  # noqa: BLE001 — additive event is fire-and-forget
         try:
-            hook_event(sync_name, outcome.phase, outcome.index, outcome.status)
-        except Exception as exc:  # noqa: BLE001 — additive event is fire-and-forget
             observer.on_warning(sync_name, f"Hook observer failure: {type(exc).__name__}.")
-    detail_event = getattr(observer, "on_hook_outcome_detail", None)
-    if callable(detail_event):
-        try:
-            detail_event(sync_name, outcome.to_safe_dict())
-        except Exception as exc:  # noqa: BLE001 — additive event is fire-and-forget
-            observer.on_warning(sync_name, f"Hook observer failure: {type(exc).__name__}.")
+        except Exception:  # noqa: BLE001 — a broken warning sink is ignored too
+            logging.getLogger(__name__).warning("Hook observer failure: %s.", type(exc).__name__)
 
 
 def _attach_hook_failure_metadata(exc: BaseException, result: SyncResult) -> None:
