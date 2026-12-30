@@ -235,6 +235,14 @@ class SQLServerDestination(BaseSqlDestination):
         """SQL Server supports truncate-replace and staged mirror."""
         return frozenset({"replace", "mirror"})
 
+    def supported_match_policies(self) -> frozenset[str]:
+        """SQL Server honours all three keyed ``match_policy`` values (#757)."""
+        return frozenset({"upsert", "update_only", "create_only"})
+
+    def supported_write_policies(self) -> frozenset[str]:
+        """SQL Server applies ``fill_empty`` in its keyed UPDATE leg (#1238)."""
+        return frozenset({"overwrite", "fill_empty"})
+
     def get_table_name(self, config: DestinationConfig) -> str:
         assert isinstance(config, SQLServerDestinationConfig)
         return self._table_name(config)
@@ -290,6 +298,35 @@ class SQLServerDestination(BaseSqlDestination):
                     raise ValueError(
                         f"SQL Server mirror upsert_key values must be non-NULL (record {index})."
                     )
+        if mode == "replace" and sync_options.replace_strategy == "swap":
+            # ``SyncOptions`` rejects policy combinations with replace, but keep
+            # the destination guard explicit for callers that construct options
+            # without normal validation. Swap replaces the table object and has
+            # no meaningful keyed-write or fill-empty semantics.
+            if sync_options.match_policy != "upsert" or sync_options.uses_fill_empty:
+                raise ValueError(
+                    "SQL Server replace_strategy: swap cannot be combined with "
+                    "sync.match_policy or sync.write_policy: fill_empty."
+                )
+        if mode == "mirror" and sync_options.match_policy != "upsert":
+            raise ValueError(
+                "SQL Server sync.match_policy is not supported with sync.mode: mirror yet."
+            )
+        if mode == "mirror" and sync_options.uses_fill_empty:
+            raise ValueError(
+                "SQL Server sync.write_policy: fill_empty is not supported with "
+                "sync.mode: mirror yet."
+            )
+        if sync_options.match_policy != "upsert" and config.mode != "merge":
+            raise ValueError(
+                f"SQL Server sync.match_policy: {sync_options.match_policy} requires "
+                "destination.mode: merge; mode: insert cannot narrow keyed writes."
+            )
+        if sync_options.uses_fill_empty and config.mode != "merge":
+            raise ValueError(
+                "SQL Server sync.write_policy: fill_empty needs destination.mode: merge; "
+                "mode: insert appends rows and would ignore the policy."
+            )
         if mode not in {"full", "incremental", "upsert", "replace", "mirror"}:
             raise ValueError(
                 f"SQL Server sync.mode: {mode} is not supported yet; use full, "
@@ -668,6 +705,8 @@ class SQLServerDestination(BaseSqlDestination):
         allowlist is row-scoped.  Exceptions raised while serializing one
         Python value are not pymssql errors and remain row-local.
         """
+        if isinstance(exc, SQLServerBatchError):
+            return False
         if cls._is_delivery_unknown(exc):
             return False
         number = cls._error_number(exc)
@@ -759,18 +798,49 @@ class SQLServerDestination(BaseSqlDestination):
     def _build_insert_sql(table: str, columns: list[str]) -> str:
         if not columns:
             raise ValueError("SQL Server cannot insert a record with no columns.")
+        if len(columns) > _PARAMETER_BUDGET:
+            raise ValueError(
+                "SQL Server INSERT exceeds the conservative 2000-parameter budget; "
+                "reduce the record width."
+            )
         quoted = ", ".join(bracket_quote_ident_part(column) for column in columns)
         placeholders = ", ".join(["%s"] * len(columns))
         return f"INSERT INTO {bracket_quote_ident(table)} ({quoted}) VALUES ({placeholders})"
 
     @staticmethod
-    def _build_update_sql(table: str, update_columns: list[str], upsert_key: list[str]) -> str:
+    def _build_update_sql(
+        table: str,
+        update_columns: list[str],
+        upsert_key: list[str],
+        fill_cols: set[str] | frozenset[str] = frozenset(),
+        string_fill_cols: set[str] | frozenset[str] = frozenset(),
+    ) -> str:
         if not upsert_key:
             raise ValueError("SQL Server keyed writes require upsert_key.")
+        if len(update_columns) + len(upsert_key) > _PARAMETER_BUDGET:
+            raise ValueError(
+                "SQL Server UPDATE exceeds the conservative 2000-parameter budget; "
+                "reduce the record width or key width."
+            )
         target = bracket_quote_ident(table)
         if update_columns:
             assignments = ", ".join(
-                f"{bracket_quote_ident_part(column)} = %s" for column in update_columns
+                (
+                    f"{bracket_quote_ident_part(column)} = CASE WHEN "
+                    f"{bracket_quote_ident_part(column)} IS NULL OR "
+                    f"LTRIM(RTRIM(CONVERT(NVARCHAR(MAX), "
+                    f"{bracket_quote_ident_part(column)}))) = N'' THEN %s ELSE "
+                    f"{bracket_quote_ident_part(column)} END"
+                    if column in string_fill_cols
+                    else (
+                        f"{bracket_quote_ident_part(column)} = CASE WHEN "
+                        f"{bracket_quote_ident_part(column)} IS NULL THEN %s ELSE "
+                        f"{bracket_quote_ident_part(column)} END"
+                        if column in fill_cols
+                        else f"{bracket_quote_ident_part(column)} = %s"
+                    )
+                )
+                for column in update_columns
             )
         else:
             # A key-only merge still needs the update leg to make the
@@ -781,6 +851,84 @@ class SQLServerDestination(BaseSqlDestination):
             f"{bracket_quote_ident_part(column)} = %s" for column in upsert_key
         )
         return f"UPDATE {target} WITH (UPDLOCK, HOLDLOCK) SET {assignments} WHERE {predicate}"
+
+    @staticmethod
+    def _build_match_exists_sql(table: str, upsert_key: list[str]) -> str:
+        """Build a collation-aware existence probe for ``create_only``.
+
+        SQL Server's normal equality is intentional here: it is the same
+        equality used by the unique key and by the keyed UPDATE, including
+        case-insensitive and trailing-space collation rules.
+        """
+        if not upsert_key:
+            raise ValueError("SQL Server keyed writes require upsert_key.")
+        if len(upsert_key) > _PARAMETER_BUDGET:
+            raise ValueError(
+                "SQL Server key probe exceeds the conservative 2000-parameter budget; "
+                "reduce the key width."
+            )
+        target = bracket_quote_ident(table)
+        predicate = " AND ".join(
+            f"{bracket_quote_ident_part(column)} = %s" for column in upsert_key
+        )
+        return f"SELECT 1 FROM {target} WITH (UPDLOCK, HOLDLOCK) WHERE {predicate}"
+
+    @staticmethod
+    def _fill_empty_type_query() -> str:
+        return (
+            "SELECT c.name, ty.name FROM sys.columns AS c "
+            "JOIN sys.tables AS t ON t.object_id = c.object_id "
+            "JOIN sys.schemas AS s ON s.schema_id = t.schema_id "
+            "JOIN sys.types AS ty ON ty.user_type_id = c.system_type_id "
+            "WHERE s.name = %s AND t.name = %s"
+        )
+
+    def _fill_empty_columns(
+        self,
+        cur: Any,
+        config: SQLServerDestinationConfig,
+        sync_options: SyncOptions,
+        update_columns: list[str],
+    ) -> tuple[set[str], set[str]]:
+        """Resolve ``fill_empty`` against verified SQL Server column types.
+
+        For character columns, SQL Server treats NULL and blank/space-only
+        values as empty. Other types can only be empty when NULL; their
+        non-NULL values (including numeric zero) are always preserved. Failing
+        closed when catalog metadata is unavailable prevents a policy from
+        silently degrading into an unverified write shape.
+        """
+        fill_cols = sync_options.fill_empty_columns(update_columns, case_insensitive=True)
+        if not fill_cols:
+            return set(), set()
+        schema, table = _split_table(config.table, config.schema_)
+        try:
+            cur.execute(self._fill_empty_type_query(), (schema, table))
+            rows = cur.fetchall()
+            types = {str(row[0]).casefold(): str(row[1]).casefold() for row in rows}
+        except Exception as exc:
+            raise ValueError(
+                f"SQL Server cannot verify fill_empty column types for "
+                f"{self._table_name(config)!r}; refusing to write."
+            ) from exc
+        missing = sorted(column for column in fill_cols if column.casefold() not in types)
+        if missing:
+            raise ValueError(
+                f"SQL Server fill_empty column(s) {missing!r} are not present on "
+                f"{self._table_name(config)!r}; check the spelling."
+            )
+        character_types = {
+            "char",
+            "nchar",
+            "varchar",
+            "nvarchar",
+            "text",
+            "ntext",
+        }
+        string_fill_cols = {
+            column for column in fill_cols if types[column.casefold()] in character_types
+        }
+        return fill_cols, string_fill_cols
 
     def _dialect_connect(self, config: Any, query_tags: dict[str, str] | None = None) -> Any:
         del query_tags
@@ -844,6 +992,37 @@ class SQLServerDestination(BaseSqlDestination):
             self._validate_sqlserver_key_equality(cur, records, config)
         schema = self._resolve_schema(config)
         result = SyncResult()
+        if config.mode == "merge" or sync_options.mode == "mirror":
+            # The update-or-insert decision reads cursor.rowcount, which is -1
+            # when the server defaults to NOCOUNT ON.
+            cur.execute("SET NOCOUNT OFF")
+        if config.mode == "merge":
+            if sync_options.write_policy_overrides:
+                # A misspelled override would leave the intended column on the
+                # default policy, which may overwrite. Check against the catalog
+                # itself, so this also holds with introspect_schema: false.
+                cur.execute(
+                    self._fill_empty_type_query(), _split_table(config.table, config.schema_)
+                )
+                self._validate_write_policy_overrides(
+                    sync_options, {str(row[0]): str(row[1]) for row in cur.fetchall()}
+                )
+            key_names = {
+                self._managed_normalize_identifier(column) for column in config.upsert_key or []
+            }
+            for run_columns, _run_records in self._contiguous_signature_runs(records):
+                update_columns = [
+                    column
+                    for column in run_columns
+                    if self._managed_normalize_identifier(column) not in key_names
+                ]
+                if sync_options.match_policy == "update_only" and not update_columns:
+                    raise ValueError(
+                        "sync.match_policy: update_only needs at least one non-key "
+                        "column to update, but every column is in upsert_key."
+                    )
+                if sync_options.uses_fill_empty:
+                    self._fill_empty_columns(cur, config, sync_options, update_columns)
         if sync_options.on_error == "skip":
             if config.mode == "insert" and sync_options.mode != "mirror":
                 self._write_insert_batch_skip(
@@ -861,6 +1040,7 @@ class SQLServerDestination(BaseSqlDestination):
                     self._commit_or_raise_delivery_unknown(conn)
             return result
 
+        skipped_indices: set[int] = set()
         offset = 0
         for run_columns, run_records in self._contiguous_signature_runs(records):
             if config.mode == "insert" and sync_options.mode != "mirror":
@@ -899,6 +1079,8 @@ class SQLServerDestination(BaseSqlDestination):
                     offset,
                     schema,
                     records,
+                    sync_options,
+                    skipped_indices,
                 )
             if not completed:
                 if sync_options.mode == "mirror":
@@ -939,6 +1121,8 @@ class SQLServerDestination(BaseSqlDestination):
             statement = self._build_staged_mirror_delete(target, stage, config.upsert_key)
             if guards_enabled:
                 try:
+                    # The guard needs the DELETE count, hidden by NOCOUNT ON.
+                    cur.execute("SET NOCOUNT OFF")
                     self._begin_guarded_delete(cur)
                     cur.execute(statement)
                     self._enforce_delete_guards(
@@ -1078,11 +1262,20 @@ class SQLServerDestination(BaseSqlDestination):
 
     @staticmethod
     def _reset_batch_result(
-        result: SyncResult, success: int, failed: int, row_error_count: int
+        result: SyncResult,
+        success: int,
+        failed: int,
+        row_error_count: int,
+        skipped: int | None = None,
+        skipped_no_match: int | None = None,
     ) -> None:
         result.success = success
         result.failed = failed
         del result.row_errors[row_error_count:]
+        if skipped is not None:
+            result.skipped = skipped
+        if skipped_no_match is not None:
+            result.skipped_no_match = skipped_no_match
 
     def _execute_merge_row(
         self,
@@ -1094,7 +1287,9 @@ class SQLServerDestination(BaseSqlDestination):
         update_sql: str,
         insert_sql: str,
         update_columns: list[str],
-    ) -> None:
+        match_exists_sql: str,
+        match_policy: str,
+    ) -> bool:
         assert config.upsert_key
         key_values = tuple(
             _serialize_config_value(
@@ -1108,10 +1303,10 @@ class SQLServerDestination(BaseSqlDestination):
             )
             for column in update_columns
         )
-        cur.execute(update_sql, update_values + key_values)
-        rowcount = getattr(cur, "rowcount", 0)
-        updated = isinstance(rowcount, int) and not isinstance(rowcount, bool) and rowcount > 0
-        if not updated:
+        if match_policy == "create_only":
+            cur.execute(match_exists_sql, key_values)
+            if cur.fetchone() is not None:
+                return True
             cur.execute(
                 insert_sql,
                 tuple(
@@ -1121,6 +1316,28 @@ class SQLServerDestination(BaseSqlDestination):
                     for column in columns
                 ),
             )
+            return False
+        cur.execute(update_sql, update_values + key_values)
+        rowcount = getattr(cur, "rowcount", None)
+        if not isinstance(rowcount, int) or isinstance(rowcount, bool) or rowcount < 0:
+            raise SQLServerBatchError(
+                "SQL Server did not report how many rows the update matched; "
+                "keyed writes cannot continue with row counts suppressed."
+            )
+        if rowcount == 0:
+            if match_policy == "update_only":
+                return True
+            cur.execute(
+                insert_sql,
+                tuple(
+                    _serialize_config_value(
+                        self._managed_record_value(record, column), column, config, schema
+                    )
+                    for column in columns
+                ),
+            )
+            return False
+        return False
 
     def _replay_insert_rows(
         self,
@@ -1213,6 +1430,7 @@ class SQLServerDestination(BaseSqlDestination):
         base_index: int,
         config: SQLServerDestinationConfig,
         schema: dict[str, str] | None,
+        sync_options: SyncOptions,
     ) -> None:
         """Replay a merge batch as one transaction per row after batch rollback."""
         assert config.upsert_key
@@ -1225,12 +1443,22 @@ class SQLServerDestination(BaseSqlDestination):
                 for column in columns
                 if self._managed_normalize_identifier(column) not in key_names
             ]
+            fill_cols, string_fill_cols = self._fill_empty_columns(
+                cur, config, sync_options, update_columns
+            )
             update_sql = self._build_update_sql(
-                self._table_name(config), update_columns, config.upsert_key
+                self._table_name(config),
+                update_columns,
+                config.upsert_key,
+                fill_cols,
+                string_fill_cols,
             )
             insert_sql = self._build_insert_sql(self._table_name(config), columns)
+            match_exists_sql = self._build_match_exists_sql(
+                self._table_name(config), config.upsert_key
+            )
             try:
-                self._execute_merge_row(
+                no_match = self._execute_merge_row(
                     cur,
                     record,
                     columns,
@@ -1239,6 +1467,8 @@ class SQLServerDestination(BaseSqlDestination):
                     update_sql,
                     insert_sql,
                     update_columns,
+                    match_exists_sql,
+                    sync_options.match_policy,
                 )
             except Exception as exc:
                 if self._is_delivery_unknown(exc):
@@ -1250,7 +1480,11 @@ class SQLServerDestination(BaseSqlDestination):
                 continue
             self._commit_or_raise_delivery_unknown(conn)
             committed += 1
-            result.success += 1
+            if no_match:
+                result.skipped += 1
+                result.skipped_no_match += 1
+            else:
+                result.success += 1
 
     def _write_insert_batch_skip(
         self,
@@ -1299,11 +1533,12 @@ class SQLServerDestination(BaseSqlDestination):
         config: SQLServerDestinationConfig,
         schema: dict[str, str] | None,
     ) -> None:
-        del sync_options
         assert config.upsert_key
         success_before = result.success
         failed_before = result.failed
         row_errors_before = len(result.row_errors)
+        skipped_before = result.skipped
+        skipped_no_match_before = result.skipped_no_match
         try:
             for run_columns, run_records in self._contiguous_signature_runs(records):
                 key_names = {
@@ -1314,12 +1549,22 @@ class SQLServerDestination(BaseSqlDestination):
                     for column in run_columns
                     if self._managed_normalize_identifier(column) not in key_names
                 ]
+                fill_cols, string_fill_cols = self._fill_empty_columns(
+                    cur, config, sync_options, update_columns
+                )
                 update_sql = self._build_update_sql(
-                    self._table_name(config), update_columns, config.upsert_key
+                    self._table_name(config),
+                    update_columns,
+                    config.upsert_key,
+                    fill_cols,
+                    string_fill_cols,
                 )
                 insert_sql = self._build_insert_sql(self._table_name(config), run_columns)
+                match_exists_sql = self._build_match_exists_sql(
+                    self._table_name(config), config.upsert_key
+                )
                 for record in run_records:
-                    self._execute_merge_row(
+                    no_match = self._execute_merge_row(
                         cur,
                         record,
                         run_columns,
@@ -1328,16 +1573,29 @@ class SQLServerDestination(BaseSqlDestination):
                         update_sql,
                         insert_sql,
                         update_columns,
+                        match_exists_sql,
+                        sync_options.match_policy,
                     )
-                    result.success += 1
+                    if no_match:
+                        result.skipped += 1
+                        result.skipped_no_match += 1
+                    else:
+                        result.success += 1
         except Exception as exc:
             if self._is_delivery_unknown(exc):
                 self._raise_delivery_unknown(conn, exc)
             if not self._is_skippable_row_error(exc):
                 self._raise_batch_error(conn, exc)
             self._rollback_replay_row_or_raise(conn)
-            self._reset_batch_result(result, success_before, failed_before, row_errors_before)
-            self._replay_merge_rows(conn, cur, records, result, 0, config, schema)
+            self._reset_batch_result(
+                result,
+                success_before,
+                failed_before,
+                row_errors_before,
+                skipped_before,
+                skipped_no_match_before,
+            )
+            self._replay_merge_rows(conn, cur, records, result, 0, config, schema, sync_options)
             return
         self._commit_or_raise_delivery_unknown(conn)
 
@@ -1386,6 +1644,8 @@ class SQLServerDestination(BaseSqlDestination):
         base_index: int,
         schema: dict[str, str] | None,
         batch_records: list[dict[str, Any]],
+        sync_options: SyncOptions,
+        skipped_indices: set[int],
     ) -> bool:
         assert config.upsert_key
         key_names = {self._managed_normalize_identifier(column) for column in config.upsert_key}
@@ -1394,13 +1654,21 @@ class SQLServerDestination(BaseSqlDestination):
             for column in columns
             if self._managed_normalize_identifier(column) not in key_names
         ]
+        fill_cols, string_fill_cols = self._fill_empty_columns(
+            cur, config, sync_options, update_columns
+        )
         update_sql = self._build_update_sql(
-            self._table_name(config), update_columns, config.upsert_key
+            self._table_name(config),
+            update_columns,
+            config.upsert_key,
+            fill_cols,
+            string_fill_cols,
         )
         insert_sql = self._build_insert_sql(self._table_name(config), columns)
+        match_exists_sql = self._build_match_exists_sql(self._table_name(config), config.upsert_key)
         for index, record in enumerate(records):
             try:
-                self._execute_merge_row(
+                no_match = self._execute_merge_row(
                     cur,
                     record,
                     columns,
@@ -1409,14 +1677,26 @@ class SQLServerDestination(BaseSqlDestination):
                     update_sql,
                     insert_sql,
                     update_columns,
+                    match_exists_sql,
+                    sync_options.match_policy,
                 )
-                result.success += 1
+                if no_match:
+                    result.skipped += 1
+                    result.skipped_no_match += 1
+                    skipped_indices.add(base_index + index)
+                else:
+                    result.success += 1
             except Exception as exc:
                 if self._is_delivery_unknown(exc):
                     self._raise_delivery_unknown(conn, exc)
                 self._record_row_error(result, base_index + index, record, exc)
                 self._rollback_replay_row_or_raise(conn)
-                self._mark_batch_aborted(result, batch_records, base_index + index)
+                self._mark_batch_aborted(
+                    result,
+                    batch_records,
+                    base_index + index,
+                    exclude_indices=frozenset(skipped_indices),
+                )
                 return False
         return True
 
