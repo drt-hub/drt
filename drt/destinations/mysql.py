@@ -30,6 +30,10 @@ from typing import Any
 from drt.config.credentials import resolve_env
 from drt.config.hooks import HookSqlValidationError, validate_mysql_hook_sql_shape
 from drt.config.models import DestinationConfig, MySQLDestinationConfig, SyncOptions
+from drt.config.query_tags import (
+    mysql_program_name_from_connection_string,
+    render_mysql_program_name,
+)
 from drt.destinations._serializer import serialize_complex_value
 from drt.destinations.base import SyncResult
 from drt.destinations.sql_base import (
@@ -598,7 +602,7 @@ class MySQLDestination(BaseSqlDestination):
             statements,
             context,
             query_tags,
-            connect=lambda: self._connect(config, read_timeout=hook_read_timeout),
+            connect=lambda: self._connect_for_hook(config, hook_read_timeout, query_tags),
             cursor=lambda conn: conn.cursor(),
             configure_timeout=configure_timeout,
             validate_statement=validate_statement,
@@ -607,6 +611,26 @@ class MySQLDestination(BaseSqlDestination):
             is_unknown_timeout=_is_mysql_read_timeout,
             map_error_code=_mysql_hook_error_code,
         )
+
+    def _connect_for_hook(
+        self,
+        config: MySQLDestinationConfig,
+        read_timeout: float | None,
+        query_tags: dict[str, str] | None,
+    ) -> Any:
+        """Keep destination hook connection doubles compatible with the old seam."""
+        kwargs: dict[str, Any] = {}
+        if read_timeout is not None:
+            kwargs["read_timeout"] = read_timeout
+        if query_tags is not None:
+            kwargs["query_tags"] = query_tags
+        try:
+            return self._connect(config, **kwargs)
+        except TypeError as exc:
+            if "query_tags" not in str(exc) or query_tags is None:
+                raise
+            kwargs.pop("query_tags")
+            return self._connect(config, **kwargs)
 
     @staticmethod
     def _quote_ident(table: str) -> str:
@@ -620,8 +644,9 @@ class MySQLDestination(BaseSqlDestination):
 
     # --- dialect hooks (#719) ---------------------------------------------
     def _dialect_connect(self, config: Any, query_tags: dict[str, str] | None = None) -> Any:
-        del query_tags
-        return self._connect(config)  # _connect is @classmethod(config) — #723
+        if query_tags is None:
+            return self._connect(config)  # _connect is @classmethod(config) — #723
+        return self._connect(config, query_tags=query_tags)
 
     def _qualify_ident(self, name: str) -> Any:
         return self._quote_ident(name)  # _quote_ident is @staticmethod
@@ -1746,6 +1771,7 @@ class MySQLDestination(BaseSqlDestination):
         connect_timeout: float | None = None,
         read_timeout: float | None = None,
         write_timeout: float | None = None,
+        query_tags: dict[str, str] | None = None,
     ) -> Any:
         try:
             import pymysql
@@ -1779,6 +1805,11 @@ class MySQLDestination(BaseSqlDestination):
                 kwargs["read_timeout"] = read_timeout
             if write_timeout is not None:
                 kwargs["write_timeout"] = write_timeout
+            user_program_name = mysql_program_name_from_connection_string(conn_str)
+            if user_program_name is not None:
+                kwargs["program_name"] = user_program_name
+            elif query_tags is not None:
+                kwargs["program_name"] = render_mysql_program_name(query_tags)
             return pymysql.connect(**kwargs)
 
         # Fall back to individual parameters
@@ -1809,6 +1840,8 @@ class MySQLDestination(BaseSqlDestination):
             kwargs_individual["read_timeout"] = read_timeout
         if write_timeout is not None:
             kwargs_individual["write_timeout"] = write_timeout
+        if query_tags is not None:
+            kwargs_individual["program_name"] = render_mysql_program_name(query_tags)
 
         if config.ssl and config.ssl.enabled:
             ssl_dict: dict[str, Any] = {}

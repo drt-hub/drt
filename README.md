@@ -139,6 +139,7 @@ Sheets, GitHub Actions, MySQL, ClickHouse, BigQuery, …) and
 
 - `sync.ai` can preview rendered prompts, eligible-row counts, and input-token estimates with `drt run --dry-run`; a real run uses the user's Anthropic API key.
 - `sync.hooks.pre_extract` can refresh a supported source before extraction on the normal `drt run` path.
+- Project `on_run_start` / `on_run_end` hooks run once around a normal `drt run` invocation; dry-runs skip them and other entry points reject them until their lifecycle support lands.
 - DuckDB is available as a local keyed-merge destination.
 - SQL Server is available as a keyed-merge destination with env-var credentials.
 

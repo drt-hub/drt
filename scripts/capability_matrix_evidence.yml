@@ -48,7 +48,7 @@ destinations:
       - tests/integration/test_duckdb_destination.py
       - tests/integration/test_duckdb_e2e.py
     notes:
-      - Managed CREATE/ALTER, staged truncate replacement, and destination-strategy mirror safety/guards are covered against real local DuckDB files; tracked/diff mirror, scope, fill_empty, match_policy, and MotherDuck remain rejected.
+      - Managed CREATE/ALTER, keyed match_policy/fill_empty, staged truncate replacement, keyed backfill, and destination-strategy mirror safety/guards are covered against real local DuckDB files; tracked/diff mirror, scope, and MotherDuck remain rejected. Non-default match_policy and fill_empty are rejected for replace and mirror.
   sqlserver:
     evidence_tier: real local container
     cells:
@@ -73,6 +73,7 @@ destinations:
       - tests/integration/local_sql/test_clickhouse_managed_schema_ignore_smoke.py
       - tests/integration/local_sql/test_clickhouse_runtime_guards_smoke.py
       - tests/integration/local_sql/test_mirror_diff_strategy_smoke.py
+      - tests/integration/local_sql/test_native_query_tagging_smoke.py
     notes:
       - Managed-table schema evolution is dialect-specific; mirror and replace are not managed-table modes.
   postgres:
@@ -107,6 +108,7 @@ destinations:
       - tests/integration/local_sql/test_skip_rollback_dataloss_smoke.py
       - tests/integration/local_sql/test_tracked_mirror_no_ddl_smoke.py
       - tests/integration/local_sql/test_warehouse_state_backend_smoke.py
+      - tests/integration/local_sql/test_native_query_tagging_smoke.py
       - tests/integration/local_sql/__init__.py
       - tests/integration/local_sql/conftest.py
     notes:
@@ -141,6 +143,7 @@ destinations:
       - tests/integration/local_sql/test_mysql_destination_hooks_smoke.py
       - tests/integration/local_sql/test_tracked_mirror_no_ddl_smoke.py
       - tests/integration/local_sql/test_warehouse_state_backend_smoke.py
+      - tests/integration/local_sql/test_native_query_tagging_smoke.py
     notes:
       - MySQL post_load uses a second-session KILL QUERY watchdog for DML because max_execution_time covers SELECT only; DDL, transaction-control, and SELECT ... INTO hook statements are rejected. Rollback applies only to transactional tables such as InnoDB; drt does not inspect table engines.
   snowflake:
@@ -217,6 +220,7 @@ excluded_tests:
   tests/unit/test_airtable_destination.py: Non-warehouse destination is excluded from this matrix.
   tests/unit/test_amplitude_destination.py: Non-warehouse destination is excluded from this matrix.
   tests/unit/test_azure_blob_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/unit/test_send_retry_safety_destinations.py: SaaS create retry safety is excluded from this matrix.
   tests/unit/test_create_retry_safety_destinations.py: SaaS create retry safety is excluded from this matrix.
   tests/unit/test_elasticsearch_destination.py: Document API destination is excluded from this matrix.
   tests/unit/test_file_destination.py: Non-warehouse destination is excluded from this matrix.

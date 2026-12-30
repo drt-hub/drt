@@ -680,6 +680,7 @@ def hook_validation_errors(
     syncs: Sequence[SyncConfig],
     *,
     source_type: str | None,
+    allow_project_run_hooks: bool = False,
 ) -> dict[str, list[str]]:
     """Validate hook templates, connector eligibility, and backfill conflicts.
 
@@ -696,8 +697,18 @@ def hook_validation_errors(
         run_phases.append("on_run_start")
     if project.on_run_end:
         run_phases.append("on_run_end")
-    for phase in run_phases:
-        errors.setdefault("drt_project", []).append(_not_executed_yet(phase))
+    if (
+        allow_project_run_hooks
+        and run_phases
+        and source_type is not None
+        and not source_hook_type_supported(source_type)
+    ):
+        errors["drt_project"] = [
+            f"project run hooks are not supported for source connector {source_type!r}."
+        ]
+    elif not allow_project_run_hooks:
+        for phase in run_phases:
+            errors.setdefault("drt_project", []).append(_not_executed_yet(phase))
 
     for sync in syncs:
         hooks = sync.sync.hooks
@@ -814,9 +825,15 @@ def ensure_hook_configuration(
     syncs: Sequence[SyncConfig],
     *,
     source_type: str,
+    allow_project_run_hooks: bool = False,
 ) -> None:
     """Raise before an invocation when any configured hook is invalid."""
-    errors = hook_validation_errors(project, syncs, source_type=source_type)
+    errors = hook_validation_errors(
+        project,
+        syncs,
+        source_type=source_type,
+        allow_project_run_hooks=allow_project_run_hooks,
+    )
     if not errors:
         return
     details = "; ".join(
@@ -830,6 +847,7 @@ def project_hook_validation_errors(
     syncs: Sequence[SyncConfig],
     *,
     profile_name: str | None = None,
+    allow_project_run_hooks: bool = False,
 ) -> dict[str, list[str]]:
     """Load project/profile context and return hook diagnostics for tooling."""
     from pydantic import ValidationError
@@ -869,7 +887,12 @@ def project_hook_validation_errors(
         )
     )
     if not needs_source_profile:
-        return hook_validation_errors(project, syncs, source_type="")
+        return hook_validation_errors(
+            project,
+            syncs,
+            source_type="",
+            allow_project_run_hooks=allow_project_run_hooks,
+        )
     # Same precedence as ``drt run``: --profile > DRT_PROFILE > drt_project.yml.
     resolved_name = profile_name or os.environ.get("DRT_PROFILE") or project.profile
     try:
@@ -882,7 +905,12 @@ def project_hook_validation_errors(
         # keeps validation from parsing profile files itself (and never echoes loader text,
         # which can contain authored values).
         source_type = None
-    return hook_validation_errors(project, syncs, source_type=source_type)
+    return hook_validation_errors(
+        project,
+        syncs,
+        source_type=source_type,
+        allow_project_run_hooks=allow_project_run_hooks,
+    )
 
 
 def hook_config_digest(

@@ -559,6 +559,14 @@ class TestClickHouseConnection:
         # ClickHouse uses client.command("SELECT 1")
         client.command.assert_called_once_with("SELECT 1")
 
+    def test_query_tags_do_not_set_log_comment(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        fake_module = MagicMock()
+        monkeypatch.setitem(__import__("sys").modules, "clickhouse_connect", fake_module)
+
+        ClickHouseDestination._connect(_config(), query_tags={"sync": "s"})
+
+        assert "settings" not in fake_module.get_client.call_args.kwargs
+
 
 # ---------------------------------------------------------------------------
 # Identifier quoting — schema-qualified table names (#512)
