@@ -83,7 +83,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Destinations
 
 - **Redshift existing-table append INSERT (ADR 0029, PR slice 2)**: enables
-  `destination.mode: insert` for `sync.mode: full`, `incremental`, and `upsert`
+  `destination.mode: insert` for `sync.mode: full` and `incremental`
   using quoted, parameterized batches with explicit transactions, rollback,
   row-error attribution, conservative parameter/statement limits, and terminal
   delivery-unknown commit errors that are never auto-retried. Merge, replace,

@@ -538,10 +538,9 @@ def test_redshift_merge_diff_and_hooks_are_rejected_before_extraction() -> None:
                 ),
             }
         )
-    with pytest.raises(ValueError, match="incremental_strategy: diff.*not supported"):
-        SyncConfig.model_validate(
-            {**base, "sync": {"mode": "upsert", "incremental_strategy": "diff"}}
-        )
+    for extra in ({}, {"incremental_strategy": "diff"}):
+        with pytest.raises(ValueError, match="sync.mode: upsert.*not supported"):
+            SyncConfig.model_validate({**base, "sync": {"mode": "upsert", **extra}})
     with pytest.raises(ValueError, match="sync.hooks.*not supported"):
         SyncConfig.model_validate(
             {
@@ -555,3 +554,12 @@ def test_redshift_merge_diff_and_hooks_are_rejected_before_extraction() -> None:
         SyncConfig.model_validate(
             {**base, "destination": {**base["destination"], "manage_table": True}}
         )
+
+
+@pytest.mark.parametrize("mode", ["upsert", "replace", "mirror"])
+def test_direct_load_refuses_non_append_sync_modes_before_connecting(mode: str) -> None:
+    destination = RedshiftDestination()
+    with patch.object(RedshiftDestination, "_connect") as connect:
+        with pytest.raises(ValueError, match="only sync.mode full or incremental"):
+            destination.load([{"id": 1}], _password_config(), SyncOptions(mode=mode))
+    connect.assert_not_called()

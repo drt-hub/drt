@@ -52,6 +52,11 @@ class RedshiftDestination(BaseSqlDestination):
             raise ValueError(
                 f"Redshift destination.mode: only 'insert' is supported; got {config.mode!r}."
             )
+        if sync_options.mode not in {"full", "incremental"}:
+            raise ValueError(
+                "Redshift appends rows: only sync.mode full or incremental is supported; "
+                f"got {sync_options.mode!r}."
+            )
         return super().load(records, config, sync_options)
 
     def _dialect_connect(self, config: Any, query_tags: dict[str, str] | None = None) -> Any:

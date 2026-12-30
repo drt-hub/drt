@@ -1542,15 +1542,10 @@ class SyncConfig(BaseModel):
                 "Redshift destination.mode: merge is not supported yet; PR slice 2 supports "
                 "only destination.mode: insert."
             )
-        if self.sync.mode in {"replace", "mirror"}:
+        if self.sync.mode not in {"full", "incremental"}:
             raise ValueError(
                 f"Redshift sync.mode: {self.sync.mode} is not supported yet; "
-                "PR slice 2 supports only full, incremental, and upsert append syncs."
-            )
-        if self.sync.incremental_strategy == "diff":
-            raise ValueError(
-                "Redshift sync.incremental_strategy: diff is not supported yet; "
-                "the insert slice does not read the target."
+                "PR slice 2 appends rows and supports only full and incremental syncs."
             )
         if self.sync.backfill is not None:
             raise ValueError(

@@ -113,7 +113,7 @@ IAM authentication requires `region` and exactly one of
 `cluster_identifier` or `workgroup_name`; it must not set `password_env`.
 TLS is mandatory: omit `ssl` (or set it to `true`); `ssl: false` is rejected.
 The default `sslmode` is `verify-full`, with `verify-ca` also available.
-`sync.mode: full`, `incremental`, and `upsert` are supported with
+Only `sync.mode: full` and `incremental` are supported (`upsert` is refused because rows are appended), with
 `destination.mode: insert`. `destination.mode: merge`, `sync.mode: replace` or
 `mirror`, incremental `diff`, backfill, managed-table settings, hooks, and
 plans/dry-run read-back are rejected before extraction or execution.
