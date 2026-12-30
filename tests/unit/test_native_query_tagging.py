@@ -66,7 +66,7 @@ def test_postgres_source_native_tag_and_disabled_omission(monkeypatch) -> None:
     assert "application_name" not in driver.connect.call_args.kwargs
 
 
-def test_postgres_destination_native_tag_with_dsn(monkeypatch) -> None:
+def test_postgres_destination_leaves_a_connection_string_untouched(monkeypatch) -> None:
     driver = MagicMock()
     monkeypatch.setitem(sys.modules, "psycopg2", driver)
     config = _postgres_destination_config(connection_string_env="PG_DSN")
@@ -75,7 +75,7 @@ def test_postgres_destination_native_tag_with_dsn(monkeypatch) -> None:
     PostgresDestination._connect(config, query_tags={"sync": "users"})
 
     assert driver.connect.call_args.args == ("postgresql://u:p@localhost/db",)
-    assert driver.connect.call_args.kwargs["application_name"].startswith("drt sync=users")
+    assert "application_name" not in driver.connect.call_args.kwargs
 
 
 def _postgres_destination_config(**overrides):

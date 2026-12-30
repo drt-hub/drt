@@ -110,20 +110,14 @@ def render_postgres_application_name(tags: dict[str, str]) -> str:
 def postgres_application_name_is_available(connection_string: str | None) -> bool:
     """Return whether drt may supply PostgreSQL's native application name.
 
-    libpq gives an explicit DSN value and ``PGAPPNAME`` precedence over a
-    keyword passed to ``psycopg2.connect``.  If the DSN cannot be inspected,
-    preserve the user's connection unchanged rather than risk overwriting it.
+    libpq can take ``application_name`` from a DSN, a service file or startup
+    options, so drt only sets it for connections built from individual
+    parameters with none of those environment sources present. A user-supplied
+    connection string is always left exactly as written.
     """
-    if "PGAPPNAME" in os.environ:
+    if connection_string:
         return False
-    if not connection_string:
-        return True
-    try:
-        from psycopg2.extensions import parse_dsn
-
-        return "application_name" not in parse_dsn(connection_string)
-    except Exception:  # noqa: BLE001 — preserving an opaque user DSN is safest
-        return False
+    return not any(name in os.environ for name in ("PGAPPNAME", "PGSERVICE", "PGOPTIONS"))
 
 
 def render_mysql_program_name(tags: dict[str, str]) -> str:
