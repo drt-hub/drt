@@ -141,6 +141,10 @@ class SyncResult:
     # all pre-existing fields so positional SyncResult construction remains
     # compatible.
     warnings: list[str] = field(default_factory=list)
+    # Safe, provider-free metadata for the ADR 0032 snapshot/plan slice. Raw
+    # post-mask rows are process-local and never stored here. Appended after
+    # warnings so positional SyncResult construction remains compatible.
+    ai_narrative: dict[str, Any] | None = None
     # Internal signal used by the sequential window driver.  It distinguishes
     # a fully consumed stream from an on_error=fail/contract/interruption break.
     _stream_consumed: bool = field(default=True, init=False, repr=False, compare=False)

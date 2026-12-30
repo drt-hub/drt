@@ -303,6 +303,9 @@ def _run_one(
             prompt_source = getattr(result, "ai_prompt_source", None)
             if isinstance(prompt_source, dict):
                 entry["ai_prompt_source"] = dict(prompt_source)
+            narrative = getattr(result, "ai_narrative", None)
+            if isinstance(narrative, dict):
+                entry["ai_narrative"] = dict(narrative)
         if result.watermark_source:
             entry["watermark_source"] = result.watermark_source
         if result.cursor_value_used is not None:
@@ -356,6 +359,7 @@ def _run_one(
                         ai_prompt_previews=(
                             getattr(result, "ai_prompt_previews", []) if ctx.verbose else []
                         ),
+                        ai_narrative=getattr(result, "ai_narrative", None),
                     )
                 for error in getattr(result, "errors", [])[:5]:
                     print_error(error)
