@@ -56,6 +56,7 @@ from drt.config.models import (
     ParquetDestinationConfig,
     PipedriveDestinationConfig,
     PostgresDestinationConfig,
+    RedshiftDestinationConfig,
     RestApiDestinationConfig,
     SalesforceBulkDestinationConfig,
     SendGridDestinationConfig,
@@ -160,6 +161,14 @@ SAMPLES: dict[str, object] = {
     "postgres": PostgresDestinationConfig(
         type="postgres", host=f"{S}.corp", dbname="app", table="public.users", upsert_key=["id"]
     ),
+    "redshift": RedshiftDestinationConfig(
+        type="redshift",
+        host=f"{S}.redshift.amazonaws.com",
+        database="analytics",
+        user="drt_writer",
+        table="scores",
+        password_env="PASSWORD",
+    ),
     "sqlserver": SQLServerDestinationConfig(
         type="sqlserver", host=f"{S}.corp", database="app", table="dbo.users", upsert_key=["id"]
     ),
@@ -246,6 +255,7 @@ EXPECTED_SAFE: dict[str, str] = {
     "parquet": "parquet (users.parquet)",  # directory dropped
     "pipedrive": "pipedrive (person)",
     "postgres": "postgres (public.users)",
+    "redshift": "redshift (public.scores)",
     "rest_api": "rest_api",  # full endpoint URL dropped
     "s3": "s3 (crm/)",  # bucket dropped, per-sync routing prefix kept
     "sqs": "sqs",

@@ -74,6 +74,7 @@ from drt.config.destinations_sql import (
     ElasticsearchDestinationConfig,
     MySQLDestinationConfig,
     PostgresDestinationConfig,
+    RedshiftDestinationConfig,
     SnowflakeDestinationConfig,
     SQLServerDestinationConfig,
 )
@@ -1204,6 +1205,7 @@ DestinationConfig = Annotated[
     | Annotated[LinearDestinationConfig, Tag("linear")]
     | Annotated[GoogleSheetsDestinationConfig, Tag("google_sheets")]
     | Annotated[PostgresDestinationConfig, Tag("postgres")]
+    | Annotated[RedshiftDestinationConfig, Tag("redshift")]
     | Annotated[MySQLDestinationConfig, Tag("mysql")]
     | Annotated[SQLServerDestinationConfig, Tag("sqlserver")]
     | Annotated[TeamsDestinationConfig, Tag("teams")]
@@ -1492,12 +1494,20 @@ class SyncConfig(BaseModel):
         if not isinstance(self.destination, DuckDBDestinationConfig):
             return self
 
+        if self.sync.mode not in {"mirror", "replace"}:
+            if self.sync.backfill is not None:
+                if self.destination.mode != "merge":
+                    raise ValueError(
+                        "DuckDB sync.backfill requires destination.mode: merge; "
+                        "destination.mode: insert is append-only."
+                    )
+                if self.destination.manage_table:
+                    raise ValueError(
+                        "DuckDB sync.backfill requires a pre-existing keyed target; "
+                        "destination.manage_table is not supported with windowed backfill."
+                    )
+            return self
         if self.sync.mode == "replace":
-            raise ValueError(
-                "DuckDB sync.mode: replace is not supported yet; use full/upsert or wait "
-                "for the DuckDB replace implementation."
-            )
-        if self.sync.mode != "mirror":
             return self
 
         if not self.destination.upsert_key:
@@ -1520,6 +1530,18 @@ class SyncConfig(BaseModel):
             )
         if self.sync.backfill is not None:
             raise ValueError("DuckDB sync.mode: mirror cannot be combined with sync.backfill yet.")
+        return self
+
+    @model_validator(mode="after")
+    def _check_redshift_supported_shape(self) -> SyncConfig:
+        """Reject Redshift sync modes outside ADR 0029 slice 1."""
+        if not isinstance(self.destination, RedshiftDestinationConfig):
+            return self
+        if self.sync.mode in {"replace", "mirror"}:
+            raise ValueError(
+                f"Redshift sync.mode: {self.sync.mode} is not supported yet; "
+                "the Redshift destination is read-only in PR slice 1."
+            )
         return self
 
     @model_validator(mode="after")
@@ -1578,6 +1600,19 @@ class SyncConfig(BaseModel):
                     "SQL Server sync.write_policy: fill_empty is not supported with "
                     "sync.mode: mirror yet."
                 )
+        return self
+
+    @model_validator(mode="after")
+    def _check_duckdb_replace_strategy(self) -> SyncConfig:
+        if (
+            isinstance(self.destination, DuckDBDestinationConfig)
+            and self.sync.mode == "replace"
+            and self.sync.replace_strategy != "truncate"
+        ):
+            raise ValueError(
+                "DuckDB sync.mode: replace supports replace_strategy: truncate only. It already "
+                "keeps the old rows until the whole run has succeeded."
+            )
         return self
 
     @model_validator(mode="after")

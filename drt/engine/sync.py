@@ -64,6 +64,7 @@ from drt.destinations.base import (
     SyncResult,
     ensure_windowed_backfill_destination,
     is_sql_hook_destination,
+    writes_disabled_reason,
 )
 from drt.destinations.lookup import (
     apply_lookups,
@@ -1490,11 +1491,28 @@ def run_sync(
         Aggregated SyncResult across all batches, with ``run_id`` and
         ``sync_run_id`` stamped on it.
     """
+    # A config-only destination can be reached without destination.load() when
+    # extraction yields no rows or every row is filtered before loading. Fail
+    # closed before touching the source so an unsupported write path cannot be
+    # reported as a successful run or advance state through the observer.
+    writes_blocker = writes_disabled_reason(destination, sync.destination.type)
+    if writes_blocker is not None:
+        raise RuntimeError(
+            f"{writes_blocker} {('dry-run and ' if dry_run else '')}execution is unavailable."
+        )
+
     # ``load_syncs`` validates and records this metadata, but run_sync is also
     # a public library/orchestrator entry point.  Re-validate there before any
     # source extraction or model setup so an unvalidated or changed prompt file
     # always fails closed before provider spend.
     ai_config = sync.sync.ai
+    if ai_config is not None and ai_config.narrative is not None:
+        ensure_ai_execution_allowed(
+            sync,
+            dry_run=dry_run,
+            entrypoint="run" if allow_ai_execution else "library",
+            execution_enabled=allow_ai_execution,
+        )
     if ai_config is not None and ai_config.prompt_file is not None:
         load_prompt_file(
             project_dir,
@@ -3218,9 +3236,16 @@ def _run_sync_body(
     # Compliance audit trail (#1100) — same exclusions as the ledger above,
     # for the same reason: a batch's reported success under `is_staged` or
     # swap-mode replace isn't the same thing as "actually delivered", and
-    # this table's whole purpose is an accurate delivery record.
+    # this table's whole purpose is an accurate delivery record. DuckDB replace
+    # writes the target in finalize_sync() whatever its replace_strategy is.
+    _cutover_in_finalize = _swap_mode or (
+        sync.sync.mode == "replace" and sync.destination.type == "duckdb"
+    )
     _audit_enabled = (
-        audit_trail is not None and bool(audit_fields) and not is_staged and not _swap_mode
+        audit_trail is not None
+        and bool(audit_fields)
+        and not is_staged
+        and not _cutover_in_finalize
     )
 
     # Build lookup maps (one query per lookup, before the batch loop).

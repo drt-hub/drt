@@ -79,6 +79,21 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Destinations
+
+- **DuckDB `sync.mode: replace`** ([#1460](https://github.com/drt-hub/drt/issues/1460)):
+  the old rows stay until the whole source has been read, then one transaction swaps in
+  the new ones, so a failed or interrupted run changes nothing. The table keeps its
+  constraints, indexes and views. Tables with a `PRIMARY KEY` or `UNIQUE` constraint need
+  duckdb 1.3 or later; tables with a separate unique index are refused.
+- **Redshift destination foundation (ADR 0029, PR slice 1)**: adds the
+  `RedshiftDestinationConfig`, lazy `redshift_connector` optional dependency
+  and connection boundary, password/IAM validation, secure SSL defaults,
+  identifier quoting helpers, registry/schema/docs wiring, and fail-closed
+  destination behavior. Redshift destination writes remain intentionally
+  unavailable until a later slice; the existing Redshift source remains on
+  `psycopg2`.
+
 ### AI step
 
 - **Realtime AI enrichment** ([#1411](https://github.com/drt-hub/drt/pull/1411), [#1415](https://github.com/drt-hub/drt/pull/1415)): `sync.ai` can render a masked row prompt, enforce row and token budgets, call the Anthropic provider with bounded concurrency/retries, and merge validated structured output under `row.ai` during `drt run`. Dry-run may count tokens but never generates output; plan/apply, retry, test/build, library and orchestrator paths remain fail-closed.
@@ -87,6 +102,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Realtime AI metadata spans** ([#1475](https://github.com/drt-hub/drt/pull/1475)): uncached provider generations emit one child span under the sync span with bounded, safe metadata, usage and outcome fields. Prompts, outputs, row values, keys, full URLs and raw exception text are excluded, and tracing cannot change sync results.
 - **AI prompt files and static context** ([#1462](https://github.com/drt-hub/drt/pull/1462), [#1471](https://github.com/drt-hub/drt/pull/1471)): `prompt_file` provides a bounded, repository-relative Jinja template, while `sync.ai.context` provides ordered literal text or file blocks as provider system content. Both are fingerprinted and exposed only through safe metadata; traversal, symlinks, interpolation and remote paths are rejected.
 - **Anthropic batch configuration seam** ([#1464](https://github.com/drt-hub/drt/pull/1464)): `sync.ai.mode: batch` and its bounded settings are accepted and validated for Anthropic, but batch execution is not implemented and fails closed before extraction or provider calls. This is configuration only, not an executable batch mode.
+- **Run-level AI narrative configuration seam** (ADR 0032, PR 1): strict `sync.ai.narrative` configuration accepts prepared-row input, safe inline or project-relative prompt files, structured output schemas, deterministic ordering, bounded chunk/call/token budgets, and an explicit run-artifact delivery shape. Narrative execution is not implemented and fails closed before extraction or provider calls; no frozen source, destination, state, or AI Protocol changes were made.
 - **ADR 0028 third-amendment PR 2 — durable Anthropic batch sidecar**: adds an
   atomic, sync-scoped recovery record beside the AI cache for local, GCS, and
   S3 state backends. Prepared/submitting/accepted/in-progress/ended/applied
@@ -116,6 +132,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Destinations
 
+- **DuckDB windowed backfill** for keyed merge into a pre-existing target ([ADR 0021](docs/adr/0021-windowed-backfill.md)): insert mode, managed tables, missing constraints, nullable keys and unsupported key types are rejected.
 - **DuckDB plan and dry-run diff accept VARCHAR `upsert_key` columns** ([#1460](https://github.com/drt-hub/drt/issues/1460)): keys are compared exactly under DuckDB's default binary collation. A table with any explicit `COLLATE` clause, or a non-default collation setting, is still reported unavailable.
 - **Managed mirror tables use the effective merge mode**: DuckDB and SQL Server now create and validate the configured `upsert_key` when `sync.mode: mirror` overrides the destination's default `mode: insert`; runtime, `drt plan`, and `drt apply` now agree on the generated key constraint, while ClickHouse continues to reject managed mirror mode explicitly.
 

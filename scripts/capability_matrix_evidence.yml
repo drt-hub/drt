@@ -48,7 +48,7 @@ destinations:
       - tests/integration/test_duckdb_destination.py
       - tests/integration/test_duckdb_e2e.py
     notes:
-      - Managed CREATE/ALTER and destination-strategy mirror safety/guards are covered against real local DuckDB files; tracked/diff mirror, scope, replace, fill_empty, match_policy, and MotherDuck remain rejected.
+      - Managed CREATE/ALTER, staged truncate replacement, and destination-strategy mirror safety/guards are covered against real local DuckDB files; tracked/diff mirror, scope, fill_empty, match_policy, and MotherDuck remain rejected.
   sqlserver:
     evidence_tier: real local container
     cells:
@@ -108,6 +108,12 @@ destinations:
       - tests/integration/local_sql/conftest.py
     notes:
       - PostgreSQL declares the post_load SQL-hook capability with transaction-local statement_timeout.
+  redshift:
+    evidence_tier: unit and driver double
+    tests:
+      - tests/unit/test_redshift_destination.py
+    notes:
+      - ADR 0029 PR slice 1 establishes config, lazy redshift_connector wiring, validation, SSL defaults, and quoting only; load fails before any connection and writes are not implemented.
   mysql:
     evidence_tier: real local container
     tests:

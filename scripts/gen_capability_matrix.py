@@ -109,6 +109,8 @@ def _literal_field_values(config_class: type[Any], field_name: str) -> tuple[str
 
 
 def _write_modes(config_class: type[Any], implementation: type[Any]) -> str:
+    if getattr(implementation, "writes_enabled", True) is False:
+        return "— (writes not implemented)"
     configured = _literal_field_values(config_class, "mode")
     if configured:
         return " / ".join(configured)
@@ -124,6 +126,8 @@ def _replace_strategies(implementation: type[Any], modes: set[str]) -> str:
         return "—"
     source = _source_text(implementation)
     strategies = ["truncate"] if "TRUNCATE" in source or "WRITE_TRUNCATE" in source else []
+    if "CREATE TEMP TABLE" in source and "_ensure_replace_stage" in source:
+        strategies.append("truncate (staged)")
     own_swap = implementation.__dict__.get("_complete_swap")
     swap_source = inspect.getsource(own_swap) if own_swap is not None else ""
     swap_supported = "EXCHANGE TABLES" in source or (

@@ -1,9 +1,10 @@
 """Local-file DuckDB destination (ADR 0026, PRs 1-5).
 
-This first slice deliberately keeps the contract small: pre-created local DuckDB
-tables, append-only INSERT, keyed INSERT ... ON CONFLICT DO UPDATE, a
-destination-strategy mirror pass, and read-only target queries for validation
-and planning. Tracked/diff mirror, replace, and remote URIs remain unsupported.
+This local-file slice deliberately keeps the contract small: append-only INSERT,
+keyed INSERT ... ON CONFLICT DO UPDATE, staged replacement, a
+destination-strategy mirror pass, managed tables, and read-only target queries
+for validation and planning. Tracked/diff mirror, hooks, backfill, and remote
+URIs remain unsupported.
 """
 
 from __future__ import annotations
@@ -11,6 +12,7 @@ from __future__ import annotations
 import json
 import math
 import threading
+import uuid
 from decimal import Decimal
 from pathlib import Path
 from typing import Any, NoReturn
@@ -36,6 +38,21 @@ from drt.engine.guards import delete_guards_enabled, judge_delete_guards
 
 _LOCKS: dict[str, threading.Lock] = {}
 _LOCKS_GUARD = threading.Lock()
+_DUCKDB_BACKFILL_INTEGER_TYPES = frozenset(
+    {
+        "TINYINT",
+        "SMALLINT",
+        "INTEGER",
+        "BIGINT",
+        "HUGEINT",
+        "UTINYINT",
+        "USMALLINT",
+        "UINTEGER",
+        "UBIGINT",
+        "UHUGEINT",
+    }
+)
+_DUCKDB_BACKFILL_STRING_TYPES = frozenset({"VARCHAR"})
 
 
 class DuckDBDestinationError(RuntimeError):
@@ -108,10 +125,21 @@ def _require_matching_merge_constraint(
 
 
 class DuckDBDestination:
-    """Write rows to, and read back rows from, a pre-created local DuckDB table."""
+    """Write rows to, and read back rows from, a local DuckDB table."""
 
     identifiers_case_insensitive = True
     _MIRROR_UNSUPPORTED_STRATEGIES = frozenset({"tracked", "diff"})
+
+    @classmethod
+    def backfill_unsupported_reason(cls, config: DestinationConfig) -> str | None:
+        """Only keyed DuckDB ``ON CONFLICT`` writes are replay-safe."""
+        if not isinstance(config, DuckDBDestinationConfig):
+            return "the destination config is not a DuckDB config"
+        if config.mode != "merge":
+            return "destination.mode must be 'merge'; 'insert' is append-only"
+        if not config.upsert_key:
+            return "destination.upsert_key must contain at least one column"
+        return None
 
     def __init__(self) -> None:
         self._connection: Any | None = None
@@ -125,6 +153,9 @@ class DuckDBDestination:
         self._managed_known_types: dict[str, str] = {}
         self._managed_allowed_columns: set[str] | None = None
         self._managed_dry_run_created = False
+        self._replace_stage_table: str | None = None
+        self._replace_presence_column: str | None = None
+        self._replace_aborted = False
         self._mirror_keys: list[tuple[Any, ...]] | None = None
         self._mirror_load_failed = False
 
@@ -660,7 +691,7 @@ class DuckDBDestination:
             cur = connection.cursor()
             try:
                 info = self._managed_table_info(cur, config, sync_options)
-                if info and effective_mode == "merge":
+                if info and effective_mode == "merge" and sync_options.mode != "replace":
                     # Constraint and required-column validation must happen
                     # before any ALTER is prepared or applied. The same
                     # validator runs again from load() when no managed prep is
@@ -882,6 +913,97 @@ class DuckDBDestination:
         self._table_types = relation_types or types
         self._upsert_key = key_columns
 
+    def validate_backfill_target(self, config: DestinationConfig) -> None:
+        """Prove the pre-existing DuckDB target satisfies ADR 0021's key contract."""
+        assert isinstance(config, DuckDBDestinationConfig)
+        reason = self.backfill_unsupported_reason(config)
+        if reason is not None:
+            raise ValueError(f"DuckDB windowed backfill is unsupported: {reason}.")
+
+        connection = self._connect_read_only(config)
+        sync_options = SyncOptions(mode="full")
+        cur = connection.cursor()
+        try:
+            resolved = self._resolve_catalog_table(cur, config, sync_options)
+            if resolved is None:
+                raise ValueError(
+                    f"DuckDB destination table {config.table!r} must already exist for "
+                    "windowed backfill; managed-table creation is not supported for this "
+                    "contract."
+                )
+            actual_schema, actual_table = resolved
+            info = self._catalog_column_info(cur, actual_schema, actual_table, sync_options)
+            columns = [str(name) for name, _type in info]
+            types = {str(name): str(column_type).upper() for name, column_type in info}
+            key_columns = [
+                self._resolve_catalog_column(key, columns, context="upsert_key")
+                for key in config.upsert_key or []
+            ]
+            if len(set(key_columns)) != len(key_columns):
+                raise ValueError(
+                    f"DuckDB destination upsert_key {config.upsert_key!r} contains duplicate "
+                    "columns."
+                )
+
+            unsupported_types = sorted(
+                {
+                    f"{column} ({types[column]})"
+                    for column in key_columns
+                    if types[column]
+                    not in _DUCKDB_BACKFILL_INTEGER_TYPES | _DUCKDB_BACKFILL_STRING_TYPES
+                }
+            )
+            if unsupported_types:
+                raise ValueError(
+                    f"DuckDB destination table {config.table!r} cannot safely run a "
+                    "windowed backfill: destination.upsert_key columns "
+                    f"{unsupported_types!r} are not integer or VARCHAR columns."
+                )
+
+            varchar_keys = [column for column in key_columns if types[column] == "VARCHAR"]
+            if varchar_keys:
+                from drt.destinations.query import _duckdb_varchar_key_has_binary_collation
+
+                if not _duckdb_varchar_key_has_binary_collation(
+                    connection, actual_schema, actual_table
+                ):
+                    raise ValueError(
+                        f"DuckDB destination table {config.table!r} cannot safely run a "
+                        "windowed backfill: destination.upsert_key VARCHAR columns "
+                        f"{varchar_keys!r} must use the binary collation and the connection "
+                        "default_collation must be empty."
+                    )
+
+            nullable_keys = [
+                column
+                for column, nullable, _default in self._catalog_required_columns(
+                    cur, actual_schema, actual_table, sync_options
+                )
+                if column in key_columns and nullable
+            ]
+            if nullable_keys:
+                raise ValueError(
+                    f"DuckDB destination table {config.table!r} cannot safely run a "
+                    "windowed backfill: destination.upsert_key columns "
+                    f"{nullable_keys!r} must be NOT NULL."
+                )
+
+            self._execute(
+                cur,
+                "SELECT constraint_type, constraint_column_names "
+                "FROM duckdb_constraints() "
+                "WHERE database_name = current_database() "
+                "AND schema_name = ? AND table_name = ?",
+                sync_options,
+                [actual_schema, actual_table],
+            )
+            _require_matching_merge_constraint(
+                config.upsert_key, key_columns, config.table, cur.fetchall()
+            )
+        finally:
+            cur.close()
+            connection.close()
+
     @staticmethod
     def _resolve_catalog_column(name: str, columns: list[str], *, context: str) -> str:
         """Resolve a configured or input name using DuckDB's identifier rules."""
@@ -921,7 +1043,9 @@ class DuckDBDestination:
             canonical[actual] = value
         return canonical
 
-    def _merge_key_error(self, record: dict[str, Any]) -> ValueError | None:
+    def _merge_key_error(
+        self, record: dict[str, Any], *, windowed_backfill: bool = False
+    ) -> ValueError | None:
         assert self._upsert_key is not None
         for column in self._upsert_key:
             if column not in record or record[column] is None:
@@ -930,6 +1054,20 @@ class DuckDBDestination:
                 return _ContentFreeRowError(
                     f"DuckDB upsert key column {column!r} cannot be NaN.", [column]
                 )
+            if windowed_backfill and self._table_types is not None:
+                column_type = self._table_types.get(column)
+                type_text = str(column_type).upper().split("(", 1)[0].strip()
+                value_type = type(record[column])
+                compatible = (
+                    value_type is int and type_text in _DUCKDB_BACKFILL_INTEGER_TYPES
+                ) or (value_type is str and type_text in _DUCKDB_BACKFILL_STRING_TYPES)
+                if not compatible:
+                    return _ContentFreeRowError(
+                        f"DuckDB windowed backfill upsert key column {column!r} has "
+                        f"value type {value_type.__name__!r}, which does not match target "
+                        f"type {type_text!r}; cast the key in model SQL.",
+                        [column],
+                    )
         return None
 
     @staticmethod
@@ -978,9 +1116,113 @@ class DuckDBDestination:
         )
         return f"{query} ON CONFLICT ({key_sql}) DO UPDATE SET {updates_sql}"
 
+    def _require_replaceable_constraints(
+        self,
+        cur: Any,
+        resolved: tuple[str, str],
+        config: DuckDBDestinationConfig,
+        sync_options: SyncOptions,
+    ) -> None:
+        """Refuse targets where DuckDB cannot reuse a key inside one transaction.
+
+        Replacement deletes every row and inserts the new ones atomically, and most
+        keys come back. DuckDB before 1.3 rejects that for PRIMARY KEY and UNIQUE
+        constraints, and current releases still reject it for tables with a separate
+        unique index (measured on 0.10 to 1.5). The transaction would roll back, but
+        only after the whole source had been read, so say so up front.
+        """
+        self._execute(
+            cur,
+            """SELECT index_name FROM duckdb_indexes()
+            WHERE database_name = current_database()
+              AND lower(schema_name) = lower(?) AND lower(table_name) = lower(?)
+              AND is_unique ORDER BY index_name LIMIT 1""",
+            sync_options,
+            list(resolved),
+        )
+        unique_index = cur.fetchone()
+        if unique_index is not None:
+            raise ValueError(
+                f"DuckDB replacement is not possible for {config.table!r}: unique index "
+                f"{unique_index[0]!r} makes DuckDB reject rows that keep their key. Declare a "
+                "PRIMARY KEY or UNIQUE constraint on the table instead of the index."
+            )
+        version = tuple(int(part) for part in self._driver().__version__.split(".")[:2])
+        if version >= (1, 3):
+            return
+        self._execute(
+            cur,
+            """SELECT COUNT(*) FROM duckdb_constraints()
+            WHERE database_name = current_database()
+              AND lower(schema_name) = lower(?) AND lower(table_name) = lower(?)
+              AND constraint_type IN ('PRIMARY KEY', 'UNIQUE')""",
+            sync_options,
+            list(resolved),
+        )
+        if int(cur.fetchone()[0]):
+            raise ValueError(
+                f"DuckDB replacement of {config.table!r}, which has a PRIMARY KEY or UNIQUE "
+                "constraint, needs duckdb 1.3 or later; upgrade the duckdb package."
+            )
+
+    def _ensure_replace_stage(
+        self, cur: Any, config: DuckDBDestinationConfig, sync_options: SyncOptions
+    ) -> None:
+        """Create an isolated, session-local replacement table once per run.
+
+        DuckDB TEMP tables disappear when this connection closes. That is a
+        useful crash guarantee here: an abandoned run cannot leave a persistent
+        staging relation that a later run could mistake for its own, and the
+        reserved-looking name can never address a user's persistent table.
+        """
+        resolved = self._resolve_catalog_table(cur, config, sync_options)
+        if resolved is None:
+            raise ValueError(
+                f"DuckDB replacement target table {config.table!r} does not exist; create it "
+                "first or set destination.manage_table: true."
+            )
+        if self._replace_stage_table is not None:
+            # append_new_columns may have added a column since the previous batch.
+            stage_sql = double_quote_ident_part(self._replace_stage_table)
+            self._execute(cur, f"SELECT * FROM {stage_sql} LIMIT 0", sync_options)
+            staged = {str(column[0]).lower() for column in cur.description}
+            for column, column_type in self._catalog_column_info(cur, *resolved, sync_options):
+                if column.lower() not in staged:
+                    self._execute(
+                        cur,
+                        f"ALTER TABLE {stage_sql} ADD COLUMN "
+                        f"{double_quote_ident_part(column)} {column_type}",
+                        sync_options,
+                    )
+            return
+        self._require_replaceable_constraints(cur, resolved, config, sync_options)
+        stage = f"__drt_replace_stage_{uuid.uuid4().hex}"
+        presence = f"__drt_replace_present_{uuid.uuid4().hex}"
+        target = self._quoted_relation(*resolved)
+        self._execute(
+            cur,
+            f"CREATE TEMP TABLE {double_quote_ident_part(stage)} AS "
+            f"SELECT *, NULL::VARCHAR AS {double_quote_ident_part(presence)} "
+            f"FROM {target} LIMIT 0",
+            sync_options,
+        )
+        self._replace_stage_table = stage
+        self._replace_presence_column = presence
+
+    def _replace_stage_insert_sql(self, columns: list[str]) -> str:
+        assert self._replace_stage_table is not None
+        assert self._replace_presence_column is not None
+        all_columns = [*columns, self._replace_presence_column]
+        placeholders = ", ".join("?" for _ in all_columns)
+        return (
+            f"INSERT INTO {double_quote_ident_part(self._replace_stage_table)} ("
+            + ", ".join(double_quote_ident_part(column) for column in all_columns)
+            + f") VALUES ({placeholders})"
+        )
+
     def supported_modes(self) -> frozenset[str]:
-        """Declare DuckDB's tested advanced sync mode (#1460)."""
-        return frozenset({"mirror"})
+        """Declare DuckDB's tested advanced sync modes."""
+        return frozenset({"replace", "mirror"})
 
     @staticmethod
     def _mirror_predicate(
@@ -1252,10 +1494,18 @@ class DuckDBDestination:
             return result
 
         conn = self._connect_for_write(config)
-        cur = conn.cursor()
+        # DuckDB's cursor() is a separate connection context; TEMP tables are
+        # scoped to that context. Keep replacement staging on the persistent
+        # writer connection for the whole run.
+        cur = conn if sync_options.mode == "replace" else conn.cursor()
         try:
+            if sync_options.mode == "replace":
+                # Create the stage before row filtering. An all-failed
+                # on_error: skip batch is still an empty replacement; an
+                # actually empty source never calls load() and remains a no-op.
+                self._ensure_replace_stage(cur, config, sync_options)
             record_indexes = list(range(len(records)))
-            if effective_mode == "merge":
+            if effective_mode == "merge" and sync_options.mode != "replace":
                 self._validate_merge_target(cur, config, sync_options)
                 canonical_records: list[dict[str, Any]] = []
                 invalid_rows: dict[int, ValueError] = {}
@@ -1268,7 +1518,9 @@ class DuckDBDestination:
 
                 for index, record in enumerate(canonical_records):
                     if index not in invalid_rows:
-                        key_error = self._merge_key_error(record)
+                        key_error = self._merge_key_error(
+                            record, windowed_backfill=sync_options.backfill is not None
+                        )
                         if key_error is not None:
                             invalid_rows[index] = key_error
 
@@ -1325,13 +1577,20 @@ class DuckDBDestination:
                     sync_options.on_error,
                 )
                 if filtered is None:
+                    if sync_options.mode == "replace" and sync_options.on_error == "fail":
+                        self._replace_aborted = True
                     return result
                 records, record_indexes = filtered
 
             if not records:
                 return result
 
-            if config.mode == "insert" and sync_options.on_error == "skip":
+            if sync_options.mode == "replace":
+                self._introspect_column_types(cur, config, sync_options)
+
+            if (
+                config.mode == "insert" or sync_options.mode == "replace"
+            ) and sync_options.on_error == "skip":
                 non_empty_records: list[dict[str, Any]] = []
                 non_empty_indexes: list[int] = []
                 for index, record in zip(record_indexes, records):
@@ -1361,14 +1620,26 @@ class DuckDBDestination:
                 columns = list(run_records[0])
                 if not columns:
                     raise ValueError(f"records at index {run_start} have no fields to write")
-                query = self._write_sql(config.table, columns, effective_mode)
-                values = [
-                    [self._bind_value(column, record[column]) for column in columns]
-                    for record in run_records
-                ]
+                if sync_options.mode == "replace":
+                    query = self._replace_stage_insert_sql(columns)
+                    values = [
+                        [
+                            *[self._bind_value(column, record[column]) for column in columns],
+                            json.dumps(columns, ensure_ascii=False),
+                        ]
+                        for record in run_records
+                    ]
+                else:
+                    query = self._write_sql(config.table, columns, effective_mode)
+                    values = [
+                        [self._bind_value(column, record[column]) for column in columns]
+                        for record in run_records
+                    ]
                 runs.append((query, values, run_start))
                 run_start = run_end
             self._write_batch(cur, runs, records, record_indexes, sync_options, result, config)
+            if sync_options.mode == "replace" and sync_options.on_error == "fail":
+                self._replace_aborted = self._replace_aborted or result.failed > 0
             if mirror_mode and result.failed == 0:
                 assert self._upsert_key is not None
                 self._mirror_keys = (self._mirror_keys or []) + [
@@ -1376,18 +1647,134 @@ class DuckDBDestination:
                     for record in records
                 ]
             return result
+        except BaseException:
+            if sync_options.mode == "replace":
+                self._replace_aborted = True
+            raise
         finally:
             if mirror_mode and result.failed > 0:
                 self._mirror_load_failed = True
-            cur.close()
+            if cur is not conn:
+                cur.close()
+
+    def _finalize_replace(
+        self,
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult | None:
+        """Commit a staged replacement only after the source stream completes.
+
+        The target relation is never dropped or renamed. Its existing defaults,
+        constraints, indexes, and dependent views therefore remain attached to
+        the same object. Source-column signatures are inserted separately so an
+        omitted source column still invokes the target's default.
+        """
+        assert isinstance(config, DuckDBDestinationConfig)
+        if (
+            sync_options.mode != "replace"
+            or self._replace_stage_table is None
+            or self._replace_aborted
+        ):
+            return None
+        connection = self._connection
+        if connection is None:  # pragma: no cover - defensive lifecycle guard
+            raise DuckDBDestinationError("DuckDB replacement has no active connection to finalize.")
+        cur = connection
+        result = SyncResult()
+        try:
+            assert self._replace_presence_column is not None
+            self._execute(
+                cur,
+                f"SELECT DISTINCT {double_quote_ident_part(self._replace_presence_column)} "
+                f"FROM {double_quote_ident_part(self._replace_stage_table)} "
+                f"ORDER BY {double_quote_ident_part(self._replace_presence_column)}",
+                sync_options,
+            )
+            presences = [str(row[0]) for row in cur.fetchall()]
+            if not presences:
+                # Every row was rejected under on_error: skip. Like an empty source,
+                # that is no reason to empty the table.
+                return None
+
+            self._execute(cur, "BEGIN", sync_options)
+            if delete_guards_enabled(sync_options):
+                self._execute(
+                    cur,
+                    f"SELECT COUNT(*) FROM {double_quote_ident(config.table)}",
+                    sync_options,
+                )
+                live_rows = int(cur.fetchone()[0])
+                judge_delete_guards(sync_options, deletes=live_rows, baseline=live_rows)
+            self._execute(cur, f"DELETE FROM {double_quote_ident(config.table)}", sync_options)
+
+            target_columns = self._table_columns
+            if target_columns is None:
+                resolved = self._resolve_catalog_table(cur, config, sync_options)
+                if resolved is None:
+                    raise ValueError(
+                        f"DuckDB replacement target table {config.table!r} disappeared."
+                    )
+                target_columns = [
+                    column
+                    for column, _type in self._catalog_column_info(cur, *resolved, sync_options)
+                ]
+            for presence in presences:
+                parsed = json.loads(presence)
+                if not isinstance(parsed, list) or not all(
+                    isinstance(item, str) for item in parsed
+                ):
+                    raise DuckDBDestinationError("DuckDB replacement staging metadata is invalid.")
+                columns = [
+                    self._resolve_catalog_column(item, target_columns, context="replacement row")
+                    for item in parsed
+                ]
+                if len(set(columns)) != len(columns):
+                    raise DuckDBDestinationError(
+                        "DuckDB replacement staging columns are ambiguous."
+                    )
+                if not columns:
+                    raise DuckDBDestinationError("DuckDB replacement contains an empty row.")
+                column_sql = ", ".join(double_quote_ident_part(column) for column in columns)
+                self._execute(
+                    cur,
+                    f"INSERT INTO {double_quote_ident(config.table)} ({column_sql}) "
+                    f"SELECT {column_sql} "
+                    f"FROM {double_quote_ident_part(self._replace_stage_table)} "
+                    f"WHERE {double_quote_ident_part(self._replace_presence_column)} = ?",
+                    sync_options,
+                    [presence],
+                )
+            try:
+                self._execute(cur, "COMMIT", sync_options)
+            except Exception as commit_exc:
+                try:
+                    self._execute(cur, "ROLLBACK", sync_options)
+                except Exception:
+                    pass
+                self._raise_delivery_unknown(config, sync_options, commit_exc)
+        except BaseException as exc:
+            try:
+                self._execute(cur, "ROLLBACK", sync_options)
+            except Exception:
+                pass
+            if isinstance(exc, self._driver().ConstraintException):
+                raise DuckDBDestinationError(
+                    f"DuckDB replacement of {config.table!r} was rolled back and the old rows "
+                    "are unchanged: the new rows break a constraint of the table. on_error: "
+                    f"skip cannot skip single rows at this point. {exc}"
+                ) from exc
+            raise
+        return result
 
     def finalize_sync(
         self,
         config: DestinationConfig,
         sync_options: SyncOptions,
     ) -> SyncResult | None:
-        """Delete rows absent from a completely successful mirror load."""
+        """Finalize the active staged mode without sharing mode state."""
         assert isinstance(config, DuckDBDestinationConfig)
+        if sync_options.mode == "replace":
+            return self._finalize_replace(config, sync_options)
         if sync_options.mode != "mirror":
             return None
         try:
@@ -1459,7 +1846,7 @@ class DuckDBDestination:
         config: DestinationConfig,
         sync_options: SyncOptions,
     ) -> None:
-        del config, sync_options
+        del config
         connection = self._connection
         self._connection = None
         self._database = None
@@ -1471,6 +1858,10 @@ class DuckDBDestination:
         self._managed_known_types = {}
         self._managed_allowed_columns = None
         self._managed_dry_run_created = False
+        stage = self._replace_stage_table
+        self._replace_stage_table = None
+        self._replace_presence_column = None
+        self._replace_aborted = False
         self._mirror_keys = None
         self._mirror_load_failed = False
         path_lock = self._path_lock
@@ -1480,6 +1871,15 @@ class DuckDBDestination:
                 connection.rollback()
             except Exception:
                 pass
+            if stage is not None:
+                try:
+                    self._execute(
+                        connection,
+                        f"DROP TABLE IF EXISTS {double_quote_ident_part(stage)}",
+                        sync_options,
+                    )
+                except Exception:
+                    pass
             try:
                 connection.close()
             except Exception:

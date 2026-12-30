@@ -140,13 +140,12 @@ def test_capable_destination_rejects_an_undeclared_advanced_mode() -> None:
         _check_mode_supported("replace", _MirrorOnlyDestination())
 
 
-def test_duckdb_declares_mirror_without_replace() -> None:
+def test_duckdb_declares_replace_and_mirror() -> None:
     destination = DuckDBDestination()
     assert isinstance(destination, ModeCapable)
-    assert destination.supported_modes() == frozenset({"mirror"})
+    assert destination.supported_modes() == frozenset({"replace", "mirror"})
     _check_mode_supported("mirror", destination)
-    with pytest.raises(ValueError, match=r"sync\.mode: replace"):
-        _check_mode_supported("replace", destination)
+    _check_mode_supported("replace", destination)
 
 
 @pytest.mark.parametrize(
