@@ -108,8 +108,8 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     ),
     "redshift": PlanCoverage(
         "unavailable",
-        "Redshift destination writes are not implemented yet; PR slice 1 only establishes "
-        "configuration and driver wiring.",
+        "Redshift append INSERT is write-only in ADR 0029 PR slice 2; plans and dry-run "
+        "read-back remain refused because the destination has no target-read capability.",
     ),
     "airtable": PlanCoverage("needs-api-diff", _API),
     "elasticsearch": PlanCoverage("needs-api-diff", _API),

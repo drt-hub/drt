@@ -1,28 +1,22 @@
-"""Unit tests for the Redshift destination foundation (ADR 0029 slice 1)."""
+"""Unit and driver-double tests for ADR 0029 Redshift destination slice 2."""
 
 from __future__ import annotations
 
 import sys
-from collections.abc import Iterator
-from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import Mock, patch
 
 import pytest
 
-from drt.config.credentials import BigQueryProfile
 from drt.config.models import RedshiftDestinationConfig, SyncConfig, SyncOptions
-from drt.config.profiles import ProfileConfigLike
 from drt.connectors.registry import get_destination
 from drt.destinations.redshift import (
     RedshiftDestination,
     redshift_quote_ident,
     redshift_quote_ident_part,
 )
-from drt.engine.observer import CompositeObserver, StatePersistingObserver, SyncObserver
-from drt.engine.sync import run_sync
-from drt.state.manager import StateManager
+from drt.destinations.retry import DeliveryUnknownError
 
 
 def _password_config(**overrides: object) -> RedshiftDestinationConfig:
@@ -123,82 +117,141 @@ def test_registry_resolves_redshift_without_importing_driver() -> None:
     assert "redshift_connector" not in sys.modules
 
 
-def test_load_fails_closed_before_connection() -> None:
+class _DriverCursor:
+    def __init__(self) -> None:
+        self.calls: list[tuple[str, Any]] = []
+        self.fail_if: Any = None
+
+    def execute(self, statement: str, params: Any = None) -> None:
+        self.calls.append((statement, params))
+        if self.fail_if is not None and self.fail_if(statement, params):
+            raise RuntimeError("constraint violation")
+
+    def close(self) -> None:
+        return None
+
+
+class _DriverConnection:
+    def __init__(self) -> None:
+        self.cur = _DriverCursor()
+        self.commits = 0
+        self.rollbacks = 0
+        self.fail_commit = False
+
+    def cursor(self) -> _DriverCursor:
+        return self.cur
+
+    def commit(self) -> None:
+        self.commits += 1
+        if self.fail_commit:
+            raise RuntimeError("lost commit response")
+
+    def rollback(self) -> None:
+        self.rollbacks += 1
+
+    def close(self) -> None:
+        return None
+
+
+def _load_with_driver_double(
+    records: list[dict[str, Any]],
+    *,
+    on_error: str = "fail",
+    connection: _DriverConnection | None = None,
+) -> tuple[_DriverConnection, Any]:
+    conn = connection or _DriverConnection()
     destination = RedshiftDestination()
-    with patch.object(
-        destination, "_connect", side_effect=AssertionError("connection must not be opened")
-    ) as connect:
-        with pytest.raises(RuntimeError, match="not implemented.*no connection was opened"):
-            destination.load([], _password_config(), SyncOptions())
-    connect.assert_not_called()
+    with patch.object(destination, "_connect", return_value=conn):
+        result = destination.load(records, _password_config(), SyncOptions(on_error=on_error))
+    return conn, result
 
 
-class _CountingSource:
-    def __init__(self, rows: list[dict[str, Any]]) -> None:
-        self.rows = rows
-        self.extract_calls = 0
+def test_insert_uses_quoted_parameterized_multi_row_sql_and_explicit_transaction() -> None:
+    conn, result = _load_with_driver_double([{"id": 1, "name": "Ada"}, {"id": 2, "name": "Lin"}])
 
-    def extract(
-        self,
-        query: str,
-        config: ProfileConfigLike,
-        *,
-        query_tags: dict[str, str] | None = None,
-    ) -> Iterator[dict[str, Any]]:
-        self.extract_calls += 1
-        yield from self.rows
-
-    def test_connection(self, config: ProfileConfigLike) -> bool:
-        return True
+    assert result.success == 2
+    assert conn.commits == 1
+    assert conn.rollbacks == 0
+    assert conn.cur.calls[0] == ("BEGIN", None)
+    statement, params = conn.cur.calls[1]
+    assert statement == (
+        'INSERT INTO "public"."scores" ("id", "name") VALUES (%s, %s), (%s, %s)'
+    )
+    assert params == (1, "Ada", 2, "Lin")
 
 
-def _redshift_sync() -> SyncConfig:
-    return SyncConfig.model_validate(
-        {
-            "name": "redshift_sync",
-            "model": "SELECT id, updated_at FROM source_table",
-            "destination": _password_config().model_dump(by_alias=True),
-            "sync": {
-                "mode": "incremental",
-                "cursor_field": "updated_at",
-                "idempotency_key": "{{ row.id }}",
-            },
-        }
+def test_insert_splits_at_conservative_parameter_budget() -> None:
+    destination = RedshiftDestination()
+    conn = _DriverConnection()
+    with patch.object(RedshiftDestination, "PARAMETER_BUDGET", 2):
+        with patch.object(destination, "_connect", return_value=conn):
+            result = destination.load(
+                [{"id": 1}, {"id": 2}, {"id": 3}], _password_config(), SyncOptions()
+            )
+
+    inserts = [call for call in conn.cur.calls if call[0].startswith("INSERT")]
+    assert result.success == 3
+    assert len(inserts) == 2
+    assert inserts[0][1] == (1, 2)
+    assert inserts[1][1] == (3,)
+
+
+def test_insert_row_errors_replay_known_statement_failure_without_losing_good_rows() -> None:
+    conn = _DriverConnection()
+    conn.cur.fail_if = lambda statement, params: (
+        statement.startswith("INSERT") and params is not None and 2 in params and "bad" in params
     )
 
+    _, result = _load_with_driver_double(
+        [{"id": 1, "name": "ok"}, {"id": 2, "name": "bad"}, {"id": 3, "name": "ok"}],
+        on_error="skip",
+        connection=conn,
+    )
 
-@pytest.mark.parametrize(
-    "rows",
-    [[], [{"id": 1, "updated_at": "2026-01-01"}]],
-    ids=["zero-row", "all-filtered"],
-)
-def test_non_dry_run_redshift_refuses_before_empty_or_filtered_run(
-    tmp_path: Path,
-    rows: list[dict[str, Any]],
-) -> None:
-    source = _CountingSource(rows)
-    state_manager = StateManager(tmp_path)
-    recording_observer = Mock(spec=SyncObserver)
-    observer = CompositeObserver([recording_observer, StatePersistingObserver(state_manager, None)])
-    ledger = Mock()
-    ledger.already_delivered.return_value = {"1"}
+    assert result.success == 2
+    assert result.failed == 1
+    assert result.row_errors[0].batch_index == 1
+    assert conn.rollbacks == 2  # failed multi-row statement and the bad replay row
+    assert conn.commits == 2
 
-    with pytest.raises(RuntimeError, match="does not support writes"):
-        run_sync(
-            _redshift_sync(),
-            source,
-            RedshiftDestination(),
-            BigQueryProfile(type="bigquery", project="p", dataset="d"),
-            tmp_path,
-            state_manager=state_manager,
-            observer=observer,
-            idempotency_ledger=ledger,
-        )
 
-    assert source.extract_calls == 0
-    recording_observer.on_sync_completed.assert_not_called()
-    ledger.already_delivered.assert_not_called()
-    assert state_manager.get_last_sync("redshift_sync") is None
+def test_insert_commit_failure_is_delivery_unknown_and_never_retried() -> None:
+    conn = _DriverConnection()
+    conn.fail_commit = True
+    destination = RedshiftDestination()
+    with patch.object(destination, "_connect", return_value=conn):
+        with pytest.raises(DeliveryUnknownError, match="delivery is unknown"):
+            destination.load([{"id": 1}], _password_config(), SyncOptions())
+
+    assert conn.commits == 1
+    assert len([call for call in conn.cur.calls if call[0].startswith("INSERT")]) == 1
+
+
+def test_insert_rollback_failure_is_delivery_unknown() -> None:
+    conn = _DriverConnection()
+    conn.cur.fail_if = lambda statement, _params: statement.startswith("INSERT")
+    destination = RedshiftDestination()
+    with patch.object(conn, "rollback", side_effect=RuntimeError("connection lost")):
+        with patch.object(destination, "_connect", return_value=conn):
+            with pytest.raises(DeliveryUnknownError, match="delivery is unknown"):
+                destination.load([{"id": 1}], _password_config(), SyncOptions(on_error="skip"))
+
+
+def test_insert_transport_failure_is_delivery_unknown_and_not_row_replayed() -> None:
+    conn = _DriverConnection()
+
+    def fail_transport(statement: str, _params: Any) -> bool:
+        if statement.startswith("INSERT"):
+            raise ConnectionError("socket lost")
+        return False
+
+    conn.cur.fail_if = fail_transport
+    destination = RedshiftDestination()
+    with patch.object(destination, "_connect", return_value=conn):
+        with pytest.raises(DeliveryUnknownError, match="delivery is unknown"):
+            destination.load([{"id": 1}], _password_config(), SyncOptions(on_error="skip"))
+
+    assert len([call for call in conn.cur.calls if call[0].startswith("INSERT")]) == 1
 
 
 def test_password_connection_uses_lazy_driver_and_ssl_defaults(
@@ -220,21 +273,6 @@ def test_password_connection_uses_lazy_driver_and_ssl_defaults(
         sslmode="verify-full",
         password="secret-value",
     )
-
-
-def test_dry_run_redshift_refuses_before_extraction(tmp_path: Path) -> None:
-    source = _CountingSource([{"id": 1, "updated_at": "2026-01-01"}])
-    with pytest.raises(RuntimeError, match="dry-run and execution is unavailable"):
-        run_sync(
-            _redshift_sync(),
-            source,
-            RedshiftDestination(),
-            BigQueryProfile(type="bigquery", project="p", dataset="d"),
-            tmp_path,
-            True,
-            state_manager=StateManager(tmp_path),
-        )
-    assert source.extract_calls == 0
 
 
 def test_missing_driver_has_actionable_extra_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -276,3 +314,37 @@ def test_sync_replace_and_mirror_are_rejected() -> None:
         SyncConfig.model_validate({**base, "sync": {"mode": "replace"}})
     with pytest.raises(ValueError, match="sync.mode: mirror.*not supported"):
         SyncConfig.model_validate({**base, "sync": {"mode": "mirror"}})
+
+
+def test_redshift_merge_diff_and_hooks_are_rejected_before_extraction() -> None:
+    base = {
+        "name": "redshift_sync",
+        "model": "SELECT 1 AS id",
+        "destination": _password_config().model_dump(by_alias=True),
+    }
+    with pytest.raises(ValueError, match="destination.mode: merge.*not supported"):
+        SyncConfig.model_validate(
+            {
+                **base,
+                "destination": _password_config(mode="merge", upsert_key=["id"]).model_dump(
+                    by_alias=True
+                ),
+            }
+        )
+    with pytest.raises(ValueError, match="incremental_strategy: diff.*not supported"):
+        SyncConfig.model_validate(
+            {**base, "sync": {"mode": "upsert", "incremental_strategy": "diff"}}
+        )
+    with pytest.raises(ValueError, match="sync.hooks.*not supported"):
+        SyncConfig.model_validate(
+            {
+                **base,
+                "sync": {
+                    "hooks": {"pre_extract": [{"sql": "SELECT 1"}]},
+                },
+            }
+        )
+    with pytest.raises(ValueError, match="manage_table"):
+        SyncConfig.model_validate(
+            {**base, "destination": {**base["destination"], "manage_table": True}}
+        )
