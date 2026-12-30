@@ -7,9 +7,9 @@ CLI owns all console output; engine only returns SyncResult.
 
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import json
-import logging
 import os
 import re
 import threading
@@ -2620,10 +2620,9 @@ def _notify_hook_observer(
     try:
         event(sync_name, *args)
     except Exception as exc:  # noqa: BLE001 — additive event is fire-and-forget
-        try:
+        # A broken warning sink is ignored too; the engine does not log directly.
+        with contextlib.suppress(Exception):
             observer.on_warning(sync_name, f"Hook observer failure: {type(exc).__name__}.")
-        except Exception:  # noqa: BLE001 — a broken warning sink is ignored too
-            logging.getLogger(__name__).warning("Hook observer failure: %s.", type(exc).__name__)
 
 
 def _attach_hook_failure_metadata(exc: BaseException, result: SyncResult) -> None:
