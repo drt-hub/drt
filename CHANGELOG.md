@@ -81,6 +81,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Destinations
 
+- **Native query tagging for PostgreSQL, MySQL, and ClickHouse**: in addition to
+  drt's universal SQL-comment tag, PostgreSQL connections now set bounded
+  `application_name`, PyMySQL connections send a bounded `program_name`
+  connection attribute, and ClickHouse connections set bounded `log_comment`.
+  Values are sanitized and truncated for engine limits, native settings are
+  omitted when `project.query_tagging.enabled: false`, and MySQL's driver
+  naturally omits connection attributes when an older server lacks support.
+  DuckDB and SQL Server remain comment-only.
+
 - **DuckDB `sync.mode: replace`** ([#1460](https://github.com/drt-hub/drt/issues/1460)):
   the old rows stay until the whole source has been read, then one transaction swaps in
   the new ones, so a failed or interrupted run changes nothing. The table keeps its

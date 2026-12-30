@@ -1348,14 +1348,16 @@ SOME_PG_CONFIG = _config()
 def test_pg_dialect_connect_delegates_to_connect(monkeypatch: Any) -> None:
     calls: dict[str, Any] = {}
 
-    def _fake_connect(cfg: Any) -> str:
+    def _fake_connect(cfg: Any, **kwargs: Any) -> str:
         calls["cfg"] = cfg
+        calls["kwargs"] = kwargs
         return "CONN"
 
     monkeypatch.setattr(PostgresDestination, "_connect", staticmethod(_fake_connect))
     d = PostgresDestination()
     assert d._dialect_connect(SOME_PG_CONFIG, {"sync": "users"}) == "CONN"
     assert calls["cfg"] is SOME_PG_CONFIG
+    assert calls["kwargs"] == {"query_tags": {"sync": "users"}}
 
 
 def test_pg_qualify_ident_delegates_to_module_fn() -> None:

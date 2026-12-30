@@ -11,7 +11,10 @@ from drt.config.query_tags import (
     build_query_tags,
     new_run_id,
     normalize_bigquery_label,
+    render_clickhouse_log_comment,
     render_comment_header,
+    render_mysql_program_name,
+    render_postgres_application_name,
 )
 
 
@@ -93,3 +96,22 @@ def test_normalize_bigquery_label_truncates_to_63_chars() -> None:
 
 def test_normalize_bigquery_label_leaves_valid_input_untouched() -> None:
     assert normalize_bigquery_label("users_to_hubspot-v2") == "users_to_hubspot-v2"
+
+
+@pytest.mark.parametrize(
+    ("renderer", "limit"),
+    [
+        (render_postgres_application_name, 63),
+        (render_mysql_program_name, 255),
+        (render_clickhouse_log_comment, 256),
+    ],
+)
+def test_native_tag_renderers_bound_and_escape_values(renderer, limit) -> None:
+    rendered = renderer({"sync": "x" * 500 + "*/;\n\x00"})
+
+    assert len(rendered.encode("utf-8")) <= limit
+    assert "*/" not in rendered
+    assert "/*" not in rendered
+    assert ";" not in rendered
+    assert "\n" not in rendered
+    assert "\x00" not in rendered

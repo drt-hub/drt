@@ -19,7 +19,7 @@ from typing import Any
 
 from drt.config.credentials import ClickHouseProfile, ProfileConfigLike
 from drt.config.models import RetryConfig
-from drt.config.query_tags import render_comment_header
+from drt.config.query_tags import render_clickhouse_log_comment, render_comment_header
 from drt.destinations.retry import with_retry
 from drt.sources.base import (
     HookExecutionStatement,
@@ -107,16 +107,18 @@ class ClickHouseSource:
         (``--limit`` / ``--fail-fast``, #775/#774) does not leave an
         unconsumed HTTP response on a client about to be closed under it.
 
-        ``query_tags`` is unused. ClickHouse does have a native
-        ``log_comment`` query setting that lands in ``system.query_log`` —
-        a real follow-up — but #768 scoped native tagging to BigQuery /
-        Snowflake / Databricks only, so this connector gets the SQL comment
-        the engine already prepended to ``query`` and nothing more for now.
+        ``query_tags`` sets ClickHouse's bounded ``log_comment`` setting,
+        which lands in ``system.query_log``, in addition to the SQL-comment
+        fallback (#768).
         """
         assert isinstance(config, ClickHouseProfile)
 
         def _connect_and_open_stream() -> tuple[Any, Any]:
-            client = self._connect(config)
+            client = (
+                self._connect(config, query_tags=query_tags)
+                if query_tags is not None
+                else self._connect(config)
+            )
             try:
                 if is_windowed_backfill_query(query):
                     stream = client.query_rows_stream(query, settings={"session_timezone": "UTC"})
@@ -169,7 +171,11 @@ class ClickHouseSource:
         )
 
         def connect() -> Any:
-            holder["client"] = self._connect(profile)
+            holder["client"] = (
+                self._connect(profile, query_tags=query_tags)
+                if query_tags is not None
+                else self._connect(profile)
+            )
             return holder["client"]
 
         def execute(client: Any, sql: str, timeout: float) -> None:
@@ -190,7 +196,9 @@ class ClickHouseSource:
             close=lambda client: client.close(),
         )
 
-    def _connect(self, config: ClickHouseProfile) -> Any:
+    def _connect(
+        self, config: ClickHouseProfile, *, query_tags: dict[str, str] | None = None
+    ) -> Any:
         try:
             import clickhouse_connect
         except ImportError as e:
@@ -202,10 +210,13 @@ class ClickHouseSource:
 
         password = resolve_env(config.password, config.password_env) or ""
 
-        return clickhouse_connect.get_client(
-            host=config.host,
-            port=config.port,
-            database=config.database,
-            username=config.user,
-            password=password,
-        )
+        kwargs: dict[str, Any] = {
+            "host": config.host,
+            "port": config.port,
+            "database": config.database,
+            "username": config.user,
+            "password": password,
+        }
+        if query_tags is not None:
+            kwargs["settings"] = {"log_comment": render_clickhouse_log_comment(query_tags)}
+        return clickhouse_connect.get_client(**kwargs)

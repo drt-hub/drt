@@ -25,6 +25,7 @@ import re
 import uuid
 
 _COMMENT_UNSAFE = re.compile(r"\*/|/\*|;|[\r\n]")
+_NATIVE_CONTROL_UNSAFE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def new_run_id() -> str:
@@ -89,3 +90,26 @@ def normalize_bigquery_label(value: str, *, max_len: int = 63) -> str:
     """
     normalized = re.sub(r"[^a-z0-9_-]", "-", value.lower())
     return normalized[:max_len]
+
+
+def _bounded_native_tag(tags: dict[str, str], max_bytes: int) -> str:
+    """Render a safe, bounded value for a driver's native tag field."""
+    text = _comment_safe(" ".join(f"{key}={value}" for key, value in tags.items()))
+    text = _NATIVE_CONTROL_UNSAFE.sub("", text)
+    rendered = f"drt {text}"
+    return rendered.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def render_postgres_application_name(tags: dict[str, str]) -> str:
+    """Render PostgreSQL's bounded ``application_name`` startup parameter."""
+    return _bounded_native_tag(tags, 63)
+
+
+def render_mysql_program_name(tags: dict[str, str]) -> str:
+    """Render PyMySQL's bounded ``program_name`` connection attribute."""
+    return _bounded_native_tag(tags, 255)
+
+
+def render_clickhouse_log_comment(tags: dict[str, str]) -> str:
+    """Render ClickHouse's bounded ``log_comment`` query setting."""
+    return _bounded_native_tag(tags, 256)

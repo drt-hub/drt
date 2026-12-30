@@ -62,9 +62,12 @@ When enabled, the base payload is `app=drt`, `sync=<name>`, `run_id=<id>`, and t
 | `post_load` hook SQL | `sync_run_id=<engine execution id>`, `hook_phase=post_load` |
 
 The universal fallback is a leading SQL comment that every dialect understands. BigQuery,
-Snowflake, and Databricks additionally get warehouse-native tagging (BigQuery job `labels`,
-Snowflake session `QUERY_TAG`, Databricks `query_tags`), so `INFORMATION_SCHEMA.JOBS` /
-`QUERY_HISTORY` queries can attribute warehouse spend per sync without grepping SQL text.
+Snowflake, Databricks, PostgreSQL, MySQL, and ClickHouse additionally get native tagging
+(BigQuery job `labels`, Snowflake session `QUERY_TAG`, Databricks `query_tags`, PostgreSQL
+`application_name`, MySQL `program_name` connection attributes, and ClickHouse `log_comment`),
+so the engine's query history/activity views can attribute work per sync without grepping SQL
+text. Native values are sanitized and bounded for each engine; the SQL-comment fallback remains
+in place. DuckDB and SQL Server use only the universal comment.
 `sync_run_id` is therefore not emitted on extract, destination load/finalizer, or `pre_extract`
 paths by default. `extra` is merged with drt's base payload and wins on key collisions, except
 that `post_load` always carries the engine's own `sync_run_id`; `run_id` is the query-attribution

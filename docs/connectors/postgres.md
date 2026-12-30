@@ -374,7 +374,7 @@ before treating it as a no-op; confirmed live with 8 concurrent first callers.
 ## Notes
 
 - Requires `pip install drt-core[postgres]` (uses `psycopg2`)
-- **Query tagging** ([#768](https://github.com/drt-hub/drt/issues/768)): every write query gets a leading `/* drt app=drt sync=<name> run_id=<id> ... */` comment by default (Postgres has no native session/job-tagging mechanism) — see `query_tagging` in `docs/llm/API_REFERENCE.md`.
+- **Query tagging** ([#768](https://github.com/drt-hub/drt/issues/768)): every query gets the leading `/* drt app=drt sync=<name> run_id=<id> ... */` comment and PostgreSQL's bounded `application_name` connection tag by default. Values are sanitized and truncated to PostgreSQL's 63-byte limit; disabled tagging sends neither. See `query_tagging` in `docs/llm/API_REFERENCE.md`.
 - `upsert_key` columns must have a UNIQUE constraint on the target table
 - `drt test` validators (row_count, not_null, freshness, unique, accepted_values, query) work with PostgreSQL
 - `--dry-run` shows row count diff for `mode: replace`

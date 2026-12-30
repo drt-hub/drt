@@ -19,6 +19,7 @@ from typing import Any, Literal
 
 from drt.config.credentials import PostgresProfile, ProfileConfigLike, resolve_env
 from drt.config.models import RetryConfig
+from drt.config.query_tags import render_postgres_application_name
 from drt.destinations.retry import with_retry
 from drt.sources.base import (
     HookExecutionStatement,
@@ -206,14 +207,17 @@ class PostgresSource:
         a live Postgres that dropping the cursor reference and forcing a GC
         leaves the server-side cursor open in ``pg_cursors``.
 
-        ``query_tags`` is unused — Postgres has no session/job-level tagging
-        primitive drt can reach, so the SQL comment the engine already
-        prepended to ``query`` is this connector's only attribution (#768).
+        ``query_tags`` sets PostgreSQL's bounded ``application_name`` startup
+        parameter in addition to the SQL-comment fallback (#768).
         """
         assert isinstance(config, PostgresProfile)
 
         def _connect_and_execute() -> tuple[Any, Any]:
-            conn = self._connect(config)
+            conn = (
+                self._connect(config, query_tags=query_tags)
+                if query_tags is not None
+                else self._connect(config)
+            )
             try:
                 if is_windowed_backfill_query(query):
                     with conn.cursor() as setup:
@@ -277,25 +281,32 @@ class PostgresSource:
             statements,
             context,
             query_tags,
-            connect=lambda: self._connect(profile),
+            connect=lambda: (
+                self._connect(profile, query_tags=query_tags)
+                if query_tags is not None
+                else self._connect(profile)
+            ),
             cursor=lambda conn: conn.cursor(),
             configure_timeout=configure_timeout,
         )
 
-    def _connect(self, config: PostgresProfile) -> Any:
+    def _connect(self, config: PostgresProfile, *, query_tags: dict[str, str] | None = None) -> Any:
         try:
             import psycopg2
         except ImportError as e:
             raise ImportError("PostgreSQL support requires: pip install drt-core[postgres]") from e
 
         password = resolve_env(config.password, config.password_env)
-        return psycopg2.connect(
-            host=config.host,
-            port=config.port,
-            dbname=config.dbname,
-            user=config.user,
-            password=password,
-        )
+        kwargs: dict[str, Any] = {
+            "host": config.host,
+            "port": config.port,
+            "dbname": config.dbname,
+            "user": config.user,
+            "password": password,
+        }
+        if query_tags is not None:
+            kwargs["application_name"] = render_postgres_application_name(query_tags)
+        return psycopg2.connect(**kwargs)
 
     # --- ManagedTableCapable (#960, ADR 0005 step 3) ------------------------
     #
@@ -422,9 +433,9 @@ class PostgresSource:
     ) -> SnapshotDiffResult:
         """See ``SnapshotDiffSource.extract_snapshot_diff``.
 
-        ``query_tags`` is unused for the same reason as ``extract()`` —
-        Postgres has no session/job-level tagging primitive; the SQL comment
-        is already baked into ``query``.
+        ``query_tags`` is applied to each connection's bounded
+        ``application_name`` as well as the SQL comment already baked into
+        ``query``.
         """
         assert isinstance(config, PostgresProfile)
         from psycopg2 import sql as _pgsql
@@ -432,7 +443,11 @@ class PostgresSource:
         self.ensure_managed_schema(config)
         current_table, scratch_table = self._snapshot_table_names(sync_name)
 
-        conn = self._connect(config)
+        conn = (
+            self._connect(config, query_tags=query_tags)
+            if query_tags is not None
+            else self._connect(config)
+        )
         try:
             cur = conn.cursor()
             # Fresh scratch every call. DROP first (not CREATE OR REPLACE —
@@ -511,6 +526,7 @@ class PostgresSource:
                     _pgsql.Identifier(config.managed_schema, scratch_table)
                 ),
                 sync_name=sync_name,
+                query_tags=query_tags,
             )
             changed: Iterator[dict[str, Any]] = iter(())
             removed_keys: Iterator[dict[str, Any]] = iter(())
@@ -532,6 +548,7 @@ class PostgresSource:
                     probe=anti_join_probe,
                 ),
                 sync_name=sync_name,
+                query_tags=query_tags,
             )
             removed_keys = self._stream_query(
                 config,
@@ -546,6 +563,7 @@ class PostgresSource:
                     probe=reverse_anti_join_probe,
                 ),
                 sync_name=sync_name,
+                query_tags=query_tags,
             )
             if diff_columns:
                 changed = self._stream_query(
@@ -561,6 +579,7 @@ class PostgresSource:
                         hash_c=_diff_hash_expr(diff_columns, "c"),
                     ),
                     sync_name=sync_name,
+                    query_tags=query_tags,
                 )
             else:
                 # No non-key columns to compare (key_columns covers every
@@ -578,6 +597,7 @@ class PostgresSource:
                     _pgsql.Identifier(config.managed_schema, scratch_table)
                 ),
                 sync_name=sync_name,
+                query_tags=query_tags,
             )
 
         return SnapshotDiffResult(
@@ -590,7 +610,12 @@ class PostgresSource:
         )
 
     def _stream_query(
-        self, config: PostgresProfile, composed: Any, *, sync_name: str
+        self,
+        config: PostgresProfile,
+        composed: Any,
+        *,
+        sync_name: str,
+        query_tags: dict[str, str] | None = None,
     ) -> Iterator[dict[str, Any]]:
         """Run a composed query on its own connection, streaming rows as dicts.
 
@@ -613,7 +638,11 @@ class PostgresSource:
         """
 
         def _connect_and_execute() -> tuple[Any, Any]:
-            conn = self._connect(config)
+            conn = (
+                self._connect(config, query_tags=query_tags)
+                if query_tags is not None
+                else self._connect(config)
+            )
             try:
                 cur = conn.cursor(name="drt_snapshot_diff")
                 cur.itersize = config.fetch_size

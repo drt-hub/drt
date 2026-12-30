@@ -1607,14 +1607,16 @@ SOME_MYSQL_CONFIG = _config()
 def test_mysql_dialect_connect_delegates_to_connect(monkeypatch: Any) -> None:
     calls: dict[str, Any] = {}
 
-    def _fake_connect(cfg: Any) -> str:
+    def _fake_connect(cfg: Any, **kwargs: Any) -> str:
         calls["cfg"] = cfg
+        calls["kwargs"] = kwargs
         return "CONN"
 
     monkeypatch.setattr(MySQLDestination, "_connect", staticmethod(_fake_connect))
     d = MySQLDestination()
     assert d._dialect_connect(SOME_MYSQL_CONFIG, {"sync": "users"}) == "CONN"
     assert calls["cfg"] is SOME_MYSQL_CONFIG
+    assert calls["kwargs"] == {"query_tags": {"sync": "users"}}
 
 
 def test_mysql_qualify_ident_delegates_to_quote_ident() -> None:

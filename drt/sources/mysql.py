@@ -19,6 +19,7 @@ from typing import Any
 
 from drt.config.credentials import MySQLProfile, ProfileConfigLike, resolve_env
 from drt.config.models import RetryConfig
+from drt.config.query_tags import render_mysql_program_name
 from drt.destinations.retry import with_retry
 from drt.sources.base import (
     HookExecutionStatement,
@@ -122,14 +123,17 @@ class MySQLSource:
         (These two stay inline because they are the argument for omitting the
         knob, not a benchmark; see ``docs/research/extraction-memory.md``.)
 
-        ``query_tags`` is unused — MySQL has no session/job-level tagging
-        primitive drt can reach, so the SQL comment the engine already
-        prepended to ``query`` is this connector's only attribution (#768).
+        ``query_tags`` sets PyMySQL's bounded ``program_name`` connection
+        attribute in addition to the SQL-comment fallback (#768).
         """
         assert isinstance(config, MySQLProfile)
 
         def _connect_and_execute() -> tuple[Any, Any, list[str]]:
-            conn = self._connect(config)
+            conn = (
+                self._connect(config, query_tags=query_tags)
+                if query_tags is not None
+                else self._connect(config)
+            )
             try:
                 import pymysql
 
@@ -240,7 +244,11 @@ class MySQLSource:
             statements,
             context,
             query_tags,
-            connect=lambda: self._connect(profile),
+            connect=lambda: (
+                self._connect(profile, query_tags=query_tags)
+                if query_tags is not None
+                else self._connect(profile)
+            ),
             cursor=lambda conn: conn.cursor(),
             configure_timeout=configure_timeout,
             cancel=cancel,
@@ -253,6 +261,7 @@ class MySQLSource:
         connect_timeout: float | None = None,
         read_timeout: float | None = None,
         write_timeout: float | None = None,
+        query_tags: dict[str, str] | None = None,
     ) -> Any:
         try:
             import pymysql
@@ -274,4 +283,6 @@ class MySQLSource:
             connect_kwargs["read_timeout"] = read_timeout
         if write_timeout is not None:
             connect_kwargs["write_timeout"] = write_timeout
+        if query_tags is not None:
+            connect_kwargs["program_name"] = render_mysql_program_name(query_tags)
         return pymysql.connect(**connect_kwargs)

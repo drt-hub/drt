@@ -39,6 +39,7 @@ from drt.config.models import (
     PostgresDestinationConfig,
     SyncOptions,
 )
+from drt.config.query_tags import render_postgres_application_name
 from drt.destinations._serializer import serialize_complex_value
 from drt.destinations.base import SyncResult
 from drt.destinations.sql_base import (
@@ -522,7 +523,7 @@ class PostgresDestination(BaseSqlDestination):
             statements,
             context,
             query_tags,
-            connect=lambda: self._connect(config),
+            connect=lambda: self._connect(config, query_tags=query_tags),
             cursor=lambda conn: conn.cursor(),
             configure_timeout=configure_timeout,
             validate_statement=validate_statement,
@@ -1864,14 +1865,20 @@ class PostgresDestination(BaseSqlDestination):
 
     # --- dialect hooks (#719) ---------------------------------------------
     def _dialect_connect(self, config: Any, query_tags: dict[str, str] | None = None) -> Any:
-        del query_tags
-        return self._connect(config)  # _connect is @classmethod(config) — #723
+        if query_tags is None:
+            return self._connect(config)  # _connect is @classmethod(config) — #723
+        return self._connect(config, query_tags=query_tags)
 
     def _qualify_ident(self, name: str) -> Any:
         return _qualified_ident(name)  # module-level fn
 
     @classmethod
-    def _connect(cls, config: PostgresDestinationConfig) -> Any:
+    def _connect(
+        cls,
+        config: PostgresDestinationConfig,
+        *,
+        query_tags: dict[str, str] | None = None,
+    ) -> Any:
         try:
             import psycopg2
         except ImportError as e:
@@ -1886,7 +1893,10 @@ class PostgresDestination(BaseSqlDestination):
             else None
         )
         if conn_str:
-            return psycopg2.connect(conn_str)
+            dsn_kwargs: dict[str, Any] = {}
+            if query_tags is not None:
+                dsn_kwargs["application_name"] = render_postgres_application_name(query_tags)
+            return psycopg2.connect(conn_str, **dsn_kwargs)
 
         # Fall back to individual parameters
         host = resolve_env(config.host, config.host_env)
@@ -1906,6 +1916,8 @@ class PostgresDestination(BaseSqlDestination):
             "user": user,
             "password": password,
         }
+        if query_tags is not None:
+            kwargs["application_name"] = render_postgres_application_name(query_tags)
 
         if config.ssl and config.ssl.enabled:
             kwargs["sslmode"] = "require"
