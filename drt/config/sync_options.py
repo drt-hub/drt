@@ -1268,7 +1268,7 @@ _BUILTIN_DESTINATION_TAGS: frozenset[str] = frozenset(
 # Keep the destination-mode compatibility rule here, where both halves of the
 # config are visible, so validation, plan, dry-run, and a real run all agree.
 _WRITE_POLICY_SQL_DESTINATION_TYPES = frozenset(
-    {"postgres", "mysql", "snowflake", "databricks", "bigquery"}
+    {"postgres", "mysql", "snowflake", "databricks", "bigquery", "sqlserver"}
 )
 
 
@@ -1636,6 +1636,11 @@ class SyncConfig(BaseModel):
                     "SQL Server sync.write_policy: fill_empty is not supported with "
                     "sync.mode: mirror yet."
                 )
+        if self.sync.match_policy != "upsert" and self.destination.mode != "merge":
+            raise ValueError(
+                f"SQL Server sync.match_policy: {self.sync.match_policy} requires "
+                "destination.mode: merge; mode: insert cannot narrow keyed writes."
+            )
         return self
 
     @model_validator(mode="after")

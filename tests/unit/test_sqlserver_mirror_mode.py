@@ -56,6 +56,8 @@ class _FakeSqlServerCursor:
         if statement.startswith("/*") and "*/" in statement:
             statement = statement.split("*/", 1)[1].lstrip()
         params = params or ()
+        if statement == "SET NOCOUNT OFF":
+            return
         if statement.startswith("SELECT CASE WHEN COL_LENGTH"):
             self._fetchone = (1,)
             return
@@ -269,12 +271,14 @@ def test_aborted_mirror_cleans_stage_without_deleting_target() -> None:
         {"mirror": {"scope": ["tenant_id"]}},
         {"incremental_strategy": "diff"},
         {"write_policy": "fill_empty"},
+        {"match_policy": "update_only"},
+        {"match_policy": "create_only"},
     ],
 )
 def test_unsupported_mirror_combinations_are_rejected_at_config_validation(
     options: dict[str, Any],
 ) -> None:
-    with pytest.raises(ValidationError, match="SQL Server.*mirror"):
+    with pytest.raises(ValidationError, match="(SQL Server.*mirror|match_policy.*mirror)"):
         SyncConfig(
             name="sqlserver_mirror",
             model="SELECT 1",

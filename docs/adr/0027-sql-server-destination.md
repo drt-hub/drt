@@ -3,11 +3,15 @@
 > Amendment for issue [#1461](https://github.com/drt-hub/drt/issues/1461): SQL
 > Server now supports `sync.mode: replace` with `replace_strategy: truncate`
 > and a plain-table `replace_strategy: swap`, plus `sync.mode: mirror` with a
-> staged destination diff. The implementation and SQL Server 2022 container
-> tests are in `drt/destinations/sqlserver.py` and
-> `tests/integration/local_sql/test_sqlserver_destination_smoke.py`.
+> staged destination diff. Keyed merge also supports `sync.match_policy` and
+> `sync.write_policy: fill_empty`. The implementation and SQL Server 2022
+> container tests are in `drt/destinations/sqlserver.py`,
+> `tests/integration/local_sql/test_sqlserver_destination_smoke.py`, and
+> `tests/integration/local_sql/test_sqlserver_policy_smoke.py`.
 
-- **Status:** Accepted 2026-12-14 (owner approved; insert, keyed merge, managed tables, truncate replace, plain-table swap, and staged mirror shipped in v1.5.4)
+- **Status:** Accepted 2026-12-14 (owner approved; insert, keyed merge, managed tables,
+  truncate replace, plain-table swap, staged mirror, `match_policy`, and `fill_empty`
+  shipped in v1.5.4)
 - **Issue:** TBD
 - **Relates to:** [ADR 0007](0007-protocol-stability-policy.md) (frozen
   Protocols and additive capabilities), [ADR 0016](0016-managed-destination-tables.md)
@@ -437,9 +441,15 @@ The first-release behavior is:
   combinations are rejected at config validation rather than silently falling
   back to a different delete algorithm. Runtime `max_deletes` and
   `max_delete_pct` guards count and protect the same transactional delete.
-- `sync.write_policy: fill_empty` and non-default `match_policy` remain
-  unsupported until conditional update semantics, NULL/empty-string behavior,
-  generated columns, and row counts are tested on SQL Server.
+- `sync.write_policy: fill_empty` and non-default `match_policy` are supported
+  on keyed `destination.mode: merge`. `update_only` uses the matched-row
+  `UPDATE` result; `create_only` uses a normal-equality, collation-aware
+  existence probe before inserting; policy skips are reported as
+  `skipped_no_match`. `fill_empty` uses target type metadata so character
+  blanks are conditional while non-character non-NULL values (including zero)
+  remain unchanged. Append-only, replace, and mirror shapes are rejected before
+  any write. `match_policy` is also rejected for mirror by the shared sync
+  validator, preserving the PostgreSQL/MySQL mirror contract.
 
 ### 7. Managed DDL follows ADR 0016; query read-back and plan coverage remain separate
 
