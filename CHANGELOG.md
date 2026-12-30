@@ -142,6 +142,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Engine / state
 
+- **Shared single-use `drt apply` claims** ([#1245](https://github.com/drt-hub/drt/issues/1245)): projects using `state.backend: gcs` or `s3` now place each plan claim at `applied_plans/<plan_id>.json` under the configured prefix and create it with the existing conditional object-store primitive. The `pending` → `success`/`failed` lifecycle is preserved, including interrupted applies. Shared claim reads and writes fail closed and never fall back to the local file; `local`, `warehouse`, and other backends keep the existing workspace-local behavior. This is an additive optional capability and does not change frozen state protocols.
+
 - **Durable `skip_unchanged` AI cache** ([#1441](https://github.com/drt-hub/drt/pull/1441)): validated `row.ai` output is reused by stable identity and a request fingerprint through atomic local, GCS or S3 sidecars. Cache hits avoid model calls and spend guards, while stale/corrupt/failed rows miss and warehouse state backends reject the option.
 
 ### CLI / MCP
