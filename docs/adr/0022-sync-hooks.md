@@ -1,5 +1,33 @@
 # ADR 0022 — Pre/post-sync hooks and run-level hooks
 
+## Status amendment — 2026-12-30 (Databricks destination post_load)
+
+Databricks now implements the destination `post_load` capability with a
+deliberately narrower contract than the transactional SQL destinations. A
+Databricks sync may configure exactly one `post_load` item, and that item must
+be one `INSERT`, `UPDATE`, `DELETE`, or `MERGE` statement (including a
+CTE-wrapped DML statement). `SELECT`, `CALL`, DDL, transaction/session control,
+multi-statement text, and more than one hook item are rejected during config
+validation and again at the connector boundary.
+
+The executor opens a fresh tagged SQL Connector session, sends
+[`SET STATEMENT_TIMEOUT = <seconds>`](https://docs.databricks.com/aws/en/sql/language-manual/parameters/statement_timeout) immediately before the DML, and does not
+retry or open an explicit multi-statement transaction. Databricks documents
+that its connector defaults to autocommit, so each statement is its own
+transaction. Databricks documents [ACID guarantees](https://docs.databricks.com/aws/en/lakehouse/acid) for Delta Lake and managed
+Apache Iceberg table DML; the destination's existing write contract requires
+Delta for `MERGE`/mirror, while hook users must not assume transactional
+semantics for foreign, non-transactional, or otherwise unsupported table
+formats. A timeout or connection/transport loss is reported as timeout or
+unknown, never success, because the DML may already have committed.
+
+Databricks' [Python Connector query tags](https://docs.databricks.com/aws/en/sql/user/queries/query-tags) support native session `query_tags` in the
+versions documented by Databricks; when available, the existing query-tag
+payload (including `run_id`) is passed to the fresh session. The universal SQL
+comment remains the fallback attribution. This implementation is **not
+verified on a live Databricks workspace** in this change; the smoke test is
+credential-gated and must be run separately.
+
 ## Status amendment — 2026-12-26 (Snowflake destination post_load)
 
 Snowflake now implements the destination `post_load` capability. Its hook

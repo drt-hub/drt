@@ -55,7 +55,7 @@ SOURCE_HOOK_TYPES = frozenset(
         "sqlserver",
     }
 )
-DESTINATION_HOOK_TYPES = frozenset({"postgres", "mysql", "snowflake"})
+DESTINATION_HOOK_TYPES = frozenset({"postgres", "mysql", "snowflake", "databricks"})
 MYSQL_HOOK_DDL_UNSUPPORTED = (
     "MySQL post_load hooks allow one transactional DML or SELECT statement; "
     "DDL and transaction-control statements are not supported because MySQL may "
@@ -204,6 +204,26 @@ def validate_snowflake_hook_sql_shape(sql: str) -> None:
     if snowflake_hook_statement_type(sql) not in _SNOWFLAKE_DML_TYPES:
         raise HookSqlValidationError(
             "Snowflake hooks support only INSERT, UPDATE, DELETE, or MERGE statements."
+        )
+
+
+def validate_databricks_hook_sql_shape(sql: str) -> None:
+    """Validate Databricks' one-item, single-DML hook contract.
+
+    Databricks executes each statement as its own transaction by default. The
+    hook path deliberately does not open an explicit transaction, so only one
+    DML statement is accepted and there is no rollback claim to make.
+    """
+    validate_hook_sql_shape(sql)
+    stripped = sql.rstrip()
+    semicolon = stripped.find(";")
+    if semicolon >= 0 and semicolon != len(stripped) - 1:
+        raise HookSqlValidationError(
+            "Databricks hook statements must be one DML statement with at most one trailing ';'."
+        )
+    if snowflake_hook_statement_type(sql) not in _SNOWFLAKE_DML_TYPES:
+        raise HookSqlValidationError(
+            "Databricks hooks support only INSERT, UPDATE, DELETE, or MERGE statements."
         )
 
 
@@ -715,6 +735,8 @@ def hook_validation_errors(
                             validate_postgres_hook_sql_shape(rendered_sql)
                         elif sync.destination.type == "snowflake":
                             validate_snowflake_hook_sql_shape(rendered_sql)
+                        elif sync.destination.type == "databricks":
+                            validate_databricks_hook_sql_shape(rendered_sql)
                         elif sync.destination.type == "mysql":
                             validate_mysql_hook_sql_shape(rendered_sql)
                 except ValueError as exc:
@@ -763,6 +785,8 @@ def sync_hook_capability_errors(
         actual_destination_type = destination_type or sync.destination.type
         if not destination_hook_type_supported(actual_destination_type):
             errors.append(f"post_load is not supported for {actual_destination_type} yet.")
+        elif actual_destination_type == "databricks" and len(hooks.post_load) != 1:
+            errors.append("Databricks post_load requires exactly one hook item.")
     if (
         hooks.pre_extract
         and source_type is not None

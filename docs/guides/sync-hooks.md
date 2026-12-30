@@ -41,6 +41,21 @@ per item: `INSERT`, `UPDATE`, `DELETE`, or `MERGE` (including CTE-wrapped DML).
 multi-statement text are rejected before execution because their timeout or
 transaction behavior cannot be proven under this contract.
 
+Databricks destination hooks accept exactly one item per `post_load` phase. The
+item must be one `INSERT`, `UPDATE`, `DELETE`, or `MERGE` statement, with a
+server-side `SET STATEMENT_TIMEOUT = <seconds>` applied immediately before it.
+The fresh Databricks SQL Connector session stays in its default autocommit
+mode: the DML statement is the transaction boundary, and drt does not issue
+`BEGIN`, `COMMIT`, or `ROLLBACK`. Delta Lake and managed Apache Iceberg provide
+the documented single-statement ACID guarantee; do not use a foreign or other
+non-transactional table for a hook that requires that guarantee. Databricks
+timeouts and connection/transport losses are timeout or unknown outcomes, not
+successes, and the hook is never automatically retried. Native session
+`query_tags` carry the run id on connector versions that support them; the
+universal SQL comment remains available for attribution. This capability is
+not live-verified in the current release; use the credential-gated smoke test
+for workspace verification.
+
 Hook statements receive the same base query-tag payload as the sync's extract
 and write queries. The `post_load` comment additionally includes the execution
 `sync_run_id`; connectors with a native query-tag mechanism receive the same
@@ -79,7 +94,7 @@ not opted in; they do not silently skip hooks. All opt-ins use the shared
 invocation runner and are never client/request arguments.
 
 `on_run_start` and `on_run_end` remain rejected as not executed yet. `post_load`
-is supported for PostgreSQL, MySQL, Snowflake, and registered plugin destinations
+is supported for PostgreSQL, MySQL, Snowflake, Databricks, and registered plugin destinations
 that declare the `SqlHookDestination.execute_hook` capability in this slice.
 Destinations without the SQL-hook capability are rejected during validation and
 again before a direct engine run with `post_load is not supported for <type>
