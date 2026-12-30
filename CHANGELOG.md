@@ -81,6 +81,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Hooks
 
+- **Safe hook observability and docs (ADR 0022, PR 6)**: hook results,
+  history, `run_results.json`, alerts, and OTel child spans now expose only
+  phase, statement index, status, duration, and bounded error codes. Project
+  run hooks are summarized under the invocation `hooks` object. The optional
+  `HookObserver` detail callback is additive and frozen Protocols are
+  unchanged. Docs structurally omit hook SQL, including block scalars and
+  full-label generation paths; manifests expose configuration booleans only.
 - **Project-level run hooks for `drt run`** ([#1431](https://github.com/drt-hub/drt/issues/1431), ADR 0022): execute ordered `on_run_start` and `on_run_end` SQL against the source profile with strict run context, start/end barriers for `--threads`, dry-run skipping, fail-closed start failures, and non-success aggregate status for incomplete runs. Other entry points continue to reject project run hooks.
 - **`drt clean --orphans` now supports ClickHouse and MySQL swap shadows**: ClickHouse cleanup matches only the legacy `<table>__drt_swap` and current `<table>__drt_swap_<16 hex>` names, while MySQL matches only `<table>__drt_swap`, protects an active named-lock swap, and never treats `<table>__drt_old` as disposable because it may hold the only surviving copy of the old data. The command remains dry-run by default.
 ### Destinations

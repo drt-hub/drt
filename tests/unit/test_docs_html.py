@@ -776,6 +776,31 @@ def test_collect_sync_yaml_texts_redacts_secrets(tmp_path: Path) -> None:
     assert "inline secrets / PII masked" in text  # redaction note shown
 
 
+def test_collect_sync_yaml_texts_omits_hook_sql_block_scalars_and_aliases(tmp_path: Path) -> None:
+    from drt.docs.builder import collect_sync_yaml_texts
+
+    syncs = tmp_path / "syncs"
+    syncs.mkdir()
+    (syncs / "hooks.yml").write_text(
+        "name: hooks\n"
+        "secret_sql: &hook |\n"
+        "  SELECT 'BLOCK_TEMPLATE_SECRET'\n"
+        "sync:\n"
+        "  hooks:\n"
+        "    pre_extract:\n"
+        "      - sql: *hook\n"
+        "    post_load:\n"
+        "      - sql: |\n"
+        "          UPDATE users SET token = 'INLINE_TEMPLATE_SECRET'\n",
+        encoding="utf-8",
+    )
+
+    _, text = collect_sync_yaml_texts(tmp_path)["hooks"]
+    assert "BLOCK_TEMPLATE_SECRET" not in text
+    assert "INLINE_TEMPLATE_SECRET" not in text
+    assert text.count("« hook SQL omitted »") == 2
+
+
 def _ops_manifest(**sync_fields: object) -> Manifest:
     from dataclasses import replace
 

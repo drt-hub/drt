@@ -40,7 +40,7 @@ from __future__ import annotations
 import inspect
 import logging
 import threading
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from typing import TYPE_CHECKING, Protocol, TypeGuard, runtime_checkable
 
 from drt.engine.backfill import BackfillBound
@@ -195,9 +195,17 @@ class WindowBoundaryFlusher(Protocol):
 
 @runtime_checkable
 class HookObserver(Protocol):
-    """Optional safe hook outcome events."""
+    """Optional safe hook outcome events.
+
+    ``on_hook_outcome`` is the backwards-compatible compact event. Observers
+    that want duration and the bounded error code can additionally implement
+    ``on_hook_outcome_detail``; its mapping is structurally safe and contains
+    no SQL, parameters, results, or driver text.
+    """
 
     def on_hook_outcome(self, sync_name: str, phase: str, index: int, status: str) -> None: ...
+
+    def on_hook_outcome_detail(self, sync_name: str, outcome: Mapping[str, object]) -> None: ...
 
 
 # ---------------------------------------------------------------------------
@@ -225,6 +233,7 @@ class NullObserver:
     ) -> None: ...
     def on_sync_ended(self, sync_name: str) -> None: ...
     def on_hook_outcome(self, sync_name: str, phase: str, index: int, status: str) -> None: ...
+    def on_hook_outcome_detail(self, sync_name: str, outcome: Mapping[str, object]) -> None: ...
 
 
 class LoggingObserver:
@@ -297,6 +306,9 @@ class LoggingObserver:
             status,
         )
 
+    def on_hook_outcome_detail(self, sync_name: str, outcome: Mapping[str, object]) -> None:
+        pass
+
 
 class StatePersistingObserver:
     """Persists state on ``on_sync_completed``.
@@ -325,6 +337,7 @@ class StatePersistingObserver:
     def on_interrupted(self, sync_name: str, batches_processed: int) -> None: ...
     def on_sync_ended(self, sync_name: str) -> None: ...
     def on_hook_outcome(self, sync_name: str, phase: str, index: int, status: str) -> None: ...
+    def on_hook_outcome_detail(self, sync_name: str, outcome: Mapping[str, object]) -> None: ...
     def window_started(
         self, sync_name: str, index: int, low: BackfillBound, high: BackfillBound
     ) -> None: ...
@@ -662,6 +675,17 @@ class CompositeObserver:
                 except Exception as exc:  # noqa: BLE001 — optional event is fire-and-forget
                     self._logger.warning(
                         "Observer %s.on_hook_outcome raised: %s", type(obs).__name__, exc
+                    )
+
+    def on_hook_outcome_detail(self, sync_name: str, outcome: Mapping[str, object]) -> None:
+        for obs in self._observers:
+            method = getattr(obs, "on_hook_outcome_detail", None)
+            if callable(method):
+                try:
+                    method(sync_name, dict(outcome))
+                except Exception as exc:  # noqa: BLE001 — optional event is fire-and-forget
+                    self._logger.warning(
+                        "Observer %s.on_hook_outcome_detail raised: %s", type(obs).__name__, exc
                     )
 
     def _broadcast_window(self, method_name: str, *args: object) -> None:

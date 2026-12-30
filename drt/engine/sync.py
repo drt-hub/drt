@@ -268,13 +268,15 @@ def backfill_failure_metadata(exc: BaseException) -> dict[str, Any] | None:
 
 def _attach_sync_failure_metadata(exc: BaseException, result: SyncResult) -> None:
     """Carry content-free cumulative counts across a raised sync failure."""
-    metadata = {
+    metadata: dict[str, Any] = {
         "rows_extracted": result.rows_extracted,
         "rows_synced": result.success,
         "rows_failed": result.failed,
         "rows_skipped": result.skipped,
         "sync_run_id": result.sync_run_id,
     }
+    if result.hook_outcomes:
+        metadata["hook_outcomes"] = [dict(outcome) for outcome in result.hook_outcomes]
     try:
         setattr(exc, "_drt_sync_failure", metadata)
     except Exception:  # noqa: BLE001 — metadata must never replace the original failure
@@ -1916,7 +1918,10 @@ def run_sync(
 
                 error_strs: list[str] = list(total_result.errors)
                 if raised is not None and not error_strs:
-                    error_strs = [f"{type(raised).__name__}: {raised}"]
+                    if hook_partial_failure is not None:
+                        error_strs = ["hook execution failed; details omitted"]
+                    else:
+                        error_strs = [f"{type(raised).__name__}: {raised}"]
 
                 guards_outcome: dict[str, Any] | None = total_result.guards
                 if raised is not None:
@@ -1948,6 +1953,15 @@ def run_sync(
                             if total_result.backfill is not None
                             else None
                         ),
+                        hook_outcomes=[
+                            dict(outcome)
+                            for outcome in (
+                                hook_partial_failure.get("hook_outcomes", [])
+                                if hook_partial_failure is not None
+                                else total_result.hook_outcomes
+                            )
+                            if isinstance(outcome, dict)
+                        ],
                     )
                 )
                 history_manager.prune(sync.name, history_retention_days)
@@ -2581,13 +2595,24 @@ def _record_hook_outcome(
     sync_name: str,
     outcome: HookStatementOutcome,
 ) -> None:
-    result.hook_outcomes.append(
-        {"phase": outcome.phase, "index": outcome.index, "status": outcome.status}
-    )
+    result.hook_outcomes.append(outcome.to_safe_dict())
+    with safe_start_as_current_span(get_tracer(), "drt.sync.hook") as hook_span:
+        hook_span.set_attribute("hook.phase", outcome.phase)
+        hook_span.set_attribute("hook.statement_index", outcome.index)
+        hook_span.set_attribute("hook.status", outcome.status)
+        hook_span.set_attribute("hook.duration_seconds", outcome.duration_seconds)
+        if outcome.error_code is not None:
+            hook_span.set_attribute("hook.error_code", outcome.error_code)
     hook_event = getattr(observer, "on_hook_outcome", None)
     if callable(hook_event):
         try:
             hook_event(sync_name, outcome.phase, outcome.index, outcome.status)
+        except Exception as exc:  # noqa: BLE001 — additive event is fire-and-forget
+            observer.on_warning(sync_name, f"Hook observer failure: {type(exc).__name__}.")
+    detail_event = getattr(observer, "on_hook_outcome_detail", None)
+    if callable(detail_event):
+        try:
+            detail_event(sync_name, outcome.to_safe_dict())
         except Exception as exc:  # noqa: BLE001 — additive event is fire-and-forget
             observer.on_warning(sync_name, f"Hook observer failure: {type(exc).__name__}.")
 

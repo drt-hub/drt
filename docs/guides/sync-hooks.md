@@ -219,11 +219,22 @@ It runs after a successful zero-row load and after a partial `on_error: skip`
 load. It is skipped after interruption, contract failure, a fatal lookup or
 `on_error: fail`, a finalizer exception, or an unforced guard trip.
 
-Raw hook SQL is omitted from generated docs artifacts. Plans and fingerprints
-carry digests and phase names only. `drt validate` scans hook SQL for known
-hardcoded credential patterns; use `${ENV_VAR}` references instead. Hook
-outcomes expose only phase, statement index, and status; SQL and driver error
-text are never included.
+Raw hook SQL is omitted from generated docs artifacts. The raw-YAML docs tab
+replaces every hook `sql` value with `« hook SQL omitted »` before rendering,
+including block scalars, aliases, and `--full-labels` generation. The JSON
+manifest exposes only `pre_extract_configured` and `post_load_configured`
+booleans; it never carries hook SQL. Plans and fingerprints carry digests and
+phase names only. `drt validate` scans hook SQL for known hardcoded credential
+patterns; use `${ENV_VAR}` references instead.
+
+Hook outcomes in `SyncResult`, history, `run_results.json`, alerts, and OTel
+spans expose only `phase`, one-based `index`, `status`,
+`duration_seconds`, and an optional bounded `error_code`. Rendered SQL,
+template values, parameters, query results, and driver error text are never
+included. Project run-hook outcomes are grouped under the invocation-level
+`hooks` object in `run_results.json`. `HookObserver` remains an optional
+capability; its detail callback receives the same safe mapping without
+changing the frozen `SyncObserver` Protocol.
 
 See [ADR 0022](../adr/0022-sync-hooks.md) for the complete lifecycle and future
 execution contract.

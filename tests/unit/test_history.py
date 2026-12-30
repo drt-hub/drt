@@ -40,6 +40,24 @@ def _entry(
 
 
 class TestHistoryAppendAndRead:
+    def test_hook_outcomes_are_persisted_without_sql_or_driver_text(self, tmp_path: Path) -> None:
+        entry = _entry(sync_name="hooks")
+        entry.hook_outcomes = [
+            {
+                "phase": "pre_extract",
+                "index": 1,
+                "status": "failed",
+                "duration_seconds": 0.25,
+                "error_code": "RuntimeError",
+            }
+        ]
+        HistoryManager(tmp_path).append(entry)
+
+        raw = (tmp_path / ".drt" / "history" / "hooks.jsonl").read_text()
+        assert "SELECT TEMPLATE_SECRET" not in raw
+        assert "driver echoed" not in raw
+        assert json.loads(raw)["hook_outcomes"][0]["error_code"] == "RuntimeError"
+
     def test_append_creates_file_with_one_jsonl_line(self, tmp_path: Path) -> None:
         mgr = HistoryManager(tmp_path)
         mgr.append(_entry(sync_name="alpha"))
