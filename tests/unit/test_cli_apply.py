@@ -995,6 +995,42 @@ def test_applying_twice_is_refused_the_second_time(project: Path, world: _World)
     assert len(_writes(world)) == 1
 
 
+def test_apply_refuses_when_ai_narrative_snapshot_changed(project: Path, world: _World) -> None:
+    _plan(project)
+
+    def add_narrative_snapshot(document: dict[str, Any]) -> None:
+        from drt.engine.plan import digest_of
+
+        document["ai"] = {
+            "narrative": {
+                "status": "snapshot_only",
+                "input": "prepared_rows",
+                "row_count": 2,
+                "digest": "sha256:" + "a" * 64,
+                "order_by": ["id"],
+                "snapshot_key": None,
+                "materialized": True,
+                "provider_calls": 0,
+                "generation": "unavailable",
+            }
+        }
+        document["digest"] = digest_of(
+            document["sync"]["name"],
+            document["fingerprints"]["config_hash"],
+            document["fingerprints"]["environment_hash"],
+            document["entries"],
+            document["ai"],
+        )
+
+    _forge(project, add_narrative_snapshot)
+
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 1
+    assert "AI narrative snapshot changed" in result.output
+    assert _writes(world) == []
+
+
 def test_losing_the_claim_race_writes_nothing(
     project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
 ) -> None:

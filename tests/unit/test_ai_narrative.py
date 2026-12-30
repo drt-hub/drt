@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Iterator
 from pathlib import Path
 from typing import Any
@@ -14,14 +15,15 @@ from drt.ai import (
     NarrativeCapableAiClient,
     ensure_ai_execution_allowed,
 )
+from drt.cli.output import print_dry_run_summary
 from drt.config.ai import AiConfig, AiNarrativeConfig
 from drt.config.credentials import BigQueryProfile, DuckDBProfile
-from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
+from drt.config.models import BackfillConfig, DestinationConfig, SyncConfig, SyncOptions
 from drt.config.parser import load_syncs_safe
 from drt.config.profiles import ProfileConfigLike
 from drt.destinations.base import SyncResult
 from drt.engine.narrative import materialize_narrative_snapshot
-from drt.engine.sync import run_sync
+from drt.engine.sync import _accumulate_result, run_sync
 from drt.sources.duckdb import DuckDBSource
 
 
@@ -80,6 +82,23 @@ class _Source:
     def test_connection(self, config: ProfileConfigLike) -> bool:
         del config
         return True
+
+
+class _RowsSource(_Source):
+    def __init__(self, rows: list[dict[str, Any]]) -> None:
+        super().__init__()
+        self.rows = rows
+
+    def extract(
+        self,
+        query: str,
+        config: ProfileConfigLike,
+        *,
+        query_tags: dict[str, str] | None = None,
+    ) -> Iterator[dict[str, Any]]:
+        del query, config, query_tags
+        self.extract_calls += 1
+        yield from self.rows
 
 
 class _Destination:
@@ -285,6 +304,124 @@ def test_narrative_snapshot_is_canonical_and_rejects_ambiguous_order() -> None:
         )
     with pytest.raises(ValueError, match="missing non-null order field"):
         materialize_narrative_snapshot([{"count": 1}], config.narrative)
+
+
+def test_narrative_snapshot_rejects_bounds_and_unserializable_rows() -> None:
+    config = _sync(max_rows=1).sync.ai
+    assert config is not None and config.narrative is not None
+
+    with pytest.raises(ValueError, match="max_rows=1"):
+        materialize_narrative_snapshot(
+            [{"report_week": "2026-12-29"}, {"report_week": "2026-12-30"}],
+            config.narrative,
+        )
+
+    class BrokenString:
+        def __str__(self) -> str:
+            raise ValueError("cannot stringify")
+
+    with pytest.raises(ValueError, match="could not canonicalize"):
+        materialize_narrative_snapshot(
+            [{"report_week": "2026-12-29", "value": BrokenString()}],
+            config.narrative,
+        )
+
+
+def test_narrative_snapshot_uses_snapshot_key_as_order_contract() -> None:
+    fallback = _sync(order_by=None, snapshot_key="id").sync.ai
+    assert fallback is not None and fallback.narrative is not None
+    snapshot = materialize_narrative_snapshot([{"id": 2}, {"id": 1}], fallback.narrative)
+    assert snapshot.order_by == ("id",)
+
+    tie_breaker = _sync(snapshot_key="id").sync.ai
+    assert tie_breaker is not None and tie_breaker.narrative is not None
+    snapshot = materialize_narrative_snapshot(
+        [{"report_week": "2026-12-29", "id": 2}, {"report_week": "2026-12-29", "id": 1}],
+        tie_breaker.narrative,
+    )
+    assert snapshot.order_by == ("report_week", "id")
+
+
+def test_narrative_rejects_backfill_and_diff_before_source_extraction(tmp_path: Path) -> None:
+    backfill_sync = _sync()
+    backfill_sync.sync.backfill = BackfillConfig(start=0, end=2, window=1)
+    source = _Source()
+    with pytest.raises(ValueError, match="cannot be combined with sync.backfill"):
+        run_sync(
+            backfill_sync,
+            source,
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            dry_run=True,
+        )
+    assert source.extract_calls == 0
+
+    diff_sync = _sync()
+    diff_sync.sync.incremental_strategy = "diff"
+    with pytest.raises(ValueError, match="incremental_strategy: diff"):
+        run_sync(
+            diff_sync,
+            _Source(),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            dry_run=True,
+        )
+
+
+def test_narrative_prompt_file_is_reloaded_at_execution_boundary(tmp_path: Path) -> None:
+    prompt = tmp_path / "prompts" / "narrative.md"
+    prompt.parent.mkdir()
+    prompt.write_text("Summarize {{ rows | tojson_safe }}")
+    sync = _sync(prompt=None, prompt_file="prompts/narrative.md")
+
+    result = run_sync(
+        sync,
+        _Source(),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        dry_run=True,
+    )
+
+    assert result.ai_prompt_source == {
+        "kind": "file",
+        "path": "prompts/narrative.md",
+        "byte_size": len(b"Summarize {{ rows | tojson_safe }}"),
+        "sha256": hashlib.sha256(b"Summarize {{ rows | tojson_safe }}").hexdigest(),
+    }
+
+
+def test_narrative_stream_guard_fails_before_materialization(tmp_path: Path) -> None:
+    source = _RowsSource([{"report_week": "2026-12-29"}, {"report_week": "2026-12-30"}])
+    sync = _sync(max_rows=1)
+    with pytest.raises(ValueError, match="more than 1 post-mask rows"):
+        run_sync(
+            sync,
+            source,
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            dry_run=True,
+        )
+    assert source.extract_calls == 1
+
+
+def test_narrative_metadata_is_printed_and_accumulates(
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    sync = _sync()
+    print_dry_run_summary(
+        sync,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        2,
+        ai_narrative={"row_count": 2, "digest": "sha256:abc"},
+    )
+    total = SyncResult()
+    _accumulate_result(total, SyncResult(ai_narrative={"row_count": 2, "digest": "sha256:abc"}))
+    assert "AI narrative snapshot rows: 2" in capsys.readouterr().out
+    assert total.ai_narrative == {"row_count": 2, "digest": "sha256:abc"}
 
 
 def test_duckdb_narrative_dry_run_hashes_one_post_mask_snapshot(tmp_path: Path) -> None:
