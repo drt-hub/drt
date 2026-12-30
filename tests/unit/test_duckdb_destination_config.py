@@ -159,8 +159,26 @@ def test_destination_path_resolves_against_project_and_stays_inside(tmp_path: Pa
         _resolve_destination_paths(escaping, tmp_path)
 
 
-def test_fill_empty_is_rejected_for_duckdb() -> None:
-    with pytest.raises(ValueError, match="fill_empty is not supported"):
+def test_fill_empty_is_accepted_on_duckdb_merge() -> None:
+    config = SyncConfig.model_validate(
+        {
+            "name": "write_users",
+            "model": "SELECT 1",
+            "destination": {
+                "type": "duckdb",
+                "database": "warehouse.duckdb",
+                "table": "users",
+                "mode": "merge",
+                "upsert_key": ["id"],
+            },
+            "sync": {"write_policy": "fill_empty"},
+        }
+    )
+    assert config.sync.write_policy == "fill_empty"
+
+
+def test_fill_empty_is_rejected_on_duckdb_insert() -> None:
+    with pytest.raises(ValueError, match="needs destination.mode: merge"):
         SyncConfig.model_validate(
             {
                 "name": "write_users",
@@ -169,8 +187,7 @@ def test_fill_empty_is_rejected_for_duckdb() -> None:
                     "type": "duckdb",
                     "database": "warehouse.duckdb",
                     "table": "users",
-                    "mode": "merge",
-                    "upsert_key": ["id"],
+                    "mode": "insert",
                 },
                 "sync": {"write_policy": "fill_empty"},
             }
@@ -190,6 +207,37 @@ def _duckdb_sync(**sync_fields: object) -> dict[str, object]:
     }
 
 
+@pytest.mark.parametrize("mode", ["insert", "replace", "mirror"])
+def test_narrowed_match_policy_is_rejected_when_duckdb_cannot_key_the_write(
+    mode: str,
+) -> None:
+    payload = _duckdb_sync(mode=mode, match_policy="update_only")
+    destination = payload["destination"]
+    assert isinstance(destination, dict)
+    destination["upsert_key"] = ["id"]
+    with pytest.raises(ValueError):
+        SyncConfig.model_validate(payload)
+
+
+@pytest.mark.parametrize("policy", ["update_only", "create_only"])
+def test_narrowed_match_policy_is_accepted_on_duckdb_merge(policy: str) -> None:
+    config = SyncConfig.model_validate(
+        {
+            "name": "write_users",
+            "model": "SELECT 1",
+            "destination": {
+                "type": "duckdb",
+                "database": "warehouse.duckdb",
+                "table": "users",
+                "mode": "merge",
+                "upsert_key": ["id"],
+            },
+            "sync": {"match_policy": policy},
+        }
+    )
+    assert config.sync.match_policy == policy
+
+
 def test_duckdb_replace_accepts_only_staged_truncate() -> None:
     config = SyncConfig.model_validate(_duckdb_sync(mode="replace", replace_strategy="truncate"))
     assert config.sync.mode == "replace"
@@ -204,6 +252,19 @@ def test_source_hooks_stay_available_with_a_duckdb_destination() -> None:
         _duckdb_sync(mode="replace", hooks={"pre_extract": [{"sql": "SELECT 1"}]})
     )
     assert config.sync.hooks is not None
+
+
+@pytest.mark.parametrize("mode", ["replace", "mirror"])
+def test_duckdb_fill_empty_is_rejected_for_destructive_modes(mode: str) -> None:
+    payload = _duckdb_sync(
+        mode=mode,
+        write_policy="fill_empty",
+    )
+    destination = payload["destination"]
+    assert isinstance(destination, dict)
+    destination["upsert_key"] = ["id"]
+    with pytest.raises(ValueError, match="fill_empty.*mode|not compatible with mode"):
+        SyncConfig.model_validate(payload)
 
 
 @pytest.mark.parametrize("policy", ["fail", "ignore", "append_new_columns"])

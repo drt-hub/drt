@@ -1268,7 +1268,7 @@ _BUILTIN_DESTINATION_TAGS: frozenset[str] = frozenset(
 # Keep the destination-mode compatibility rule here, where both halves of the
 # config are visible, so validation, plan, dry-run, and a real run all agree.
 _WRITE_POLICY_SQL_DESTINATION_TYPES = frozenset(
-    {"postgres", "mysql", "snowflake", "databricks", "bigquery", "sqlserver"}
+    {"postgres", "mysql", "snowflake", "databricks", "bigquery", "sqlserver", "duckdb"}
 )
 
 
@@ -1510,10 +1510,6 @@ class SyncConfig(BaseModel):
             return self
 
         destination_type = destination_type_of(self.destination)
-        if destination_type == "duckdb":
-            raise ValueError(
-                "sync.write_policy: fill_empty is not supported by the duckdb destination yet."
-            )
         if destination_type not in _WRITE_POLICY_SQL_DESTINATION_TYPES:
             return self
 
@@ -1530,8 +1526,11 @@ class SyncConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
-    def _check_duckdb_supported_shape(self) -> SyncConfig:
-        """Keep DuckDB's first advanced-mode slice explicit and fail-closed."""
+    def _check_duckdb_match_policy(self) -> SyncConfig:
+        return self._validate_duckdb_shape()
+
+    def _validate_duckdb_shape(self) -> SyncConfig:
+        """Keep DuckDB's supported write and mirror shapes explicit."""
         if not isinstance(self.destination, DuckDBDestinationConfig):
             return self
 
@@ -1547,31 +1546,70 @@ class SyncConfig(BaseModel):
                         "DuckDB sync.backfill requires a pre-existing keyed target; "
                         "destination.manage_table is not supported with windowed backfill."
                     )
-            return self
         if self.sync.mode == "replace":
+            if self.sync.match_policy != "upsert":
+                raise ValueError(
+                    f"sync.match_policy: {self.sync.match_policy} is not compatible with "
+                    "DuckDB sync.mode: replace."
+                )
+            if self.sync.uses_fill_empty:
+                raise ValueError(
+                    "sync.write_policy: fill_empty is not compatible with DuckDB "
+                    "sync.mode: replace."
+                )
             return self
 
-        if not self.destination.upsert_key:
+        if self.sync.mode == "mirror":
+            if not self.destination.upsert_key:
+                raise ValueError(
+                    "DuckDB sync.mode: mirror requires destination.upsert_key (needed to "
+                    "identify which rows to DELETE)."
+                )
+            mirror = self.sync.mirror
+            if mirror is not None and mirror.strategy != "destination":
+                raise ValueError(
+                    "DuckDB sync.mode: mirror supports only mirror.strategy: destination; "
+                    "tracked and diff strategies are not supported yet."
+                )
+            if mirror is not None and mirror.scope:
+                raise ValueError("DuckDB sync.mode: mirror does not support mirror.scope yet.")
+            if self.sync.incremental_strategy == "diff":
+                raise ValueError(
+                    "DuckDB sync.mode: mirror cannot be combined with "
+                    "sync.incremental_strategy: diff yet."
+                )
+            if self.sync.backfill is not None:
+                raise ValueError(
+                    "DuckDB sync.mode: mirror cannot be combined with sync.backfill yet."
+                )
+            if self.sync.match_policy != "upsert":
+                raise ValueError(
+                    f"sync.match_policy: {self.sync.match_policy} is not compatible with "
+                    "DuckDB sync.mode: mirror."
+                )
+            if self.sync.uses_fill_empty:
+                raise ValueError(
+                    "sync.write_policy: fill_empty is not compatible with DuckDB sync.mode: mirror."
+                )
+            return self
+
+        if (
+            self.sync.match_policy != "upsert"
+            and getattr(self.destination, "mode", None) != "merge"
+        ):
             raise ValueError(
-                "DuckDB sync.mode: mirror requires destination.upsert_key (needed to "
-                "identify which rows to DELETE)."
+                f"sync.match_policy: {self.sync.match_policy} needs destination.mode: merge; "
+                "destination.mode: insert appends rows and cannot classify existing keys."
             )
-        mirror = self.sync.mirror
-        if mirror is not None and mirror.strategy != "destination":
+        if self.sync.match_policy != "upsert" and not getattr(self.destination, "upsert_key", None):
             raise ValueError(
-                "DuckDB sync.mode: mirror supports only mirror.strategy: destination; "
-                "tracked and diff strategies are not supported yet."
+                f"sync.match_policy: {self.sync.match_policy} requires destination.upsert_key."
             )
-        if mirror is not None and mirror.scope:
-            raise ValueError("DuckDB sync.mode: mirror does not support mirror.scope yet.")
-        if self.sync.incremental_strategy == "diff":
-            raise ValueError(
-                "DuckDB sync.mode: mirror cannot be combined with "
-                "sync.incremental_strategy: diff yet."
-            )
-        if self.sync.backfill is not None:
-            raise ValueError("DuckDB sync.mode: mirror cannot be combined with sync.backfill yet.")
         return self
+
+    def _check_duckdb_supported_shape(self) -> SyncConfig:
+        """Compatibility entry point for direct validation tests and callers."""
+        return self._validate_duckdb_shape()
 
     @model_validator(mode="after")
     def _check_redshift_supported_shape(self) -> SyncConfig:
