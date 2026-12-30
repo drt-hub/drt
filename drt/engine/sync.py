@@ -13,7 +13,7 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from functools import partial
@@ -74,6 +74,15 @@ from drt.destinations.lookup import (
 )
 from drt.destinations.rate_limiter import resolve_rate_limiter
 from drt.destinations.row_errors import RowError
+from drt.engine.ai_batch import (
+    AiBatchExecution,
+    AiBatchLifecycle,
+    AiBatchOutputRow,
+    PreparedAiBatchRow,
+    batch_config_fingerprint,
+    batch_delivery_scope,
+    load_pending_batch,
+)
 from drt.engine.backfill import (
     BackfillBound,
     BackfillWindow,
@@ -146,6 +155,7 @@ from drt.sources.base import (
     is_window_capable,
 )
 from drt.state.ai import AiCacheEntry, AiCacheStore, LocalAiCacheStore
+from drt.state.ai_batch import AiBatchStore, LocalAiBatchStore
 from drt.state.audit_trail import AuditEntry, ComplianceAuditTrail, json_safe_audit_value
 from drt.state.dlq import (
     DeadLetter,
@@ -195,6 +205,15 @@ def ensure_sync_hooks_allowed(
     has_project_hooks = project is not None and bool(project.on_run_start or project.on_run_end)
     has_pre_extract_hook = bool(sync.sync.hooks is not None and sync.sync.hooks.pre_extract)
     has_post_load_hook = bool(sync.sync.hooks is not None and sync.sync.hooks.post_load)
+    if (
+        sync.sync.ai is not None
+        and sync.sync.ai.mode == "batch"
+        and (sync.sync.hooks is not None or has_project_hooks)
+    ):
+        raise ValueError(
+            "sync.ai mode: batch cannot be combined with sync.hooks or project run hooks; "
+            "replaying a pending batch could repeat hook side effects."
+        )
     if full_refresh and (has_project_hooks or has_pre_extract_hook):
         raise ValueError(
             f"--full-refresh is not allowed for sync {sync.name!r} when source hooks "
@@ -1301,6 +1320,235 @@ def _execute_ai_batch(
     return successes, failures, sorted(cancelled_indices)
 
 
+def _refuse_unsupported_batch_options(
+    sync: SyncConfig,
+    *,
+    audit_trail: ComplianceAuditTrail | None,
+    idempotency_ledger: IdempotencyLedger | None,
+) -> None:
+    """Reject options the batch delivery path does not implement yet.
+
+    Each of these would otherwise be skipped silently, which is worse than a refusal.
+    """
+    unsupported = []
+    if idempotency_ledger is not None and resolve_idempotency_key_template(sync) is not None:
+        unsupported.append("state.idempotency")
+    if getattr(sync.destination, "manage_table", False):
+        unsupported.append("destination.manage_table")
+    if audit_trail is not None:
+        unsupported.append("state.audit_trail")
+    if sync.sync.incremental_strategy == "diff":
+        # Finishing a pending batch would commit the current snapshot as delivered,
+        # although rows that changed since the submission were never sent.
+        unsupported.append("sync.incremental_strategy: diff")
+    if unsupported:
+        raise ValueError(
+            f"sync.ai mode: batch does not support {', '.join(unsupported)} yet; "
+            "use mode: realtime. No provider call was made."
+        )
+
+
+def _lowest_cursor(values: Iterable[str | None]) -> str | None:
+    lowest: str | None = None
+    for value in values:
+        if value is not None and (lowest is None or _cursor_gt(lowest, value)):
+            lowest = value
+    return lowest
+
+
+@dataclass(frozen=True)
+class _AiBatchDelivery:
+    completed: bool
+    cursor: str | None
+    notify_completion: bool = True
+    # The provider batch is fully consumed and its record can be closed.
+    consumed: bool = True
+    lowest_failed_cursor: str | None = None
+
+
+def _deliver_ai_batch_execution(
+    execution: AiBatchExecution,
+    *,
+    sync: SyncConfig,
+    destination: Destination,
+    observer: SyncObserver,
+    total_result: SyncResult,
+    ai_cache: AiCacheStore | None,
+    started_at: str,
+    durable_cursor_value: str | None,
+    sync_run_id: str | None,
+    window_bounds: BackfillWindow | None,
+    window_upsert_key: list[str] | None,
+    lifecycle: AiBatchLifecycle | None = None,
+) -> _AiBatchDelivery:
+    """Deliver completed batch rows through the ordinary destination surface."""
+    failures = list(execution.failures)
+    failed_cursors: list[str | None] = [failure.cursor for failure in failures]
+
+    def add_failure(row: dict[str, Any], cursor: Any, outcome: AiOutcome) -> None:
+        row_ref = _ai_row_ref(row, sync.sync.ai.key if sync.sync.ai else None)
+        message = _ai_failure_message(sync.sync.ai, outcome, row_ref=row_ref)
+        total_result.row_errors.append(
+            RowError(
+                batch_index=-1,
+                record_preview=f"row_ref={row_ref}",
+                http_status=None,
+                error_message=message,
+            )
+        )
+        observer.on_records_failed(
+            sync.name,
+            [
+                _dead_letter_for_record(
+                    sync_name=sync.name,
+                    record=_ai_safe_record(row, True),
+                    error_message=message,
+                    http_status=None,
+                    timestamp=datetime.now(timezone.utc).isoformat(),
+                    sync_run_id=sync_run_id,
+                    window_bounds=window_bounds,
+                    row_cursor=cursor,
+                    validated_upsert_key=window_upsert_key,
+                    pre_metadata_record=_ai_safe_record(row, True),
+                )
+            ],
+        )
+
+    total_result.failed += len(failures)
+    for failure in failures:
+        add_failure(failure.row, failure.cursor, failure.outcome)
+    ai_failures_require_replay = bool(failures and sync.sync.on_error == "fail")
+    destination_failed = False
+
+    rows = list(execution.successes)
+    delivered_cursors: list[str | None] = []
+    for chunk in batch(iter(rows), sync.sync.batch_size):
+        if lifecycle is not None:
+            if lifecycle.stop_requested():
+                return _AiBatchDelivery(False, durable_cursor_value, consumed=False)
+            lifecycle.renew()
+        records = apply_metadata_columns(
+            [item.row for item in chunk],
+            sync.sync.metadata_columns,
+            synced_at=started_at,
+            run_id=total_result.run_id,
+            sync_name=sync.name,
+        )
+        with _stage_ctx("destination"):
+            result = destination.load(records, sync.destination, sync.sync)
+        total_result.success += result.success
+        total_result.failed += result.failed
+        total_result.skipped += result.skipped
+        total_result.skipped_no_match += result.skipped_no_match
+        total_result.kept_values += result.kept_values
+        if sync.sync.ai is not None:
+            total_result.errors.extend(
+                ["destination_error for AI-enriched batch"] * len(result.errors)
+            )
+        else:
+            total_result.errors.extend(result.errors)
+        row_errors = getattr(result, "row_errors", [])
+        failed_indices = {error.batch_index for error in row_errors}
+        successful = set(successful_indices(records, result))
+        if result.failed and not row_errors:
+            failed_indices = set(range(len(records))) - successful
+        if row_errors or result.failed or result.errors:
+            destination_failed = True
+            for index in sorted(failed_indices):
+                if not 0 <= index < len(chunk):
+                    continue
+                cursor = chunk[index].cursor
+                failed_cursors.append(cursor)
+                row_ref = _ai_row_ref(chunk[index].row, sync.sync.ai.key if sync.sync.ai else None)
+                message = f"destination_error for AI-enriched row; row_ref={row_ref}"
+                observer.on_records_failed(
+                    sync.name,
+                    [
+                        _dead_letter_for_record(
+                            sync_name=sync.name,
+                            record=_ai_safe_record(chunk[index].row, True),
+                            error_message=message,
+                            http_status=None,
+                            timestamp=datetime.now(timezone.utc).isoformat(),
+                            sync_run_id=sync_run_id,
+                            window_bounds=window_bounds,
+                            row_cursor=cursor,
+                            validated_upsert_key=window_upsert_key,
+                            pre_metadata_record=_ai_safe_record(chunk[index].row, True),
+                        )
+                    ],
+                )
+        # A row the destination skipped on purpose (for example match_policy:
+        # update_only without a match) is finished: holding the watermark for it
+        # would buy the same result again on every run. A row whose outcome is
+        # unclear is not finished, and keeps the watermark below it.
+        everything = set(range(len(chunk)))
+        unattempted = set(result.unattempted)
+        if len(failed_indices) >= result.failed:
+            finished = everything - failed_indices - unattempted
+        else:
+            finished = successful - failed_indices
+        delivered_cursors.extend(chunk[index].cursor for index in sorted(finished))
+        failed_cursors.extend(
+            chunk[index].cursor for index in sorted(everything - finished - failed_indices)
+        )
+        for index in sorted(successful):
+            item = chunk[index]
+            if (
+                sync.sync.ai is not None
+                and sync.sync.ai.skip_unchanged
+                and ai_cache is not None
+                and item.identity is not None
+                and item.cache_entry is not None
+            ):
+                try:
+                    ai_cache.put(sync.name, item.identity, item.cache_entry)
+                except Exception:  # noqa: BLE001 - cache is best effort like realtime
+                    pass
+        if result.failed and sync.sync.on_error == "fail":
+            # Stop this delivery pass, but use the same pending outcome as
+            # on_error=skip below. The paid batch must remain replayable either way.
+            break
+
+    lowest_failed = _lowest_cursor(failed_cursors)
+    if destination_failed:
+        total_result.warnings.append(
+            "AI batch remains pending because the destination reported a failure; "
+            "successful results will be replayed from the same provider batch and no "
+            "watermark will advance."
+        )
+        return _AiBatchDelivery(
+            False,
+            durable_cursor_value,
+            notify_completion=False,
+            consumed=False,
+            lowest_failed_cursor=_lowest_cursor(failed_cursors),
+        )
+    if ai_failures_require_replay:
+        total_result.warnings.append(
+            "AI batch remains pending because on_error=fail found failed rows; "
+            "successful results were delivered, no new paid batch will be submitted, "
+            "and the failed rows remain in the DLQ until the operator fixes or explicitly "
+            "discards this batch."
+        )
+        return _AiBatchDelivery(
+            False,
+            durable_cursor_value,
+            notify_completion=False,
+            consumed=False,
+            lowest_failed_cursor=lowest_failed,
+        )
+    safe_cursor = durable_cursor_value
+    for candidate in delivered_cursors:
+        if candidate is None or (
+            lowest_failed is not None and not _cursor_gt(lowest_failed, candidate)
+        ):
+            continue
+        if safe_cursor is None or _cursor_gt(candidate, safe_cursor):
+            safe_cursor = candidate
+    return _AiBatchDelivery(True, safe_cursor, lowest_failed_cursor=lowest_failed)
+
+
 class _stage_ctx:
     """Tag any exception raised within the block with ``_drt_stage = <stage>``.
 
@@ -1434,8 +1682,12 @@ def run_sync(
     backfill_end: str | int | None = None,
     ai_client: AiClient | None = None,
     ai_cache: AiCacheStore | None = None,
+    ai_batch: AiBatchStore | None = None,
+    ai_batch_clock: Callable[[], datetime] | None = None,
+    ai_batch_sleep: Callable[[float], None] | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
+    ai_entry_point: str = "library",
     diff_fields: list[str] | None = None,
 ) -> SyncResult:
     """Run a single sync: extract from source, load to destination.
@@ -1545,6 +1797,23 @@ def run_sync(
     # source extraction or model setup so an unvalidated or changed prompt file
     # always fails closed before provider spend.
     ai_config = sync.sync.ai
+    if (
+        ai_config is not None
+        and ai_config.mode == "batch"
+        and (
+            sync.sync.hooks is not None
+            or (project is not None and bool(project.on_run_start or project.on_run_end))
+        )
+    ):
+        raise ValueError(
+            "sync.ai mode: batch cannot be combined with sync.hooks or project run hooks; "
+            "replaying a pending batch could repeat hook side effects."
+        )
+    if ai_config is not None and ai_config.mode == "batch" and ai_config.narrative is not None:
+        raise ValueError(
+            "sync.ai mode: batch cannot be combined with sync.ai.narrative; "
+            "narrative is a dry-run snapshot and cannot be submitted as a batch."
+        )
     if ai_config is not None and ai_config.narrative is not None:
         ensure_ai_execution_allowed(
             sync,
@@ -1578,6 +1847,16 @@ def run_sync(
             "sync.ai mode: batch cannot be used with apply --exact; "
             "exact replay cannot create or consume an asynchronous batch."
         )
+    if ai_config is not None and ai_config.mode == "batch" and sync.sync.backfill is not None:
+        raise ValueError(
+            "sync.ai mode: batch cannot be used with backfill; "
+            "windowed multi-run recovery is not supported."
+        )
+    if ai_config is not None and ai_config.mode == "batch" and ai_entry_point != "run":
+        raise ValueError(
+            "sync.ai mode: batch is supported only by `drt run`; MCP, serve, "
+            "library/orchestrator, plan/apply, and retry do not submit batches."
+        )
     ensure_ai_execution_allowed(
         sync,
         dry_run=dry_run,
@@ -1585,11 +1864,11 @@ def run_sync(
         execution_enabled=allow_ai_execution,
     )
     if ai_config is not None and ai_config.mode == "batch":
-        if ai_cache is None and (
+        if ai_batch is None and (
             state_manager is None or isinstance(state_manager, LocalStateManager)
         ):
-            ai_cache = LocalAiCacheStore(project_dir)
-        if ai_cache is None or not isinstance(ai_cache, AiCacheStore):
+            ai_batch = LocalAiBatchStore(project_dir)
+        if ai_batch is None or not isinstance(ai_batch, AiBatchStore):
             raise ValueError(
                 "sync.ai mode: batch requires a state backend with atomic AI sidecar "
                 "support; use local, gcs, or s3 state."
@@ -1597,12 +1876,17 @@ def run_sync(
         batch_client = ai_client or get_ai_client(ai_config)
         if not isinstance(batch_client, BatchCapableAiClient):
             raise ValueError(
-                "sync.ai mode: batch execution not implemented yet; the configured AI "
-                "client does not provide BatchCapableAiClient, and no provider call was made."
+                "sync.ai mode: batch requires an Anthropic batch-capable AI client, "
+                "and no provider call was made."
             )
-        raise ValueError(
-            "sync.ai mode: batch execution not implemented yet; no provider call was made."
+        _refuse_unsupported_batch_options(
+            sync, audit_trail=audit_trail, idempotency_ledger=idempotency_ledger
         )
+        if isinstance(destination, StagedDestination):
+            raise ValueError(
+                "sync.ai mode: batch refuses staged/streaming destinations until their "
+                "cross-system recovery boundary is proven; no provider call was made."
+            )
     if ai_config is not None and ai_config.skip_unchanged:
         if ai_cache is None and (
             state_manager is None or isinstance(state_manager, LocalStateManager)
@@ -1809,7 +2093,7 @@ def run_sync(
                 if sync.sync.ai is not None and allow_ai_execution and not dry_run:
                     assert run_ai_client is not None
                     ensure_available = getattr(run_ai_client, "ensure_available", None)
-                    if callable(ensure_available):
+                    if callable(ensure_available) and sync.sync.ai.mode != "batch":
                         ensure_available(sync.sync.ai)
                     startup_warning = getattr(run_ai_client, "startup_warning", None)
                     if isinstance(startup_warning, str):
@@ -1822,6 +2106,9 @@ def run_sync(
                         ai_client=run_ai_client,
                         ai_client_owned=ai_client is None,
                         ai_cache=ai_cache,
+                        ai_batch=ai_batch,
+                        ai_batch_clock=ai_batch_clock,
+                        ai_batch_sleep=ai_batch_sleep,
                         ai_preview=ai_preview,
                         allow_ai_execution=allow_ai_execution,
                     )
@@ -1857,6 +2144,9 @@ def run_sync(
                     ai_client=run_ai_client,
                     ai_client_owned=ai_client is None,
                     ai_cache=ai_cache,
+                    ai_batch=ai_batch,
+                    ai_batch_clock=ai_batch_clock,
+                    ai_batch_sleep=ai_batch_sleep,
                     ai_preview=ai_preview,
                     allow_ai_execution=allow_ai_execution,
                     ai_parent_context=run_ai_parent_context,
@@ -2271,6 +2561,9 @@ def _run_backfill_body(
     ai_client: AiClient | None = None,
     ai_client_owned: bool = False,
     ai_cache: AiCacheStore | None = None,
+    ai_batch: AiBatchStore | None = None,
+    ai_batch_clock: Callable[[], datetime] | None = None,
+    ai_batch_sleep: Callable[[float], None] | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
     ai_parent_context: Any = None,
@@ -2500,6 +2793,8 @@ def _run_backfill_body(
                     ai_preview=ai_preview,
                     allow_ai_execution=allow_ai_execution,
                     ai_parent_context=ai_parent_context,
+                    ai_batch_clock=ai_batch_clock,
+                    ai_batch_sleep=ai_batch_sleep,
                 )
             except BaseException as exc:
                 _accumulate_result(total_result, window_result)
@@ -2888,6 +3183,9 @@ def _run_sync_body(
     ai_client: AiClient | None = None,
     ai_client_owned: bool = False,
     ai_cache: AiCacheStore | None = None,
+    ai_batch: AiBatchStore | None = None,
+    ai_batch_clock: Callable[[], datetime] | None = None,
+    ai_batch_sleep: Callable[[float], None] | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
     ai_parent_context: Any = None,
@@ -3274,6 +3572,9 @@ def _run_sync_body(
     ai_identity_fields = _ai_identity_fields(ai_config, sync.destination) if ai_config else None
     ai_adapter: AiClient | None = None
     ai_spend_budget: _AiSpendBudget | None = None
+    ai_batch_rows: list[PreparedAiBatchRow] = []
+    ai_batch_resume = False
+    ai_batch_lifecycle: AiBatchLifecycle | None = None
     if ai_config is not None:
         input_token_limit_enabled = False
         if ai_config.narrative is None:
@@ -3389,6 +3690,25 @@ def _run_sync_body(
                     **(ai_prompt_metadata or {}),
                     "context": context_metadata(ai_config),
                 }
+            if ai_config.mode == "batch" and ai_batch is not None:
+                pending_batch = load_pending_batch(
+                    ai_batch,
+                    sync.name,
+                    batch_config_fingerprint(
+                        ai_config, ai_prompt_source, batch_delivery_scope(sync)
+                    ),
+                )
+                if pending_batch is not None and dry_run:
+                    total_result.warnings.append(
+                        "An AI batch is pending: the next run finishes that batch and delivers "
+                        "its results before it looks at new rows. This dry run submitted nothing."
+                    )
+                elif pending_batch is not None:
+                    ai_batch_resume = True
+                    total_result.warnings.append(
+                        "Resumed the pending AI batch; no new batch was submitted. Rows that "
+                        "changed since then are picked up by the next run."
+                    )
             if narrative_config is None:
                 assert ai_adapter is not None
                 (
@@ -3398,17 +3718,21 @@ def _run_sync_body(
                     ai_previews,
                     preflight_contract_error,
                     preflight_extracted_rows,
-                ) = _preflight_ai(
-                    records_iter,
-                    sync,
-                    ai_adapter,
-                    lookup_maps,
-                    ai_preview=ai_preview and dry_run,
-                    ai_cache=ai_cache,
-                    identity_fields=ai_identity_fields,
-                    prompt_template=ai_prompt_template,
-                    prompt_source=ai_prompt_source,
-                    cache_skipped=ai_preflight_cache_skipped if dry_run else None,
+                ) = (
+                    (iter(()), 0, 0, [], None, 0)
+                    if ai_batch_resume
+                    else _preflight_ai(
+                        records_iter,
+                        sync,
+                        ai_adapter,
+                        lookup_maps,
+                        ai_preview=ai_preview and dry_run,
+                        ai_cache=ai_cache,
+                        identity_fields=ai_identity_fields,
+                        prompt_template=ai_prompt_template,
+                        prompt_source=ai_prompt_source,
+                        cache_skipped=ai_preflight_cache_skipped if dry_run else None,
+                    )
                 )
                 total_result.ai_rows = ai_rows
                 total_result.ai_input_tokens_estimate = ai_tokens
@@ -3421,11 +3745,11 @@ def _run_sync_body(
                     total_result.rows_extracted += preflight_extracted_rows
                     total_result.failed += 1
                     total_result.errors.append(preflight_contract_error)
-                elif not contract_failed:
+                elif not contract_failed and not ai_batch_resume:
                     records_iter = _reextract_for_ai()
                     if extract_limit is not None:
                         records_iter = islice(records_iter, extract_limit)
-                if not dry_run:
+                if not dry_run and not ai_batch_resume:
                     ai_spend_budget = _AiSpendBudget(
                         ai_config.max_rows,
                         ai_config.max_input_tokens if input_token_limit_enabled else None,
@@ -3706,6 +4030,27 @@ def _run_sync_body(
             # prompt and model output never enter a result or dead letter.
             if ai_config is not None and not dry_run:
                 assert ai_adapter is not None
+                if ai_config.mode == "batch":
+                    # Rows are only collected here. Nothing is durable, submitted or
+                    # paid for until the whole source has been read successfully.
+                    new_cursor_value = durable_cursor_value
+                    if lookup_fatal:
+                        stream_consumed = False
+                        break
+                    ai_batch_rows.extend(
+                        PreparedAiBatchRow(
+                            row=dict(record),
+                            identity_record=dict(identity_records[index]),
+                            # Sampled runs (--limit) never move the watermark.
+                            cursor=(
+                                None
+                                if extract_limit is not None or batch_cursor_values[index] is None
+                                else _stringify_cursor_value(batch_cursor_values[index])
+                            ),
+                        )
+                        for index, record in enumerate(record_batch)
+                    )
+                    continue
                 ai_input_records = [dict(record) for record in record_batch]
                 ai_cache_candidates: list[tuple[dict[str, Any], str, AiCacheEntry]] = []
                 ai_cache_skipped: list[int] = []
@@ -4233,6 +4578,94 @@ def _run_sync_body(
         sync.sync._interrupted = True
         observer.on_interrupted(sync.name, batches_processed)
 
+    if (
+        ai_config is not None
+        and ai_config.mode == "batch"
+        and not dry_run
+        and stream_consumed
+        and not contract_failed
+        # A pending batch still checks for shutdown itself, before its first request.
+        and (ai_batch_resume or not total_result.interrupted)
+    ):
+        assert ai_adapter is not None
+        assert ai_batch is not None
+
+        batch_limiter = _ai_limiter(ai_config, sync.sync)
+
+        def deliver_batch_rows(
+            execution: AiBatchExecution, lifecycle: AiBatchLifecycle | None
+        ) -> _AiBatchDelivery:
+            return _deliver_ai_batch_execution(
+                execution,
+                sync=sync,
+                destination=destination,  # type: ignore[arg-type]
+                observer=observer,
+                total_result=total_result,
+                ai_cache=ai_cache,
+                started_at=started_at,
+                durable_cursor_value=durable_cursor_value,
+                sync_run_id=total_result.sync_run_id,
+                window_bounds=window_bounds,
+                window_upsert_key=window_upsert_key,
+                lifecycle=lifecycle,
+            )
+
+        def deliver_cached_rows(cached: tuple[AiBatchOutputRow, ...]) -> tuple[bool, str | None]:
+            # Never moves the watermark: rows with lower cursors may still be in the batch.
+            delivery = deliver_batch_rows(AiBatchExecution(cached, ()), None)
+            return delivery.completed, delivery.lowest_failed_cursor
+
+        execution = AiBatchLifecycle(
+            sync_name=sync.name,
+            run_id=total_result.sync_run_id or new_correlation_id(),
+            config=ai_config,
+            adapter=ai_adapter,
+            store=ai_batch,
+            cache=ai_cache,
+            retry_config=sync.sync.retry,
+            identity_fields=ai_identity_fields,
+            upsert_key=list(getattr(sync.destination, "upsert_key", [])),
+            request_fingerprint=lambda request: _ai_request_fingerprint(
+                ai_config, request, ai_prompt_source
+            ),
+            identity_digest=_ai_identity_digest,
+            output_is_valid=_ai_output_is_valid,
+            stop_event=stop_event,
+            prompt_template=ai_prompt_template,
+            prompt_source=ai_prompt_source,
+            delivery_scope=batch_delivery_scope(sync),
+            estimate_tokens=lambda request: _estimate_ai_tokens_with_policy(
+                ai_adapter, request, sync.sync.retry, batch_limiter
+            ),
+            clock=ai_batch_clock,
+            sleep=ai_batch_sleep,
+            deliver_cached=deliver_cached_rows,
+        ).execute(ai_batch_rows)
+        if ai_batch_resume:
+            total_result.rows_extracted = len(execution.successes) + len(execution.failures)
+            total_result.ai_rows = total_result.rows_extracted
+        interrupted = execution.interrupted
+        if execution.halted or execution.interrupted:
+            stream_consumed = False
+        else:
+            delivery = deliver_batch_rows(execution, execution.lifecycle)
+            stream_consumed = delivery.completed
+            new_cursor_value = delivery.cursor
+            notify_completion = delivery.notify_completion
+            if delivery.consumed:
+                ai_batch_lifecycle = execution.lifecycle
+            interrupted = (
+                not delivery.completed
+                and not delivery.consumed
+                and total_result.failed == 0
+                and stop_event is not None
+                and stop_event.is_set()
+            )
+        if interrupted:
+            total_result.interrupted = True
+            sync.sync._interrupted = True
+            observer.on_interrupted(sync.name, batches_processed)
+
     # Finalize staged destinations (upload file, trigger job, poll).
     # finalize() is authoritative for staged success/failed counts —
     # stage() only buffers, so records aren't "successful" until finalize.
@@ -4559,5 +4992,10 @@ def _run_sync_body(
         except BaseException as exc:
             _mark_post_load_replay_warning(exc, total_result, observer, sync.name)
             raise
+
+    if ai_batch_lifecycle is not None:
+        # Last on purpose: a crash before this line redelivers the paid results
+        # instead of losing them.
+        ai_batch_lifecycle.apply()
 
     return total_result

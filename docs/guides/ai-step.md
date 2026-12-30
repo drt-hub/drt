@@ -1,11 +1,11 @@
 # AI enrichment step (`sync.ai`)
 
-Status: **realtime executes for `drt run`; the Anthropic batch
-adapter is implemented, but batch engine execution remains fail-closed**. A realtime run renders the post-mask
+Status: **realtime and the one-batch Anthropic engine execute through `drt run`**. A realtime run renders the post-mask
 prompt, calls the configured Anthropic, Google Gemini, OpenAI, OpenAI-compatible,
 or experimental Claude Code provider per row, and merges the structured result
-under `row.ai`. `mode: batch` is currently a fail-closed engine seam: `drt run` rejects it before source
-extraction or any provider call. MCP and `drt serve` refuse syncs with `sync.ai` unless the
+under `row.ai`. `mode: batch` reads the complete source, persists one masked
+manifest, creates one Anthropic Message Batch, polls it, and delivers mapped
+results through the ordinary destination path. MCP and `drt serve` refuse syncs with `sync.ai` unless the
 server owner started them with `--allow-ai-execution`; with that flag, runs call
 the provider and dry runs call only its token-count endpoint. The `claude_code`
 provider is refused there even with the flag, because it spends the operator's
@@ -14,6 +14,9 @@ own Claude login; it runs only through `drt run`. `drt plan`/`drt apply`,
 fail-closed; they never call the model. `skip_unchanged` requires `sync.ai.key`
 or the destination's `upsert_key`; drt never hashes the whole row and uses the
 configured state's atomic AI sidecar.
+
+Batch mode also refuses `sync.match_policy` other than `upsert`, because a
+skipped row would discard its paid result.
 
 The durable PR 2 sidecar is an additive recovery capability, separate from the
 `skip_unchanged` cache and the frozen state protocol. It stores one atomic,
@@ -33,14 +36,18 @@ values outside the JSON data model. The sidecar cannot verify that the caller
 applied `sync.mask`, so operators must configure masking for every field that
 must not be retained there.
 Its lifecycle is `prepared → submitting → accepted → in_progress → ended →
-applied`; a lost create response becomes blocking `submission_unknown`. Active
-leases refuse a second claimant and expired leases may be reclaimed. The
-manifest is scrubbed when application reaches `applied`; warehouse state
+applied`; a lost create response becomes blocking `submission_unknown`. A
+process exit while the record is still `prepared` is recoverable: the next run
+atomically scrubs and replaces that never-submitted manifest before creating a
+new batch. Active leases refuse a second claimant and expired leases may be
+reclaimed. The
+manifest is scrubbed when application reaches `applied`. The initial sidecar
+expiry is 24 hours, but an `ended` batch with unconsumed results is retained for
+Anthropic's 29-day result-retention window so it remains resumable. Warehouse state
 backends remain unsupported because their sidecar compare-and-swap guarantees
 are not established. The Anthropic adapter's isolated create, status, streamed
-results and cancel operations are tested with `httpx.MockTransport`; engine
-submission, polling, result application and destination wiring remain
-fail-closed until a later PR.
+results and cancel operations, plus engine submission, polling, recovery and
+destination wiring, are tested with fake transports.
 
 The sidecar JSON has `schema_version: 1`; a missing or unknown version is a
 content-free, fail-closed error and there are no migrations. Its audit trail is
@@ -64,6 +71,50 @@ compare-and-swap fencing token, and write an audit event. Actor and reason
 references are limited to 256 characters. Reconciliation never submits a
 batch and is rejected from every other state. It is not exposed by a CLI in
 this PR.
+
+### Anthropic batch execution
+
+Batch mode is deliberately narrow: only `drt run` may submit it, and it refuses
+backfill, `--threads > 1`, staged destinations, `destination.manage_table`,
+`state.idempotency`, the audit trail, `incremental_strategy: diff`, and any
+configuration that would require more than one provider batch. It also accepts
+only the explicit keyed SQL allowlist: PostgreSQL, DuckDB, Snowflake,
+BigQuery, Databricks, and SQL Server, each with `destination.upsert_key`; the
+last five additionally require `destination.mode: merge`. ClickHouse,
+Redshift, files, storage, message/webhook/email, and every insert/append target
+are refused. `sync.mode: replace` and `sync.mode: mirror` are refused as
+destructive replay modes. The whole source is read and guarded before the create
+request. A known provider batch ID is
+saved before polling; a crash or destination failure resumes that same batch
+and never creates a replacement. An ambiguous create becomes
+`submission_unknown` and remains blocked until the sidecar is reconciled.
+
+Before creating a new provider batch, drt refuses the complete input when any
+`destination.upsert_key` column is NULL or when two rows have the same key
+tuple. The refusal happens before the provider submission, so it cannot create
+a paid batch. This check applies to composite keys as one tuple.
+
+`sync.hooks` cannot be combined with `sync.ai.mode: batch`. This is rejected
+during configuration validation and again at the engine boundary, before source
+extraction or any AI provider call.
+
+Delivery is at-least-once into the keyed target. A crash after a destination
+write, or a lease expiring during a long load, may replay a result; the
+allowlisted keyed upsert/merge target makes that replay converge. Under
+The `ended` sidecar is marked `applied` and cleaned only after every successful
+AI result has been delivered by the destination. Any destination failure keeps
+the paid batch pending, regardless of `on_error: skip` or `on_error: fail`; the
+watermark does not advance. The next run resumes that same provider batch and
+does not submit a new paid batch. Failed rows are recorded in the DLQ and the
+run emits a pending-batch warning; fix the cause and rerun, or explicitly
+discard the sidecar only after accepting that those failed rows will not be
+delivered. There is no dedicated discard command yet: for local state, remove
+`.drt/state/ai-batch/<sync>.json`; for GCS/S3, remove the equivalent object
+through the state backend after operator review.
+
+`drt run --dry-run` does not submit or poll a batch. Recovery CLI commands and
+live Anthropic smoke tests are not part of this engine slice. All automated
+coverage uses fake clients or `httpx.MockTransport`; no paid API call is made.
 
 ```yaml
 sync:
@@ -91,7 +142,7 @@ sync:
     prompt_cache: false       # cache only drt's stable system prefix
     concurrency: 4            # bounded per-sync worker count (1–32)
     max_output_tokens: 1024
-    # Anthropic Message Batches configuration seam (adapter exists; engine not wired)
+    # Anthropic Message Batches (one provider batch per sync)
     # mode: batch
     # batch:
     #   max_requests: 10000
@@ -144,8 +195,8 @@ are rejected.
 The block is strict: unknown fields, unsupported providers/modes, malformed
 Jinja, and invalid JSON Schema are rejected by `drt validate`. The reserved
 `mode: batch` is accepted only with `provider: anthropic`; its bounded
-`batch.max_requests` and positive `batch.poll_interval` settings are validated,
-but engine execution is not implemented yet. The isolated Anthropic adapter
+`batch.max_requests` and positive `batch.poll_interval` settings are validated.
+The engine and isolated Anthropic adapter
 checks provider request-count and serialized-body bounds, maps streamed results
 by custom_id, and reports ambiguous creation as delivery-unknown without an
 automatic retry. Batch mode also requires an atomic AI
@@ -317,8 +368,7 @@ watermarks. Content tracing and batch lifecycle spans are not enabled.
 The sidecar contains model output, which may be sensitive. Protect and retain
 it according to the configured state backend's security and retention policy;
 it is never written to the destination, plan payload, logs, run results, or
-DLQ. `drt state reset <sync>` clears the AI sidecar along with the selected
-state reset.
+DLQ.
 
 The provider contract is internal and provider-neutral. It covers request
 rendering, output schema, token estimation, error classification, usage

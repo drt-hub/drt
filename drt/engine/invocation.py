@@ -27,6 +27,7 @@ if TYPE_CHECKING:
     from drt.destinations.base import Destination, StagedDestination, SyncResult
     from drt.sources.base import Source
     from drt.state.ai import AiCacheStore
+    from drt.state.ai_batch import AiBatchStore
     from drt.state.audit_trail import ComplianceAuditTrail
     from drt.state.dlq import DlqBackend
     from drt.state.history import HistoryStore
@@ -69,6 +70,7 @@ class SyncInvocationContext:
     run_id: str = ""
     idempotency_ledger: IdempotencyLedger | None = None
     ai_cache: AiCacheStore | None = None
+    ai_batch: AiBatchStore | None = None
     audit_trail: ComplianceAuditTrail | None = None
     audit_fields: list[str] | None = None
     audit_retain_days: int = 30
@@ -170,6 +172,11 @@ def run_sync_once(
         entrypoint=ai_entry_point,
         execution_enabled=ctx.allow_ai_execution and not ctx.dry_run,
     )
+    if sync.sync.ai is not None and sync.sync.ai.mode == "batch" and ctx.ai_entry_point != "run":
+        raise ValueError(
+            "sync.ai mode: batch is supported only by `drt run`; MCP, serve, "
+            "library/orchestrator, plan/apply, and retry do not submit batches."
+        )
     get_permission_checker().check(PermissionAction.RUN, sync.name)
 
     destination = (destination_factory or _get_destination)(sync)
@@ -204,6 +211,7 @@ def run_sync_once(
         idempotency_ledger=ctx.idempotency_ledger,
         ai_client=ctx.ai_client,
         ai_cache=ctx.ai_cache,
+        ai_batch=ctx.ai_batch,
         audit_trail=ctx.audit_trail,
         audit_fields=ctx.audit_fields,
         audit_retain_days=ctx.audit_retain_days,
@@ -223,4 +231,5 @@ def run_sync_once(
         backfill_end=ctx.backfill_end if sync.sync.backfill is not None else None,
         ai_preview=ctx.verbose,
         allow_ai_execution=ctx.allow_ai_execution and not ctx.dry_run,
+        ai_entry_point=ctx.ai_entry_point,
     )
