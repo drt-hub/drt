@@ -30,6 +30,7 @@ from drt.config.hooks import (
     render_hook_sql,
     source_hook_type_supported,
     sync_hook_capability_errors,
+    validate_databricks_hook_sql_shape,
     validate_hook_sql_shape,
     validate_mysql_hook_sql_shape,
     validate_postgres_hook_sql_shape,
@@ -81,6 +82,15 @@ def _sync(*, hooks: dict | None = None, destination_type: str = "rest_api") -> S
             "schema": "PUBLIC",
             "table": "users",
             "warehouse": "COMPUTE_WH",
+        },
+        "databricks": {
+            "type": "databricks",
+            "host_env": "DB_HOST",
+            "http_path_env": "DB_HTTP_PATH",
+            "token_env": "DB_TOKEN",
+            "catalog": "main",
+            "schema": "default",
+            "table": "users",
         },
     }
     data: dict = {
@@ -169,6 +179,38 @@ def test_non_postgres_hook_phases_do_not_apply_destination_refresh_policy() -> N
     statement = HookStatement(sql='REFRESH MATERIALIZED VIEW CONCURRENTLY "audit_view"')
 
     assert statement.sql.endswith('"audit_view"')
+
+
+def test_databricks_post_load_requires_exactly_one_item() -> None:
+    with pytest.raises(ValidationError, match="exactly one hook item"):
+        _sync(
+            destination_type="databricks",
+            hooks={
+                "post_load": [
+                    {"sql": "UPDATE audit SET value = 1"},
+                    {"sql": "DELETE FROM audit"},
+                ]
+            },
+        )
+
+
+@pytest.mark.parametrize(
+    "sql",
+    ["SELECT 1", "CREATE TABLE audit (id INT)", "UPDATE audit SET value = 1; DELETE FROM audit"],
+)
+def test_databricks_hook_shape_rejects_everything_but_one_dml(sql: str) -> None:
+    with pytest.raises(HookSqlValidationError, match="Databricks hooks|one DML"):
+        validate_databricks_hook_sql_shape(sql)
+
+
+def test_databricks_hook_validation_rejects_non_dml() -> None:
+    sync = _sync(
+        destination_type="databricks",
+        hooks={"post_load": [{"sql": "SELECT 1"}]},
+    )
+
+    with pytest.raises(ValueError, match="Databricks hooks"):
+        ensure_hook_configuration(ProjectConfig(name="demo"), [sync], source_type="databricks")
 
 
 @pytest.mark.parametrize(
@@ -411,6 +453,7 @@ def test_source_and_destination_capability_matrices_are_exact() -> None:
         "sqlserver",
     }
     assert DESTINATION_HOOK_TYPES == {
+        "databricks",
         "mysql",
         "postgres",
         "snowflake",

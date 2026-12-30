@@ -167,8 +167,11 @@ destinations:
       - tests/integration/dwh/test_databricks_runtime_guards_smoke.py
       - tests/integration/dwh/test_databricks_warehouse_state_smoke.py
       - tests/integration/dwh/test_databricks_write_policy_smoke.py
+      - tests/unit/test_databricks_destination_hooks.py
+      - tests/integration/dwh/test_databricks_destination_hooks_smoke.py
     notes:
       - No destination manage_table field; managed-table primitives are source-side only.
+      - Databricks post_load accepts exactly one single INSERT/UPDATE/DELETE/MERGE statement. The server-side STATEMENT_TIMEOUT and native run-id tag path are unit-tested; the credential-gated smoke is not live-verified in this release. Single-statement ACID guarantees apply to Delta and managed Iceberg, not foreign or other non-transactional formats.
   bigquery:
     evidence_tier: live cloud smoke
     cells:
