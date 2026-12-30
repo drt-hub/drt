@@ -48,6 +48,17 @@ def _fake_connection() -> MagicMock:
     return conn
 
 
+def test_connection_string_program_name_is_not_overwritten(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MYSQL_DSN", "mysql://user:password@localhost/db?program_name=user-app")
+    config = _config(connection_string_env="MYSQL_DSN", host=None, dbname=None)
+    fake_pymysql = MagicMock()
+    monkeypatch.setitem(__import__("sys").modules, "pymysql", fake_pymysql)
+
+    MySQLDestination._connect(config, query_tags={"sync": "s"})
+
+    assert fake_pymysql.connect.call_args.kwargs["program_name"] == "user-app"
+
+
 # ---------------------------------------------------------------------------
 # Config validation
 # ---------------------------------------------------------------------------
@@ -1619,14 +1630,16 @@ SOME_MYSQL_CONFIG = _config()
 def test_mysql_dialect_connect_delegates_to_connect(monkeypatch: Any) -> None:
     calls: dict[str, Any] = {}
 
-    def _fake_connect(cfg: Any) -> str:
+    def _fake_connect(cfg: Any, **kwargs: Any) -> str:
         calls["cfg"] = cfg
+        calls["kwargs"] = kwargs
         return "CONN"
 
     monkeypatch.setattr(MySQLDestination, "_connect", staticmethod(_fake_connect))
     d = MySQLDestination()
     assert d._dialect_connect(SOME_MYSQL_CONFIG, {"sync": "users"}) == "CONN"
     assert calls["cfg"] is SOME_MYSQL_CONFIG
+    assert calls["kwargs"] == {"query_tags": {"sync": "users"}}
 
 
 def test_mysql_qualify_ident_delegates_to_quote_ident() -> None:
