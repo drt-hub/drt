@@ -371,6 +371,25 @@ sync:                       # optional: all fields have defaults
     compatible_profile: {strict_json_schema: true}  # required for openai_compatible
     # unknown fields are rejected; prompt sees the post-mask row only
     # skip_unchanged caches validated row.ai output in the atomic state sidecar
+    narrative:                 # ADR 0032 PR 1: validated configuration, not executable yet
+      input: prepared_rows     # only accepted input shape
+      prompt: "Summarize: {{ rows | tojson_safe }}"  # exactly one of prompt / prompt_file
+      # prompt_file: prompts/weekly-narrative.md  # bounded, project-relative UTF-8 Jinja file
+      output_schema: {type: object, properties: {narrative: {type: string}}, required: [narrative], additionalProperties: false}
+      order_by: [week, segment]  # or snapshot_key: unique_ordered_id
+      max_rows: 5000
+      max_chunks: 50
+      max_calls: 51
+      max_input_tokens: 100000
+      max_output_tokens: 512
+      max_total_output_tokens: 25600
+      skip_unchanged: false
+      key: weekly-summary       # required narrative product identity
+      on_error: skip            # skip | fail
+      delivery:                 # optional explicit delivery
+        type: run_artifact      # only accepted target in PR 1
+        path: narratives/{sync_name}/{sync_run_id}.json
+    # narrative execution fails closed before extraction/provider calls until a later ADR 0032 slice.
   metadata_columns:         # optional (#762): opt-in engine-injected bookkeeping columns {synced_at, run_id, sync_name}
     synced_at: _drt_synced_at  # UTC run-start timestamp, ISO 8601 — one value per run_sync() call, shared by every row it writes
     run_id: _drt_run_id        # CLI-invocation-level id; null for library callers of run_sync() that pass none

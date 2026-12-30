@@ -207,6 +207,17 @@
           "title": "Output Schema",
           "type": "object"
         },
+        "narrative": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiNarrativeConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
         "max_rows": {
           "default": 1000,
           "exclusiveMinimum": 0,
@@ -447,6 +458,183 @@
         "name"
       ],
       "title": "AiContextBlock",
+      "type": "object"
+    },
+    "AiNarrativeConfig": {
+      "additionalProperties": false,
+      "description": "Strict, configuration-only boundary for a run-level AI narrative.",
+      "oneOf": [
+        {
+          "not": {
+            "required": [
+              "prompt_file"
+            ]
+          },
+          "properties": {
+            "prompt": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "prompt"
+          ]
+        },
+        {
+          "not": {
+            "required": [
+              "prompt"
+            ]
+          },
+          "properties": {
+            "prompt_file": {
+              "type": "string"
+            }
+          },
+          "required": [
+            "prompt_file"
+          ]
+        }
+      ],
+      "properties": {
+        "input": {
+          "const": "prepared_rows",
+          "default": "prepared_rows",
+          "title": "Input",
+          "type": "string"
+        },
+        "prompt": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prompt"
+        },
+        "prompt_file": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Prompt File"
+        },
+        "output_schema": {
+          "additionalProperties": true,
+          "title": "Output Schema",
+          "type": "object"
+        },
+        "order_by": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "maxItems": 128,
+              "minItems": 1,
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Order By"
+        },
+        "snapshot_key": {
+          "anyOf": [
+            {
+              "minLength": 1,
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Snapshot Key"
+        },
+        "max_rows": {
+          "default": 5000,
+          "exclusiveMinimum": 0,
+          "title": "Max Rows",
+          "type": "integer"
+        },
+        "max_chunks": {
+          "default": 50,
+          "exclusiveMinimum": 0,
+          "title": "Max Chunks",
+          "type": "integer"
+        },
+        "max_calls": {
+          "default": 51,
+          "exclusiveMinimum": 0,
+          "title": "Max Calls",
+          "type": "integer"
+        },
+        "max_input_tokens": {
+          "default": 100000,
+          "exclusiveMinimum": 0,
+          "title": "Max Input Tokens",
+          "type": "integer"
+        },
+        "max_output_tokens": {
+          "default": 512,
+          "exclusiveMinimum": 0,
+          "title": "Max Output Tokens",
+          "type": "integer"
+        },
+        "max_total_output_tokens": {
+          "default": 25600,
+          "exclusiveMinimum": 0,
+          "title": "Max Total Output Tokens",
+          "type": "integer"
+        },
+        "skip_unchanged": {
+          "default": false,
+          "title": "Skip Unchanged",
+          "type": "boolean"
+        },
+        "key": {
+          "minLength": 1,
+          "title": "Key",
+          "type": "string"
+        },
+        "on_error": {
+          "default": "skip",
+          "enum": [
+            "skip",
+            "fail"
+          ],
+          "title": "On Error",
+          "type": "string"
+        },
+        "delivery": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/NarrativeDeliveryConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        }
+      },
+      "required": [
+        "output_schema",
+        "key"
+      ],
+      "title": "AiNarrativeConfig",
       "type": "object"
     },
     "AirtableDestinationConfig": {
@@ -4114,6 +4302,29 @@
         "upsert_key"
       ],
       "title": "MySQLDestinationConfig",
+      "type": "object"
+    },
+    "NarrativeDeliveryConfig": {
+      "additionalProperties": false,
+      "description": "Explicit delivery target for a future run-level narrative.",
+      "properties": {
+        "type": {
+          "const": "run_artifact",
+          "title": "Type",
+          "type": "string"
+        },
+        "path": {
+          "maxLength": 1024,
+          "minLength": 1,
+          "title": "Path",
+          "type": "string"
+        }
+      },
+      "required": [
+        "type",
+        "path"
+      ],
+      "title": "NarrativeDeliveryConfig",
       "type": "object"
     },
     "NotNullTest": {

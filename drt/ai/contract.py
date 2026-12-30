@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from typing import Any, Literal, NoReturn, Protocol, runtime_checkable
 
 from drt._redaction import redact_error_text
-from drt.config.ai import AiConfig
+from drt.config.ai import AiConfig, AiNarrativeConfig
 from drt.config.ai_prompt import context_preamble
 from drt.config.models import SyncConfig
 
@@ -158,6 +158,20 @@ class BatchCapableAiClient(AiClient, Protocol):
     ) -> Iterator[AiBatchResult]: ...
 
 
+@runtime_checkable
+class NarrativeCapableAiClient(AiClient, Protocol):
+    """Optional capability for the future run-level narrative lifecycle.
+
+    The seam is additive to the frozen ``AiClient`` contract. No current
+    provider advertises it and narrative execution remains fail-closed until
+    the snapshot, reduction, delivery and replay lifecycle is implemented.
+    """
+
+    def render_narrative_request(
+        self, config: AiConfig, narrative: AiNarrativeConfig, prompt: str
+    ) -> AiRequest: ...
+
+
 @dataclass
 class FakeAiClient:
     """Deterministic client for unit and contract tests."""
@@ -220,6 +234,11 @@ def ensure_ai_execution_allowed(
     # only a parsed AiConfig can authorize this gate.
     if ai is None or not isinstance(ai, AiConfig):
         return
+    if ai.narrative is not None:
+        raise ValueError(
+            "sync.ai.narrative execution is not implemented yet; no source extraction or "
+            "provider call was made."
+        )
     if entrypoint in {"plan", "apply"}:
         raise ValueError(
             "sync.ai is not executable by drt plan/apply; plan/apply never calls the model."
