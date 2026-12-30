@@ -50,6 +50,7 @@ Example sync YAML:
 from __future__ import annotations
 
 import hashlib
+import importlib
 import json
 import logging
 import re
@@ -98,11 +99,10 @@ def _is_databricks_connection_loss(exc: BaseException) -> bool:
     """Recognize transport/service failures whose DML delivery is ambiguous."""
     if _is_databricks_statement_timeout(exc):
         return False
-    dbsql_exc: Any = None
     try:
-        from databricks.sql import exc as dbsql_exc  # type: ignore[import-untyped]
+        dbsql_exc: Any = getattr(importlib.import_module("databricks.sql"), "exc", None)
     except ImportError:
-        pass
+        dbsql_exc = None
     driver_classes = tuple(
         cls
         for cls in (
