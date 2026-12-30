@@ -1043,15 +1043,6 @@ def run(
                 console.print("[dim]No syncs found in syncs/. Add .yml files to get started.[/dim]")
             raise typer.Exit()
 
-        if threads > 1 and any(
-            selected.sync.ai is not None and selected.sync.ai.mode == "batch" for selected in syncs
-        ):
-            print_error(
-                "sync.ai mode: batch refuses `drt run --threads > 1`; provider batches "
-                "must have one sync in flight at a time."
-            )
-            raise typer.Exit(1)
-
         try:
             if state is not None:
                 from drt.cli._state_selection import load_state_diff
@@ -1090,6 +1081,15 @@ def run(
                     f"[dim]--failed: re-running {len(syncs)} sync(s): "
                     f"{', '.join(s.name for s in syncs)}[/dim]"
                 )
+
+        if threads > 1 and any(
+            selected.sync.ai is not None and selected.sync.ai.mode == "batch" for selected in syncs
+        ):
+            print_error(
+                "sync.ai mode: batch refuses `drt run --threads > 1`; provider batches "
+                "must have one sync in flight at a time."
+            )
+            raise typer.Exit(1)
 
         from drt.ai import ensure_ai_execution_allowed
 

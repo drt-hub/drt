@@ -197,6 +197,12 @@ def test_poll_interval_is_not_a_batch_fingerprint_field() -> None:
     ) == batch_config_fingerprint(_config(batch={"max_requests": 10, "poll_interval": "10m"}))
 
 
+def test_moving_the_api_key_variable_does_not_strand_a_pending_batch() -> None:
+    assert batch_config_fingerprint(
+        _config(auth={"api_key_env": "OLD_KEY"})
+    ) == batch_config_fingerprint(_config(auth={"api_key_env": "NEW_KEY"}))
+
+
 def test_delivery_unknown_blocks_resubmission(tmp_path: Path) -> None:
     class _UnknownClient(_BatchClient):
         def submit_batch(self, requests: list[tuple[str, AiRequest]]) -> AiBatchHandle:

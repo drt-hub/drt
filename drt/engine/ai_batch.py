@@ -132,7 +132,6 @@ def batch_config_fingerprint(
         "output_schema": config.output_schema,
         "max_output_tokens": config.max_output_tokens,
         "prompt_cache": config.prompt_cache,
-        "auth": config.auth.model_dump(mode="json") if config.auth is not None else None,
         # sync.ai.batch only holds polling and size limits; changing those must not
         # strand a paid provider result.
         "delivery": delivery_scope,
