@@ -14,6 +14,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    StrictInt,
     StrictStr,
     field_validator,
     model_validator,
@@ -53,6 +54,10 @@ _PROVIDER_DEFAULT_API_KEY_ENVS = {
     "openai": "OPENAI_API_KEY",
 }
 _OPENAI_BASE_URL = "https://api.openai.com/v1"
+_NARRATIVE_PATH_PLACEHOLDER_RE = re.compile(r"\{([^{}]+)\}")
+_NARRATIVE_CREDENTIAL_PATH_RE = re.compile(
+    r"(?:api[_-]?key|credential|password|secret|token)", re.IGNORECASE
+)
 
 
 def _format_keyword_path(schema: Any, path: str = "$") -> str | None:
@@ -187,6 +192,165 @@ class AiContextBlock(BaseModel):
         return normalized
 
 
+class NarrativeDeliveryConfig(BaseModel):
+    """Explicit delivery target for a future run-level narrative."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["run_artifact"]
+    path: StrictStr = Field(min_length=1, max_length=1024)
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, value: str) -> str:
+        _, normalized = _normalise_relative_path(
+            value,
+            field_name="narrative.delivery.path",
+        )
+        placeholders = _NARRATIVE_PATH_PLACEHOLDER_RE.findall(normalized)
+        if any(name not in {"sync_name", "sync_run_id"} for name in placeholders):
+            raise ValueError(
+                "sync.ai.narrative.delivery.path may use only {sync_name} and {sync_run_id}."
+            )
+        if "sync_name" not in placeholders or "sync_run_id" not in placeholders:
+            raise ValueError(
+                "sync.ai.narrative.delivery.path must include both {sync_name} and "
+                "{sync_run_id} for a run-scoped artifact."
+            )
+        if not normalized.lower().endswith(".json"):
+            raise ValueError("sync.ai.narrative.delivery.path must name a .json artifact.")
+        path_without_placeholders = _NARRATIVE_PATH_PLACEHOLDER_RE.sub("", normalized)
+        if _NARRATIVE_CREDENTIAL_PATH_RE.search(path_without_placeholders):
+            raise ValueError(
+                "sync.ai.narrative.delivery.path must not contain credential-like path names."
+            )
+        return normalized
+
+
+class AiNarrativeConfig(BaseModel):
+    """Strict, configuration-only boundary for a run-level AI narrative."""
+
+    model_config = ConfigDict(
+        extra="forbid",
+        json_schema_extra={
+            "oneOf": [
+                {
+                    "required": ["prompt"],
+                    "properties": {"prompt": {"type": "string"}},
+                    "not": {"required": ["prompt_file"]},
+                },
+                {
+                    "required": ["prompt_file"],
+                    "properties": {"prompt_file": {"type": "string"}},
+                    "not": {"required": ["prompt"]},
+                },
+            ]
+        },
+    )
+
+    input: Literal["prepared_rows"] = "prepared_rows"
+    prompt: str | None = Field(default=None, min_length=1)
+    prompt_file: StrictStr | None = Field(default=None, min_length=1)
+    output_schema: dict[str, Any]
+    order_by: list[StrictStr] | None = Field(default=None, min_length=1, max_length=128)
+    snapshot_key: StrictStr | None = Field(default=None, min_length=1)
+    max_rows: StrictInt = Field(default=5000, gt=0)
+    max_chunks: StrictInt = Field(default=50, gt=0)
+    max_calls: StrictInt = Field(default=51, gt=0)
+    max_input_tokens: StrictInt = Field(default=100_000, gt=0)
+    max_output_tokens: StrictInt = Field(default=512, gt=0)
+    max_total_output_tokens: StrictInt = Field(default=25_600, gt=0)
+    skip_unchanged: bool = False
+    key: StrictStr = Field(min_length=1)
+    on_error: Literal["skip", "fail"] = "skip"
+    delivery: NarrativeDeliveryConfig | None = None
+    _prompt_file_info: PromptFileInfo | None = PrivateAttr(default=None)
+
+    @model_validator(mode="before")
+    @classmethod
+    def _require_one_prompt_source(cls, value: Any) -> Any:
+        if not isinstance(value, dict):
+            return value
+        has_prompt = value.get("prompt") is not None
+        has_prompt_file = value.get("prompt_file") is not None
+        if has_prompt == has_prompt_file:
+            raise ValueError("sync.ai.narrative requires exactly one of prompt or prompt_file.")
+        return value
+
+    @field_validator("prompt")
+    @classmethod
+    def _validate_prompt(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        try:
+            validate_sandboxed_template_syntax(value)
+        except ValueError as exc:
+            raise ValueError(f"sync.ai.narrative.prompt: {exc}") from None
+        return value
+
+    @field_validator("prompt_file")
+    @classmethod
+    def _validate_prompt_file_shape(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        _, normalized = _normalise_relative_path(
+            value,
+            field_name="narrative.prompt_file",
+        )
+        return normalized
+
+    @field_validator("output_schema")
+    @classmethod
+    def _validate_output_schema(cls, value: dict[str, Any]) -> dict[str, Any]:
+        try:
+            Draft202012Validator.check_schema(value)
+        except Exception:
+            raise ValueError(
+                "sync.ai.narrative.output_schema must be a valid JSON Schema."
+            ) from None
+        if value.get("type") != "object":
+            raise ValueError("sync.ai.narrative.output_schema must describe a JSON object.")
+        format_path = _format_keyword_path(value)
+        if format_path is not None:
+            raise ValueError(
+                "sync.ai.narrative.output_schema does not support 'format' constraints; "
+                f"found {format_path}."
+            )
+        return value
+
+    @field_validator("order_by")
+    @classmethod
+    def _validate_order_by(cls, value: list[str] | None) -> list[str] | None:
+        if value is None:
+            return None
+        if any(not field.strip() for field in value):
+            raise ValueError("sync.ai.narrative.order_by fields must not be blank.")
+        if len(value) != len(set(value)):
+            raise ValueError("sync.ai.narrative.order_by fields must be unique.")
+        return value
+
+    @field_validator("snapshot_key", "key")
+    @classmethod
+    def _validate_identity_field(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip():
+            raise ValueError("sync.ai.narrative identity fields must not be blank.")
+        return value
+
+    @model_validator(mode="after")
+    def _validate_order_contract(self) -> AiNarrativeConfig:
+        if self.order_by is None and self.snapshot_key is None:
+            raise ValueError(
+                "sync.ai.narrative requires order_by or snapshot_key for deterministic input."
+            )
+        if self.max_total_output_tokens < self.max_output_tokens:
+            raise ValueError(
+                "sync.ai.narrative.max_total_output_tokens must be at least max_output_tokens."
+            )
+        return self
+
+
 class AiConfig(BaseModel):
     """The provider-neutral, phase-one ``sync.ai`` configuration boundary."""
 
@@ -220,6 +384,7 @@ class AiConfig(BaseModel):
     prompt_file: StrictStr | None = Field(default=None, min_length=1)
     context: list[AiContextBlock] = Field(default_factory=list, max_length=MAX_CONTEXT_BLOCKS)
     output_schema: dict[str, Any]
+    narrative: AiNarrativeConfig | None = None
     max_rows: int = Field(default=1000, gt=0)
     max_input_tokens: int = Field(default=200_000, gt=0)
     skip_unchanged: bool = False
@@ -359,6 +524,11 @@ class AiConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_provider_config(self) -> AiConfig:
+        if self.narrative is not None and self.mode != "realtime":
+            raise ValueError(
+                "sync.ai.narrative cannot be combined with sync.ai.mode: batch; "
+                "narrative execution is realtime-only in the first slice."
+            )
         if self.mode == "batch":
             if self.provider != "anthropic":
                 raise ValueError("sync.ai.mode: batch is supported only with provider: anthropic.")

@@ -38,7 +38,9 @@ def test_audit_asymmetries_are_reflected_in_runtime_matrix() -> None:
     assert rows["sqlserver"].mirror == "destination; no scope"
     for name in ("snowflake", "databricks", "bigquery"):
         assert rows[name].managed_tables == "no"
-    assert rows["postgres"].hooks == "pre_extract + post_load"
+    for name in ("postgres", "mysql"):
+        assert rows[name].hooks == "pre_extract + post_load"
+    assert rows["snowflake"].hooks == "post_load"
     for name in ("postgres", "snowflake", "databricks", "bigquery"):
         assert rows[name].warehouse_state == "yes (state / history / DLQ)"
     for name in ("duckdb", "sqlserver", "clickhouse", "mysql"):

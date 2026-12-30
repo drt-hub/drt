@@ -46,7 +46,6 @@ from drt.config.ai_prompt import (
 from drt.config.base import QueryTaggingConfig
 from drt.config.duration import parse_duration
 from drt.config.hooks import (
-    BIGQUERY_SOURCE_HOOKS_UNSUPPORTED,
     HookPhase,
     destination_hook_type_supported,
     ensure_sync_hook_capabilities,
@@ -65,6 +64,7 @@ from drt.destinations.base import (
     SyncResult,
     ensure_windowed_backfill_destination,
     is_sql_hook_destination,
+    writes_disabled_reason,
 )
 from drt.destinations.lookup import (
     apply_lookups,
@@ -188,8 +188,6 @@ def ensure_sync_hooks_allowed(
     has_project_hooks = project is not None and bool(project.on_run_start or project.on_run_end)
     has_pre_extract_hook = bool(sync.sync.hooks is not None and sync.sync.hooks.pre_extract)
     has_post_load_hook = bool(sync.sync.hooks is not None and sync.sync.hooks.post_load)
-    if source_type == "bigquery" and (has_project_hooks or has_pre_extract_hook):
-        raise ValueError(BIGQUERY_SOURCE_HOOKS_UNSUPPORTED)
     if full_refresh and (has_project_hooks or has_pre_extract_hook):
         raise ValueError(
             f"--full-refresh is not allowed for sync {sync.name!r} when source hooks "
@@ -1493,11 +1491,28 @@ def run_sync(
         Aggregated SyncResult across all batches, with ``run_id`` and
         ``sync_run_id`` stamped on it.
     """
+    # A config-only destination can be reached without destination.load() when
+    # extraction yields no rows or every row is filtered before loading. Fail
+    # closed before touching the source so an unsupported write path cannot be
+    # reported as a successful run or advance state through the observer.
+    writes_blocker = writes_disabled_reason(destination, sync.destination.type)
+    if writes_blocker is not None:
+        raise RuntimeError(
+            f"{writes_blocker} {('dry-run and ' if dry_run else '')}execution is unavailable."
+        )
+
     # ``load_syncs`` validates and records this metadata, but run_sync is also
     # a public library/orchestrator entry point.  Re-validate there before any
     # source extraction or model setup so an unvalidated or changed prompt file
     # always fails closed before provider spend.
     ai_config = sync.sync.ai
+    if ai_config is not None and ai_config.narrative is not None:
+        ensure_ai_execution_allowed(
+            sync,
+            dry_run=dry_run,
+            entrypoint="run" if allow_ai_execution else "library",
+            execution_enabled=allow_ai_execution,
+        )
     if ai_config is not None and ai_config.prompt_file is not None:
         load_prompt_file(
             project_dir,

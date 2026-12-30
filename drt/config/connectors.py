@@ -56,6 +56,7 @@ DESTINATIONS = [
     ("parquet", "Parquet"),
     ("pipedrive", "Pipedrive"),
     ("postgres", "PostgreSQL"),
+    ("redshift", "Redshift"),
     ("rest_api", "REST API"),
     ("s3", "Amazon S3"),
     ("salesforce_bulk", "Salesforce Bulk"),

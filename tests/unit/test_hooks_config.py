@@ -15,7 +15,6 @@ from typer.testing import CliRunner
 from drt.cli._plan_runner import environment_fingerprint
 from drt.cli.main import app
 from drt.config.hooks import (
-    BIGQUERY_SOURCE_HOOKS_UNSUPPORTED,
     DESTINATION_HOOK_TYPES,
     SOURCE_HOOK_TYPES,
     HookSqlValidationError,
@@ -34,6 +33,7 @@ from drt.config.hooks import (
     validate_hook_sql_shape,
     validate_mysql_hook_sql_shape,
     validate_postgres_hook_sql_shape,
+    validate_snowflake_hook_sql_shape,
 )
 from drt.config.models import ProjectConfig, SyncConfig
 from drt.config.parser import (
@@ -71,6 +71,16 @@ def _sync(*, hooks: dict | None = None, destination_type: str = "rest_api") -> S
             "dbname": "drt",
             "table": "users",
             "upsert_key": ["id"],
+        },
+        "snowflake": {
+            "type": "snowflake",
+            "account_env": "SF_ACCOUNT",
+            "user_env": "SF_USER",
+            "password_env": "SF_PASSWORD",
+            "database": "ANALYTICS",
+            "schema": "PUBLIC",
+            "table": "users",
+            "warehouse": "COMPUTE_WH",
         },
     }
     data: dict = {
@@ -391,6 +401,7 @@ sync:
 
 def test_source_and_destination_capability_matrices_are_exact() -> None:
     assert SOURCE_HOOK_TYPES == {
+        "bigquery",
         "databricks",
         "duckdb",
         "mysql",
@@ -402,24 +413,25 @@ def test_source_and_destination_capability_matrices_are_exact() -> None:
     assert DESTINATION_HOOK_TYPES == {
         "mysql",
         "postgres",
+        "snowflake",
     }
 
 
-def test_bigquery_source_hooks_are_not_a_capability() -> None:
+def test_bigquery_source_hooks_are_a_capability() -> None:
     sync = _sync(hooks={"pre_extract": [{"sql": "SELECT 1"}]})
 
     errors = hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="bigquery")
 
-    assert source_hook_type_supported("bigquery") is False
-    assert errors == {"users": [BIGQUERY_SOURCE_HOOKS_UNSUPPORTED]}
+    assert source_hook_type_supported("bigquery") is True
+    assert errors == {}
 
 
-def test_bigquery_project_hooks_are_rejected_by_validation() -> None:
+def test_bigquery_project_hooks_remain_rejected_until_run_hooks_are_implemented() -> None:
     project = ProjectConfig.model_validate({"name": "demo", "on_run_start": [{"sql": "SELECT 1"}]})
 
     errors = hook_validation_errors(project, [_sync()], source_type="bigquery")
 
-    assert errors == {"drt_project": [BIGQUERY_SOURCE_HOOKS_UNSUPPORTED]}
+    assert errors == {"drt_project": ["on_run_start hooks are not executed yet."]}
 
 
 @pytest.mark.parametrize("source_type", sorted(SOURCE_HOOK_TYPES))
@@ -579,6 +591,67 @@ def test_postgres_destination_hook_validation_accepts_one_trailing_semicolon() -
     )
 
     assert not hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="postgres")
+
+
+def test_snowflake_destination_hook_validation_accepts_only_single_dml() -> None:
+    sync = _sync(
+        hooks={
+            "post_load": [
+                {"sql": "WITH source AS (SELECT 1) INSERT INTO audit SELECT * FROM source"}
+            ]
+        },
+        destination_type="snowflake",
+    )
+
+    assert not hook_validation_errors(ProjectConfig(name="demo"), [sync], source_type="postgres")
+
+    rejected = _sync(
+        hooks={"post_load": [{"sql": "CALL refresh_serving_view()"}]},
+        destination_type="snowflake",
+    )
+    errors = hook_validation_errors(ProjectConfig(name="demo"), [rejected], source_type="postgres")
+    assert "only INSERT, UPDATE, DELETE, or MERGE" in " ".join(errors["users"])
+
+
+@pytest.mark.parametrize("sql", ["SELECT 1; SELECT 2", "UPDATE audit SET value = ';'"])
+def test_snowflake_hook_shape_rejects_unsafe_statement_text(sql: str) -> None:
+    with pytest.raises(HookSqlValidationError):
+        validate_snowflake_hook_sql_shape(sql)
+
+
+@pytest.mark.parametrize(
+    ("sql", "message"),
+    [
+        (
+            "-- hidden comment\nINSERT INTO audit VALUES (1)",
+            "Snowflake hook statements must not start with a SQL comment; "
+            "put the statement keyword first.",
+        ),
+        (
+            "123",
+            "Snowflake hooks support only INSERT, UPDATE, DELETE, or MERGE statements.",
+        ),
+        (
+            "WITH cte AS (SELECT 'INSERT ''UPDATE''' AS \"MERGE\"\"name\") SELECT 1",
+            "Snowflake hooks support only INSERT, UPDATE, DELETE, or MERGE statements.",
+        ),
+        (
+            "WITH cte AS (SELECT 1) -- INSERT\nSELECT 1",
+            "Snowflake hooks support only INSERT, UPDATE, DELETE, or MERGE statements.",
+        ),
+        (
+            "WITH cte AS (SELECT 1) /* DELETE */ SELECT 1",
+            "Snowflake hooks support only INSERT, UPDATE, DELETE, or MERGE statements.",
+        ),
+    ],
+)
+def test_snowflake_hook_shape_rejects_unsafe_statement_shapes_with_clear_messages(
+    sql: str, message: str
+) -> None:
+    with pytest.raises(HookSqlValidationError) as raised:
+        validate_snowflake_hook_sql_shape(sql)
+
+    assert str(raised.value) == message
 
 
 @pytest.mark.parametrize(

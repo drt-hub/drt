@@ -106,6 +106,11 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
         "Only `mode: insert` (append-only) can be planned. `merge`, mirror and replace need a "
         "target read that BigQuery does not implement yet.",
     ),
+    "redshift": PlanCoverage(
+        "unavailable",
+        "Redshift destination writes are not implemented yet; PR slice 1 only establishes "
+        "configuration and driver wiring.",
+    ),
     "airtable": PlanCoverage("needs-api-diff", _API),
     "elasticsearch": PlanCoverage("needs-api-diff", _API),
     "google_sheets": PlanCoverage("needs-api-diff", _API),

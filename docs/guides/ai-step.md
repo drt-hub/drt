@@ -1,11 +1,10 @@
 # AI enrichment step (`sync.ai`)
 
-Status: **realtime executes for `drt run`; batch configuration is accepted but
-batch execution is not implemented yet**. A realtime run renders the post-mask
+Status: **realtime executes for `drt run`; the Anthropic batch
+adapter is implemented, but batch engine execution remains fail-closed**. A realtime run renders the post-mask
 prompt, calls the configured Anthropic, Google Gemini, OpenAI, OpenAI-compatible,
 or experimental Claude Code provider per row, and merges the structured result
-under `row.ai`. `mode: batch` is currently a fail-closed seam for the future
-Anthropic Message Batches implementation: `drt run` rejects it before source
+under `row.ai`. `mode: batch` is currently a fail-closed engine seam: `drt run` rejects it before source
 extraction or any provider call. MCP and `drt serve` refuse syncs with `sync.ai` unless the
 server owner started them with `--allow-ai-execution`; with that flag, runs call
 the provider and dry runs call only its token-count endpoint. The `claude_code`
@@ -15,6 +14,56 @@ own Claude login; it runs only through `drt run`. `drt plan`/`drt apply`,
 fail-closed; they never call the model. `skip_unchanged` requires `sync.ai.key`
 or the destination's `upsert_key`; drt never hashes the whole row and uses the
 configured state's atomic AI sidecar.
+
+The durable PR 2 sidecar is an additive recovery capability, separate from the
+`skip_unchanged` cache and the frozen state protocol. It stores one atomic,
+sync-scoped pending record under `.drt/state/ai-batch/` for local state, or the
+equivalent conditional object-store namespace for GCS/S3. Its
+`AiBatchPostMaskRow` snapshot is by contract the complete user row after
+`sync.mask`; it is not a generic request or provider-payload container.
+`sync.mask` transforms only configured fields, so columns not selected for
+masking remain verbatim in the snapshot. The local sidecar therefore may
+persist any such unmasked user column at
+`.drt/state/ai-batch/<sync>.json`; GCS and S3 use the equivalent conditional
+object-store namespace. The record contains only that snapshot, strict JSON
+cursor/identity metadata, opaque custom IDs, run/config fingerprints, provider
+batch ID when known, and lease timestamps. Unknown record fields are rejected,
+and snapshots/cursors reject tuples, sets, bytes, non-finite numbers, and other
+values outside the JSON data model. The sidecar cannot verify that the caller
+applied `sync.mask`, so operators must configure masking for every field that
+must not be retained there.
+Its lifecycle is `prepared → submitting → accepted → in_progress → ended →
+applied`; a lost create response becomes blocking `submission_unknown`. Active
+leases refuse a second claimant and expired leases may be reclaimed. The
+manifest is scrubbed when application reaches `applied`; warehouse state
+backends remain unsupported because their sidecar compare-and-swap guarantees
+are not established. The Anthropic adapter's isolated create, status, streamed
+results and cancel operations are tested with `httpx.MockTransport`; engine
+submission, polling, result application and destination wiring remain
+fail-closed until a later PR.
+
+The sidecar JSON has `schema_version: 1`; a missing or unknown version is a
+content-free, fail-closed error and there are no migrations. Its audit trail is
+limited to 8 entries. Applied-row identity history is stored as an identity
+count plus a SHA-256 digest, never as a per-row hash list. Manifest cursors are
+only `null`, a string of at most 1024 characters, an integer, or a finite
+floating-point value; a two-value window must use explicit typed fields rather
+than a cursor collection.
+
+`submission_unknown` has an operator-only reconciliation capability in the
+sidecar. The operator may confirm that the provider accepted the batch (and
+must supply its provider batch ID), or confirm that it was never submitted;
+the latter moves the record to `expired` so normal cleanup/recycle can proceed.
+Accepted reconciliation restores the original record lifetime from the
+reconciliation time. An expired record that still has a provider batch ID may
+only be cleaned up/recycled with `provider_batch_terminal=True`, after the
+operator has confirmed that provider batch is terminal; that confirmation is
+recorded in the cleanup audit event.
+Both choices require bounded, non-empty actor and reason references, use a
+compare-and-swap fencing token, and write an audit event. Actor and reason
+references are limited to 256 characters. Reconciliation never submits a
+batch and is rejected from every other state. It is not exposed by a CLI in
+this PR.
 
 ```yaml
 sync:
@@ -42,7 +91,7 @@ sync:
     prompt_cache: false       # cache only drt's stable system prefix
     concurrency: 4            # bounded per-sync worker count (1–32)
     max_output_tokens: 1024
-    # Anthropic Message Batches configuration seam (accepted, not executable yet)
+    # Anthropic Message Batches configuration seam (adapter exists; engine not wired)
     # mode: batch
     # batch:
     #   max_requests: 10000
@@ -96,7 +145,10 @@ The block is strict: unknown fields, unsupported providers/modes, malformed
 Jinja, and invalid JSON Schema are rejected by `drt validate`. The reserved
 `mode: batch` is accepted only with `provider: anthropic`; its bounded
 `batch.max_requests` and positive `batch.poll_interval` settings are validated,
-but execution is not implemented yet. Batch mode also requires an atomic AI
+but engine execution is not implemented yet. The isolated Anthropic adapter
+checks provider request-count and serialized-body bounds, maps streamed results
+by custom_id, and reports ambiguous creation as delivery-unknown without an
+automatic retry. Batch mode also requires an atomic AI
 sidecar-capable state backend (local, GCS, or S3), rejects replace/mirror and
 append-only destinations, and is never allowed with `drt apply --exact`.
 top-level `ai` row namespace cannot be used by declared columns, mappings, or
@@ -747,13 +799,60 @@ There is also no built-in run-level narrative over an arbitrary collection of
 rows. ADR 0028's fourth amendment explicitly defers that separate aggregation,
 budgeting, caching, and delivery lifecycle.
 
-This feature does not produce a narrative for the run as a whole. A run-level
-narrative over many rows is **not supported**: it would require a defined
-aggregation phase, row-order/snapshot contract, second token and output
-budget, bounded chunking or reduction, cache identity, and a delivery target
-with its own privacy and retry semantics. That is a new run lifecycle rather
-than another per-row output field, and is explicitly deferred by ADR 0028's
-fourth amendment, section 3.
+## Run-level narrative configuration (v1.6, configuration only)
+
+ADR 0032 defines a separate run-level narrative boundary. PR 1 accepts the
+configuration but does not execute it yet. A configured narrative therefore
+fails closed before source extraction and before any provider call; use the
+ordinary aggregate-row recipe above for an executable narrative today.
+
+The accepted shape is intentionally bounded and explicit:
+
+```yaml
+sync:
+  ai:
+    # The ordinary per-row AI fields remain present for the existing step.
+    provider: anthropic
+    model: claude-sonnet-5-5
+    prompt: "unused by the narrative boundary"
+    output_schema: {type: object}
+    narrative:
+      input: prepared_rows
+      prompt_file: prompts/weekly-segment-narrative.md
+      output_schema:
+        type: object
+        properties:
+          narrative: {type: string}
+        required: [narrative]
+        additionalProperties: false
+      order_by: [week, segment]
+      max_rows: 5000
+      max_chunks: 50
+      max_calls: 51
+      max_input_tokens: 100000
+      max_output_tokens: 512
+      max_total_output_tokens: 25600
+      skip_unchanged: true
+      key: weekly-segment-distribution
+      on_error: skip
+      delivery:
+        type: run_artifact
+        path: narratives/{sync_name}/{sync_run_id}.json
+```
+
+Only `input: prepared_rows` and `delivery.type: run_artifact` are accepted in
+this slice. The prompt source must be exactly one inline Jinja template or a
+bounded UTF-8 project-relative `prompt_file`; absolute paths, URIs, traversal,
+symlinks, interpolation in file paths, and credential-like artifact paths are
+rejected. `order_by` or `snapshot_key` is required so later execution cannot
+rely on source arrival order. Artifact paths must include both run-scoped
+placeholders and end in `.json`.
+
+`row_ai_outputs`, dynamic retrieval, remote prompts, additional destinations,
+and narrative execution are not part of PR 1. The additive
+`NarrativeCapableAiClient` seam is present for the later chunk/reduce lifecycle;
+the frozen `Source`, `Destination`, `StateManager`, and existing `AiClient`
+Protocol surfaces remain unchanged.
 
 ## Google Gemini provider
 
