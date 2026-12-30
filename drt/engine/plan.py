@@ -525,10 +525,11 @@ def unsupported_reason(sync: Any) -> str | None:
     the answer is "unavailable, with a reason" rather than a best effort.
     """
     options = sync.sync
-    if getattr(sync.destination, "type", None) == "redshift":
+    if getattr(getattr(sync, "destination", None), "type", None) == "redshift":
         return (
-            "Redshift destination planning is not supported in ADR 0029 PR slice 2; "
-            "append INSERT is write-only and plan/dry-run must not inspect or mutate the target."
+            "Redshift destination does not support writes through plan/dry-run in ADR 0029 "
+            "PR slice 2; append INSERT is write-only and planning must not inspect or mutate "
+            "the target."
         )
     if getattr(options, "backfill", None) is not None:
         return (

@@ -124,7 +124,10 @@ class _DriverCursor:
 
     def execute(self, statement: str, params: Any = None) -> None:
         self.calls.append((statement, params))
-        if self.fail_if is not None and self.fail_if(statement, params):
+        failure = self.fail_if(statement, params) if self.fail_if is not None else False
+        if isinstance(failure, BaseException):
+            raise failure
+        if failure:
             raise RuntimeError("constraint violation")
 
     def close(self) -> None:
@@ -174,9 +177,7 @@ def test_insert_uses_quoted_parameterized_multi_row_sql_and_explicit_transaction
     assert conn.rollbacks == 0
     assert conn.cur.calls[0] == ("BEGIN", None)
     statement, params = conn.cur.calls[1]
-    assert statement == (
-        'INSERT INTO "public"."scores" ("id", "name") VALUES (%s, %s), (%s, %s)'
-    )
+    assert statement == ('INSERT INTO "public"."scores" ("id", "name") VALUES (%s, %s), (%s, %s)')
     assert params == (1, "Ada", 2, "Lin")
 
 
@@ -213,6 +214,173 @@ def test_insert_row_errors_replay_known_statement_failure_without_losing_good_ro
     assert result.row_errors[0].batch_index == 1
     assert conn.rollbacks == 2  # failed multi-row statement and the bad replay row
     assert conn.commits == 2
+
+
+def test_insert_on_error_fail_marks_the_rolled_back_batch() -> None:
+    conn = _DriverConnection()
+    conn.cur.fail_if = lambda statement, params: (
+        statement.startswith("INSERT") and params is not None and 2 in params
+    )
+
+    _, result = _load_with_driver_double(
+        [{"id": 1}, {"id": 2}, {"id": 3}], on_error="fail", connection=conn
+    )
+
+    assert result.success == 0
+    assert result.failed == 3
+    assert [error.batch_index for error in result.row_errors] == [1, 0, 2]
+    assert conn.commits == 0
+    assert conn.rollbacks == 2
+
+
+def test_insert_on_error_fail_replay_transport_failure_is_delivery_unknown() -> None:
+    conn = _DriverConnection()
+    conn.cur.fail_if = lambda statement, params: (
+        ConnectionError("socket lost during row replay")
+        if statement.startswith("INSERT") and params == (1,)
+        else statement.startswith("INSERT") and params is not None and len(params) > 1
+    )
+    destination = RedshiftDestination()
+
+    with patch.object(destination, "_connect", return_value=conn):
+        with pytest.raises(DeliveryUnknownError, match="delivery is unknown"):
+            destination.load(
+                [{"id": 1}, {"id": 2}], _password_config(), SyncOptions(on_error="fail")
+            )
+
+
+def test_insert_replay_fail_mode_with_no_bad_row_reports_batch_diagnostic() -> None:
+    conn = _DriverConnection()
+    conn.cur.fail_if = lambda statement, params: (
+        statement.startswith("INSERT") and params is not None and len(params) > 1
+    )
+    destination = RedshiftDestination()
+
+    with patch.object(destination, "_connect", return_value=conn):
+        with pytest.raises(RuntimeError, match="no individual row"):
+            destination.load(
+                [{"id": 1}, {"id": 2}], _password_config(), SyncOptions(on_error="fail")
+            )
+
+    assert conn.rollbacks == 3
+
+
+def test_insert_replay_transport_failure_is_delivery_unknown() -> None:
+    conn = _DriverConnection()
+
+    def fail_replay_transport(statement: str, params: Any) -> bool | BaseException:
+        if not statement.startswith("INSERT") or params is None:
+            return False
+        if len(params) > 1:
+            return True  # fail the original multi-row statement, then diagnose rows
+        if params == (1,):
+            return ConnectionError("socket lost during row replay")
+        return False
+
+    conn.cur.fail_if = fail_replay_transport
+    destination = RedshiftDestination()
+    with patch.object(destination, "_connect", return_value=conn) as connect:
+        with pytest.raises(DeliveryUnknownError, match="delivery is unknown"):
+            destination.load(
+                [{"id": 1}, {"id": 2}], _password_config(), SyncOptions(on_error="skip")
+            )
+    connect.assert_called_once()
+
+
+def test_insert_replay_commit_failure_is_delivery_unknown() -> None:
+    conn = _DriverConnection()
+    conn.fail_commit = True
+    conn.cur.fail_if = lambda statement, params: (
+        statement.startswith("INSERT") and params is not None and len(params) > 1
+    )
+
+    destination = RedshiftDestination()
+    with patch.object(destination, "_connect", return_value=conn):
+        with pytest.raises(DeliveryUnknownError, match="delivery is unknown"):
+            destination.load(
+                [{"id": 1}, {"id": 2}], _password_config(), SyncOptions(on_error="skip")
+            )
+
+    assert conn.commits == 1
+    assert conn.rollbacks == 2
+
+
+def test_insert_statement_size_failure_rolls_back_and_propagates() -> None:
+    conn = _DriverConnection()
+    destination = RedshiftDestination()
+    with patch.object(destination, "_connect", return_value=conn):
+        with patch.object(destination, "STATEMENT_SIZE_BUDGET", 1):
+            with pytest.raises(ValueError, match="statement exceeds"):
+                destination.load([{"id": 1}], _password_config(), SyncOptions())
+
+    assert conn.rollbacks == 1
+    assert not [call for call in conn.cur.calls if call[0].startswith("INSERT")]
+
+
+def test_insert_statement_size_failure_with_rollback_failure_is_delivery_unknown() -> None:
+    conn = _DriverConnection()
+    destination = RedshiftDestination()
+    with patch.object(destination, "_connect", return_value=conn):
+        with patch.object(destination, "STATEMENT_SIZE_BUDGET", 1):
+            with patch.object(conn, "rollback", side_effect=RuntimeError("connection lost")):
+                with pytest.raises(DeliveryUnknownError, match="delivery is unknown"):
+                    destination.load([{"id": 1}], _password_config(), SyncOptions())
+
+
+@pytest.mark.parametrize(
+    ("method", "args", "message"),
+    [
+        ("_load_replace_swap", (), "replace is not supported"),
+        ("_load_replace", (), "replace is not supported"),
+        ("_shadow_name", ("scores",), "shadow tables are not supported"),
+    ],
+)
+def test_redshift_does_not_expose_destructive_sql_hooks(
+    method: str, args: tuple[str, ...], message: str
+) -> None:
+    with pytest.raises(NotImplementedError, match=message):
+        getattr(RedshiftDestination(), method)(*args)
+
+
+def test_redshift_qualifies_identifiers_through_the_sql_hook() -> None:
+    assert RedshiftDestination()._qualify_ident("analytics.scores") == '"analytics"."scores"'
+
+
+def test_redshift_sql_helpers_fail_closed_for_invalid_statement_shapes() -> None:
+    with pytest.raises(ValueError, match="no columns"):
+        RedshiftDestination._build_insert_sql("public.scores", [])
+    with pytest.raises(ValueError, match="row_count"):
+        RedshiftDestination._build_insert_sql("public.scores", ["id"], 0)
+    with pytest.raises(ValueError, match="no columns"):
+        RedshiftDestination._rows_per_statement([])
+    with patch.object(RedshiftDestination, "PARAMETER_BUDGET", 1):
+        with pytest.raises(ValueError, match="parameters per row"):
+            RedshiftDestination._rows_per_statement(["id", "name"])
+
+
+def test_redshift_iam_connection_uses_serverless_workgroup(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    connect = Mock(return_value="connection")
+    monkeypatch.setitem(sys.modules, "redshift_connector", SimpleNamespace(connect=connect))
+
+    RedshiftDestination()._connect(
+        _iam_config(cluster_identifier=None, workgroup_name="analytics-workgroup")
+    )
+
+    connect.assert_called_once_with(
+        host="cluster.example.redshift.amazonaws.com",
+        port=5439,
+        database="analytics",
+        user="drt_writer",
+        ssl=True,
+        sslmode="verify-full",
+        iam=True,
+        region="us-east-1",
+        db_user="drt_writer",
+        is_serverless=True,
+        serverless_work_group="analytics-workgroup",
+    )
 
 
 def test_insert_commit_failure_is_delivery_unknown_and_never_retried() -> None:

@@ -40,9 +40,7 @@ class RedshiftDestination(BaseSqlDestination):
     PARAMETER_BUDGET = _MAX_PARAMETERS
     STATEMENT_SIZE_BUDGET = _MAX_STATEMENT_BYTES
 
-    def _dialect_connect(
-        self, config: Any, query_tags: dict[str, str] | None = None
-    ) -> Any:
+    def _dialect_connect(self, config: Any, query_tags: dict[str, str] | None = None) -> Any:
         del query_tags
         assert isinstance(config, RedshiftDestinationConfig)
         return self._connect(config)
@@ -55,9 +53,7 @@ class RedshiftDestination(BaseSqlDestination):
         return _quote_qualified_ident(table if "." in table else f"{config.schema_}.{table}")
 
     @classmethod
-    def _build_insert_sql(
-        cls, table: str, columns: list[str], row_count: int = 1
-    ) -> str:
+    def _build_insert_sql(cls, table: str, columns: list[str], row_count: int = 1) -> str:
         """Build a quoted, parameter-only multi-row INSERT statement."""
         if not columns:
             raise ValueError("Redshift cannot insert a record with no columns.")
@@ -66,9 +62,8 @@ class RedshiftDestination(BaseSqlDestination):
         target = table if table.startswith('"') else _quote_qualified_ident(table)
         quoted_columns = ", ".join(_quote_ident(column) for column in columns)
         row_placeholders = "(" + ", ".join(["%s"] * len(columns)) + ")"
-        return (
-            f"INSERT INTO {target} ({quoted_columns}) VALUES "
-            + ", ".join([row_placeholders] * row_count)
+        return f"INSERT INTO {target} ({quoted_columns}) VALUES " + ", ".join(
+            [row_placeholders] * row_count
         )
 
     @classmethod
