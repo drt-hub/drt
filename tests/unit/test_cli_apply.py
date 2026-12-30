@@ -372,6 +372,93 @@ def test_apply_runs_source_hook_after_claim_once_and_marks_engine_skip(
     assert writes[0]["pre_extract_hook_outcomes"][0].status == "success"
 
 
+def test_apply_hooks_use_owner_vars_for_every_phase(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.cli.commands import run as run_command
+    from drt.config.hooks import render_hook_sql
+    from drt.sources.base import HookStatementOutcome
+
+    hook_sql = 'SELECT \'{{ var("owner") }}-{{ var("request", "default") }}-{{ var("env") }}\''
+    (project / "drt_project.yml").write_text(
+        yaml.dump(
+            {
+                "name": "t",
+                "version": "0.1",
+                "profile": "default",
+                "vars": {"owner": "project"},
+                "on_run_start": [{"sql": hook_sql}],
+                "on_run_end": [{"sql": hook_sql}],
+            }
+        )
+    )
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "sync": {
+                    "mode": "upsert",
+                    "hooks": {"pre_extract": [{"sql": hook_sql}], "post_load": [{"sql": hook_sql}]},
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("DRT_VAR_ENV", "environment")
+    plan_result = runner.invoke(
+        app,
+        [
+            "plan",
+            "orders_to_pg",
+            "--out",
+            "plan.json",
+            "--vars",
+            "request: attacker",
+        ],
+    )
+    assert plan_result.exit_code == 0, plan_result.output
+
+    rendered: list[str] = []
+
+    class HookSource:
+        def execute_hook(
+            self,
+            statements: Any,
+            profile: Any,
+            context: Any,
+            query_tags: Any,
+        ) -> list[HookStatementOutcome]:
+            del profile, query_tags
+            rendered.extend(statement.sql for statement in statements)
+            return [HookStatementOutcome(context["phase"], 1, "success", 0.0)]
+
+    monkeypatch.setattr("drt.cli._helpers.get_source", lambda _profile: HookSource())
+
+    def fake_run_one(sync: Any, ctx: Any, _profile: Any) -> tuple[str, dict[str, Any], bool]:
+        rendered.append(
+            render_hook_sql(
+                sync.sync.hooks.post_load[0],
+                "post_load",
+                run_id=ctx.run_id,
+                rows_synced=2,
+                status="success",
+                project_variables=ctx.project_vars,
+                sync_name=sync.name,
+                sync_run_id="sync-run",
+            )
+        )
+        return sync.name, {"status": "success", "rows_synced": 2}, False
+
+    monkeypatch.setattr(run_command, "_run_one", fake_run_one)
+    result = runner.invoke(
+        app,
+        ["apply", "plan.json", "--auto-approve", "--vars", "request: attacker"],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert rendered == ["SELECT 'project-default-environment'"] * 4
+    assert all("attacker" not in sql for sql in rendered)
+
+
 def test_apply_refuses_hook_plan_without_owner_opt_in(project: Path, world: _World) -> None:
     (project / "syncs" / "orders_to_pg.yml").write_text(
         yaml.dump(
@@ -1436,6 +1523,33 @@ def test_plan_without_changes_applies_nothing(project: Path, world: _World) -> N
 
     assert result.exit_code == 0
     assert "nothing to apply" in result.output
+    assert _writes(world) == []
+
+
+def test_hook_bearing_noop_apply_says_hooks_were_not_run(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project / "drt_project.yml").write_text(
+        yaml.dump(
+            {
+                "name": "t",
+                "version": "0.1",
+                "profile": "default",
+                "on_run_start": [{"sql": "SELECT 1"}],
+            }
+        )
+    )
+    world.added.clear()
+    _plan(project)
+
+    monkeypatch.setattr(
+        "drt.engine.run_hooks.run_project_hook",
+        lambda *_args, **_kwargs: pytest.fail("no-op apply must not run hooks"),
+    )
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 0, result.output
+    assert "Configured hooks were not run" in result.output
     assert _writes(world) == []
 
 

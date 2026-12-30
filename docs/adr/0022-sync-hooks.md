@@ -16,6 +16,16 @@ used by MCP runs; without it, a hook-bearing apply is refused before the claim.
 The CLI apply entry point opts in explicitly. Ambiguous or unsupported hook
 combinations fail closed.
 
+Apply renders every hook phase with the same owner-only variable context as
+`drt run`: the project's `vars:` block plus `DRT_VAR_*` environment variables.
+Invocation `--vars` / MCP `vars` are used to resolve model SQL and verify the
+plan, but are never passed to hook rendering. A hook-bearing no-op plan returns
+success without running hooks and reports that fact in both CLI and MCP
+results. After source hooks, the hook-free re-verification and the write use
+the same in-memory sync definition returned by that verification; the existing
+gap between re-verification and write remains a normal apply race window, not a
+new transaction or lock.
+
 ## Status amendment — 2026-12-30 (Databricks destination post_load)
 
 Databricks now implements the destination `post_load` capability with a

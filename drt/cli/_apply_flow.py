@@ -569,11 +569,6 @@ def apply_plan(
         raise ApplyRefused(str(e)) from e
 
     current = ctx_plan.plan
-    if current.hook_digest is not None and not allow_hooks:
-        raise ApplyRefused(
-            "This apply contains SQL hooks, but the entry point has not opted in to hook "
-            "execution; refusing to apply."
-        )
     if not current.available:
         raise ApplyRefused(f"Cannot verify the plan: {current.unavailable_reason}")
     if current.config_hash != doc["fingerprints"]["config_hash"]:
@@ -629,8 +624,17 @@ def apply_plan(
     summary = current.summary
     parts = [f"{summary[a]} {a}" for a in summary if summary[a]]
     if not current.has_changes:
+        hook_note = " Configured hooks were not run." if current.hook_digest is not None else ""
         return ApplyOutcome(
-            plan_id, sync_name, applied=False, message="The plan has no changes; nothing to apply."
+            plan_id,
+            sync_name,
+            applied=False,
+            message=f"The plan has no changes; nothing to apply.{hook_note}",
+        )
+    if current.hook_digest is not None and not allow_hooks:
+        raise ApplyRefused(
+            "This apply contains SQL hooks, but the entry point has not opted in to hook "
+            "execution; refusing to apply."
         )
 
     # Guards are judged on the freshly recomputed plan. A force can waive only
@@ -713,10 +717,12 @@ def apply_plan(
     claimed_run_id = run_id
     from drt.engine.contract import declared_destination_types
 
+    verified_sync = ctx_plan.sync
+    verified_project = project
     exact_column_types = declared_destination_types(
-        ctx_plan.sync.columns,
-        ctx_plan.sync.sync.field_mappings,
-        ctx_plan.sync.sync.mask,
+        verified_sync.columns,
+        verified_sync.sync.field_mappings,
+        verified_sync.sync.mask,
     )
     apply_source = (
         _ExactReplaySource(exact_records or [], exact_column_types)
@@ -766,7 +772,9 @@ def apply_plan(
                 source=apply_source,
                 profile=ctx_plan.profile,
                 query_tags=source_hook_tags,
-                project_vars=ctx_plan.project_vars,
+                # Model SQL may use invocation vars, but hooks use the same
+                # owner-only context as `drt run`: project vars plus DRT_VAR_*.
+                project_vars=project.vars,
                 run_id=run_id,
                 sync_run_id=sync_run_id,
             )
@@ -777,7 +785,7 @@ def apply_plan(
 
     if not exact and source_hooks_ran:
         try:
-            after_hooks = compute_plan(
+            after_hooks_context = compute_plan(
                 sync_name,
                 redact_keys=bool(doc["options"]["redact_keys"]),
                 cursor_value=cursor_value,
@@ -786,10 +794,11 @@ def apply_plan(
                 manifest_path=manifest_path,
                 project_dir=project_dir,
                 preflight=preflight,
-            ).plan
+            )
         except PlanCliError as exc:
             _finish_claim(project_dir, plan_id, "failed", claim_store)
             raise ApplyRefused(f"Could not reverify the plan after source hooks: {exc}") from None
+        after_hooks = after_hooks_context.plan
         after_hooks_doc = after_hooks.to_dict()
         if (
             not after_hooks.available
@@ -804,16 +813,21 @@ def apply_plan(
             raise ApplyRefused(
                 "The plan changed after source hooks ran; refusing to write. Run `drt plan` again."
             )
+        # Keep the exact in-memory definitions returned by the successful
+        # re-verification. Do not reload sync YAMLs between this digest check
+        # and the write.
+        verified_sync = after_hooks_context.sync
+        verified_project = after_hooks_context.project
 
     started_at = datetime.now(timezone.utc).isoformat()
     t0 = time.monotonic()
-    replay_sync = _exact_replay_sync(ctx_plan.sync) if exact else ctx_plan.sync
+    replay_sync = _exact_replay_sync(verified_sync) if exact else verified_sync
     ctx = _RunContext(
         source=apply_source,
         state_mgr=state_bundle.state,
         history_mgr=state_bundle.history,
         dlq_store=state_bundle.dlq,
-        history_retention_days=project.history.retention_days,
+        history_retention_days=verified_project.history.retention_days,
         json_mode=json_output,
         dry_run=False,
         verbose=False,
@@ -822,7 +836,11 @@ def apply_plan(
         # The window the plan was verified over, not whatever the watermark says now.
         cursor_value=ctx_plan.cursor_value_used,
         vars=ctx_plan.project_vars,
-        query_tagging=project.query_tagging,
+        # Invocation vars above are for model rendering only. Hook rendering
+        # receives the owner-only project mapping, with DRT_VAR_* added by the
+        # hook template environment.
+        project_vars=verified_project.vars,
+        query_tagging=verified_project.query_tagging,
         run_id=run_id,
         sync_run_id=sync_run_id if not exact and hook_outcomes else None,
         hook_entry_point="drt apply",
@@ -835,8 +853,8 @@ def apply_plan(
         # verified plan and could turn a required write into a silent skip.
         idempotency_ledger=None if exact else state_bundle.ledger,
         audit_trail=state_bundle.audit_trail,
-        audit_fields=project.state.audit_trail.fields,
-        audit_retain_days=project.state.audit_trail.retain_days or 30,
+        audit_fields=verified_project.state.audit_trail.fields,
+        audit_retain_days=verified_project.state.audit_trail.retain_days or 30,
         force_guards=force_guards,
         reviewed_forced_guards=set(reviewed_trips) if force_guards else None,
         reviewed_guard_deletes=reviewed_deletes if force_guards else None,
@@ -845,7 +863,7 @@ def apply_plan(
         approved_by=approved_by or None,
         exact=True if exact else None,
         project_dir=project_dir,
-        project=project,
+        project=verified_project,
     )
     try:
         _name, entry, had_error = _run_one(replay_sync, ctx, ctx_plan.profile)
@@ -854,7 +872,7 @@ def apply_plan(
             project_dir, plan_id, "failed", claim_store
         )  # never raises: cannot mask this error
         raise
-    if project_hooks_started or (not exact and project.on_run_end):
+    if project_hooks_started or (not exact and verified_project.on_run_end):
         raw_rows_synced = entry.get("rows_synced", 0)
         rows_synced = raw_rows_synced if isinstance(raw_rows_synced, int) else 0
         run_status: Literal["success", "partial", "failed"] = (
@@ -864,12 +882,12 @@ def apply_plan(
             run_project_hook(
                 apply_source,
                 ctx_plan.profile,
-                project.on_run_end,
+                verified_project.on_run_end,
                 phase="on_run_end",
                 run_id=run_id,
                 rows_synced=rows_synced,
                 status=run_status,
-                project_variables=project.vars,
+                project_variables=verified_project.vars,
                 query_tags=source_hook_tags,
                 dry_run=False,
             )
