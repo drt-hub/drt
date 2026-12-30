@@ -23,6 +23,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import drt.connectors  # noqa: F401 — registers the built-in destinations
+from drt.config.hooks import source_hook_type_supported
 from drt.connectors import registry
 from drt.destinations.base import (
     ManagedDestinationTableCapable,
@@ -251,9 +252,14 @@ def build_capabilities(evidence: Mapping[str, Evidence] | None = None) -> tuple[
         source_diff = isinstance(source, ManagedTableCapable) and isinstance(
             source, SnapshotDiffSource
         )
-        if isinstance(source, SqlHookSource) and isinstance(implementation, SqlHookDestination):
+        source_hooks_supported = source_hook_type_supported(name)
+        if (
+            source_hooks_supported
+            and isinstance(source, SqlHookSource)
+            and isinstance(implementation, SqlHookDestination)
+        ):
             hooks = "pre_extract + post_load"
-        elif isinstance(source, SqlHookSource):
+        elif source_hooks_supported and isinstance(source, SqlHookSource):
             hooks = "pre_extract"
         elif isinstance(implementation, SqlHookDestination):
             hooks = "post_load"
