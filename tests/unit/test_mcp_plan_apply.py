@@ -631,3 +631,34 @@ async def test_incremental_diff_sync_is_unavailable_over_mcp_and_never_extracts(
     assert planned["available"] is False
     assert "incremental_strategy: diff" in planned["reason"]
     assert world.calls == []  # snapshot extraction (scratch tables) never started
+
+
+@pytest.mark.asyncio
+async def test_redshift_plan_is_unavailable_over_mcp_and_stores_nothing(
+    project_dir: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.cli import _plan_runner as plan_runner
+    from drt.destinations.redshift import RedshiftDestination
+
+    config = {
+        **SYNC_YML,
+        "destination": {
+            "type": "redshift",
+            "host": "cluster.example.redshift.amazonaws.com",
+            "database": "analytics",
+            "user": "drt_writer",
+            "table": "orders",
+            "password_env": "REDSHIFT_PASSWORD",
+        },
+        "sync": {"mode": "full"},
+    }
+    (project_dir / "syncs" / "orders_to_pg.yml").write_text(yaml.dump(config))
+    monkeypatch.setattr(plan_runner, "get_destination", lambda _sync: RedshiftDestination())
+    server = create_server(project_dir)
+
+    planned = await call(server, "drt_plan", sync_name="orders_to_pg")
+
+    assert planned["available"] is False
+    assert "does not support writes" in planned["reason"]
+    assert world.calls == []
+    assert not (project_dir / "target" / "drt" / "plans").exists()

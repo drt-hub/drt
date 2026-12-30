@@ -79,19 +79,20 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     "sqlserver": PlanCoverage(
         "partial",
         "Append-only insert and merge can be planned; managed-table CREATE/ALTER statements "
-        "are previewed without execution. Truncate replace and runtime mirror are supported, "
-        "but mirror is not a target-read planning capability. "
-        "Merge diffs use exact-match-only "
+        "are previewed without execution. Truncate replace, plain-table swap, and runtime mirror "
+        "are supported, but mirror is not a target-read planning capability and swap staging is "
+        "not represented by target read-back. Merge diffs use exact-match-only "
         "key comparisons for string keys; SQL Server collation-equivalent keys are not "
         "identified in the dry-run diff.",
     ),
     "duckdb": PlanCoverage(
-        "available",
+        "partial",
         "Read-only keyed target rows make plans available for DuckDB's supported "
         "destination modes (`insert` and `merge`) and sync modes (`full`, "
-        "`incremental`, `upsert`, and destination-strategy `mirror`); managed "
-        "CREATE/ALTER DDL is previewed without execution; `replace` remains "
-        "unsupported.",
+        "`incremental`, `upsert`, `replace`, and destination-strategy `mirror`); managed "
+        "CREATE/ALTER DDL is previewed "
+        "without execution. Replace previews show the full rebuild's physical delete set; "
+        "a plan without destination.upsert_key is unavailable rather than guessed.",
     ),
     "clickhouse": PlanCoverage(
         "available",
@@ -104,6 +105,11 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
         "partial",
         "Only `mode: insert` (append-only) can be planned. `merge`, mirror and replace need a "
         "target read that BigQuery does not implement yet.",
+    ),
+    "redshift": PlanCoverage(
+        "unavailable",
+        "Redshift append INSERT is write-only in ADR 0029 PR slice 2; plans and dry-run "
+        "read-back remain refused because the destination has no target-read capability.",
     ),
     "airtable": PlanCoverage("needs-api-diff", _API),
     "elasticsearch": PlanCoverage("needs-api-diff", _API),

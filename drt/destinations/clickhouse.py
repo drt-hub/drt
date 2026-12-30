@@ -52,9 +52,10 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import uuid
 from dataclasses import dataclass
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 from decimal import Decimal
 from typing import Any, Literal
 
@@ -204,7 +205,7 @@ class ClickHouseDestination:
                 return TablePreparation(self._managed_encode_json_columns(records))
 
         table_q = self._quote_ident(config.table)
-        client = self._connect(config)
+        client = self._connect_for_sync(config, sync_options)
         ddl: list[str] = []
         warnings: list[str] = []
         try:
@@ -1409,6 +1410,94 @@ class ClickHouseDestination:
         except Exception as exc:  # noqa: BLE001
             logger.warning("Could not drop swap shadow table %s: %s", shadow, exc)
 
+    def list_orphan_swap_tables(
+        self,
+        config: DestinationConfig,
+        base_table: str,
+        older_than: timedelta | None = None,
+    ) -> list[str]:
+        """List exact legacy and per-run ClickHouse swap shadows.
+
+        Current runs use ``<table>__drt_swap_<16 hex>``; releases before the
+        per-run shadow change used exactly ``<table>__drt_swap``. No other
+        prefix match is accepted. ClickHouse has no portable table-creation
+        timestamp in this catalog, so ``older_than`` is best-effort and is
+        intentionally reported rather than guessed from modification time.
+        """
+        assert isinstance(config, ClickHouseDestinationConfig)
+        configured_database, _, configured_name = config.table.rpartition(".")
+        base_database, _, base_name = base_table.rpartition(".")
+        if configured_name != (base_name or base_table):
+            return []
+        if configured_database and base_database and configured_database != base_database:
+            return []
+        if older_than is not None:
+            logger.info(
+                "older_than filter requested but ClickHouse table age is not reliable; "
+                "returning all exact swap-name matches"
+            )
+
+        pattern = rf"^{re.escape(configured_name)}__drt_swap(?:_[0-9a-fA-F]{{16}})?$"
+        client = self._connect(config)
+        try:
+            database_clause = (
+                "database = {database_name:String}"
+                if configured_database
+                else "database = currentDatabase()"
+            )
+            parameters: dict[str, Any] = {
+                "legacy_name": f"{configured_name}__drt_swap",
+                "pattern": pattern,
+            }
+            if configured_database:
+                parameters["database_name"] = configured_database
+            result = client.query(
+                "SELECT database, name FROM system.tables "
+                f"WHERE {database_clause} "
+                "AND engine NOT LIKE '%View%' "
+                "AND (name = {legacy_name:String} OR match(name, {pattern:String})) "
+                "ORDER BY name",
+                parameters=parameters,
+            )
+            matches: list[str] = []
+            for database, name in result.result_rows:
+                if re.fullmatch(pattern[1:-1], str(name)):
+                    matches.append(f"{database}.{name}")
+            return matches
+        finally:
+            client.close()
+
+    def drop_orphan_swap_tables(
+        self, config: DestinationConfig, tables: list[str]
+    ) -> tuple[list[str], list[str]]:
+        """Drop only exact swap shadows for the configured ClickHouse table."""
+        assert isinstance(config, ClickHouseDestinationConfig)
+        configured_database, _, configured_name = config.table.rpartition(".")
+        pattern = rf"^{re.escape(configured_name)}__drt_swap(?:_[0-9a-fA-F]{{16}})?$"
+        dropped: list[str] = []
+        failed: list[str] = []
+        client = self._connect(config)
+        try:
+            current_database = configured_database
+            if not current_database:
+                current_database = str(client.query("SELECT currentDatabase()").result_rows[0][0])
+            for full_name in tables:
+                if not full_name or full_name.count(".") != 1:
+                    failed.append(full_name)
+                    continue
+                database, name = full_name.split(".", 1)
+                if database != current_database or re.fullmatch(pattern[1:-1], name) is None:
+                    failed.append(full_name)
+                    continue
+                try:
+                    client.command(f"DROP TABLE IF EXISTS {self._quote_ident(full_name)}")
+                    dropped.append(full_name)
+                except Exception:
+                    failed.append(full_name)
+            return dropped, failed
+        finally:
+            client.close()
+
     def reset_write_state(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
         """Clear per-run managed-table state after real or preview runs."""
         del sync_options
@@ -1452,7 +1541,7 @@ class ClickHouseDestination:
         for warning in preparation.warnings:
             logging.getLogger(__name__).warning(warning)
 
-        client = self._connect(config)
+        client = self._connect_for_sync(config, sync_options)
         result = SyncResult()
 
         try:
@@ -1770,7 +1859,7 @@ class ClickHouseDestination:
         table_q = self._quote_ident(table)
         shadow_q = self._quote_ident(shadow)
 
-        client = self._connect(config)
+        client = self._connect_for_sync(config, sync_options)
         try:
             try:
                 if delete_guards_enabled(sync_options):
@@ -2014,7 +2103,7 @@ class ClickHouseDestination:
         scope_cols = sync_options.mirror.scope if sync_options.mirror is not None else None
         scopes = list(self._mirror_scopes or set()) if scope_cols else None
 
-        client = self._connect(config)
+        client = self._connect_for_sync(config, sync_options)
         try:
             self._guard_mirror_delete(
                 client,
@@ -2054,7 +2143,7 @@ class ClickHouseDestination:
         keys = [tuple(row[col] for col in upsert_cols) for row in removed_keys]
         table_q = self._quote_ident(config.table)
 
-        client = self._connect(config)
+        client = self._connect_for_sync(config, sync_options)
         try:
             # Diff reports no percentage baseline: max_delete_pct fails closed.
             self._guard_mirror_delete(
@@ -2189,7 +2278,7 @@ class ClickHouseDestination:
             else None
         )
 
-        client = self._connect(config)
+        client = self._connect_for_sync(config, sync_options)
         try:
             # Pre-provisioning (mirrors #695): only CREATE when the state
             # table is genuinely absent, so a locked-down destination user
@@ -2496,8 +2585,21 @@ class ClickHouseDestination:
         finally:
             client.close()
 
+    def _connect_for_sync(
+        self, config: ClickHouseDestinationConfig, sync_options: SyncOptions
+    ) -> Any:
+        query_tags = getattr(sync_options, "_query_tags", None)
+        if query_tags is None:
+            return self._connect(config)
+        return self._connect(config, query_tags=query_tags)
+
     @classmethod
-    def _connect(cls, config: ClickHouseDestinationConfig) -> Any:
+    def _connect(
+        cls,
+        config: ClickHouseDestinationConfig,
+        *,
+        query_tags: dict[str, str] | None = None,
+    ) -> Any:
         try:
             import clickhouse_connect  # type: ignore[import-untyped]
         except ImportError as e:
@@ -2512,7 +2614,8 @@ class ClickHouseDestination:
             else None
         )
         if conn_str:
-            return clickhouse_connect.get_client(dsn=conn_str)
+            dsn_kwargs: dict[str, Any] = {"dsn": conn_str}
+            return clickhouse_connect.get_client(**dsn_kwargs)
 
         # Fall back to individual parameters
         host = resolve_env(config.host, config.host_env)
@@ -2525,11 +2628,12 @@ class ClickHouseDestination:
         if not database:
             raise ValueError("ClickHouse destination: database could not be resolved.")
 
-        return clickhouse_connect.get_client(
-            host=host,
-            port=config.port,
-            database=database,
-            username=user or "default",
-            password=password,
-            secure=config.secure,
-        )
+        kwargs: dict[str, Any] = {
+            "host": host,
+            "port": config.port,
+            "database": database,
+            "username": user or "default",
+            "password": password,
+            "secure": config.secure,
+        }
+        return clickhouse_connect.get_client(**kwargs)

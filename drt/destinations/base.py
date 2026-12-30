@@ -141,6 +141,10 @@ class SyncResult:
     # all pre-existing fields so positional SyncResult construction remains
     # compatible.
     warnings: list[str] = field(default_factory=list)
+    # Safe, provider-free metadata for the ADR 0032 snapshot/plan slice. Raw
+    # post-mask rows are process-local and never stored here. Appended after
+    # warnings so positional SyncResult construction remains compatible.
+    ai_narrative: dict[str, Any] | None = None
     # Internal signal used by the sequential window driver.  It distinguishes
     # a fully consumed stream from an on_error=fail/contract/interruption break.
     _stream_consumed: bool = field(default=True, init=False, repr=False, compare=False)
@@ -193,6 +197,13 @@ class Destination(Protocol):
                 to be fatal.
         """
         ...
+
+
+def writes_disabled_reason(destination: object, destination_type: str) -> str | None:
+    """Return the fail-closed reason for a destination that cannot write."""
+    if getattr(destination, "writes_enabled", True) is False:
+        return f"Destination {destination_type!r} does not support writes yet."
+    return None
 
 
 @runtime_checkable
@@ -450,9 +461,9 @@ class OrphanCleanup(Protocol):
     ) -> list[str]:
         """List orphan shadow tables created by swap replace strategy.
 
-        Returns fully qualified table names (schema.table) for any tables
-        that appear to be shadow swap tables (ending with "__drt_swap") for
-        the given *base_table*.
+        Returns fully qualified table names for connector-specific shadow swap
+        tables for the given *base_table*. Implementations must match their
+        exact shadow naming grammar rather than a broad suffix or prefix.
 
         Args:
             config: Destination configuration used to connect to the database.

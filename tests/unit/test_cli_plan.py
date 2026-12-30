@@ -108,6 +108,43 @@ def test_plan_writes_a_complete_unsampled_plan_file(
     assert "plan_id" in result.output
 
 
+def test_redshift_plan_is_unavailable_before_source_or_diff(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.cli import _plan_runner as plan_runner
+    from drt.config import credentials as creds
+    from drt.destinations.redshift import RedshiftDestination
+
+    redshift_sync = {
+        **SYNC_YML,
+        "destination": {
+            "type": "redshift",
+            "host": "cluster.example.redshift.amazonaws.com",
+            "database": "analytics",
+            "user": "drt_writer",
+            "table": "orders",
+            "password_env": "REDSHIFT_PASSWORD",
+        },
+        "sync": {"mode": "full"},
+    }
+    (project / "syncs" / "orders_to_pg.yml").write_text(yaml.dump(redshift_sync))
+    monkeypatch.setattr(
+        creds, "load_profile", lambda *_a, **_k: creds.DuckDBProfile(type="duckdb"), raising=False
+    )
+    monkeypatch.setattr(plan_runner, "get_destination", lambda _sync: RedshiftDestination())
+    monkeypatch.setattr(
+        plan_runner,
+        "get_source",
+        lambda _profile: (_ for _ in ()).throw(AssertionError("source extraction started")),
+    )
+
+    result = runner.invoke(app, ["plan", "orders_to_pg"])
+
+    assert result.exit_code == 1, result.output
+    assert "Plan unavailable" in result.output
+    assert "does not support writes" in result.output
+
+
 def test_include_values_writes_only_an_encrypted_private_sidecar(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

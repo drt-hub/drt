@@ -8,12 +8,12 @@ without installing the optional ``ai`` extra.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Literal, NoReturn, Protocol, runtime_checkable
 
 from drt._redaction import redact_error_text
-from drt.config.ai import AiConfig
+from drt.config.ai import AiConfig, AiNarrativeConfig
 from drt.config.ai_prompt import context_preamble
 from drt.config.models import SyncConfig
 
@@ -153,7 +153,23 @@ class BatchCapableAiClient(AiClient, Protocol):
 
     def retrieve_batch_status(self, batch_id: str) -> AiBatchStatus: ...
 
-    def stream_batch_results(self, batch_id: str) -> Iterator[AiBatchResult]: ...
+    def stream_batch_results(
+        self, batch_id: str, custom_ids: Collection[str], output_schema: dict[str, Any]
+    ) -> Iterator[AiBatchResult]: ...
+
+
+@runtime_checkable
+class NarrativeCapableAiClient(AiClient, Protocol):
+    """Optional capability for the future run-level narrative lifecycle.
+
+    The seam is additive to the frozen ``AiClient`` contract. No current
+    provider advertises it and narrative execution remains fail-closed until
+    the snapshot, reduction, delivery and replay lifecycle is implemented.
+    """
+
+    def render_narrative_request(
+        self, config: AiConfig, narrative: AiNarrativeConfig, prompt: str
+    ) -> AiRequest: ...
 
 
 @dataclass
@@ -218,6 +234,13 @@ def ensure_ai_execution_allowed(
     # only a parsed AiConfig can authorize this gate.
     if ai is None or not isinstance(ai, AiConfig):
         return
+    if ai.narrative is not None:
+        if dry_run:
+            return
+        raise ValueError(
+            "sync.ai.narrative execution is not implemented yet; no source extraction or "
+            "provider call was made."
+        )
     if entrypoint in {"plan", "apply"}:
         raise ValueError(
             "sync.ai is not executable by drt plan/apply; plan/apply never calls the model."
@@ -270,7 +293,12 @@ def get_ai_client(config: AiConfig) -> AiClient:
     if config.provider == "anthropic":
         from drt.ai.providers.anthropic import AnthropicAdapter
 
-        return AnthropicAdapter()
+        if config.auth is None:
+            raise ValueError("sync.ai.auth is required for provider 'anthropic'.")
+        max_requests = (
+            config.batch.max_requests if config.mode == "batch" and config.batch else 1000
+        )
+        return AnthropicAdapter(max_requests=max_requests, api_key_env=config.auth.api_key_env)
     if config.provider == "claude_code":
         from drt.ai.providers.claude_code import ClaudeCodeAdapter
 

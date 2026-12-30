@@ -25,6 +25,7 @@ from drt.cli._helpers import (
     resolve_profile_name,
 )
 from drt.config.models import SyncConfig
+from drt.destinations.base import writes_disabled_reason
 from drt.engine.diff import DiffResult
 from drt.engine.plan import (
     Plan,
@@ -221,6 +222,12 @@ def compute_plan(
             f"Sync name '{sync_name}' is defined more than once; sync names must be unique."
         )
     sync = matches[0]
+    if include_values and sync.sync.ai is not None and sync.sync.ai.narrative is not None:
+        raise PlanCliError(
+            "--include-values is not supported for sync.ai.narrative: narrative execution is "
+            "not implemented, so the plan cannot be replayed."
+        )
+    destination = get_destination(sync)
     from drt.ai import ensure_ai_execution_allowed
 
     try:
@@ -234,8 +241,9 @@ def compute_plan(
     except ValueError as exc:
         raise PlanCliError(str(exc)) from exc
 
-    blocker = unsupported_reason(sync)
+    blocker = writes_disabled_reason(destination, sync.destination.type) or unsupported_reason(sync)
     state_bundle = build_state_bundle(project, project_dir)
+    result: Any | None = None
     if blocker is not None:
         # Known-unplannable is a result, not an error: `plan --all` records it as
         # unavailable and carries on, and MCP answers `available: false`.
@@ -246,7 +254,6 @@ def compute_plan(
         if preflight is not None:
             # Cheap checks that must run before the (possibly expensive) extraction.
             preflight(project, state_bundle, sync)
-        result: Any | None = None
         try:
             sync.sync._capture_plan_payload = include_values
             sync.sync._planning = True
@@ -254,7 +261,7 @@ def compute_plan(
                 result = run_sync(
                     sync,
                     get_source(profile),
-                    get_destination(sync),
+                    destination,
                     profile,
                     project_dir,
                     True,
@@ -309,24 +316,27 @@ def compute_plan(
     )
 
     plan_key = load_plan_key(project_dir)
-    destination = sync.destination
+    destination_config = sync.destination
     plan = build_plan(
         diff,
         sync_name=sync.name,
         sync_mode=sync.sync.mode,
         match_policy=sync.sync.match_policy,
-        destination=getattr(destination, "describe_safe", lambda: str(destination.type))(),
+        destination=getattr(
+            destination_config, "describe_safe", lambda: str(destination_config.type)
+        )(),
         config_fingerprint=sync_fingerprint(sync, project_dir, project=project, plan_key=plan_key),
         environment_fingerprint=environment_fingerprint(sync, project_vars, profile, plan_key),
         plan_key=plan_key,
         drt_version=__version__,
-        key_columns=list(getattr(destination, "upsert_key", None) or []),
+        key_columns=list(getattr(destination_config, "upsert_key", None) or []),
         mask_columns=set(sync.sync.mask or {}),
         redact_keys=redact_keys,
         exclude_columns=_engine_written_columns(sync),
         guards=sync.sync.guards,
         cursor_value=cursor_value_used,
         ddl=planned_ddl,
+        ai_narrative=(getattr(result, "ai_narrative", None) if result is not None else None),
     )
     return PlanContext(
         plan,
@@ -391,6 +401,7 @@ def compute_plan_from_records(
             f"Sync name '{sync_name}' is defined more than once; sync names must be unique."
         )
     sync = matches[0]
+    destination_impl = get_destination(sync)
     from drt.ai import ensure_ai_execution_allowed
 
     try:
@@ -409,7 +420,9 @@ def compute_plan_from_records(
         sync.columns, sync.sync.field_mappings, sync.sync.mask
     )
     state_bundle = build_state_bundle(project, project_dir)
-    blocker = unsupported_reason(sync)
+    blocker = writes_disabled_reason(destination_impl, sync.destination.type) or unsupported_reason(
+        sync
+    )
     planned_ddl: list[str] = []
     if blocker is not None:
         diff = DiffResult(supported=False, fallback_reason=blocker)
@@ -418,9 +431,7 @@ def compute_plan_from_records(
             preflight(project, state_bundle, sync)
         from drt.destinations.base import ManagedDestinationTableCapable
 
-        destination_impl: Any = None
         try:
-            destination_impl = get_destination(sync)
             sync.sync._planning = True
             if isinstance(destination_impl, ManagedDestinationTableCapable):
                 prepared_records: list[dict[str, Any]] = []
@@ -443,18 +454,20 @@ def compute_plan_from_records(
             sync.sync._planning = False
 
     plan_key = load_plan_key(project_dir)
-    destination = sync.destination
+    destination_config = sync.destination
     plan = build_plan(
         diff,
         sync_name=sync.name,
         sync_mode=sync.sync.mode,
         match_policy=sync.sync.match_policy,
-        destination=getattr(destination, "describe_safe", lambda: str(destination.type))(),
+        destination=getattr(
+            destination_config, "describe_safe", lambda: str(destination_config.type)
+        )(),
         config_fingerprint=sync_fingerprint(sync, project_dir, project=project, plan_key=plan_key),
         environment_fingerprint=environment_fingerprint(sync, project_vars, profile, plan_key),
         plan_key=plan_key,
         drt_version=__version__,
-        key_columns=list(getattr(destination, "upsert_key", None) or []),
+        key_columns=list(getattr(destination_config, "upsert_key", None) or []),
         mask_columns=set(sync.sync.mask or {}),
         redact_keys=redact_keys,
         exclude_columns=_engine_written_columns(sync),

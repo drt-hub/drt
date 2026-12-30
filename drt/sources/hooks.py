@@ -82,6 +82,7 @@ def execute_hook_statements(
     client_watchdog: bool = True,
     is_timeout: Callable[[BaseException], bool] | None = None,
     is_unknown_timeout: Callable[[BaseException], bool] | None = None,
+    is_unknown: Callable[[BaseException], bool] | None = None,
     map_error_code: Callable[[BaseException], str] | None = None,
 ) -> list[HookStatementOutcome]:
     """Run a phase on one fresh connection, with no retry.
@@ -188,7 +189,9 @@ def execute_hook_statements(
                     raise
                 status = (
                     "unknown"
-                    if timed_out.is_set()
+                    if is_unknown is not None
+                    and is_unknown(exc)
+                    or timed_out.is_set()
                     and (
                         cancellation_unconfirmed.is_set()
                         or cancellation_failed.is_set()
@@ -200,7 +203,9 @@ def execute_hook_statements(
                     else "failed"
                 )
                 code = (
-                    "timeout_cancellation_unconfirmed"
+                    "hook_delivery_unknown"
+                    if status == "unknown" and is_unknown is not None and is_unknown(exc)
+                    else "timeout_cancellation_unconfirmed"
                     if status == "timeout" and cancellation_unconfirmed.is_set()
                     else "timeout_cancellation_failed"
                     if status == "timeout" and cancellation_failed.is_set()
@@ -237,12 +242,25 @@ def execute_hook_statements(
                 except Exception:
                     pass
         index = len(outcomes) + 1
+        status = (
+            "unknown"
+            if is_unknown is not None and is_unknown(exc)
+            else "timeout"
+            if is_timeout is not None and is_timeout(exc)
+            else "failed"
+        )
         failure = _outcome(
             phase,
             index,
-            "failed",
+            status,
             time.perf_counter(),
-            map_error_code(exc) if map_error_code is not None else safe_error_code(exc),
+            "hook_delivery_unknown"
+            if status == "unknown" and is_unknown is not None and is_unknown(exc)
+            else "hook_timed_out"
+            if status == "timeout"
+            else map_error_code(exc)
+            if map_error_code is not None
+            else safe_error_code(exc),
         )
         raise SqlHookExecutionError(failure) from None
     except BaseException:
@@ -276,6 +294,7 @@ def dbapi_hook_executor(
     client_watchdog: bool = True,
     is_timeout: Callable[[BaseException], bool] | None = None,
     is_unknown_timeout: Callable[[BaseException], bool] | None = None,
+    is_unknown: Callable[[BaseException], bool] | None = None,
     execute_statement: Callable[[Any, Any, HookExecutionStatement, str, float], None] | None = None,
     map_error_code: Callable[[BaseException], str] | None = None,
 ) -> list[HookStatementOutcome]:
@@ -292,8 +311,23 @@ def dbapi_hook_executor(
                 conn.close()
             except Exception:
                 pass
+        status = (
+            "unknown"
+            if is_unknown is not None and is_unknown(exc)
+            else "timeout"
+            if is_timeout is not None and is_timeout(exc)
+            else "failed"
+        )
         outcome = _outcome(
-            str(context["phase"]), 1, "failed", time.perf_counter(), safe_error_code(exc)
+            str(context["phase"]),
+            1,
+            status,
+            time.perf_counter(),
+            "hook_delivery_unknown"
+            if status == "unknown"
+            else "hook_timed_out"
+            if status == "timeout"
+            else safe_error_code(exc),
         )
         raise SqlHookExecutionError(outcome) from None
     except BaseException:
@@ -354,5 +388,6 @@ def dbapi_hook_executor(
         client_watchdog=client_watchdog,
         is_timeout=is_timeout,
         is_unknown_timeout=is_unknown_timeout,
+        is_unknown=is_unknown,
         map_error_code=map_error_code,
     )

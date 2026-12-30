@@ -10,7 +10,7 @@ from __future__ import annotations
 import re
 from typing import Literal
 
-from pydantic import Field, StrictBool, model_validator
+from pydantic import ConfigDict, Field, StrictBool, model_validator
 
 from drt.config.base import (
     DescribableConfig,
@@ -30,8 +30,8 @@ class DuckDBDestinationConfig(DescribableConfig):
     """Local-file DuckDB destination configuration (ADR 0026).
 
     ``sync.mode: mirror`` uses this destination's keyed merge path and requires
-    ``upsert_key``; replace and the other mirror strategies are rejected by the
-    enclosing sync config.
+    ``upsert_key``; unsupported mirror strategies and scopes are rejected by
+    the enclosing sync config.
     """
 
     _detail_is_public = True
@@ -303,6 +303,80 @@ class PostgresDestinationConfig(BaseSqlDestinationConfig):
         if not self.dbname and not self.dbname_env:
             raise ValueError("Either dbname, dbname_env, or connection_string_env is required.")
         return self
+
+
+class RedshiftDestinationConfig(DescribableConfig):
+    """Redshift destination configuration (ADR 0029, PR slice 2).
+
+    The destination uses ``redshift_connector`` rather than the PostgreSQL
+    source driver. Slice 2 supports existing-table append INSERT; merge and
+    other advanced capabilities remain fail-closed in ``SyncConfig``.
+    """
+
+    _detail_is_public = True
+
+    model_config = ConfigDict(extra="forbid")
+
+    type: Literal["redshift"]
+    host: str = Field(min_length=1)
+    port: int = Field(default=5439, gt=0, le=65535)
+    database: str = Field(min_length=1)
+    user: str = Field(min_length=1)
+    schema_: str = Field(default="public", alias="schema", min_length=1)
+    table: str = Field(min_length=1)
+
+    auth: Literal["password", "iam"] = "password"
+    password_env: str | None = None
+    region: str | None = None
+    cluster_identifier: str | None = None
+    workgroup_name: str | None = None
+
+    # TLS is mandatory; retain the field as a schema-visible true-only value
+    # so existing ``ssl: true`` configs remain explicit and ``ssl: false`` is
+    # rejected during validation. ssl_insecure is intentionally not exposed.
+    ssl: Literal[True] = True
+    # redshift_connector supports only certificate-verifying modes here;
+    # ``require`` is a PostgreSQL/Redshift SQL-client mode that the Python
+    # connector does not accept.
+    sslmode: Literal["verify-full", "verify-ca"] = "verify-full"
+
+    mode: Literal["insert", "merge"] = "insert"
+    upsert_key: list[str] | None = None
+
+    @model_validator(mode="after")
+    def _check_auth(self) -> RedshiftDestinationConfig:
+        if self.auth == "password":
+            if not self.password_env:
+                raise ValueError(
+                    "redshift destination auth='password' requires password_env; "
+                    "inline passwords are not supported."
+                )
+            if self.region or self.cluster_identifier or self.workgroup_name:
+                raise ValueError(
+                    "redshift destination IAM fields (region, cluster_identifier, "
+                    "workgroup_name) are only valid with auth='iam'."
+                )
+        else:
+            if self.password_env:
+                raise ValueError(
+                    "redshift destination password_env is only valid with auth='password'."
+                )
+            if not self.region:
+                raise ValueError("redshift destination auth='iam' requires region.")
+            if bool(self.cluster_identifier) == bool(self.workgroup_name):
+                raise ValueError(
+                    "redshift destination auth='iam' requires exactly one of "
+                    "cluster_identifier or workgroup_name."
+                )
+
+        if self.mode == "merge" and not self.upsert_key:
+            raise ValueError("Redshift destination mode 'merge' requires a non-empty upsert_key.")
+        if self.upsert_key is not None and not self.upsert_key:
+            raise ValueError("Redshift destination upsert_key must contain at least one column.")
+        return self
+
+    def _describe_detail(self) -> str:
+        return f"{self.schema_}.{self.table}"
 
 
 class MySQLDestinationConfig(BaseSqlDestinationConfig):

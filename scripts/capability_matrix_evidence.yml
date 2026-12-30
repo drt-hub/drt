@@ -48,17 +48,19 @@ destinations:
       - tests/integration/test_duckdb_destination.py
       - tests/integration/test_duckdb_e2e.py
     notes:
-      - Managed CREATE/ALTER and destination-strategy mirror safety/guards are covered against real local DuckDB files; tracked/diff mirror, scope, replace, fill_empty, match_policy, and MotherDuck remain rejected.
+      - Managed CREATE/ALTER, keyed match_policy/fill_empty, staged truncate replacement, keyed backfill, and destination-strategy mirror safety/guards are covered against real local DuckDB files; tracked/diff mirror, scope, and MotherDuck remain rejected. Non-default match_policy and fill_empty are rejected for replace and mirror.
   sqlserver:
     evidence_tier: real local container
     cells:
       mirror: destination; no scope
     tests:
       - tests/unit/test_sqlserver_destination.py
+      - tests/unit/test_sqlserver_mirror_mode.py
       - tests/unit/test_plan_coverage.py
       - tests/integration/local_sql/test_sqlserver_destination_smoke.py
+      - tests/integration/local_sql/test_sqlserver_policy_smoke.py
     notes:
-      - Only truncate replace is supported; preflight refuses foreign-key references, security policies, system-versioned tables, or missing ALTER permission before deleting. Mirror uses a collision-safe per-run staging table populated in 2,000-parameter-bounded chunks, supports only the destination strategy without scope, and finalizes only after a complete, failure-free, non-limited extraction.
+      - Keyed SQL Server merge supports fill_empty and all match_policy values. Truncate replace preflight refuses foreign-key references, security policies, system-versioned tables, or missing ALTER permission before deleting. Plain-table swap refuses tables whose constraints, indexes, defaults, identity, permissions, triggers, or generated columns would be lost. Mirror uses a collision-safe per-run staging table populated in 2,000-parameter-bounded chunks, supports only the destination strategy without scope, and finalizes only after a complete, failure-free, non-limited extraction. Replace rejects keyed match policies and fill_empty, while mirror rejects fill_empty and non-default match_policy at configuration validation.
   clickhouse:
     evidence_tier: real local container
     tests:
@@ -66,10 +68,12 @@ destinations:
       - tests/unit/test_clickhouse_managed_destination_tables.py
       - tests/unit/test_plan_coverage.py
       - tests/integration/local_sql/test_clickhouse_swap_concurrent_smoke.py
+      - tests/integration/local_sql/test_orphan_cleanup_smoke.py
       - tests/integration/local_sql/test_clickhouse_managed_destination_tables_smoke.py
       - tests/integration/local_sql/test_clickhouse_managed_schema_ignore_smoke.py
       - tests/integration/local_sql/test_clickhouse_runtime_guards_smoke.py
       - tests/integration/local_sql/test_mirror_diff_strategy_smoke.py
+      - tests/integration/local_sql/test_native_query_tagging_smoke.py
     notes:
       - Managed-table schema evolution is dialect-specific; mirror and replace are not managed-table modes.
   postgres:
@@ -104,10 +108,21 @@ destinations:
       - tests/integration/local_sql/test_skip_rollback_dataloss_smoke.py
       - tests/integration/local_sql/test_tracked_mirror_no_ddl_smoke.py
       - tests/integration/local_sql/test_warehouse_state_backend_smoke.py
+      - tests/integration/local_sql/test_native_query_tagging_smoke.py
       - tests/integration/local_sql/__init__.py
       - tests/integration/local_sql/conftest.py
     notes:
       - PostgreSQL declares the post_load SQL-hook capability with transaction-local statement_timeout.
+  redshift:
+    evidence_tier: unit and driver double
+    cells:
+      write_modes: insert
+      hooks: "no"
+    tests:
+      - tests/unit/test_redshift_destination.py
+      - tests/integration/local_sql/test_redshift_insert_smoke.py
+    notes:
+      - ADR 0029 PR slice 2 covers existing-table append INSERT SQL, explicit transaction/rollback lifecycle, whole-batch failure rollback (no row-level skip/replay), bounded parameterized batches, cleanup-failure warnings, and delivery-unknown commit surfacing with driver doubles plus PostgreSQL-compatible local smoke. This is not verified against a live Redshift service; merge, replace, mirror, plans, diff, managed tables, hooks, and backfill remain refused.
   mysql:
     evidence_tier: real local container
     tests:
@@ -123,10 +138,12 @@ destinations:
       - tests/integration/local_sql/test_runtime_guards_smoke.py
       - tests/integration/local_sql/test_skip_rollback_dataloss_smoke.py
       - tests/integration/local_sql/test_mysql_replace_swap_safety_smoke.py
+      - tests/integration/local_sql/test_orphan_cleanup_smoke.py
       - tests/unit/test_mysql_destination_hooks.py
       - tests/integration/local_sql/test_mysql_destination_hooks_smoke.py
       - tests/integration/local_sql/test_tracked_mirror_no_ddl_smoke.py
       - tests/integration/local_sql/test_warehouse_state_backend_smoke.py
+      - tests/integration/local_sql/test_native_query_tagging_smoke.py
     notes:
       - MySQL post_load uses a second-session KILL QUERY watchdog for DML because max_execution_time covers SELECT only; DDL, transaction-control, and SELECT ... INTO hook statements are rejected. Rollback applies only to transactional tables such as InnoDB; drt does not inspect table engines.
   snowflake:
@@ -134,6 +151,7 @@ destinations:
     tests:
       - tests/unit/test_snowflake.py
       - tests/unit/test_snowflake_destination.py
+      - tests/unit/test_destination_hooks.py
       - tests/unit/test_runtime_guards_snowflake.py
       - tests/unit/test_state_warehouse_snowflake.py
       - tests/unit/test_plan_coverage.py
@@ -146,8 +164,10 @@ destinations:
       - tests/integration/dwh/test_snowflake_swap_concurrent_smoke.py
       - tests/integration/dwh/test_snowflake_warehouse_state_smoke.py
       - tests/integration/dwh/test_snowflake_write_policy_smoke.py
+      - tests/integration/dwh/test_snowflake_destination_hooks_smoke.py
     notes:
       - No destination manage_table field; managed-table primitives are source-side only.
+      - Destination post_load hooks accept only single INSERT/UPDATE/DELETE/MERGE statements; the server-side statement timeout and native QUERY_TAG are covered by unit tests and the credential-gated live smoke.
   databricks:
     evidence_tier: live cloud smoke
     tests:
@@ -164,8 +184,11 @@ destinations:
       - tests/integration/dwh/test_databricks_runtime_guards_smoke.py
       - tests/integration/dwh/test_databricks_warehouse_state_smoke.py
       - tests/integration/dwh/test_databricks_write_policy_smoke.py
+      - tests/unit/test_databricks_destination_hooks.py
+      - tests/integration/dwh/test_databricks_destination_hooks_smoke.py
     notes:
       - No destination manage_table field; managed-table primitives are source-side only.
+      - Databricks post_load accepts exactly one single INSERT/UPDATE/DELETE/MERGE statement. The server-side STATEMENT_TIMEOUT and native run-id tag path are unit-tested; the credential-gated smoke is not live-verified in this release. Single-statement ACID guarantees apply to Delta and managed Iceberg, not foreign or other non-transactional formats.
   bigquery:
     evidence_tier: live cloud smoke
     cells:
@@ -197,6 +220,8 @@ excluded_tests:
   tests/unit/test_airtable_destination.py: Non-warehouse destination is excluded from this matrix.
   tests/unit/test_amplitude_destination.py: Non-warehouse destination is excluded from this matrix.
   tests/unit/test_azure_blob_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/unit/test_send_retry_safety_destinations.py: SaaS create retry safety is excluded from this matrix.
+  tests/unit/test_create_retry_safety_destinations.py: SaaS create retry safety is excluded from this matrix.
   tests/unit/test_elasticsearch_destination.py: Document API destination is excluded from this matrix.
   tests/unit/test_file_destination.py: Non-warehouse destination is excluded from this matrix.
   tests/unit/test_gcs_destination.py: Non-warehouse destination is excluded from this matrix.

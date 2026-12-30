@@ -13,6 +13,8 @@ from typer.testing import CliRunner
 
 from drt.cli.main import app
 from drt.engine.diff import DiffResult
+from drt.state._objectstore import ObjectPreconditionError, Token
+from drt.state.plan_claim import ObjectStorePlanClaimStore
 
 runner = CliRunner()
 
@@ -54,6 +56,40 @@ class _World:
             total_source_rows=len(self.added),
             total_destination_rows=0,
         )
+
+
+class _FakeClaimObjectClient:
+    """Conditional object-store fake for shared apply-claim tests."""
+
+    def __init__(self) -> None:
+        self.objects: dict[str, tuple[bytes, int]] = {}
+        self.fail_write = False
+        self.conflict_on_write = False
+        self.ignore_create_condition = False
+
+    def read_for_update(self, key: str) -> tuple[bytes | None, Token]:
+        current = self.objects.get(key)
+        return (current[0], current[1]) if current else (None, 0)
+
+    def write_if(self, key: str, body: bytes, token: Token) -> Token:
+        if self.fail_write:
+            raise OSError("shared object store unavailable")
+        if self.conflict_on_write:
+            self.conflict_on_write = False
+            self.objects[key] = (b'{"plan_id":"another-apply"}', token + 1)
+            raise ObjectPreconditionError("lost create race")
+        current = self.objects.get(key)
+        if (
+            not (self.ignore_create_condition and token == 0)
+            and (current[1] if current else 0) != token
+        ):
+            raise ObjectPreconditionError("stale object")
+        generation = token + 1
+        self.objects[key] = (body, generation)
+        return generation
+
+    def list_keys(self, _prefix: str) -> list[str]:
+        return list(self.objects)
 
 
 class _Result:
@@ -282,6 +318,71 @@ def test_non_exact_apply_still_installs_configured_dlq_observer(
     [write] = _writes(world)
     observers = write["observer"]._observers
     assert len([observer for observer in observers if isinstance(observer, DlqObserver)]) == 1
+
+
+def test_apply_refuses_narrative_plan_before_any_write(project: Path, world: _World) -> None:
+    from drt.cli._plan_runner import load_plan_key
+    from drt.engine.plan import digest_of, plan_id_of, seal_of
+
+    plan = _plan(project)
+    plan["ai"] = {
+        "narrative": {
+            "status": "snapshot_only",
+            "generation": "unavailable",
+        }
+    }
+    plan["digest"] = digest_of(
+        plan["sync"]["name"],
+        plan["fingerprints"]["config_hash"],
+        plan["fingerprints"]["environment_hash"],
+        plan["entries"],
+        plan["ai"],
+    )
+    plan["plan_id"] = plan_id_of(
+        plan["digest"], plan["fingerprints"]["cursor_hash"], plan["created_at"]
+    )
+    plan["seal"] = seal_of(plan, load_plan_key(project))
+    (project / "plan.json").write_text(json.dumps(plan))
+
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 1
+    assert "narrative" in result.output
+    assert "cannot be applied" in result.output
+    assert not _writes(world)
+
+
+def test_plan_refuses_narrative_include_values_before_payload_creation(
+    project: Path, world: _World
+) -> None:
+    from drt.cli._plan_runner import PlanCliError, compute_plan
+
+    narrative = {
+        **SYNC_YML,
+        "sync": {
+            "mode": "upsert",
+            "ai": {
+                "provider": "anthropic",
+                "model": "claude-sonnet-test",
+                "prompt": "unused row prompt",
+                "output_schema": {"type": "object"},
+                "narrative": {
+                    "input": "prepared_rows",
+                    "prompt": "Summarize {{ rows | tojson_safe }}",
+                    "output_schema": {"type": "object"},
+                    "order_by": ["id"],
+                    "key": "orders-summary",
+                },
+            },
+        },
+    }
+    (project / "syncs" / "orders_to_pg.yml").write_text(yaml.dump(narrative))
+
+    with pytest.raises(PlanCliError, match=r"--include-values.*narrative"):
+        compute_plan("orders_to_pg", project_dir=project, include_values=True)
+
+    assert not world.calls
+    assert not (project / "plan.json.payload").exists()
 
 
 def test_exact_apply_ignores_source_drift_and_deletes_payload_after_success(
@@ -959,6 +1060,43 @@ def test_applying_twice_is_refused_the_second_time(project: Path, world: _World)
     assert len(_writes(world)) == 1
 
 
+def test_apply_refuses_when_ai_narrative_snapshot_changed(project: Path, world: _World) -> None:
+    _plan(project)
+
+    def add_narrative_snapshot(document: dict[str, Any]) -> None:
+        from drt.engine.plan import digest_of
+
+        document["ai"] = {
+            "narrative": {
+                "status": "snapshot_only",
+                "input": "prepared_rows",
+                "row_count": 2,
+                "digest": "sha256:" + "a" * 64,
+                "order_by": ["id"],
+                "snapshot_key": None,
+                "materialized": True,
+                "provider_calls": 0,
+                "generation": "unavailable",
+            }
+        }
+        document["digest"] = digest_of(
+            document["sync"]["name"],
+            document["fingerprints"]["config_hash"],
+            document["fingerprints"]["environment_hash"],
+            document["entries"],
+            document["ai"],
+        )
+
+    _forge(project, add_narrative_snapshot)
+
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 1
+    assert "narrative" in result.output
+    assert "cannot be applied" in result.output
+    assert _writes(world) == []
+
+
 def test_losing_the_claim_race_writes_nothing(
     project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -975,6 +1113,147 @@ def test_losing_the_claim_race_writes_nothing(
     assert result.exit_code == 1
     assert "just taken" in result.output
     assert _writes(world) == []
+
+
+def test_shared_claim_read_failure_refuses_without_local_fallback(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    from drt.state.factory import build_state_bundle as real_build
+
+    class BrokenClaim:
+        def read(self, _plan_id: str) -> dict[str, Any] | None:
+            raise OSError("shared store unavailable")
+
+        def create(self, _claim: dict[str, Any]) -> None:
+            raise AssertionError("claim creation must not follow a failed read")
+
+        def finish(self, _plan_id: str, _state: str) -> None:
+            raise AssertionError("claim finalization must not run")
+
+        def location(self, plan_id: str) -> str:
+            return f"applied_plans/{plan_id}.json"
+
+    def build(*args: Any, **kwargs: Any) -> Any:
+        return replace(real_build(*args, **kwargs), plan_claim=BrokenClaim())
+
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", build)
+    plan = _plan(project)
+
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 1
+    assert "Cannot read the shared claim" in result.output
+    assert _writes(world) == []
+    assert not (project / ".drt" / "applied_plans" / f"{plan['plan_id']}.json").exists()
+
+
+def test_shared_claim_create_conflict_refuses_without_writing(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    from drt.state.factory import build_state_bundle as real_build
+
+    plan = _plan(project)
+    client = _FakeClaimObjectClient()
+    client.conflict_on_write = True
+    store = ObjectStorePlanClaimStore(client)
+
+    def build(*args: Any, **kwargs: Any) -> Any:
+        return replace(real_build(*args, **kwargs), plan_claim=store)
+
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", build)
+
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 1
+    assert "just taken" in result.output
+    assert _writes(world) == []
+    assert not (project / ".drt" / "applied_plans" / f"{plan['plan_id']}.json").exists()
+
+
+def test_shared_claim_write_failure_refuses_without_local_fallback(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    from drt.state.factory import build_state_bundle as real_build
+
+    plan = _plan(project)
+    client = _FakeClaimObjectClient()
+    client.fail_write = True
+    store = ObjectStorePlanClaimStore(client)
+
+    def build(*args: Any, **kwargs: Any) -> Any:
+        return replace(real_build(*args, **kwargs), plan_claim=store)
+
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", build)
+
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 1
+    assert "Cannot write the shared claim" in result.output
+    assert _writes(world) == []
+    assert not (project / ".drt" / "applied_plans" / f"{plan['plan_id']}.json").exists()
+
+
+def test_non_conforming_shared_claim_store_refuses_before_writing(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    from drt.state.factory import build_state_bundle as real_build
+
+    plan = _plan(project)
+    client = _FakeClaimObjectClient()
+    client.ignore_create_condition = True
+    store = ObjectStorePlanClaimStore(client)
+
+    def build(*args: Any, **kwargs: Any) -> Any:
+        return replace(real_build(*args, **kwargs), plan_claim=store)
+
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", build)
+
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 1
+    assert "accepted a second conditional create" in result.output
+    assert "refusing to apply" in result.output
+    assert _writes(world) == []
+    assert not (project / ".drt" / "applied_plans" / f"{plan['plan_id']}.json").exists()
+
+
+def test_interrupted_shared_apply_leaves_a_failed_remote_claim(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from dataclasses import replace
+
+    from drt.cli.commands import run as run_cmd
+    from drt.state.factory import build_state_bundle as real_build
+
+    plan = _plan(project)
+    client = _FakeClaimObjectClient()
+    store = ObjectStorePlanClaimStore(client)
+
+    def build(*args: Any, **kwargs: Any) -> Any:
+        return replace(real_build(*args, **kwargs), plan_claim=store)
+
+    def boom(*_args: Any, **_kwargs: Any) -> None:
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr("drt.state.factory.build_state_bundle", build)
+    monkeypatch.setattr(run_cmd, "_run_one", boom)
+
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 130
+    assert _writes(world) == []
+    claim = store.read(plan["plan_id"])
+    assert claim is not None
+    assert claim["state"] == "failed"
+    assert not (project / ".drt" / "applied_plans" / f"{plan['plan_id']}.json").exists()
 
 
 def test_a_crashed_write_leaves_a_failed_claim(

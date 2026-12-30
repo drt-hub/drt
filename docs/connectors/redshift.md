@@ -1,4 +1,4 @@
-# Redshift Source
+# Redshift Source and Destination
 
 > Read from an Amazon Redshift cluster as a drt sync **source**. Redshift speaks
 > the PostgreSQL wire protocol, with an explicit `schema`.
@@ -32,7 +32,8 @@ redshift_prod:
 
 ## Notes
 
-- Requires the extra: `pip install drt-core[redshift]`.
+- Requires the extra: `pip install drt-core[redshift]`. The extra includes
+  `psycopg2` for the source and `redshift_connector` for the destination.
 - Prefer `password_env` over an inline `password` — it keeps secrets out of the
   profile file.
 - Each sync's `model` SQL runs against the cluster; qualify tables as
@@ -87,6 +88,49 @@ Redshift specifically, watch WLM queue timeouts and any idle-session limits on l
 destination now keeps the Redshift session open for the duration, where previously the extract
 finished and disconnected first.
 
-## References
+## Destination (ADR 0029, PR slice 2)
+
+The destination supports append-only `destination.mode: insert` into an
+operator-created existing table. It uses the Redshift-specific
+`redshift_connector` driver, quoted identifiers, parameterized multi-row
+`INSERT` statements, conservative statement/parameter limits, and explicit
+transactions. The first destination slice has no row-level skip or replay: any
+`INSERT` failure rolls back the whole transaction and raises a batch-level
+error, regardless of `on_error`. Therefore `on_error: skip` is accepted for
+the sync but is not honoured for Redshift write failures; it cannot skip a
+missing table, permission error, or other failed batch and advance the
+watermark. A lost commit response is surfaced as delivery-unknown and is never
+automatically replayed.
+
+After a successful commit, cursor or connection close failures only log a
+warning and do not change the successful result. The same cleanup rule keeps a
+previously raised delivery-unknown error from being masked.
+
+```yaml
+destination:
+  type: redshift
+  host: my-cluster.xxx.us-east-1.redshift.amazonaws.com
+  database: analytics
+  user: drt_writer
+  schema: public
+  table: analytics_scores
+  auth: password
+  password_env: REDSHIFT_PASSWORD
+```
+
+IAM authentication requires `region` and exactly one of
+`cluster_identifier` or `workgroup_name`; it must not set `password_env`.
+TLS is mandatory: omit `ssl` (or set it to `true`); `ssl: false` is rejected.
+The default `sslmode` is `verify-full`, with `verify-ca` also available.
+Only `sync.mode: full` and `incremental` are supported (`upsert` is refused because rows are appended), with
+`destination.mode: insert`. `destination.mode: merge`, `sync.mode: replace` or
+`mirror`, incremental `diff`, backfill, managed-table settings, hooks, and
+plans/dry-run read-back are rejected before extraction or execution.
+
+This slice is covered by unit driver doubles and a PostgreSQL-compatible local
+container smoke. It is **not verified against a live Redshift service**; the
+PostgreSQL smoke does not establish Redshift connector, authentication, TLS,
+type, identifier-folding, or warehouse-limit compatibility.
 
 - [Amazon Redshift documentation](https://docs.aws.amazon.com/redshift/)
+- [ADR 0029 — Redshift destination](../adr/0029-redshift-destination.md)

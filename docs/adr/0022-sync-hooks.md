@@ -1,5 +1,51 @@
 # ADR 0022 — Pre/post-sync hooks and run-level hooks
 
+## Status amendment — 2026-12-30 (Databricks destination post_load)
+
+Databricks now implements the destination `post_load` capability with a
+deliberately narrower contract than the transactional SQL destinations. A
+Databricks sync may configure exactly one `post_load` item, and that item must
+be one `INSERT`, `UPDATE`, `DELETE`, or `MERGE` statement (including a
+CTE-wrapped DML statement). `SELECT`, `CALL`, DDL, transaction/session control,
+multi-statement text, and more than one hook item are rejected during config
+validation and again at the connector boundary.
+
+The executor opens a fresh tagged SQL Connector session, sends
+[`SET STATEMENT_TIMEOUT = <seconds>`](https://docs.databricks.com/aws/en/sql/language-manual/parameters/statement_timeout) immediately before the DML, and does not
+retry or open an explicit multi-statement transaction. Databricks documents
+that its connector defaults to autocommit, so each statement is its own
+transaction. Databricks documents [ACID guarantees](https://docs.databricks.com/aws/en/lakehouse/acid) for Delta Lake and managed
+Apache Iceberg table DML; the destination's existing write contract requires
+Delta for `MERGE`/mirror, while hook users must not assume transactional
+semantics for foreign, non-transactional, or otherwise unsupported table
+formats. A timeout or connection/transport loss is reported as timeout or
+unknown, never success, because the DML may already have committed.
+
+Databricks' [Python Connector query tags](https://docs.databricks.com/aws/en/sql/user/queries/query-tags) support native session `query_tags` in the
+versions documented by Databricks; when available, the existing query-tag
+payload (including `run_id`) is passed to the fresh session. The universal SQL
+comment remains the fallback attribution. This implementation is **not
+verified on a live Databricks workspace** in this change; the smoke test is
+credential-gated and must be run separately.
+
+## Status amendment — 2026-12-26 (Snowflake destination post_load)
+
+Snowflake now implements the destination `post_load` capability. Its hook
+executor opens a fresh tagged session, disables autocommit for the phase, sets
+Snowflake's server-side `STATEMENT_TIMEOUT_IN_SECONDS` immediately before
+each statement, and commits only after all statements succeed. To keep that
+contract enforceable, Snowflake accepts only one single DML statement per hook
+item: `INSERT`, `UPDATE`, `DELETE`, or `MERGE` (including CTE-wrapped DML).
+`SELECT`, `CALL`, DDL, transaction/session-control statements, and
+multi-statement text are rejected before authored SQL is sent to Snowflake.
+Timeouts use Snowflake's stable server timeout classification, and driver
+messages, SQL text, and result content remain outside safe hook outcomes.
+
+The existing owner opt-in, finalizer ordering, dry-run skip, state-promotion
+ordering, query-tag, and content-free error contracts are unchanged. This is a
+Snowflake destination-only addition; Snowflake source hooks remain rejected by
+the static source capability matrix.
+
 ## Status amendment — 2026-12-26 (BigQuery source hooks)
 
 BigQuery now implements the `SqlHookSource` capability for `pre_extract`.
@@ -10,7 +56,6 @@ request job cancellation and confirm `done()` with a bounded status read.
 Failure to confirm a terminal job is reported as a failed unknown outcome and
 is never automatically retried. Unit tests use a fake client/job; the live
 smoke is credential-gated and runs only under the DWH smoke workflow.
-
 ## Status amendment — 2026-12-27 (PR 3b: MySQL destination hooks)
 
 PR 3b adds transactional MySQL `post_load` hooks. MySQL's
@@ -33,6 +78,18 @@ connection, ordered statements, no internal retry, failure-before-state-
 promotion, and replay-warning behavior as PostgreSQL where this contract
 applies.
 
+## Status amendment — 2026-12-27 (project run hooks, first slice)
+
+The first project-run-hook slice is now implemented for the normal `drt run`
+command only. `on_run_start` is a once-per-invocation source phase after
+selection and CLI preflight and before watermark reset or sync submission;
+`on_run_end` is a once-per-invocation source phase after every submitted sync
+has settled. `--threads` therefore has the required start barrier and end
+join barrier. Dry-runs execute neither phase. A failed start submits no syncs;
+a failed end changes only the invocation exit status. Other entry points keep
+the existing content-free rejection because the shared invocation expansion
+and apply/replay slices remain future work.
+
 ## Status amendment — 2026-12-22 (PR 4 first slice)
 
 PR 4's first slice extracts the CLI per-sync preparation into the shared
@@ -47,18 +104,19 @@ MCP and serve expose hooks and realtime AI only as server-owner settings
 (`drt mcp run --allow-hooks`, `drt mcp run --allow-ai-execution`, and the
 corresponding `drt serve` flags). The settings are not MCP tool arguments and
 default to off, so a client cannot enable paid AI or SQL hooks. Airflow,
-Prefect, and dagster-drt do not opt in and continue to fail closed when these
-features are configured. Project `on_run_start`/`on_run_end` hooks remain
-unexecuted.
+Prefect, and dagster-drt expose the same controls as explicit code-level
+`allow_hooks` / `allow_ai_execution` parameters, also defaulting to off. Their
+owners must opt in; declarative Dagster components and sensors remain
+fail-closed. Project `on_run_start`/`on_run_end` hooks remain unexecuted.
 
 ## Status amendment — 2026-12-11 (PR 3a scope narrowed)
 
 PR 3 slice 3a implements destination `post_load` hooks for the transactional
 PostgreSQL destination. Each statement is bounded server-side by `SET LOCAL
 statement_timeout = <ms>` inside the hook transaction; PostgreSQL's SQLSTATE
-`57014` maps to the stable timeout outcome. Other destination types were
+`57014` maps to the stable timeout outcome. Other destination types remain
 rejected during validation and at the engine boundary with a content-free
-unsupported message; PR 3b adds the MySQL exception described above.
+unsupported message; the MySQL and Snowflake additions are described above.
 
 ## Status amendment — 2026-12-09 (BigQuery deferred; superseded)
 
@@ -310,12 +368,14 @@ cancellation callback for a blocked execute; a native statement timeout alone
 does not give drt a bounded wait. BigQuery's job-based timeout and cancellation
 semantics are implemented by the BigQuery job executor above. It also rejects REST API, Delta Lake and
 Iceberg source/run hooks. Destination hooks require a
-`QueryableDestination` and a new hook executor capability; the built-in first
-release is therefore PostgreSQL and MySQL. ClickHouse, Snowflake,
-Databricks, BigQuery and every SaaS/file/queue destination are rejected in the
-first destination slice. Validation names the phase and unsupported connector
-before an invocation starts; direct library calls repeat the capability check
-defensively.
+`QueryableDestination` and a new hook executor capability. The built-in
+destination implementations are PostgreSQL, MySQL, and Snowflake.
+Snowflake is limited to single DML statements because its other statement
+shapes cannot join this executor's timeout and transaction contract without
+weakening it. ClickHouse, Databricks, BigQuery and every SaaS/file/queue
+destination remain outside this destination slice. Validation names the phase
+and unsupported connector before an invocation starts; direct library calls
+repeat the capability check defensively.
 
 ### 2. Add capabilities; do not widen frozen Protocols
 
@@ -693,8 +753,8 @@ when hooks are absent; no existing artifact ever gains SQL text.
 |---:|---|---|
 | 1 | Config, rendering and validation | **Complete (#1380).** Add strict hook models under `SyncOptions`/`ProjectConfig`, generated schemas, duration bounds, dedicated strict Jinja context, trusted hook vars, project-aware capability validation, fingerprint digests and secret-scanner coverage. No execution. |
 | 2 | Source capability and lifecycle | **Complete.** Add `SqlHookSource`, implement the cancellable SQL sources, query tags, transaction/timeout/cancellation behavior, and place `pre_extract` before either extraction path on the normal CLI `drt run` write path. BigQuery adds job-level server timeout, client timeout cancellation, terminal-state confirmation, and non-retryable unknown outcomes. `run_sync()` defaults to hooks disabled; unsupported entry points fail closed before extraction. Tests prove no extraction/state/finalizer on failure, validated all-success outcomes, safe errors, cancellation behavior, and MySQL cancellation. |
-| 3 | Destination capability and partial failure | **Complete (3a + 3b).** Add `SqlHookDestination` for PostgreSQL and MySQL, with PostgreSQL transaction-local `statement_timeout` and MySQL's bounded second-session `KILL QUERY` watchdog; execute after all finalizers/guards but before diff/state promotion, carry partial results through exceptions, and cover zero-row, mirror, replace, guard, transaction, rollback, DDL rejection, and timeout cases. Other destination implementations remain follow-ups. |
-| 4 | Shared invocation runner | Move once-per-invocation orchestration behind one service used by CLI, MCP, serve, Airflow and Prefect; add run hooks, `--threads` barriers, `--fail-fast`/signal behavior and one-sync invocation semantics. |
+| 3 | Destination capability and partial failure | **Complete (3a + 3b + Snowflake).** Add `SqlHookDestination` for PostgreSQL, MySQL, and Snowflake, with PostgreSQL transaction-local `statement_timeout`, MySQL's bounded second-session `KILL QUERY` watchdog, and Snowflake's server-side statement timeout for single DML statements; execute after all finalizers/guards but before diff/state promotion, carry partial results through exceptions, and cover transaction, rollback, DDL/shape rejection, and timeout cases. Other destination implementations remain follow-ups. |
+| 4 | Shared invocation runner | **First slice complete (#1431):** add project run hooks to the normal CLI `drt run` path with `--threads` barriers, fail-fast/signal aggregation and fail-closed defaults elsewhere. Remaining work moves the same once-per-invocation orchestration behind one service used by CLI, MCP, serve, Airflow and Prefect. |
 | 5 | Apply and exact replay | Keep plan/replan hook-free; run source hooks only after claim, reverify after them, prevent double execution, skip source hooks for exact replay, run destination `post_load`, and bind hook digests without storing SQL. |
 | 6 | Safe observability and docs | Add safe hook outcomes to results/history/run-results/alerts/spans, optional `HookObserver`, invocation summaries, and structural omission of hook SQL from docs raw YAML, manifest and every full-label path. Add leak-focused tests using secrets in templates, driver errors and block scalars. |
 | 7 | Connector smoke coverage and documentation | Exercise one local transactional source/destination and representative source timeout/tag paths plus a real PostgreSQL destination timeout/fast-statement smoke; document grants, idempotence, warehouse query-history exposure and unsupported connectors. |

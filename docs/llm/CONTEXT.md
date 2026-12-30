@@ -81,7 +81,7 @@ my-project/
 | Source | Extra | Notes |
 |--------|-------|-------|
 | BigQuery | `drt-core[bigquery]` | Uses ADC or keyfile. Supports `location` and `managed_schema` |
-| DuckDB | `drt-core[duckdb]` | Local `.duckdb` source file; destination supports `insert`, keyed `merge`, destination-strategy `mirror`, and optional managed tables |
+| DuckDB | `drt-core[duckdb]` | Local `.duckdb` source file; destination supports `insert`, keyed `merge`, `match_policy`, `fill_empty`, destination-strategy `mirror`, and optional managed tables |
 | SQLite | (core) | Built-in `sqlite3`, no extra dependencies. Local `.sqlite` files or `:memory:` |
 | PostgreSQL | `drt-core[postgres]` | Supports `managed_schema` for drt-owned bookkeeping tables |
 | Redshift | `drt-core[redshift]` | PostgreSQL wire protocol via psycopg2. Supports `schema` (search_path). Port defaults to 5439. |
@@ -119,7 +119,7 @@ default:
 | PostgreSQL (upsert) | `postgres` | INSERT ... ON CONFLICT DO UPDATE. Requires `drt-core[postgres]` |
 | MySQL (upsert) | `mysql` | INSERT ... ON DUPLICATE KEY UPDATE. Requires `drt-core[mysql]` |
 | SQL Server (upsert) | `sqlserver` | Transaction-scoped keyed merge. Requires `drt-core[sqlserver]` and a PRIMARY KEY or UNIQUE constraint on `upsert_key` |
-| DuckDB (local) | `duckdb` | Local table with `insert`, keyed `merge`, or destination-strategy `mirror`; managed tables are optional. Requires `drt-core[duckdb]` |
+| DuckDB (local) | `duckdb` | Local table with `insert`, keyed `merge`, or destination-strategy `mirror`; keyed merge supports `match_policy` and `fill_empty` (and mirror applies `fill_empty` to its upsert pass); managed tables are optional. Requires `drt-core[duckdb]` |
 | ClickHouse | `clickhouse` | HTTP client via clickhouse-connect. Requires `drt-core[clickhouse]` |
 | Parquet file | `parquet` | Local Parquet files. Requires `drt-core[parquet]` |
 | CSV/JSON/JSONL file | `file` | Local files, no extra dependencies |
@@ -347,10 +347,16 @@ same-sync runs must not overlap.
 - Set `sync.mode: replace`
 - `upsert_key` is not required (no conflict resolution needed)
 - Useful for junction/mapping tables where deleted source rows must be removed from destination
-- Supported by Postgres, MySQL, ClickHouse, Snowflake, Databricks, BigQuery, and
-  SQL Server. SQL Server's truncate strategy commits batches independently.
+- Supported by Postgres, MySQL, ClickHouse, Snowflake, Databricks, BigQuery, SQL
+  Server, and DuckDB. SQL Server's truncate strategy commits batches
+  independently;
+  its swap strategy keeps the original table until finalize-time cutover and is
+  limited to plain tables whose metadata would not be lost. DuckDB's truncate strategy stages all batches in a temporary
+  session table and commits one target DELETE + INSERT only after complete
+  extraction; the target relation is never dropped or renamed.
 - `replace_strategy: swap` uses a staging/shadow table for an atomic cutover
-  on supported warehouse destinations. SQL Server does not support it.
+  on supported warehouse destinations, including SQL Server for plain targets.
+  DuckDB does not support it.
 
 **Mirror mode** (#340 — v0.7.7): Upsert every source row, then DELETE destination rows whose `upsert_key` tuple was not observed in the source — application-side differential delete. Lighter than `replace` (no TRUNCATE / re-insert), heavier than `upsert` (extra DELETE pass).
 - Set `sync.mode: mirror`
