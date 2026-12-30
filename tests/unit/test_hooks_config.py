@@ -213,6 +213,20 @@ def test_databricks_hook_validation_rejects_non_dml() -> None:
         ensure_hook_configuration(ProjectConfig(name="demo"), [sync], source_type="databricks")
 
 
+def test_databricks_capability_guard_rechecks_mutated_post_load_cardinality() -> None:
+    sync = _sync(
+        destination_type="databricks",
+        hooks={"post_load": [{"sql": "UPDATE audit SET value = 1"}]},
+    )
+    hooks = sync.sync.hooks
+    assert hooks is not None and hooks.post_load is not None
+    hooks.post_load.append(HookStatement(sql="DELETE FROM audit"))
+
+    assert sync_hook_capability_errors(sync, source_type="databricks") == [
+        "Databricks post_load requires exactly one hook item."
+    ]
+
+
 @pytest.mark.parametrize(
     "sql",
     [

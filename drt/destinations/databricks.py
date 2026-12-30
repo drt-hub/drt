@@ -1759,10 +1759,6 @@ class DatabricksDestination(BaseSqlDestination):
         def map_error(exc: BaseException) -> str:
             if isinstance(exc, _DatabricksHookStatementNotAllowed):
                 return "hook_statement_not_allowed"
-            if _is_databricks_connection_loss(exc):
-                return "hook_delivery_unknown"
-            if _is_databricks_statement_timeout(exc):
-                return "hook_timed_out"
             return safe_error_code(exc)
 
         return dbapi_hook_executor(
