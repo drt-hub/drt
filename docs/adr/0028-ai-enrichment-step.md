@@ -500,7 +500,7 @@ listed as **unverified** must not be promoted by a fake-client test.
 
 ## THIRD AMENDMENT (2026-12-15) — Anthropic `mode: batch`
 
-- **Status:** Accepted 2026-12-19 (owner approved the design; the configuration seam shipped in v1.5.0, but batch execution is not implemented)
+- **Status:** Accepted 2026-12-19 (owner approved the design; the configuration seam shipped in v1.5.0; PRs 2–3 are implemented, while engine wiring remains fail-closed — see the PR breakdown in section 10)
 - **Decision owner/date:** The repository owner confirmed on 2026-12-15 that
   Anthropic Message Batches support is a MUST for issue #1406. This amendment
   decides the design and implementation boundary; it does not claim that the
@@ -618,6 +618,11 @@ bounded by the existing `max_rows`; there is no default that silently turns a
 normal sync into a 100,000-request submission. `poll_interval` controls status
 polling only and is not a provider processing-time promise. The exact Pydantic
 names and duration type may follow the repository's existing config helpers.
+
+The Anthropic adapter also caps one streamed results response at 256 MiB total
+by default. `max_result_bytes` is an adapter-level bound that can only lower
+that constant; result rows are spooled in an anonymous temporary file and are
+not yielded unless the complete response fits the bound and validates.
 
 Batch-only fields stay inside `sync.ai.batch`. Provider-neutral engine code
 must depend on an additive optional capability, such as a
@@ -866,8 +871,8 @@ ADR** and remain the operator's Anthropic contract/compliance responsibility.
 
 ### 9. Test tiers and live-smoke gate
 
-All PR and CI tests use a fake batch client; no Anthropic key, SDK network call
-or live batch is permitted. The fake must cover:
+All PR and CI tests use fake clients or `httpx.MockTransport`; no Anthropic key,
+SDK network call or live batch is permitted. The tests must cover:
 
 - request construction, JSON Schema/output parsing, masking, custom-ID syntax,
   out-of-order results, duplicate/unknown/missing IDs and 100,000/256 MB
@@ -902,7 +907,7 @@ not claim live Message Batches compatibility.
 |---:|---|---|
 | 1 | Config and capability seam | Add `mode: batch`, bounded `batch` settings and an additive batch-capability protocol; reject unsupported providers/backends before spend; preserve frozen Protocols and lazy imports. |
 | 2 | Durable batch sidecar | Add atomic prepared/submitting/accepted/in-progress/ended state, custom-ID manifests, leases, config fingerprints, crash-resume reads and `submission_unknown` blocking; cover local/GCS/S3 only where their conditional-write guarantees are proven. |
-| 3 | Anthropic adapter | Implement pinned Message Batches create/retrieve/results operations, request-size partitioning, streamed JSONL parsing, status/result types and SDK retry disablement behind a fakeable client. Record verified versus unverified API assumptions in adapter tests/docs. |
+| 3 | Anthropic adapter | **Implemented:** pinned Message Batches create/retrieve/results/cancel operations, pre-send request-count/body guards, streamed JSONL parsing, status/result types, delivery-unknown create handling, custom-ID integrity checks and SDK retry disablement. Contract tests use `httpx.MockTransport`; no engine lifecycle wiring is included. |
 | 4 | Engine integration | Implement preflight guards, skip/cache interaction, submit → poll → custom-ID mapping, sequential multi-batch execution, existing row merge, destination path, watermark rules and `on_error` behavior. The engine PR must add an end-to-end test proving the persisted snapshot holds masked values only; the sidecar cannot prove masking itself. |
 | 5 | Recovery, privacy and CLI surfaces | Add bounded status/cleanup diagnostics, pending/submission-unknown messaging, redaction, DLQ categories and explicit dry-run/plan/apply/`--exact` behavior without exposing payloads. |
 | 6 | Owner-approved live smoke and release docs | Run the pinned non-production smoke with explicit limits, document provider retention/cleanup and operational recovery, and only then decide whether the proposed amendment can be accepted. |
