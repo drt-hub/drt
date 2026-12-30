@@ -500,6 +500,18 @@ def test_deleting_modes_cannot_be_planned_by_api_reads(mode: str) -> None:
         SyncConfig.model_validate(_sync(_HUBSPOT, plan={"api_reads": {}}, sync={"mode": mode}))
 
 
+@pytest.mark.parametrize("match_policy", ["create_only", "update_only"])
+def test_api_read_plans_reject_non_upsert_match_policies(match_policy: str) -> None:
+    with pytest.raises(ValidationError, match="sync.match_policy"):
+        SyncConfig.model_validate(
+            _sync(
+                _HUBSPOT,
+                plan={"api_reads": {}},
+                sync={"match_policy": match_policy},
+            )
+        )
+
+
 def test_unknown_plan_keys_and_a_zero_budget_are_rejected() -> None:
     with pytest.raises(ValidationError):
         SyncConfig.model_validate(_sync(_HUBSPOT, plan={"api_read": {}}))

@@ -1367,6 +1367,12 @@ class SyncConfig(BaseModel):
                 "plan.api_reads cannot plan sync.mode replace or mirror: a vendor API has no "
                 "safe way to list the rows a delete would remove."
             )
+        if self.sync.match_policy in {"create_only", "update_only"}:
+            raise ValueError(
+                "plan.api_reads cannot be combined with "
+                f"sync.match_policy: {self.sync.match_policy}; API-read plans support "
+                "sync.match_policy: upsert only."
+            )
         if self.sync.metadata_columns is not None:
             # A destination template can render the engine-written values (run id, synced_at),
             # which differ between a plan and the run that applies it by construction, so the

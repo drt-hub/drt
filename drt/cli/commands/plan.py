@@ -160,6 +160,7 @@ def plan(
             profile_name=profile_name,
             manifest_path=manifest_path,
             include_values=include_values,
+            allow_api_reads=True,
         )
         plan_obj = plan_ctx.plan
         payload_bytes = (
@@ -372,6 +373,7 @@ def _plan_all(
                 profile_name=profile_name,
                 manifest_path=manifest_path,
                 include_values=include_values,
+                allow_api_reads=True,
             )
             one = context.plan
             if include_values:

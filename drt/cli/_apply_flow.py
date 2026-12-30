@@ -487,6 +487,7 @@ def apply_plan(
                 manifest_path=manifest_path,
                 project_dir=project_dir,
                 preflight=preflight,
+                allow_api_reads=True,
             )
         else:
             ctx_plan = compute_plan(
@@ -498,6 +499,7 @@ def apply_plan(
                 manifest_path=manifest_path,
                 project_dir=project_dir,
                 preflight=preflight,
+                allow_api_reads=True,
             )
     except PlanCliError as e:
         raise ApplyRefused(str(e)) from e

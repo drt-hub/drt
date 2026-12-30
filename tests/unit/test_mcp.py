@@ -1274,6 +1274,50 @@ async def test_run_sync_compute_diff_threads_diff_into_response(
 
 
 @pytest.mark.asyncio
+async def test_run_sync_dry_run_diff_does_not_enable_plan_api_reads(
+    project_dir: Path, monkeypatch: Any
+) -> None:
+    """MCP previews must not spend a configured HubSpot plan-read budget."""
+    from drt.engine.sync import SyncResult
+
+    (project_dir / "syncs" / "notify.yml").write_text(
+        "name: notify\n"
+        "model: ref('users')\n"
+        "destination:\n"
+        "  type: hubspot\n"
+        "  id_property: email\n"
+        "  auth:\n"
+        "    type: bearer\n"
+        "    token: test-token\n"
+        "plan:\n"
+        "  api_reads: {}\n"
+    )
+    engine_kwargs: dict[str, Any] = {}
+
+    def fake_run_sync(*_args: Any, **kwargs: Any) -> SyncResult:
+        engine_kwargs.update(kwargs)
+        result = SyncResult()
+        result.success = 1
+        return result
+
+    monkeypatch.setattr("drt.engine.sync.run_sync", fake_run_sync)
+    monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: object())
+    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: object())
+    monkeypatch.setattr("drt.config.credentials.load_profile", lambda _name: object())
+
+    result = await call(
+        create_server(project_dir),
+        "drt_run_sync",
+        sync_name="notify",
+        dry_run=True,
+        compute_diff=True,
+    )
+
+    assert result["success"] == 1
+    assert engine_kwargs["allow_api_reads"] is False
+
+
+@pytest.mark.asyncio
 async def test_run_sync_dry_run_without_compute_diff_omits_diff_field(
     project_dir: Path, monkeypatch: Any
 ) -> None:

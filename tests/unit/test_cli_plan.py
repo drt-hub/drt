@@ -105,6 +105,7 @@ def test_plan_writes_a_complete_unsampled_plan_file(
     assert args[5] is True  # dry_run: a plan never writes
     assert kwargs["compute_diff"] is True
     assert kwargs["diff_limit"] > 10**9  # not a sample
+    assert kwargs["allow_api_reads"] is True
     assert "plan_id" in result.output
 
 

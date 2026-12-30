@@ -92,6 +92,9 @@ class SyncInvocationContext:
     # the CLI when their server setting is enabled.
     ai_entry_point: str = "library"
     ai_client: Any | None = None
+    # API-backed destination reads spend vendor quota. Only plan computation
+    # and apply verification may enable them; ordinary run previews default off.
+    allow_api_reads: bool = False
 
 
 def _get_destination(sync: SyncConfig) -> Destination | StagedDestination:
@@ -221,4 +224,5 @@ def run_sync_once(
         backfill_end=ctx.backfill_end if sync.sync.backfill is not None else None,
         ai_preview=ctx.verbose,
         allow_ai_execution=ctx.allow_ai_execution and not ctx.dry_run,
+        allow_api_reads=ctx.allow_api_reads,
     )

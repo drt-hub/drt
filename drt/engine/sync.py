@@ -1397,6 +1397,7 @@ def run_sync(
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
     diff_fields: list[str] | None = None,
+    allow_api_reads: bool = False,
 ) -> SyncResult:
     """Run a single sync: extract from source, load to destination.
 
@@ -1428,6 +1429,8 @@ def run_sync(
             (added / updated / deleted / sample). Default 20.
         diff_fields: Optional positive display-only field list for the diff
             preview. Comparison still uses every column.
+        allow_api_reads: Internal plan/apply-verification gate for destination
+            API reads. Ordinary dry-run previews must leave this disabled.
         observer: Event sink for logging, state persistence, OTel spans,
             etc. Defaults to ``NullObserver`` — the engine becomes silent
             and does not persist state unless a real observer is passed.
@@ -1786,6 +1789,7 @@ def run_sync(
                     ai_cache=ai_cache,
                     ai_preview=ai_preview,
                     allow_ai_execution=allow_ai_execution,
+                    allow_api_reads=allow_api_reads,
                     ai_parent_context=run_ai_parent_context,
                     diff_fields=diff_fields,
                 )
@@ -2197,10 +2201,11 @@ def _run_backfill_body(
     ai_cache: AiCacheStore | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
+    allow_api_reads: bool = False,
     ai_parent_context: Any = None,
 ) -> SyncResult:
     """Plan and execute ADR 0021 windows sequentially around the existing body."""
-    del cursor_value_override, compute_diff, extract_limit, exact
+    del cursor_value_override, compute_diff, extract_limit, exact, allow_api_reads
     config = sync.sync.backfill
     assert config is not None
     cursor_field = sync.sync.cursor_field
@@ -2814,6 +2819,7 @@ def _run_sync_body(
     ai_cache: AiCacheStore | None = None,
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
+    allow_api_reads: bool = False,
     ai_parent_context: Any = None,
 ) -> SyncResult:
     """Inner body of run_sync. Mutates `total_result` in place so the outer
@@ -4381,7 +4387,7 @@ def _run_sync_body(
             sync.destination,
             sync.sync,
             limit=diff_limit,
-            api_reads=sync.plan.api_reads if sync.plan is not None else None,
+            api_reads=(sync.plan.api_reads if allow_api_reads and sync.plan is not None else None),
             diff_fields=diff_fields,
         )
         # Deliberately not a SyncResult field: row values must never leak into

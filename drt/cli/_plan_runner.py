@@ -186,6 +186,7 @@ def compute_plan(
     project_dir: Path = Path("."),
     preflight: Callable[[Any, Any, SyncConfig], None] | None = None,
     include_values: bool = False,
+    allow_api_reads: bool = False,
 ) -> PlanContext:
     """Plan one sync, read-only. Raises :class:`PlanCliError` when it cannot run at all.
 
@@ -286,6 +287,7 @@ def compute_plan(
                     project=project,
                     query_tagging=project.query_tagging,
                     hook_entry_point="drt plan",
+                    allow_api_reads=allow_api_reads,
                 )
             finally:
                 sync.sync._planning = False
@@ -366,6 +368,7 @@ def compute_plan_from_records(
     manifest_path: Path | DescriptorSafeManifestPath | None = None,
     project_dir: Path = Path("."),
     preflight: Callable[[Any, Any, SyncConfig], None] | None = None,
+    allow_api_reads: bool = False,
 ) -> PlanContext:
     """Recompute a plan from decrypted destination-facing rows without reading the source."""
     from drt.config.credentials import load_profile, resolve_profile_paths
@@ -455,7 +458,9 @@ def compute_plan_from_records(
                 sync.destination,
                 sync.sync,
                 limit=sys.maxsize,
-                api_reads=sync.plan.api_reads if sync.plan is not None else None,
+                api_reads=(
+                    sync.plan.api_reads if allow_api_reads and sync.plan is not None else None
+                ),
             )
         except Exception as e:
             raise PlanCliError(f"Could not verify exact replay for '{sync_name}': {e}") from e
