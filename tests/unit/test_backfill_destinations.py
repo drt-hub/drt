@@ -10,6 +10,7 @@ import pytest
 from drt.config.models import (
     BigQueryDestinationConfig,
     DatabricksDestinationConfig,
+    DuckDBDestinationConfig,
     FileDestinationConfig,
     MySQLDestinationConfig,
     PostgresDestinationConfig,
@@ -26,7 +27,7 @@ from drt.destinations.base import (
     windowed_backfill_unsupported_reason,
 )
 
-SUPPORTED_TYPES = {"bigquery", "databricks", "mysql", "postgres", "snowflake"}
+SUPPORTED_TYPES = {"bigquery", "databricks", "duckdb", "mysql", "postgres", "snowflake"}
 
 KEY_EQUALITY_STANCES = {
     "postgres": "| PostgreSQL | Exact Python `int` (never `bool`) or `str` only.",
@@ -34,6 +35,7 @@ KEY_EQUALITY_STANCES = {
     "snowflake": "| Snowflake | Exact Python `int` (never `bool`) or `str` only.",
     "bigquery": "| BigQuery | Exact Python `int` (never `bool`) or `str` only.",
     "databricks": "| Databricks | Exact Python `int` (never `bool`) or `str` only.",
+    "duckdb": "| DuckDB | Exact Python `int` or `str` only.",
 }
 
 
@@ -100,6 +102,13 @@ def test_every_backfill_destination_has_an_explicit_key_equality_contract(
             mode="merge",
             upsert_key=["id"],
         ),
+        DuckDBDestinationConfig(
+            type="duckdb",
+            database="warehouse.duckdb",
+            table="events",
+            mode="merge",
+            upsert_key=["id"],
+        ),
     ],
     ids=lambda config: config.type,
 )
@@ -133,6 +142,9 @@ def test_proven_keyed_destinations_are_supported(config: Any) -> None:
             schema="S",
             table="T",
             mode="insert",
+        ),
+        DuckDBDestinationConfig(
+            type="duckdb", database="warehouse.duckdb", table="events", mode="insert"
         ),
     ],
     ids=lambda config: config.type,

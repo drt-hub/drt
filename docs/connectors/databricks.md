@@ -82,6 +82,37 @@ The token-bearing principal needs:
 - `MODIFY` on the target table
 - `CREATE` on the schema (for the merge-path staging table — see below)
 
+## Destination `post_load` hooks (ADR 0022)
+
+Databricks supports one credential-gated `post_load` hook item per sync. The
+item must be one DML statement: `INSERT`, `UPDATE`, `DELETE`, or `MERGE`.
+`SELECT`, `CALL`, DDL, transaction-control statements, and multi-statement SQL
+are rejected during configuration validation. For example:
+
+```yaml
+sync:
+  hooks:
+    post_load:
+      - sql: "UPDATE main.analytics.audit SET synced = true WHERE run_id = '{{ run_id }}'"
+        timeout: 30s
+```
+
+drt opens a fresh SQL Connector session, sets the server-side
+`STATEMENT_TIMEOUT` immediately before the DML, and relies on Databricks'
+default autocommit behavior: one DML statement is one transaction. It does not
+wrap the hook in a multi-statement transaction or retry it. Delta Lake and
+managed Apache Iceberg document ACID guarantees for single-statement DML;
+foreign and other non-transactional table formats are outside that guarantee.
+A timeout or connection loss is reported as timeout/unknown because the
+statement may have committed, never as success.
+
+The existing query-tag payload, including `run_id`, is passed as native session
+`query_tags` on connector versions that support it, and the SQL comment carries
+the same attribution as a fallback. This hook has not been verified on a live
+workspace in the current release. Run
+`tests/integration/dwh/test_databricks_destination_hooks_smoke.py` only with
+the `DRT_SMOKE_DATABRICKS_*` credentials and the DWH smoke workflow.
+
 > **OAuth M2M / service principal flows** are not yet supported.
 > Track [#634](https://github.com/drt-hub/drt/issues) if you need
 > them — for now use a PAT on a service-principal-scoped account.

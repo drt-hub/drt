@@ -190,9 +190,11 @@ semantics remain **unverified** until live/local tests prove them.
    commit, and ambiguous commit handling.
 
 **Implementation status (2026-12-23):** SQL Server `replace_strategy: truncate`
-shipped in v1.5.0. DuckDB replace and the outcome-aware `commit_sync` /
-`abort_sync` redesign described by this ADR did not ship. The original
-follow-up plan remains a historical decision record.
+shipped in v1.5.0. DuckDB now ships a narrow staged
+`replace_strategy: truncate` implementation using the current success-gated
+legacy `finalize_sync()` plus unconditional reset cleanup. The outcome-aware
+`commit_sync` / `abort_sync` redesign described by this ADR remains unshipped;
+the original follow-up plan is otherwise historical.
 
 ## Test strategy
 

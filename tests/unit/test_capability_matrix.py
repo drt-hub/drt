@@ -7,12 +7,13 @@ import importlib.util
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from typing import Any
 
 import pytest
 import yaml
 
 
-def _generator():
+def _generator() -> Any:
     path = Path(__file__).resolve().parents[2] / "scripts" / "gen_capability_matrix.py"
     spec = importlib.util.spec_from_file_location("gen_capability_matrix", path)
     assert spec is not None and spec.loader is not None
@@ -32,18 +33,20 @@ def test_audit_asymmetries_are_reflected_in_runtime_matrix() -> None:
     module = _generator()
     rows = {row.name: row for row in module.build_capabilities()}
 
-    assert rows["duckdb"].replace == "—"
+    assert rows["duckdb"].replace == "truncate (staged)"
     assert rows["duckdb"].mirror == "destination; no scope"
-    assert rows["sqlserver"].replace == "truncate"
+    assert rows["sqlserver"].replace == "truncate / swap"
     assert rows["sqlserver"].mirror == "destination; no scope"
     for name in ("snowflake", "databricks", "bigquery"):
         assert rows[name].managed_tables == "no"
-    assert rows["postgres"].hooks == "pre_extract + post_load"
+    for name in ("postgres", "mysql"):
+        assert rows[name].hooks == "pre_extract + post_load"
+    assert rows["snowflake"].hooks == "post_load"
     for name in ("postgres", "snowflake", "databricks", "bigquery"):
         assert rows[name].warehouse_state == "yes (state / history / DLQ)"
     for name in ("duckdb", "sqlserver", "clickhouse", "mysql"):
         assert rows[name].warehouse_state == "no"
-    for name in ("clickhouse", "postgres", "mysql", "snowflake", "databricks"):
+    for name in ("clickhouse", "postgres", "mysql", "snowflake", "databricks", "sqlserver"):
         assert rows[name].replace == "truncate / swap"
     assert rows["bigquery"].replace == "truncate / swap (base tables only)"
     assert rows["clickhouse"].plan_readback == "full plan + dry-run read-back (full scan)"
@@ -72,7 +75,9 @@ def test_evidence_rejects_missing_destination(tmp_path: Path) -> None:
         module.load_evidence(path)
 
 
-def test_registered_destination_must_have_evidence(tmp_path: Path, monkeypatch) -> None:
+def test_registered_destination_must_have_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     module = _generator()
     config_class = type("NewSqlDestinationConfig", (), {})
     config_class.__module__ = module.SQL_CONFIG_MODULE
@@ -88,7 +93,9 @@ def test_registered_destination_must_have_evidence(tmp_path: Path, monkeypatch) 
         module.load_evidence(path)
 
 
-def test_entry_point_destination_is_listed_as_external_plugin(tmp_path: Path, monkeypatch) -> None:
+def test_entry_point_destination_is_listed_as_external_plugin(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     module = _generator()
     config_class = type("ExternalDestinationConfig", (), {})
     config_class.__module__ = "external_package.config"
@@ -108,7 +115,9 @@ def test_entry_point_destination_is_listed_as_external_plugin(tmp_path: Path, mo
     assert "external connector evidence" in external.reason
 
 
-def test_new_registered_destination_must_have_row_or_exclusion(tmp_path: Path, monkeypatch) -> None:
+def test_new_registered_destination_must_have_row_or_exclusion(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     module = _generator()
     config_class = type("NewSaaSDestinationConfig", (), {})
     monkeypatch.setitem(module.registry._destination_registry, "new_saas", (config_class, object))
