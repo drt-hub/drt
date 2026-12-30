@@ -28,15 +28,23 @@ import json
 import logging
 import re
 import uuid
+from collections.abc import Mapping, Sequence
 from datetime import timedelta
 from typing import Any
 
 from drt.config.credentials import resolve_env
+from drt.config.hooks import (
+    HookSqlValidationError,
+    validate_hook_sql_shape,
+    validate_snowflake_hook_sql_shape,
+)
 from drt.config.models import DestinationConfig, SnowflakeDestinationConfig, SyncOptions
 from drt.destinations.base import SyncResult
 from drt.destinations.row_errors import record_row_error
 from drt.destinations.sql_base import BaseSqlDestination, _union_columns
 from drt.destinations.sql_utils import check_mirror_supported, tagged_cursor
+from drt.sources.base import HookExecutionStatement, HookStatementOutcome
+from drt.sources.hooks import dbapi_hook_executor, safe_error_code
 
 _SWAP_SUFFIX = "__drt_swap"
 _SWAP_RUN_SUFFIX = "__drt_swap_"
@@ -44,6 +52,32 @@ _SWAP_TOKEN_LENGTH = 16
 _MAX_IDENTIFIER_LENGTH = 255
 MAX_SWAP_SHADOWS = 3
 logger = logging.getLogger(__name__)
+
+
+def _is_snowflake_statement_timeout(exc: BaseException) -> bool:
+    """Recognize Snowflake's server-side statement timeout outcome."""
+    return any(
+        getattr(exc, name, None) in {604, "604", "57014"}
+        for name in ("errno", "sqlstate", "errorcode")
+    )
+
+
+class _SnowflakeHookStatementNotAllowed(Exception):
+    """Marker for a hook outside Snowflake's single-DML safety contract."""
+
+
+def _validate_snowflake_hook_statement(sql: str, *, original_sql: str | None = None) -> None:
+    """Validate authored SQL and the final tagged text without leaking SQL."""
+    try:
+        if original_sql is not None:
+            validate_snowflake_hook_sql_shape(original_sql)
+        validate_hook_sql_shape(sql)
+        stripped = sql.rstrip()
+        semicolon = stripped.find(";")
+        if semicolon >= 0 and semicolon != len(stripped) - 1:
+            raise HookSqlValidationError("multiple statements")
+    except HookSqlValidationError:
+        raise _SnowflakeHookStatementNotAllowed from None
 
 
 def _value_clause(columns: list[str], schema_map: dict[str, str] | None) -> tuple[str, list[str]]:
@@ -932,6 +966,68 @@ class SnowflakeDestination(BaseSqlDestination):
                 return int(result)
         finally:
             conn.close()
+
+    def execute_hook(
+        self,
+        statements: Sequence[HookExecutionStatement],
+        config: DestinationConfig,
+        context: Mapping[str, Any],
+        query_tags: dict[str, str] | None,
+    ) -> list[HookStatementOutcome]:
+        """Execute one transactional phase of bounded single-DML hooks.
+
+        Snowflake's ``STATEMENT_TIMEOUT_IN_SECONDS`` is a server-side session
+        parameter.  It is set immediately before each hook statement, so the
+        timeout remains bounded even if an authored statement tries to change
+        session settings.  Utility statements, procedures, and multi-statement
+        text are rejected because this path cannot prove the same contract for
+        them.
+        """
+        assert isinstance(config, SnowflakeDestinationConfig)
+        phase = str(context["phase"])
+        native_tags = dict(query_tags or {})
+        if query_tags is not None:
+            native_tags["hook_phase"] = phase
+
+        def connect() -> Any:
+            conn = self._connect(config, query_tags=native_tags)
+            # Keep all supported DML in one phase transaction. Snowflake's
+            # driver defaults to autocommit, which would make rollback unable
+            # to preserve the hook phase's all-or-nothing behavior.
+            conn.autocommit(False)
+            return conn
+
+        def configure_timeout(_conn: Any, cur: Any, timeout: float) -> None:
+            seconds = max(1, int(timeout))
+            cur.execute(f"ALTER SESSION SET STATEMENT_TIMEOUT_IN_SECONDS = {seconds}")
+
+        def execute_statement(
+            _conn: Any,
+            cur: Any,
+            statement: HookExecutionStatement,
+            tagged_sql: str,
+            _timeout: float,
+        ) -> None:
+            _validate_snowflake_hook_statement(tagged_sql, original_sql=statement.sql)
+            cur.execute(tagged_sql)
+
+        def map_error(exc: BaseException) -> str:
+            if isinstance(exc, _SnowflakeHookStatementNotAllowed):
+                return "hook_statement_not_allowed"
+            return safe_error_code(exc)
+
+        return dbapi_hook_executor(
+            statements,
+            context,
+            query_tags,
+            connect=connect,
+            cursor=lambda conn: conn.cursor(),
+            configure_timeout=configure_timeout,
+            execute_statement=execute_statement,
+            client_watchdog=False,
+            is_timeout=_is_snowflake_statement_timeout,
+            map_error_code=map_error,
+        )
 
     def list_orphan_swap_tables(
         self,
