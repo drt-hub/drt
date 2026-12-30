@@ -92,9 +92,14 @@ _DURATION_JSON_PATTERN = DURATION_JSON_PATTERN
 
 # Anthropic batch results can be replayed after a process crash or an expired
 # delivery lease. Keep this an explicit allowlist: only destinations whose
-# normal write path converges on a configured key may receive replayed rows.
+# normal write statement converges on the configured key may receive replayed
+# rows. PostgreSQL and DuckDB use keyed ON CONFLICT (DuckDB also requires the
+# exact target constraint); Snowflake, BigQuery and Databricks use keyed MERGE;
+# SQL Server uses key-matching UPDATE/INSERT and requires the exact constraint.
+# MySQL is intentionally excluded: ON DUPLICATE KEY UPDATE uses whichever
+# unique key happens to fire, not the configured upsert_key.
 _AI_BATCH_REPLAY_SAFE_DESTINATIONS = frozenset(
-    {"postgres", "mysql", "duckdb", "snowflake", "bigquery", "databricks", "sqlserver"}
+    {"postgres", "duckdb", "snowflake", "bigquery", "databricks", "sqlserver"}
 )
 _AI_BATCH_REPLAY_SAFE_MERGE_DESTINATIONS = frozenset(
     {"duckdb", "snowflake", "bigquery", "databricks", "sqlserver"}
@@ -1378,6 +1383,11 @@ class SyncConfig(BaseModel):
         ai = self.sync.ai
         if ai is None:
             return self
+        if ai.mode == "batch" and self.sync.hooks is not None:
+            raise ValueError(
+                "sync.ai mode: batch cannot be combined with sync.hooks; refuse hooks "
+                "before extraction or provider calls."
+            )
         if self.sync.mode in ("replace", "mirror"):
             raise ValueError(
                 f"sync.ai cannot be combined with sync.mode: {self.sync.mode}; "

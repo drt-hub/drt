@@ -1738,6 +1738,11 @@ def run_sync(
     # source extraction or model setup so an unvalidated or changed prompt file
     # always fails closed before provider spend.
     ai_config = sync.sync.ai
+    if ai_config is not None and ai_config.mode == "batch" and sync.sync.hooks is not None:
+        raise ValueError(
+            "sync.ai mode: batch cannot be combined with sync.hooks; refuse hooks "
+            "before extraction or provider calls."
+        )
     if ai_config is not None and ai_config.narrative is not None:
         ensure_ai_execution_allowed(
             sync,

@@ -181,15 +181,17 @@ def test_full_state_machine_scrubs_manifest_on_application(
     assert store.cleanup("enrich", config_fingerprint="fp-1").custom_id_manifest == {}
 
 
-def test_local_record_survives_a_new_store_instance_and_rejects_duplicate_create(
+def test_local_prepared_record_can_be_replaced_after_a_new_store_instance(
     tmp_path: Path,
 ) -> None:
-    LocalAiBatchStore(tmp_path).create_prepared(_record())
+    store = LocalAiBatchStore(tmp_path)
+    created = store.create_prepared(_record())
     resumed = LocalAiBatchStore(tmp_path).get("enrich", config_fingerprint="fp-1")
     assert resumed is not None
     assert next(iter(resumed.custom_id_manifest.values())).post_mask_row["email"] == "[REDACTED]"
-    with pytest.raises(AiBatchAlreadyExistsError):
-        LocalAiBatchStore(tmp_path).create_prepared(_record())
+    replaced = LocalAiBatchStore(tmp_path).create_prepared(_record())
+    assert replaced.state == "prepared"
+    assert replaced.fencing_token == created.fencing_token + 1
 
 
 def test_custom_ids_are_random_salted_and_bounded() -> None:

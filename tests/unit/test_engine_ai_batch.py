@@ -341,6 +341,33 @@ def test_a_prepared_snapshot_is_rebuilt_from_fresh_rows(tmp_path: Path) -> None:
     assert retry.submit_calls == 1
 
 
+def test_crash_after_preparing_before_submission_is_recovered_atomically(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    client = _BatchClient()
+    first = _lifecycle(tmp_path, client)
+
+    def crash_before_claim(record: Any) -> Any:
+        del record
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(first, "_claim", crash_before_claim)
+    with pytest.raises(KeyboardInterrupt):
+        first.execute([_row(1)])
+    prepared = LocalAiBatchStore(tmp_path).get("enrich")
+    assert prepared is not None and prepared.state == "prepared"
+
+    retry = _BatchClient()
+    execution = _lifecycle(tmp_path, retry).execute([_row(2)])
+
+    assert [item.row["id"] for item in execution.successes] == [2]
+    assert retry.submit_calls == 1
+    current = LocalAiBatchStore(tmp_path).get("enrich")
+    assert current is not None and current.state == "ended"
+    assert current.custom_id_secret != prepared.custom_id_secret
+    assert current.fencing_token > prepared.fencing_token
+
+
 def test_stop_while_waiting_to_retry_leaves_nothing_ambiguous(tmp_path: Path) -> None:
     stop_event = threading.Event()
 

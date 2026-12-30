@@ -41,6 +41,7 @@ from drt.cli.output import print_dry_run_summary
 from drt.config.ai import AiAuthConfig, AiConfig
 from drt.config.credentials import BigQueryProfile
 from drt.config.duration import parse_duration
+from drt.config.hooks import HookStatement, SyncHooksConfig
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
 from drt.config.parser import load_syncs_safe
 from drt.destinations.base import SyncResult
@@ -3101,6 +3102,74 @@ def test_ai_batch_rejects_non_sql_destination() -> None:
                 "sync": {"ai": _ai(mode="batch")},
             }
         )
+
+
+def test_ai_batch_allowlist_excludes_mysql_and_keeps_only_keyed_sql_paths() -> None:
+    from drt.config.sync_options import _AI_BATCH_REPLAY_SAFE_DESTINATIONS
+
+    assert _AI_BATCH_REPLAY_SAFE_DESTINATIONS == frozenset(
+        {"postgres", "duckdb", "snowflake", "bigquery", "databricks", "sqlserver"}
+    )
+
+
+def test_ai_batch_rejects_mysql_even_with_upsert_key() -> None:
+    with pytest.raises(ValueError, match="explicitly allowlisted SQL destination"):
+        SyncConfig.model_validate(
+            {
+                "name": "enrich",
+                "model": "SELECT 1",
+                "destination": {
+                    "type": "mysql",
+                    "host": "localhost",
+                    "dbname": "target",
+                    "table": "users",
+                    "upsert_key": ["id"],
+                },
+                "sync": {"ai": _ai(mode="batch")},
+            }
+        )
+
+
+def test_ai_batch_rejects_sync_hooks_during_config_validation() -> None:
+    with pytest.raises(ValueError, match=r"sync\.ai mode: batch.*sync\.hooks"):
+        SyncConfig.model_validate(
+            {
+                "name": "enrich",
+                "model": "SELECT 1",
+                "destination": {
+                    "type": "duckdb",
+                    "database": "target.duckdb",
+                    "table": "users",
+                    "mode": "merge",
+                    "upsert_key": ["id"],
+                },
+                "sync": {
+                    "ai": _ai(mode="batch"),
+                    "hooks": {"pre_extract": [{"sql": "SELECT 1"}]},
+                },
+            }
+        )
+
+
+def test_ai_batch_rejects_sync_hooks_before_source_extraction() -> None:
+    sync = _sync(**_ai(mode="batch"))
+    sync.sync.hooks = SyncHooksConfig(pre_extract=[HookStatement(sql="SELECT 1")])
+    source = _Source([{"id": 1}])
+    client = _BatchCapableFakeAiClient()
+
+    with pytest.raises(ValueError, match=r"sync\.ai mode: batch.*sync\.hooks"):
+        run_sync(
+            sync,
+            source,
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            Path("."),
+            ai_client=client,
+            allow_ai_execution=True,
+            ai_entry_point="run",
+        )
+
+    assert source.extract_calls == 0
 
 
 def test_ai_batch_accepts_only_keyed_merge_sql_destination() -> None:

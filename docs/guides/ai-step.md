@@ -33,8 +33,11 @@ values outside the JSON data model. The sidecar cannot verify that the caller
 applied `sync.mask`, so operators must configure masking for every field that
 must not be retained there.
 Its lifecycle is `prepared → submitting → accepted → in_progress → ended →
-applied`; a lost create response becomes blocking `submission_unknown`. Active
-leases refuse a second claimant and expired leases may be reclaimed. The
+applied`; a lost create response becomes blocking `submission_unknown`. A
+process exit while the record is still `prepared` is recoverable: the next run
+atomically scrubs and replaces that never-submitted manifest before creating a
+new batch. Active leases refuse a second claimant and expired leases may be
+reclaimed. The
 manifest is scrubbed when application reaches `applied`. The initial sidecar
 expiry is 24 hours, but an `ended` batch with unconsumed results is retained for
 Anthropic's 29-day result-retention window so it remains resumable. Warehouse state
@@ -72,7 +75,7 @@ Batch mode is deliberately narrow: only `drt run` may submit it, and it refuses
 backfill, `--threads > 1`, staged destinations, `destination.manage_table`,
 `state.idempotency`, the audit trail, `incremental_strategy: diff`, and any
 configuration that would require more than one provider batch. It also accepts
-only the explicit keyed SQL allowlist: PostgreSQL, MySQL, DuckDB, Snowflake,
+only the explicit keyed SQL allowlist: PostgreSQL, DuckDB, Snowflake,
 BigQuery, Databricks, and SQL Server, each with `destination.upsert_key`; the
 last five additionally require `destination.mode: merge`. ClickHouse,
 Redshift, files, storage, message/webhook/email, and every insert/append target
@@ -82,6 +85,10 @@ request. A known provider batch ID is
 saved before polling; a crash or destination failure resumes that same batch
 and never creates a replacement. An ambiguous create becomes
 `submission_unknown` and remains blocked until the sidecar is reconciled.
+
+`sync.hooks` cannot be combined with `sync.ai.mode: batch`. This is rejected
+during configuration validation and again at the engine boundary, before source
+extraction or any AI provider call.
 
 Delivery is at-least-once into the keyed target. A crash after a destination
 write, or a lease expiring during a long load, may replay a result; the
