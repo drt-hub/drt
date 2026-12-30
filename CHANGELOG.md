@@ -85,6 +85,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`drt clean --orphans` now supports ClickHouse and MySQL swap shadows**: ClickHouse cleanup matches only the legacy `<table>__drt_swap` and current `<table>__drt_swap_<16 hex>` names, while MySQL matches only `<table>__drt_swap`, protects an active named-lock swap, and never treats `<table>__drt_old` as disposable because it may hold the only surviving copy of the old data. The command remains dry-run by default.
 ### Destinations
 
+- **Native query tagging for PostgreSQL and MySQL**: in addition to drt's
+  universal SQL-comment tag, PostgreSQL connections built from individual
+  parameters set a bounded `application_name` (a connection string, or
+  `PGAPPNAME` / `PGSERVICE` / `PGOPTIONS`, is left untouched), and MySQL
+  connections send a bounded `program_name` attribute unless the URL already
+  has one. Nothing native is sent when `project.query_tagging.enabled: false`.
+  ClickHouse, DuckDB and SQL Server remain comment-only.
+
 - **DuckDB `sync.mode: replace`** ([#1460](https://github.com/drt-hub/drt/issues/1460)):
   the old rows stay until the whole source has been read, then one transaction swaps in
   the new ones, so a failed or interrupted run changes nothing. The table keeps its
