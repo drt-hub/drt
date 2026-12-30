@@ -159,7 +159,7 @@ def test_keyed_read_normalizes_mapping_items_and_tuple_rows() -> None:
     [
         ("DATE", dt.date(2026, 12, 30), "DATE"),
         ("DATETIME", dt.datetime(2026, 12, 30, 12, 0), "DATETIME"),
-        ("TIMESTAMP", dt.datetime(2026, 12, 30, 12, 0, tzinfo=dt.UTC), "TIMESTAMP"),
+        ("TIMESTAMP", dt.datetime(2026, 12, 30, 12, 0, tzinfo=dt.timezone.utc), "TIMESTAMP"),
     ],
 )
 def test_keyed_read_binds_temporal_keys_with_exact_bigquery_types(
