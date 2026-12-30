@@ -11,8 +11,9 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from drt.config.models import BigQueryDestinationConfig, SyncOptions
+from drt.destinations.base import QueryableDestination
 from drt.destinations.bigquery import BigQueryDestination
-from drt.destinations.query import _chunks, fetch_rows_by_keys
+from drt.destinations.query import _chunks, fetch_rows_by_keys, is_queryable
 from drt.engine.diff import compute_diff
 
 
@@ -407,6 +408,41 @@ def test_merge_diff_uses_the_fake_keyed_read_and_mirror_replace_stay_unavailable
     assert "not planned" in replace.fallback_reason
 
 
+def test_bigquery_keyed_readback_does_not_enable_arbitrary_test_queries() -> None:
+    assert not isinstance(BigQueryDestination(), QueryableDestination)
+    assert not is_queryable(_config())
+
+
+def test_merge_diff_is_unavailable_for_case_colliding_non_key_source_fields() -> None:
+    client = _client(
+        [_Field("id", "INT64"), _Field("name", "STRING")],
+        [{"id": 1, "name": "same"}, {"id": 2, "name": "same"}],
+    )
+    records = [{"id": 1, "name": "same"}, {"id": 2, "Name": "same"}]
+
+    with patch.dict(sys.modules, _bigquery_modules(client)):
+        result = compute_diff(records, _config(), SyncOptions(mode="full"))
+
+    assert result.supported is False
+    assert "differ only by case" in (result.fallback_reason or "")
+    assert "Name/name" in (result.fallback_reason or "")
+    client.get_table.assert_not_called()
+    client.query.assert_not_called()
+
+
+def test_empty_bigquery_merge_diff_is_available_without_a_target_read() -> None:
+    client = _client([_Field("id", "INT64")])
+
+    with patch.dict(sys.modules, _bigquery_modules(client)):
+        result = compute_diff([], _config(), SyncOptions(mode="full"))
+
+    assert result.supported is True
+    assert result.added == []
+    assert result.updated == []
+    client.get_table.assert_not_called()
+    client.query.assert_not_called()
+
+
 @pytest.mark.parametrize("record", [{"name": "missing-id"}, {"id": None, "name": "null-id"}])
 def test_merge_diff_rejects_missing_or_null_source_keys_before_readback(
     record: dict[str, Any],
@@ -437,24 +473,3 @@ def test_merge_diff_fails_closed_when_fake_target_query_rejects_the_read() -> No
     assert result.total_source_rows == 1
     assert result.total_destination_rows is None
     assert result.fallback_reason == "fake permission denied"
-
-
-def test_bigquery_queryable_capability_uses_fake_client_without_network() -> None:
-    destination = BigQueryDestination()
-    client = MagicMock()
-    client.query.return_value.result.return_value = [{"count": "7"}]
-
-    with patch.object(destination, "_build_client", return_value=client):
-        assert destination.get_table_name(_config()) == "project.dataset.users"
-        assert destination.execute_test_query(_config(), "SELECT COUNT(*) FROM users") == 7
-
-    client.query.assert_called_once_with("SELECT COUNT(*) FROM users", job_config=None)
-
-
-def test_bigquery_queryable_capability_returns_zero_for_empty_fake_result() -> None:
-    destination = BigQueryDestination()
-    client = MagicMock()
-    client.query.return_value.result.return_value = []
-
-    with patch.object(destination, "_build_client", return_value=client):
-        assert destination.execute_test_query(_config(), "SELECT 0") == 0

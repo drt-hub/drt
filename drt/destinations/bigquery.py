@@ -907,25 +907,6 @@ class BigQueryDestination:
     def _quote_table(table_id: str) -> str:
         return f"`{table_id}`"
 
-    def get_table_name(self, config: DestinationConfig) -> str:
-        """Implement the read-only ``QueryableDestination`` capability."""
-        assert isinstance(config, BigQueryDestinationConfig)
-        return self._table_id(config)
-
-    def execute_test_query(self, config: DestinationConfig, query: str) -> int:
-        """Run a validation SELECT and return its first scalar result."""
-        assert isinstance(config, BigQueryDestinationConfig)
-        client = self._build_client(config)
-        rows = client.query(query, job_config=None).result()
-        row = next(iter(rows), None)
-        if row is None:
-            return 0
-        try:
-            value = row[0]
-        except (KeyError, IndexError, TypeError):
-            value = next(iter(dict(row).values()))
-        return int(value)
-
     def supported_modes(self) -> frozenset[str]:
         """Declare the advanced sync modes implemented by BigQuery (#1055)."""
         return frozenset({"replace", "mirror"})

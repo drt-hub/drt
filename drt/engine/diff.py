@@ -47,6 +47,7 @@ from drt.destinations.query import (
     fetch_tracked_state,
     get_table_name,
     is_queryable,
+    supports_keyed_readback,
     validate_read_back_keys,
 )
 
@@ -320,6 +321,30 @@ def _dedupe_case_insensitive(columns: list[str]) -> list[str]:
             seen.add(normalized)
             deduped.append(column)
     return deduped
+
+
+def _case_colliding_non_key_columns(
+    records: list[dict[str, Any]], key_columns: list[str]
+) -> list[tuple[str, ...]]:
+    """Find source field spellings that collapse in a case-insensitive target.
+
+    The union is intentionally built across all records. Source batches may
+    have heterogeneous optional fields, so ``name`` in one row and ``Name`` in
+    another still produce an ambiguous projection and can make the second row
+    look updated when its value is unchanged.
+    """
+    key_names = {column.casefold() for column in key_columns}
+    spellings: dict[str, set[str]] = {}
+    for record in records:
+        for column in record:
+            normalized = column.casefold()
+            if normalized in key_names:
+                continue
+            spellings.setdefault(normalized, set()).add(column)
+    return sorted(
+        (tuple(sorted(names)) for names in spellings.values() if len(names) > 1),
+        key=lambda names: tuple(name.casefold() for name in names),
+    )
 
 
 def _align_case_insensitive(old: dict[str, Any], new: dict[str, Any]) -> dict[str, Any]:
@@ -881,7 +906,10 @@ def compute_diff(
     # Non-queryable → sample mode. This deliberately comes after the
     # append-only branch: BigQuery's streaming ``mode: insert`` does not
     # implement target reads, but its write shape is still known exactly.
-    if not is_queryable(config):
+    # BigQuery has a separate, bounded keyed read-back capability. It must not
+    # become QueryableDestination: that protocol also authorizes ``drt test``
+    # to execute arbitrary test SQL with destination credentials.
+    if not is_queryable(config) and not supports_keyed_readback(config):
         sample = list(records[:limit])
         return DiffResult(
             sample=sample,
@@ -896,7 +924,7 @@ def compute_diff(
             resolved_key_columns=display_key_columns,
         )
 
-    # Queryable → true diff
+    # Target-readable → true diff
     if not upsert_key:
         # Queryable but no upsert_key — can't key the diff. Treat as sample.
         sample = list(records[:limit])
@@ -929,6 +957,22 @@ def compute_diff(
         and isinstance(destination, MatchPolicyCapable)
         and match_policy in destination.supported_match_policies()
     )
+    if isinstance(config, BigQueryDestinationConfig):
+        collisions = _case_colliding_non_key_columns(records, upsert_key)
+        if collisions:
+            collision_text = ", ".join("/".join(names) for names in collisions)
+            return DiffResult(
+                sample=list(records[:limit]),
+                total_source_rows=len(records),
+                truncated=len(records) > limit,
+                supported=False,
+                fallback_reason=(
+                    "BigQuery plan is unavailable because source fields differ only by case: "
+                    f"{collision_text}. Use one spelling consistently."
+                ),
+                display_fields=display_fields,
+                resolved_key_columns=display_key_columns,
+            )
     resolved_key_columns: list[str] | None = None
     try:
         upsert_key = validate_read_back_keys(config, upsert_key)
@@ -989,7 +1033,23 @@ def compute_diff(
                         f"upsert_key value (record {index}, column {column!r})."
                     )
 
-    table = get_table_name(config)
+    if isinstance(config, BigQueryDestinationConfig) and not records:
+        # An empty merge source cannot update or delete anything. It is safe to
+        # produce an empty plan without reading the target, and avoids turning
+        # the no-record case into a request for QueryableDestination metadata.
+        return DiffResult(
+            total_source_rows=0,
+            total_destination_rows=None,
+            supported=True,
+            display_fields=display_fields,
+            resolved_key_columns=resolved_key_columns or display_key_columns,
+        )
+
+    # BigQuery merge planning always uses fetch_rows_by_keys(), which builds
+    # its own validated table identifier. Do not obtain a QueryableDestination
+    # table name here: doing so would couple keyed planning to ``drt test``'s
+    # arbitrary-query capability.
+    table = get_table_name(config) if not isinstance(config, BigQueryDestinationConfig) else ""
 
     # Pre-compute the source key set. In non-replace modes this lets us fetch
     # only the destination rows whose key is in the source (#470), avoiding a

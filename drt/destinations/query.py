@@ -62,7 +62,13 @@ _BIGQUERY_CANONICAL_TYPES = {"BOOLEAN": "BOOL", "FLOAT": "FLOAT64", "INTEGER": "
 
 
 def supports_keyed_readback(config: DestinationConfig) -> bool:
-    """Return whether the dry-run diff path can fetch rows by key."""
+    """Return whether the dry-run diff path can fetch rows by key.
+
+    This is deliberately independent of :class:`QueryableDestination`: keyed
+    plan reads are bounded, internally constructed SELECTs, while that
+    capability also exposes arbitrary validation-query execution to ``drt
+    test``.
+    """
     return isinstance(config, _KEYED_READBACK_CONFIG_TYPES)
 
 
