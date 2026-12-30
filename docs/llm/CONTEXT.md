@@ -349,11 +349,14 @@ same-sync runs must not overlap.
 - Useful for junction/mapping tables where deleted source rows must be removed from destination
 - Supported by Postgres, MySQL, ClickHouse, Snowflake, Databricks, BigQuery, SQL
   Server, and DuckDB. SQL Server's truncate strategy commits batches
-  independently. DuckDB's truncate strategy stages all batches in a temporary
+  independently;
+  its swap strategy keeps the original table until finalize-time cutover and is
+  limited to plain tables whose metadata would not be lost. DuckDB's truncate strategy stages all batches in a temporary
   session table and commits one target DELETE + INSERT only after complete
   extraction; the target relation is never dropped or renamed.
 - `replace_strategy: swap` uses a staging/shadow table for an atomic cutover
-  on supported warehouse destinations. SQL Server and DuckDB do not support it.
+  on supported warehouse destinations, including SQL Server for plain targets.
+  DuckDB does not support it.
 
 **Mirror mode** (#340 — v0.7.7): Upsert every source row, then DELETE destination rows whose `upsert_key` tuple was not observed in the source — application-side differential delete. Lighter than `replace` (no TRUNCATE / re-insert), heavier than `upsert` (extra DELETE pass).
 - Set `sync.mode: mirror`
