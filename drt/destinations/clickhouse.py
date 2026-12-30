@@ -2497,14 +2497,13 @@ class ClickHouseDestination:
         finally:
             client.close()
 
-    @classmethod
     def _connect_for_sync(
-        cls, config: ClickHouseDestinationConfig, sync_options: SyncOptions
+        self, config: ClickHouseDestinationConfig, sync_options: SyncOptions
     ) -> Any:
         query_tags = getattr(sync_options, "_query_tags", None)
         if query_tags is None:
-            return cls._connect(config)
-        return cls._connect(config, query_tags=query_tags)
+            return self._connect(config)
+        return self._connect(config, query_tags=query_tags)
 
     @classmethod
     def _connect(

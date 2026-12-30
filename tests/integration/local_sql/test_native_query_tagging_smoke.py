@@ -98,7 +98,7 @@ def test_mysql_native_program_name_is_visible_to_sources_and_destinations() -> N
             for connection in (source_conn, destination_conn):
                 with connection.cursor() as cursor:
                     cursor.execute(
-                        "SELECT ATTRIBUTE_VALUE "
+                        "SELECT ATTR_VALUE "
                         "FROM performance_schema.session_connect_attrs "
                         "WHERE PROCESSLIST_ID = CONNECTION_ID() "
                         "AND ATTRIBUTE_NAME = 'program_name'"

@@ -591,9 +591,7 @@ class MySQLDestination(BaseSqlDestination):
             statements,
             context,
             query_tags,
-            connect=lambda: self._connect(
-                config, read_timeout=hook_read_timeout, query_tags=query_tags
-            ),
+            connect=lambda: self._connect_for_hook(config, hook_read_timeout, query_tags),
             cursor=lambda conn: conn.cursor(),
             configure_timeout=configure_timeout,
             validate_statement=validate_statement,
@@ -602,6 +600,26 @@ class MySQLDestination(BaseSqlDestination):
             is_unknown_timeout=_is_mysql_read_timeout,
             map_error_code=_mysql_hook_error_code,
         )
+
+    def _connect_for_hook(
+        self,
+        config: MySQLDestinationConfig,
+        read_timeout: float | None,
+        query_tags: dict[str, str] | None,
+    ) -> Any:
+        """Keep destination hook connection doubles compatible with the old seam."""
+        kwargs: dict[str, Any] = {}
+        if read_timeout is not None:
+            kwargs["read_timeout"] = read_timeout
+        if query_tags is not None:
+            kwargs["query_tags"] = query_tags
+        try:
+            return self._connect(config, **kwargs)
+        except TypeError as exc:
+            if "query_tags" not in str(exc) or query_tags is None:
+                raise
+            kwargs.pop("query_tags")
+            return self._connect(config, **kwargs)
 
     @staticmethod
     def _quote_ident(table: str) -> str:

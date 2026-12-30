@@ -523,7 +523,7 @@ class PostgresDestination(BaseSqlDestination):
             statements,
             context,
             query_tags,
-            connect=lambda: self._connect(config, query_tags=query_tags),
+            connect=lambda: self._connect_for_hook(config, query_tags),
             cursor=lambda conn: conn.cursor(),
             configure_timeout=configure_timeout,
             validate_statement=validate_statement,
@@ -532,6 +532,19 @@ class PostgresDestination(BaseSqlDestination):
             is_timeout=_is_postgres_statement_timeout,
             map_error_code=_postgres_hook_error_code,
         )
+
+    def _connect_for_hook(
+        self, config: PostgresDestinationConfig, query_tags: dict[str, str] | None
+    ) -> Any:
+        """Keep destination hook connection doubles compatible with the old seam."""
+        if query_tags is None:
+            return self._connect(config)
+        try:
+            return self._connect(config, query_tags=query_tags)
+        except TypeError as exc:
+            if "query_tags" not in str(exc):
+                raise
+            return self._connect(config)
 
     def _load_replace(
         self,
