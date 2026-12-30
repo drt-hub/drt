@@ -208,4 +208,3 @@ and a separate cost decision. None of that is a CI requirement under this ADR.
 | 3 | Implement staged `mode: merge`, catalog type reads, source/target duplicate preflights, `SUPER` mapping, and live verification. | Owner-approved Redshift account proves MERGE, concurrency, types, cleanup, and ambiguity handling. |
 | 4 | Add keyed read-back, plan/diff coverage, and narrow backfill admission if convergence is proven. | Read-only plan/diff tests; capability matrix updated; unsupported modes still fail closed. |
 | 5 | Revisit COPY/S3, managed tables, replace/mirror, and destination hooks in separate ADRs or follow-up slices. | Separate owner decision, cost approval, and Redshift-specific evidence for each capability. |
-

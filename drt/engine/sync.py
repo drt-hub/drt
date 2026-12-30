@@ -64,6 +64,7 @@ from drt.destinations.base import (
     SyncResult,
     ensure_windowed_backfill_destination,
     is_sql_hook_destination,
+    writes_disabled_reason,
 )
 from drt.destinations.lookup import (
     apply_lookups,
@@ -1490,11 +1491,28 @@ def run_sync(
         Aggregated SyncResult across all batches, with ``run_id`` and
         ``sync_run_id`` stamped on it.
     """
+    # A config-only destination can be reached without destination.load() when
+    # extraction yields no rows or every row is filtered before loading. Fail
+    # closed before touching the source so an unsupported write path cannot be
+    # reported as a successful run or advance state through the observer.
+    writes_blocker = writes_disabled_reason(destination, sync.destination.type)
+    if writes_blocker is not None:
+        raise RuntimeError(
+            f"{writes_blocker} {('dry-run and ' if dry_run else '')}execution is unavailable."
+        )
+
     # ``load_syncs`` validates and records this metadata, but run_sync is also
     # a public library/orchestrator entry point.  Re-validate there before any
     # source extraction or model setup so an unvalidated or changed prompt file
     # always fails closed before provider spend.
     ai_config = sync.sync.ai
+    if ai_config is not None and ai_config.narrative is not None:
+        ensure_ai_execution_allowed(
+            sync,
+            dry_run=dry_run,
+            entrypoint="run" if allow_ai_execution else "library",
+            execution_enabled=allow_ai_execution,
+        )
     if ai_config is not None and ai_config.prompt_file is not None:
         load_prompt_file(
             project_dir,

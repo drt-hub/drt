@@ -177,6 +177,7 @@ def validate_read_back_keys(config: DestinationConfig, key_cols: list[str]) -> l
         _require_matching_merge_constraint,
         _table_parts,
     )
+    from drt.destinations.duckdb_types import duckdb_diff_kind
 
     conn = DuckDBDestination._connect_read_only(config)
     try:
@@ -223,6 +224,14 @@ def validate_read_back_keys(config: DestinationConfig, key_cols: list[str]) -> l
             type_error = _duckdb_diff_key_type_error(actual, column_type)
             if type_error:
                 raise ValueError(type_error)
+            if duckdb_diff_kind(
+                column_type
+            ) == "varchar" and not _duckdb_varchar_key_has_binary_collation(conn, schema, table):
+                raise ValueError(
+                    f"DuckDB destination read-back key column {actual!r} has unsupported "
+                    f"{column_type} type; VARCHAR key columns are not supported by diff or "
+                    "plan when an explicit or non-binary collation is present."
+                )
             if column_type.split("(", 1)[0].strip() == "JSON":
                 raise ValueError(
                     f"DuckDB destination read-back key column {actual!r} has JSON type; "

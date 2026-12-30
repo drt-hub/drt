@@ -14,6 +14,7 @@ from drt.state.dlq import DlqBackend, LocalDlqStore
 from drt.state.history import HistoryStore, LocalHistoryManager
 from drt.state.idempotency import IdempotencyLedger
 from drt.state.manager import LocalStateManager, StateStore
+from drt.state.plan_claim import PlanClaimStore
 
 _SUPPORTED_BACKENDS = {"local", "gcs", "s3", "warehouse"}
 
@@ -38,6 +39,9 @@ class StateBundle:
     # this until they can prove the required atomic compare-and-swap semantics.
     ai_cache: AiCacheStore | None = None
     ai_batch: AiBatchStore | None = None
+    # Additive single-use plan claim capability. Only GCS and S3 expose this;
+    # local and warehouse retain the existing workspace-local claim files.
+    plan_claim: PlanClaimStore | None = None
 
 
 _CacheKey = tuple[
@@ -226,6 +230,7 @@ def build_state_bundle(project: ProjectConfig, project_dir: Path) -> StateBundle
                     ObjectStoreHistoryStore,
                     ObjectStoreStateStore,
                 )
+                from drt.state.plan_claim import ObjectStorePlanClaimStore
 
                 # Pydantic's validator guarantees this for real configs. The
                 # assertion also narrows the optional type for strict mypy.
@@ -257,6 +262,7 @@ def build_state_bundle(project: ProjectConfig, project_dir: Path) -> StateBundle
                     dlq=ObjectStoreDlqBackend(client, prefix=project.state.prefix),
                     ai_cache=ObjectStoreAiCacheStore(client, prefix=project.state.prefix),
                     ai_batch=ObjectStoreAiBatchStore(client, prefix=project.state.prefix),
+                    plan_claim=ObjectStorePlanClaimStore(client, prefix=project.state.prefix),
                 )
             _bundle_cache[key] = bundle
         return bundle

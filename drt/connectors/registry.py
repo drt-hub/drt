@@ -377,6 +377,7 @@ def _register_all_connectors() -> None:
         ParquetDestinationConfig,
         PipedriveDestinationConfig,  # <-- ADDED
         PostgresDestinationConfig,
+        RedshiftDestinationConfig,
         RestApiDestinationConfig,
         S3DestinationConfig,
         SalesforceBulkDestinationConfig,
@@ -419,6 +420,7 @@ def _register_all_connectors() -> None:
             "GoogleSheetsDestination",
         ),
         ("postgres", PostgresDestinationConfig, "postgres", "PostgresDestination"),
+        ("redshift", RedshiftDestinationConfig, "redshift", "RedshiftDestination"),
         ("mysql", MySQLDestinationConfig, "mysql", "MySQLDestination"),
         ("sqlserver", SQLServerDestinationConfig, "sqlserver", "SQLServerDestination"),
         ("teams", TeamsDestinationConfig, "teams", "TeamsDestination"),

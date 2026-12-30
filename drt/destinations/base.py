@@ -195,6 +195,13 @@ class Destination(Protocol):
         ...
 
 
+def writes_disabled_reason(destination: object, destination_type: str) -> str | None:
+    """Return the fail-closed reason for a destination that cannot write."""
+    if getattr(destination, "writes_enabled", True) is False:
+        return f"Destination {destination_type!r} does not support writes yet."
+    return None
+
+
 @runtime_checkable
 class PendingFlushCapable(Protocol):
     """Optional acknowledgement hook for destinations with asynchronous sends.
