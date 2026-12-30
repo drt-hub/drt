@@ -134,6 +134,7 @@ def test_keyed_read_is_parameterized_single_query_and_select_only() -> None:
         ("INT64", 2),
         ("INT64", 3),
     ]
+    assert client.query.call_args.kwargs["job_config"].maximum_bytes_billed == 1_073_741_824
 
 
 def test_keyed_read_normalizes_mapping_items_and_tuple_rows() -> None:
@@ -319,6 +320,38 @@ def test_merge_diff_reports_unavailable_before_reading_too_many_keys() -> None:
     assert "more than 1000 distinct keys" in (result.fallback_reason or "")
     client.get_table.assert_not_called()
     client.query.assert_not_called()
+
+
+def test_merge_diff_reports_unavailable_for_duplicate_source_keys() -> None:
+    client = _client([_Field("id", "INT64")])
+
+    with patch.dict(sys.modules, _bigquery_modules(client)):
+        result = compute_diff(
+            [{"id": 1, "name": "first"}, {"id": 1, "name": "second"}],
+            _config(),
+            SyncOptions(mode="full"),
+        )
+
+    assert result.supported is False
+    assert "duplicate upsert_key tuples" in (result.fallback_reason or "")
+    assert "MERGE" in (result.fallback_reason or "")
+    client.get_table.assert_not_called()
+    client.query.assert_not_called()
+
+
+def test_merge_diff_reports_unavailable_when_read_exceeds_bytes_limit() -> None:
+    client = _client([_Field("id", "INT64")])
+    client.query.side_effect = None
+    client.query.return_value = SimpleNamespace(
+        result=MagicMock(side_effect=RuntimeError("400 Query exceeded limit for bytes billed"))
+    )
+
+    with patch.dict(sys.modules, _bigquery_modules(client)):
+        result = compute_diff([{"id": 1}], _config(), SyncOptions(mode="full"))
+
+    assert result.supported is False
+    assert "maximum_bytes_billed" in (result.fallback_reason or "")
+    assert "1 GiB (1,073,741,824 bytes)" in (result.fallback_reason or "")
 
 
 @pytest.mark.parametrize(

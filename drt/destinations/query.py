@@ -38,6 +38,9 @@ _KEYED_READBACK_CONFIG_TYPES = (
 )
 
 _BIGQUERY_MAX_QUERY_PARAMETERS = 10_000
+# Fixed guard for the one BigQuery query used by merge plans. This is a
+# documented safety limit, not a user-configurable destination setting.
+_BIGQUERY_PLAN_MAX_BYTES_BILLED = 1_073_741_824  # 1 GiB
 # A plan must use one target-read query.  This is deliberately below the
 # parameter ceiling because a large OR predicate is still a potentially broad
 # table scan even when it fits within BigQuery's parameter limit.
@@ -843,6 +846,17 @@ def _bigquery_rows(result: Any, columns: list[str]) -> list[dict[str, Any]]:
     return rows
 
 
+def _bigquery_plan_bytes_limit_error(error: Exception) -> ValueError | None:
+    """Turn BigQuery's bytes-billed rejection into an unavailable-plan reason."""
+    message = str(error).casefold()
+    if "bytes billed" not in message or not ("exceed" in message or "limit" in message):
+        return None
+    return ValueError(
+        "BigQuery plan is unavailable because the target read exceeded the fixed "
+        "maximum_bytes_billed limit of 1 GiB (1,073,741,824 bytes)."
+    )
+
+
 def _fetch_rows_by_keys_bigquery(
     config: BigQueryDestinationConfig,
     key_cols: list[str],
@@ -922,10 +936,17 @@ def _fetch_rows_by_keys_bigquery(
     query = f"SELECT {quoted_columns} FROM `{table_id}` WHERE ({' OR '.join(predicates)})"
     job_config = bigquery.QueryJobConfig(
         query_parameters=parameters,
+        maximum_bytes_billed=_BIGQUERY_PLAN_MAX_BYTES_BILLED,
         use_legacy_sql=False,
     )
-    job = client.query(query, job_config=job_config)
-    result = _bigquery_rows(job.result(), columns)
+    try:
+        job = client.query(query, job_config=job_config)
+        result = _bigquery_rows(job.result(), columns)
+    except Exception as error:
+        bytes_limit_error = _bigquery_plan_bytes_limit_error(error)
+        if bytes_limit_error is not None:
+            raise bytes_limit_error from error
+        raise
 
     for row in result:
         for column, field_type in zip(resolved_keys, key_types):

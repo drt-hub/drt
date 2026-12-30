@@ -1032,6 +1032,30 @@ def compute_diff(
                         "BigQuery destination read-back cannot compare a NULL or missing "
                         f"upsert_key value (record {index}, column {column!r})."
                     )
+        seen_keys: set[tuple[Any, ...]] = set()
+        for record in records:
+            key = tuple(record[column] for column in upsert_key)
+            try:
+                duplicate = key in seen_keys
+                seen_keys.add(key)
+            except TypeError:
+                # Non-scalar keys are rejected by the keyed reader's exact type
+                # check below; do not mask that more specific unavailable reason.
+                continue
+            if duplicate:
+                return DiffResult(
+                    sample=list(records[:limit]),
+                    total_source_rows=len(records),
+                    truncated=len(records) > limit,
+                    supported=False,
+                    fallback_reason=(
+                        "BigQuery plan is unavailable because source records contain "
+                        "duplicate upsert_key tuples; BigQuery MERGE rejects multiple "
+                        "source rows for one target key."
+                    ),
+                    display_fields=display_fields,
+                    resolved_key_columns=resolved_key_columns or display_key_columns,
+                )
 
     if isinstance(config, BigQueryDestinationConfig) and not records:
         # An empty merge source cannot update or delete anything. It is safe to
