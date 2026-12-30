@@ -1,11 +1,10 @@
 # AI enrichment step (`sync.ai`)
 
-Status: **realtime executes for `drt run`; batch configuration is accepted but
-batch execution is not implemented yet**. A realtime run renders the post-mask
+Status: **realtime executes for `drt run`; the Anthropic batch
+adapter is implemented, but batch engine execution remains fail-closed**. A realtime run renders the post-mask
 prompt, calls the configured Anthropic, Google Gemini, OpenAI, OpenAI-compatible,
 or experimental Claude Code provider per row, and merges the structured result
-under `row.ai`. `mode: batch` is currently a fail-closed seam for the future
-Anthropic Message Batches implementation: `drt run` rejects it before source
+under `row.ai`. `mode: batch` is currently a fail-closed engine seam: `drt run` rejects it before source
 extraction or any provider call. MCP and `drt serve` refuse syncs with `sync.ai` unless the
 server owner started them with `--allow-ai-execution`; with that flag, runs call
 the provider and dry runs call only its token-count endpoint. The `claude_code`
@@ -38,8 +37,10 @@ applied`; a lost create response becomes blocking `submission_unknown`. Active
 leases refuse a second claimant and expired leases may be reclaimed. The
 manifest is scrubbed when application reaches `applied`; warehouse state
 backends remain unsupported because their sidecar compare-and-swap guarantees
-are not established. Batch execution and provider calls remain fail-closed
-until the later adapter and engine PRs land.
+are not established. The Anthropic adapter's isolated create, status, streamed
+results and cancel operations are tested with `httpx.MockTransport`; engine
+submission, polling, result application and destination wiring remain
+fail-closed until a later PR.
 
 The sidecar JSON has `schema_version: 1`; a missing or unknown version is a
 content-free, fail-closed error and there are no migrations. Its audit trail is
@@ -90,7 +91,7 @@ sync:
     prompt_cache: false       # cache only drt's stable system prefix
     concurrency: 4            # bounded per-sync worker count (1–32)
     max_output_tokens: 1024
-    # Anthropic Message Batches configuration seam (accepted, not executable yet)
+    # Anthropic Message Batches configuration seam (adapter exists; engine not wired)
     # mode: batch
     # batch:
     #   max_requests: 10000
@@ -144,7 +145,10 @@ The block is strict: unknown fields, unsupported providers/modes, malformed
 Jinja, and invalid JSON Schema are rejected by `drt validate`. The reserved
 `mode: batch` is accepted only with `provider: anthropic`; its bounded
 `batch.max_requests` and positive `batch.poll_interval` settings are validated,
-but execution is not implemented yet. Batch mode also requires an atomic AI
+but engine execution is not implemented yet. The isolated Anthropic adapter
+checks provider request-count and serialized-body bounds, maps streamed results
+by custom_id, and reports ambiguous creation as delivery-unknown without an
+automatic retry. Batch mode also requires an atomic AI
 sidecar-capable state backend (local, GCS, or S3), rejects replace/mirror and
 append-only destinations, and is never allowed with `drt apply --exact`.
 top-level `ai` row namespace cannot be used by declared columns, mappings, or
