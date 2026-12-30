@@ -66,6 +66,7 @@ destinations:
       - tests/unit/test_clickhouse_managed_destination_tables.py
       - tests/unit/test_plan_coverage.py
       - tests/integration/local_sql/test_clickhouse_swap_concurrent_smoke.py
+      - tests/integration/local_sql/test_orphan_cleanup_smoke.py
       - tests/integration/local_sql/test_clickhouse_managed_destination_tables_smoke.py
       - tests/integration/local_sql/test_clickhouse_managed_schema_ignore_smoke.py
       - tests/integration/local_sql/test_clickhouse_runtime_guards_smoke.py
@@ -131,6 +132,7 @@ destinations:
       - tests/integration/local_sql/test_runtime_guards_smoke.py
       - tests/integration/local_sql/test_skip_rollback_dataloss_smoke.py
       - tests/integration/local_sql/test_mysql_replace_swap_safety_smoke.py
+      - tests/integration/local_sql/test_orphan_cleanup_smoke.py
       - tests/unit/test_mysql_destination_hooks.py
       - tests/integration/local_sql/test_mysql_destination_hooks_smoke.py
       - tests/integration/local_sql/test_tracked_mirror_no_ddl_smoke.py

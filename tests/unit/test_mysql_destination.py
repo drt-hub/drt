@@ -548,7 +548,7 @@ class TestMySQLDestinationLoad:
         cur = conn.cursor()
         mock_connect.return_value = conn
 
-        records = [
+        records: list[dict[str, Any]] = [
             {"user_id": 1, "company_id": 5, "score": 0.95},
             {"user_id": 2, "company_id": 5, "score": 0.80, "note": "flagged"},
         ]
@@ -998,6 +998,18 @@ class TestJsonColumns:
 
 
 class TestMySQLReplaceSwap:
+    @patch("drt.destinations.mysql.MySQLDestination._connect")
+    def test_swap_lock_session_cannot_expire_between_batches(self, mock_connect: MagicMock) -> None:
+        conn = _fake_connection()
+        cur = conn.cursor()
+        cur.fetchone.side_effect = [("lock-name",), (1,)]
+        mock_connect.return_value = conn
+
+        destination = MySQLDestination()
+        destination._acquire_swap_lock(_config(), "learning_profiles")
+
+        assert cur.execute.call_args_list[0].args == ("SET SESSION wait_timeout = 31536000",)
+
     @patch("drt.destinations.mysql.MySQLDestination._connect")
     def test_swap_creates_shadow_then_inserts(self, mock_connect: MagicMock) -> None:
         conn = _fake_connection()
