@@ -97,6 +97,17 @@ def test_merge_requires_a_non_empty_key() -> None:
         _password_config(mode="merge")
 
 
+def test_direct_load_rejects_merge_before_connecting() -> None:
+    destination = RedshiftDestination()
+    config = _password_config(mode="merge", upsert_key=["id"])
+
+    with patch.object(destination, "_connect") as connect:
+        with pytest.raises(ValueError, match="only 'insert' is supported"):
+            destination.load([{"id": 1}], config, SyncOptions())
+
+    connect.assert_not_called()
+
+
 def test_redshift_identifiers_are_quoted_component_wise() -> None:
     assert redshift_quote_ident_part('a"b') == '"a""b"'
     assert redshift_quote_ident("analytics.scores") == '"analytics"."scores"'
@@ -197,23 +208,21 @@ def test_insert_splits_at_conservative_parameter_budget() -> None:
     assert inserts[1][1] == (3,)
 
 
-def test_insert_row_errors_replay_known_statement_failure_without_losing_good_rows() -> None:
+def test_insert_replay_row_error_after_committed_prefix_is_delivery_unknown() -> None:
     conn = _DriverConnection()
     conn.cur.fail_if = lambda statement, params: (
         statement.startswith("INSERT") and params is not None and 2 in params and "bad" in params
     )
 
-    _, result = _load_with_driver_double(
-        [{"id": 1, "name": "ok"}, {"id": 2, "name": "bad"}, {"id": 3, "name": "ok"}],
-        on_error="skip",
-        connection=conn,
-    )
+    with pytest.raises(DeliveryUnknownError, match=r"1 row\(s\) committed during replay"):
+        _load_with_driver_double(
+            [{"id": 1, "name": "ok"}, {"id": 2, "name": "bad"}, {"id": 3, "name": "ok"}],
+            on_error="skip",
+            connection=conn,
+        )
 
-    assert result.success == 2
-    assert result.failed == 1
-    assert result.row_errors[0].batch_index == 1
-    assert conn.rollbacks == 2  # failed multi-row statement and the bad replay row
-    assert conn.commits == 2
+    assert conn.rollbacks == 2  # failed multi-row statement and the committed-prefix failure
+    assert conn.commits == 1
 
 
 def test_insert_on_error_fail_marks_the_rolled_back_batch() -> None:
@@ -303,6 +312,36 @@ def test_insert_replay_commit_failure_is_delivery_unknown() -> None:
 
     assert conn.commits == 1
     assert conn.rollbacks == 2
+
+
+def test_insert_replay_failure_after_committed_prefix_is_delivery_unknown() -> None:
+    conn = _DriverConnection()
+
+    def fail_after_first_replay_commit(statement: str, params: Any) -> bool | BaseException:
+        if statement == "BEGIN":
+            if conn.commits:
+                return RuntimeError("BEGIN failed after committed replay row")
+            return False
+        if statement.startswith("INSERT") and params is not None and len(params) > 1:
+            return True
+        return False
+
+    conn.cur.fail_if = fail_after_first_replay_commit
+    destination = RedshiftDestination()
+
+    with patch.object(destination, "_connect", return_value=conn) as connect:
+        with pytest.raises(DeliveryUnknownError, match=r"1 row\(s\) committed during replay"):
+            destination.load(
+                [{"id": 1}, {"id": 2}], _password_config(), SyncOptions(on_error="skip")
+            )
+
+    connect.assert_called_once()
+    assert conn.commits == 1
+    assert conn.rollbacks == 2
+    assert [params for statement, params in conn.cur.calls if statement.startswith("INSERT")] == [
+        (1, 2),
+        (1,),
+    ]
 
 
 def test_insert_statement_size_failure_rolls_back_and_propagates() -> None:

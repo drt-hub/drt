@@ -40,6 +40,20 @@ class RedshiftDestination(BaseSqlDestination):
     PARAMETER_BUDGET = _MAX_PARAMETERS
     STATEMENT_SIZE_BUDGET = _MAX_STATEMENT_BYTES
 
+    def load(
+        self,
+        records: list[dict[str, Any]],
+        config: Any,
+        sync_options: SyncOptions,
+    ) -> SyncResult:
+        """Refuse unsupported destination modes before opening Redshift."""
+        assert isinstance(config, RedshiftDestinationConfig)
+        if config.mode != "insert":
+            raise ValueError(
+                f"Redshift destination.mode: only 'insert' is supported; got {config.mode!r}."
+            )
+        return super().load(records, config, sync_options)
+
     def _dialect_connect(self, config: Any, query_tags: dict[str, str] | None = None) -> Any:
         del query_tags
         assert isinstance(config, RedshiftDestinationConfig)
@@ -92,15 +106,19 @@ class RedshiftDestination(BaseSqlDestination):
         )
 
     @staticmethod
-    def _raise_delivery_unknown(conn: Any, cause: Exception) -> None:
+    def _raise_delivery_unknown(conn: Any, cause: Exception, *, committed_count: int = 0) -> None:
         """Reset best-effort, then make ambiguous commit outcomes terminal."""
         try:
             conn.rollback()
         except Exception:
             pass
+        committed = (
+            f" after {committed_count} row(s) committed during replay" if committed_count else ""
+        )
         raise DeliveryUnknownError(
-            "Redshift transaction delivery is unknown: the batch may have committed. "
-            "Verify the destination before replay; no automatic write retry was attempted.",
+            "Redshift transaction delivery is unknown"
+            f"{committed}: the batch may have committed. Verify the destination before "
+            "replay; no automatic write retry was attempted.",
             cause=cause,
             attempt=1,
         ) from cause
@@ -173,14 +191,22 @@ class RedshiftDestination(BaseSqlDestination):
                 "identified as the cause."
             ) from cause
 
+        committed = 0
         for index, (record, columns) in enumerate(zip(records, columns_by_record, strict=True)):
-            cur.execute("BEGIN")
+            try:
+                cur.execute("BEGIN")
+            except Exception as exc:
+                if committed or self._is_delivery_unknown(exc):
+                    self._raise_delivery_unknown(conn, exc, committed_count=committed)
+                raise
             try:
                 cur.execute(
                     self._build_insert_sql(table, columns),
                     self._flatten_values([record], columns),
                 )
             except Exception as exc:
+                if committed:
+                    self._raise_delivery_unknown(conn, exc, committed_count=committed)
                 if self._is_delivery_unknown(exc):
                     self._raise_delivery_unknown(conn, exc)
                 self._rollback_or_raise_unknown(conn, exc)
@@ -189,7 +215,8 @@ class RedshiftDestination(BaseSqlDestination):
             try:
                 conn.commit()
             except Exception as exc:
-                self._raise_delivery_unknown(conn, exc)
+                self._raise_delivery_unknown(conn, exc, committed_count=committed)
+            committed += 1
             result.success += 1
 
     def _load_upsert(
