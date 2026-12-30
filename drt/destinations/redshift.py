@@ -2,12 +2,14 @@
 
 Slice 2 supports append-only writes to an operator-created table. It uses the
 Redshift-specific connector, quoted identifiers, multi-row parameterized INSERT
-statements, explicit transactions, and no automatic replay after an ambiguous
-commit. MERGE and all destructive/target-read capabilities remain out of scope.
+statements, explicit transactions, batch rollback, and no automatic replay
+after an ambiguous commit. MERGE and all destructive/target-read capabilities
+remain out of scope.
 """
 
 from __future__ import annotations
 
+import logging
 from typing import Any
 
 from drt.config.credentials import resolve_env
@@ -25,15 +27,53 @@ _quote_qualified_ident = redshift_quote_ident
 
 _MAX_PARAMETERS = 16_000
 _MAX_STATEMENT_BYTES = 8 * 1024 * 1024
+logger = logging.getLogger(__name__)
+
+
+class _CloseSafeCursor:
+    """Keep cursor cleanup from replacing the write outcome."""
+
+    def __init__(self, cursor: Any) -> None:
+        self._cursor = cursor
+
+    def close(self) -> None:
+        try:
+            self._cursor.close()
+        except Exception as exc:
+            logger.warning("Redshift cursor close failed; preserving load outcome: %s", exc)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._cursor, name)
+
+
+class _CloseSafeConnection:
+    """Keep connection cleanup from masking success or delivery ambiguity."""
+
+    def __init__(self, connection: Any) -> None:
+        self._connection = connection
+
+    def cursor(self) -> _CloseSafeCursor:
+        return _CloseSafeCursor(self._connection.cursor())
+
+    def close(self) -> None:
+        try:
+            self._connection.close()
+        except Exception as exc:
+            logger.warning("Redshift connection close failed; preserving load outcome: %s", exc)
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._connection, name)
 
 
 class RedshiftDestination(BaseSqlDestination):
     """Append records to an existing Redshift table.
 
-    The class inherits the SQL destination lifecycle so empty batches, quoted
-    record validation, and standard row-error accounting stay aligned with the
-    PostgreSQL/MySQL implementations. Only the insert hook is implemented;
-    configuration rejects every other Redshift destination mode in this slice.
+    The class inherits the SQL destination lifecycle so empty batches and
+    quoted record validation stay aligned with the other SQL implementations.
+    Redshift INSERT failures are batch failures: the transaction is rolled back
+    and ``on_error`` does not turn them into row-level skips. Only the insert
+    hook is implemented; configuration rejects every other Redshift destination
+    mode in this slice.
     """
 
     writes_enabled = True
@@ -62,7 +102,7 @@ class RedshiftDestination(BaseSqlDestination):
     def _dialect_connect(self, config: Any, query_tags: dict[str, str] | None = None) -> Any:
         del query_tags
         assert isinstance(config, RedshiftDestinationConfig)
-        return self._connect(config)
+        return _CloseSafeConnection(self._connect(config))
 
     def _qualify_ident(self, name: str) -> str:
         return _quote_qualified_ident(name)
@@ -111,18 +151,15 @@ class RedshiftDestination(BaseSqlDestination):
         )
 
     @staticmethod
-    def _raise_delivery_unknown(conn: Any, cause: Exception, *, committed_count: int = 0) -> None:
+    def _raise_delivery_unknown(conn: Any, cause: Exception) -> None:
         """Reset best-effort, then make ambiguous commit outcomes terminal."""
         try:
             conn.rollback()
         except Exception:
             pass
-        committed = (
-            f" after {committed_count} row(s) committed during replay" if committed_count else ""
-        )
         raise DeliveryUnknownError(
             "Redshift transaction delivery is unknown"
-            f"{committed}: the batch may have committed. Verify the destination before "
+            ": the batch may have committed. Verify the destination before "
             "replay; no automatic write retry was attempted.",
             cause=cause,
             attempt=1,
@@ -148,82 +185,6 @@ class RedshiftDestination(BaseSqlDestination):
             )
         )
 
-    @staticmethod
-    def _rollback_or_raise_unknown(conn: Any, cause: Exception) -> None:
-        try:
-            conn.rollback()
-        except Exception as rollback_error:
-            RedshiftDestination._raise_delivery_unknown(conn, rollback_error)
-        del cause
-
-    def _replay_rows(
-        self,
-        conn: Any,
-        cur: Any,
-        records: list[dict[str, Any]],
-        columns_by_record: list[list[str]],
-        table: str,
-        result: SyncResult,
-        sync_options: SyncOptions,
-        cause: Exception,
-    ) -> None:
-        """Attribute a known failed multi-row statement without blind replay.
-
-        The original transaction was rolled back before this method starts.
-        ``on_error: skip`` commits each known-good row independently. In
-        ``on_error: fail`` the first failing row rolls the diagnostic
-        transaction back and all rows are reported as failed, matching the
-        existing SQL destination contract.
-        """
-        if sync_options.on_error == "fail":
-            cur.execute("BEGIN")
-            for index, (record, columns) in enumerate(zip(records, columns_by_record, strict=True)):
-                try:
-                    cur.execute(
-                        self._build_insert_sql(table, columns),
-                        self._flatten_values([record], columns),
-                    )
-                except Exception as exc:
-                    if self._is_delivery_unknown(exc):
-                        self._raise_delivery_unknown(conn, exc)
-                    self._rollback_or_raise_unknown(conn, exc)
-                    self._record_row_error(result, index, record, exc)
-                    self._mark_batch_aborted(result, records, index)
-                    return
-            self._rollback_or_raise_unknown(conn, RuntimeError("diagnostic rollback"))
-            raise RuntimeError(
-                "Redshift rejected a parameterized batch, but no individual row was "
-                "identified as the cause."
-            ) from cause
-
-        committed = 0
-        for index, (record, columns) in enumerate(zip(records, columns_by_record, strict=True)):
-            try:
-                cur.execute("BEGIN")
-            except Exception as exc:
-                if committed or self._is_delivery_unknown(exc):
-                    self._raise_delivery_unknown(conn, exc, committed_count=committed)
-                raise
-            try:
-                cur.execute(
-                    self._build_insert_sql(table, columns),
-                    self._flatten_values([record], columns),
-                )
-            except Exception as exc:
-                if committed:
-                    self._raise_delivery_unknown(conn, exc, committed_count=committed)
-                if self._is_delivery_unknown(exc):
-                    self._raise_delivery_unknown(conn, exc)
-                self._rollback_or_raise_unknown(conn, exc)
-                self._record_row_error(result, index, record, exc)
-                continue
-            try:
-                conn.commit()
-            except Exception as exc:
-                self._raise_delivery_unknown(conn, exc, committed_count=committed)
-            committed += 1
-            result.success += 1
-
     def _load_upsert(
         self,
         conn: Any,
@@ -233,15 +194,11 @@ class RedshiftDestination(BaseSqlDestination):
         config: Any,
         sync_options: SyncOptions,
     ) -> SyncResult:
-        del columns
+        del columns, sync_options
         assert isinstance(config, RedshiftDestinationConfig)
         result = SyncResult()
         table = self._table_ident(config)
-        all_columns: list[list[str]] = []
-        all_records: list[dict[str, Any]] = []
-        for run_columns, run_records in self._contiguous_signature_runs(records):
-            all_columns.extend([run_columns] * len(run_records))
-            all_records.extend(run_records)
+        insert_error: Exception | None = None
 
         try:
             cur.execute("BEGIN")
@@ -259,20 +216,10 @@ class RedshiftDestination(BaseSqlDestination):
                     try:
                         cur.execute(statement, self._flatten_values(chunk, run_columns))
                     except Exception as exc:
+                        insert_error = exc
                         if self._is_delivery_unknown(exc):
                             self._raise_delivery_unknown(conn, exc)
-                        self._rollback_or_raise_unknown(conn, exc)
-                        self._replay_rows(
-                            conn,
-                            cur,
-                            all_records,
-                            all_columns,
-                            table,
-                            result,
-                            sync_options,
-                            exc,
-                        )
-                        return result
+                        raise
                     offset += len(chunk)
             try:
                 conn.commit()
@@ -282,11 +229,16 @@ class RedshiftDestination(BaseSqlDestination):
             return result
         except DeliveryUnknownError:
             raise
-        except Exception:
+        except Exception as exc:
             try:
                 conn.rollback()
             except Exception as rollback_error:
                 self._raise_delivery_unknown(conn, rollback_error)
+            if insert_error is not None:
+                raise RuntimeError(
+                    "Redshift INSERT batch failed; the transaction was rolled back and "
+                    "on_error does not skip destination write failures."
+                ) from exc
             raise
 
     # BaseSqlDestination's replace/finalize hooks are deliberately unreachable:

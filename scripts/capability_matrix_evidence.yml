@@ -118,7 +118,7 @@ destinations:
       - tests/unit/test_redshift_destination.py
       - tests/integration/local_sql/test_redshift_insert_smoke.py
     notes:
-      - ADR 0029 PR slice 2 covers existing-table append INSERT SQL, explicit transaction/rollback lifecycle, bounded parameterized batches, row-error attribution, and delivery-unknown commit surfacing with driver doubles plus PostgreSQL-compatible local smoke. This is not verified against a live Redshift service; merge, replace, mirror, plans, diff, managed tables, hooks, and backfill remain refused.
+      - ADR 0029 PR slice 2 covers existing-table append INSERT SQL, explicit transaction/rollback lifecycle, whole-batch failure rollback (no row-level skip/replay), bounded parameterized batches, cleanup-failure warnings, and delivery-unknown commit surfacing with driver doubles plus PostgreSQL-compatible local smoke. This is not verified against a live Redshift service; merge, replace, mirror, plans, diff, managed tables, hooks, and backfill remain refused.
   mysql:
     evidence_tier: real local container
     tests:

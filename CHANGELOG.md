@@ -85,11 +85,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Redshift existing-table append INSERT (ADR 0029, PR slice 2)**: enables
   `destination.mode: insert` for `sync.mode: full` and `incremental`
   using quoted, parameterized batches with explicit transactions, rollback,
-  row-error attribution, conservative parameter/statement limits, and terminal
-  delivery-unknown commit errors that are never auto-retried. Merge, replace,
-  mirror, plans/dry-run read-back, diff, backfill, managed tables, and hooks
-  remain fail-closed. Coverage uses driver doubles and a PostgreSQL-compatible
-  local smoke only; this is not verified against a live Redshift service.
+  whole-batch failure handling with no row-level skip/replay, conservative
+  parameter/statement limits, and terminal delivery-unknown commit errors that
+  are never auto-retried. `on_error: skip` is accepted but ignored for a
+  Redshift INSERT failure, so missing-table and permission errors cannot be
+  skipped to advance the watermark. Cursor/connection close failures after the
+  load now log warnings without replacing success or delivery-unknown outcomes.
+  Merge, replace, mirror, plans/dry-run read-back, diff, backfill, managed
+  tables, and hooks remain fail-closed. Coverage uses driver doubles and a
+  PostgreSQL-compatible local smoke only; this is not verified against a live
+  Redshift service.
 - **DuckDB `sync.mode: replace`** ([#1460](https://github.com/drt-hub/drt/issues/1460)):
   the old rows stay until the whole source has been read, then one transaction swaps in
   the new ones, so a failed or interrupted run changes nothing. The table keeps its

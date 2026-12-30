@@ -92,12 +92,21 @@ the live transaction test described below.
 ### 3. Keep transactions explicit and classify commit ambiguity
 
 Each load batch owns `BEGIN`, its staging/DML, `COMMIT`, and cleanup. On a
-known pre-commit failure, roll back and surface row or batch errors according to
-the existing destination contract. Redshift documents snapshot/serializable
+known pre-commit failure, roll back and surface a batch error. The first
+`mode: insert` slice deliberately has no per-row replay or skip path: every
+`INSERT` failure rolls back the transaction and raises, regardless of
+`on_error`. `on_error: skip` is therefore accepted by the shared sync config
+but is not honoured for Redshift write failures; a missing table, permission
+error, or other failed batch can never be skipped to advance the watermark.
+Redshift documents snapshot/serializable
 isolation and serializable conflicts that roll back a transaction
 ([isolation](https://docs.aws.amazon.com/redshift/latest/dg/c_serial_isolation.html));
 the initial merge path should use the strictest verified transaction setting.
 Whether the selected connector exposes that setting reliably is **unverified**.
+
+Cursor and connection close failures are cleanup warnings only: after a
+successful commit they do not replace success, and after a
+`DeliveryUnknownError` they do not mask the original ambiguity.
 
 Apply ADR 0023's delivery-unknown rule: an exception after statement bytes may
 have reached Redshift, a lost response, a connection drop during `COMMIT`, or
@@ -184,7 +193,7 @@ staging and concurrency design.
 There is no cloud spend authorization and no live Redshift in CI. Unit tests,
 SQL construction tests, catalog-fixture tests, driver doubles, and a local
 Postgres container may prove generic lifecycle, quoting mechanics, batching
-bookkeeping, rollback state machines, and row-error attribution. Postgres is
+bookkeeping, whole-batch rollback state machines, and cleanup handling. Postgres is
 not a faithful Redshift stand-in: it cannot prove Redshift `MERGE` grammar or
 duplicate-match rules, informational-only constraints, `SUPER`/`JSON_PARSE`,
 Redshift identifier folding/settings, Redshift transaction isolation and
@@ -204,7 +213,7 @@ and a separate cost decision. None of that is a CI requirement under this ADR.
 | PR slice | Scope | Exit criteria |
 |---|---|---|
 | 1 — narrow first PR | Add `RedshiftDestinationConfig`, lazy `redshift_connector` extra/import, password/IAM config validation, SSL defaults, identifier quoting helpers, and registry wiring. No writes yet. | No-secret round trips, missing-extra error, capability rejection, and unit/driver-double tests pass; no cloud dependency. |
-| 2 | Implement existing-table `mode: insert` with parameterized batches, explicit transactions, rollback, row errors, conservative batch limits, and delivery-unknown surfacing. | SQL construction and driver doubles cover boundaries; no claim beyond generic write lifecycle. PostgreSQL-compatible local smoke may cover the generic SQL path, but this slice is not verified against a live Redshift service. |
+| 2 | Implement existing-table `mode: insert` with parameterized batches, explicit transactions, whole-batch rollback on INSERT failure, conservative batch limits, and delivery-unknown surfacing. | SQL construction and driver doubles cover boundaries; no claim beyond generic write lifecycle. PostgreSQL-compatible local smoke may cover the generic SQL path, but this slice is not verified against a live Redshift service. |
 | 3 | Implement staged `mode: merge`, catalog type reads, source/target duplicate preflights, `SUPER` mapping, and live verification. | Owner-approved Redshift account proves MERGE, concurrency, types, cleanup, and ambiguity handling. |
 | 4 | Add keyed read-back, plan/diff coverage, and narrow backfill admission if convergence is proven. | Read-only plan/diff tests; capability matrix updated; unsupported modes still fail closed. |
 | 5 | Revisit COPY/S3, managed tables, replace/mirror, and destination hooks in separate ADRs or follow-up slices. | Separate owner decision, cost approval, and Redshift-specific evidence for each capability. |

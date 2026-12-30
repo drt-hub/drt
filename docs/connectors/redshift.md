@@ -94,8 +94,17 @@ The destination supports append-only `destination.mode: insert` into an
 operator-created existing table. It uses the Redshift-specific
 `redshift_connector` driver, quoted identifiers, parameterized multi-row
 `INSERT` statements, conservative statement/parameter limits, and explicit
-transactions. A known row failure is attributed where possible; a lost commit
-response is surfaced as delivery-unknown and is never automatically replayed.
+transactions. The first destination slice has no row-level skip or replay: any
+`INSERT` failure rolls back the whole transaction and raises a batch-level
+error, regardless of `on_error`. Therefore `on_error: skip` is accepted for
+the sync but is not honoured for Redshift write failures; it cannot skip a
+missing table, permission error, or other failed batch and advance the
+watermark. A lost commit response is surfaced as delivery-unknown and is never
+automatically replayed.
+
+After a successful commit, cursor or connection close failures only log a
+warning and do not change the successful result. The same cleanup rule keeps a
+previously raised delivery-unknown error from being masked.
 
 ```yaml
 destination:

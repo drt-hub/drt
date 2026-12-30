@@ -132,6 +132,7 @@ class _DriverCursor:
     def __init__(self) -> None:
         self.calls: list[tuple[str, Any]] = []
         self.fail_if: Any = None
+        self.fail_close = False
 
     def execute(self, statement: str, params: Any = None) -> None:
         self.calls.append((statement, params))
@@ -142,7 +143,8 @@ class _DriverCursor:
             raise RuntimeError("constraint violation")
 
     def close(self) -> None:
-        return None
+        if self.fail_close:
+            raise RuntimeError("cursor close failed")
 
 
 class _DriverConnection:
@@ -151,6 +153,7 @@ class _DriverConnection:
         self.commits = 0
         self.rollbacks = 0
         self.fail_commit = False
+        self.fail_close = False
 
     def cursor(self) -> _DriverCursor:
         return self.cur
@@ -164,7 +167,8 @@ class _DriverConnection:
         self.rollbacks += 1
 
     def close(self) -> None:
-        return None
+        if self.fail_close:
+            raise RuntimeError("connection close failed")
 
 
 def _load_with_driver_double(
@@ -208,46 +212,46 @@ def test_insert_splits_at_conservative_parameter_budget() -> None:
     assert inserts[1][1] == (3,)
 
 
-def test_insert_replay_row_error_after_committed_prefix_is_delivery_unknown() -> None:
+@pytest.mark.parametrize("driver_error", ["relation does not exist", "permission denied"])
+def test_insert_failure_is_batch_error_even_with_on_error_skip(driver_error: str) -> None:
     conn = _DriverConnection()
     conn.cur.fail_if = lambda statement, params: (
-        statement.startswith("INSERT") and params is not None and 2 in params and "bad" in params
+        RuntimeError(driver_error)
+        if statement.startswith("INSERT") and params is not None and 2 in params and "bad" in params
+        else False
     )
 
-    with pytest.raises(DeliveryUnknownError, match=r"1 row\(s\) committed during replay"):
+    with pytest.raises(RuntimeError, match="batch failed.*on_error does not skip"):
         _load_with_driver_double(
             [{"id": 1, "name": "ok"}, {"id": 2, "name": "bad"}, {"id": 3, "name": "ok"}],
             on_error="skip",
             connection=conn,
         )
 
-    assert conn.rollbacks == 2  # failed multi-row statement and the committed-prefix failure
-    assert conn.commits == 1
+    assert conn.rollbacks == 1
+    assert conn.commits == 0
+    assert len([call for call in conn.cur.calls if call[0].startswith("INSERT")]) == 1
 
 
-def test_insert_on_error_fail_marks_the_rolled_back_batch() -> None:
+def test_insert_failure_is_batch_error_even_with_on_error_fail() -> None:
     conn = _DriverConnection()
     conn.cur.fail_if = lambda statement, params: (
         statement.startswith("INSERT") and params is not None and 2 in params
     )
 
-    _, result = _load_with_driver_double(
-        [{"id": 1}, {"id": 2}, {"id": 3}], on_error="fail", connection=conn
-    )
+    with pytest.raises(RuntimeError, match="Redshift INSERT batch failed"):
+        _load_with_driver_double(
+            [{"id": 1}, {"id": 2}, {"id": 3}], on_error="fail", connection=conn
+        )
 
-    assert result.success == 0
-    assert result.failed == 3
-    assert [error.batch_index for error in result.row_errors] == [1, 0, 2]
     assert conn.commits == 0
-    assert conn.rollbacks == 2
+    assert conn.rollbacks == 1
 
 
-def test_insert_on_error_fail_replay_transport_failure_is_delivery_unknown() -> None:
+def test_insert_transport_failure_is_delivery_unknown_without_replay() -> None:
     conn = _DriverConnection()
     conn.cur.fail_if = lambda statement, params: (
-        ConnectionError("socket lost during row replay")
-        if statement.startswith("INSERT") and params == (1,)
-        else statement.startswith("INSERT") and params is not None and len(params) > 1
+        ConnectionError("socket lost during INSERT") if statement.startswith("INSERT") else False
     )
     destination = RedshiftDestination()
 
@@ -257,91 +261,34 @@ def test_insert_on_error_fail_replay_transport_failure_is_delivery_unknown() -> 
                 [{"id": 1}, {"id": 2}], _password_config(), SyncOptions(on_error="fail")
             )
 
-
-def test_insert_replay_fail_mode_with_no_bad_row_reports_batch_diagnostic() -> None:
-    conn = _DriverConnection()
-    conn.cur.fail_if = lambda statement, params: (
-        statement.startswith("INSERT") and params is not None and len(params) > 1
-    )
-    destination = RedshiftDestination()
-
-    with patch.object(destination, "_connect", return_value=conn):
-        with pytest.raises(RuntimeError, match="no individual row"):
-            destination.load(
-                [{"id": 1}, {"id": 2}], _password_config(), SyncOptions(on_error="fail")
-            )
-
-    assert conn.rollbacks == 3
+    assert conn.rollbacks == 1
 
 
-def test_insert_replay_transport_failure_is_delivery_unknown() -> None:
-    conn = _DriverConnection()
-
-    def fail_replay_transport(statement: str, params: Any) -> bool | BaseException:
-        if not statement.startswith("INSERT") or params is None:
-            return False
-        if len(params) > 1:
-            return True  # fail the original multi-row statement, then diagnose rows
-        if params == (1,):
-            return ConnectionError("socket lost during row replay")
-        return False
-
-    conn.cur.fail_if = fail_replay_transport
-    destination = RedshiftDestination()
-    with patch.object(destination, "_connect", return_value=conn) as connect:
-        with pytest.raises(DeliveryUnknownError, match="delivery is unknown"):
-            destination.load(
-                [{"id": 1}, {"id": 2}], _password_config(), SyncOptions(on_error="skip")
-            )
-    connect.assert_called_once()
-
-
-def test_insert_replay_commit_failure_is_delivery_unknown() -> None:
+def test_commit_response_loss_stays_delivery_unknown_when_cleanup_fails() -> None:
     conn = _DriverConnection()
     conn.fail_commit = True
-    conn.cur.fail_if = lambda statement, params: (
-        statement.startswith("INSERT") and params is not None and len(params) > 1
-    )
+    conn.cur.fail_close = True
+    conn.fail_close = True
 
-    destination = RedshiftDestination()
-    with patch.object(destination, "_connect", return_value=conn):
-        with pytest.raises(DeliveryUnknownError, match="delivery is unknown"):
-            destination.load(
-                [{"id": 1}, {"id": 2}], _password_config(), SyncOptions(on_error="skip")
-            )
+    with pytest.raises(DeliveryUnknownError, match="delivery is unknown"):
+        _load_with_driver_double([{"id": 1}], connection=conn)
 
     assert conn.commits == 1
-    assert conn.rollbacks == 2
+    assert conn.rollbacks == 1
 
 
-def test_insert_replay_failure_after_committed_prefix_is_delivery_unknown() -> None:
+def test_success_survives_cursor_and_connection_close_failures(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     conn = _DriverConnection()
+    conn.cur.fail_close = True
+    conn.fail_close = True
 
-    def fail_after_first_replay_commit(statement: str, params: Any) -> bool | BaseException:
-        if statement == "BEGIN":
-            if conn.commits:
-                return RuntimeError("BEGIN failed after committed replay row")
-            return False
-        if statement.startswith("INSERT") and params is not None and len(params) > 1:
-            return True
-        return False
+    _, result = _load_with_driver_double([{"id": 1}], connection=conn)
 
-    conn.cur.fail_if = fail_after_first_replay_commit
-    destination = RedshiftDestination()
-
-    with patch.object(destination, "_connect", return_value=conn) as connect:
-        with pytest.raises(DeliveryUnknownError, match=r"1 row\(s\) committed during replay"):
-            destination.load(
-                [{"id": 1}, {"id": 2}], _password_config(), SyncOptions(on_error="skip")
-            )
-
-    connect.assert_called_once()
-    assert conn.commits == 1
-    assert conn.rollbacks == 2
-    assert [params for statement, params in conn.cur.calls if statement.startswith("INSERT")] == [
-        (1, 2),
-        (1,),
-    ]
+    assert result.success == 1
+    assert "cursor close failed" in caplog.text
+    assert "connection close failed" in caplog.text
 
 
 def test_insert_statement_size_failure_rolls_back_and_propagates() -> None:
