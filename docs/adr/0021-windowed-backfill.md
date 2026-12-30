@@ -856,6 +856,7 @@ not equate two values that the type-tagged digest distinguishes.
 | Snowflake | Exact Python `int` (never `bool`) or `str` only. | Only uncollated, target-typed key columns are in contract. Snowflake collated columns or collated MERGE expressions are outside v1. |
 | BigQuery | Exact Python `int` (never `bool`) or `str` only. | Only the default binary string equality and target-typed scalar keys are in contract. A key with `COLLATE`, including `und:ci`, is outside v1. |
 | Databricks | Exact Python `int` (never `bool`) or `str` only. | Only uncollated/default `UTF8_BINARY`, target-typed keys are in contract. `UTF8_LCASE` and other non-binary collations are outside v1. |
+| DuckDB | Exact Python `int` or `str` only. | Only local-file `mode: merge` targets with an existing exact PRIMARY KEY/UNIQUE constraint, NOT NULL key columns, and integer/VARCHAR target types are in contract. Insert mode, managed-table creation, and other DuckDB types are outside v1. |
 
 The shared engine enforces this value domain after payload transforms and before
 each batch write. It rejects `float` (including NaN, infinity, and signed zero),

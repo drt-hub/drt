@@ -221,6 +221,7 @@ class BaseSqlDestination:
         source_by_name.update(normalized_batch)
         source_columns = list(source_by_name.values())
         active_upsert_keys = list(cfg.upsert_key or []) if sync_options.mode != "replace" else []
+        effective_mode = "merge" if sync_options.mode == "mirror" else getattr(cfg, "mode", None)
         missing_keys = [
             column
             for column in active_upsert_keys
@@ -348,7 +349,9 @@ class BaseSqlDestination:
                     f"{missing_upsert_columns}. Add the columns and the required primary/unique "
                     "constraint manually; drt never adds constraints to an existing table."
                 )
-            self._managed_validate_upsert_constraint(cur, cfg, active_upsert_keys)
+            self._managed_validate_upsert_constraint(
+                cur, cfg, active_upsert_keys, effective_mode=effective_mode
+            )
             self._managed_validate_required_columns(
                 records, self._managed_required_columns, cfg.table
             )
@@ -643,9 +646,14 @@ class BaseSqlDestination:
         raise NotImplementedError
 
     def _managed_validate_upsert_constraint(
-        self, cur: Any, config: Any, upsert_keys: list[str]
+        self,
+        cur: Any,
+        config: Any,
+        upsert_keys: list[str],
+        *,
+        effective_mode: str | None = None,
     ) -> None:
-        del cur, config, upsert_keys
+        del cur, config, upsert_keys, effective_mode
 
     @staticmethod
     def _managed_is_duplicate_column_error(exc: Exception) -> bool:

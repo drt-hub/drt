@@ -109,6 +109,7 @@ unsupported until their implementation opts in and proves the same contract.
 | Snowflake | Supported | Exact integer (never boolean) or string source key values only, `destination.mode: merge`, a non-empty `upsert_key`, and uncollated key columns. Insert mode and collated key expressions are outside the contract. |
 | Databricks | Supported | Exact integer (never boolean) or string source key values only, `destination.mode: merge`, a non-empty `upsert_key`, and `UTF8_BINARY`/uncollated key columns. Case-insensitive and other non-binary collations are outside the contract. |
 | BigQuery | Supported | Exact integer (never boolean) or string source key values only, `destination.mode: merge`, a non-empty `upsert_key`, and uncollated/default-binary key columns. Streaming insert mode and `COLLATE 'und:ci'` keys are outside the contract. |
+| DuckDB (local file) | Supported | Exact integer or string source key values only, `destination.mode: merge`, a non-empty `upsert_key`, an existing exact PRIMARY KEY/UNIQUE constraint with NOT NULL key columns, and integer/VARCHAR target key columns. Insert mode and managed-table creation are outside the contract. |
 | ClickHouse | Excluded | `upsert_key` is informational; writes remain inserts, and deduplication depends on target-engine settings drt does not verify. |
 | Elasticsearch | Excluded | Not admitted in v1; keyed API replay and row-error correlation have not completed the destination audit. |
 | Salesforce Bulk | Excluded | Failed rows currently report `batch_index=0`, so row attribution is not trustworthy. |

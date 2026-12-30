@@ -355,6 +355,87 @@ def test_sqlserver_managed_create_preview_uses_conservative_types_and_brackets()
     conn.commit.assert_not_called()
 
 
+def test_sqlserver_managed_mirror_preview_uses_key_with_default_insert_mode() -> None:
+    destination = SQLServerDestination()
+    conn, cur = _connection()
+    cur.fetchall.return_value = []
+    config = _config(manage_table=True, upsert_key=["id"])
+    options = _managed_options({"id": "integer", "name": "string"})
+    options.mode = "mirror"
+
+    with patch.object(SQLServerDestination, "_connect", return_value=conn):
+        preparation = destination.prepare_table(
+            [{"id": 1, "name": "Ada"}], config, options, dry_run=True
+        )
+
+    assert "[id] BIGINT NOT NULL" in preparation.ddl[0]
+    assert "PRIMARY KEY ([id])" in preparation.ddl[0]
+
+
+def test_sqlserver_managed_insert_existing_table_ignores_informational_key() -> None:
+    destination = SQLServerDestination()
+    conn, cur = _connection()
+    cur.fetchall.return_value = [
+        ("id", "int", True, None, False),
+        ("name", "nvarchar", True, None, False),
+    ]
+    config = _config(manage_table=True, mode="insert", upsert_key=["id"])
+    options = _managed_options({"id": "integer", "name": "string"})
+
+    with patch.object(SQLServerDestination, "_connect", return_value=conn):
+        preparation = destination.prepare_table(
+            [{"id": 1, "name": "Ada"}], config, options, dry_run=True
+        )
+
+    assert preparation.ddl == []
+    assert not any(
+        call.args[0] == SQLServerDestination._merge_constraint_query()
+        for call in cur.execute.call_args_list
+    )
+
+
+def test_sqlserver_managed_insert_missing_table_matches_main_key_ddl() -> None:
+    destination = SQLServerDestination()
+    conn, cur = _connection()
+    cur.fetchall.return_value = []
+    config = _config(manage_table=True, mode="insert", upsert_key=["id"])
+    options = _managed_options({"id": "integer", "name": "string"})
+
+    with patch.object(SQLServerDestination, "_connect", return_value=conn):
+        preparation = destination.prepare_table(
+            [{"id": 1, "name": "Ada"}], config, options, dry_run=True
+        )
+
+    assert preparation.ddl == [
+        "IF OBJECT_ID(N'dbo.users', N'U') IS NULL BEGIN CREATE TABLE [dbo].[users] "
+        "([id] BIGINT NOT NULL, [name] NVARCHAR(MAX) NULL, PRIMARY KEY ([id])) END"
+    ]
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_managed_mirror_validates_key_after_missing_table_create(
+    mock_connect: MagicMock,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = [
+        [],  # The table is missing.
+        [("id", "int", False, False)],  # The CREATE is visible afterward.
+        [],  # No key metadata: the fake driver models a bad post-DDL table.
+    ]
+    mock_connect.return_value = conn
+    config = _config(manage_table=True, upsert_key=["id"])
+    options = _managed_options({"id": "integer"})
+    options.mode = "mirror"
+
+    with pytest.raises(ValueError, match="PRIMARY KEY or UNIQUE index"):
+        SQLServerDestination().prepare_table([{"id": 1}], config, options, dry_run=False)
+
+    assert any(
+        call.args[0] == SQLServerDestination._merge_constraint_query()
+        for call in cur.execute.call_args_list
+    )
+
+
 def test_sqlserver_managed_follow_up_ddl_keeps_source_order_across_hash_seeds() -> None:
     script = r"""
 from unittest.mock import patch

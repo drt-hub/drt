@@ -476,17 +476,24 @@ captured values instead of requiring a second source extraction to reproduce the
 
 ### Single use
 
-Before the write, `drt apply` creates `.drt/applied_plans/<plan_id>.json`
-atomically (`O_EXCL`) with state `pending`, then updates it to `success` or
-`failed`. A second apply of the same plan, concurrent or later, finds the file
-and refuses. A `pending` file means another apply is running or one stopped
-part-way: check the destination before doing anything else.
+By default, before the write `drt apply` creates
+`.drt/applied_plans/<plan_id>.json` atomically (`O_EXCL`) with state `pending`,
+then updates it to `success` or `failed`. A second apply of the same plan,
+concurrent or later, finds the claim and refuses. A `pending` claim means
+another apply is running or one stopped part-way: check the destination before
+doing anything else.
 
-This claim lives in the workspace. It stops repeated and concurrent applies
-there, but two machines with separate workspaces do not see each other's claims;
-coordinating those needs a shared claim store, which is not built yet. The apply
-run gets a normal `run_id`; the claim file and `run_results.json` link it to the
-`plan_id`.
+With `state.backend: gcs` or `state.backend: s3`, the claim is instead the
+conditional object `<state.prefix>/applied_plans/<plan_id>.json`, so runners
+sharing that bucket and prefix coordinate single-use applies. Claim reads and
+writes fail closed: drt refuses the apply if the shared claim store is
+unavailable or corrupt and never falls back to a local claim. `local`,
+`warehouse`, and any future backend without this optional capability keep the
+workspace-local file behavior. The cross-machine single-use guarantee applies
+only when every runner that can apply plans uses this release or a later one;
+older runners do not create shared claims and keep claims only in their local
+workspace. The apply run gets a normal `run_id`; the claim and `run_results.json`
+link it to the `plan_id`.
 
 ### Lineage: which plan produced which run
 
