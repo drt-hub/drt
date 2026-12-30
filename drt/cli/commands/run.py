@@ -78,6 +78,7 @@ from drt.cli.output import (
     print_sync_start,
 )
 from drt.engine.invocation import SyncInvocationContext, build_observer, run_sync_once
+from drt.engine.run_hooks import aggregate_run_hook_context, run_project_hook
 
 
 class LogFormat(str, Enum):
@@ -97,6 +98,17 @@ from drt.cli._logging import _configure_json_logging  # noqa: E402
 # ---------------------------------------------------------------------------
 # Run context + helpers
 # ---------------------------------------------------------------------------
+
+
+class _Terminated(KeyboardInterrupt):
+    """SIGTERM unwinding like Ctrl-C, so a running hook can cancel its job."""
+
+
+def _interrupt_on_sigterm(signum: int, _frame: Any) -> None:
+    # A repeated SIGTERM must not interrupt the cancellation it started. The
+    # source's cancel/confirm calls have their own timeouts.
+    signal.signal(signum, signal.SIG_IGN)
+    raise _Terminated
 
 
 def _force_exit(signum: int) -> None:
@@ -216,6 +228,15 @@ def _run_one(
                 forced_outcome = getattr(e, "_drt_guards", None)
                 if forced_outcome is not None:
                     entry["guards"] = forced_outcome
+            from drt.engine.sync import sync_failure_metadata
+
+            failure_counts = sync_failure_metadata(e)
+            if failure_counts is not None:
+                entry.update(failure_counts)
+                rows_synced = int(failure_counts.get("rows_synced", 0))
+                if rows_synced > 0:
+                    entry["status"] = "partial"
+                    status_str = "partial"
             from drt.engine.sync import backfill_failure_metadata
 
             failure_metadata = backfill_failure_metadata(e)
@@ -506,6 +527,25 @@ def _sanitize_entry_for_artifact(entry: dict[str, object]) -> dict[str, object]:
     return sanitized
 
 
+def _run_hook_failure_metadata(phase: str, error: BaseException) -> dict[str, str]:
+    """Return content-free metadata for a failed project-level run hook."""
+    outcome = getattr(error, "outcome", None)
+    outcome_phase = getattr(outcome, "phase", None)
+    outcome_status = getattr(outcome, "status", None)
+    outcome_error_code = getattr(outcome, "error_code", None)
+    return {
+        "phase": outcome_phase if isinstance(outcome_phase, str) else phase,
+        "status": (
+            outcome_status if outcome_status in {"failed", "timeout", "skipped"} else "failed"
+        ),
+        "error_code": (
+            outcome_error_code
+            if isinstance(outcome_error_code, str) and outcome_error_code
+            else type(error).__name__
+        ),
+    }
+
+
 def _write_run_results(
     target_path: Path,
     *,
@@ -517,6 +557,7 @@ def _write_run_results(
     skipped: int,
     total_duration: float,
     exit_code: int,
+    run_hook_failure: dict[str, str] | None = None,
 ) -> None:
     """Write ``<target_path>/run_results.json`` (#778) — a durable,
     machine-readable per-invocation record, dbt's ``run_results.json``
@@ -571,20 +612,23 @@ def _write_run_results(
     # Redacted (#778 review): this is the one place argv is persisted to
     # disk rather than transient console/log output.
     argv = _redact_argv(sys.argv)
+    invocation: dict[str, object] = {
+        "run_id": run_id,
+        "started_at": started_at,
+        "completed_at": datetime.now(timezone.utc).isoformat(),
+        "duration_seconds": total_duration,
+        "argv": argv,
+        "drt_version": __version__,
+        "exit_code": exit_code,
+        "succeeded": succeeded,
+        "failed": failed,
+        "skipped": skipped,
+    }
+    if run_hook_failure is not None:
+        invocation["run_hook_failure"] = run_hook_failure
     run_results = {
         "schema_version": 1,
-        "invocation": {
-            "run_id": run_id,
-            "started_at": started_at,
-            "completed_at": datetime.now(timezone.utc).isoformat(),
-            "duration_seconds": total_duration,
-            "argv": argv,
-            "drt_version": __version__,
-            "exit_code": exit_code,
-            "succeeded": succeeded,
-            "failed": failed,
-            "skipped": skipped,
-        },
+        "invocation": invocation,
         "results": results,
     }
     final_path = target_path / "run_results.json"
@@ -1023,6 +1067,7 @@ def run(
     # never attempts a sync -- both would otherwise write byte-identical
     # empty-results artifacts.
     exit_code = 0
+    run_hook_failure: dict[str, str] | None = None
     range_override = backfill_start is not None or backfill_end is not None
 
     try:
@@ -1161,8 +1206,14 @@ def run(
                     project=project,
                     source_type=getattr(profile, "type", ""),
                     full_refresh=full_refresh,
+                    allow_project_run_hooks=True,
                 )
-            ensure_hook_configuration(project, syncs, source_type=getattr(profile, "type", ""))
+            ensure_hook_configuration(
+                project,
+                syncs,
+                source_type=getattr(profile, "type", ""),
+                allow_project_run_hooks=True,
+            )
         except ValueError as e:
             print_error(str(e))
             raise typer.Exit(1)
@@ -1217,15 +1268,6 @@ def run(
             )
             raise typer.Exit(1)
 
-        if full_refresh:
-            _reset_watermarks_for(
-                syncs,
-                state_bundle.state,
-                json_mode=json_mode,
-                quiet=quiet,
-                dry_run=dry_run,
-            )
-
         if cursor_value is not None:
             incremental = [s for s in syncs if s.sync.mode == "incremental"]
             if not incremental:
@@ -1242,149 +1284,236 @@ def run(
                 )
 
         source = get_source(profile)
-        history_cfg = project.history
-        history_mgr = state_bundle.history if history_cfg.enabled else None
-
-        def _skipped_entry(sync_cfg: SyncConfig) -> dict[str, object]:
-            # --fail-fast (#775): "didn't run" is distinct from "ran and failed".
-            return {
-                "name": sync_cfg.name,
-                "status": "skipped",
-                "reason": "fail_fast",
-                "rows_extracted": 0,
-                "rows_synced": 0,
-                "rows_failed": 0,
-                "duration_seconds": 0.0,
-                "dry_run": dry_run,
+        run_hooks_completed = False
+        run_query_tags: dict[str, str] | None = None
+        if project.query_tagging.enabled:
+            run_query_tags = {
+                "app": "drt",
+                **project.query_tagging.extra,
+                "run_id": run_id,
             }
 
-        # Cooperative graceful shutdown for SIGTERM/SIGINT (#279).
-        # Signals are delivered to the main thread by Python; the engine checks
-        # stop_event between batches so the current batch always finishes cleanly,
-        # state is persisted, and then we exit. A 30s watchdog forces _exit if
-        # the current batch hangs (e.g. an unresponsive destination).
-        stop_event = threading.Event()
+        # Project hooks form the invocation barrier. No watermark reset or
+        # sync submission happens until on_run_start completes. The graceful
+        # shutdown handlers are installed later, so SIGTERM would otherwise
+        # kill the process without cancelling the hook's job.
+        previous_sigterm = signal.signal(signal.SIGTERM, _interrupt_on_sigterm)
+        try:
+            run_project_hook(
+                source,
+                profile,
+                project.on_run_start,
+                phase="on_run_start",
+                run_id=run_id,
+                rows_synced=0,
+                status="running",
+                project_variables=project.vars,
+                query_tags=run_query_tags,
+                dry_run=dry_run,
+            )
+        except Exception as e:
+            run_hook_failure = _run_hook_failure_metadata("on_run_start", e)
+            if not json_mode:
+                print_error(str(e))
+            # No sync may be submitted after a failed invocation barrier. Keep
+            # flowing through reporting so JSON stdout and run_results.json are
+            # complete before the non-zero exit is raised.
+            syncs = []
+        except _Terminated:
+            raise typer.Exit(_exit_code_for_signal(signal.SIGTERM)) from None
+        finally:
+            signal.signal(signal.SIGTERM, previous_sigterm)
+        if run_hook_failure is None:
+            run_hooks_completed = True
+
         received_signal: dict[str, int | None] = {"sig": None}
         force_timer: dict[str, threading.Timer | None] = {"t": None}
-
-        def _on_signal(signum: int, _frame: Any) -> None:
-            if received_signal["sig"] is not None:
-                return  # idempotent — second signal is a no-op
-            received_signal["sig"] = signum
-            stop_event.set()
-            if not json_mode and not quiet:
-                console.print(
-                    f"\n[yellow]Graceful shutdown requested "
-                    f"({signal.Signals(signum).name}). "
-                    f"Finishing current batch — force-exit in 30s.[/yellow]"
+        invocation_completed = False
+        # Everything after a completed on_run_start stays inside this try, so
+        # on_run_end also runs when setup or execution below raises.
+        try:
+            if full_refresh:
+                _reset_watermarks_for(
+                    syncs,
+                    state_bundle.state,
+                    json_mode=json_mode,
+                    quiet=quiet,
+                    dry_run=dry_run,
                 )
-            # Watchdog: if shutdown takes > 30s, hard-exit.
-            timer = threading.Timer(30.0, _force_exit, args=(signum,))
-            timer.daemon = True
-            timer.start()
-            force_timer["t"] = timer
 
-        signal.signal(signal.SIGINT, _on_signal)
-        if hasattr(signal, "SIGTERM"):
-            signal.signal(signal.SIGTERM, _on_signal)
+            history_cfg = project.history
+            history_mgr = state_bundle.history if history_cfg.enabled else None
 
-        ctx = _RunContext(
-            source=source,
-            state_mgr=state_bundle.state,
-            history_mgr=history_mgr,
-            dlq_store=state_bundle.dlq,
-            history_retention_days=history_cfg.retention_days,
-            json_mode=json_mode,
-            dry_run=dry_run,
-            verbose=verbose,
-            quiet=quiet,
-            log_json=log_format is LogFormat.JSON,
-            cursor_value=cursor_value,
-            backfill_start=backfill_start,
-            backfill_end=backfill_end,
-            stop_event=stop_event,
-            full_refresh=full_refresh,
-            compute_diff=diff,
-            diff_limit=diff_limit,
-            diff_fields=parsed_diff_fields,
-            extract_limit=limit,
-            vars=project_vars,
-            project_vars=project.vars,
-            query_tagging=project.query_tagging,
-            run_id=run_id,
-            idempotency_ledger=state_bundle.ledger,
-            ai_cache=state_bundle.ai_cache,
-            audit_trail=state_bundle.audit_trail,
-            audit_fields=project.state.audit_trail.fields,
-            audit_retain_days=project.state.audit_trail.retain_days or 30,
-            force_guards=force_guards,
-            allow_hooks=True,
-            hook_entry_point="drt run",
-            allow_ai_execution=True,
-            ai_entry_point="run",
-            allow_backfill_execution=True,
-            project=project,
-        )
+            def _skipped_entry(sync_cfg: SyncConfig) -> dict[str, object]:
+                # --fail-fast (#775): "didn't run" is distinct from "ran and failed".
+                return {
+                    "name": sync_cfg.name,
+                    "status": "skipped",
+                    "reason": "fail_fast",
+                    "rows_extracted": 0,
+                    "rows_synced": 0,
+                    "rows_failed": 0,
+                    "duration_seconds": 0.0,
+                    "dry_run": dry_run,
+                }
 
-        # Execute syncs — parallel if threads > 1, sequential otherwise
-        if threads > 1 and len(syncs) > 1:
-            if not json_mode and not quiet:
-                console.print(f"[dim]Running {len(syncs)} syncs with {threads} threads[/dim]\n")
-            with ThreadPoolExecutor(max_workers=threads) as pool:
-                futures = {pool.submit(_run_one, s, ctx, profile): s for s in syncs}
-                reaped: set[Future[Any]] = set()
-                for future in as_completed(futures):
-                    reaped.add(future)
-                    name, entry, had_err = future.result()
+            # Cooperative graceful shutdown for SIGTERM/SIGINT (#279).
+            # Signals are delivered to the main thread by Python; the engine checks
+            # stop_event between batches so the current batch always finishes cleanly,
+            # state is persisted, and then we exit. A 30s watchdog forces _exit if
+            # the current batch hangs (e.g. an unresponsive destination).
+            stop_event = threading.Event()
+
+            def _on_signal(signum: int, _frame: Any) -> None:
+                if received_signal["sig"] is not None:
+                    return  # idempotent — second signal is a no-op
+                received_signal["sig"] = signum
+                stop_event.set()
+                if not json_mode and not quiet:
+                    console.print(
+                        f"\n[yellow]Graceful shutdown requested "
+                        f"({signal.Signals(signum).name}). "
+                        f"Finishing current batch — force-exit in 30s.[/yellow]"
+                    )
+                # Watchdog: if shutdown takes > 30s, hard-exit.
+                timer = threading.Timer(30.0, _force_exit, args=(signum,))
+                timer.daemon = True
+                timer.start()
+                force_timer["t"] = timer
+
+            signal.signal(signal.SIGINT, _on_signal)
+            if hasattr(signal, "SIGTERM"):
+                signal.signal(signal.SIGTERM, _on_signal)
+
+            ctx = _RunContext(
+                source=source,
+                state_mgr=state_bundle.state,
+                history_mgr=history_mgr,
+                dlq_store=state_bundle.dlq,
+                history_retention_days=history_cfg.retention_days,
+                json_mode=json_mode,
+                dry_run=dry_run,
+                verbose=verbose,
+                quiet=quiet,
+                log_json=log_format is LogFormat.JSON,
+                cursor_value=cursor_value,
+                backfill_start=backfill_start,
+                backfill_end=backfill_end,
+                stop_event=stop_event,
+                full_refresh=full_refresh,
+                compute_diff=diff,
+                diff_limit=diff_limit,
+                diff_fields=parsed_diff_fields,
+                extract_limit=limit,
+                vars=project_vars,
+                project_vars=project.vars,
+                query_tagging=project.query_tagging,
+                run_id=run_id,
+                idempotency_ledger=state_bundle.ledger,
+                ai_cache=state_bundle.ai_cache,
+                audit_trail=state_bundle.audit_trail,
+                audit_fields=project.state.audit_trail.fields,
+                audit_retain_days=project.state.audit_trail.retain_days or 30,
+                force_guards=force_guards,
+                allow_hooks=True,
+                hook_entry_point="drt run",
+                allow_project_run_hooks=True,
+                allow_ai_execution=True,
+                ai_entry_point="run",
+                allow_backfill_execution=True,
+                project=project,
+            )
+
+            # Execute syncs — parallel if threads > 1, sequential otherwise
+            if threads > 1 and len(syncs) > 1:
+                if not json_mode and not quiet:
+                    console.print(f"[dim]Running {len(syncs)} syncs with {threads} threads[/dim]\n")
+                with ThreadPoolExecutor(max_workers=threads) as pool:
+                    futures = {pool.submit(_run_one, s, ctx, profile): s for s in syncs}
+                    reaped: set[Future[Any]] = set()
+                    for future in as_completed(futures):
+                        reaped.add(future)
+                        name, entry, had_err = future.result()
+                        json_results.append(entry)
+                        if had_err:
+                            failed += 1
+                            if fail_fast:
+                                # Stop scheduling, then STOP ITERATING as_completed().
+                                #
+                                # shutdown(cancel_futures=True) calls Future.cancel() on
+                                # everything still queued, but a future cancelled that way
+                                # never reaches as_completed()'s waiter — the waiter is only
+                                # notified from set_running_or_notify_cancel(), which a worker
+                                # calls when it *picks up* the item, and these items were pulled
+                                # off the queue instead. Staying in the loop would block forever
+                                # waiting for futures that can never be delivered.
+                                pool.shutdown(wait=False, cancel_futures=True)
+                                break
+                        else:
+                            succeeded += 1
+
+                    # Reap what the loop above didn't: cancelled futures (never started —
+                    # report them as skipped) and in-flight ones (let them drain; the
+                    # with-block would wait for them regardless).
+                    for future, sync in futures.items():
+                        if future in reaped:
+                            continue
+                        if future.cancelled():
+                            json_results.append(_skipped_entry(sync))
+                            skipped += 1
+                            continue
+                        name, entry, had_err = future.result()
+                        json_results.append(entry)
+                        if had_err:
+                            failed += 1
+                        else:
+                            succeeded += 1
+            else:
+                stop_scheduling = False
+                for sync in syncs:
+                    if stop_scheduling:
+                        json_results.append(_skipped_entry(sync))
+                        skipped += 1
+                        continue
+                    name, entry, had_err = _run_one(sync, ctx, profile)
                     json_results.append(entry)
                     if had_err:
                         failed += 1
                         if fail_fast:
-                            # Stop scheduling, then STOP ITERATING as_completed().
-                            #
-                            # shutdown(cancel_futures=True) calls Future.cancel() on
-                            # everything still queued, but a future cancelled that way
-                            # never reaches as_completed()'s waiter — the waiter is only
-                            # notified from set_running_or_notify_cancel(), which a worker
-                            # calls when it *picks up* the item, and these items were pulled
-                            # off the queue instead. Staying in the loop would block forever
-                            # waiting for futures that can never be delivered.
-                            pool.shutdown(wait=False, cancel_futures=True)
-                            break
+                            stop_scheduling = True
                     else:
                         succeeded += 1
 
-                # Reap what the loop above didn't: cancelled futures (never started —
-                # report them as skipped) and in-flight ones (let them drain; the
-                # with-block would wait for them regardless).
-                for future, sync in futures.items():
-                    if future in reaped:
-                        continue
-                    if future.cancelled():
-                        json_results.append(_skipped_entry(sync))
-                        skipped += 1
-                        continue
-                    name, entry, had_err = future.result()
-                    json_results.append(entry)
-                    if had_err:
-                        failed += 1
-                    else:
-                        succeeded += 1
-        else:
-            stop_scheduling = False
-            for sync in syncs:
-                if stop_scheduling:
-                    json_results.append(_skipped_entry(sync))
-                    skipped += 1
-                    continue
-                name, entry, had_err = _run_one(sync, ctx, profile)
-                json_results.append(entry)
-                if had_err:
-                    failed += 1
-                    if fail_fast:
-                        stop_scheduling = True
-                else:
-                    succeeded += 1
+            invocation_completed = True
+        finally:
+            if run_hooks_completed:
+                rows_synced, run_status = aggregate_run_hook_context(
+                    json_results,
+                    failed=failed if invocation_completed else failed + 1,
+                    skipped=skipped,
+                    interrupted=received_signal["sig"] is not None,
+                )
+                try:
+                    run_project_hook(
+                        source,
+                        profile,
+                        project.on_run_end,
+                        phase="on_run_end",
+                        run_id=run_id,
+                        rows_synced=rows_synced,
+                        status=run_status,
+                        project_variables=project.vars,
+                        query_tags=run_query_tags,
+                        dry_run=dry_run,
+                    )
+                except Exception as e:
+                    # Per-sync state and history are already settled. A run-end
+                    # failure affects only the invocation exit status.
+                    run_hook_failure = _run_hook_failure_metadata("on_run_end", e)
+                    if force_timer["t"] is not None:
+                        force_timer["t"].cancel()
+                    if not json_mode:
+                        print_error(str(e))
 
         if skipped and not json_mode and not quiet:
             console.print(
@@ -1404,19 +1533,17 @@ def run(
             _print_watermark_summary(json_results)
 
         if json_mode:
-            print(
-                json.dumps(
-                    {
-                        "run_id": ctx.run_id,
-                        "syncs": json_results,
-                        "succeeded": succeeded,
-                        "failed": failed,
-                        "skipped": skipped,
-                        "total_duration_seconds": total_duration,
-                    },
-                    indent=2,
-                )
-            )
+            json_output: dict[str, object] = {
+                "run_id": ctx.run_id,
+                "syncs": json_results,
+                "succeeded": succeeded,
+                "failed": failed,
+                "skipped": skipped,
+                "total_duration_seconds": total_duration,
+            }
+            if run_hook_failure is not None:
+                json_output["run_hook_failure"] = run_hook_failure
+            print(json.dumps(json_output, indent=2))
 
         # Graceful shutdown path (#279) takes precedence over the failure exit
         # code: even if some syncs reported failures before the signal arrived,
@@ -1432,6 +1559,8 @@ def run(
             raise typer.Exit(_exit_code_for_signal(received_signal["sig"]))
 
         if failed > 0:
+            raise typer.Exit(1)
+        if run_hook_failure is not None:
             raise typer.Exit(1)
     except typer.Exit as exc:
         exit_code = exc.exit_code if exc.exit_code is not None else 0
@@ -1454,4 +1583,5 @@ def run(
                 else round(time.monotonic() - t_total, 2)
             ),
             exit_code=exit_code,
+            run_hook_failure=run_hook_failure,
         )

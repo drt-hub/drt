@@ -74,6 +74,8 @@ def _derived_group(destination_type: str) -> str:
     destination = registry.get_destination(_config(destination_type))
     if getattr(destination, "writes_enabled", True) is False:
         return "not-planned"
+    if destination_type == "redshift":
+        return "not-planned"
     if _reads_target(destination_type):
         # SQL Server's mirror finalizer is intentionally runtime-only: plan
         # read-back does not yet model its staged anti-join.

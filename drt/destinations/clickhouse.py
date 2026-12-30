@@ -205,7 +205,7 @@ class ClickHouseDestination:
                 return TablePreparation(self._managed_encode_json_columns(records))
 
         table_q = self._quote_ident(config.table)
-        client = self._connect(config)
+        client = self._connect_for_sync(config, sync_options)
         ddl: list[str] = []
         warnings: list[str] = []
         try:
@@ -1541,7 +1541,7 @@ class ClickHouseDestination:
         for warning in preparation.warnings:
             logging.getLogger(__name__).warning(warning)
 
-        client = self._connect(config)
+        client = self._connect_for_sync(config, sync_options)
         result = SyncResult()
 
         try:
@@ -1859,7 +1859,7 @@ class ClickHouseDestination:
         table_q = self._quote_ident(table)
         shadow_q = self._quote_ident(shadow)
 
-        client = self._connect(config)
+        client = self._connect_for_sync(config, sync_options)
         try:
             try:
                 if delete_guards_enabled(sync_options):
@@ -2103,7 +2103,7 @@ class ClickHouseDestination:
         scope_cols = sync_options.mirror.scope if sync_options.mirror is not None else None
         scopes = list(self._mirror_scopes or set()) if scope_cols else None
 
-        client = self._connect(config)
+        client = self._connect_for_sync(config, sync_options)
         try:
             self._guard_mirror_delete(
                 client,
@@ -2143,7 +2143,7 @@ class ClickHouseDestination:
         keys = [tuple(row[col] for col in upsert_cols) for row in removed_keys]
         table_q = self._quote_ident(config.table)
 
-        client = self._connect(config)
+        client = self._connect_for_sync(config, sync_options)
         try:
             # Diff reports no percentage baseline: max_delete_pct fails closed.
             self._guard_mirror_delete(
@@ -2278,7 +2278,7 @@ class ClickHouseDestination:
             else None
         )
 
-        client = self._connect(config)
+        client = self._connect_for_sync(config, sync_options)
         try:
             # Pre-provisioning (mirrors #695): only CREATE when the state
             # table is genuinely absent, so a locked-down destination user
@@ -2585,8 +2585,21 @@ class ClickHouseDestination:
         finally:
             client.close()
 
+    def _connect_for_sync(
+        self, config: ClickHouseDestinationConfig, sync_options: SyncOptions
+    ) -> Any:
+        query_tags = getattr(sync_options, "_query_tags", None)
+        if query_tags is None:
+            return self._connect(config)
+        return self._connect(config, query_tags=query_tags)
+
     @classmethod
-    def _connect(cls, config: ClickHouseDestinationConfig) -> Any:
+    def _connect(
+        cls,
+        config: ClickHouseDestinationConfig,
+        *,
+        query_tags: dict[str, str] | None = None,
+    ) -> Any:
         try:
             import clickhouse_connect  # type: ignore[import-untyped]
         except ImportError as e:
@@ -2601,7 +2614,8 @@ class ClickHouseDestination:
             else None
         )
         if conn_str:
-            return clickhouse_connect.get_client(dsn=conn_str)
+            dsn_kwargs: dict[str, Any] = {"dsn": conn_str}
+            return clickhouse_connect.get_client(**dsn_kwargs)
 
         # Fall back to individual parameters
         host = resolve_env(config.host, config.host_env)
@@ -2614,11 +2628,12 @@ class ClickHouseDestination:
         if not database:
             raise ValueError("ClickHouse destination: database could not be resolved.")
 
-        return clickhouse_connect.get_client(
-            host=host,
-            port=config.port,
-            database=database,
-            username=user or "default",
-            password=password,
-            secure=config.secure,
-        )
+        kwargs: dict[str, Any] = {
+            "host": host,
+            "port": config.port,
+            "database": database,
+            "username": user or "default",
+            "password": password,
+            "secure": config.secure,
+        }
+        return clickhouse_connect.get_client(**kwargs)

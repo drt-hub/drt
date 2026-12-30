@@ -245,7 +245,9 @@ def validate(
     valid_syncs = list(result.syncs)
     from drt.config.hooks import project_hook_validation_errors
 
-    hook_errors = project_hook_validation_errors(Path("."), valid_syncs)
+    hook_errors = project_hook_validation_errors(
+        Path("."), valid_syncs, allow_project_run_hooks=True
+    )
     invalid_names: set[str] = set()
     if hook_errors:
         invalid_names.update(set(hook_errors) - {"drt_project"})

@@ -365,6 +365,28 @@ def _changed_fields_for_config(
     return DiffResult.changed_fields(old, new, include_removed=include_removed)
 
 
+def _validate_duckdb_update_only_records(
+    config: DestinationConfig,
+    records: list[dict[str, Any]],
+    match_policy: str,
+    upsert_key: list[str] | None,
+) -> None:
+    """Match DuckDB's update-only write-shape validation before diffing."""
+    if not isinstance(config, DuckDBDestinationConfig) or match_policy != "update_only":
+        return
+    key_names = {column.casefold() for column in upsert_key or []}
+    if any(
+        record
+        and key_names.issubset({column.casefold() for column in record})
+        and not any(column.casefold() not in key_names for column in record)
+        for record in records
+    ):
+        raise ValueError(
+            "sync.match_policy: update_only needs at least one non-key "
+            "column to update, but every column is in upsert_key."
+        )
+
+
 def _duckdb_diff_kind(column_type: str) -> str | None:
     """Return the exact-comparison family for a DuckDB type, if supported."""
     return duckdb_diff_kind(column_type)
@@ -798,8 +820,10 @@ def compute_diff(
         destinations) or a sample of the source records (non-queryable).
     """
     upsert_key: list[str] | None = getattr(config, "upsert_key", None)
+    match_policy = getattr(sync_options, "match_policy", "upsert")
     requested_diff_fields = normalize_diff_fields(diff_fields)
     display_fields = _validate_diff_fields(records, requested_diff_fields, upsert_key)
+    _validate_duckdb_update_only_records(config, records, match_policy, upsert_key)
     display_key_columns = list(upsert_key) if upsert_key else None
     managed_unavailable = getattr(sync_options, "_managed_table_unavailable_reason", None)
     if managed_unavailable:
@@ -819,7 +843,7 @@ def compute_diff(
         # table that intentionally does not exist during a read-only plan; every
         # incoming row is therefore a create against an empty destination.
         return DiffResult(
-            added=list(records[:limit]),
+            added=[] if match_policy == "update_only" else list(records[:limit]),
             total_source_rows=len(records),
             total_destination_rows=0,
             truncated=len(records) > limit,

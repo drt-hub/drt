@@ -7,15 +7,19 @@ import os
 import re
 import subprocess
 import sys
-from typing import Any
+from collections.abc import Iterator
+from pathlib import Path
+from typing import Any, Literal, cast
 from unittest.mock import MagicMock, patch
 
 import pytest
 from pydantic import ValidationError
 
+from drt.config.credentials import BigQueryProfile
 from drt.config.models import SQLServerDestinationConfig, SyncConfig, SyncOptions
+from drt.config.profiles import ProfileConfigLike
 from drt.config.sync_options import MirrorConfig
-from drt.destinations.base import ModeCapable, QueryableDestination
+from drt.destinations.base import ModeCapable, QueryableDestination, SyncResult
 from drt.destinations.retry import DeliveryUnknownError
 from drt.destinations.sql_utils import bracket_quote_ident
 from drt.destinations.sqlserver import (
@@ -25,6 +29,9 @@ from drt.destinations.sqlserver import (
     _split_table,
 )
 from drt.engine.guards import GuardTripped
+from drt.engine.observer import StatePersistingObserver
+from drt.engine.sync import run_sync
+from drt.state.manager import StateManager, SyncState
 
 
 class DataError(Exception):
@@ -1019,10 +1026,207 @@ def test_merge_updates_existing_and_inserts_missing(mock_connect: MagicMock) -> 
         "SELECT column_name, COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS "
         "WHERE table_schema = %s AND table_name = %s AND column_name IN (%s)"
     )
-    assert statements[4].startswith("UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK)")
+    assert statements[4] == "SET NOCOUNT OFF"
     assert statements[5].startswith("UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK)")
-    assert statements[6].startswith("INSERT INTO [dbo].[users]")
+    assert statements[6].startswith("UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK)")
+    assert statements[7].startswith("INSERT INTO [dbo].[users]")
     conn.commit.assert_called_once()
+
+
+@pytest.mark.parametrize("policy", ["update_only", "create_only"])
+@patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_match_policy_counts_no_match_without_opposite_write(
+    mock_connect: MagicMock, policy: str
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = [
+        [("id", "int", 0, 0, 0), ("name", "nvarchar", 0, 0, 0)],
+        [("pk_users", "id")],
+        [("id", "Latin1_General_100_CI_AS")],
+    ]
+    if policy == "update_only":
+        rowcounts = iter([0, 1])
+
+        def execute(statement: str, params: Any = None) -> None:
+            if statement.startswith("UPDATE"):
+                cur.rowcount = next(rowcounts)
+
+        cur.execute.side_effect = execute
+    else:
+        cur.fetchone.side_effect = [(1,), (1,), None]
+    mock_connect.return_value = conn
+
+    result = SQLServerDestination().load(
+        [{"id": 1, "name": "old"}, {"id": 2, "name": "new"}],
+        _config(mode="merge", upsert_key=["id"]),
+        SyncOptions(match_policy=policy),  # type: ignore[arg-type]
+    )
+
+    assert (result.success, result.skipped, result.skipped_no_match) == (1, 1, 1)
+    statements = [call.args[0] for call in cur.execute.call_args_list]
+    if policy == "update_only":
+        assert all(statement.startswith("UPDATE") for statement in statements[5:])
+        assert not any(statement.startswith("INSERT") for statement in statements)
+    else:
+        assert statements[5].startswith("SELECT 1 FROM [dbo].[users]")
+        assert statements[6].startswith("SELECT 1 FROM [dbo].[users]")
+        assert statements[7].startswith("INSERT INTO [dbo].[users]")
+    conn.commit.assert_called_once()
+
+
+@pytest.mark.parametrize("policy", ["update_only", "create_only"])
+@patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_fail_abort_excludes_a_prior_match_policy_skip(
+    mock_connect: MagicMock, policy: str
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = [
+        [("id", "int", 0, 0, 0), ("name", "nvarchar", 0, 0, 0)],
+        [("pk_users", "id")],
+        [("id", "Latin1_General_100_CI_AS")],
+    ]
+
+    def execute(statement: str, params: Any = None) -> None:
+        if policy == "update_only" and statement.startswith("UPDATE"):
+            if params is not None and params[-1] == 2:
+                raise RuntimeError("row-local failure")
+            cur.rowcount = 0
+        elif policy == "create_only" and statement.startswith("INSERT"):
+            assert params is not None
+            if params[0] == 2:
+                raise RuntimeError("row-local failure")
+
+    cur.execute.side_effect = execute
+    if policy == "create_only":
+        cur.fetchone.side_effect = [(1,), (1,), None]
+    mock_connect.return_value = conn
+
+    result = SQLServerDestination().load(
+        [{"id": 1, "name": "existing"}, {"id": 2, "name": "bad"}],
+        _config(mode="merge", upsert_key=["id"]),
+        SyncOptions(
+            match_policy=cast(Literal["update_only", "create_only"], policy), on_error="fail"
+        ),
+    )
+
+    assert (result.success, result.failed, result.skipped, result.skipped_no_match) == (
+        0,
+        1,
+        1,
+        1,
+    )
+    assert [error.batch_index for error in result.row_errors] == [1]
+    assert result.row_errors[0].error_message == "row-local failure"
+
+
+def test_sqlserver_batch_replay_does_not_double_count_policy_skips() -> None:
+    conn, cur = _connection()
+    update_calls = 0
+
+    def execute(statement: str, params: Any = None) -> None:
+        nonlocal update_calls
+        del params
+        if statement.startswith("UPDATE"):
+            update_calls += 1
+            if update_calls == 2:
+                raise ValueError("row-local failure")
+            cur.rowcount = 0 if update_calls == 1 or update_calls == 3 else 1
+
+    cur.execute.side_effect = execute
+    result = SyncResult()
+    SQLServerDestination()._write_merge_batch_skip(
+        conn,
+        cur,
+        [{"id": 1, "name": "missing"}, {"id": 2, "name": "present"}],
+        SyncOptions(match_policy="update_only", on_error="skip"),
+        result,
+        _config(mode="merge", upsert_key=["id"]),
+        None,
+    )
+
+    assert (result.success, result.failed, result.skipped, result.skipped_no_match) == (
+        1,
+        0,
+        1,
+        1,
+    )
+    assert not result.row_errors
+    assert conn.rollback.call_count == 1
+    assert conn.commit.call_count == 2
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_fill_empty_uses_target_type_safe_cases(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = [
+        [
+            ("id", "int", 0, 0, 0),
+            ("name", "nvarchar", 0, 0, 0),
+            ("score", "int", 0, 0, 0),
+        ],
+        [("pk_users", "id")],
+        [("id", "Latin1_General_100_CI_AS")],
+        [("id", "int"), ("name", "nvarchar"), ("score", "int")],
+        [("id", "int"), ("name", "nvarchar"), ("score", "int")],
+    ]
+    mock_connect.return_value = conn
+
+    result = SQLServerDestination().load(
+        [{"id": 1, "name": "Ada", "score": 0}],
+        _config(mode="merge", upsert_key=["id"]),
+        SyncOptions(write_policy="fill_empty"),
+    )
+
+    assert result.success == 1
+    update_sql = next(
+        call.args[0] for call in cur.execute.call_args_list if call.args[0].startswith("UPDATE")
+    )
+    assert "[name] IS NULL OR LTRIM(RTRIM(CONVERT(NVARCHAR(MAX), [name]))) = N''" in update_sql
+    assert "[score] IS NULL THEN %s ELSE [score] END" in update_sql
+    conn.commit.assert_called_once()
+
+
+def test_sqlserver_fill_empty_type_probe_resolves_aliases_to_system_types() -> None:
+    destination = SQLServerDestination()
+    _conn, cur = _connection()
+    cur.fetchall.return_value = [("name", "nvarchar")]
+
+    fill_cols, string_fill_cols = destination._fill_empty_columns(
+        cur,
+        _config(),
+        SyncOptions(write_policy="fill_empty"),
+        ["name"],
+    )
+
+    assert fill_cols == {"name"}
+    assert string_fill_cols == {"name"}
+    assert "ty.user_type_id = c.system_type_id" in cur.execute.call_args.args[0]
+
+
+def test_sqlserver_policy_capabilities_and_parameter_guards() -> None:
+    destination = SQLServerDestination()
+    assert destination.supported_match_policies() == frozenset(
+        {"upsert", "update_only", "create_only"}
+    )
+    assert destination.supported_write_policies() == frozenset({"overwrite", "fill_empty"})
+    with pytest.raises(ValueError, match="2000-parameter budget"):
+        destination._build_insert_sql("dbo.users", [f"c{i}" for i in range(2001)])
+    with pytest.raises(ValueError, match="2000-parameter budget"):
+        destination._build_update_sql(
+            "dbo.users", [f"c{i}" for i in range(1999)], ["id", "tenant_id"]
+        )
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_sqlserver_update_only_rejects_key_only_output(mock_connect: MagicMock) -> None:
+    conn, _cur = _connection()
+    mock_connect.return_value = conn
+    with pytest.raises(ValueError, match="update_only needs at least one non-key"):
+        SQLServerDestination().load(
+            [{"id": 1}],
+            _config(mode="merge", upsert_key=["id"]),
+            SyncOptions(match_policy="update_only"),
+        )
 
 
 @patch.object(SQLServerDestination, "_connect")
@@ -1758,6 +1962,27 @@ def test_replace_swap_schema_drift_is_refused_under_cutover_lock() -> None:
     with pytest.raises(ValueError, match="schema or table options.*changed"):
         destination._validate_replace_swap_schema_fingerprint_by_name(
             cur, "dbo", "users", "dbo.users"
+        )
+
+
+@pytest.mark.parametrize("policy", ["update_only", "create_only"])
+def test_match_policy_requires_sqlserver_merge_mode_at_config_validation(policy: str) -> None:
+    with pytest.raises(ValidationError, match="requires destination.mode: merge"):
+        SyncConfig(
+            name="sqlserver_sync",
+            model="select 1",
+            destination=_config(mode="insert"),
+            sync=SyncOptions(match_policy=policy),  # type: ignore[arg-type]
+        )
+
+
+def test_fill_empty_requires_sqlserver_merge_mode_at_config_validation() -> None:
+    with pytest.raises(ValidationError, match="needs destination.mode: merge"):
+        SyncConfig(
+            name="sqlserver_sync",
+            model="select 1",
+            destination=_config(mode="insert"),
+            sync=SyncOptions(write_policy="fill_empty"),
         )
 
 
@@ -2564,6 +2789,7 @@ def test_merge_on_error_skip_recovers_and_commits(mock_connect: MagicMock) -> No
         SQLServerDestination._merge_constraint_query(),
         "SELECT column_name, COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS "
         "WHERE table_schema = %s AND table_name = %s AND column_name IN (%s)",
+        "SET NOCOUNT OFF",
         "UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK) SET [name] = %s WHERE [id] = %s",
         "INSERT INTO [dbo].[users] ([id], [name]) VALUES (%s, %s)",
         "UPDATE [dbo].[users] WITH (UPDLOCK, HOLDLOCK) SET [name] = %s WHERE [id] = %s",
@@ -3105,6 +3331,158 @@ def test_fail_mode_rollback_failure_is_delivery_unknown(mock_connect: MagicMock)
         SQLServerDestination().load(
             [{"id": 1}], _config(mode="insert"), SyncOptions(on_error="fail")
         )
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_update_only_fails_when_row_count_is_unavailable(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+
+    def execute(statement: str, params: Any = None) -> None:
+        if statement.startswith("UPDATE"):
+            cur.rowcount = -1
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+
+    result = SQLServerDestination().load(
+        [{"id": 1, "name": "Ada"}],
+        _config(mode="merge", upsert_key=["id"]),
+        SyncOptions(match_policy="update_only"),
+    )
+
+    assert (result.success, result.failed, result.skipped_no_match) == (0, 1, 0)
+    assert "row counts suppressed" in result.row_errors[0].error_message
+
+
+@pytest.mark.parametrize("rowcount", [-1, None])
+@pytest.mark.parametrize("write_policy", ["overwrite", "fill_empty"])
+@patch.object(SQLServerDestination, "_connect")
+def test_keyed_write_rowcount_failure_never_falls_through_to_insert(
+    mock_connect: MagicMock,
+    write_policy: Literal["overwrite", "fill_empty"],
+    rowcount: int | None,
+) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = [
+        [
+            ("id", "int", 0, 0, 0),
+            ("name", "nvarchar", 0, 0, 0),
+        ],
+        [("pk_users", "id")],
+        [("id", "Latin1_General_100_CI_AS")],
+        [("id", "int"), ("name", "nvarchar")],
+        [("id", "int"), ("name", "nvarchar")],
+    ]
+
+    def execute(statement: str, params: Any = None) -> None:
+        del params
+        if statement.startswith("UPDATE"):
+            cur.rowcount = rowcount
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+
+    result = SQLServerDestination().load(
+        [{"id": 1, "name": "Ada"}],
+        _config(mode="merge", upsert_key=["id"]),
+        SyncOptions(write_policy=write_policy),
+    )
+
+    assert (result.success, result.failed) == (0, 1)
+    assert "row counts suppressed" in result.row_errors[0].error_message
+    assert not any(call.args[0].startswith("INSERT") for call in cur.execute.call_args_list)
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_update_only_rowcount_failure_does_not_advance_incremental_watermark(
+    mock_connect: MagicMock, tmp_path: Path
+) -> None:
+    class IncrementalSource:
+        def extract(
+            self,
+            query: str,
+            config: ProfileConfigLike,
+            *,
+            query_tags: dict[str, str] | None = None,
+        ) -> Iterator[dict[str, Any]]:
+            del query, config, query_tags
+            yield {"id": 1, "name": "Ada", "updated_at": "2026-12-28"}
+
+        def test_connection(self, config: ProfileConfigLike) -> bool:
+            del config
+            return True
+
+    conn, cur = _connection()
+
+    def execute(statement: str, params: Any = None) -> None:
+        del statement, params
+        cur.rowcount = -1
+
+    cur.execute.side_effect = execute
+    mock_connect.return_value = conn
+
+    state_manager = StateManager(tmp_path)
+    state_manager.save_sync(
+        SyncState(
+            sync_name="sqlserver_incremental",
+            last_run_at="2026-12-27T00:00:00",
+            records_synced=1,
+            status="success",
+            last_cursor_value="2026-12-27",
+        )
+    )
+    sync = SyncConfig.model_validate(
+        {
+            "name": "sqlserver_incremental",
+            "model": "SELECT 1",
+            "destination": _config(mode="merge", upsert_key=["id"]),
+            "sync": {
+                "mode": "incremental",
+                "cursor_field": "updated_at",
+                "match_policy": "update_only",
+                "on_error": "skip",
+            },
+        }
+    )
+
+    with pytest.raises(SQLServerBatchError, match="no individual row was attributed"):
+        run_sync(
+            sync,
+            IncrementalSource(),
+            SQLServerDestination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            state_manager=state_manager,
+            observer=StatePersistingObserver(state_manager, None),
+        )
+
+    state = state_manager.get_last_sync("sqlserver_incremental")
+    assert state is not None
+    assert state.last_cursor_value == "2026-12-27"
+
+
+@patch.object(SQLServerDestination, "_connect")
+def test_misspelled_write_policy_override_writes_nothing(mock_connect: MagicMock) -> None:
+    conn, cur = _connection()
+    cur.fetchall.side_effect = [
+        [("id", "int", 0, 0, 0), ("name", "nvarchar", 0, 0, 0)],
+        [("pk_users", "id")],
+        [("id", None)],
+        [("id", "int"), ("name", "nvarchar")],
+    ]
+    mock_connect.return_value = conn
+
+    with pytest.raises(ValueError, match="nmae"):
+        SQLServerDestination().load(
+            [{"id": 1, "name": "Ada"}],
+            _config(mode="merge", upsert_key=["id"], introspect_schema=False),
+            SyncOptions(write_policy_overrides={"nmae": "fill_empty"}),
+        )
+
+    assert not any(
+        call.args[0].startswith(("UPDATE", "INSERT")) for call in cur.execute.call_args_list
+    )
+    conn.commit.assert_not_called()
 
 
 @pytest.mark.parametrize("cutover_attempted", [False, True])

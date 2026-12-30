@@ -66,6 +66,24 @@ class TestExtract:
         conn.close.assert_called_once()
 
 
+class TestPostgresSourceConnect:
+    def test_pgappname_is_not_overwritten(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setenv("PGAPPNAME", "user-app")
+        with patch("psycopg2.connect") as connect:
+            PostgresSource()._connect(_profile(), query_tags={"sync": "s"})
+
+        assert "application_name" not in connect.call_args.kwargs
+
+    def test_native_application_name_is_used_without_user_override(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.delenv("PGAPPNAME", raising=False)
+        with patch("psycopg2.connect") as connect:
+            PostgresSource()._connect(_profile(), query_tags={"sync": "s"})
+
+        assert connect.call_args.kwargs["application_name"] == "drt sync=s"
+
+
 class TestTransientClassification:
     """_is_transient must key on the exact class, not the shared base.
 

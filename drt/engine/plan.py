@@ -536,16 +536,23 @@ def unsupported_reason(sync: Any) -> str | None:
     the answer is "unavailable, with a reason" rather than a best effort.
     """
     options = sync.sync
+    if getattr(getattr(sync, "destination", None), "type", None) == "redshift":
+        return (
+            "Redshift destination does not support writes through plan/dry-run in ADR 0029 "
+            "PR slice 2; append INSERT is write-only and planning must not inspect or mutate "
+            "the target."
+        )
     if getattr(options, "backfill", None) is not None:
         return (
             "sync.backfill is not supported by drt plan/apply yet "
             "(ADR 0021 slices 5-6 will seal and verify complete window ranges)"
         )
     policy = getattr(options, "match_policy", "upsert")
-    if policy != "upsert":
+    destination_type = getattr(getattr(sync, "destination", None), "type", None)
+    if policy != "upsert" and destination_type != "duckdb":
         return (
             f"sync.match_policy: {policy} is not supported by drt plan yet "
-            "(the plan would list creates/updates the destination skips)"
+            "(the destination's plan integration has not been enabled for this connector)"
         )
     if getattr(options, "incremental_strategy", "cursor") == "diff":
         return (
