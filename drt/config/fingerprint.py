@@ -206,7 +206,9 @@ def _prompt_file_digest(data: dict[str, Any], project_dir: Path) -> str | None:
     ai = sync.get("ai") if isinstance(sync, dict) else None
     prompt_file = ai.get("prompt_file") if isinstance(ai, dict) else None
     context = ai.get("context") if isinstance(ai, dict) else None
-    if prompt_file is None and not context:
+    narrative = ai.get("narrative") if isinstance(ai, dict) else None
+    narrative_prompt_file = narrative.get("prompt_file") if isinstance(narrative, dict) else None
+    if prompt_file is None and not context and narrative_prompt_file is None:
         return None
     descriptors: list[dict[str, str]] = []
     if prompt_file is not None:
@@ -215,6 +217,18 @@ def _prompt_file_digest(data: dict[str, Any], project_dir: Path) -> str | None:
         try:
             descriptors.append(
                 {"kind": "prompt", "sha256": load_prompt_file(project_dir, prompt_file).sha256}
+            )
+        except ValueError:
+            return "unavailable"
+    if narrative_prompt_file is not None:
+        if not isinstance(narrative_prompt_file, str):
+            return "unavailable"
+        try:
+            descriptors.append(
+                {
+                    "kind": "narrative_prompt",
+                    "sha256": load_prompt_file(project_dir, narrative_prompt_file).sha256,
+                }
             )
         except ValueError:
             return "unavailable"

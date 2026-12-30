@@ -27,6 +27,7 @@ from drt.config.credentials import BigQueryProfile
 from drt.config.fingerprint import _prompt_file_digest, sync_fingerprints
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
 from drt.config.parser import _expand_sync_env_vars, expand_sync_vars, load_syncs, load_syncs_safe
+from drt.config.profiles import ProfileConfigLike
 from drt.destinations.base import SyncResult
 from drt.engine.plan import canonical_sync_dump
 from drt.engine.sync import _ai_request_fingerprint, run_sync
@@ -63,12 +64,16 @@ class _Source:
     def extract(
         self,
         query: str,
-        config: BigQueryProfile,
+        config: ProfileConfigLike,
         *,
         query_tags: dict[str, str] | None = None,
     ) -> Iterator[dict[str, Any]]:
         del query, config, query_tags
         yield {"name": "Ada"}
+
+    def test_connection(self, config: ProfileConfigLike) -> bool:
+        del config
+        return True
 
 
 class _Destination:
@@ -238,7 +243,7 @@ def test_context_expansion_preserves_literal_blocks_in_both_parser_paths(
 ) -> None:
     monkeypatch.setenv("DRT_CONTEXT_ENV", "expanded")
     context = [{"name": "rules", "text": "literal context"}]
-    with_hooks = {
+    with_hooks: dict[str, Any] = {
         "name": "enrich",
         "model": "SELECT 1",
         "sync": {
@@ -263,6 +268,38 @@ def test_context_expansion_preserves_literal_blocks_in_both_parser_paths(
     rendered_without_hooks = expand_sync_vars(without_hooks, {"model_name": "claude-test"})
     assert rendered_without_hooks["sync"]["ai"]["context"] == context
     assert rendered_without_hooks["sync"]["ai"]["model"] == "claude-test"
+
+
+def test_narrative_prompt_file_is_preserved_by_both_parser_paths() -> None:
+    narrative = {
+        "prompt_file": "prompts/narrative.md",
+        "output_schema": {"type": "object"},
+        "order_by": ["report_week"],
+        "key": "weekly-summary",
+    }
+    with_hooks: dict[str, Any] = {
+        "name": "enrich",
+        "model": "SELECT 1",
+        "sync": {
+            "ai": {"model": "{{ var('model_name') }}", "narrative": narrative},
+            "hooks": {"on_run_start": ["SELECT 1"]},
+        },
+    }
+    expanded = _expand_sync_env_vars(with_hooks)
+    assert expanded["sync"]["ai"]["narrative"]["prompt_file"] == "prompts/narrative.md"
+
+    rendered = expand_sync_vars(with_hooks, {"model_name": "claude-test"})
+    assert rendered["sync"]["ai"]["model"] == "claude-test"
+    assert rendered["sync"]["ai"]["narrative"]["prompt_file"] == "prompts/narrative.md"
+
+    without_hooks: dict[str, Any] = {
+        key: value for key, value in with_hooks.items() if key != "sync"
+    }
+    without_hooks["sync"] = {"ai": with_hooks["sync"]["ai"]}
+    rendered_without_hooks = expand_sync_vars(without_hooks, {"model_name": "claude-test"})
+    assert rendered_without_hooks["sync"]["ai"]["narrative"]["prompt_file"] == (
+        "prompts/narrative.md"
+    )
 
 
 def test_context_file_is_loaded_by_normal_load_syncs(tmp_path: Path) -> None:
@@ -310,6 +347,33 @@ def test_context_fingerprint_returns_unavailable_for_malformed_dependencies(tmp_
         == "unavailable"
     )
     assert _prompt_file_digest(base, tmp_path)
+
+
+def test_narrative_prompt_file_is_part_of_the_fingerprint(tmp_path: Path) -> None:
+    prompt = tmp_path / "narrative.md"
+    prompt.write_text("first", encoding="utf-8")
+    data = {
+        "sync": {
+            "ai": {
+                "narrative": {"prompt_file": "narrative.md"},
+            }
+        }
+    }
+    first = _prompt_file_digest(data, tmp_path)
+    assert first is not None
+
+    prompt.write_text("second", encoding="utf-8")
+    assert _prompt_file_digest(data, tmp_path) != first
+    assert (
+        _prompt_file_digest({"sync": {"ai": {"narrative": {"prompt_file": 42}}}}, tmp_path)
+        == "unavailable"
+    )
+    assert (
+        _prompt_file_digest(
+            {"sync": {"ai": {"narrative": {"prompt_file": "missing.md"}}}}, tmp_path
+        )
+        == "unavailable"
+    )
 
 
 def test_anthropic_context_and_prompt_cache_share_system_prompt() -> None:
