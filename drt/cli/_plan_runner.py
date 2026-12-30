@@ -222,6 +222,11 @@ def compute_plan(
             f"Sync name '{sync_name}' is defined more than once; sync names must be unique."
         )
     sync = matches[0]
+    if include_values and sync.sync.ai is not None and sync.sync.ai.narrative is not None:
+        raise PlanCliError(
+            "--include-values is not supported for sync.ai.narrative: narrative execution is "
+            "not implemented, so the plan cannot be replayed."
+        )
     destination = get_destination(sync)
     from drt.ai import ensure_ai_execution_allowed
 

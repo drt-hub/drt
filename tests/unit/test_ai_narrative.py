@@ -88,6 +88,7 @@ class _RowsSource(_Source):
     def __init__(self, rows: list[dict[str, Any]]) -> None:
         super().__init__()
         self.rows = rows
+        self.rows_consumed = 0
 
     def extract(
         self,
@@ -98,7 +99,9 @@ class _RowsSource(_Source):
     ) -> Iterator[dict[str, Any]]:
         del query, config, query_tags
         self.extract_calls += 1
-        yield from self.rows
+        for row in self.rows:
+            self.rows_consumed += 1
+            yield row
 
 
 class _Destination:
@@ -396,7 +399,13 @@ def test_narrative_prompt_file_is_reloaded_at_execution_boundary(tmp_path: Path)
 
 
 def test_narrative_stream_guard_fails_before_materialization(tmp_path: Path) -> None:
-    source = _RowsSource([{"report_week": "2026-12-29"}, {"report_week": "2026-12-30"}])
+    source = _RowsSource(
+        [
+            {"report_week": "2026-12-29"},
+            {"report_week": "2026-12-30"},
+            {"report_week": "2026-12-31"},
+        ]
+    )
     sync = _sync(max_rows=1)
     with pytest.raises(ValueError, match="more than 1 post-mask rows"):
         run_sync(
@@ -408,13 +417,20 @@ def test_narrative_stream_guard_fails_before_materialization(tmp_path: Path) -> 
             dry_run=True,
         )
     assert source.extract_calls == 1
+    assert source.rows_consumed == 2
 
 
 def test_narrative_stream_byte_guard_rejects_wide_rows_before_retaining(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setattr("drt.engine.sync.MAX_NARRATIVE_SNAPSHOT_BYTES", 64)
-    source = _RowsSource([{"report_week": "2026-12-29", "payload": "x" * 100}])
+    source = _RowsSource(
+        [
+            {"report_week": "2026-12-29"},
+            {"report_week": "2026-12-30", "payload": "x" * 100},
+            {"report_week": "2026-12-31"},
+        ]
+    )
     destination = _Destination()
 
     with pytest.raises(ValueError, match="byte budget.*before retaining"):
@@ -427,6 +443,14 @@ def test_narrative_stream_byte_guard_rejects_wide_rows_before_retaining(
             dry_run=True,
         )
     assert source.extract_calls == 1
+    assert source.rows_consumed == 2
+
+
+def test_sync_result_keeps_ai_narrative_after_warnings() -> None:
+    from dataclasses import fields
+
+    names = [field.name for field in fields(SyncResult)]
+    assert names.index("ai_narrative") == names.index("warnings") + 1
 
 
 def test_narrative_metadata_is_printed_and_accumulates(

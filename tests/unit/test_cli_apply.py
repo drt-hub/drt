@@ -320,6 +320,73 @@ def test_non_exact_apply_still_installs_configured_dlq_observer(
     assert len([observer for observer in observers if isinstance(observer, DlqObserver)]) == 1
 
 
+def test_apply_refuses_narrative_plan_before_any_write(
+    project: Path, world: _World
+) -> None:
+    from drt.cli._plan_runner import load_plan_key
+    from drt.engine.plan import digest_of, plan_id_of, seal_of
+
+    plan = _plan(project)
+    plan["ai"] = {
+        "narrative": {
+            "status": "snapshot_only",
+            "generation": "unavailable",
+        }
+    }
+    plan["digest"] = digest_of(
+        plan["sync"]["name"],
+        plan["fingerprints"]["config_hash"],
+        plan["fingerprints"]["environment_hash"],
+        plan["entries"],
+        plan["ai"],
+    )
+    plan["plan_id"] = plan_id_of(
+        plan["digest"], plan["fingerprints"]["cursor_hash"], plan["created_at"]
+    )
+    plan["seal"] = seal_of(plan, load_plan_key(project))
+    (project / "plan.json").write_text(json.dumps(plan))
+
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 1
+    assert "narrative" in result.output
+    assert "cannot be applied" in result.output
+    assert not _writes(world)
+
+
+def test_plan_refuses_narrative_include_values_before_payload_creation(
+    project: Path, world: _World
+) -> None:
+    from drt.cli._plan_runner import PlanCliError, compute_plan
+
+    narrative = {
+        **SYNC_YML,
+        "sync": {
+            "mode": "upsert",
+            "ai": {
+                "provider": "anthropic",
+                "model": "claude-sonnet-test",
+                "prompt": "unused row prompt",
+                "output_schema": {"type": "object"},
+                "narrative": {
+                    "input": "prepared_rows",
+                    "prompt": "Summarize {{ rows | tojson_safe }}",
+                    "output_schema": {"type": "object"},
+                    "order_by": ["id"],
+                    "key": "orders-summary",
+                },
+            },
+        },
+    }
+    (project / "syncs" / "orders_to_pg.yml").write_text(yaml.dump(narrative))
+
+    with pytest.raises(PlanCliError, match=r"--include-values.*narrative"):
+        compute_plan("orders_to_pg", project_dir=project, include_values=True)
+
+    assert not world.calls
+    assert not (project / "plan.json.payload").exists()
+
+
 def test_exact_apply_ignores_source_drift_and_deletes_payload_after_success(
     project: Path,
     world: _World,
@@ -1027,7 +1094,8 @@ def test_apply_refuses_when_ai_narrative_snapshot_changed(project: Path, world: 
     result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
 
     assert result.exit_code == 1
-    assert "AI narrative snapshot changed" in result.output
+    assert "narrative" in result.output
+    assert "cannot be applied" in result.output
     assert _writes(world) == []
 
 

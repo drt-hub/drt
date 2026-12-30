@@ -3397,7 +3397,16 @@ def _run_sync_body(
             else:
                 total_result.ai_prompt_source = ai_prompt_metadata
 
-        for record_batch in batch(records_iter, sync.sync.batch_size):
+        # Narrative execution is dry-run only and its snapshot budget is
+        # checked after the post-mask transforms below. Keep extraction
+        # one-record-at-a-time in that mode so a large source batch cannot be
+        # materialized before the next row trips the narrative guard.
+        narrative_batch_size = (
+            1
+            if ai_config is not None and ai_config.narrative is not None and dry_run
+            else sync.sync.batch_size
+        )
+        for record_batch in batch(records_iter, narrative_batch_size):
             batch_window_cursors: list[BackfillBound | None] = [None] * len(record_batch)
             batch_cursor_values: list[Any | None] = [
                 row.get(cursor_field) if cursor_field is not None else None for row in record_batch
