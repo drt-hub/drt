@@ -211,6 +211,22 @@ known. An incremental sync also cannot use an append-only
 `destination.mode: insert`, because replay after an AI failure would duplicate
 rows; use `destination.mode: merge` with an `upsert_key` instead.
 
+### Run-level narrative snapshot (ADR 0032, slice 2)
+
+`sync.ai.narrative` is currently a snapshot-and-plan capability only. A
+read-only `drt run --dry-run` or `drt plan` performs one source extraction,
+applies the normal lookup/computed-field/mapping/mask order, and materializes
+the bounded post-mask rows in process memory. It then canonicalizes the rows in
+the configured `order_by` order (using `snapshot_key` as an explicit tie
+breaker when configured) and reports only the row count, ordering and SHA-256
+digest. Source arrival order is never used. Missing order fields and duplicate
+order keys fail closed.
+
+The snapshot metadata is safe to include in dry-run output, plan JSON and run
+results; raw rows, prompts and model output are not included. No provider
+client is called, and a real `drt run` still refuses before source extraction:
+narrative generation, delivery and execution remain later ADR 0032 slices.
+
 ### Repository prompt files
 
 Use `prompt_file` when a prompt is easier to review as a version-controlled

@@ -42,7 +42,7 @@ from drt.config.ai import AiAuthConfig, AiConfig
 from drt.config.credentials import BigQueryProfile
 from drt.config.duration import parse_duration
 from drt.config.hooks import HookStatement, SyncHooksConfig
-from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
+from drt.config.models import DestinationConfig, ProjectConfig, SyncConfig, SyncOptions
 from drt.config.parser import load_syncs_safe
 from drt.destinations.base import SyncResult
 from drt.engine.sync import run_sync
@@ -3167,6 +3167,31 @@ def test_ai_batch_rejects_sync_hooks_before_source_extraction() -> None:
             ai_client=client,
             allow_ai_execution=True,
             ai_entry_point="run",
+        )
+
+    assert source.extract_calls == 0
+
+
+def test_ai_batch_rejects_project_run_hooks_before_source_extraction() -> None:
+    sync = _sync(**_ai(mode="batch"))
+    project = ProjectConfig.model_validate(
+        {"name": "demo", "on_run_start": [{"sql": "INSERT INTO audit VALUES (1)"}]}
+    )
+    source = _Source([{"id": 1}])
+    client = _BatchCapableFakeAiClient()
+
+    with pytest.raises(ValueError, match=r"sync\.hooks or project run hooks"):
+        run_sync(
+            sync,
+            source,
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            Path("."),
+            ai_client=client,
+            allow_ai_execution=True,
+            ai_entry_point="run",
+            project=project,
+            allow_project_run_hooks=True,
         )
 
     assert source.extract_calls == 0

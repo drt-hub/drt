@@ -78,6 +78,18 @@ connection, ordered statements, no internal retry, failure-before-state-
 promotion, and replay-warning behavior as PostgreSQL where this contract
 applies.
 
+## Status amendment — 2026-12-27 (project run hooks, first slice)
+
+The first project-run-hook slice is now implemented for the normal `drt run`
+command only. `on_run_start` is a once-per-invocation source phase after
+selection and CLI preflight and before watermark reset or sync submission;
+`on_run_end` is a once-per-invocation source phase after every submitted sync
+has settled. `--threads` therefore has the required start barrier and end
+join barrier. Dry-runs execute neither phase. A failed start submits no syncs;
+a failed end changes only the invocation exit status. Other entry points keep
+the existing content-free rejection because the shared invocation expansion
+and apply/replay slices remain future work.
+
 ## Status amendment — 2026-12-22 (PR 4 first slice)
 
 PR 4's first slice extracts the CLI per-sync preparation into the shared
@@ -742,7 +754,7 @@ when hooks are absent; no existing artifact ever gains SQL text.
 | 1 | Config, rendering and validation | **Complete (#1380).** Add strict hook models under `SyncOptions`/`ProjectConfig`, generated schemas, duration bounds, dedicated strict Jinja context, trusted hook vars, project-aware capability validation, fingerprint digests and secret-scanner coverage. No execution. |
 | 2 | Source capability and lifecycle | **Complete.** Add `SqlHookSource`, implement the cancellable SQL sources, query tags, transaction/timeout/cancellation behavior, and place `pre_extract` before either extraction path on the normal CLI `drt run` write path. BigQuery adds job-level server timeout, client timeout cancellation, terminal-state confirmation, and non-retryable unknown outcomes. `run_sync()` defaults to hooks disabled; unsupported entry points fail closed before extraction. Tests prove no extraction/state/finalizer on failure, validated all-success outcomes, safe errors, cancellation behavior, and MySQL cancellation. |
 | 3 | Destination capability and partial failure | **Complete (3a + 3b + Snowflake).** Add `SqlHookDestination` for PostgreSQL, MySQL, and Snowflake, with PostgreSQL transaction-local `statement_timeout`, MySQL's bounded second-session `KILL QUERY` watchdog, and Snowflake's server-side statement timeout for single DML statements; execute after all finalizers/guards but before diff/state promotion, carry partial results through exceptions, and cover transaction, rollback, DDL/shape rejection, and timeout cases. Other destination implementations remain follow-ups. |
-| 4 | Shared invocation runner | Move once-per-invocation orchestration behind one service used by CLI, MCP, serve, Airflow and Prefect; add run hooks, `--threads` barriers, `--fail-fast`/signal behavior and one-sync invocation semantics. |
+| 4 | Shared invocation runner | **First slice complete (#1431):** add project run hooks to the normal CLI `drt run` path with `--threads` barriers, fail-fast/signal aggregation and fail-closed defaults elsewhere. Remaining work moves the same once-per-invocation orchestration behind one service used by CLI, MCP, serve, Airflow and Prefect. |
 | 5 | Apply and exact replay | Keep plan/replan hook-free; run source hooks only after claim, reverify after them, prevent double execution, skip source hooks for exact replay, run destination `post_load`, and bind hook digests without storing SQL. |
 | 6 | Safe observability and docs | Add safe hook outcomes to results/history/run-results/alerts/spans, optional `HookObserver`, invocation summaries, and structural omission of hook SQL from docs raw YAML, manifest and every full-label path. Add leak-focused tests using secrets in templates, driver errors and block scalars. |
 | 7 | Connector smoke coverage and documentation | Exercise one local transactional source/destination and representative source timeout/tag paths plus a real PostgreSQL destination timeout/fast-statement smoke; document grants, idempotence, warehouse query-history exposure and unsupported connectors. |

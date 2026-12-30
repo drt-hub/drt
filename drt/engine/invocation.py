@@ -6,8 +6,8 @@ that used to live only in ``drt.cli.commands.run._run_one`` so callers cannot
 silently diverge on permissions, observers, state backends, hooks, or AI.
 
 The caller still owns invocation-level concerns such as selection, output and
-run-level hooks.  In particular, project ``on_run_start``/``on_run_end`` are
-deliberately not implemented here (ADR 0022 PR 4 first slice).
+run-level hook execution.  The CLI is the only caller that opts into project
+``on_run_start``/``on_run_end`` in this first slice (ADR 0022).
 """
 
 from __future__ import annotations
@@ -85,6 +85,7 @@ class SyncInvocationContext:
     allow_backfill_execution: bool = False
     allow_hooks: bool = False
     hook_entry_point: str = "library"
+    allow_project_run_hooks: bool = False
     project: Any | None = None
     # This is a server-side setting.  It is never populated from MCP or HTTP
     # request arguments.  CLI `drt run` sets it true; MCP/serve default false.
@@ -224,6 +225,7 @@ def run_sync_once(
         full_refresh=ctx.full_refresh,
         allow_hooks=ctx.allow_hooks,
         hook_entry_point=ctx.hook_entry_point,
+        allow_project_run_hooks=ctx.allow_project_run_hooks,
         allow_backfill_execution=ctx.allow_backfill_execution,
         backfill_start=ctx.backfill_start if sync.sync.backfill is not None else None,
         backfill_end=ctx.backfill_end if sync.sync.backfill is not None else None,

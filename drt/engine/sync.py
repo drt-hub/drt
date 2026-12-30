@@ -50,6 +50,7 @@ from drt.config.hooks import (
     destination_hook_type_supported,
     ensure_sync_hook_capabilities,
     render_hook_sql,
+    source_hook_type_supported,
 )
 from drt.config.models import LookupConfig, ProjectConfig, SyncConfig
 from drt.config.profiles import ProfileConfigLike
@@ -111,6 +112,11 @@ from drt.engine.field_mappings import apply_field_mappings
 from drt.engine.key_safety import backfill_key_safety_error
 from drt.engine.masking import apply_mask
 from drt.engine.metadata_columns import apply_metadata_columns
+from drt.engine.narrative import (
+    MAX_NARRATIVE_SNAPSHOT_BYTES,
+    canonical_narrative_row_bytes,
+    materialize_narrative_snapshot,
+)
 from drt.engine.observer import (
     NullObserver,
     SyncObserver,
@@ -193,24 +199,44 @@ def ensure_sync_hooks_allowed(
     source_type: str | None = None,
     destination_type: str | None = None,
     full_refresh: bool = False,
+    allow_project_run_hooks: bool = False,
 ) -> None:
     """Fail closed for hook phases this release does not execute."""
     has_project_hooks = project is not None and bool(project.on_run_start or project.on_run_end)
     has_pre_extract_hook = bool(sync.sync.hooks is not None and sync.sync.hooks.pre_extract)
     has_post_load_hook = bool(sync.sync.hooks is not None and sync.sync.hooks.post_load)
+    if (
+        sync.sync.ai is not None
+        and sync.sync.ai.mode == "batch"
+        and (sync.sync.hooks is not None or has_project_hooks)
+    ):
+        raise ValueError(
+            "sync.ai mode: batch cannot be combined with sync.hooks or project run hooks; "
+            "replaying a pending batch could repeat hook side effects."
+        )
     if full_refresh and (has_project_hooks or has_pre_extract_hook):
         raise ValueError(
             f"--full-refresh is not allowed for sync {sync.name!r} when source hooks "
             "are configured; use `drt run` without `--full-refresh`; reset the "
             "watermark explicitly first if you need to."
         )
-    if project is not None:
+    if project is not None and (not allow_project_run_hooks or entry_point != "drt run"):
         for phase, statements in (
             ("on_run_start", project.on_run_start),
             ("on_run_end", project.on_run_end),
         ):
             if statements:
                 raise ValueError(f"{phase} hooks are not executed yet.")
+    if (
+        project is not None
+        and allow_project_run_hooks
+        and (project.on_run_start or project.on_run_end)
+        and source_type is not None
+        and not source_hook_type_supported(source_type)
+    ):
+        raise ValueError(
+            f"project run hooks are not supported for source connector {source_type!r}."
+        )
     actual_destination_type = destination_type or sync.destination.type
     if has_post_load_hook and not destination_hook_type_supported(actual_destination_type):
         raise ValueError(f"post_load is not supported for {actual_destination_type} yet.")
@@ -261,6 +287,27 @@ def _attach_backfill_failure_metadata(exc: BaseException, result: SyncResult) ->
 def backfill_failure_metadata(exc: BaseException) -> dict[str, Any] | None:
     """Return sanitized structured metadata attached to a raised backfill."""
     metadata = getattr(exc, "_drt_backfill_failure", None)
+    return metadata if isinstance(metadata, dict) else None
+
+
+def _attach_sync_failure_metadata(exc: BaseException, result: SyncResult) -> None:
+    """Carry content-free cumulative counts across a raised sync failure."""
+    metadata = {
+        "rows_extracted": result.rows_extracted,
+        "rows_synced": result.success,
+        "rows_failed": result.failed,
+        "rows_skipped": result.skipped,
+        "sync_run_id": result.sync_run_id,
+    }
+    try:
+        setattr(exc, "_drt_sync_failure", metadata)
+    except Exception:  # noqa: BLE001 — metadata must never replace the original failure
+        pass
+
+
+def sync_failure_metadata(exc: BaseException) -> dict[str, Any] | None:
+    """Return content-free cumulative counts attached to a raised sync."""
+    metadata = getattr(exc, "_drt_sync_failure", None)
     return metadata if isinstance(metadata, dict) else None
 
 
@@ -1628,6 +1675,7 @@ def run_sync(
     *,
     allow_hooks: bool = False,
     hook_entry_point: str = "library",
+    allow_project_run_hooks: bool = False,
     project: ProjectConfig | None = None,
     allow_backfill_execution: bool = False,
     backfill_start: str | int | None = None,
@@ -1749,10 +1797,22 @@ def run_sync(
     # source extraction or model setup so an unvalidated or changed prompt file
     # always fails closed before provider spend.
     ai_config = sync.sync.ai
-    if ai_config is not None and ai_config.mode == "batch" and sync.sync.hooks is not None:
+    if (
+        ai_config is not None
+        and ai_config.mode == "batch"
+        and (
+            sync.sync.hooks is not None
+            or (project is not None and bool(project.on_run_start or project.on_run_end))
+        )
+    ):
         raise ValueError(
-            "sync.ai mode: batch cannot be combined with sync.hooks; refuse hooks "
-            "before extraction or provider calls."
+            "sync.ai mode: batch cannot be combined with sync.hooks or project run hooks; "
+            "replaying a pending batch could repeat hook side effects."
+        )
+    if ai_config is not None and ai_config.mode == "batch" and ai_config.narrative is not None:
+        raise ValueError(
+            "sync.ai mode: batch cannot be combined with sync.ai.narrative; "
+            "narrative is a dry-run snapshot and cannot be submitted as a batch."
         )
     if ai_config is not None and ai_config.narrative is not None:
         ensure_ai_execution_allowed(
@@ -1761,6 +1821,21 @@ def run_sync(
             entrypoint="run" if allow_ai_execution else "library",
             execution_enabled=allow_ai_execution,
         )
+        if extract_limit is not None:
+            raise ValueError(
+                "sync.ai.narrative cannot use --limit: a partial source extraction is not "
+                "a coherent narrative snapshot."
+            )
+        if sync.sync.backfill is not None:
+            raise ValueError(
+                "sync.ai.narrative cannot be combined with sync.backfill until a complete "
+                "window snapshot is implemented."
+            )
+        if sync.sync.incremental_strategy == "diff":
+            raise ValueError(
+                "sync.ai.narrative cannot be combined with incremental_strategy: diff until "
+                "the complete source snapshot is available to the narrative."
+            )
     if ai_config is not None and ai_config.prompt_file is not None:
         load_prompt_file(
             project_dir,
@@ -1835,6 +1910,7 @@ def run_sync(
         source_type=source_type,
         destination_type=getattr(sync.destination, "type", None),
         full_refresh=full_refresh,
+        allow_project_run_hooks=allow_project_run_hooks,
     )
     backfill = sync.sync.backfill
     if backfill is not None and sync.sync.hooks is not None:
@@ -2078,6 +2154,7 @@ def run_sync(
                 )
             except BaseException as exc:
                 raised = exc
+                _attach_sync_failure_metadata(exc, total_result)
                 if backfill is not None:
                     _attach_backfill_failure_metadata(exc, total_result)
                 _mark_post_load_replay_warning(exc, total_result, observer, sync.name)
@@ -2296,6 +2373,8 @@ def _accumulate_result(total: SyncResult, window: SyncResult) -> None:
     total.ai_prompt_previews.extend(window.ai_prompt_previews)
     if window.ai_prompt_source is not None:
         total.ai_prompt_source = dict(window.ai_prompt_source)
+    if window.ai_narrative is not None:
+        total.ai_narrative = dict(window.ai_narrative)
     total.errors.extend(window.errors)
     total.hook_outcomes.extend(window.hook_outcomes)
     total.row_errors.extend(window.row_errors)
@@ -3465,6 +3544,8 @@ def _run_sync_body(
     # When dry_run + compute_diff, accumulate (post-lookup) records to feed
     # the diff engine after extraction completes (#413).
     dry_run_records: list[dict[str, Any]] = []
+    narrative_snapshot_records: list[dict[str, Any]] = []
+    narrative_snapshot_bytes = 2  # The opening and closing brackets of the canonical array.
     # Exact replay (#1221) needs the full destination-facing snapshot. It is captured only
     # when the CLI planner opts in through this private in-memory signal.
     plan_payload_records: list[dict[str, Any]] | None = (
@@ -3479,6 +3560,13 @@ def _run_sync_body(
         ai_prompt_metadata: dict[str, object] | None = (
             {"kind": "file"} if ai_config.prompt_file is not None else {"kind": "inline"}
         )
+        if ai_config.narrative is not None:
+            narrative_prompt_file = ai_config.narrative._prompt_file_info
+            ai_prompt_metadata = (
+                narrative_prompt_file.metadata
+                if narrative_prompt_file is not None
+                else {"kind": "inline"}
+            )
     else:
         ai_prompt_metadata = None
     ai_identity_fields = _ai_identity_fields(ai_config, sync.destination) if ai_config else None
@@ -3488,9 +3576,11 @@ def _run_sync_body(
     ai_batch_resume = False
     ai_batch_lifecycle: AiBatchLifecycle | None = None
     if ai_config is not None:
-        input_token_limit_enabled = _ai_input_token_limit_enabled(ai_config)
-        ai_adapter = ai_client or get_ai_client(ai_config)
-        if allow_ai_execution and not dry_run:
+        input_token_limit_enabled = False
+        if ai_config.narrative is None:
+            input_token_limit_enabled = _ai_input_token_limit_enabled(ai_config)
+            ai_adapter = ai_client or get_ai_client(ai_config)
+        if ai_config.narrative is None and allow_ai_execution and not dry_run:
             ensure_available = getattr(ai_adapter, "ensure_available", None)
             if callable(ensure_available):
                 ensure_available(ai_config)
@@ -3570,11 +3660,18 @@ def _run_sync_body(
     )
     try:
         if ai_config is not None:
-            assert ai_adapter is not None
             # The config loader has already validated and hashed the file. Read
             # it again at the preflight boundary so a working-tree change after
             # validation fails before any provider call or spend.
-            if ai_config.prompt_file is not None:
+            narrative_config = ai_config.narrative
+            if narrative_config is not None and narrative_config.prompt_file is not None:
+                narrative_prompt_file_info = load_prompt_file(
+                    project_dir,
+                    narrative_config.prompt_file,
+                    expected=narrative_config._prompt_file_info,
+                )
+                ai_prompt_metadata = narrative_prompt_file_info.metadata
+            elif ai_config.prompt_file is not None:
                 ai_prompt_file_info = load_prompt_file(
                     project_dir,
                     ai_config.prompt_file,
@@ -3612,51 +3709,64 @@ def _run_sync_body(
                         "Resumed the pending AI batch; no new batch was submitted. Rows that "
                         "changed since then are picked up by the next run."
                     )
-            (
-                records_iter,
-                ai_rows,
-                ai_tokens,
-                ai_previews,
-                preflight_contract_error,
-                preflight_extracted_rows,
-            ) = (
-                (iter(()), 0, 0, [], None, 0)
-                if ai_batch_resume
-                else _preflight_ai(
+            if narrative_config is None:
+                assert ai_adapter is not None
+                (
                     records_iter,
-                    sync,
-                    ai_adapter,
-                    lookup_maps,
-                    ai_preview=ai_preview and dry_run,
-                    ai_cache=ai_cache,
-                    identity_fields=ai_identity_fields,
-                    prompt_template=ai_prompt_template,
-                    prompt_source=ai_prompt_source,
-                    cache_skipped=ai_preflight_cache_skipped if dry_run else None,
+                    ai_rows,
+                    ai_tokens,
+                    ai_previews,
+                    preflight_contract_error,
+                    preflight_extracted_rows,
+                ) = (
+                    (iter(()), 0, 0, [], None, 0)
+                    if ai_batch_resume
+                    else _preflight_ai(
+                        records_iter,
+                        sync,
+                        ai_adapter,
+                        lookup_maps,
+                        ai_preview=ai_preview and dry_run,
+                        ai_cache=ai_cache,
+                        identity_fields=ai_identity_fields,
+                        prompt_template=ai_prompt_template,
+                        prompt_source=ai_prompt_source,
+                        cache_skipped=ai_preflight_cache_skipped if dry_run else None,
+                    )
                 )
-            )
-            total_result.ai_rows = ai_rows
-            total_result.ai_input_tokens_estimate = ai_tokens
-            total_result.ai_prompt_previews = ai_previews
-            total_result.ai_rows_skipped_unchanged = len(ai_preflight_cache_skipped)
-            total_result.ai_prompt_source = ai_prompt_metadata
-            if preflight_contract_error is not None:
-                stream_consumed = False
-                contract_failed = True
-                total_result.rows_extracted += preflight_extracted_rows
-                total_result.failed += 1
-                total_result.errors.append(preflight_contract_error)
-            elif not contract_failed and not ai_batch_resume:
-                records_iter = _reextract_for_ai()
-                if extract_limit is not None:
-                    records_iter = islice(records_iter, extract_limit)
-            if not dry_run and not ai_batch_resume:
-                ai_spend_budget = _AiSpendBudget(
-                    ai_config.max_rows,
-                    ai_config.max_input_tokens if input_token_limit_enabled else None,
-                )
+                total_result.ai_rows = ai_rows
+                total_result.ai_input_tokens_estimate = ai_tokens
+                total_result.ai_prompt_previews = ai_previews
+                total_result.ai_rows_skipped_unchanged = len(ai_preflight_cache_skipped)
+                total_result.ai_prompt_source = ai_prompt_metadata
+                if preflight_contract_error is not None:
+                    stream_consumed = False
+                    contract_failed = True
+                    total_result.rows_extracted += preflight_extracted_rows
+                    total_result.failed += 1
+                    total_result.errors.append(preflight_contract_error)
+                elif not contract_failed and not ai_batch_resume:
+                    records_iter = _reextract_for_ai()
+                    if extract_limit is not None:
+                        records_iter = islice(records_iter, extract_limit)
+                if not dry_run and not ai_batch_resume:
+                    ai_spend_budget = _AiSpendBudget(
+                        ai_config.max_rows,
+                        ai_config.max_input_tokens if input_token_limit_enabled else None,
+                    )
+            else:
+                total_result.ai_prompt_source = ai_prompt_metadata
 
-        for record_batch in batch(records_iter, sync.sync.batch_size):
+        # Narrative execution is dry-run only and its snapshot budget is
+        # checked after the post-mask transforms below. Keep extraction
+        # one-record-at-a-time in that mode so a large source batch cannot be
+        # materialized before the next row trips the narrative guard.
+        narrative_batch_size = (
+            1
+            if ai_config is not None and ai_config.narrative is not None and dry_run
+            else sync.sync.batch_size
+        )
+        for record_batch in batch(records_iter, narrative_batch_size):
             batch_window_cursors: list[BackfillBound | None] = [None] * len(record_batch)
             batch_cursor_values: list[Any | None] = [
                 row.get(cursor_field) if cursor_field is not None else None for row in record_batch
@@ -3888,6 +3998,29 @@ def _run_sync_body(
             record_batch = apply_mask(record_batch, sync.sync.mask)
             batch_ai_cache_entries: list[AiCacheEntry | None] = [None] * len(record_batch)
             batch_ai_cache_identities: list[str | None] = [None] * len(record_batch)
+
+            if ai_config is not None and ai_config.narrative is not None and dry_run:
+                for record in record_batch:
+                    if len(narrative_snapshot_records) >= ai_config.narrative.max_rows:
+                        raise ValueError(
+                            "sync.ai.narrative.max_rows guard tripped before any provider call: "
+                            f"more than {ai_config.narrative.max_rows} post-mask rows were "
+                            "extracted."
+                        )
+                    row_bytes = canonical_narrative_row_bytes(record)
+                    next_bytes = (
+                        narrative_snapshot_bytes
+                        + row_bytes
+                        + (1 if narrative_snapshot_records else 0)
+                    )
+                    if next_bytes > MAX_NARRATIVE_SNAPSHOT_BYTES:
+                        raise ValueError(
+                            "sync.ai.narrative snapshot byte budget tripped before retaining "
+                            "the post-mask row: canonical rows would exceed the "
+                            f"{MAX_NARRATIVE_SNAPSHOT_BYTES}-byte limit."
+                        )
+                    narrative_snapshot_records.append(dict(record))
+                    narrative_snapshot_bytes = next_bytes
 
             # AI prompt rendering and guard evaluation happen in one complete
             # preflight before this loop, so no batch can spend past a limit.
@@ -4761,6 +4894,17 @@ def _run_sync_body(
         raise
 
     total_result.diff_removed_keys = diff_removed_keys
+
+    if (
+        ai_config is not None
+        and ai_config.narrative is not None
+        and dry_run
+        and stream_consumed
+        and not contract_failed
+        and not total_result.interrupted
+    ):
+        snapshot = materialize_narrative_snapshot(narrative_snapshot_records, ai_config.narrative)
+        total_result.ai_narrative = snapshot.metadata(ai_config.narrative)
 
     # Promote this run's snapshot to be the next diff's baseline (#755) —
     # only after a run with zero row failures across extraction and any

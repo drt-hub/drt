@@ -270,7 +270,9 @@ def build_capabilities(evidence: Mapping[str, Evidence] | None = None) -> tuple[
         rows.append(
             Capabilities(
                 name=name,
-                write_modes=_write_modes(config_class, implementation_class),
+                write_modes=evidence[name].cells.get(
+                    "write_modes", _write_modes(config_class, implementation_class)
+                ),
                 replace=evidence[name].cells.get(
                     "replace", _replace_strategies(implementation_class, modes)
                 ),
@@ -285,7 +287,7 @@ def build_capabilities(evidence: Mapping[str, Evidence] | None = None) -> tuple[
                     "yes (source ManagedTableCapable + SnapshotDiffSource)" if source_diff else "no"
                 ),
                 warehouse_state=_warehouse_state(name),
-                hooks=hooks,
+                hooks=evidence[name].cells.get("hooks", hooks),
                 fill_empty=(
                     "yes (" + ", ".join(sorted(implementation.supported_write_policies())) + ")"
                     if isinstance(implementation, WritePolicyCapable)

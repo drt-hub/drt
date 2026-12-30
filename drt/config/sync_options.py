@@ -1618,13 +1618,28 @@ class SyncConfig(BaseModel):
 
     @model_validator(mode="after")
     def _check_redshift_supported_shape(self) -> SyncConfig:
-        """Reject Redshift sync modes outside ADR 0029 slice 1."""
+        """Admit only the append-only Redshift slice before extraction."""
         if not isinstance(self.destination, RedshiftDestinationConfig):
             return self
-        if self.sync.mode in {"replace", "mirror"}:
+        if self.destination.mode != "insert":
+            raise ValueError(
+                "Redshift destination.mode: merge is not supported yet; PR slice 2 supports "
+                "only destination.mode: insert."
+            )
+        if self.sync.mode not in {"full", "incremental"}:
             raise ValueError(
                 f"Redshift sync.mode: {self.sync.mode} is not supported yet; "
-                "the Redshift destination is read-only in PR slice 1."
+                "PR slice 2 appends rows and supports only full and incremental syncs."
+            )
+        if self.sync.backfill is not None:
+            raise ValueError(
+                "Redshift sync.backfill is not supported yet; windowed backfill requires "
+                "a Redshift-specific replay design."
+            )
+        if self.sync.hooks is not None:
+            raise ValueError(
+                "Redshift sync.hooks are not supported yet; destination hooks are deferred "
+                "to a later Redshift slice."
             )
         return self
 

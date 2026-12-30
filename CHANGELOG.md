@@ -79,8 +79,32 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Hooks
+
+- **Project-level run hooks for `drt run`** ([#1431](https://github.com/drt-hub/drt/issues/1431), ADR 0022): execute ordered `on_run_start` and `on_run_end` SQL against the source profile with strict run context, start/end barriers for `--threads`, dry-run skipping, fail-closed start failures, and non-success aggregate status for incomplete runs. Other entry points continue to reject project run hooks.
 - **`drt clean --orphans` now supports ClickHouse and MySQL swap shadows**: ClickHouse cleanup matches only the legacy `<table>__drt_swap` and current `<table>__drt_swap_<16 hex>` names, while MySQL matches only `<table>__drt_swap`, protects an active named-lock swap, and never treats `<table>__drt_old` as disposable because it may hold the only surviving copy of the old data. The command remains dry-run by default.
 ### Destinations
+
+- **Redshift existing-table append INSERT (ADR 0029, PR slice 2)**: enables
+  `destination.mode: insert` for `sync.mode: full` and `incremental`
+  using quoted, parameterized batches with explicit transactions, rollback,
+  whole-batch failure handling with no row-level skip/replay, conservative
+  parameter/statement limits, and terminal delivery-unknown commit errors that
+  are never auto-retried. `on_error: skip` is accepted but ignored for a
+  Redshift INSERT failure, so missing-table and permission errors cannot be
+  skipped to advance the watermark. Cursor/connection close failures after the
+  load now log warnings without replacing success or delivery-unknown outcomes.
+  Merge, replace, mirror, plans/dry-run read-back, diff, backfill, managed
+  tables, and hooks remain fail-closed. Coverage uses driver doubles and a
+  PostgreSQL-compatible local smoke only; this is not verified against a live
+  Redshift service.
+- **Native query tagging for PostgreSQL and MySQL**: in addition to drt's
+  universal SQL-comment tag, PostgreSQL connections built from individual
+  parameters set a bounded `application_name` (a connection string, or
+  `PGAPPNAME` / `PGSERVICE` / `PGOPTIONS`, is left untouched), and MySQL
+  connections send a bounded `program_name` attribute unless the URL already
+  has one. Nothing native is sent when `project.query_tagging.enabled: false`.
+  ClickHouse, DuckDB and SQL Server remain comment-only.
 
 - **DuckDB `sync.mode: replace`** ([#1460](https://github.com/drt-hub/drt/issues/1460)):
   the old rows stay until the whole source has been read, then one transaction swaps in
@@ -107,6 +131,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Anthropic batch replay safety and failure recovery:** `sync.ai.mode: batch` is now limited to an explicit keyed SQL allowlist (PostgreSQL, DuckDB, Snowflake, BigQuery, Databricks, and SQL Server); MySQL is excluded because `ON DUPLICATE KEY UPDATE` does not match the configured `upsert_key`, while the retained destinations use keyed write statements and the required constraint checks. Blind-create, insert/append, ClickHouse, and destructive replace/mirror configurations fail before extraction. Delivery is documented as at-least-once into keyed targets because a crash or lease expiry can replay a successful result. With `on_error: fail`, successful provider results are delivered before the `ended` sidecar remains pending; later runs resume that same paid batch rather than submitting another one, while failed rows remain in the DLQ with a visible operator warning. A crash while a record is still `prepared` is now recovered atomically by scrubbing and replacing the never-submitted manifest. `sync.hooks` is rejected with batch mode before extraction or provider calls. Ended batches now retain their recovery record for Anthropic's 29-day result window instead of expiring at the initial 24-hour deadline. No new discard command is added; operators may explicitly remove the reviewed local sidecar or remote state object when accepting failed-row loss.
 - **Anthropic batch safety rules:** new batches refuse NULL or duplicate `destination.upsert_key` tuples before provider submission. A paid batch is marked `applied` and cleaned only after every successful AI result is delivered; any destination failure leaves it pending, regardless of `on_error`, preserves the watermark, and replays the same provider batch on the next run.
 - **Run-level AI narrative configuration seam** (ADR 0032, PR 1): strict `sync.ai.narrative` configuration accepts prepared-row input, safe inline or project-relative prompt files, structured output schemas, deterministic ordering, bounded chunk/call/token budgets, and an explicit run-artifact delivery shape. Narrative execution is not implemented and fails closed before extraction or provider calls; no frozen source, destination, state, or AI Protocol changes were made.
+- **Anthropic batch configuration seam** ([#1464](https://github.com/drt-hub/drt/pull/1464)): `sync.ai.mode: batch` and its bounded settings are accepted and validated for Anthropic, but batch execution is not implemented and fails closed before extraction or provider calls. This is configuration only, not an executable batch mode.
+- **Run-level AI narrative configuration seam** (ADR 0032, PR 1): strict `sync.ai.narrative` configuration accepts prepared-row input, safe inline or project-relative prompt files, structured output schemas, deterministic ordering, bounded chunk/call/token budgets, and an explicit run-artifact delivery shape. Real narrative execution is not implemented and fails closed before source/provider work; no frozen source, destination, state, or AI Protocol changes were made.
+- **Run-level AI narrative snapshot and plan** (ADR 0032, PR 2): read-only dry-runs and `drt plan` materialize one bounded post-mask input in memory, sort it by explicit deterministic fields, and expose only its row count, ordering and SHA-256 digest as safe metadata. Duplicate or incomplete order keys fail closed; narrative generation and all real narrative runs still refuse before source/provider work, and raw rows are never persisted in plans or run results.
 - **ADR 0028 third-amendment PR 2 — durable Anthropic batch sidecar**: adds an
   atomic, sync-scoped recovery record beside the AI cache for local, GCS, and
   S3 state backends. Prepared/submitting/accepted/in-progress/ended/applied
@@ -136,6 +163,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Destinations
 
+- **ADR 0023 create-retry safety audit coverage** ([#1307](https://github.com/drt-hub/drt/issues/1307)): added commit-then-lost-response behavior tests for Slack, Discord, Microsoft Teams, Twilio, SendGrid, GitHub Actions and Salesforce Bulk. The six HTTP sends and the Salesforce ingest-job submission each make one non-idempotent request and do not blind-retry after the fake transport records the remote side effect and drops the response; the existing `destination.retry_creates` escape hatch remains unchanged where supported.
 - **ADR 0023 create-path safety regression coverage** ([#1307](https://github.com/drt-hub/drt/issues/1307)): commit-then-drop HTTP tests now exercise Notion, Jira, Linear, Zendesk, Intercom, Klaviyo and Pipedrive. They verify that blind creates stop after one ambiguous POST, while keyed/reconciliable paths reuse the existing retry policy and search before any second create. No new option or runtime mechanism is introduced.
 - **DuckDB windowed backfill** for keyed merge into a pre-existing target ([ADR 0021](docs/adr/0021-windowed-backfill.md)): insert mode, managed tables, missing constraints, nullable keys and unsupported key types are rejected.
 - **DuckDB plan and dry-run diff accept VARCHAR `upsert_key` columns** ([#1460](https://github.com/drt-hub/drt/issues/1460)): keys are compared exactly under DuckDB's default binary collation. A table with any explicit `COLLATE` clause, or a non-default collation setting, is still reported unavailable.

@@ -222,6 +222,11 @@ def compute_plan(
             f"Sync name '{sync_name}' is defined more than once; sync names must be unique."
         )
     sync = matches[0]
+    if include_values and sync.sync.ai is not None and sync.sync.ai.narrative is not None:
+        raise PlanCliError(
+            "--include-values is not supported for sync.ai.narrative: narrative execution is "
+            "not implemented, so the plan cannot be replayed."
+        )
     destination = get_destination(sync)
     from drt.ai import ensure_ai_execution_allowed
 
@@ -238,6 +243,7 @@ def compute_plan(
 
     blocker = writes_disabled_reason(destination, sync.destination.type) or unsupported_reason(sync)
     state_bundle = build_state_bundle(project, project_dir)
+    result: Any | None = None
     if blocker is not None:
         # Known-unplannable is a result, not an error: `plan --all` records it as
         # unavailable and carries on, and MCP answers `available: false`.
@@ -248,7 +254,6 @@ def compute_plan(
         if preflight is not None:
             # Cheap checks that must run before the (possibly expensive) extraction.
             preflight(project, state_bundle, sync)
-        result: Any | None = None
         try:
             sync.sync._capture_plan_payload = include_values
             sync.sync._planning = True
@@ -331,6 +336,7 @@ def compute_plan(
         guards=sync.sync.guards,
         cursor_value=cursor_value_used,
         ddl=planned_ddl,
+        ai_narrative=(getattr(result, "ai_narrative", None) if result is not None else None),
     )
     return PlanContext(
         plan,

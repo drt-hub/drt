@@ -21,10 +21,13 @@ Pure, no I/O — safe to call from ``engine/sync.py``'s Rust-boundary.
 
 from __future__ import annotations
 
+import os
 import re
 import uuid
+from urllib.parse import parse_qs, urlparse
 
 _COMMENT_UNSAFE = re.compile(r"\*/|/\*|;|[\r\n]")
+_NATIVE_CONTROL_UNSAFE = re.compile(r"[\x00-\x1f\x7f]")
 
 
 def new_run_id() -> str:
@@ -89,3 +92,45 @@ def normalize_bigquery_label(value: str, *, max_len: int = 63) -> str:
     """
     normalized = re.sub(r"[^a-z0-9_-]", "-", value.lower())
     return normalized[:max_len]
+
+
+def _bounded_native_tag(tags: dict[str, str], max_bytes: int) -> str:
+    """Render a safe, bounded value for a driver's native tag field."""
+    text = _comment_safe(" ".join(f"{key}={value}" for key, value in tags.items()))
+    text = _NATIVE_CONTROL_UNSAFE.sub("", text)
+    rendered = f"drt {text}"
+    return rendered.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
+
+
+def render_postgres_application_name(tags: dict[str, str]) -> str:
+    """Render PostgreSQL's bounded ``application_name`` startup parameter."""
+    return _bounded_native_tag(tags, 63)
+
+
+def postgres_application_name_is_available(connection_string: str | None) -> bool:
+    """Return whether drt may supply PostgreSQL's native application name.
+
+    libpq can take ``application_name`` from a DSN, a service file or startup
+    options, so drt only sets it for connections built from individual
+    parameters with none of those environment sources present. A user-supplied
+    connection string is always left exactly as written.
+    """
+    if connection_string:
+        return False
+    return not any(name in os.environ for name in ("PGAPPNAME", "PGSERVICE", "PGOPTIONS"))
+
+
+def render_mysql_program_name(tags: dict[str, str]) -> str:
+    """Render PyMySQL's bounded ``program_name`` connection attribute."""
+    return _bounded_native_tag(tags, 255)
+
+
+def mysql_program_name_from_connection_string(connection_string: str) -> str | None:
+    """Return a user-supplied MySQL URL ``program_name``, if present."""
+    values = parse_qs(urlparse(connection_string).query, keep_blank_values=True).get("program_name")
+    return values[-1] if values else None
+
+
+def render_clickhouse_log_comment(tags: dict[str, str]) -> str:
+    """Render ClickHouse's bounded ``log_comment`` query setting."""
+    return _bounded_native_tag(tags, 256)

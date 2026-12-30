@@ -66,6 +66,7 @@ def print_dry_run_summary(
     ai_rows_skipped_unchanged: int = 0,
     ai_prompt_source: dict[str, object] | None = None,
     ai_prompt_previews: list[str] | None = None,
+    ai_narrative: dict[str, object] | None = None,
 ) -> None:
     """Print a summary of what would be synced during a dry run.
 
@@ -114,6 +115,10 @@ def print_dry_run_summary(
         )
         for preview in ai_prompt_previews or []:
             console.print(f"  AI prompt preview: {preview}", markup=False)
+        if ai_narrative is not None:
+            console.print(f"  AI narrative snapshot rows: {ai_narrative.get('row_count')}")
+            console.print(f"  AI narrative snapshot digest: {ai_narrative.get('digest')}")
+            console.print("  AI narrative generation: unavailable (snapshot/plan only)")
     if sync.sync.mode == "replace":
         console.print(
             "  [yellow]⚠ replace mode will TRUNCATE the destination table"
