@@ -834,6 +834,8 @@ def _fetch_rows_by_keys_bigquery(
             ("table", config.table),
         )
     )
+    if batch_size <= 0:
+        raise ValueError("keyed read batch_size must be positive")
     effective_batch_size = min(batch_size, _BIGQUERY_MAX_QUERY_PARAMETERS // len(key_cols))
     if effective_batch_size < 1:
         raise ValueError("BigQuery keyed read has too many key columns for query parameters")
