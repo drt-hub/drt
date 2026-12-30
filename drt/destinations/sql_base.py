@@ -841,7 +841,7 @@ class BaseSqlDestination:
         - ``mode=mirror`` (#340): delegate to ``_finalize_mirror`` and reset
           mirror state so a re-run starts fresh.
         - ``mode=replace, replace_strategy=swap``: complete the staged replace
-          through ``_complete_swap``. PostgreSQL/MySQL rename tables,
+          through ``_complete_swap``. PostgreSQL/MySQL/SQL Server rename tables,
           Snowflake uses ``SWAP WITH``, and Databricks uses ``INSERT
           OVERWRITE``.
 
@@ -879,7 +879,26 @@ class BaseSqlDestination:
             with self._swap_cursor_context(conn, sync_options) as cur:
                 if self._delete_guards_enabled(sync_options):
                     self._ensure_runtime_guard_transactionality(cur, [(table, "target table")])
-                    self._lock_swap_tables(cur, table, shadow)
+                    try:
+                        self._lock_swap_tables(cur, table, shadow)
+                    except Exception as lock_error:
+                        # A dialect may acquire a lock with DDL. If that fails
+                        # before _complete_swap gets control, still give the
+                        # dialect its confirmed-rollback cleanup opportunity.
+                        try:
+                            self._cleanup_swap_shadow_after_guard(conn, cur, shadow)
+                        except Exception as cleanup_error:  # noqa: BLE001
+                            try:
+                                conn.rollback()
+                            except Exception:  # noqa: BLE001 — preserve lock failure
+                                pass
+                            _attach_exception_detail(
+                                lock_error,
+                                "replace-swap shadow cleanup failed after cutover lock "
+                                f"failure: {type(cleanup_error).__name__}: {cleanup_error}",
+                            )
+                        self._reset_swap_state()
+                        raise
                     swap_locked = True
                     cur.execute(self._build_table_count(table))
                     live_rows = int(cur.fetchone()[0])
@@ -906,8 +925,7 @@ class BaseSqlDestination:
                         # best-effort: its failure must never mask the structured
                         # guard refusal that caused it.
                         try:
-                            cur.execute(self._build_drop_table(shadow))
-                            conn.commit()
+                            self._cleanup_swap_shadow_after_guard(conn, cur, shadow)
                         except Exception as cleanup_error:  # noqa: BLE001
                             try:
                                 conn.rollback()
@@ -1476,7 +1494,7 @@ class BaseSqlDestination:
         """Complete a staged replace and reset swap state at the dialect's
         recovery-safe point.
 
-        PostgreSQL/MySQL rename ``table`` to a transient old name and
+        PostgreSQL/MySQL/SQL Server rename ``table`` to a transient old name and
         ``shadow`` over it; Databricks overwrites ``table`` from ``shadow``;
         Snowflake exchanges the two table objects. Implementations own commit
         boundaries and cleanup DDL. Snowflake additionally resets state inside
@@ -1491,6 +1509,11 @@ class BaseSqlDestination:
 
     def _unlock_swap_tables(self, conn: Any) -> None:
         """Release an explicit swap lock. Transactional locks end at commit."""
+
+    def _cleanup_swap_shadow_after_guard(self, conn: Any, cur: Any, shadow: str) -> None:
+        """Best-effort cleanup after a confirmed guard refusal."""
+        cur.execute(self._build_drop_table(shadow))
+        conn.commit()
 
     def _reset_swap_state(self) -> None:
         """Clear the common shadow-table state after swap completion.

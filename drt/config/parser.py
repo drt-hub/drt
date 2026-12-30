@@ -200,6 +200,39 @@ def _expand_hook_env_vars(data: Any, *, prefix: str) -> Any:
     return expanded
 
 
+def _split_ai_content_sources(value: Any) -> tuple[Any, dict[str, Any]]:
+    """Keep repository-owned prompt paths out of generic string expansion."""
+    if not isinstance(value, dict):
+        return value, {}
+    ai = dict(value)
+    sources: dict[str, Any] = {}
+    for field_name in ("prompt_file", "context"):
+        if field_name in ai:
+            sources[field_name] = ai.pop(field_name)
+    narrative = ai.get("narrative")
+    if isinstance(narrative, dict) and "prompt_file" in narrative:
+        narrative = dict(narrative)
+        sources["narrative_prompt_file"] = narrative.pop("prompt_file")
+        ai["narrative"] = narrative
+    return ai, sources
+
+
+def _restore_ai_content_sources(value: Any, sources: dict[str, Any]) -> Any:
+    if not isinstance(value, dict):
+        return value
+    restored = dict(value)
+    for field_name in ("prompt_file", "context"):
+        if field_name in sources:
+            restored[field_name] = sources[field_name]
+    if "narrative_prompt_file" in sources:
+        narrative = restored.get("narrative")
+        if isinstance(narrative, dict):
+            narrative = dict(narrative)
+            narrative["prompt_file"] = sources["narrative_prompt_file"]
+            restored["narrative"] = narrative
+    return restored
+
+
 def _expand_sync_env_vars(data: Any) -> Any:
     """Expand sync YAML, applying content-free diagnostics inside hooks."""
     if not isinstance(data, dict):
@@ -208,26 +241,12 @@ def _expand_sync_env_vars(data: Any) -> Any:
     sync = data.get("sync")
     if isinstance(sync, dict) and "hooks" in sync:
         sync_without_hooks = {key: value for key, value in sync.items() if key != "hooks"}
-        ai = sync_without_hooks.get("ai")
-        prompt_file: Any = None
-        context: Any = None
-        has_prompt_file = isinstance(ai, dict) and "prompt_file" in ai
-        has_context = isinstance(ai, dict) and "context" in ai
-        if isinstance(ai, dict) and "prompt_file" in ai:
-            ai = dict(ai)
-            prompt_file = ai.pop("prompt_file")
-        if isinstance(ai, dict) and "context" in ai:
-            ai = dict(ai)
-            context = ai.pop("context")
-        if has_prompt_file or has_context:
+        ai, ai_sources = _split_ai_content_sources(sync_without_hooks.get("ai"))
+        if ai_sources:
             sync_without_hooks["ai"] = ai
         expanded_sync = expand_env_vars(sync_without_hooks)
-        if has_prompt_file:
-            assert isinstance(expanded_sync.get("ai"), dict)
-            expanded_sync["ai"]["prompt_file"] = prompt_file
-        if has_context:
-            assert isinstance(expanded_sync.get("ai"), dict)
-            expanded_sync["ai"]["context"] = context
+        if ai_sources:
+            expanded_sync["ai"] = _restore_ai_content_sources(expanded_sync.get("ai"), ai_sources)
         expanded["sync"] = {
             **expanded_sync,
             "hooks": _expand_hook_env_vars(sync["hooks"], prefix="sync.hooks"),
@@ -238,14 +257,9 @@ def _expand_sync_env_vars(data: Any) -> Any:
         elif not isinstance(sync, dict) or "hooks" not in sync:
             if isinstance(value, dict) and isinstance(value.get("ai"), dict):
                 sync_value = dict(value)
-                ai = dict(sync_value["ai"])
-                prompt_file = ai.pop("prompt_file", None)
-                context = ai.pop("context", None)
-                sync_value["ai"] = expand_env_vars(ai)
-                if prompt_file is not None:
-                    sync_value["ai"]["prompt_file"] = prompt_file
-                if context is not None:
-                    sync_value["ai"]["context"] = context
+                ai, ai_sources = _split_ai_content_sources(sync_value["ai"])
+                expanded_ai = expand_env_vars(ai)
+                sync_value["ai"] = _restore_ai_content_sources(expanded_ai, ai_sources)
                 expanded[key] = sync_value
             else:
                 expanded[key] = expand_env_vars(value)
@@ -545,40 +559,38 @@ def expand_sync_vars(data: Any, variables: dict[str, Any]) -> Any:
             # configuration.  Invocation vars must never rewrite it.  ${ENV}
             # has already expanded in the preceding parser pass.
             hooks = sync_value.pop("hooks")
-            ai = sync_value.get("ai")
-            prompt_file: Any = None
-            context: Any = None
-            if isinstance(ai, dict) and "prompt_file" in ai:
-                ai = dict(ai)
-                prompt_file = ai.pop("prompt_file")
-            if isinstance(ai, dict) and "context" in ai:
-                ai = dict(ai)
-                context = ai.pop("context")
-            if prompt_file is not None or context is not None:
+            ai, ai_sources = _split_ai_content_sources(sync_value.get("ai"))
+            if ai_sources:
                 sync_value["ai"] = ai
             expanded_sync = expand_vars(sync_value, variables)
-            if prompt_file is not None:
-                assert isinstance(expanded_sync.get("ai"), dict)
-                expanded_sync["ai"]["prompt_file"] = prompt_file
-            if context is not None:
-                assert isinstance(expanded_sync.get("ai"), dict)
-                expanded_sync["ai"]["context"] = context
+            if ai_sources:
+                expanded_sync["ai"] = _restore_ai_content_sources(
+                    expanded_sync.get("ai"), ai_sources
+                )
             expanded[key] = {**expanded_sync, "hooks": hooks}
             continue
         if key == "sync" and isinstance(value, dict) and isinstance(value.get("ai"), dict):
             sync_value = dict(value)
-            ai = dict(sync_value["ai"])
-            prompt_file = ai.pop("prompt_file", None)
-            context = ai.pop("context", None)
-            sync_value["ai"] = expand_vars(ai, variables)
-            if prompt_file is not None:
-                sync_value["ai"]["prompt_file"] = prompt_file
-            if context is not None:
-                sync_value["ai"]["context"] = context
+            ai, ai_sources = _split_ai_content_sources(sync_value["ai"])
+            sync_value["ai"] = _restore_ai_content_sources(expand_vars(ai, variables), ai_sources)
             expanded[key] = sync_value
             continue
         expanded[key] = expand_vars(value, variables)
     return expanded
+
+
+def _load_ai_prompt_files(sync: SyncConfig, project_dir: Path) -> None:
+    """Load validated prompt-file metadata for row AI and run narratives."""
+    ai = sync.sync.ai
+    if ai is None:
+        return
+    if ai.prompt_file is not None:
+        ai._prompt_file_info = load_prompt_file(project_dir, ai.prompt_file)
+    narrative = ai.narrative
+    if narrative is not None and narrative.prompt_file is not None:
+        narrative._prompt_file_info = load_prompt_file(project_dir, narrative.prompt_file)
+    if ai.context:
+        ai._context_info = load_context_blocks(project_dir, ai.context)
 
 
 def project_vars(
@@ -622,12 +634,7 @@ def load_syncs(
         hook_error: HookValidationError | None = None
         try:
             sync = _resolve_destination_paths(SyncConfig.model_validate(data), project_dir)
-            if sync.sync.ai is not None and sync.sync.ai.prompt_file is not None:
-                sync.sync.ai._prompt_file_info = load_prompt_file(
-                    project_dir, sync.sync.ai.prompt_file
-                )
-            if sync.sync.ai is not None and sync.sync.ai.context:
-                sync.sync.ai._context_info = load_context_blocks(project_dir, sync.sync.ai.context)
+            _load_ai_prompt_files(sync, project_dir)
         except ValidationError as exc:
             if _sync_has_hooks(data):
                 hook_error = safe_hook_validation_error(exc)
@@ -672,12 +679,7 @@ def load_syncs_safe(
             # Check for deprecated keys before validation
             deprecations = _check_deprecated_keys(data)
             sync = _resolve_destination_paths(SyncConfig.model_validate(data), project_dir)
-            if sync.sync.ai is not None and sync.sync.ai.prompt_file is not None:
-                sync.sync.ai._prompt_file_info = load_prompt_file(
-                    project_dir, sync.sync.ai.prompt_file
-                )
-            if sync.sync.ai is not None and sync.sync.ai.context:
-                sync.sync.ai._context_info = load_context_blocks(project_dir, sync.sync.ai.context)
+            _load_ai_prompt_files(sync, project_dir)
             candidate = sync
             result.selection_candidates.append(candidate)
             sync, dbt_warning = _resolve_dbt_contract(

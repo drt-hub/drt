@@ -76,6 +76,7 @@ DESTINATION_CONFIG_CLASSES: dict[str, type[BaseModel]] = {
     "parquet": _models.ParquetDestinationConfig,
     "pipedrive": _models.PipedriveDestinationConfig,
     "postgres": _models.PostgresDestinationConfig,
+    "redshift": _models.RedshiftDestinationConfig,
     "rest_api": _models.RestApiDestinationConfig,
     "s3": _models.S3DestinationConfig,
     "salesforce_bulk": _models.SalesforceBulkDestinationConfig,

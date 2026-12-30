@@ -107,6 +107,7 @@ duplicate the object or message; the planned ADR step is noted.
 | `parquet` | Local file write | Nothing | Not applicable: no remote side effect |
 | `pipedrive` | Person create / update | Reconciled (see above) | Classified |
 | `postgres` | Warehouse write | Nothing: as for `bigquery` | Documented only |
+| `redshift` | Warehouse write (not implemented) | Nothing: `load` fails closed before resolving credentials or opening a connection | Not applicable: destination writes are not implemented in ADR 0029 PR slice 1 |
 | `rest_api` | Generic HTTP write | Blind, or keyed with a configured native key (see above) | Classified |
 | `s3` | Object upload | Nothing: no drt retry; the SDK's own retries are not verified here | Documented only (ADR 0023 item 4) |
 | `salesforce_bulk` | Bulk job create / upload | Only the job-status **poll** (a read) is retried; job creation and upload are not. If the accepted ingest job cannot be observed to completion, every submitted row is delivery unknown, goes to the DLQ, and the source watermark advances past it. A later replay requires explicit operator action via `drt retry`. | Classified (ADR 0023 item 4; #1451) |

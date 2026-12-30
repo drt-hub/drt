@@ -38,6 +38,29 @@ running. Check the database before replaying it. MySQL rollback only applies to
 transactional tables such as InnoDB; drt does not inspect table engines, so use
 transactional tables when rollback is required.
 
+Snowflake destination hooks use the server-side
+`STATEMENT_TIMEOUT_IN_SECONDS` session parameter before each statement and run
+the phase with autocommit disabled. Snowflake accepts only one DML statement
+per item: `INSERT`, `UPDATE`, `DELETE`, or `MERGE` (including CTE-wrapped DML).
+`SELECT`, `CALL`, DDL, transaction/session-control statements, and
+multi-statement text are rejected before execution because their timeout or
+transaction behavior cannot be proven under this contract.
+
+Databricks destination hooks accept exactly one item per `post_load` phase. The
+item must be one `INSERT`, `UPDATE`, `DELETE`, or `MERGE` statement, with a
+server-side `SET STATEMENT_TIMEOUT = <seconds>` applied immediately before it.
+The fresh Databricks SQL Connector session stays in its default autocommit
+mode: the DML statement is the transaction boundary, and drt does not issue
+`BEGIN`, `COMMIT`, or `ROLLBACK`. Delta Lake and managed Apache Iceberg provide
+the documented single-statement ACID guarantee; do not use a foreign or other
+non-transactional table for a hook that requires that guarantee. Databricks
+timeouts and connection/transport losses are timeout or unknown outcomes, not
+successes, and the hook is never automatically retried. Native session
+`query_tags` carry the run id on connector versions that support them; the
+universal SQL comment remains available for attribution. This capability is
+not live-verified in the current release; use the credential-gated smoke test
+for workspace verification.
+
 Hook statements receive the same base query-tag payload as the sync's extract
 and write queries. The `post_load` comment additionally includes the execution
 `sync_run_id`; connectors with a native query-tag mechanism receive the same
@@ -66,21 +89,24 @@ project hooks. Use `drt run` without `--full-refresh`; reset the watermark
 explicitly first if you need to.
 
 Configured `sync.hooks` are rejected before extraction through `drt build`,
-`drt plan`, `drt apply`, Airflow/Prefect, Dagster resources/assets/sensors,
-`drt retry`, and direct library calls. MCP and `drt serve` also reject them
-unless their server process was started with the server-owner `--allow-hooks`
-setting. These entry points report `sync.hooks are not supported through
-<entry point> yet (ADR 0022 PR 4)`; they do not silently skip hooks. The MCP
-and serve opt-ins use the shared invocation runner; the setting is never a
-client/request argument.
+`drt plan`, `drt apply`, `drt retry`, and direct library calls. Airflow, Prefect,
+and supported Dagster resource/asset APIs also reject them by default; their
+owners must pass the explicit code-level `allow_hooks=True` opt-in. Dagster
+components and sensors remain fail-closed. MCP and `drt serve` require the
+server-owner `--allow-hooks` setting. These entry points report
+`sync.hooks are not supported through <entry point> yet (ADR 0022 PR 4)` when
+not opted in; they do not silently skip hooks. All opt-ins use the shared
+invocation runner and are never client/request arguments.
 
-Project run hooks are supported only by `drt run` in this slice. They remain
-rejected as not executed yet through direct library calls, MCP, `drt serve`,
-`drt build`, `drt plan`/`apply`, Airflow/Prefect, Dagster, and `drt retry`.
+Project run hooks (`on_run_start` / `on_run_end`) are supported only by
+`drt run` in this slice. They remain rejected as not executed yet through direct
+library calls, MCP, `drt serve`, `drt build`, `drt plan`/`apply`,
+Airflow/Prefect, Dagster, and `drt retry`.
 
 `post_load`
-is supported for PostgreSQL, MySQL, and registered plugin destinations that
-declare the `SqlHookDestination.execute_hook` capability in this slice.
+is supported for PostgreSQL, MySQL, Snowflake, Databricks, and registered plugin
+destinations that declare the `SqlHookDestination.execute_hook` capability in
+this slice.
 Destinations without the SQL-hook capability are rejected during validation and
 again before a direct engine run with `post_load is not supported for <type>
 yet.`
@@ -167,12 +193,12 @@ The accepted connector matrix is deliberately narrow:
   SQLite, SQL Server.
 - `on_run_start` and `on_run_end`: normal `drt run` only; other entry points
   refuse them before execution.
-- `post_load`: PostgreSQL, MySQL, and registered plugin destinations that declare the
+- `post_load`: PostgreSQL, MySQL, Snowflake, Databricks, and registered plugin destinations that declare the
   `SqlHookDestination.execute_hook` capability.
 
-REST API, Delta Lake, and Iceberg sources are rejected for source/run hooks.
-Destinations without the SQL-hook capability are rejected for `post_load` in
-this slice; warehouse destinations are follow-ups. Hook
+ REST API, Delta Lake, and Iceberg sources are rejected for source/run hooks.
+ Destinations without the SQL-hook capability are rejected for `post_load` in
+ this slice; warehouse destinations are follow-ups. Hook
 configuration cannot be combined with `sync.backfill` in v1.
 
 For `on_run_end`, `rows_synced` is the aggregate of successful destination rows.

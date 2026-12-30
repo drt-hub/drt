@@ -1,6 +1,6 @@
 # ADR 0031 — Delta Lake, Iceberg, and Athena destination writers
 
-- **Status:** Proposed
+- **Status:** Accepted 2026-12-29 (owner approved; acceptance does not approve cloud spend or live smokes)
 - **Date:** 2026-12-20
 - **Issue:** [#1403](https://github.com/drt-hub/drt/issues/1403)
 - **Relates to:** [ADR 0007](0007-protocol-stability-policy.md) (frozen

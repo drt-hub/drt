@@ -1,6 +1,6 @@
 # ADR 0032 — Run-level AI narrative
 
-- **Status:** Proposed
+- **Status:** Accepted 2026-12-29 (owner approved; acceptance does not approve cloud spend or live smokes)
 - **Issue:** [#1455](https://github.com/drt-hub/drt/issues/1455)
 - **Relates to:** [ADR 0023](0023-non-idempotent-create-retries.md) (retry
   safety), [ADR 0028](0028-ai-enrichment-step.md) (provider-neutral AI,

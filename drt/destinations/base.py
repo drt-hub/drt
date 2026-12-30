@@ -195,6 +195,13 @@ class Destination(Protocol):
         ...
 
 
+def writes_disabled_reason(destination: object, destination_type: str) -> str | None:
+    """Return the fail-closed reason for a destination that cannot write."""
+    if getattr(destination, "writes_enabled", True) is False:
+        return f"Destination {destination_type!r} does not support writes yet."
+    return None
+
+
 @runtime_checkable
 class PendingFlushCapable(Protocol):
     """Optional acknowledgement hook for destinations with asynchronous sends.
@@ -450,9 +457,9 @@ class OrphanCleanup(Protocol):
     ) -> list[str]:
         """List orphan shadow tables created by swap replace strategy.
 
-        Returns fully qualified table names (schema.table) for any tables
-        that appear to be shadow swap tables (ending with "__drt_swap") for
-        the given *base_table*.
+        Returns fully qualified table names for connector-specific shadow swap
+        tables for the given *base_table*. Implementations must match their
+        exact shadow naming grammar rather than a broad suffix or prefix.
 
         Args:
             config: Destination configuration used to connect to the database.
