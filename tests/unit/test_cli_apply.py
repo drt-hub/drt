@@ -320,9 +320,7 @@ def test_non_exact_apply_still_installs_configured_dlq_observer(
     assert len([observer for observer in observers if isinstance(observer, DlqObserver)]) == 1
 
 
-def test_apply_refuses_narrative_plan_before_any_write(
-    project: Path, world: _World
-) -> None:
+def test_apply_refuses_narrative_plan_before_any_write(project: Path, world: _World) -> None:
     from drt.cli._plan_runner import load_plan_key
     from drt.engine.plan import digest_of, plan_id_of, seal_of
 
