@@ -30,8 +30,8 @@ class DuckDBDestinationConfig(DescribableConfig):
     """Local-file DuckDB destination configuration (ADR 0026).
 
     ``sync.mode: mirror`` uses this destination's keyed merge path and requires
-    ``upsert_key``; replace and the other mirror strategies are rejected by the
-    enclosing sync config.
+    ``upsert_key``; unsupported mirror strategies and scopes are rejected by
+    the enclosing sync config.
     """
 
     _detail_is_public = True

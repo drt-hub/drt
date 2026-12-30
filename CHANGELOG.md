@@ -79,6 +79,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Destinations
+
+- **DuckDB `sync.mode: replace`** ([#1460](https://github.com/drt-hub/drt/issues/1460)):
+  the old rows stay until the whole source has been read, then one transaction swaps in
+  the new ones, so a failed or interrupted run changes nothing. The table keeps its
+  constraints, indexes and views. Tables with a `PRIMARY KEY` or `UNIQUE` constraint need
+  duckdb 1.3 or later; tables with a separate unique index are refused.
 - **Redshift destination foundation (ADR 0029, PR slice 1)**: adds the
   `RedshiftDestinationConfig`, lazy `redshift_connector` optional dependency
   and connection boundary, password/IAM validation, secure SSL defaults,
