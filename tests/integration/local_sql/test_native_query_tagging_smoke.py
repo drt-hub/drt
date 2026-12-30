@@ -101,7 +101,7 @@ def test_mysql_native_program_name_is_visible_to_sources_and_destinations() -> N
                         "SELECT ATTR_VALUE "
                         "FROM performance_schema.session_connect_attrs "
                         "WHERE PROCESSLIST_ID = CONNECTION_ID() "
-                        "AND ATTRIBUTE_NAME = 'program_name'"
+                        "AND ATTR_NAME = 'program_name'"
                     )
                     assert cursor.fetchone()[0] == render_mysql_program_name(tags)
         finally:

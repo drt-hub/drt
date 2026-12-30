@@ -250,9 +250,7 @@ class MySQLSource:
             cancel=cancel,
         )
 
-    def _connect_for_hook(
-        self, profile: MySQLProfile, query_tags: dict[str, str] | None
-    ) -> Any:
+    def _connect_for_hook(self, profile: MySQLProfile, query_tags: dict[str, str] | None) -> Any:
         """Keep hook connection doubles compatible with the pre-tagging seam."""
         if query_tags is None:
             return self._connect(profile)
