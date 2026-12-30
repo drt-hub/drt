@@ -35,7 +35,9 @@ must not be retained there.
 Its lifecycle is `prepared → submitting → accepted → in_progress → ended →
 applied`; a lost create response becomes blocking `submission_unknown`. Active
 leases refuse a second claimant and expired leases may be reclaimed. The
-manifest is scrubbed when application reaches `applied`; warehouse state
+manifest is scrubbed when application reaches `applied`. The initial sidecar
+expiry is 24 hours, but an `ended` batch with unconsumed results is retained for
+Anthropic's 29-day result-retention window so it remains resumable. Warehouse state
 backends remain unsupported because their sidecar compare-and-swap guarantees
 are not established. The Anthropic adapter's isolated create, status, streamed
 results and cancel operations, plus engine submission, polling, recovery and
@@ -69,11 +71,29 @@ this PR.
 Batch mode is deliberately narrow: only `drt run` may submit it, and it refuses
 backfill, `--threads > 1`, staged destinations, `destination.manage_table`,
 `state.idempotency`, the audit trail, `incremental_strategy: diff`, and any
-configuration that would require more than one provider batch. The whole source
-is read and guarded before the create request. A known provider batch ID is
+configuration that would require more than one provider batch. It also accepts
+only the explicit keyed SQL allowlist: PostgreSQL, MySQL, DuckDB, Snowflake,
+BigQuery, Databricks, and SQL Server, each with `destination.upsert_key`; the
+last five additionally require `destination.mode: merge`. ClickHouse,
+Redshift, files, storage, message/webhook/email, and every insert/append target
+are refused. `sync.mode: replace` and `sync.mode: mirror` are refused as
+destructive replay modes. The whole source is read and guarded before the create
+request. A known provider batch ID is
 saved before polling; a crash or destination failure resumes that same batch
 and never creates a replacement. An ambiguous create becomes
 `submission_unknown` and remains blocked until the sidecar is reconciled.
+
+Delivery is at-least-once into the keyed target. A crash after a destination
+write, or a lease expiring during a long load, may replay a result; the
+allowlisted keyed upsert/merge target makes that replay converge. Under
+`on_error: fail`, drt still delivers every successful provider result it can,
+but keeps the `ended` sidecar pending whenever any row failed. The next run
+resumes that same provider batch and does not submit a new paid batch. Failed
+rows are recorded in the DLQ and the run emits a pending-batch warning; fix the
+cause and rerun, or explicitly discard the sidecar only after accepting that
+those failed rows will not be delivered. There is no dedicated discard command
+yet: for local state, remove `.drt/state/ai-batch/<sync>.json`; for GCS/S3,
+remove the equivalent object through the state backend after operator review.
 
 `drt run --dry-run` does not submit or poll a batch. Recovery CLI commands and
 live Anthropic smoke tests are not part of this engine slice. All automated
@@ -315,8 +335,7 @@ watermarks. Content tracing and batch lifecycle spans are not enabled.
 The sidecar contains model output, which may be sensitive. Protect and retain
 it according to the configured state backend's security and retention policy;
 it is never written to the destination, plan payload, logs, run results, or
-DLQ. `drt state reset <sync>` clears the AI sidecar along with the selected
-state reset.
+DLQ.
 
 The provider contract is internal and provider-neutral. It covers request
 rendering, output schema, token estimation, error classification, usage

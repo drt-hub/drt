@@ -1371,12 +1371,7 @@ def _deliver_ai_batch_execution(
     total_result.failed += len(failures)
     for failure in failures:
         add_failure(failure.row, failure.cursor, failure.outcome)
-    if failures and sync.sync.on_error == "fail":
-        # AI results are already paid for and have been durably attributed to
-        # the DLQ. Consume the provider record, but leave the source watermark
-        # at its pre-run value so the next run pays again unless cache reuse
-        # makes that row free.
-        return _AiBatchDelivery(False, durable_cursor_value, notify_completion=False)
+    ai_failures_require_replay = bool(failures and sync.sync.on_error == "fail")
 
     rows = list(execution.successes)
     delivered_cursors: list[str | None] = []
@@ -1472,6 +1467,20 @@ def _deliver_ai_batch_execution(
             )
 
     lowest_failed = _lowest_cursor(failed_cursors)
+    if ai_failures_require_replay:
+        total_result.warnings.append(
+            "AI batch remains pending because on_error=fail found failed rows; "
+            "successful results were delivered, no new paid batch will be submitted, "
+            "and the failed rows remain in the DLQ until the operator fixes or explicitly "
+            "discards this batch."
+        )
+        return _AiBatchDelivery(
+            False,
+            durable_cursor_value,
+            notify_completion=False,
+            consumed=False,
+            lowest_failed_cursor=lowest_failed,
+        )
     ceiling = _lowest_cursor([lowest_failed, watermark_ceiling])
     safe_cursor = durable_cursor_value
     for candidate in delivered_cursors:

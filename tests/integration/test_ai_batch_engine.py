@@ -601,15 +601,16 @@ def test_run_sync_completes_a_short_poll_with_injected_time(tmp_path: Path) -> N
     _assert_two_rows_and_watermark(database, LocalStateManager(tmp_path))
 
 
-def test_ai_failure_marks_paid_batch_applied_without_watermark_or_cache(
+def test_ai_failure_delivers_successes_and_keeps_paid_batch_for_replay(
     tmp_path: Path,
 ) -> None:
     database = tmp_path / "ai-failure.duckdb"
     _prepare_database(database)
     custom_ids: list[str] = []
-    handler, counts = _batch_handler(custom_ids, result_type="errored")
+    handler, counts = _batch_handler(custom_ids, result_type={1: "errored"})
     sync = _incremental_sync(database)
     state = LocalStateManager(tmp_path)
+    current = [datetime(2000, 1, 1, tzinfo=timezone.utc)]
 
     class _RecordingObserver(StatePersistingObserver):
         def __init__(self) -> None:
@@ -639,14 +640,21 @@ def test_ai_failure_marks_paid_batch_applied_without_watermark_or_cache(
         ai_batch=LocalAiBatchStore(tmp_path),
         allow_ai_execution=True,
         ai_entry_point="run",
+        ai_batch_clock=lambda: current[0],
     )
-    assert result.failed == 2
-    assert len(observer.dead_letters) == 2
+    assert (result.success, result.failed) == (1, 1)
+    assert len(observer.dead_letters) == 1
     assert state.get_last_sync("enrich") is None
     sidecar = LocalAiBatchStore(tmp_path).get("enrich")
-    assert sidecar is not None and sidecar.state == "applied"
+    assert sidecar is not None and sidecar.state == "ended"
     assert not (tmp_path / ".drt/state/ai/enrich.json").exists()
     assert counts["post"] == 1
+
+    current[0] += timedelta(seconds=301)
+    second = _run_recovery_case(tmp_path, sync, _adapter(handler), clock=lambda: current[0])
+    assert second.success == 1
+    assert counts["post"] == 1
+    assert any("remains pending" in warning for warning in result.warnings)
 
 
 def test_cached_rows_deliver_before_new_batch_and_resume_watermark(tmp_path: Path) -> None:

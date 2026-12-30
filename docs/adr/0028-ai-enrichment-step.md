@@ -676,11 +676,15 @@ only through the existing bounded usage surface.
 `on_error: skip` loads successful rows from a partially successful batch and
 sends each terminal non-success row through the existing row-error/DLQ path;
 the watermark remains capped at the lowest failed row as it is for realtime
-AI. `on_error: fail` does not load successful rows from the current logical
-batch once a row-level AI failure is known, preserving the current engine
-semantics; earlier completed destination batches retain their existing result.
-No batch completion is credited as a successful sync until destination loading,
-observer notification and eligible state persistence have completed.
+AI. `on_error: fail` still loads every successful provider result, but keeps the
+ended sidecar pending when any row failed. A later run replays the same provider
+batch without another paid submission; successful destination writes may repeat,
+so batch mode is at-least-once and is restricted to keyed SQL upsert/merge
+targets. Failed rows remain in the DLQ and the run reports an explicit pending
+batch warning. The operator must fix and rerun, or explicitly discard the
+sidecar after accepting those rows will not be delivered. No batch completion is
+credited as a successful sync until destination loading, observer notification
+and eligible state persistence have completed.
 
 ### 4. Submission, polling and crash recovery
 
@@ -744,11 +748,10 @@ new configuration can consume an old asynchronous result.
 
 The batch API is not an exactly-once destination transaction. A crash after a
 successful destination write but before sidecar completion can still repeat a
-destination write on recovery. Batch mode therefore retains the existing AI
-restriction against append-only destinations and destructive replace/mirror
-modes, and requires the same keyed/replay-safe destination posture as realtime
-AI. The sidecar prevents duplicate model submissions; it cannot manufacture
-exactly-once delivery across Anthropic and an arbitrary destination.
+destination write on recovery. Batch mode therefore uses an explicit allowlist
+of keyed SQL upsert/merge destinations and refuses append-only, blind-create,
+replace, and mirror modes. The sidecar prevents duplicate model submissions; it
+cannot manufacture exactly-once delivery across Anthropic and a destination.
 
 ### 5. Guards, `skip_unchanged`, dry-run, plan and apply
 

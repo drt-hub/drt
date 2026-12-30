@@ -195,11 +195,20 @@ class _BatchCapableFakeAiClient(FakeAiClient):
 
 def _sync(**ai: Any) -> SyncConfig:
     batch_size = ai.pop("batch_size", 10)
+    destination: dict[str, Any] = {"type": "rest_api", "url": "https://example.invalid"}
+    if ai.get("mode") == "batch":
+        destination = {
+            "type": "duckdb",
+            "database": "target.duckdb",
+            "table": "users",
+            "mode": "merge",
+            "upsert_key": ["id"],
+        }
     return SyncConfig.model_validate(
         {
             "name": "enrich",
             "model": "SELECT 1",
-            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "destination": destination,
             "sync": {"batch_size": batch_size, "ai": ai},
         }
     )
@@ -3076,6 +3085,54 @@ def test_ai_batch_rejects_append_only_destination() -> None:
                     "dataset": "d",
                     "table": "target",
                     "mode": "insert",
+                },
+                "sync": {"ai": _ai(mode="batch")},
+            }
+        )
+
+
+def test_ai_batch_rejects_non_sql_destination() -> None:
+    with pytest.raises(ValueError, match="explicitly allowlisted SQL destination"):
+        SyncConfig.model_validate(
+            {
+                "name": "enrich",
+                "model": "SELECT 1",
+                "destination": {"type": "rest_api", "url": "https://example.invalid"},
+                "sync": {"ai": _ai(mode="batch")},
+            }
+        )
+
+
+def test_ai_batch_accepts_only_keyed_merge_sql_destination() -> None:
+    config = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT 1",
+            "destination": {
+                "type": "duckdb",
+                "database": "target.duckdb",
+                "table": "users",
+                "mode": "merge",
+                "upsert_key": ["id"],
+            },
+            "sync": {"ai": _ai(mode="batch")},
+        }
+    )
+    assert config.destination.type == "duckdb"
+
+
+def test_ai_batch_rejects_clickhouse_replacing_merge_as_not_proven_idempotent() -> None:
+    with pytest.raises(ValueError, match="explicitly allowlisted SQL destination"):
+        SyncConfig.model_validate(
+            {
+                "name": "enrich",
+                "model": "SELECT 1",
+                "destination": {
+                    "type": "clickhouse",
+                    "host": "localhost",
+                    "database": "default",
+                    "table": "users",
+                    "upsert_key": ["id"],
                 },
                 "sync": {"ai": _ai(mode="batch")},
             }

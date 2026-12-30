@@ -68,6 +68,7 @@ _MAX_JSON_DEPTH = 64
 _MAX_CURSOR_STRING_LENGTH = 1024
 _MAX_OPERATOR_REFERENCE_LENGTH = 256
 _MAX_BATCH_ID_LENGTH = 256
+_PROVIDER_RESULT_RETENTION = timedelta(days=29)
 _ResultT = TypeVar("_ResultT")
 _Clock = Callable[[], datetime]
 
@@ -1274,6 +1275,11 @@ class _BatchStoreMixin:
                     batch_id=batch_id if to_state == "accepted" else None,
                     lease=current.lease,
                     now=timestamp,
+                    expires_at=(
+                        _timestamp(timestamp + _PROVIDER_RESULT_RETENTION)
+                        if to_state == "ended"
+                        else None
+                    ),
                 )
             return updated, updated
 

@@ -502,7 +502,13 @@ def test_dry_run_counts_planned_rows_without_creating_a_batch(tmp_path: Path) ->
         {
             "name": "enrich",
             "model": "SELECT 1",
-            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "destination": {
+                "type": "duckdb",
+                "database": "target.duckdb",
+                "table": "users",
+                "mode": "merge",
+                "upsert_key": ["id"],
+            },
             "sync": {
                 "ai": {
                     "provider": "anthropic",

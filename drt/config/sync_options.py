@@ -90,6 +90,16 @@ from drt.config.hooks import SyncHooksConfig
 
 _DURATION_JSON_PATTERN = DURATION_JSON_PATTERN
 
+# Anthropic batch results can be replayed after a process crash or an expired
+# delivery lease. Keep this an explicit allowlist: only destinations whose
+# normal write path converges on a configured key may receive replayed rows.
+_AI_BATCH_REPLAY_SAFE_DESTINATIONS = frozenset(
+    {"postgres", "mysql", "duckdb", "snowflake", "bigquery", "databricks", "sqlserver"}
+)
+_AI_BATCH_REPLAY_SAFE_MERGE_DESTINATIONS = frozenset(
+    {"duckdb", "snowflake", "bigquery", "databricks", "sqlserver"}
+)
+
 
 def _find_backfill_like_unknown_key(value: Any, known_fields: Iterable[str]) -> str | None:
     """Return a likely misspelling of backfill without making models strict."""
@@ -1386,6 +1396,27 @@ class SyncConfig(BaseModel):
                 "destination.mode: insert; batch recovery requires a keyed/replay-safe "
                 "destination."
             )
+        if ai.mode == "batch":
+            destination_type = self.destination.type
+            if destination_type not in _AI_BATCH_REPLAY_SAFE_DESTINATIONS:
+                raise ValueError(
+                    "sync.ai mode: batch requires an explicitly allowlisted SQL destination "
+                    "with keyed upsert/merge replay safety; "
+                    f"destination type {destination_type!r} is not supported."
+                )
+            if not getattr(self.destination, "upsert_key", None):
+                raise ValueError(
+                    "sync.ai mode: batch requires destination.upsert_key so replayed rows "
+                    "converge instead of duplicating."
+                )
+            if (
+                destination_type in _AI_BATCH_REPLAY_SAFE_MERGE_DESTINATIONS
+                and getattr(self.destination, "mode", None) != "merge"
+            ):
+                raise ValueError(
+                    "sync.ai mode: batch requires destination.mode: merge with "
+                    "destination.upsert_key."
+                )
         if self.sync.backfill is not None:
             raise ValueError(
                 "sync.ai cannot be combined with sync.backfill; windowed backfill "
