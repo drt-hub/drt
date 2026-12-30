@@ -16,7 +16,7 @@ from drt.ai import (
     ensure_ai_execution_allowed,
 )
 from drt.cli.output import print_dry_run_summary
-from drt.config.ai import AiConfig, AiNarrativeConfig
+from drt.config.ai import MAX_NARRATIVE_ROWS, AiConfig, AiNarrativeConfig
 from drt.config.credentials import BigQueryProfile, DuckDBProfile
 from drt.config.models import BackfillConfig, DestinationConfig, SyncConfig, SyncOptions
 from drt.config.parser import load_syncs_safe
@@ -151,6 +151,8 @@ def test_narrative_config_is_strict_and_has_bounded_defaults() -> None:
         _sync(prompt="inline", prompt_file="prompts/narrative.md")
     with pytest.raises(ValueError, match="max_rows"):
         _sync(max_rows=True)
+    with pytest.raises(ValueError, match="max_rows"):
+        _sync(max_rows=MAX_NARRATIVE_ROWS + 1)
 
 
 @pytest.mark.parametrize(
@@ -401,6 +403,25 @@ def test_narrative_stream_guard_fails_before_materialization(tmp_path: Path) -> 
             sync,
             source,
             _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            dry_run=True,
+        )
+    assert source.extract_calls == 1
+
+
+def test_narrative_stream_byte_guard_rejects_wide_rows_before_retaining(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("drt.engine.sync.MAX_NARRATIVE_SNAPSHOT_BYTES", 64)
+    source = _RowsSource([{"report_week": "2026-12-29", "payload": "x" * 100}])
+    destination = _Destination()
+
+    with pytest.raises(ValueError, match="byte budget.*before retaining"):
+        run_sync(
+            _sync(),
+            source,
+            destination,
             BigQueryProfile(type="bigquery", project="p", dataset="d"),
             tmp_path,
             dry_run=True,

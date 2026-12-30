@@ -102,7 +102,11 @@ from drt.engine.field_mappings import apply_field_mappings
 from drt.engine.key_safety import backfill_key_safety_error
 from drt.engine.masking import apply_mask
 from drt.engine.metadata_columns import apply_metadata_columns
-from drt.engine.narrative import materialize_narrative_snapshot
+from drt.engine.narrative import (
+    MAX_NARRATIVE_SNAPSHOT_BYTES,
+    canonical_narrative_row_bytes,
+    materialize_narrative_snapshot,
+)
 from drt.engine.observer import (
     NullObserver,
     SyncObserver,
@@ -3207,6 +3211,7 @@ def _run_sync_body(
     # the diff engine after extraction completes (#413).
     dry_run_records: list[dict[str, Any]] = []
     narrative_snapshot_records: list[dict[str, Any]] = []
+    narrative_snapshot_bytes = 2  # The opening and closing brackets of the canonical array.
     # Exact replay (#1221) needs the full destination-facing snapshot. It is captured only
     # when the CLI planner opts in through this private in-memory signal.
     plan_payload_records: list[dict[str, Any]] | None = (
@@ -3626,12 +3631,27 @@ def _run_sync_body(
             batch_ai_cache_identities: list[str | None] = [None] * len(record_batch)
 
             if ai_config is not None and ai_config.narrative is not None and dry_run:
-                narrative_snapshot_records.extend(dict(record) for record in record_batch)
-                if len(narrative_snapshot_records) > ai_config.narrative.max_rows:
-                    raise ValueError(
-                        "sync.ai.narrative.max_rows guard tripped before any provider call: "
-                        f"more than {ai_config.narrative.max_rows} post-mask rows were extracted."
+                for record in record_batch:
+                    if len(narrative_snapshot_records) >= ai_config.narrative.max_rows:
+                        raise ValueError(
+                            "sync.ai.narrative.max_rows guard tripped before any provider call: "
+                            f"more than {ai_config.narrative.max_rows} post-mask rows were "
+                            "extracted."
+                        )
+                    row_bytes = canonical_narrative_row_bytes(record)
+                    next_bytes = (
+                        narrative_snapshot_bytes
+                        + row_bytes
+                        + (1 if narrative_snapshot_records else 0)
                     )
+                    if next_bytes > MAX_NARRATIVE_SNAPSHOT_BYTES:
+                        raise ValueError(
+                            "sync.ai.narrative snapshot byte budget tripped before retaining "
+                            "the post-mask row: canonical rows would exceed the "
+                            f"{MAX_NARRATIVE_SNAPSHOT_BYTES}-byte limit."
+                        )
+                    narrative_snapshot_records.append(dict(record))
+                    narrative_snapshot_bytes = next_bytes
 
             # AI prompt rendering and guard evaluation happen in one complete
             # preflight before this loop, so no batch can spend past a limit.

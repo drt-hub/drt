@@ -13,6 +13,8 @@ from typing import Any
 
 from drt.config.ai import AiNarrativeConfig
 
+MAX_NARRATIVE_SNAPSHOT_BYTES = 10 * 1024 * 1024
+
 
 class NarrativeSnapshotError(ValueError):
     """The prepared input cannot satisfy the deterministic snapshot contract."""
@@ -32,6 +34,11 @@ def _canonical(value: Any) -> str:
         raise NarrativeSnapshotError(
             "sync.ai.narrative could not canonicalize a post-mask row; the snapshot is unavailable."
         ) from exc
+
+
+def canonical_narrative_row_bytes(row: dict[str, Any]) -> int:
+    """Return the UTF-8 size of one canonical post-mask row."""
+    return len(_canonical(row).encode("utf-8"))
 
 
 @dataclass(frozen=True)
@@ -80,8 +87,16 @@ def materialize_narrative_snapshot(
     elif config.snapshot_key is not None and config.snapshot_key not in order_fields:
         order_fields.append(config.snapshot_key)
 
-    keyed_rows: list[tuple[tuple[str, ...], str, dict[str, Any]]] = []
+    snapshot_bytes = 2  # The opening and closing brackets of the canonical array.
+    keyed_rows: list[tuple[tuple[str, ...], str]] = []
     for row in records:
+        row_json = _canonical(row)
+        snapshot_bytes += len(row_json.encode("utf-8")) + (1 if keyed_rows else 0)
+        if snapshot_bytes > MAX_NARRATIVE_SNAPSHOT_BYTES:
+            raise NarrativeSnapshotError(
+                "sync.ai.narrative snapshot byte budget tripped: canonical post-mask rows "
+                f"exceed the {MAX_NARRATIVE_SNAPSHOT_BYTES}-byte limit."
+            )
         missing = [field for field in order_fields if field not in row or row[field] is None]
         if missing:
             fields = ", ".join(repr(field) for field in missing)
@@ -89,9 +104,8 @@ def materialize_narrative_snapshot(
                 "sync.ai.narrative cannot prove deterministic ordering: post-mask row(s) "
                 f"are missing non-null order field(s) {fields}."
             )
-        row_json = _canonical(row)
         order_key = tuple(_canonical(row[field]) for field in order_fields)
-        keyed_rows.append((order_key, row_json, row))
+        keyed_rows.append((order_key, row_json))
 
     keyed_rows.sort(key=lambda item: item[0])
     for previous, current in zip(keyed_rows, keyed_rows[1:]):
@@ -101,8 +115,14 @@ def materialize_narrative_snapshot(
                 "order key values were returned; add a unique snapshot_key or order_by field."
             )
 
-    canonical_rows = "[" + ",".join(item[1] for item in keyed_rows) + "]"
-    digest = "sha256:" + hashlib.sha256(canonical_rows.encode("utf-8")).hexdigest()
+    hasher = hashlib.sha256()
+    hasher.update(b"[")
+    for index, (_, row_json) in enumerate(keyed_rows):
+        if index:
+            hasher.update(b",")
+        hasher.update(row_json.encode("utf-8"))
+    hasher.update(b"]")
+    digest = "sha256:" + hasher.hexdigest()
     return NarrativeSnapshot(
         row_count=len(keyed_rows),
         digest=digest,

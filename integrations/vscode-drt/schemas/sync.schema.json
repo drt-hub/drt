@@ -566,6 +566,7 @@
         "max_rows": {
           "default": 5000,
           "exclusiveMinimum": 0,
+          "maximum": 100000,
           "title": "Max Rows",
           "type": "integer"
         },

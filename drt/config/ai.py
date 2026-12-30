@@ -31,6 +31,7 @@ from drt.config.duration import DURATION_JSON_PATTERN, parse_duration
 from drt.templates.renderer import validate_sandboxed_template_syntax
 
 MAX_CLAUDE_CODE_SCHEMA_BYTES = 64 * 1024
+MAX_NARRATIVE_ROWS = 100_000
 _ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
 _SECRET_ENV_NAME_RE = re.compile(
     r"(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH)|^(?:AWS|ANTHROPIC|OPENAI|GOOGLE|DRT)_",
@@ -254,7 +255,7 @@ class AiNarrativeConfig(BaseModel):
     output_schema: dict[str, Any]
     order_by: list[StrictStr] | None = Field(default=None, min_length=1, max_length=128)
     snapshot_key: StrictStr | None = Field(default=None, min_length=1)
-    max_rows: StrictInt = Field(default=5000, gt=0)
+    max_rows: StrictInt = Field(default=5000, gt=0, le=MAX_NARRATIVE_ROWS)
     max_chunks: StrictInt = Field(default=50, gt=0)
     max_calls: StrictInt = Field(default=51, gt=0)
     max_input_tokens: StrictInt = Field(default=100_000, gt=0)
