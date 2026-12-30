@@ -156,6 +156,25 @@ def test_run_one_dry_run_does_not_emit(
     assert captured_calls == []
 
 
+def test_run_one_persists_narrative_metadata_in_result_entry(
+    monkeypatch: pytest.MonkeyPatch,
+    captured_calls: list[dict[str, Any]],
+) -> None:
+    sync = _fake_sync()
+    sync.sync.ai = MagicMock()
+    narrative = {"status": "snapshot_only", "row_count": 2, "digest": "sha256:abc"}
+
+    _wire_run_sync(
+        monkeypatch,
+        lambda *_a, **_k: SyncResult(rows_extracted=2, success=2, ai_narrative=narrative),
+    )
+
+    _name, entry, had_err = _run_one(sync, _ctx(), _fake_profile())
+
+    assert had_err is False
+    assert entry["ai_narrative"] == narrative
+
+
 def _ctx(**overrides: Any) -> _RunContext:
     base = {
         "source": MagicMock(),
