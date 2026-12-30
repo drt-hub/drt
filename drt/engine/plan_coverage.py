@@ -17,8 +17,9 @@ Status values:
     The destination can be read back, so every sync mode it implements can be
     planned with a true create/update/delete change set.
 ``partial``
-    Only some write shapes can be planned (an append-only ``mode: insert``, whose
-    write is known exactly without reading the target).
+    Only some write shapes can be planned (for example append-only
+    ``mode: insert``, whose write is known exactly without reading the target,
+    or a destination whose keyed read-back is limited to merge).
 ``api-reads``
     Planned through bounded, opt-in keyed API reads (ADR 0018). Destinations move
     here only after that capability is implemented and live-verified.
@@ -103,8 +104,13 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     ),
     "bigquery": PlanCoverage(
         "partial",
-        "Only `mode: insert` (append-only) can be planned. `merge`, mirror and replace need a "
-        "target read that BigQuery does not implement yet.",
+        "Destination `destination.mode: merge` (upsert) can be planned through read-only, "
+        "parameterized "
+        "keyed target queries batched within BigQuery's query-parameter limit. `sync.mode: "
+        "mirror` and `replace` remain unavailable. NULL keys, duplicate target keys, and "
+        "key types that do not compare exactly fail closed. These preview reads are query jobs "
+        "and can incur BigQuery bytes-scanned charges; fake-client tests only, not verified "
+        "against live BigQuery.",
     ),
     "redshift": PlanCoverage(
         "unavailable",

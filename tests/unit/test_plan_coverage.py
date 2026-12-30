@@ -36,6 +36,8 @@ def _config(destination_type: str, **fields: Any) -> Any:
 def _reads_target(destination_type: str) -> bool:
     """Does the real row-reader dispatch accept this destination's config?"""
     config = _config(destination_type)
+    if query.supports_keyed_readback(config):
+        return True
     readers = [name for name in dir(query) if name.startswith("_fetch_rows_")]
     with patch.multiple(query, **{name: lambda *a, **k: [] for name in readers}):
         try:
@@ -75,6 +77,11 @@ def _derived_group(destination_type: str) -> str:
     if getattr(destination, "writes_enabled", True) is False:
         return "not-planned"
     if _reads_target(destination_type):
+        # BigQuery has a deliberately narrower target-read contract: only
+        # destination.mode: merge is planned; mirror/replace still need a
+        # different read shape and remain unavailable.
+        if destination_type == "bigquery":
+            return "partial"
         # SQL Server's mirror finalizer is intentionally runtime-only: plan
         # read-back does not yet model its staged anti-join.
         if destination_type == "sqlserver":
@@ -146,6 +153,16 @@ def test_duckdb_coverage_includes_staged_replace_and_mirror() -> None:
 
     _check_mode_supported("replace", DuckDBDestination())
     _check_mode_supported("mirror", DuckDBDestination())
+
+
+def test_bigquery_coverage_is_merge_only_and_calls_out_read_cost() -> None:
+    coverage = PLAN_COVERAGE["bigquery"]
+    assert coverage.status == "partial"
+    assert "destination.mode: merge" in coverage.reason
+    assert "mirror" in coverage.reason
+    assert "replace" in coverage.reason
+    assert "bytes-scanned charges" in coverage.reason
+    assert "not verified against live BigQuery" in coverage.reason
 
 
 def test_the_generated_coverage_page_is_current() -> None:

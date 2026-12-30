@@ -22,6 +22,7 @@ from decimal import Decimal
 from typing import Any
 
 from drt.config.models import (
+    BigQueryDestinationConfig,
     ClickHouseDestinationConfig,
     DestinationConfig,
     DuckDBDestinationConfig,
@@ -860,6 +861,23 @@ def compute_diff(
     ):
         return _append_only_diff(records, config, sync_options, upsert_key, limit, display_fields)
 
+    if isinstance(config, BigQueryDestinationConfig) and sync_options.mode in {
+        "mirror",
+        "replace",
+    }:
+        return DiffResult(
+            sample=list(records[:limit]),
+            total_source_rows=len(records),
+            truncated=len(records) > limit,
+            supported=False,
+            fallback_reason=(
+                "BigQuery target read-back is available for destination.mode: merge only; "
+                f"sync.mode: {sync_options.mode} is not planned."
+            ),
+            display_fields=display_fields,
+            resolved_key_columns=display_key_columns,
+        )
+
     # Non-queryable → sample mode. This deliberately comes after the
     # append-only branch: BigQuery's streaming ``mode: insert`` does not
     # implement target reads, but its write shape is still known exactly.
@@ -962,6 +980,14 @@ def compute_diff(
             for column in upsert_key:
                 if column not in record or record[column] is None:
                     raise ValueError(f"DuckDB upsert key column {column!r} is NULL or missing.")
+    if isinstance(config, BigQueryDestinationConfig):
+        for index, record in enumerate(records):
+            for column in upsert_key:
+                if column not in record or record[column] is None:
+                    raise ValueError(
+                        "BigQuery destination read-back cannot compare a NULL or missing "
+                        f"upsert_key value (record {index}, column {column!r})."
+                    )
 
     table = get_table_name(config)
 
@@ -1032,6 +1058,15 @@ def compute_diff(
             fallback_reason=str(e),
         )
     except Exception as e:
+        if isinstance(config, BigQueryDestinationConfig) and isinstance(e, ValueError):
+            return DiffResult(
+                total_source_rows=len(records),
+                total_destination_rows=None,
+                supported=False,
+                fallback_reason=str(e),
+                display_fields=display_fields,
+                resolved_key_columns=resolved_key_columns or display_key_columns,
+            )
         if isinstance(config, DuckDBDestinationConfig):
             # DuckDB documents that TIMESTAMPTZ fetches need the optional pytz
             # module; keep this failure content-free and never turn it into

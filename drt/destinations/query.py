@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import datetime as dt
 import re
+from collections.abc import Mapping
+from decimal import Decimal
 from typing import Any, cast
 
 from drt.config.models import (
+    BigQueryDestinationConfig,
     ClickHouseDestinationConfig,
     DatabricksDestinationConfig,
     DestinationConfig,
@@ -30,7 +34,27 @@ _KEYED_READBACK_CONFIG_TYPES = (
     DatabricksDestinationConfig,
     DuckDBDestinationConfig,
     SQLServerDestinationConfig,
+    BigQueryDestinationConfig,
 )
+
+_BIGQUERY_MAX_QUERY_PARAMETERS = 10_000
+_BIGQUERY_EXACT_KEY_TYPES: dict[str, type[Any] | tuple[type[Any], ...]] = {
+    "BOOL": bool,
+    "BOOLEAN": bool,
+    "BYTES": bytes,
+    "DATE": dt.date,
+    "DATETIME": dt.datetime,
+    "FLOAT64": float,
+    "FLOAT": float,
+    "INT64": int,
+    "INTEGER": int,
+    "NUMERIC": Decimal,
+    "BIGNUMERIC": Decimal,
+    "STRING": str,
+    "TIME": dt.time,
+    "TIMESTAMP": dt.datetime,
+}
+_BIGQUERY_CANONICAL_TYPES = {"BOOLEAN": "BOOL", "FLOAT": "FLOAT64", "INTEGER": "INT64"}
 
 
 def supports_keyed_readback(config: DestinationConfig) -> bool:
@@ -665,7 +689,194 @@ def _flatten_key_params(key_tuples: list[tuple[Any, ...]]) -> list[Any]:
 
 
 def _chunks(seq: list[tuple[Any, ...]], size: int) -> list[list[tuple[Any, ...]]]:
+    if size <= 0:
+        raise ValueError("keyed read batch_size must be positive")
     return [seq[i : i + size] for i in range(0, len(seq), size)]
+
+
+def _bigquery_identifier(kind: str, value: str) -> str:
+    """Validate one identifier before putting it in a read-only query."""
+    if not value or any(char in {"`", "\\"} or ord(char) < 32 for char in value):
+        raise ValueError(f"Invalid BigQuery {kind} identifier: {value!r}")
+    return value
+
+
+def _bigquery_field_type(field: Any, column: str) -> str:
+    """Return the exact scalar type usable for a keyed BigQuery parameter."""
+    field_type = str(getattr(field, "field_type", "")).upper()
+    mode = str(getattr(field, "mode", "NULLABLE")).upper()
+    if mode == "REPEATED" or field_type in {"ARRAY", "RECORD", "STRUCT", "JSON", "GEOGRAPHY"}:
+        raise ValueError(
+            f"BigQuery destination read-back key column {column!r} has unsupported "
+            f"{field_type or 'unknown'} type; keyed diff requires an exact scalar type."
+        )
+    if field_type not in _BIGQUERY_EXACT_KEY_TYPES:
+        raise ValueError(
+            f"BigQuery destination read-back key column {column!r} has unsupported "
+            f"{field_type or 'unknown'} type; keyed diff requires an exact scalar type."
+        )
+    return _BIGQUERY_CANONICAL_TYPES.get(field_type, field_type)
+
+
+def _bigquery_value_matches_type(value: Any, field_type: str) -> bool:
+    """Reject Python values that BigQuery would coerce before comparison."""
+    if field_type in {"DATE"}:
+        return type(value) is dt.date
+    if field_type == "DATETIME":
+        return type(value) is dt.datetime and value.tzinfo is None
+    if field_type == "TIMESTAMP":
+        return type(value) is dt.datetime and value.tzinfo is not None
+    expected = _BIGQUERY_EXACT_KEY_TYPES[field_type]
+    return type(value) is expected if isinstance(expected, type) else type(value) in expected
+
+
+def _bigquery_key_schema(
+    client: Any,
+    config: BigQueryDestinationConfig,
+    key_cols: list[str],
+) -> tuple[list[str], list[str]]:
+    """Resolve key casing and prove each key has an exact scalar type."""
+    table_id = ".".join(
+        _bigquery_identifier(kind, value)
+        for kind, value in (
+            ("project", config.project),
+            ("dataset", config.dataset),
+            ("table", config.table),
+        )
+    )
+    fields = list(client.get_table(table_id).schema)
+    resolved: list[str] = []
+    types: list[str] = []
+    for key in key_cols:
+        matches = [field for field in fields if str(field.name).lower() == key.lower()]
+        if len(matches) != 1:
+            detail = "not present" if not matches else "ambiguous"
+            raise ValueError(
+                f"BigQuery destination read-back key column {key!r} is {detail} in "
+                f"target table {config.table!r}."
+            )
+        actual = str(matches[0].name)
+        if actual.casefold() in {column.casefold() for column in resolved}:
+            raise ValueError(
+                f"BigQuery destination read-back upsert_key {key_cols!r} contains duplicate "
+                f"logical column {actual!r}."
+            )
+        resolved.append(actual)
+        types.append(_bigquery_field_type(matches[0], actual))
+    return resolved, types
+
+
+def _bigquery_rows(result: Any, columns: list[str]) -> list[dict[str, Any]]:
+    rows: list[dict[str, Any]] = []
+    for row in result:
+        if isinstance(row, Mapping):
+            rows.append({column: row[column] for column in columns})
+            continue
+        items = getattr(row, "items", None)
+        if callable(items):
+            values = dict(items())
+            rows.append({column: values[column] for column in columns})
+            continue
+        rows.append(dict(zip(columns, row)))
+    return rows
+
+
+def _fetch_rows_by_keys_bigquery(
+    config: BigQueryDestinationConfig,
+    key_cols: list[str],
+    key_tuples: list[tuple[Any, ...]],
+    columns: list[str],
+    batch_size: int,
+) -> list[dict[str, Any]]:
+    """Read matching BigQuery rows with bounded, named parameters only.
+
+    BigQuery permits at most 10,000 query parameters. The default 1,000-key
+    batches are deliberately conservative and are further capped for
+    composite keys. This path emits SELECT jobs only; it never creates a
+    staging table or issues DML.
+    """
+    from google.cloud import bigquery  # type: ignore[import-untyped]
+
+    from drt.destinations.bigquery import BigQueryDestination
+
+    if not columns:
+        raise ValueError("BigQuery keyed read requires at least one projected column")
+    if not key_cols:
+        raise ValueError("BigQuery keyed read requires at least one key column")
+    if any(len(key) != len(key_cols) for key in key_tuples):
+        raise ValueError("BigQuery keyed read received a key with the wrong number of columns")
+
+    client = BigQueryDestination()._build_client(config)
+    resolved_keys, key_types = _bigquery_key_schema(client, config, key_cols)
+    for key in key_tuples:
+        for value, field_type, column in zip(key, key_types, resolved_keys):
+            if value is None:
+                raise ValueError(
+                    f"BigQuery destination read-back key column {column!r} is NULL; "
+                    "key comparison is ambiguous."
+                )
+            if not _bigquery_value_matches_type(value, field_type):
+                raise ValueError(
+                    f"BigQuery destination read-back key column {column!r} received "
+                    f"{type(value).__name__}, not an exact {field_type} value."
+                )
+
+    quoted_columns = ", ".join(
+        f"{BigQueryDestination()._quote_column(column)} AS "
+        f"{BigQueryDestination()._quote_column(column)}"
+        for column in columns
+    )
+    table_id = ".".join(
+        _bigquery_identifier(kind, value)
+        for kind, value in (
+            ("project", config.project),
+            ("dataset", config.dataset),
+            ("table", config.table),
+        )
+    )
+    effective_batch_size = min(batch_size, _BIGQUERY_MAX_QUERY_PARAMETERS // len(key_cols))
+    if effective_batch_size < 1:
+        raise ValueError("BigQuery keyed read has too many key columns for query parameters")
+
+    result: list[dict[str, Any]] = []
+    for batch in _chunks(key_tuples, effective_batch_size):
+        predicates: list[str] = []
+        parameters: list[Any] = []
+        for row_index, key in enumerate(batch):
+            terms: list[str] = []
+            for column_index, (column, field_type, value) in enumerate(
+                zip(resolved_keys, key_types, key)
+            ):
+                name = f"drt_key_{row_index}_{column_index}"
+                terms.append(f"{BigQueryDestination()._quote_column(column)} = @{name}")
+                parameters.append(bigquery.ScalarQueryParameter(name, field_type, value))
+            predicates.append(" AND ".join(terms))
+        query = f"SELECT {quoted_columns} FROM `{table_id}` WHERE ({' OR '.join(predicates)})"
+        job_config = bigquery.QueryJobConfig(
+            query_parameters=parameters,
+            use_legacy_sql=False,
+        )
+        job = client.query(query, job_config=job_config)
+        result.extend(_bigquery_rows(job.result(), columns))
+
+    for row in result:
+        for column, field_type in zip(resolved_keys, key_types):
+            value = row.get(column)
+            if value is None or not _bigquery_value_matches_type(value, field_type):
+                raise ValueError(
+                    f"BigQuery destination read-back returned an ambiguous key in column "
+                    f"{column!r}; NULL and non-exact key values are not comparable."
+                )
+    seen: set[tuple[Any, ...]] = set()
+    for row in result:
+        key = tuple(row[column] for column in resolved_keys)
+        if key in seen:
+            raise ValueError(
+                "BigQuery destination read-back returned multiple rows for one key; "
+                "merge planning is ambiguous."
+            )
+        seen.add(key)
+    return result
 
 
 def fetch_rows_by_keys(
@@ -683,7 +894,8 @@ def fetch_rows_by_keys(
     the same ``list[dict]`` shape as :func:`fetch_rows`, keyed by the explicit
     ``columns``.
 
-    Supported for Postgres / MySQL / Snowflake / Databricks / DuckDB / SQL Server.
+    Supported for Postgres / MySQL / Snowflake / Databricks / DuckDB / SQL Server /
+    BigQuery.
     ClickHouse uses a
     different paramstyle (``client.query`` in ``_fetch_rows_clickhouse``) and is
     unsupported here — a :class:`NotImplementedError` is raised so the caller
@@ -703,6 +915,8 @@ def fetch_rows_by_keys(
         return _fetch_rows_by_keys_duckdb(config, key_cols, key_tuples, columns, batch_size)
     if isinstance(config, SQLServerDestinationConfig):
         return _fetch_rows_by_keys_sqlserver(config, key_cols, key_tuples, columns, batch_size)
+    if isinstance(config, BigQueryDestinationConfig):
+        return _fetch_rows_by_keys_bigquery(config, key_cols, key_tuples, columns, batch_size)
     if isinstance(config, ClickHouseDestinationConfig):
         raise NotImplementedError(
             "fetch_rows_by_keys does not support ClickHouse "

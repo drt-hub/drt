@@ -18,7 +18,7 @@
 
 | Destination | Why |
 |---|---|
-| `bigquery` | Only `mode: insert` (append-only) can be planned. `merge`, mirror and replace need a target read that BigQuery does not implement yet. |
+| `bigquery` | Destination `destination.mode: merge` (upsert) can be planned through read-only, parameterized keyed target queries batched within BigQuery's query-parameter limit. `sync.mode: mirror` and `replace` remain unavailable. NULL keys, duplicate target keys, and key types that do not compare exactly fail closed. These preview reads are query jobs and can incur BigQuery bytes-scanned charges; fake-client tests only, not verified against live BigQuery. |
 | `duckdb` | Read-only keyed target rows make plans available for DuckDB's supported destination modes (`insert` and `merge`) and sync modes (`full`, `incremental`, `upsert`, `replace`, and destination-strategy `mirror`); managed CREATE/ALTER DDL is previewed without execution. Replace previews show the full rebuild's physical delete set; a plan without destination.upsert_key is unavailable rather than guessed. |
 | `sqlserver` | Append-only insert and merge can be planned; managed-table CREATE/ALTER statements are previewed without execution. Truncate replace, plain-table swap, and runtime mirror are supported, but mirror is not a target-read planning capability and swap staging is not represented by target read-back. Merge diffs use exact-match-only key comparisons for string keys; SQL Server collation-equivalent keys are not identified in the dry-run diff. |
 

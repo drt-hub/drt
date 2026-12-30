@@ -144,6 +144,22 @@ earlier completed runs cannot be rolled back and remain committed. This is
 coarser than the per-row staging used by the Snowflake / Databricks
 destinations.
 
+### Merge plan/diff read-back
+
+`drt plan` and `drt run --dry-run --diff` can read matching target rows for
+`destination.mode: merge` using read-only `SELECT` jobs. Key values are named
+query parameters, and composite-key reads are split into batches below
+BigQuery's query-parameter limit. The reader accepts only exact scalar key
+types; NULL or duplicate target keys and values that would require type
+coercion make the preview unavailable rather than guessing.
+
+This capability is intentionally limited to merge/upsert previews. Mirror and
+replace previews remain unavailable because their delete/rebuild semantics need
+different target reads. A keyed preview still reads from BigQuery and can incur
+bytes-scanned charges, even though it does not write or create staging tables.
+The implementation is covered by fake-client unit tests only and has not been
+verified against a live BigQuery project.
+
 ## Sync modes
 
 | `sync.mode` | Behaviour on BigQuery |
