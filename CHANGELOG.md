@@ -79,6 +79,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Redshift destination foundation (ADR 0029, PR slice 1)**: adds the
+  `RedshiftDestinationConfig`, lazy `redshift_connector` optional dependency
+  and connection boundary, password/IAM validation, secure SSL defaults,
+  identifier quoting helpers, registry/schema/docs wiring, and fail-closed
+  destination behavior. Redshift destination writes remain intentionally
+  unavailable until a later slice; the existing Redshift source remains on
+  `psycopg2`.
+
 ### AI step
 
 - **Realtime AI enrichment** ([#1411](https://github.com/drt-hub/drt/pull/1411), [#1415](https://github.com/drt-hub/drt/pull/1415)): `sync.ai` can render a masked row prompt, enforce row and token budgets, call the Anthropic provider with bounded concurrency/retries, and merge validated structured output under `row.ai` during `drt run`. Dry-run may count tokens but never generates output; plan/apply, retry, test/build, library and orchestrator paths remain fail-closed.
@@ -102,10 +110,22 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   requires an explicit terminal-provider confirmation recorded in the audit
   trail. It never submits anything and has no CLI surface in this PR. Batch
   execution and provider calls remain fail-closed.
+- **ADR 0028 third-amendment PR 3 — Anthropic Message Batches adapter:** adds
+  isolated plain-HTTP create, status, streamed JSONL results, and cancel
+  operations behind the existing batch capability seam. Request count and
+  serialized body bounds are checked before creation; results are mapped by
+  `custom_id` with duplicate, unknown, and missing IDs rejected; `errored`,
+  `expired`, and `canceled` entries become delivery-unknown outcomes. A create
+  whose outcome may be ambiguous is reported as delivery-unknown and is never
+  retried. API keys, prompts, outputs, and provider response bodies are not
+  copied into errors. SDK retries remain disabled, and all contract tests use
+  `httpx.MockTransport`; `sync.ai.mode: batch` remains fail-closed with no
+  engine wiring.
 - **Experimental `claude_code` provider** ([#1425](https://github.com/drt-hub/drt/pull/1425)): explicit `enabled` and `acknowledge_experimental` settings run the installed Claude Code binary once per row with the documented safety restrictions. It runs only through normal `drt run`; MCP and `drt serve` refuse it even when realtime AI execution is enabled.
 
 ### Destinations
 
+- **DuckDB plan and dry-run diff accept VARCHAR `upsert_key` columns** ([#1460](https://github.com/drt-hub/drt/issues/1460)): keys are compared exactly under DuckDB's default binary collation. A table with any explicit `COLLATE` clause, or a non-default collation setting, is still reported unavailable.
 - **Managed mirror tables use the effective merge mode**: DuckDB and SQL Server now create and validate the configured `upsert_key` when `sync.mode: mirror` overrides the destination's default `mode: insert`; runtime, `drt plan`, and `drt apply` now agree on the generated key constraint, while ClickHouse continues to reject managed mirror mode explicitly.
 
 - **SQL Server staged mirror mode** ([#1461](https://github.com/drt-hub/drt/issues/1461), ADR 0027): `sync.mode: mirror` now upserts SQL Server source rows and removes destination rows not observed in a complete run. Observed keys are written to a collision-safe per-run staging table in 2,000-parameter-bounded chunks, then removed with a transactional `NOT EXISTS` pass. Empty sources, partial loads, interruptions, `--limit`, and failed delete guards never delete target rows. SQL Server accepts only the destination mirror strategy without scope; tracked/diff, snapshot-diff, `fill_empty`, and windowed-backfill combinations fail during config validation. Real SQL Server 2022 container coverage skips automatically when Docker is unavailable.
@@ -124,11 +144,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **BigQuery source-side SQL hooks** ([#1431](https://github.com/drt-hub/drt/issues/1431), ADR 0022): BigQuery now supports `sync.hooks.pre_extract`. Each statement is a non-retryable query job with a server-side `job_timeout_ms` and client-side result timeout; client timeouts and interrupts request cancellation and confirm terminal job state. An unconfirmed job is reported as failed/unknown and is never replayed automatically. Added fake-client unit coverage, a credential-gated live smoke, capability-matrix evidence, and connector documentation.
 - **MySQL destination `post_load` hooks** ([#1431](https://github.com/drt-hub/drt/issues/1431), ADR 0022 PR 3b): MySQL now runs ordered transactional DML/`SELECT` hooks after destination finalization and guards, before state promotion. Since `max_execution_time` covers only read-only `SELECT`, a bounded second PyMySQL connection issues `KILL QUERY` for DML at the deadline; cancellation failure closes the active session and fails closed. DDL, transaction-control and other utility statements are rejected because MySQL may implicitly commit them. The PostgreSQL transaction, rollback, no-retry and at-least-once replay contract is retained where MySQL supports it, with real-container smoke coverage.
-- **SQL hooks** ([#1380](https://github.com/drt-hub/drt/pull/1380), [#1397](https://github.com/drt-hub/drt/pull/1397), [#1417](https://github.com/drt-hub/drt/pull/1417), [#1418](https://github.com/drt-hub/drt/pull/1418)): configured `pre_extract` hooks run on supported SQL sources, including BigQuery, and PostgreSQL/MySQL `post_load` hooks run after finalizers and guards, with bounded statements, safe errors and no internal retry. Hook queries carry the sync's query tags, including `sync_run_id` ([#1473](https://github.com/drt-hub/drt/pull/1473)). Dry-run, plan/apply, retry, backfill and unsupported connectors fail closed; MySQL uses bounded second-session `KILL QUERY` cancellation for DML, while `post_load` is skipped under `drt run --limit`, which loads only part of the rows.
+- **Snowflake destination `post_load` hooks** ([#1431](https://github.com/drt-hub/drt/issues/1431), [ADR 0022](docs/adr/0022-sync-hooks.md)): Snowflake now supports owner-opted-in destination hooks after successful finalization. Each hook item is a single `INSERT`, `UPDATE`, `DELETE`, or `MERGE` statement with a server-side `STATEMENT_TIMEOUT_IN_SECONDS` bound, one phase transaction, native/query-comment run tags, safe content-free outcomes, and no dry-run execution. `SELECT`, `CALL`, DDL, transaction/session-control, and multi-statement hook shapes are rejected rather than weakening the timeout contract. Includes unit coverage and a credential-gated live smoke test.
+- **SQL hooks** ([#1380](https://github.com/drt-hub/drt/pull/1380), [#1397](https://github.com/drt-hub/drt/pull/1397), [#1417](https://github.com/drt-hub/drt/pull/1417), [#1418](https://github.com/drt-hub/drt/pull/1418)): configured `pre_extract` hooks run on supported SQL sources and PostgreSQL, MySQL, and Snowflake `post_load` hooks run after finalizers and guards, with bounded statements, safe errors and no internal retry. Hook queries carry the sync's query tags, including `sync_run_id` ([#1473](https://github.com/drt-hub/drt/pull/1473)). Dry-run, plan/apply, retry, backfill and unsupported connectors fail closed; `post_load` is skipped under `drt run --limit`, which loads only part of the rows.
 - **Owner-controlled hooks and realtime AI in MCP and `drt serve`** ([#1484](https://github.com/drt-hub/drt/pull/1484)): both entry points use the shared invocation preparation, but hooks and AI execute only when the server owner starts the process with `--allow-hooks` and/or `--allow-ai-execution`. The flags default to off and are not client-controlled; dry-runs never execute hooks and AI dry-runs only count tokens.
 - **Owner-controlled hooks and realtime AI in Airflow, Prefect and dagster-drt**: integration owners can pass explicit code-level `allow_hooks` and/or `allow_ai_execution` parameters, both off by default. The integrations reuse the shared invocation runner, preserve the existing preflight/cost/redaction guards, and keep `claude_code` refused outside `drt run`; result projections contain no prompts, model output or hook SQL values.
 
 ### Engine / state
+
+- **Shared single-use `drt apply` claims** ([#1245](https://github.com/drt-hub/drt/issues/1245)): projects using `state.backend: gcs` or `s3` now place each plan claim at `applied_plans/<plan_id>.json` under the configured prefix and create it with the existing conditional object-store primitive. The `pending` → `success`/`failed` lifecycle is preserved, including interrupted applies. Shared claim reads and writes fail closed and never fall back to the local file; `local`, `warehouse`, and other backends keep the existing workspace-local behavior. This is an additive optional capability and does not change frozen state protocols.
 
 - **Durable `skip_unchanged` AI cache** ([#1441](https://github.com/drt-hub/drt/pull/1441)): validated `row.ai` output is reused by stable identity and a request fingerprint through atomic local, GCS or S3 sidecars. Cache hits avoid model calls and spend guards, while stale/corrupt/failed rows miss and warehouse state backends reject the option.
 

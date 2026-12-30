@@ -4932,6 +4932,155 @@
       "title": "RateLimitConfig",
       "type": "object"
     },
+    "RedshiftDestinationConfig": {
+      "additionalProperties": false,
+      "description": "Redshift destination configuration (ADR 0029, PR slice 1).\n\nThe destination uses ``redshift_connector`` rather than the PostgreSQL\nsource driver. The implementation is deliberately read-only in this\nslice: its ``load`` method fails before opening a connection.",
+      "properties": {
+        "type": {
+          "const": "redshift",
+          "title": "Type",
+          "type": "string"
+        },
+        "host": {
+          "minLength": 1,
+          "title": "Host",
+          "type": "string"
+        },
+        "port": {
+          "default": 5439,
+          "exclusiveMinimum": 0,
+          "maximum": 65535,
+          "title": "Port",
+          "type": "integer"
+        },
+        "database": {
+          "minLength": 1,
+          "title": "Database",
+          "type": "string"
+        },
+        "user": {
+          "minLength": 1,
+          "title": "User",
+          "type": "string"
+        },
+        "schema": {
+          "default": "public",
+          "minLength": 1,
+          "title": "Schema",
+          "type": "string"
+        },
+        "table": {
+          "minLength": 1,
+          "title": "Table",
+          "type": "string"
+        },
+        "auth": {
+          "default": "password",
+          "enum": [
+            "password",
+            "iam"
+          ],
+          "title": "Auth",
+          "type": "string"
+        },
+        "password_env": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Password Env"
+        },
+        "region": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Region"
+        },
+        "cluster_identifier": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Cluster Identifier"
+        },
+        "workgroup_name": {
+          "anyOf": [
+            {
+              "type": "string"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Workgroup Name"
+        },
+        "ssl": {
+          "const": true,
+          "default": true,
+          "title": "Ssl",
+          "type": "boolean"
+        },
+        "sslmode": {
+          "default": "verify-full",
+          "enum": [
+            "verify-full",
+            "verify-ca"
+          ],
+          "title": "Sslmode",
+          "type": "string"
+        },
+        "mode": {
+          "default": "insert",
+          "enum": [
+            "insert",
+            "merge"
+          ],
+          "title": "Mode",
+          "type": "string"
+        },
+        "upsert_key": {
+          "anyOf": [
+            {
+              "items": {
+                "type": "string"
+              },
+              "type": "array"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null,
+          "title": "Upsert Key"
+        }
+      },
+      "required": [
+        "type",
+        "host",
+        "database",
+        "user",
+        "table"
+      ],
+      "title": "RedshiftDestinationConfig",
+      "type": "object"
+    },
     "RestApiDestinationConfig": {
       "properties": {
         "type": {
@@ -7494,6 +7643,9 @@
         },
         {
           "$ref": "#/$defs/PostgresDestinationConfig"
+        },
+        {
+          "$ref": "#/$defs/RedshiftDestinationConfig"
         },
         {
           "$ref": "#/$defs/MySQLDestinationConfig"

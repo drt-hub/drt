@@ -8,9 +8,9 @@ through. This module prints nothing and never exits: a refusal is an
 Verify-by-replan: the plan is recomputed through the same code ``drt plan``
 uses and compared before anything is written. A plan can be applied once: a
 claim file under ``.drt/applied_plans/`` is created atomically (``O_EXCL``)
-before the write and updated with the outcome. The claim is local to the
-workspace, so it stops concurrent and repeated applies there; coordinating
-applies across machines needs a shared claim store (not built yet).
+before the write and updated with the outcome. GCS and S3 state backends use
+the equivalent conditional object under ``applied_plans/``; all other
+backends retain the local file.
 """
 
 from __future__ import annotations
@@ -34,6 +34,7 @@ from drt import __version__
 
 if TYPE_CHECKING:
     from drt.mcp._context import DescriptorSafeManifestPath
+    from drt.state.plan_claim import PlanClaimStore
 
 _DURATION = re.compile(r"^(\d+)([smhd])$")
 _UNITS = {"s": 1, "m": 60, "h": 3600, "d": 86400}
@@ -146,29 +147,53 @@ def _claim_path(project_dir: Path, plan_id: str) -> Path:
     return claims_dir(project_dir) / f"{plan_id}.json"
 
 
-def _read_claim(project_dir: Path, plan_id: str) -> dict[str, Any] | None:
+def _read_claim(
+    project_dir: Path, plan_id: str, claim_store: PlanClaimStore | None = None
+) -> dict[str, Any] | None:
+    if claim_store is not None:
+        return claim_store.read(plan_id)
     try:
         text = _claim_path(project_dir, plan_id).read_text(encoding="utf-8")
-        return json.loads(text)  # type: ignore[no-any-return]
+        value = json.loads(text)
+        return value if isinstance(value, dict) else None
     except (OSError, ValueError):
         return None
 
 
-def _refuse_if_claimed(project_dir: Path, plan_id: str) -> None:
+def _refuse_if_claimed(
+    project_dir: Path, plan_id: str, claim_store: PlanClaimStore | None = None
+) -> None:
     from drt.cli._plan_runner import PlanCliError
 
-    claim = _read_claim(project_dir, plan_id)
-    if claim is None and not _claim_path(project_dir, plan_id).exists():
+    try:
+        claim = _read_claim(project_dir, plan_id, claim_store)
+    except Exception as exc:  # noqa: BLE001 - shared claims must fail closed
+        location = (
+            claim_store.location(plan_id)
+            if claim_store is not None
+            else str(_claim_path(project_dir, plan_id))
+        )
+        raise PlanCliError(
+            f"Cannot read the shared claim for plan {plan_id} at {location}; refusing to apply."
+        ) from exc
+    if claim is None and (
+        claim_store is not None or not _claim_path(project_dir, plan_id).exists()
+    ):
         return
     state = (claim or {}).get("state", "unknown")
     when = (claim or {}).get("claimed_at", "?")
     if state == "success":
         message = f"Plan {plan_id} was already applied ({when})."
     elif state == "pending":
+        claim_location: str = (
+            claim_store.location(plan_id)
+            if claim_store is not None
+            else str(_claim_path(project_dir, plan_id))
+        )
         message = (
             f"Plan {plan_id} is being applied, or an earlier apply stopped part-way "
             f"(claimed {when}). Check the destination before doing anything else; "
-            f"{_claim_path(project_dir, plan_id)} records the attempt."
+            f"{claim_location} records the attempt."
         )
     else:
         message = f"Plan {plan_id} was already attempted (state: {state}, {when})."
@@ -182,30 +207,53 @@ def _claim(
     run_id: str,
     forced: list[str] | None = None,
     approved_by: str | None = None,
+    claim_store: PlanClaimStore | None = None,
 ) -> None:
     """Atomically take the plan. Raises ``FileExistsError`` if someone already did."""
+    record = {
+        "plan_id": plan_id,
+        "sync": sync_name,
+        "run_id": run_id,
+        "state": "pending",
+        "claimed_at": datetime.now(timezone.utc).isoformat(),
+        **({"guards_forced": forced} if forced else {}),
+        **({"approved_by": approved_by} if approved_by else {}),
+    }
+    if claim_store is not None:
+        from drt.state.plan_claim import PlanClaimAlreadyExists, PlanClaimError
+
+        try:
+            claim_store.create(record)
+        except PlanClaimAlreadyExists as exc:
+            raise FileExistsError from exc
+        except PlanClaimError as exc:
+            raise RuntimeError(
+                f"Cannot write the shared claim for plan {plan_id}; refusing to apply: {exc}"
+            ) from exc
+        except Exception as exc:  # noqa: BLE001 - never fall back to local claims
+            raise RuntimeError(
+                f"Cannot write the shared claim for plan {plan_id}; refusing to apply."
+            ) from exc
+        return
     claims_dir(project_dir).mkdir(parents=True, exist_ok=True)
     fd = os.open(_claim_path(project_dir, plan_id), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as handle:
-        json.dump(
-            {
-                "plan_id": plan_id,
-                "sync": sync_name,
-                "run_id": run_id,
-                "state": "pending",
-                "claimed_at": datetime.now(timezone.utc).isoformat(),
-                **({"guards_forced": forced} if forced else {}),
-                **({"approved_by": approved_by} if approved_by else {}),
-            },
-            handle,
-        )
+        json.dump(record, handle)
 
 
-def _finish_claim(project_dir: Path, plan_id: str, state: str) -> None:
+def _finish_claim(
+    project_dir: Path,
+    plan_id: str,
+    state: str,
+    claim_store: PlanClaimStore | None = None,
+) -> None:
     """Record the outcome. Never raises: by now the destination may already have
     been written, and a bookkeeping failure must not hide that (or an earlier error)."""
     log = logging.getLogger(__name__)
     try:
+        if claim_store is not None:
+            claim_store.finish(plan_id, state)
+            return
         claim = _read_claim(project_dir, plan_id) or {"plan_id": plan_id}
         claim.update(state=state, finished_at=datetime.now(timezone.utc).isoformat())
         # Private, exclusive temp file in the same directory (mkstemp is 0600 and
@@ -228,7 +276,9 @@ def _finish_claim(project_dir: Path, plan_id: str, state: str) -> None:
             "Could not record the outcome of plan %s (%s); %s still says 'pending'.",
             plan_id,
             e,
-            _claim_path(project_dir, plan_id),
+            claim_store.location(plan_id)
+            if claim_store is not None
+            else _claim_path(project_dir, plan_id),
         )
 
 
@@ -473,7 +523,7 @@ def apply_plan(
         )
 
     def preflight(_project: Any, _state_bundle: Any, _sync: Any) -> None:
-        _refuse_if_claimed(project_dir, plan_id)
+        _refuse_if_claimed(project_dir, plan_id, getattr(_state_bundle, "plan_claim", None))
 
     try:
         if exact:
@@ -614,6 +664,7 @@ def apply_plan(
 
     project = ctx_plan.project
     state_bundle = ctx_plan.state_bundle
+    claim_store = getattr(state_bundle, "plan_claim", None)
     run_id = new_run_id()
     try:
         _claim(
@@ -623,7 +674,10 @@ def apply_plan(
             run_id,
             [str(t["guard"]) for t in tripped],
             approved_by,
+            claim_store,
         )
+    except RuntimeError as e:
+        raise ApplyRefused(str(e)) from e
     except FileExistsError as e:
         raise ApplyRefused(
             f"Plan {plan_id} was just taken by another apply. A plan is single-use; "
@@ -681,9 +735,11 @@ def apply_plan(
     try:
         _name, entry, had_error = _run_one(replay_sync, ctx, ctx_plan.profile)
     except BaseException:
-        _finish_claim(project_dir, plan_id, "failed")  # never raises: cannot mask this error
+        _finish_claim(
+            project_dir, plan_id, "failed", claim_store
+        )  # never raises: cannot mask this error
         raise
-    _finish_claim(project_dir, plan_id, "failed" if had_error else "success")
+    _finish_claim(project_dir, plan_id, "failed" if had_error else "success", claim_store)
     entry["plan_id"] = plan_id
     if approved_by:
         entry["approved_by"] = approved_by

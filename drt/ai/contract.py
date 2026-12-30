@@ -8,7 +8,7 @@ without installing the optional ``ai`` extra.
 from __future__ import annotations
 
 import json
-from collections.abc import Iterator
+from collections.abc import Collection, Iterator
 from dataclasses import dataclass, field
 from typing import Any, Literal, NoReturn, Protocol, runtime_checkable
 
@@ -153,7 +153,9 @@ class BatchCapableAiClient(AiClient, Protocol):
 
     def retrieve_batch_status(self, batch_id: str) -> AiBatchStatus: ...
 
-    def stream_batch_results(self, batch_id: str) -> Iterator[AiBatchResult]: ...
+    def stream_batch_results(
+        self, batch_id: str, custom_ids: Collection[str], output_schema: dict[str, Any]
+    ) -> Iterator[AiBatchResult]: ...
 
 
 @runtime_checkable
@@ -289,7 +291,12 @@ def get_ai_client(config: AiConfig) -> AiClient:
     if config.provider == "anthropic":
         from drt.ai.providers.anthropic import AnthropicAdapter
 
-        return AnthropicAdapter()
+        if config.auth is None:
+            raise ValueError("sync.ai.auth is required for provider 'anthropic'.")
+        max_requests = (
+            config.batch.max_requests if config.mode == "batch" and config.batch else 1000
+        )
+        return AnthropicAdapter(max_requests=max_requests, api_key_env=config.auth.api_key_env)
     if config.provider == "claude_code":
         from drt.ai.providers.claude_code import ClaudeCodeAdapter
 
