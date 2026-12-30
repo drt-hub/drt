@@ -66,6 +66,7 @@ destinations:
       - tests/unit/test_clickhouse_managed_destination_tables.py
       - tests/unit/test_plan_coverage.py
       - tests/integration/local_sql/test_clickhouse_swap_concurrent_smoke.py
+      - tests/integration/local_sql/test_orphan_cleanup_smoke.py
       - tests/integration/local_sql/test_clickhouse_managed_destination_tables_smoke.py
       - tests/integration/local_sql/test_clickhouse_managed_schema_ignore_smoke.py
       - tests/integration/local_sql/test_clickhouse_runtime_guards_smoke.py
@@ -129,6 +130,7 @@ destinations:
       - tests/integration/local_sql/test_runtime_guards_smoke.py
       - tests/integration/local_sql/test_skip_rollback_dataloss_smoke.py
       - tests/integration/local_sql/test_mysql_replace_swap_safety_smoke.py
+      - tests/integration/local_sql/test_orphan_cleanup_smoke.py
       - tests/unit/test_mysql_destination_hooks.py
       - tests/integration/local_sql/test_mysql_destination_hooks_smoke.py
       - tests/integration/local_sql/test_tracked_mirror_no_ddl_smoke.py
@@ -209,6 +211,7 @@ excluded_tests:
   tests/unit/test_airtable_destination.py: Non-warehouse destination is excluded from this matrix.
   tests/unit/test_amplitude_destination.py: Non-warehouse destination is excluded from this matrix.
   tests/unit/test_azure_blob_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/unit/test_create_retry_safety_destinations.py: SaaS create retry safety is excluded from this matrix.
   tests/unit/test_elasticsearch_destination.py: Document API destination is excluded from this matrix.
   tests/unit/test_file_destination.py: Non-warehouse destination is excluded from this matrix.
   tests/unit/test_gcs_destination.py: Non-warehouse destination is excluded from this matrix.
