@@ -28,7 +28,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Literal
 
 from drt import __version__
 
@@ -482,6 +482,7 @@ def apply_plan(
     notify: Callable[[str], None] | None = None,
     expect_plan_id: str | None = None,
     exact_records: list[dict[str, Any]] | None = None,
+    allow_hooks: bool = False,
 ) -> ApplyOutcome:
     """Verify a plan against the live world and, only if it still matches, write it.
 
@@ -491,7 +492,11 @@ def apply_plan(
     """
     from drt._identifiers import new_run_id
     from drt.cli._helpers import get_source
-    from drt.cli._plan_runner import PlanCliError, compute_plan, compute_plan_from_records
+    from drt.cli._plan_runner import (
+        PlanCliError,
+        compute_plan,
+        compute_plan_from_records,
+    )
     from drt.cli.commands.run import (
         _run_one,
         _RunContext,
@@ -522,8 +527,19 @@ def apply_plan(
             "The plan has no exact replay payload. Re-run `drt plan --include-values`."
         )
 
+    claimed_run_id: str | None = None
+
     def preflight(_project: Any, _state_bundle: Any, _sync: Any) -> None:
-        _refuse_if_claimed(project_dir, plan_id, getattr(_state_bundle, "plan_claim", None))
+        claim_store = getattr(_state_bundle, "plan_claim", None)
+        if claimed_run_id is not None:
+            claim = _read_claim(project_dir, plan_id, claim_store)
+            if (
+                isinstance(claim, dict)
+                and claim.get("state") == "pending"
+                and claim.get("run_id") == claimed_run_id
+            ):
+                return
+        _refuse_if_claimed(project_dir, plan_id, claim_store)
 
     try:
         if exact:
@@ -553,6 +569,11 @@ def apply_plan(
         raise ApplyRefused(str(e)) from e
 
     current = ctx_plan.plan
+    if current.hook_digest is not None and not allow_hooks:
+        raise ApplyRefused(
+            "This apply contains SQL hooks, but the entry point has not opted in to hook "
+            "execution; refusing to apply."
+        )
     if not current.available:
         raise ApplyRefused(f"Cannot verify the plan: {current.unavailable_reason}")
     if current.config_hash != doc["fingerprints"]["config_hash"]:
@@ -565,6 +586,11 @@ def apply_plan(
             "The environment differs from the one the plan was made in (profile, project "
             "vars, environment variables or the resolved destination). Re-run `drt plan` "
             "here, or apply from the environment that made the plan."
+        )
+    if current.to_dict().get("hooks") != doc.get("hooks"):
+        raise ApplyRefused(
+            "The hook configuration differs from the plan (only its keyed digest is stored). "
+            "Re-run `drt plan`."
         )
     if not exact and current.cursor_hash != doc["fingerprints"]["cursor_hash"]:
         raise ApplyRefused(
@@ -684,8 +710,7 @@ def apply_plan(
             "nothing was written by this command."
         ) from e
 
-    started_at = datetime.now(timezone.utc).isoformat()
-    t0 = time.monotonic()
+    claimed_run_id = run_id
     from drt.engine.contract import declared_destination_types
 
     exact_column_types = declared_destination_types(
@@ -693,13 +718,98 @@ def apply_plan(
         ctx_plan.sync.sync.field_mappings,
         ctx_plan.sync.sync.mask,
     )
+    apply_source = (
+        _ExactReplaySource(exact_records or [], exact_column_types)
+        if exact
+        else get_source(ctx_plan.profile)
+    )
+    hook_outcomes: list[Any] = []
+    source_hook_tags: dict[str, str] | None = None
+    if project.query_tagging.enabled:
+        from drt.config.query_tags import build_query_tags
+
+        source_hook_tags = build_query_tags(sync_name, run_id, project.query_tagging.extra)
+
+    # Source-side hooks are deliberately outside run_sync here. The claim is
+    # the once-only boundary; after execution, a hook-free replan proves that
+    # its source-side effects did not change the reviewed destination writes.
+    from drt.engine.run_hooks import run_project_hook
+    from drt.engine.sync import execute_pre_extract_hook
+
+    project_hooks_started = False
+    source_hooks_ran = False
+    if not exact and project.on_run_start:
+        try:
+            run_project_hook(
+                apply_source,
+                ctx_plan.profile,
+                project.on_run_start,
+                phase="on_run_start",
+                run_id=run_id,
+                rows_synced=0,
+                status="running",
+                project_variables=project.vars,
+                query_tags=source_hook_tags,
+                dry_run=False,
+            )
+            project_hooks_started = True
+            source_hooks_ran = True
+        except BaseException as exc:
+            _finish_claim(project_dir, plan_id, "failed", claim_store)
+            raise ApplyRefused(f"Apply source hook failed: {exc}") from None
+
+    if not exact and ctx_plan.sync.sync.hooks is not None and ctx_plan.sync.sync.hooks.pre_extract:
+        sync_run_id = new_run_id()
+        try:
+            hook_outcomes = execute_pre_extract_hook(
+                sync=ctx_plan.sync,
+                source=apply_source,
+                profile=ctx_plan.profile,
+                query_tags=source_hook_tags,
+                project_vars=ctx_plan.project_vars,
+                run_id=run_id,
+                sync_run_id=sync_run_id,
+            )
+            source_hooks_ran = True
+        except BaseException as exc:
+            _finish_claim(project_dir, plan_id, "failed", claim_store)
+            raise ApplyRefused(f"Apply source hook failed: {exc}") from None
+
+    if not exact and source_hooks_ran:
+        try:
+            after_hooks = compute_plan(
+                sync_name,
+                redact_keys=bool(doc["options"]["redact_keys"]),
+                cursor_value=cursor_value,
+                cli_vars=cli_vars,
+                profile_name=profile_name,
+                manifest_path=manifest_path,
+                project_dir=project_dir,
+                preflight=preflight,
+            ).plan
+        except PlanCliError as exc:
+            _finish_claim(project_dir, plan_id, "failed", claim_store)
+            raise ApplyRefused(f"Could not reverify the plan after source hooks: {exc}") from None
+        after_hooks_doc = after_hooks.to_dict()
+        if (
+            not after_hooks.available
+            or after_hooks.config_hash != current.config_hash
+            or after_hooks.environment_hash != current.environment_hash
+            or after_hooks.cursor_hash != current.cursor_hash
+            or after_hooks.digest != current.digest
+            or after_hooks.ddl != current.ddl
+            or after_hooks_doc.get("hooks") != doc.get("hooks")
+        ):
+            _finish_claim(project_dir, plan_id, "failed", claim_store)
+            raise ApplyRefused(
+                "The plan changed after source hooks ran; refusing to write. Run `drt plan` again."
+            )
+
+    started_at = datetime.now(timezone.utc).isoformat()
+    t0 = time.monotonic()
     replay_sync = _exact_replay_sync(ctx_plan.sync) if exact else ctx_plan.sync
     ctx = _RunContext(
-        source=(
-            _ExactReplaySource(exact_records or [], exact_column_types)
-            if exact
-            else get_source(ctx_plan.profile)
-        ),
+        source=apply_source,
         state_mgr=state_bundle.state,
         history_mgr=state_bundle.history,
         dlq_store=state_bundle.dlq,
@@ -714,7 +824,12 @@ def apply_plan(
         vars=ctx_plan.project_vars,
         query_tagging=project.query_tagging,
         run_id=run_id,
+        sync_run_id=sync_run_id if not exact and hook_outcomes else None,
         hook_entry_point="drt apply",
+        allow_hooks=allow_hooks,
+        allow_project_run_hooks=True,
+        pre_extract_hook_already_run=bool(hook_outcomes),
+        pre_extract_hook_outcomes=hook_outcomes or None,
         # Verification already re-diffed these exact rows against the live
         # destination. Ledger filtering would make delivery disagree with the
         # verified plan and could turn a required write into a silent skip.
@@ -739,6 +854,29 @@ def apply_plan(
             project_dir, plan_id, "failed", claim_store
         )  # never raises: cannot mask this error
         raise
+    if project_hooks_started or (not exact and project.on_run_end):
+        raw_rows_synced = entry.get("rows_synced", 0)
+        rows_synced = raw_rows_synced if isinstance(raw_rows_synced, int) else 0
+        run_status: Literal["success", "partial", "failed"] = (
+            "success" if not had_error else ("partial" if rows_synced else "failed")
+        )
+        try:
+            run_project_hook(
+                apply_source,
+                ctx_plan.profile,
+                project.on_run_end,
+                phase="on_run_end",
+                run_id=run_id,
+                rows_synced=rows_synced,
+                status=run_status,
+                project_variables=project.vars,
+                query_tags=source_hook_tags,
+                dry_run=False,
+            )
+        except BaseException as exc:
+            had_error = True
+            entry["status"] = "failed"
+            entry["error"] = f"Apply source hook failed: {exc}"
     _finish_claim(project_dir, plan_id, "failed" if had_error else "success", claim_store)
     entry["plan_id"] = plan_id
     if approved_by:

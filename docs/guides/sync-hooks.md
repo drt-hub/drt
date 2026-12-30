@@ -89,8 +89,12 @@ project hooks. Use `drt run` without `--full-refresh`; reset the watermark
 explicitly first if you need to.
 
 Configured `sync.hooks` are rejected before extraction through `drt build`,
-`drt plan`, `drt apply`, `drt retry`, and direct library calls. Airflow, Prefect,
-and supported Dagster resource/asset APIs also reject them by default; their
+`drt retry`, and direct library calls. `drt plan` and apply verification
+replans validate and bind hooks but remain hook-free: they never execute SQL.
+Normal `drt apply` claims the plan before running source hooks, re-verifies the
+hook-free plan afterward, and passes an already-executed marker into the real
+sync so `pre_extract` cannot run twice. Airflow, Prefect, and supported Dagster
+resource/asset APIs also reject them by default; their
 owners must pass the explicit code-level `allow_hooks=True` opt-in. Dagster
 components and sensors remain fail-closed. MCP and `drt serve` require the
 server-owner `--allow-hooks` setting. These entry points report
@@ -98,10 +102,12 @@ server-owner `--allow-hooks` setting. These entry points report
 not opted in; they do not silently skip hooks. All opt-ins use the shared
 invocation runner and are never client/request arguments.
 
-Project run hooks (`on_run_start` / `on_run_end`) are supported only by
-`drt run` in this slice. They remain rejected as not executed yet through direct
-library calls, MCP, `drt serve`, `drt build`, `drt plan`/`apply`,
-Airflow/Prefect, Dagster, and `drt retry`.
+Project run hooks (`on_run_start` / `on_run_end`) remain rejected as not
+executed through direct library calls, MCP, `drt serve`, `drt build`,
+Airflow/Prefect, Dagster, and `drt retry`. Normal CLI apply runs them after
+the plan claim and includes them in post-hook reverification. Exact replay
+skips `on_run_start`, `pre_extract`, and `on_run_end` because it has no real
+source; it still runs destination `post_load` after replay finalization.
 
 `post_load`
 is supported for PostgreSQL, MySQL, Snowflake, Databricks, and registered plugin
@@ -220,7 +226,7 @@ load. It is skipped after interruption, contract failure, a fatal lookup or
 `on_error: fail`, a finalizer exception, or an unforced guard trip.
 
 Raw hook SQL is omitted from generated docs artifacts. Plans and fingerprints
-carry digests and phase names only. `drt validate` scans hook SQL for known
+carry a keyed digest and phase names only. `drt validate` scans hook SQL for known
 hardcoded credential patterns; use `${ENV_VAR}` references instead. Hook
 outcomes expose only phase, statement index, and status; SQL and driver error
 text are never included.

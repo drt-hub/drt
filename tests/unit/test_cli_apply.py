@@ -303,6 +303,96 @@ def test_apply_writes_through_the_normal_run_path(project: Path, world: _World) 
     assert claim["run_id"] == writes[0]["run_id"]
 
 
+def test_plan_binds_hook_phases_and_digest_without_publishing_sql(
+    project: Path, world: _World
+) -> None:
+    secret = "CALL rotate_secret('do-not-publish')"
+    (project / "drt_project.yml").write_text(
+        yaml.dump(
+            {
+                "name": "t",
+                "version": "0.1",
+                "profile": "default",
+                "on_run_start": [{"sql": "SELECT 'project-secret'"}],
+            }
+        )
+    )
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "sync": {"mode": "upsert", "hooks": {"pre_extract": [{"sql": secret}]}},
+            }
+        )
+    )
+
+    document = _plan(project)
+
+    assert document["hooks"]["phases"] == ["on_run_start", "pre_extract"]
+    assert document["hooks"]["digest"].startswith("hmac-sha256:")
+    assert secret not in json.dumps(document)
+    assert "project-secret" not in json.dumps(document)
+    assert all(call["dry_run"] for call in world.calls)
+
+
+def test_apply_runs_source_hook_after_claim_once_and_marks_engine_skip(
+    project: Path,
+    world: _World,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from drt.engine import sync as sync_module
+    from drt.sources.base import HookStatementOutcome
+
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "sync": {
+                    "mode": "upsert",
+                    "hooks": {"pre_extract": [{"sql": "SELECT 1"}]},
+                },
+            }
+        )
+    )
+    _plan(project)
+    executed: list[tuple[Any, ...]] = []
+
+    def execute_once(**kwargs: Any) -> list[HookStatementOutcome]:
+        executed.append((kwargs["run_id"], kwargs["sync_run_id"]))
+        return [HookStatementOutcome("pre_extract", 1, "success", 0.0)]
+
+    monkeypatch.setattr(sync_module, "execute_pre_extract_hook", execute_once)
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 0, result.output
+    assert len(executed) == 1
+    writes = _writes(world)
+    assert len(writes) == 1
+    assert writes[0]["pre_extract_hook_already_run"] is True
+    assert writes[0]["pre_extract_hook_outcomes"][0].status == "success"
+
+
+def test_apply_refuses_hook_plan_without_owner_opt_in(project: Path, world: _World) -> None:
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "sync": {
+                    "mode": "upsert",
+                    "hooks": {"pre_extract": [{"sql": "SELECT 1"}]},
+                },
+            }
+        )
+    )
+    _plan(project)
+
+    from drt.cli._apply_flow import ApplyRefused, apply_plan
+
+    with pytest.raises(ApplyRefused, match="has not opted in"):
+        apply_plan((project / "plan.json").read_text(), project_dir=project, approved=True)
+    assert not list((project / ".drt" / "applied_plans").glob("*.json"))
+
+
 def test_non_exact_apply_still_installs_configured_dlq_observer(
     project: Path, world: _World
 ) -> None:

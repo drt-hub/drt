@@ -30,6 +30,19 @@ class CaptureDestination:
         return SyncResult(success=len(records))
 
 
+class PostLoadHookDestination(CaptureDestination):
+    def __init__(self) -> None:
+        super().__init__()
+        self.hooks = 0
+
+    def execute_hook(
+        self, statements: Any, config: Any, context: Any, query_tags: Any
+    ) -> list[HookStatementOutcome]:
+        del statements, config, context, query_tags
+        self.hooks += 1
+        return [HookStatementOutcome("post_load", 1, "success", 0.0)]
+
+
 def _sync(name: str, hook_sql: str) -> SyncConfig:
     return SyncConfig.model_validate(
         {
@@ -156,6 +169,54 @@ def test_source_hook_is_skipped_for_preview_and_exact_replay(
     assert source.hooks == 0
     assert source.extracted == 1
     assert result.hook_outcomes == [{"phase": "pre_extract", "index": 1, "status": "skipped"}]
+
+
+def test_exact_replay_skips_source_hook_but_runs_destination_post_load(
+    tmp_path: Path,
+) -> None:
+    source = RecordingHookSource()
+    destination = PostLoadHookDestination()
+    sync = SyncConfig.model_validate(
+        {
+            "name": "exact_hooks",
+            "model": "SELECT id FROM hook_table",
+            "destination": {
+                "type": "postgres",
+                "host": "localhost",
+                "dbname": "d",
+                "user": "u",
+                "password": "p",
+                "table": "target",
+                "upsert_key": ["id"],
+            },
+            "sync": {
+                "hooks": {
+                    "pre_extract": [{"sql": "SELECT 1"}],
+                    "post_load": [{"sql": "UPDATE target SET id = id"}],
+                }
+            },
+        }
+    )
+
+    result = run_sync(
+        sync,
+        source,  # type: ignore[arg-type]
+        destination,
+        SQLiteProfile(type="sqlite", database=":memory:"),
+        tmp_path,
+        allow_hooks=True,
+        hook_entry_point="drt apply",
+        exact=True,
+    )
+
+    assert source.hooks == 0
+    assert destination.hooks == 1
+    assert {outcome["phase"] for outcome in result.hook_outcomes} == {
+        "pre_extract",
+        "post_load",
+    }
+    assert result.hook_outcomes[0]["status"] == "skipped"
+    assert result.hook_outcomes[1]["status"] == "success"
 
 
 def test_timeout_error_is_content_free() -> None:

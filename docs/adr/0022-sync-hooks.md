@@ -1,5 +1,21 @@
 # ADR 0022 — Pre/post-sync hooks and run-level hooks
 
+## Status amendment — 2026-12-30 (PR 5: apply and exact replay)
+
+`drt plan` and every apply verification replan remain hook-free. They validate
+hook configuration and bind a plan to a keyed hook digest plus phase names, but
+never store or execute hook SQL. Normal CLI apply creates the single-use claim
+before running source-side hooks, re-verifies the hook-free plan after those
+hooks, and refuses if the reviewed change set moved. The real sync receives the
+successful source-hook outcomes so `pre_extract` is not executed a second time.
+
+Exact replay skips `on_run_start`, `pre_extract`, and `on_run_end`; it has no
+real source to read. It still runs destination `post_load` after replay
+finalization. MCP apply uses the server-owner `--allow-hooks` setting already
+used by MCP runs; without it, a hook-bearing apply is refused before the claim.
+The CLI apply entry point opts in explicitly. Ambiguous or unsupported hook
+combinations fail closed.
+
 ## Status amendment — 2026-12-30 (Databricks destination post_load)
 
 Databricks now implements the destination `post_load` capability with a

@@ -168,6 +168,7 @@ def apply(
                 json_output=output == "json",
                 # stderr, so `--output json` stays one parseable document on stdout.
                 notify=lambda message: typer.echo(message, err=True),
+                allow_hooks=True,
                 exact_records=loaded_payload.records if loaded_payload is not None else None,
             )
         except ApplyRefused as e:

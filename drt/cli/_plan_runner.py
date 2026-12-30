@@ -89,6 +89,16 @@ def sync_fingerprint(
     )
 
 
+def hook_binding(
+    project: Any, sync: SyncConfig, plan_key: bytes
+) -> tuple[str | None, tuple[str, ...]]:
+    """Return SQL-free hook metadata to bind a plan to its hook configuration."""
+    from drt.config.hooks import configured_hook_phases, hook_config_digest
+
+    phases = configured_hook_phases(project, sync)
+    return hook_config_digest(project, sync, key=plan_key), phases
+
+
 def load_plan_key(project_dir: Path = Path(".")) -> bytes:
     """The secret that keys every hash in a plan.
 
@@ -232,7 +242,12 @@ def compute_plan(
     from drt.config.hooks import ensure_hook_configuration
 
     try:
-        ensure_hook_configuration(project, [sync], source_type=getattr(profile, "type", ""))
+        ensure_hook_configuration(
+            project,
+            [sync],
+            source_type=getattr(profile, "type", ""),
+            allow_project_run_hooks=True,
+        )
     except ValueError as exc:
         raise PlanCliError(str(exc)) from exc
 
@@ -272,6 +287,11 @@ def compute_plan(
                     project=project,
                     query_tagging=project.query_tagging,
                     hook_entry_point="drt plan",
+                    # This is still a read-only preview. The flag permits the
+                    # configured hooks to reach the engine's dry-run skip
+                    # seam; no hook connector call is made.
+                    allow_hooks=True,
+                    allow_project_run_hooks=True,
                 )
             finally:
                 sync.sync._planning = False
@@ -312,6 +332,7 @@ def compute_plan(
 
     plan_key = load_plan_key(project_dir)
     destination_config = sync.destination
+    hook_digest, hook_phases = hook_binding(project, sync, plan_key)
     plan = build_plan(
         diff,
         sync_name=sync.name,
@@ -331,6 +352,8 @@ def compute_plan(
         guards=sync.sync.guards,
         cursor_value=cursor_value_used,
         ddl=planned_ddl,
+        hook_digest=hook_digest,
+        hook_phases=hook_phases,
     )
     return PlanContext(
         plan,
@@ -405,7 +428,12 @@ def compute_plan_from_records(
     from drt.config.hooks import ensure_hook_configuration
 
     try:
-        ensure_hook_configuration(project, [sync], source_type=getattr(profile, "type", ""))
+        ensure_hook_configuration(
+            project,
+            [sync],
+            source_type=getattr(profile, "type", ""),
+            allow_project_run_hooks=True,
+        )
     except ValueError as exc:
         raise PlanCliError(str(exc)) from exc
     from drt.engine.contract import declared_destination_types
@@ -449,6 +477,7 @@ def compute_plan_from_records(
 
     plan_key = load_plan_key(project_dir)
     destination_config = sync.destination
+    hook_digest, hook_phases = hook_binding(project, sync, plan_key)
     plan = build_plan(
         diff,
         sync_name=sync.name,
@@ -467,6 +496,8 @@ def compute_plan_from_records(
         exclude_columns=_engine_written_columns(sync),
         guards=sync.sync.guards,
         ddl=planned_ddl,
+        hook_digest=hook_digest,
+        hook_phases=hook_phases,
     )
     return PlanContext(plan, sync, project, profile, state_bundle, project_vars)
 

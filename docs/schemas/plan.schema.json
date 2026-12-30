@@ -123,6 +123,24 @@
       ],
       "type": "object"
     },
+    "hooks": {
+      "properties": {
+        "digest": {
+          "type": "string"
+        },
+        "phases": {
+          "items": {
+            "type": "string"
+          },
+          "type": "array"
+        }
+      },
+      "required": [
+        "digest",
+        "phases"
+      ],
+      "type": "object"
+    },
     "options": {
       "properties": {
         "key_id": {
