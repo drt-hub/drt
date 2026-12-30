@@ -483,12 +483,17 @@ def test_bigquery_source_hooks_are_a_capability() -> None:
     assert errors == {}
 
 
-def test_bigquery_project_hooks_remain_rejected_until_run_hooks_are_implemented() -> None:
+def test_bigquery_project_hooks_are_supported_for_the_enabled_run_path() -> None:
     project = ProjectConfig.model_validate({"name": "demo", "on_run_start": [{"sql": "SELECT 1"}]})
 
-    errors = hook_validation_errors(project, [_sync()], source_type="bigquery")
+    errors = hook_validation_errors(
+        project,
+        [_sync()],
+        source_type="bigquery",
+        allow_project_run_hooks=True,
+    )
 
-    assert errors == {"drt_project": ["on_run_start hooks are not executed yet."]}
+    assert errors == {}
 
 
 @pytest.mark.parametrize("source_type", sorted(SOURCE_HOOK_TYPES))
@@ -579,6 +584,21 @@ def test_run_end_hook_validation_names_phase_and_source_connector() -> None:
     errors = hook_validation_errors(project, [_sync()], source_type="rest_api")
 
     assert errors == {"drt_project": ["on_run_end hooks are not executed yet."]}
+
+
+def test_enabled_project_hooks_reject_unsupported_source_connector() -> None:
+    project = ProjectConfig.model_validate({"name": "demo", "on_run_end": [{"sql": "SELECT 1"}]})
+
+    errors = hook_validation_errors(
+        project,
+        [_sync()],
+        source_type="iceberg",
+        allow_project_run_hooks=True,
+    )
+
+    assert errors == {
+        "drt_project": ["project run hooks are not supported for source connector 'iceberg'."]
+    }
 
 
 def test_destination_validation_names_phase_and_connector() -> None:
@@ -1417,6 +1437,19 @@ def test_offline_validation_skips_source_connector_checks_without_a_profile(
     assert project_hook_validation_errors(tmp_path, []) == {
         "drt_project": ["on_run_start hooks are not executed yet."]
     }
+
+
+def test_project_run_hook_validation_requires_explicit_entry_point_opt_in(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "drt_project.yml").write_text(
+        "name: demo\nprofile: missing\non_run_start:\n  - sql: SELECT 1\n"
+    )
+
+    assert project_hook_validation_errors(tmp_path, []) == {
+        "drt_project": ["on_run_start hooks are not executed yet."]
+    }
+    assert project_hook_validation_errors(tmp_path, [], allow_project_run_hooks=True) == {}
 
 
 def test_offline_validation_still_checks_templates_without_a_profile(tmp_path: Path) -> None:

@@ -50,6 +50,7 @@ from drt.config.hooks import (
     destination_hook_type_supported,
     ensure_sync_hook_capabilities,
     render_hook_sql,
+    source_hook_type_supported,
 )
 from drt.config.models import LookupConfig, ProjectConfig, SyncConfig
 from drt.config.profiles import ProfileConfigLike
@@ -183,6 +184,7 @@ def ensure_sync_hooks_allowed(
     source_type: str | None = None,
     destination_type: str | None = None,
     full_refresh: bool = False,
+    allow_project_run_hooks: bool = False,
 ) -> None:
     """Fail closed for hook phases this release does not execute."""
     has_project_hooks = project is not None and bool(project.on_run_start or project.on_run_end)
@@ -194,13 +196,23 @@ def ensure_sync_hooks_allowed(
             "are configured; use `drt run` without `--full-refresh`; reset the "
             "watermark explicitly first if you need to."
         )
-    if project is not None:
+    if project is not None and (not allow_project_run_hooks or entry_point != "drt run"):
         for phase, statements in (
             ("on_run_start", project.on_run_start),
             ("on_run_end", project.on_run_end),
         ):
             if statements:
                 raise ValueError(f"{phase} hooks are not executed yet.")
+    if (
+        project is not None
+        and allow_project_run_hooks
+        and (project.on_run_start or project.on_run_end)
+        and source_type is not None
+        and not source_hook_type_supported(source_type)
+    ):
+        raise ValueError(
+            f"project run hooks are not supported for source connector {source_type!r}."
+        )
     actual_destination_type = destination_type or sync.destination.type
     if has_post_load_hook and not destination_hook_type_supported(actual_destination_type):
         raise ValueError(f"post_load is not supported for {actual_destination_type} yet.")
@@ -251,6 +263,27 @@ def _attach_backfill_failure_metadata(exc: BaseException, result: SyncResult) ->
 def backfill_failure_metadata(exc: BaseException) -> dict[str, Any] | None:
     """Return sanitized structured metadata attached to a raised backfill."""
     metadata = getattr(exc, "_drt_backfill_failure", None)
+    return metadata if isinstance(metadata, dict) else None
+
+
+def _attach_sync_failure_metadata(exc: BaseException, result: SyncResult) -> None:
+    """Carry content-free cumulative counts across a raised sync failure."""
+    metadata = {
+        "rows_extracted": result.rows_extracted,
+        "rows_synced": result.success,
+        "rows_failed": result.failed,
+        "rows_skipped": result.skipped,
+        "sync_run_id": result.sync_run_id,
+    }
+    try:
+        setattr(exc, "_drt_sync_failure", metadata)
+    except Exception:  # noqa: BLE001 — metadata must never replace the original failure
+        pass
+
+
+def sync_failure_metadata(exc: BaseException) -> dict[str, Any] | None:
+    """Return content-free cumulative counts attached to a raised sync."""
+    metadata = getattr(exc, "_drt_sync_failure", None)
     return metadata if isinstance(metadata, dict) else None
 
 
@@ -1389,6 +1422,7 @@ def run_sync(
     *,
     allow_hooks: bool = False,
     hook_entry_point: str = "library",
+    allow_project_run_hooks: bool = False,
     project: ProjectConfig | None = None,
     allow_backfill_execution: bool = False,
     backfill_start: str | int | None = None,
@@ -1572,6 +1606,7 @@ def run_sync(
         source_type=source_type,
         destination_type=getattr(sync.destination, "type", None),
         full_refresh=full_refresh,
+        allow_project_run_hooks=allow_project_run_hooks,
     )
     backfill = sync.sync.backfill
     if backfill is not None and sync.sync.hooks is not None:
@@ -1809,6 +1844,7 @@ def run_sync(
                 )
             except BaseException as exc:
                 raised = exc
+                _attach_sync_failure_metadata(exc, total_result)
                 if backfill is not None:
                     _attach_backfill_failure_metadata(exc, total_result)
                 _mark_post_load_replay_warning(exc, total_result, observer, sync.name)

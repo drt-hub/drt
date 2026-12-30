@@ -48,7 +48,7 @@ destinations:
       - tests/integration/test_duckdb_destination.py
       - tests/integration/test_duckdb_e2e.py
     notes:
-      - Managed CREATE/ALTER, staged truncate replacement, and destination-strategy mirror safety/guards are covered against real local DuckDB files; tracked/diff mirror, scope, fill_empty, match_policy, and MotherDuck remain rejected.
+      - Managed CREATE/ALTER, keyed match_policy/fill_empty, staged truncate replacement, keyed backfill, and destination-strategy mirror safety/guards are covered against real local DuckDB files; tracked/diff mirror, scope, and MotherDuck remain rejected. Non-default match_policy and fill_empty are rejected for replace and mirror.
   sqlserver:
     evidence_tier: real local container
     cells:
@@ -216,6 +216,7 @@ excluded_tests:
   tests/unit/test_airtable_destination.py: Non-warehouse destination is excluded from this matrix.
   tests/unit/test_amplitude_destination.py: Non-warehouse destination is excluded from this matrix.
   tests/unit/test_azure_blob_destination.py: Non-warehouse destination is excluded from this matrix.
+  tests/unit/test_send_retry_safety_destinations.py: SaaS create retry safety is excluded from this matrix.
   tests/unit/test_create_retry_safety_destinations.py: SaaS create retry safety is excluded from this matrix.
   tests/unit/test_elasticsearch_destination.py: Document API destination is excluded from this matrix.
   tests/unit/test_file_destination.py: Non-warehouse destination is excluded from this matrix.
