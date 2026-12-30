@@ -393,6 +393,79 @@ def test_apply_refuses_hook_plan_without_owner_opt_in(project: Path, world: _Wor
     assert not list((project / ".drt" / "applied_plans").glob("*.json"))
 
 
+def test_apply_refuses_when_sealed_hook_binding_does_not_match_recomputed_plan(
+    project: Path, world: _World
+) -> None:
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "sync": {"mode": "upsert", "hooks": {"pre_extract": [{"sql": "SELECT 1"}]}},
+            }
+        )
+    )
+    _plan(project)
+    _forge(project, lambda doc: doc["hooks"].update(phases=["post_load"]))
+
+    from drt.cli._apply_flow import ApplyRefused, apply_plan
+
+    with pytest.raises(ApplyRefused, match="hook configuration differs"):
+        apply_plan(
+            (project / "plan.json").read_text(),
+            project_dir=project,
+            approved=True,
+            allow_hooks=True,
+        )
+    assert _writes(world) == []
+
+
+def test_apply_marks_claim_failed_when_source_hook_reverification_cannot_run(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.cli import _plan_runner
+    from drt.engine import sync as sync_module
+    from drt.sources.base import HookStatementOutcome
+
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "sync": {"mode": "upsert", "hooks": {"pre_extract": [{"sql": "SELECT 1"}]}},
+            }
+        )
+    )
+    plan = _plan(project)
+    monkeypatch.setattr(
+        sync_module,
+        "execute_pre_extract_hook",
+        lambda **_kwargs: [HookStatementOutcome("pre_extract", 1, "success", 0.0)],
+    )
+    real_compute_plan = _plan_runner.compute_plan
+    calls = 0
+
+    def compute_plan_then_fail(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise _plan_runner.PlanCliError("reverification backend unavailable")
+        return real_compute_plan(*args, **kwargs)
+
+    monkeypatch.setattr(_plan_runner, "compute_plan", compute_plan_then_fail)
+
+    from drt.cli._apply_flow import ApplyRefused, apply_plan
+
+    with pytest.raises(ApplyRefused, match="Could not reverify"):
+        apply_plan(
+            (project / "plan.json").read_text(),
+            project_dir=project,
+            approved=True,
+            allow_hooks=True,
+        )
+    claim = json.loads((project / ".drt" / "applied_plans" / f"{plan['plan_id']}.json").read_text())
+    assert claim["state"] == "failed"
+    assert _writes(world) == []
+
+
 def test_non_exact_apply_still_installs_configured_dlq_observer(
     project: Path, world: _World
 ) -> None:

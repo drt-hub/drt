@@ -13,7 +13,7 @@ from drt.config.hooks import HookStatement
 from drt.config.models import ProjectConfig, SyncConfig
 from drt.destinations.base import SyncResult
 from drt.engine.observer import StatePersistingObserver
-from drt.engine.sync import run_sync
+from drt.engine.sync import execute_pre_extract_hook, run_sync
 from drt.sources.base import HookStatementOutcome, SqlHookExecutionError
 from drt.sources.duckdb import DuckDBSource
 from drt.sources.sqlite import SQLiteSource
@@ -169,6 +169,24 @@ def test_source_hook_is_skipped_for_preview_and_exact_replay(
     assert source.hooks == 0
     assert source.extracted == 1
     assert result.hook_outcomes == [{"phase": "pre_extract", "index": 1, "status": "skipped"}]
+
+
+def test_execute_pre_extract_hook_is_a_noop_without_configured_statements() -> None:
+    sync = _sync("no_hook", "SELECT 1")
+    sync.sync.hooks = None
+
+    assert (
+        execute_pre_extract_hook(
+            sync=sync,
+            source=RecordingHookSource(),
+            profile=SQLiteProfile(type="sqlite", database=":memory:"),
+            query_tags=None,
+            project_vars=None,
+            run_id="run",
+            sync_run_id="sync-run",
+        )
+        == []
+    )
 
 
 def test_exact_replay_skips_source_hook_but_runs_destination_post_load(

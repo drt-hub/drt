@@ -349,6 +349,18 @@ def test_plan_document_round_trips_and_detects_tampering() -> None:
     with pytest.raises(PlanDocumentError, match="plan ddl"):
         load_plan_document(json.dumps(malformed_ddl), _KEY)
 
+    malformed_hooks = plan.to_dict()
+    malformed_hooks["hooks"] = []
+    malformed_hooks["seal"] = seal_of(malformed_hooks, _KEY)
+    with pytest.raises(PlanDocumentError, match="plan hooks must be an object"):
+        load_plan_document(json.dumps(malformed_hooks), _KEY)
+
+    malformed_hooks = plan.to_dict()
+    malformed_hooks["hooks"] = {"digest": "hmac-sha256:test", "phases": [1]}
+    malformed_hooks["seal"] = seal_of(malformed_hooks, _KEY)
+    with pytest.raises(PlanDocumentError, match="plan hooks must contain"):
+        load_plan_document(json.dumps(malformed_hooks), _KEY)
+
 
 def test_plan_id_is_unique_per_artifact_but_the_digest_is_deterministic() -> None:
     first = build_plan(_diff(), **_BASE)

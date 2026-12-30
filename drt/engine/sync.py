@@ -196,7 +196,7 @@ def ensure_sync_hooks_allowed(
             "are configured; use `drt run` without `--full-refresh`; reset the "
             "watermark explicitly first if you need to."
         )
-    if project is not None and (not allow_project_run_hooks or entry_point != "drt run"):
+    if project is not None and not allow_project_run_hooks:
         for phase, statements in (
             ("on_run_start", project.on_run_start),
             ("on_run_end", project.on_run_end),
