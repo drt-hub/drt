@@ -15,12 +15,14 @@ from drt.ai import (
     ensure_ai_execution_allowed,
 )
 from drt.config.ai import AiConfig, AiNarrativeConfig
-from drt.config.credentials import BigQueryProfile
+from drt.config.credentials import BigQueryProfile, DuckDBProfile
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
 from drt.config.parser import load_syncs_safe
 from drt.config.profiles import ProfileConfigLike
 from drt.destinations.base import SyncResult
+from drt.engine.narrative import materialize_narrative_snapshot
 from drt.engine.sync import run_sync
+from drt.sources.duckdb import DuckDBSource
 
 
 def _narrative(**overrides: Any) -> dict[str, Any]:
@@ -254,9 +256,98 @@ def test_narrative_capability_is_additive_to_the_ai_client_protocol() -> None:
     assert not isinstance(FakeAiClient(), NarrativeCapableAiClient)
 
 
-def test_narrative_execution_gate_rejects_dry_run_too() -> None:
+def test_narrative_execution_gate_allows_only_dry_run() -> None:
+    ensure_ai_execution_allowed(_sync(), dry_run=True, entrypoint="run")
     with pytest.raises(ValueError, match="narrative execution is not implemented yet"):
-        ensure_ai_execution_allowed(_sync(), dry_run=True, entrypoint="run")
+        ensure_ai_execution_allowed(_sync(), dry_run=False, entrypoint="run")
+
+
+def test_narrative_snapshot_is_canonical_and_rejects_ambiguous_order() -> None:
+    config = _sync().sync.ai
+    assert config is not None and config.narrative is not None
+
+    first = materialize_narrative_snapshot(
+        [{"report_week": "2026-12-30", "count": 2}, {"report_week": "2026-12-29", "count": 1}],
+        config.narrative,
+    )
+    second = materialize_narrative_snapshot(
+        [{"report_week": "2026-12-29", "count": 1}, {"report_week": "2026-12-30", "count": 2}],
+        config.narrative,
+    )
+    assert first.digest == second.digest
+    assert first.row_count == 2
+    assert first.order_by == ("report_week",)
+
+    with pytest.raises(ValueError, match="duplicate order key"):
+        materialize_narrative_snapshot(
+            [{"report_week": "2026-12-29"}, {"report_week": "2026-12-29"}],
+            config.narrative,
+        )
+    with pytest.raises(ValueError, match="missing non-null order field"):
+        materialize_narrative_snapshot([{"count": 1}], config.narrative)
+
+
+def test_duckdb_narrative_dry_run_hashes_one_post_mask_snapshot(tmp_path: Path) -> None:
+    duckdb = pytest.importorskip("duckdb")
+    database = tmp_path / "source.duckdb"
+    connection = duckdb.connect(str(database))
+    try:
+        connection.execute("CREATE TABLE events (id INTEGER, email VARCHAR)")
+        connection.execute(
+            "INSERT INTO events VALUES (2, 'two@example.com'), (1, 'one@example.com')"
+        )
+    finally:
+        connection.close()
+
+    sync = SyncConfig.model_validate(
+        {
+            "name": "duckdb-narrative",
+            "model": "SELECT id, email FROM events",
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "sync": {
+                "mask": {"email": "redact"},
+                "ai": {
+                    "provider": "anthropic",
+                    "model": "claude-sonnet-test",
+                    "prompt": "unused row prompt",
+                    "output_schema": {"type": "object"},
+                    "narrative": {
+                        **_narrative(),
+                        "order_by": ["id"],
+                    },
+                },
+            },
+        }
+    )
+    result = run_sync(
+        sync,
+        DuckDBSource(),
+        _Destination(),
+        DuckDBProfile(type="duckdb", database=str(database)),
+        tmp_path,
+        dry_run=True,
+        ai_client=FakeAiClient(),
+    )
+
+    assert result.ai_narrative is not None
+    assert result.ai_narrative["row_count"] == 2
+    assert result.ai_narrative["order_by"] == ["id"]
+    assert result.ai_narrative["provider_calls"] == 0
+    assert "one@example.com" not in str(result.ai_narrative)
+    assert "two@example.com" not in str(result.ai_narrative)
+
+
+def test_narrative_dry_run_rejects_partial_source_modes(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="partial source extraction"):
+        run_sync(
+            _sync(),
+            _Source(),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            dry_run=True,
+            extract_limit=1,
+        )
 
 
 def test_narrative_is_realtime_only() -> None:

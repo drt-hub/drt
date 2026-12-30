@@ -137,6 +137,9 @@ class SyncResult:
     ai_prompt_source: dict[str, object] | None = None
     # AI model calls avoided by a matching durable sidecar entry (#1406).
     ai_rows_skipped_unchanged: int = 0
+    # Safe, provider-free metadata for the ADR 0032 snapshot/plan slice. Raw
+    # post-mask rows are process-local and never stored here.
+    ai_narrative: dict[str, Any] | None = None
     # Non-fatal run warnings that must travel with the result. Appended after
     # all pre-existing fields so positional SyncResult construction remains
     # compatible.

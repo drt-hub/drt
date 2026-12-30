@@ -583,6 +583,10 @@ def apply_plan(
             "The destination schema changed since the plan was made, so the DDL preview no "
             "longer matches. Re-run `drt plan`."
         )
+    if current.ai != doc.get("ai"):
+        raise ApplyRefused(
+            "The AI narrative snapshot changed since the plan was made. Re-run `drt plan`."
+        )
 
     drifted = 0
     if current.digest != doc["digest"]:
