@@ -4934,7 +4934,7 @@
     },
     "RedshiftDestinationConfig": {
       "additionalProperties": false,
-      "description": "Redshift destination configuration (ADR 0029, PR slice 1).\n\nThe destination uses ``redshift_connector`` rather than the PostgreSQL\nsource driver. The implementation is deliberately read-only in this\nslice: its ``load`` method fails before opening a connection.",
+      "description": "Redshift destination configuration (ADR 0029, PR slice 2).\n\nThe destination uses ``redshift_connector`` rather than the PostgreSQL\nsource driver. Slice 2 supports existing-table append INSERT; merge and\nother advanced capabilities remain fail-closed in ``SyncConfig``.",
       "properties": {
         "type": {
           "const": "redshift",

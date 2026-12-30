@@ -64,6 +64,7 @@ CONNECTION_TESTABLE_DESTINATIONS = [
     KlaviyoDestination,
     MySQLDestination,
     PostgresDestination,
+    RedshiftDestination,
     SnowflakeDestination,
 ]
 
@@ -78,7 +79,6 @@ NON_CONNECTION_TESTABLE_DESTINATIONS = [
     ParquetDestination,
     PipedriveDestination,
     RestApiDestination,
-    RedshiftDestination,
     SlackDestination,
     SQSDestination,
     TeamsDestination,

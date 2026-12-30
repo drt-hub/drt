@@ -76,6 +76,8 @@ def _derived_group(destination_type: str) -> str:
     destination = registry.get_destination(_config(destination_type))
     if getattr(destination, "writes_enabled", True) is False:
         return "not-planned"
+    if destination_type == "redshift":
+        return "not-planned"
     if _reads_target(destination_type):
         # BigQuery has a deliberately narrower target-read contract: only
         # destination.mode: merge is planned; mirror/replace still need a
