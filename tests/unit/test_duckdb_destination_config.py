@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
 
 import pytest
 
@@ -34,7 +35,7 @@ def test_mirror_requires_a_key_at_sync_config_validation() -> None:
 
 
 def test_mirror_rejects_unsupported_strategies_and_scope() -> None:
-    base = {
+    base: dict[str, Any] = {
         "name": "mirror_users",
         "model": "SELECT 1 AS id",
         "destination": {
@@ -58,19 +59,48 @@ def test_mirror_rejects_unsupported_strategies_and_scope() -> None:
         )
 
 
-def test_duckdb_replace_is_rejected_at_sync_config_validation() -> None:
-    with pytest.raises(ValueError, match="DuckDB sync.mode: replace is not supported yet"):
+def test_duckdb_replace_is_accepted_at_sync_config_validation() -> None:
+    config = SyncConfig.model_validate(
+        {
+            "name": "replace_users",
+            "model": "SELECT 1 AS id",
+            "destination": {
+                "type": "duckdb",
+                "database": "warehouse.duckdb",
+                "table": "users",
+            },
+            "sync": {"mode": "replace"},
+        }
+    )
+    assert config.sync.mode == "replace"
+
+
+def test_duckdb_backfill_requires_keyed_merge_at_sync_config_validation(tmp_path: Path) -> None:
+    base: dict[str, Any] = {
+        "name": "backfill_users",
+        "model": "SELECT id, updated_at FROM source_users",
+        "destination": {
+            "type": "duckdb",
+            "database": str(tmp_path / "warehouse.duckdb"),
+            "table": "users",
+            "upsert_key": ["id"],
+        },
+        "sync": {
+            "mode": "incremental",
+            "cursor_field": "updated_at",
+            "backfill": {"window": 10, "start": 0},
+        },
+    }
+    with pytest.raises(ValueError, match="requires destination.mode: merge"):
+        SyncConfig.model_validate(
+            {**base, "destination": {**base["destination"], "mode": "insert"}}
+        )
+
+    with pytest.raises(ValueError, match="pre-existing keyed target"):
         SyncConfig.model_validate(
             {
-                "name": "replace_users",
-                "model": "SELECT 1 AS id",
-                "destination": {
-                    "type": "duckdb",
-                    "database": "warehouse.duckdb",
-                    "table": "users",
-                    "upsert_key": ["id"],
-                },
-                "sync": {"mode": "replace"},
+                **base,
+                "destination": {**base["destination"], "mode": "merge", "manage_table": True},
             }
         )
 
@@ -117,7 +147,8 @@ def test_destination_path_resolves_against_project_and_stays_inside(tmp_path: Pa
         }
     )
     resolved = _resolve_destination_paths(sync, tmp_path)
-    assert resolved.destination.database == str(tmp_path / "data/warehouse.duckdb")  # type: ignore[attr-defined]
+    assert isinstance(resolved.destination, DuckDBDestinationConfig)
+    assert resolved.destination.database == str(tmp_path / "data/warehouse.duckdb")
 
     escaping = sync.model_copy(
         update={
@@ -144,6 +175,35 @@ def test_fill_empty_is_rejected_for_duckdb() -> None:
                 "sync": {"write_policy": "fill_empty"},
             }
         )
+
+
+def _duckdb_sync(**sync_fields: object) -> dict[str, object]:
+    return {
+        "name": "write_users",
+        "model": "SELECT 1",
+        "destination": {
+            "type": "duckdb",
+            "database": "warehouse.duckdb",
+            "table": "users",
+        },
+        "sync": sync_fields,
+    }
+
+
+def test_duckdb_replace_accepts_only_staged_truncate() -> None:
+    config = SyncConfig.model_validate(_duckdb_sync(mode="replace", replace_strategy="truncate"))
+    assert config.sync.mode == "replace"
+    assert config.sync.replace_strategy == "truncate"
+
+    with pytest.raises(ValueError, match="supports replace_strategy: truncate only"):
+        SyncConfig.model_validate(_duckdb_sync(mode="replace", replace_strategy="swap"))
+
+
+def test_source_hooks_stay_available_with_a_duckdb_destination() -> None:
+    config = SyncConfig.model_validate(
+        _duckdb_sync(mode="replace", hooks={"pre_extract": [{"sql": "SELECT 1"}]})
+    )
+    assert config.sync.hooks is not None
 
 
 @pytest.mark.parametrize("policy", ["fail", "ignore", "append_new_columns"])

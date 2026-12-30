@@ -23,6 +23,7 @@ import yaml
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 import drt.connectors  # noqa: F401 — registers the built-in destinations
+from drt.config.hooks import source_hook_type_supported
 from drt.connectors import registry
 from drt.destinations.base import (
     ManagedDestinationTableCapable,
@@ -108,6 +109,8 @@ def _literal_field_values(config_class: type[Any], field_name: str) -> tuple[str
 
 
 def _write_modes(config_class: type[Any], implementation: type[Any]) -> str:
+    if getattr(implementation, "writes_enabled", True) is False:
+        return "— (writes not implemented)"
     configured = _literal_field_values(config_class, "mode")
     if configured:
         return " / ".join(configured)
@@ -123,6 +126,8 @@ def _replace_strategies(implementation: type[Any], modes: set[str]) -> str:
         return "—"
     source = _source_text(implementation)
     strategies = ["truncate"] if "TRUNCATE" in source or "WRITE_TRUNCATE" in source else []
+    if "CREATE TEMP TABLE" in source and "_ensure_replace_stage" in source:
+        strategies.append("truncate (staged)")
     own_swap = implementation.__dict__.get("_complete_swap")
     swap_source = inspect.getsource(own_swap) if own_swap is not None else ""
     swap_supported = "EXCHANGE TABLES" in source or (
@@ -249,9 +254,14 @@ def build_capabilities(evidence: Mapping[str, Evidence] | None = None) -> tuple[
         source_diff = isinstance(source, ManagedTableCapable) and isinstance(
             source, SnapshotDiffSource
         )
-        if isinstance(source, SqlHookSource) and isinstance(implementation, SqlHookDestination):
+        source_hooks_supported = source_hook_type_supported(name)
+        if (
+            source_hooks_supported
+            and isinstance(source, SqlHookSource)
+            and isinstance(implementation, SqlHookDestination)
+        ):
             hooks = "pre_extract + post_load"
-        elif isinstance(source, SqlHookSource):
+        elif source_hooks_supported and isinstance(source, SqlHookSource):
             hooks = "pre_extract"
         elif isinstance(implementation, SqlHookDestination):
             hooks = "post_load"
