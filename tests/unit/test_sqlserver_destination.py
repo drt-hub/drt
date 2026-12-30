@@ -1985,6 +1985,7 @@ def test_fill_empty_requires_sqlserver_merge_mode_at_config_validation() -> None
             sync=SyncOptions(write_policy="fill_empty"),
         )
 
+
 def test_replace_swap_cutover_acquires_schema_lock_before_catalog_checks() -> None:
     destination = SQLServerDestination()
     _conn_obj, cur = _connection()
@@ -3482,6 +3483,8 @@ def test_misspelled_write_policy_override_writes_nothing(mock_connect: MagicMock
         call.args[0].startswith(("UPDATE", "INSERT")) for call in cur.execute.call_args_list
     )
     conn.commit.assert_not_called()
+
+
 @pytest.mark.parametrize("cutover_attempted", [False, True])
 def test_replace_swap_reset_drops_the_shadow_only_before_the_cutover(
     cutover_attempted: bool,
