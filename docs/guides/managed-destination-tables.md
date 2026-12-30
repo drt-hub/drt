@@ -164,7 +164,6 @@ reproducible.
 - The pre-load check requires access to `information_schema.columns` (or SQL Server's `sys`
   catalog); MySQL upserts also read `information_schema.statistics`, and SQL Server merges read
   primary/unique index metadata from `sys.indexes`.
-
 These bullets apply to the server-backed SQL destinations. DuckDB local files
 have no roles or grants: read, write, `CREATE`, and `ALTER` are controlled by
 the operating system's permissions on the `.duckdb` file and its containing
