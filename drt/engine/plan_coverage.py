@@ -104,13 +104,14 @@ PLAN_COVERAGE: dict[str, PlanCoverage] = {
     ),
     "bigquery": PlanCoverage(
         "partial",
-        "Destination `destination.mode: merge` (upsert) can be planned through read-only, "
-        "parameterized "
-        "keyed target queries batched within BigQuery's query-parameter limit. `sync.mode: "
-        "mirror` and `replace` remain unavailable. NULL keys, duplicate target keys, and "
-        "key types that do not compare exactly fail closed. These preview reads are query jobs "
-        "and can incur BigQuery bytes-scanned charges; fake-client tests only, not verified "
-        "against live BigQuery.",
+        "Destination `destination.mode: merge` (upsert) can be planned through one read-only, "
+        "parameterized keyed target query containing at most 1,000 distinct source keys and "
+        "10,000 total key parameters. Larger key sets are unavailable before a target query "
+        "is issued. `sync.mode: mirror` and `replace` remain unavailable. NULL keys, duplicate "
+        "target keys, non-default STRING key collations, unknown collation metadata, and key "
+        "types that do not compare exactly fail closed. These preview reads are query jobs and "
+        "can incur BigQuery bytes-scanned charges; fake-client tests only, not verified against "
+        "live BigQuery.",
     ),
     "redshift": PlanCoverage(
         "unavailable",

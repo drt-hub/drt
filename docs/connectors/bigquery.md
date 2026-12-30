@@ -147,11 +147,15 @@ destinations.
 ### Merge plan/diff read-back
 
 `drt plan` and `drt run --dry-run --diff` can read matching target rows for
-`destination.mode: merge` using read-only `SELECT` jobs. Key values are named
-query parameters, and composite-key reads are split into batches below
-BigQuery's query-parameter limit. The reader accepts only exact scalar key
-types; NULL or duplicate target keys and values that would require type
-coercion make the preview unavailable rather than guessing.
+`destination.mode: merge` using one read-only `SELECT` job. Key values are named
+query parameters. To avoid turning a plan into repeated whole-table scans, the
+reader accepts at most 1,000 distinct source keys and 10,000 total key
+parameters; a larger key set is reported unavailable before the target query.
+The reader accepts only exact scalar key types. STRING key columns must use
+BigQuery's default collation at both the column and effective table-default
+level; a non-default collation or missing collation metadata makes the preview
+unavailable rather than guessing. NULL or duplicate target keys and values that
+would require type coercion likewise make the preview unavailable.
 
 This capability is intentionally limited to merge/upsert previews. Mirror and
 replace previews remain unavailable because their delete/rebuild semantics need

@@ -38,6 +38,10 @@ _KEYED_READBACK_CONFIG_TYPES = (
 )
 
 _BIGQUERY_MAX_QUERY_PARAMETERS = 10_000
+# A plan must use one target-read query.  This is deliberately below the
+# parameter ceiling because a large OR predicate is still a potentially broad
+# table scan even when it fits within BigQuery's parameter limit.
+_BIGQUERY_MAX_PLAN_KEYS = 1_000
 _BIGQUERY_EXACT_KEY_TYPES: dict[str, type[Any] | tuple[type[Any], ...]] = {
     "BOOL": bool,
     "BOOLEAN": bool,
@@ -744,7 +748,8 @@ def _bigquery_key_schema(
             ("table", config.table),
         )
     )
-    fields = list(client.get_table(table_id).schema)
+    table = client.get_table(table_id)
+    fields = list(table.schema)
     resolved: list[str] = []
     types: list[str] = []
     for key in key_cols:
@@ -762,8 +767,59 @@ def _bigquery_key_schema(
                 f"logical column {actual!r}."
             )
         resolved.append(actual)
-        types.append(_bigquery_field_type(matches[0], actual))
+        field_type = _bigquery_field_type(matches[0], actual)
+        if field_type == "STRING":
+            _bigquery_validate_string_key_collation(table, matches[0], actual)
+        types.append(field_type)
     return resolved, types
+
+
+def _bigquery_validate_string_key_collation(table: Any, field: Any, column: str) -> None:
+    """Require a provably binary/default BigQuery STRING key collation.
+
+    BigQuery represents the default collation as an absent/``None`` value and
+    the explicit default as an empty string.  The Python client versions in
+    use retain these API fields in ``_properties`` but do not all expose public
+    getters, so support both forms. A column collation overrides the table
+    default, so an explicit empty column collation is safe even when the table
+    has a non-default default. Missing metadata is unsafe: without both values
+    we cannot know the equality semantics used by the target read.
+    """
+    missing = object()
+
+    def metadata(obj: Any, public_name: str, api_name: str) -> Any:
+        value = getattr(obj, public_name, missing)
+        if value is not missing:
+            return value
+        properties = getattr(obj, "_properties", missing)
+        if isinstance(properties, Mapping):
+            return properties.get(api_name, missing)
+        return missing
+
+    try:
+        column_collation = metadata(field, "collation", "collation")
+        table_collation = metadata(table, "default_collation", "defaultCollation")
+    except Exception as exc:
+        raise ValueError(
+            f"BigQuery destination read-back could not determine collation metadata "
+            f"for STRING key column {column!r}."
+        ) from exc
+    if column_collation is missing or table_collation is missing:
+        raise ValueError(
+            f"BigQuery destination read-back could not determine collation metadata "
+            f"for STRING key column {column!r}; diff and plan are unavailable."
+        )
+    effective = table_collation if column_collation is None else column_collation
+    if not isinstance(effective, str):
+        raise ValueError(
+            f"BigQuery destination read-back could not determine collation metadata "
+            f"for STRING key column {column!r}; diff and plan are unavailable."
+        )
+    if effective:
+        raise ValueError(
+            f"BigQuery destination read-back STRING key column {column!r} uses "
+            f"non-default collation {effective!r}; diff and plan are unavailable."
+        )
 
 
 def _bigquery_rows(result: Any, columns: list[str]) -> list[dict[str, Any]]:
@@ -786,14 +842,14 @@ def _fetch_rows_by_keys_bigquery(
     key_cols: list[str],
     key_tuples: list[tuple[Any, ...]],
     columns: list[str],
-    batch_size: int,
 ) -> list[dict[str, Any]]:
-    """Read matching BigQuery rows with bounded, named parameters only.
+    """Read matching BigQuery rows with one bounded, named-parameter query.
 
-    BigQuery permits at most 10,000 query parameters. The default 1,000-key
-    batches are deliberately conservative and are further capped for
-    composite keys. This path emits SELECT jobs only; it never creates a
-    staging table or issues DML.
+    Plans allow at most 1,000 distinct source keys in this one query, with
+    BigQuery's 10,000 total-parameter limit additionally bounding composite
+    keys. Larger plans are unavailable before a target read is issued. This
+    path emits one SELECT job only; it never creates a staging table or issues
+    DML.
     """
     from google.cloud import bigquery  # type: ignore[import-untyped]
 
@@ -805,6 +861,18 @@ def _fetch_rows_by_keys_bigquery(
         raise ValueError("BigQuery keyed read requires at least one key column")
     if any(len(key) != len(key_cols) for key in key_tuples):
         raise ValueError("BigQuery keyed read received a key with the wrong number of columns")
+    if len(key_tuples) > _BIGQUERY_MAX_PLAN_KEYS:
+        raise ValueError(
+            "BigQuery target read-back is unavailable for plans with more than "
+            f"{_BIGQUERY_MAX_PLAN_KEYS} distinct keys; refusing to issue multiple target reads."
+        )
+    if len(key_cols) > _BIGQUERY_MAX_QUERY_PARAMETERS:
+        raise ValueError("BigQuery keyed read has too many key columns for query parameters")
+    if len(key_tuples) * len(key_cols) > _BIGQUERY_MAX_QUERY_PARAMETERS:
+        raise ValueError(
+            "BigQuery target read-back is unavailable because the key set exceeds "
+            "the single-query parameter limit."
+        )
 
     client = BigQueryDestination()._build_client(config)
     resolved_keys, key_types = _bigquery_key_schema(client, config, key_cols)
@@ -834,32 +902,24 @@ def _fetch_rows_by_keys_bigquery(
             ("table", config.table),
         )
     )
-    if batch_size <= 0:
-        raise ValueError("keyed read batch_size must be positive")
-    effective_batch_size = min(batch_size, _BIGQUERY_MAX_QUERY_PARAMETERS // len(key_cols))
-    if effective_batch_size < 1:
-        raise ValueError("BigQuery keyed read has too many key columns for query parameters")
-
-    result: list[dict[str, Any]] = []
-    for batch in _chunks(key_tuples, effective_batch_size):
-        predicates: list[str] = []
-        parameters: list[Any] = []
-        for row_index, key in enumerate(batch):
-            terms: list[str] = []
-            for column_index, (column, field_type, value) in enumerate(
-                zip(resolved_keys, key_types, key)
-            ):
-                name = f"drt_key_{row_index}_{column_index}"
-                terms.append(f"{BigQueryDestination()._quote_column(column)} = @{name}")
-                parameters.append(bigquery.ScalarQueryParameter(name, field_type, value))
-            predicates.append(" AND ".join(terms))
-        query = f"SELECT {quoted_columns} FROM `{table_id}` WHERE ({' OR '.join(predicates)})"
-        job_config = bigquery.QueryJobConfig(
-            query_parameters=parameters,
-            use_legacy_sql=False,
-        )
-        job = client.query(query, job_config=job_config)
-        result.extend(_bigquery_rows(job.result(), columns))
+    predicates: list[str] = []
+    parameters: list[Any] = []
+    for row_index, key in enumerate(key_tuples):
+        terms: list[str] = []
+        for column_index, (column, field_type, value) in enumerate(
+            zip(resolved_keys, key_types, key)
+        ):
+            name = f"drt_key_{row_index}_{column_index}"
+            terms.append(f"{BigQueryDestination()._quote_column(column)} = @{name}")
+            parameters.append(bigquery.ScalarQueryParameter(name, field_type, value))
+        predicates.append(" AND ".join(terms))
+    query = f"SELECT {quoted_columns} FROM `{table_id}` WHERE ({' OR '.join(predicates)})"
+    job_config = bigquery.QueryJobConfig(
+        query_parameters=parameters,
+        use_legacy_sql=False,
+    )
+    job = client.query(query, job_config=job_config)
+    result = _bigquery_rows(job.result(), columns)
 
     for row in result:
         for column, field_type in zip(resolved_keys, key_types):
@@ -918,7 +978,9 @@ def fetch_rows_by_keys(
     if isinstance(config, SQLServerDestinationConfig):
         return _fetch_rows_by_keys_sqlserver(config, key_cols, key_tuples, columns, batch_size)
     if isinstance(config, BigQueryDestinationConfig):
-        return _fetch_rows_by_keys_bigquery(config, key_cols, key_tuples, columns, batch_size)
+        if batch_size <= 0:
+            raise ValueError("keyed read batch_size must be positive")
+        return _fetch_rows_by_keys_bigquery(config, key_cols, key_tuples, columns)
     if isinstance(config, ClickHouseDestinationConfig):
         raise NotImplementedError(
             "fetch_rows_by_keys does not support ClickHouse "

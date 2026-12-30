@@ -17,10 +17,17 @@ from drt.engine.diff import compute_diff
 
 
 class _Field:
-    def __init__(self, name: str, field_type: str, mode: str = "REQUIRED") -> None:
+    def __init__(
+        self,
+        name: str,
+        field_type: str,
+        mode: str = "REQUIRED",
+        collation: str | None = None,
+    ) -> None:
         self.name = name
         self.field_type = field_type
         self.mode = mode
+        self.collation = collation
 
 
 class _ScalarQueryParameter:
@@ -72,18 +79,29 @@ def _bigquery_modules(client: MagicMock) -> dict[str, ModuleType]:
     }
 
 
-def _client(schema: list[_Field], *rows: list[dict[str, Any]]) -> MagicMock:
+def _client(
+    schema: list[_Field],
+    *rows: list[dict[str, Any]],
+    default_collation: str | None = None,
+    include_default_collation: bool = True,
+) -> MagicMock:
     client = MagicMock()
-    client.get_table.return_value.schema = schema
+    table = SimpleNamespace(schema=schema)
+    if include_default_collation:
+        table.default_collation = default_collation
+    client.get_table.return_value = table
     client.query.side_effect = [SimpleNamespace(result=lambda rows=batch: rows) for batch in rows]
     return client
 
 
-def test_keyed_read_is_parameterized_batched_and_select_only() -> None:
+def test_keyed_read_is_parameterized_single_query_and_select_only() -> None:
     client = _client(
         [_Field("id", "INT64"), _Field("name", "STRING")],
-        [{"id": 1, "name": "one"}, {"id": 2, "name": "two"}],
-        [{"id": 3, "name": "three"}],
+        [
+            {"id": 1, "name": "one"},
+            {"id": 2, "name": "two"},
+            {"id": 3, "name": "three"},
+        ],
     )
     modules = _bigquery_modules(client)
 
@@ -102,18 +120,18 @@ def test_keyed_read_is_parameterized_batched_and_select_only() -> None:
         {"id": 3, "name": "three"},
     ]
     assert client.get_table.call_count == 1
-    assert client.query.call_count == 2
-    for call in client.query.call_args_list:
-        sql = call.args[0]
-        assert sql.startswith("SELECT ")
-        assert "MERGE" not in sql and "INSERT" not in sql and "DELETE" not in sql
-        assert "@drt_key_" in sql
-        assert " = 1" not in sql and " = 2" not in sql and " = 3" not in sql
+    assert client.query.call_count == 1
+    sql = client.query.call_args.args[0]
+    assert sql.startswith("SELECT ")
+    assert "MERGE" not in sql and "INSERT" not in sql and "DELETE" not in sql
+    assert "@drt_key_" in sql
+    assert " = 1" not in sql and " = 2" not in sql and " = 3" not in sql
 
-    first_parameters = client.query.call_args_list[0].kwargs["job_config"].query_parameters
-    assert [(parameter.type_, parameter.value) for parameter in first_parameters] == [
+    parameters = client.query.call_args.kwargs["job_config"].query_parameters
+    assert [(parameter.type_, parameter.value) for parameter in parameters] == [
         ("INT64", 1),
         ("INT64", 2),
+        ("INT64", 3),
     ]
 
 
@@ -238,7 +256,7 @@ def test_shared_batching_helper_rejects_non_positive_sizes() -> None:
         _chunks([(1,)], 0)
 
 
-def test_keyed_read_caps_composite_batch_size_at_parameter_limit() -> None:
+def test_keyed_read_rejects_composite_key_set_over_single_query_limit() -> None:
     key_cols = [f"key_{index}" for index in range(10_001)]
     client = _client([_Field(column, "INT64") for column in key_cols])
 
@@ -270,25 +288,101 @@ def test_keyed_read_rejects_ambiguous_target_rows(rows: list[dict[str, Any]], me
             fetch_rows_by_keys(_config(), ["id"], [(1,)], ["id"])
 
 
-def test_composite_key_batches_stay_under_bigquery_parameter_limit() -> None:
+def test_composite_key_set_over_single_query_limit_is_rejected() -> None:
     client = _client([_Field("tenant", "STRING"), _Field("id", "INT64")])
     client.query.side_effect = lambda *_args, **_kwargs: SimpleNamespace(result=lambda: [])
     keys = [(f"tenant-{index}", index) for index in range(5_001)]
 
     with patch.dict(sys.modules, _bigquery_modules(client)):
-        fetch_rows_by_keys(
-            _config(upsert_key=["tenant", "id"]),
-            ["tenant", "id"],
-            keys,
-            ["tenant", "id"],
-            batch_size=10_000,
-        )
+        with pytest.raises(ValueError, match="more than 1000 distinct keys"):
+            fetch_rows_by_keys(
+                _config(upsert_key=["tenant", "id"]),
+                ["tenant", "id"],
+                keys,
+                ["tenant", "id"],
+                batch_size=10_000,
+            )
 
-    assert client.query.call_count == 2
-    parameter_counts = [
-        len(call.kwargs["job_config"].query_parameters) for call in client.query.call_args_list
-    ]
-    assert parameter_counts == [10_000, 2]
+    client.get_table.assert_not_called()
+    client.query.assert_not_called()
+
+
+def test_merge_diff_reports_unavailable_before_reading_too_many_keys() -> None:
+    client = _client([_Field("id", "INT64")])
+    records = [{"id": index} for index in range(1_001)]
+
+    with patch.dict(sys.modules, _bigquery_modules(client)):
+        result = compute_diff(records, _config(), SyncOptions(mode="full"))
+
+    assert result.supported is False
+    assert "more than 1000 distinct keys" in (result.fallback_reason or "")
+    client.get_table.assert_not_called()
+    client.query.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    ("schema", "default_collation", "include_default_collation", "message"),
+    [
+        (
+            [_Field("id", "STRING", collation="und:ci")],
+            None,
+            True,
+            "non-default collation",
+        ),
+        (
+            [_Field("id", "STRING")],
+            "und:ci",
+            True,
+            "non-default collation",
+        ),
+        (
+            [SimpleNamespace(name="id", field_type="STRING", mode="REQUIRED")],
+            None,
+            True,
+            "could not determine collation metadata",
+        ),
+        (
+            [_Field("id", "STRING")],
+            None,
+            False,
+            "could not determine collation metadata",
+        ),
+    ],
+)
+def test_keyed_read_rejects_non_default_or_unknown_string_collation(
+    schema: list[Any],
+    default_collation: str | None,
+    include_default_collation: bool,
+    message: str,
+) -> None:
+    client = _client(
+        schema,
+        default_collation=default_collation,
+        include_default_collation=include_default_collation,
+    )
+
+    with patch.dict(sys.modules, _bigquery_modules(client)):
+        with pytest.raises(ValueError, match=message):
+            fetch_rows_by_keys(_config(), ["id"], [("one",)], ["id"])
+
+    client.query.assert_not_called()
+
+
+def test_keyed_read_checks_raw_bigquery_collation_metadata() -> None:
+    field = SimpleNamespace(
+        name="id",
+        field_type="STRING",
+        mode="REQUIRED",
+        _properties={"collation": "und:ci"},
+    )
+    client = _client([field], include_default_collation=False)
+    client.get_table.return_value._properties = {"defaultCollation": None}
+
+    with patch.dict(sys.modules, _bigquery_modules(client)):
+        with pytest.raises(ValueError, match="non-default collation"):
+            fetch_rows_by_keys(_config(), ["id"], [("one",)], ["id"])
+
+    client.query.assert_not_called()
 
 
 def test_merge_diff_uses_the_fake_keyed_read_and_mirror_replace_stay_unavailable() -> None:
