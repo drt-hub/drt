@@ -1406,6 +1406,11 @@ class SyncConfig(BaseModel):
                 "destination.mode: insert; batch recovery requires a keyed/replay-safe "
                 "destination."
             )
+        if ai.mode == "batch" and self.sync.match_policy != "upsert":
+            raise ValueError(
+                "sync.ai mode: batch cannot be combined with sync.match_policy: "
+                f"{self.sync.match_policy}; a skipped row would discard its paid result."
+            )
         if ai.mode == "batch":
             destination_type = self.destination.type
             if destination_type not in _AI_BATCH_REPLAY_SAFE_DESTINATIONS:

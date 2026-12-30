@@ -587,3 +587,36 @@ def test_dry_run_counts_planned_rows_without_creating_a_batch(tmp_path: Path) ->
     assert result.ai_rows == 1
     assert client.submit_calls == 0
     assert not (tmp_path / ".drt" / "state" / "ai-batch" / "enrich.json").exists()
+
+
+@pytest.mark.parametrize("match_policy", ["update_only", "create_only"])
+def test_batch_refuses_match_policy_that_can_skip_paid_rows(match_policy: str) -> None:
+    with pytest.raises(ValueError, match="match_policy.*paid result"):
+        SyncConfig.model_validate(
+            {
+                "name": "batch_match_policy",
+                "model": "SELECT 1 AS id",
+                "destination": {
+                    "type": "postgres",
+                    "host": "localhost",
+                    "dbname": "db",
+                    "table": "t",
+                    "upsert_key": ["id"],
+                },
+                "sync": {
+                    "match_policy": match_policy,
+                    "ai": {
+                        "provider": "anthropic",
+                        "mode": "batch",
+                        "model": "claude-test",
+                        "prompt": "x",
+                        "output_schema": {
+                            "type": "object",
+                            "properties": {"a": {"type": "string"}},
+                            "required": ["a"],
+                            "additionalProperties": False,
+                        },
+                    },
+                },
+            }
+        )

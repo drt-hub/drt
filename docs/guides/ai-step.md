@@ -15,6 +15,9 @@ fail-closed; they never call the model. `skip_unchanged` requires `sync.ai.key`
 or the destination's `upsert_key`; drt never hashes the whole row and uses the
 configured state's atomic AI sidecar.
 
+Batch mode also refuses `sync.match_policy` other than `upsert`, because a
+skipped row would discard its paid result.
+
 The durable PR 2 sidecar is an additive recovery capability, separate from the
 `skip_unchanged` cache and the frozen state protocol. It stores one atomic,
 sync-scoped pending record under `.drt/state/ai-batch/` for local state, or the
