@@ -61,7 +61,6 @@ from typing import Any, Literal
 
 from drt.config.credentials import resolve_env
 from drt.config.models import ClickHouseDestinationConfig, DestinationConfig, SyncOptions
-from drt.config.query_tags import render_clickhouse_log_comment
 from drt.destinations.base import SyncResult, TablePreparation
 from drt.destinations.row_errors import RowError
 from drt.destinations.sql_utils import (
@@ -2616,8 +2615,6 @@ class ClickHouseDestination:
         )
         if conn_str:
             dsn_kwargs: dict[str, Any] = {"dsn": conn_str}
-            if query_tags is not None:
-                dsn_kwargs["settings"] = {"log_comment": render_clickhouse_log_comment(query_tags)}
             return clickhouse_connect.get_client(**dsn_kwargs)
 
         # Fall back to individual parameters
@@ -2639,6 +2636,4 @@ class ClickHouseDestination:
             "password": password,
             "secure": config.secure,
         }
-        if query_tags is not None:
-            kwargs["settings"] = {"log_comment": render_clickhouse_log_comment(query_tags)}
         return clickhouse_connect.get_client(**kwargs)

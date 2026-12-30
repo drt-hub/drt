@@ -19,7 +19,6 @@ from typing import Any
 
 from drt.config.credentials import ClickHouseProfile, ProfileConfigLike
 from drt.config.models import RetryConfig
-from drt.config.query_tags import render_clickhouse_log_comment, render_comment_header
 from drt.destinations.retry import with_retry
 from drt.sources.base import (
     HookExecutionStatement,
@@ -107,9 +106,9 @@ class ClickHouseSource:
         (``--limit`` / ``--fail-fast``, #775/#774) does not leave an
         unconsumed HTTP response on a client about to be closed under it.
 
-        ``query_tags`` sets ClickHouse's bounded ``log_comment`` setting,
-        which lands in ``system.query_log``, in addition to the SQL-comment
-        fallback (#768).
+        ClickHouse uses the SQL-comment fallback for query tags.  Native
+        ``log_comment`` is intentionally not set because readonly users and
+        constrained settings can reject otherwise valid queries.
         """
         assert isinstance(config, ClickHouseProfile)
 
@@ -163,12 +162,6 @@ class ClickHouseSource:
     ) -> list[HookStatementOutcome]:
         assert isinstance(profile, ClickHouseProfile)
         holder: dict[str, Any] = {}
-        phase = str(context["phase"])
-        log_comment = (
-            render_comment_header({**query_tags, "hook_phase": phase})
-            if query_tags is not None
-            else None
-        )
 
         def connect() -> Any:
             holder["client"] = (
@@ -180,8 +173,6 @@ class ClickHouseSource:
 
         def execute(client: Any, sql: str, timeout: float) -> None:
             settings: dict[str, Any] = {"max_execution_time": max(1, int(timeout))}
-            if log_comment is not None:
-                settings["log_comment"] = log_comment
             client.command(
                 sql,
                 settings=settings,
@@ -217,6 +208,4 @@ class ClickHouseSource:
             "username": config.user,
             "password": password,
         }
-        if query_tags is not None:
-            kwargs["settings"] = {"log_comment": render_clickhouse_log_comment(query_tags)}
         return clickhouse_connect.get_client(**kwargs)

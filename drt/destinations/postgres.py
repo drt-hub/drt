@@ -39,7 +39,10 @@ from drt.config.models import (
     PostgresDestinationConfig,
     SyncOptions,
 )
-from drt.config.query_tags import render_postgres_application_name
+from drt.config.query_tags import (
+    postgres_application_name_is_available,
+    render_postgres_application_name,
+)
 from drt.destinations._serializer import serialize_complex_value
 from drt.destinations.base import SyncResult
 from drt.destinations.sql_base import (
@@ -1907,7 +1910,7 @@ class PostgresDestination(BaseSqlDestination):
         )
         if conn_str:
             dsn_kwargs: dict[str, Any] = {}
-            if query_tags is not None:
+            if query_tags is not None and postgres_application_name_is_available(conn_str):
                 dsn_kwargs["application_name"] = render_postgres_application_name(query_tags)
             return psycopg2.connect(conn_str, **dsn_kwargs)
 
@@ -1929,7 +1932,7 @@ class PostgresDestination(BaseSqlDestination):
             "user": user,
             "password": password,
         }
-        if query_tags is not None:
+        if query_tags is not None and postgres_application_name_is_available(None):
             kwargs["application_name"] = render_postgres_application_name(query_tags)
 
         if config.ssl and config.ssl.enabled:

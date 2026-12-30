@@ -9,8 +9,10 @@ import pytest
 from drt.config.base import QueryTaggingConfig
 from drt.config.query_tags import (
     build_query_tags,
+    mysql_program_name_from_connection_string,
     new_run_id,
     normalize_bigquery_label,
+    postgres_application_name_is_available,
     render_clickhouse_log_comment,
     render_comment_header,
     render_mysql_program_name,
@@ -115,3 +117,31 @@ def test_native_tag_renderers_bound_and_escape_values(renderer, limit) -> None:
     assert ";" not in rendered
     assert "\n" not in rendered
     assert "\x00" not in rendered
+
+
+def test_postgres_native_tag_yields_to_pgappname(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PGAPPNAME", "user-app")
+
+    assert postgres_application_name_is_available(None) is False
+
+
+def test_postgres_native_tag_yields_to_connection_string_application_name() -> None:
+    assert (
+        postgres_application_name_is_available(
+            "postgresql://user:password@localhost/db?application_name=user-app"
+        )
+        is False
+    )
+
+
+def test_postgres_native_tag_is_disabled_for_an_opaque_connection_string() -> None:
+    assert postgres_application_name_is_available("not a libpq dsn") is False
+
+
+def test_mysql_program_name_is_read_from_connection_string() -> None:
+    assert (
+        mysql_program_name_from_connection_string(
+            "mysql://user:password@localhost/db?program_name=user-app"
+        )
+        == "user-app"
+    )

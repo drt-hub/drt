@@ -110,16 +110,16 @@ def test_mysql_source_and_destination_use_program_name(monkeypatch) -> None:
     assert "program_name" not in driver.connect.call_args.kwargs
 
 
-def test_clickhouse_source_and_destination_use_log_comment(monkeypatch) -> None:
+def test_clickhouse_source_and_destination_do_not_set_log_comment(monkeypatch) -> None:
     driver = MagicMock()
     monkeypatch.setitem(sys.modules, "clickhouse_connect", driver)
 
     ClickHouseSource()._connect(_clickhouse_profile(), query_tags={"sync": "users"})
-    assert driver.get_client.call_args.kwargs["settings"]["log_comment"] == "drt sync=users"
+    assert "settings" not in driver.get_client.call_args.kwargs
 
     driver.get_client.reset_mock()
     ClickHouseDestination._connect(_clickhouse_destination(), query_tags={"sync": "users"})
-    assert driver.get_client.call_args.kwargs["settings"]["log_comment"] == "drt sync=users"
+    assert "settings" not in driver.get_client.call_args.kwargs
 
     driver.get_client.reset_mock()
     ClickHouseSource()._connect(_clickhouse_profile())

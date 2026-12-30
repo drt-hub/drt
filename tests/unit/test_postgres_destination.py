@@ -1360,6 +1360,33 @@ def test_pg_dialect_connect_delegates_to_connect(monkeypatch: Any) -> None:
     assert calls["kwargs"] == {"query_tags": {"sync": "users"}}
 
 
+def test_pg_connection_string_application_name_is_not_overwritten(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv(
+        "PG_DSN", "postgresql://user:password@localhost/db?application_name=user-app"
+    )
+    config = _config(
+        connection_string_env="PG_DSN",
+        host=None,
+        dbname=None,
+    )
+    with patch("psycopg2.connect") as connect:
+        PostgresDestination._connect(config, query_tags={"sync": "s"})
+
+    connect.assert_called_once_with(
+        "postgresql://user:password@localhost/db?application_name=user-app"
+    )
+
+
+def test_pgappname_is_not_overwritten_by_destination(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("PGAPPNAME", "user-app")
+    with patch("psycopg2.connect") as connect:
+        PostgresDestination._connect(_config(), query_tags={"sync": "s"})
+
+    assert "application_name" not in connect.call_args.kwargs
+
+
 def test_pg_qualify_ident_delegates_to_module_fn() -> None:
     d = PostgresDestination()
     assert d._qualify_ident("public.scores") == _qualified_ident("public.scores")

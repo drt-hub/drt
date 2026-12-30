@@ -30,7 +30,10 @@ from typing import Any
 from drt.config.credentials import resolve_env
 from drt.config.hooks import HookSqlValidationError, validate_mysql_hook_sql_shape
 from drt.config.models import DestinationConfig, MySQLDestinationConfig, SyncOptions
-from drt.config.query_tags import render_mysql_program_name
+from drt.config.query_tags import (
+    mysql_program_name_from_connection_string,
+    render_mysql_program_name,
+)
 from drt.destinations._serializer import serialize_complex_value
 from drt.destinations.base import SyncResult
 from drt.destinations.sql_base import (
@@ -1802,7 +1805,10 @@ class MySQLDestination(BaseSqlDestination):
                 kwargs["read_timeout"] = read_timeout
             if write_timeout is not None:
                 kwargs["write_timeout"] = write_timeout
-            if query_tags is not None:
+            user_program_name = mysql_program_name_from_connection_string(conn_str)
+            if user_program_name is not None:
+                kwargs["program_name"] = user_program_name
+            elif query_tags is not None:
                 kwargs["program_name"] = render_mysql_program_name(query_tags)
             return pymysql.connect(**kwargs)
 

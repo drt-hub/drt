@@ -48,6 +48,17 @@ def _fake_connection() -> MagicMock:
     return conn
 
 
+def test_connection_string_program_name_is_not_overwritten(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("MYSQL_DSN", "mysql://user:password@localhost/db?program_name=user-app")
+    config = _config(connection_string_env="MYSQL_DSN", host=None, dbname=None)
+    fake_pymysql = MagicMock()
+    monkeypatch.setitem(__import__("sys").modules, "pymysql", fake_pymysql)
+
+    MySQLDestination._connect(config, query_tags={"sync": "s"})
+
+    assert fake_pymysql.connect.call_args.kwargs["program_name"] == "user-app"
+
+
 # ---------------------------------------------------------------------------
 # Config validation
 # ---------------------------------------------------------------------------

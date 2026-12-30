@@ -21,8 +21,10 @@ Pure, no I/O — safe to call from ``engine/sync.py``'s Rust-boundary.
 
 from __future__ import annotations
 
+import os
 import re
 import uuid
+from urllib.parse import parse_qs, urlparse
 
 _COMMENT_UNSAFE = re.compile(r"\*/|/\*|;|[\r\n]")
 _NATIVE_CONTROL_UNSAFE = re.compile(r"[\x00-\x1f\x7f]")
@@ -105,9 +107,34 @@ def render_postgres_application_name(tags: dict[str, str]) -> str:
     return _bounded_native_tag(tags, 63)
 
 
+def postgres_application_name_is_available(connection_string: str | None) -> bool:
+    """Return whether drt may supply PostgreSQL's native application name.
+
+    libpq gives an explicit DSN value and ``PGAPPNAME`` precedence over a
+    keyword passed to ``psycopg2.connect``.  If the DSN cannot be inspected,
+    preserve the user's connection unchanged rather than risk overwriting it.
+    """
+    if "PGAPPNAME" in os.environ:
+        return False
+    if not connection_string:
+        return True
+    try:
+        from psycopg2.extensions import parse_dsn
+
+        return "application_name" not in parse_dsn(connection_string)
+    except Exception:  # noqa: BLE001 — preserving an opaque user DSN is safest
+        return False
+
+
 def render_mysql_program_name(tags: dict[str, str]) -> str:
     """Render PyMySQL's bounded ``program_name`` connection attribute."""
     return _bounded_native_tag(tags, 255)
+
+
+def mysql_program_name_from_connection_string(connection_string: str) -> str | None:
+    """Return a user-supplied MySQL URL ``program_name``, if present."""
+    values = parse_qs(urlparse(connection_string).query, keep_blank_values=True).get("program_name")
+    return values[-1] if values else None
 
 
 def render_clickhouse_log_comment(tags: dict[str, str]) -> str:

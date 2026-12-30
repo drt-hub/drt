@@ -261,7 +261,7 @@ into the destination and cannot be un-sent. See
 ## Notes
 
 - Requires `pip install drt-core[clickhouse]` (uses `clickhouse-connect`)
-- **Query tagging** ([#768](https://github.com/drt-hub/drt/issues/768)): queries get the leading `/* drt app=drt sync=<name> run_id=<id> ... */` comment and ClickHouse's bounded `log_comment` setting by default. The row-write path itself (`client.insert()`) is a streaming API call, but the client-level setting applies to it too; disabled tagging sends neither. See `query_tagging` in `docs/llm/API_REFERENCE.md`.
+- **Query tagging** ([#768](https://github.com/drt-hub/drt/issues/768)): queries get the leading `/* drt app=drt sync=<name> run_id=<id> ... */` comment. ClickHouse's native `log_comment` setting is not changed, so readonly and constrained-setting users retain the same query behavior; disabled tagging sends no comment. See `query_tagging` in `docs/llm/API_REFERENCE.md`.
 - Each record is inserted individually to enable row-level error tracking (consistent with PostgreSQL and MySQL destination patterns)
 - For deduplication on the INSERT path, **create the destination table with `ReplacingMergeTree`**, or set `manage_table: true` so drt creates it from `upsert_key`
 - `drt test` validators (row_count, not_null, freshness, unique, accepted_values, query) work with ClickHouse

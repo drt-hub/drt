@@ -19,7 +19,10 @@ from typing import Any, Literal
 
 from drt.config.credentials import PostgresProfile, ProfileConfigLike, resolve_env
 from drt.config.models import RetryConfig
-from drt.config.query_tags import render_postgres_application_name
+from drt.config.query_tags import (
+    postgres_application_name_is_available,
+    render_postgres_application_name,
+)
 from drt.destinations.retry import with_retry
 from drt.sources.base import (
     HookExecutionStatement,
@@ -311,7 +314,7 @@ class PostgresSource:
             "user": config.user,
             "password": password,
         }
-        if query_tags is not None:
+        if query_tags is not None and postgres_application_name_is_available(None):
             kwargs["application_name"] = render_postgres_application_name(query_tags)
         return psycopg2.connect(**kwargs)
 

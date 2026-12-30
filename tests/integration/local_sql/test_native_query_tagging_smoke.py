@@ -13,7 +13,6 @@ from drt.config.models import (
     PostgresDestinationConfig,
 )
 from drt.config.query_tags import (
-    render_clickhouse_log_comment,
     render_mysql_program_name,
     render_postgres_application_name,
 )
@@ -109,7 +108,7 @@ def test_mysql_native_program_name_is_visible_to_sources_and_destinations() -> N
             destination_conn.close()
 
 
-def test_clickhouse_native_log_comment_is_visible_to_sources_and_destinations() -> None:
+def test_clickhouse_tagged_queries_work_for_readonly_users() -> None:
     require_docker()
     clickhouse_connect = pytest.importorskip("clickhouse_connect")
     containers = pytest.importorskip("testcontainers.core.container")
@@ -160,10 +159,27 @@ def test_clickhouse_native_log_comment_is_visible_to_sources_and_destinations() 
         source_client = ClickHouseSource()._connect(profile, query_tags=tags)
         destination_client = ClickHouseDestination._connect(destination_config, query_tags=tags)
         try:
-            expected = render_clickhouse_log_comment(tags)
             for client in (source_client, destination_client):
-                actual = client.query("SELECT getSetting('log_comment')").result_rows[0][0]
-                assert actual == expected
+                assert client.query("SELECT 1").result_rows[0][0] == 1
+
+            source_client.command(
+                "CREATE USER IF NOT EXISTS drt_readonly "
+                "IDENTIFIED WITH plaintext_password BY 'readonlypass' SETTINGS readonly = 1"
+            )
+            source_client.command("GRANT SELECT ON *.* TO drt_readonly")
+            readonly_profile = ClickHouseProfile(
+                type="clickhouse",
+                host=host,
+                port=port,
+                database="default",
+                user="drt_readonly",
+                password="readonlypass",
+            )
+            readonly_client = ClickHouseSource()._connect(readonly_profile, query_tags=tags)
+            try:
+                assert readonly_client.query("SELECT 1").result_rows[0][0] == 1
+            finally:
+                readonly_client.close()
         finally:
             source_client.close()
             destination_client.close()
