@@ -294,6 +294,11 @@ into managed-table schema reconciliation and are retained in DLQ records for
 replay. Cache sidecars continue to store the validated AI object rather than
 the destination-shaped row.
 
+drt checks the mapping against the output schema, not against the destination
+table. A column whose type cannot hold the value fails at write time, after the
+model has been called. Before a large run, try one row with
+`drt run --select <sync> --limit 1`.
+
 ### Run-level narrative snapshot and chunk/reduce seam (ADR 0032, slices 2–3)
 
 `sync.ai.narrative` is currently a snapshot-and-plan capability only. A
