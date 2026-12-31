@@ -202,7 +202,32 @@ def test_ai_preview_provider_failure_uses_safe_error_surface(
     assert "private prompt" not in result.output
     assert "private model output" not in result.output
     if output_format == "json":
-        assert json.loads(result.output) == {"error": "provider_error"}
+        assert json.loads(result.output) == {
+            "error": "provider_error",
+            "error_category": "provider",
+        }
+
+
+@pytest.mark.parametrize("output_format", ["text", "json"])
+def test_ai_preview_redacts_dsn_exception_text(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: object, output_format: str
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    _wire_project(monkeypatch, [_sync()])
+    dsn = "postgresql://preview_user:super-secret-password@db.internal:5432/app"
+    monkeypatch.setattr(
+        command, "preview_ai", Mock(side_effect=RuntimeError(f"provider failed: {dsn}"))
+    )
+
+    result = runner.invoke(app, ["ai-preview", "preview", "--output", output_format])
+
+    assert result.exit_code == 1
+    assert "super-secret-password" not in result.output
+    assert dsn not in result.output
+    if output_format == "json":
+        payload = json.loads(result.output)
+        assert payload["error_category"] == "provider"
+        assert "redacted" in payload["error"]
 
 
 def test_print_ai_preview_json_is_machine_readable(monkeypatch: pytest.MonkeyPatch) -> None:

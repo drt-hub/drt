@@ -8,10 +8,12 @@ destination write surface.
 
 from __future__ import annotations
 
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from itertools import islice
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from drt.ai import AiClient, AiOutcome, AiRequest, get_ai_client
 from drt.config.ai_prompt import load_context_blocks, load_prompt_file
@@ -43,6 +45,25 @@ from drt.templates.renderer import render_sandboxed_template
 
 AI_PREVIEW_DEFAULT_ROWS = 5
 AI_PREVIEW_HARD_MAX_ROWS = 20
+AiPreviewErrorStage = Literal["config", "source", "lookup", "provider"]
+
+
+class AiPreviewError(ValueError):
+    """A preview failure tagged with its fixed, safe output category."""
+
+    def __init__(self, stage: AiPreviewErrorStage, message: str) -> None:
+        self.stage = stage
+        super().__init__(message)
+
+
+@contextmanager
+def _preview_stage(stage: AiPreviewErrorStage) -> Iterator[None]:
+    try:
+        yield
+    except AiPreviewError:
+        raise
+    except Exception as exc:  # noqa: BLE001 - convert at the preview boundary
+        raise AiPreviewError(stage, str(exc)) from exc
 
 
 @dataclass(frozen=True)
@@ -119,33 +140,36 @@ def _post_transform_rows(
                 "capability. Use `drt run` or a source with server-side incremental filtering."
             )
 
-    query = resolve_model_ref(
-        sync.model,
-        project_dir,
-        profile,
-        cursor_field=cursor_field,
-        last_cursor_value=cursor_value,
-        vars=vars,
-        dbt_relation_name=sync._dbt_relation_name,
-        dbt_manifest_resolved=sync._dbt_contract_resolved,
-    )
-    if sync.sync.mode == "incremental":
-        records_iter = _staged_source_iter(
-            source,
-            query,
+    with _preview_stage("config"):
+        query = resolve_model_ref(
+            sync.model,
+            project_dir,
             profile,
-            cursor_value=cursor_value,
-            incremental=True,
-            query_tags=None,
+            cursor_field=cursor_field,
+            last_cursor_value=cursor_value,
+            vars=vars,
+            dbt_relation_name=sync._dbt_relation_name,
+            dbt_manifest_resolved=sync._dbt_contract_resolved,
         )
-    else:
-        records_iter = source.extract(query, profile, query_tags=None)
+    with _preview_stage("source"):
+        if sync.sync.mode == "incremental":
+            records_iter = _staged_source_iter(
+                source,
+                query,
+                profile,
+                cursor_value=cursor_value,
+                incremental=True,
+                query_tags=None,
+            )
+        else:
+            records_iter = source.extract(query, profile, query_tags=None)
 
     lookup_maps: dict[str, tuple[LookupConfig, dict[tuple[Any, ...], Any]]] = {}
     lookups = getattr(sync.destination, "lookups", None)
     if lookups:
-        for column, config in lookups.items():
-            lookup_maps[column] = (config, build_lookup_map(sync.destination, config))
+        with _preview_stage("lookup"):
+            for column, config in lookups.items():
+                lookup_maps[column] = (config, build_lookup_map(sync.destination, config))
 
     contract = sync.contract if sync.columns is not None else None
     contract_checked = False
@@ -157,7 +181,8 @@ def _post_transform_rows(
         # consume the configured batch_size (often 100) before this command
         # noticed that it only needed a few rows.
         remaining = rows - len(transformed)
-        raw_batch = next(batch(islice(records_iter, remaining), sync.sync.batch_size), [])
+        with _preview_stage("source"):
+            raw_batch = next(batch(islice(records_iter, remaining), sync.sync.batch_size), [])
         if not raw_batch:
             break
         record_batch = [dict(record) for record in raw_batch]
@@ -174,12 +199,14 @@ def _post_transform_rows(
             record_batch = drop_extra_columns(record_batch, sync.columns)
 
         if lookup_maps:
-            record_batch, _errors, lookup_fatal = apply_lookups(
-                record_batch, lookup_maps, sync.sync.on_error
-            )
+            with _preview_stage("lookup"):
+                record_batch, _errors, lookup_fatal = apply_lookups(
+                    record_batch, lookup_maps, sync.sync.on_error
+                )
             if lookup_fatal:
-                raise ValueError(
-                    "AI preview stopped because a destination lookup failed under on_error=fail."
+                raise AiPreviewError(
+                    "lookup",
+                    "AI preview stopped because a destination lookup failed under on_error=fail.",
                 )
             if not record_batch:
                 continue
@@ -217,99 +244,119 @@ def preview_ai(
     """Generate a bounded AI sample without any delivery or durable side effect."""
     ai_config = sync.sync.ai
     if ai_config is None:
-        raise ValueError("AI preview requires a sync.ai configuration.")
+        raise AiPreviewError("config", "AI preview requires a sync.ai configuration.")
     if ai_config.mode == "batch":
-        raise ValueError(
+        raise AiPreviewError(
+            "config",
             "AI preview supports only sync.ai.mode: realtime; batch mode is never submitted "
-            "by `drt ai-preview`."
+            "by `drt ai-preview`.",
         )
     if ai_config.narrative is not None:
-        raise ValueError(
+        raise AiPreviewError(
+            "config",
             "AI preview does not support sync.ai.narrative; narrative is a separate run-level "
-            "capability and is not generated by this CLI-only command."
+            "capability and is not generated by this CLI-only command.",
         )
     if rows < 1:
-        raise ValueError("--rows must be a positive integer.")
+        raise AiPreviewError("config", "--rows must be a positive integer.")
     if rows > AI_PREVIEW_HARD_MAX_ROWS:
-        raise ValueError(f"--rows cannot exceed the hard maximum of {AI_PREVIEW_HARD_MAX_ROWS}.")
+        raise AiPreviewError(
+            "config", f"--rows cannot exceed the hard maximum of {AI_PREVIEW_HARD_MAX_ROWS}."
+        )
     if rows > ai_config.max_rows:
-        raise ValueError(
+        raise AiPreviewError(
+            "config",
             f"--rows {rows} exceeds sync.ai.max_rows={ai_config.max_rows}; "
-            "lower --rows or raise the configured guard."
+            "lower --rows or raise the configured guard.",
         )
 
-    prompt_template = ai_config.prompt
-    if ai_config.prompt_file is not None:
-        prompt_template = load_prompt_file(
-            project_dir,
-            ai_config.prompt_file,
-            expected=ai_config._prompt_file_info,
-        ).text
-    if ai_config.context:
-        ai_config._context_info = load_context_blocks(
-            project_dir,
-            ai_config.context,
-            expected=ai_config._context_info or None,
-        )
-    assert prompt_template is not None
+    with _preview_stage("config"):
+        prompt_template = ai_config.prompt
+        if ai_config.prompt_file is not None:
+            prompt_template = load_prompt_file(
+                project_dir,
+                ai_config.prompt_file,
+                expected=ai_config._prompt_file_info,
+            ).text
+        if ai_config.context:
+            ai_config._context_info = load_context_blocks(
+                project_dir,
+                ai_config.context,
+                expected=ai_config._context_info or None,
+            )
+    if prompt_template is None:
+        raise AiPreviewError("config", "AI preview requires a prompt or prompt_file.")
 
-    prepared = _post_transform_rows(
-        sync,
-        source,
-        profile,
-        project_dir,
-        vars,
-        rows,
-        state_manager,
-        watermark_storage,
-    )
-    adapter = ai_client or get_ai_client(ai_config)
-    ensure_available = getattr(adapter, "ensure_available", None)
-    if callable(ensure_available):
-        ensure_available(ai_config)
+    with _preview_stage("config"):
+        prepared = _post_transform_rows(
+            sync,
+            source,
+            profile,
+            project_dir,
+            vars,
+            rows,
+            state_manager,
+            watermark_storage,
+        )
+    with _preview_stage("provider"):
+        adapter = ai_client or get_ai_client(ai_config)
+        ensure_available = getattr(adapter, "ensure_available", None)
+        if callable(ensure_available):
+            ensure_available(ai_config)
 
     if not prepared:
         return AiPreviewResult(sync.name, (), 0, ai_config.max_output_tokens)
 
-    limiter = _ai_limiter(ai_config, sync.sync)
-    input_limit_enabled = _ai_input_token_limit_enabled(ai_config)
+    with _preview_stage("config"):
+        limiter = _ai_limiter(ai_config, sync.sync)
+    preview_retry = sync.sync.retry.model_copy(update={"max_attempts": 1})
+    with _preview_stage("config"):
+        input_limit_enabled = _ai_input_token_limit_enabled(ai_config)
     requests: list[AiRequest] = []
     input_tokens = 0
     # This is a complete preflight: no generation happens until every selected
     # row has rendered and the aggregate input budget has passed.
     for record in prepared:
-        prompt = render_sandboxed_template(prompt_template, record)
-        request = adapter.render_request(ai_config, prompt)
+        with _preview_stage("config"):
+            prompt = render_sandboxed_template(prompt_template, record)
+            request = adapter.render_request(ai_config, prompt)
         request = replace(request, max_output_tokens=ai_config.max_output_tokens)
         if input_limit_enabled:
-            estimate = _estimate_ai_tokens_with_policy(adapter, request, sync.sync.retry, limiter)
+            with _preview_stage("provider"):
+                estimate = _estimate_ai_tokens_with_policy(adapter, request, preview_retry, limiter)
             if estimate < 0:
-                raise ValueError(
+                raise AiPreviewError(
+                    "provider",
                     "AI preview could not establish a safe input-token estimate; "
-                    "no model call was made."
+                    "no model call was made.",
                 )
             input_tokens += estimate
             if input_tokens > ai_config.max_input_tokens:
-                raise ValueError(
+                raise AiPreviewError(
+                    "config",
                     "sync.ai.max_input_tokens guard tripped before model spend: "
                     f"{input_tokens} estimated tokens exceeds "
-                    f"max_input_tokens={ai_config.max_input_tokens}."
+                    f"max_input_tokens={ai_config.max_input_tokens}.",
                 )
         requests.append(request)
 
     outputs: list[dict[str, Any]] = []
     for index, request in enumerate(requests, start=1):
-        outcome: AiOutcome = _generate_ai_with_policy(adapter, request, sync.sync.retry, limiter)
+        with _preview_stage("provider"):
+            outcome: AiOutcome = _generate_ai_with_policy(adapter, request, preview_retry, limiter)
         if outcome.kind != "success" or outcome.output is None:
             category = outcome.error_category or outcome.kind
-            raise ValueError(f"AI preview row {index} failed: {category}.")
+            raise AiPreviewError("provider", f"AI preview row {index} failed: {category}.")
         if outcome.usage is not None and outcome.usage.output_tokens > ai_config.max_output_tokens:
-            raise ValueError(
+            raise AiPreviewError(
+                "provider",
                 f"AI preview row {index} exceeded sync.ai.max_output_tokens="
-                f"{ai_config.max_output_tokens}; no output was shown."
+                f"{ai_config.max_output_tokens}; no output was shown.",
             )
         if not _ai_output_is_valid(outcome.output, ai_config.output_schema):
-            raise ValueError(f"AI preview row {index} failed sync.ai.output_schema validation.")
+            raise AiPreviewError(
+                "provider", f"AI preview row {index} failed sync.ai.output_schema validation."
+            )
         outputs.append(dict(outcome.output))
 
     return AiPreviewResult(

@@ -29,11 +29,13 @@ drt ai-preview classify_users --rows 3 --output json
 ```
 
 The default sample is 5 rows and the hard maximum is 20. `--rows` caps model
-calls and rows read from the returned result. It does not add a SQL limit: the
-source query still runs as it would for `drt run`, so a warehouse may scan and
-bill the full query. Destination lookup tables are read as they are for
-`drt run`. The command accepts only `sync.ai.mode: realtime`; it rejects batch
-mode and `sync.ai.narrative` before reading the source or calling a provider.
+calls and rows read from the returned result. Each selected row gets exactly
+one provider attempt; preview never retries, even when the sync retry policy
+allows retries. It does not add a SQL limit: the source query still runs as it
+would for `drt run`, so a warehouse may scan and bill the full query.
+Destination lookup tables are read as they are for `drt run`. The command
+accepts only `sync.ai.mode: realtime`; it rejects batch mode and
+`sync.ai.narrative` before reading the source or calling a provider.
 It uses the real row order:
 
 ```text

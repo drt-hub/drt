@@ -479,6 +479,24 @@ def test_preview_provider_failure_does_not_leak_prompt_or_output(tmp_path: Path)
     assert secret_output not in str(exc_info.value)
 
 
+def test_preview_does_not_retry_a_retryable_provider_failure(tmp_path: Path) -> None:
+    sync = _sync(tmp_path)
+    sync.sync.retry.max_attempts = 3
+    client = FakeAiClient(outcome=AiOutcome("retryable", error_category="rate_limit"))
+
+    with pytest.raises(ValueError, match="rate_limit"):
+        preview_ai(
+            sync,
+            FakeSource([{"id": 1, "name": "Ada", "email": "ada@example.com"}]),
+            object(),
+            tmp_path,
+            rows=1,
+            ai_client=client,
+        )
+
+    assert client.generated == 1
+
+
 def test_preview_rejects_unknown_token_estimate_before_generation(tmp_path: Path) -> None:
     client = FakeAiClient(
         estimated_tokens=-1,
