@@ -577,9 +577,7 @@ def _preflight_ai(
     contract_checked = False
     mask_fields_checked = False
     plan_payload_max_rows = sync.sync._plan_payload_max_rows
-    plan_snapshot: list[dict[str, Any]] | None = (
-        [] if plan_payload_max_rows is not None else None
-    )
+    plan_snapshot: list[dict[str, Any]] | None = [] if plan_payload_max_rows is not None else None
     for raw_batch in batch(records_iter, sync.sync.batch_size):
         extracted_rows += len(raw_batch)
         record_batch = [dict(record) for record in raw_batch]
@@ -1917,6 +1915,9 @@ def run_sync(
     ai_config = sync.sync.ai
     if generate_ai and ai_config is not None:
         ensure_ai_review_write_policy(sync.sync)
+        # The pre-generation checks must not depend on the caller having set a cap.
+        if sync.sync._plan_payload_max_rows is None:
+            sync.sync._plan_payload_max_rows = 10_000
     if (
         ai_config is not None
         and ai_config.mode == "batch"
