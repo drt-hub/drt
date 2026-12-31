@@ -90,6 +90,21 @@ from drt.config.hooks import SyncHooksConfig
 
 _DURATION_JSON_PATTERN = DURATION_JSON_PATTERN
 
+# Anthropic batch results can be replayed after a process crash or an expired
+# delivery lease. Keep this an explicit allowlist: only destinations whose
+# normal write statement converges on the configured key may receive replayed
+# rows. PostgreSQL and DuckDB use keyed ON CONFLICT (DuckDB also requires the
+# exact target constraint); Snowflake, BigQuery and Databricks use keyed MERGE;
+# SQL Server uses key-matching UPDATE/INSERT and requires the exact constraint.
+# MySQL is intentionally excluded: ON DUPLICATE KEY UPDATE uses whichever
+# unique key happens to fire, not the configured upsert_key.
+_AI_BATCH_REPLAY_SAFE_DESTINATIONS = frozenset(
+    {"postgres", "duckdb", "snowflake", "bigquery", "databricks", "sqlserver"}
+)
+_AI_BATCH_REPLAY_SAFE_MERGE_DESTINATIONS = frozenset(
+    {"duckdb", "snowflake", "bigquery", "databricks", "sqlserver"}
+)
+
 
 def _find_backfill_like_unknown_key(value: Any, known_fields: Iterable[str]) -> str | None:
     """Return a likely misspelling of backfill without making models strict."""
@@ -1368,6 +1383,11 @@ class SyncConfig(BaseModel):
         ai = self.sync.ai
         if ai is None:
             return self
+        if ai.mode == "batch" and self.sync.hooks is not None:
+            raise ValueError(
+                "sync.ai mode: batch cannot be combined with sync.hooks; refuse hooks "
+                "before extraction or provider calls."
+            )
         if self.sync.mode in ("replace", "mirror"):
             raise ValueError(
                 f"sync.ai cannot be combined with sync.mode: {self.sync.mode}; "
@@ -1386,6 +1406,32 @@ class SyncConfig(BaseModel):
                 "destination.mode: insert; batch recovery requires a keyed/replay-safe "
                 "destination."
             )
+        if ai.mode == "batch" and self.sync.match_policy != "upsert":
+            raise ValueError(
+                "sync.ai mode: batch cannot be combined with sync.match_policy: "
+                f"{self.sync.match_policy}; a skipped row would discard its paid result."
+            )
+        if ai.mode == "batch":
+            destination_type = self.destination.type
+            if destination_type not in _AI_BATCH_REPLAY_SAFE_DESTINATIONS:
+                raise ValueError(
+                    "sync.ai mode: batch requires an explicitly allowlisted SQL destination "
+                    "with keyed upsert/merge replay safety; "
+                    f"destination type {destination_type!r} is not supported."
+                )
+            if not getattr(self.destination, "upsert_key", None):
+                raise ValueError(
+                    "sync.ai mode: batch requires destination.upsert_key so replayed rows "
+                    "converge instead of duplicating."
+                )
+            if (
+                destination_type in _AI_BATCH_REPLAY_SAFE_MERGE_DESTINATIONS
+                and getattr(self.destination, "mode", None) != "merge"
+            ):
+                raise ValueError(
+                    "sync.ai mode: batch requires destination.mode: merge with "
+                    "destination.upsert_key."
+                )
         if self.sync.backfill is not None:
             raise ValueError(
                 "sync.ai cannot be combined with sync.backfill; windowed backfill "
@@ -1572,13 +1618,28 @@ class SyncConfig(BaseModel):
 
     @model_validator(mode="after")
     def _check_redshift_supported_shape(self) -> SyncConfig:
-        """Reject Redshift sync modes outside ADR 0029 slice 1."""
+        """Admit only the append-only Redshift slice before extraction."""
         if not isinstance(self.destination, RedshiftDestinationConfig):
             return self
-        if self.sync.mode in {"replace", "mirror"}:
+        if self.destination.mode != "insert":
+            raise ValueError(
+                "Redshift destination.mode: merge is not supported yet; PR slice 2 supports "
+                "only destination.mode: insert."
+            )
+        if self.sync.mode not in {"full", "incremental"}:
             raise ValueError(
                 f"Redshift sync.mode: {self.sync.mode} is not supported yet; "
-                "the Redshift destination is read-only in PR slice 1."
+                "PR slice 2 appends rows and supports only full and incremental syncs."
+            )
+        if self.sync.backfill is not None:
+            raise ValueError(
+                "Redshift sync.backfill is not supported yet; windowed backfill requires "
+                "a Redshift-specific replay design."
+            )
+        if self.sync.hooks is not None:
+            raise ValueError(
+                "Redshift sync.hooks are not supported yet; destination hooks are deferred "
+                "to a later Redshift slice."
             )
         return self
 

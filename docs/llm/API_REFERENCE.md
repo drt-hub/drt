@@ -62,14 +62,18 @@ When enabled, the base payload is `app=drt`, `sync=<name>`, `run_id=<id>`, and t
 | `post_load` hook SQL | `sync_run_id=<engine execution id>`, `hook_phase=post_load` |
 
 The universal fallback is a leading SQL comment that every dialect understands. BigQuery,
-Snowflake, and Databricks additionally get warehouse-native tagging (BigQuery job `labels`,
-Snowflake session `QUERY_TAG`, Databricks `query_tags`), so `INFORMATION_SCHEMA.JOBS` /
-`QUERY_HISTORY` queries can attribute warehouse spend per sync without grepping SQL text.
+Snowflake, Databricks, PostgreSQL, and MySQL additionally get native tagging
+(BigQuery job `labels`, Snowflake session `QUERY_TAG`, Databricks `query_tags`, PostgreSQL
+`application_name`, and MySQL `program_name` connection attributes),
+so the engine's query history/activity views can attribute work per sync without grepping SQL
+text. Native values are sanitized and bounded for each engine; the SQL-comment fallback remains
+in place. ClickHouse, DuckDB, and SQL Server use only the universal comment.
 `sync_run_id` is therefore not emitted on extract, destination load/finalizer, or `pre_extract`
 paths by default. `extra` is merged with drt's base payload and wins on key collisions, except
 that `post_load` always carries the engine's own `sync_run_id`; `run_id` is the query-attribution
 id and `sync_run_id` is the per-sync execution id. Set `query_tagging.enabled: false`
-to turn it off entirely.
+to turn it off entirely. Do not put secrets in `query_tagging.extra`, because tag values may be
+sent in SQL comments or warehouse query metadata.
 
 ### Project vars (#783)
 
@@ -348,9 +352,9 @@ sync:                       # optional: all fields have defaults
     email: hash             # "hash" (SHA-256 hex) | "redact" ("[REDACTED]"); keys reference the DESTINATION-facing name (post field_mappings)
     name: { strategy: truncate, length: 2 }  # object form for parameterised strategies (truncate keeps the first N chars)
     # runs as the last SOURCE-DATA transform (after computed_fields and field_mappings); nulls pass through; works on every destination; source SQL untouched
-  ai:                       # optional (#1406, ADR 0028): realtime execution for `drt run`; MCP/serve require server-owner opt-in
+  ai:                       # optional (#1406, ADR 0028): realtime or one-batch execution for `drt run`; MCP/serve require server-owner opt-in
     provider: anthropic     # anthropic | gemini | openai | openai_compatible | claude_code
-    mode: realtime           # `realtime` or `batch`; batch engine execution remains fail-closed
+    mode: realtime           # `realtime` or `batch`; batch is Anthropic-only and `drt run` only
     model: claude-sonnet-5-5  # required; no permanent default
     prompt: "Classify: {{ row | tojson_safe }}"  # exactly one of prompt / prompt_file
     # prompt_file: prompts/classify-customer.md  # project-relative UTF-8 Jinja file
@@ -360,7 +364,7 @@ sync:                       # optional: all fields have defaults
     skip_unchanged: false   # true requires ai.key or destination.upsert_key
     key: customer_id        # optional stable row identity
     cache_ttl: 7d            # optional sidecar expiry; default: no expiry
-    batch:                    # only with mode: batch; adapter exists, engine execution is not wired
+    batch:                    # only with mode: batch; one provider batch per sync
       max_requests: 10000     # positive, <= 100000; operator bound
       poll_interval: 60s      # positive duration; status-poll interval
     # AnthropicAdapter bounds one streamed results response at 256 MiB total

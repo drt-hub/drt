@@ -1,17 +1,17 @@
 # ADR 0028 — AI enrichment step (`ai:` block)
 
-- **Status:** Accepted 2026-12-14 (owner approved; realtime providers, prompt files, static context, safe AI spans, and experimental `claude_code` shipped in v1.5.0; batch execution remains unimplemented)
+- **Status:** Accepted 2026-12-14 (owner approved; realtime providers, prompt files, static context, safe AI spans, experimental `claude_code`, and the narrow one-batch `drt run` engine slice are implemented)
 - **Issue:** [#1406](https://github.com/drt-hub/drt/issues/1406)
 - **Relates to:** [ADR 0007](0007-protocol-stability-policy.md) (frozen
   Protocols), [ADR 0023](0023-non-idempotent-create-retries.md) (retry safety),
   and [ADR 0024](0024-rust-and-distribution-roadmap.md) (lazy imports and
   optional distribution dependencies).
 
-**Implementation status (2026-12-23):** v1.5.0 implements realtime AI for
+**Implementation status (2026-12-30):** v1.5.0 implements realtime AI for
 Anthropic, OpenAI, OpenAI-compatible endpoints, and Gemini, plus the explicit
 experimental `claude_code` path. No live-provider verification is claimed.
-`mode: batch` is accepted as configuration only and fails closed before source
-extraction or provider calls.
+`mode: batch` is executable only through the narrow `drt run` path described in
+the third amendment; recovery CLI commands remain out of scope.
 
 ## Context
 
@@ -181,13 +181,14 @@ secret redaction rules and the privacy posture of [#696](https://github.com/drt-
 
 ### 6. Later work and explicit non-goals
 
-The following are not v1.5 Phase 1 commitments: Anthropic batch mode, the
+The following are not v1.5 Phase 1 commitments: the recovery CLI for Anthropic
+batch mode, the
 `claude_code` provider, server tools, and Bedrock, Vertex or Foundry provider
 adapters. They may be separate ADRs or amendments after Phase 1 evidence.
 
-**Implementation status (2026-12-23):** This non-goal remains true for batch
-execution. The v1.5.0 configuration seam accepts `mode: batch` but rejects it
-before extraction or provider calls. The `claude_code` amendment below shipped
+**Implementation status (2026-12-30):** The one-batch `drt run` engine path is
+implemented with fake-transport coverage. Recovery CLI commands and live
+provider smoke remain out of scope. The `claude_code` amendment below shipped
 as an explicit experimental opt-in.
 
 `claude_code` is specifically **not planned** until the owner decides. Shared
@@ -500,11 +501,11 @@ listed as **unverified** must not be promoted by a fake-client test.
 
 ## THIRD AMENDMENT (2026-12-15) — Anthropic `mode: batch`
 
-- **Status:** Accepted 2026-12-19 (owner approved the design; the configuration seam shipped in v1.5.0; PRs 2–3 are implemented, while engine wiring remains fail-closed — see the PR breakdown in section 10)
+- **Status:** Accepted 2026-12-19 (owner approved the design; the configuration seam, durable sidecar, Anthropic adapter and narrow `drt run` engine slice are implemented; recovery CLI and live smoke remain out of scope)
 - **Decision owner/date:** The repository owner confirmed on 2026-12-15 that
   Anthropic Message Batches support is a MUST for issue #1406. This amendment
-  decides the design and implementation boundary; it does not claim that the
-  feature is implemented.
+  decides the design and implementation boundary; the engine slice implements
+  the one-batch `drt run` path without broadening the frozen protocols.
 - **Scope:** Add `mode: batch` for `provider: anthropic`. `mode: realtime`
   remains the existing per-row path. Gemini, OpenAI, OpenAI-compatible and
   other providers do not inherit batch support from this amendment; each needs
@@ -516,10 +517,12 @@ listed as **unverified** must not be promoted by a fake-client test.
   again. A known batch ID is persisted before polling so a later process can
   resume reads instead of creating a replacement batch.
 
-**Implementation status (2026-12-23):** The repository validates the batch
-configuration but does not submit, poll, or resume provider batches. `drt run`
-refuses `mode: batch` before extraction and provider calls. No live-provider
-verification is claimed.
+**Implementation status (2026-12-30):** `drt run` submits at most one batch per
+sync after complete extraction and guard checks, persists the provider ID before
+polling, resumes pending results, and delivers them through the normal
+destination path. Unsupported combinations fail before provider calls;
+ambiguous creation is persisted as `submission_unknown`. Recovery CLI and
+live-provider verification are intentionally not included.
 
 ### 1. Anthropic facts verified on 2026-12-15
 
@@ -645,7 +648,7 @@ destination batch and not as a new source abstraction:
 ```text
 extract → lookups → computed_fields → field_mappings → mask
         → render/count/guard eligible rows
-        → create one or more Anthropic batches
+        → create one Anthropic batch
         → poll each known batch ID
         → stream results and map by custom_id
         → validate/merge row.ai
@@ -659,12 +662,10 @@ durable batch sidecar. A custom ID never contains a raw customer key, prompt or
 row value. Duplicate source identities still receive distinct IDs within one
 batch.
 
-The first implementation should keep one logical batch per sync in flight at a
-time. It may split a sync into multiple provider batches when the configured
-request bound or the 100,000/256 MB provider limits require it, but it must
-persist each handle and manifest before moving to the next. This keeps restart
-and destination attribution tractable. Parallel batch submission is deferred
-until measured throughput evidence and a multi-batch recovery protocol exist.
+The first implementation keeps one logical batch per sync in flight and refuses
+inputs that would require multiple provider batches. This keeps restart and
+destination attribution tractable. Parallel or multi-batch submission is
+deferred until measured throughput evidence and a recovery protocol exist.
 
 After a terminal result is mapped, `succeeded` follows the realtime adapter's
 normal text-content, stop-reason, JSON parsing and full-schema validation. A
@@ -675,11 +676,15 @@ only through the existing bounded usage surface.
 `on_error: skip` loads successful rows from a partially successful batch and
 sends each terminal non-success row through the existing row-error/DLQ path;
 the watermark remains capped at the lowest failed row as it is for realtime
-AI. `on_error: fail` does not load successful rows from the current logical
-batch once a row-level AI failure is known, preserving the current engine
-semantics; earlier completed destination batches retain their existing result.
-No batch completion is credited as a successful sync until destination loading,
-observer notification and eligible state persistence have completed.
+AI. `on_error: fail` still loads every successful provider result, but keeps the
+ended sidecar pending when any row failed. A later run replays the same provider
+batch without another paid submission; successful destination writes may repeat,
+so batch mode is at-least-once and is restricted to keyed SQL upsert/merge
+targets. Failed rows remain in the DLQ and the run reports an explicit pending
+batch warning. The operator must fix and rerun, or explicitly discard the
+sidecar after accepting those rows will not be delivered. No batch completion is
+credited as a successful sync until destination loading, observer notification
+and eligible state persistence have completed.
 
 ### 4. Submission, polling and crash recovery
 
@@ -743,11 +748,10 @@ new configuration can consume an old asynchronous result.
 
 The batch API is not an exactly-once destination transaction. A crash after a
 successful destination write but before sidecar completion can still repeat a
-destination write on recovery. Batch mode therefore retains the existing AI
-restriction against append-only destinations and destructive replace/mirror
-modes, and requires the same keyed/replay-safe destination posture as realtime
-AI. The sidecar prevents duplicate model submissions; it cannot manufacture
-exactly-once delivery across Anthropic and an arbitrary destination.
+destination write on recovery. Batch mode therefore uses an explicit allowlist
+of keyed SQL upsert/merge destinations and refuses append-only, blind-create,
+replace, and mirror modes. The sidecar prevents duplicate model submissions; it
+cannot manufacture exactly-once delivery across Anthropic and a destination.
 
 ### 5. Guards, `skip_unchanged`, dry-run, plan and apply
 

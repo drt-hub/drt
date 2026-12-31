@@ -59,7 +59,7 @@ _None._
 | `meta_conversions` | Event/message sink: there is no stored target state to diff. |
 | `mixpanel` | Events and user/people profiles are written through an API that drt cannot read back by key, so there is no plan. |
 | `parquet` | Writes whole files or objects; there are no keyed target rows to diff. |
-| `redshift` | Redshift destination writes are not implemented yet; PR slice 1 only establishes configuration and driver wiring. |
+| `redshift` | Redshift append INSERT is write-only in ADR 0029 PR slice 2; plans and dry-run read-back remain refused because the destination has no target-read capability. |
 | `rest_api` | Generic HTTP endpoint: drt has no read-back contract for it. |
 | `s3` | Writes whole files or objects; there are no keyed target rows to diff. |
 | `sendgrid` | Event/message sink: there is no stored target state to diff. |

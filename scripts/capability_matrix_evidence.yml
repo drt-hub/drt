@@ -73,6 +73,7 @@ destinations:
       - tests/integration/local_sql/test_clickhouse_managed_schema_ignore_smoke.py
       - tests/integration/local_sql/test_clickhouse_runtime_guards_smoke.py
       - tests/integration/local_sql/test_mirror_diff_strategy_smoke.py
+      - tests/integration/local_sql/test_native_query_tagging_smoke.py
     notes:
       - Managed-table schema evolution is dialect-specific; mirror and replace are not managed-table modes.
   postgres:
@@ -107,16 +108,21 @@ destinations:
       - tests/integration/local_sql/test_skip_rollback_dataloss_smoke.py
       - tests/integration/local_sql/test_tracked_mirror_no_ddl_smoke.py
       - tests/integration/local_sql/test_warehouse_state_backend_smoke.py
+      - tests/integration/local_sql/test_native_query_tagging_smoke.py
       - tests/integration/local_sql/__init__.py
       - tests/integration/local_sql/conftest.py
     notes:
       - PostgreSQL declares the post_load SQL-hook capability with transaction-local statement_timeout.
   redshift:
     evidence_tier: unit and driver double
+    cells:
+      write_modes: insert
+      hooks: "no"
     tests:
       - tests/unit/test_redshift_destination.py
+      - tests/integration/local_sql/test_redshift_insert_smoke.py
     notes:
-      - ADR 0029 PR slice 1 establishes config, lazy redshift_connector wiring, validation, SSL defaults, and quoting only; load fails before any connection and writes are not implemented.
+      - ADR 0029 PR slice 2 covers existing-table append INSERT SQL, explicit transaction/rollback lifecycle, whole-batch failure rollback (no row-level skip/replay), bounded parameterized batches, cleanup-failure warnings, and delivery-unknown commit surfacing with driver doubles plus PostgreSQL-compatible local smoke. This is not verified against a live Redshift service; merge, replace, mirror, plans, diff, managed tables, hooks, and backfill remain refused.
   mysql:
     evidence_tier: real local container
     tests:
@@ -137,6 +143,7 @@ destinations:
       - tests/integration/local_sql/test_mysql_destination_hooks_smoke.py
       - tests/integration/local_sql/test_tracked_mirror_no_ddl_smoke.py
       - tests/integration/local_sql/test_warehouse_state_backend_smoke.py
+      - tests/integration/local_sql/test_native_query_tagging_smoke.py
     notes:
       - MySQL post_load uses a second-session KILL QUERY watchdog for DML because max_execution_time covers SELECT only; DDL, transaction-control, and SELECT ... INTO hook statements are rejected. Rollback applies only to transactional tables such as InnoDB; drt does not inspect table engines.
   snowflake:

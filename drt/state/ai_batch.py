@@ -68,6 +68,7 @@ _MAX_JSON_DEPTH = 64
 _MAX_CURSOR_STRING_LENGTH = 1024
 _MAX_OPERATOR_REFERENCE_LENGTH = 256
 _MAX_BATCH_ID_LENGTH = 256
+_PROVIDER_RESULT_RETENTION = timedelta(days=29)
 _ResultT = TypeVar("_ResultT")
 _Clock = Callable[[], datetime]
 
@@ -1083,6 +1084,31 @@ class _BatchStoreMixin:
             raise AiBatchInvalidTransitionError("new batch records must start in prepared state")
 
         def create(current: AiBatchRecord | None) -> tuple[AiBatchRecord, AiBatchRecord]:
+            if current is not None and current.state == "prepared":
+                # A prepared record has never reached the provider. Replace it
+                # atomically so a process crash between create_prepared() and
+                # submission cannot strand every later run behind stale rows.
+                # An unexpired lease still belongs to a live worker and must
+                # not be overwritten.
+                if (
+                    current.lease is not None
+                    and _parse_timestamp(current.lease.expires_at, "lease.expires_at") > self._now()
+                ):
+                    raise AiBatchLeaseError(
+                        "prepared batch recovery record is actively claimed by another process"
+                    )
+                reusable = _replace_record(
+                    record,
+                    now=self._now(),
+                    fencing_token=current.fencing_token + 1,
+                    last_applied_run_id=current.last_applied_run_id,
+                    last_applied_at=current.last_applied_at,
+                    last_applied_batch_id=current.last_applied_batch_id,
+                    last_applied_identity_count=current.last_applied_identity_count,
+                    last_applied_identity_digest=current.last_applied_identity_digest,
+                    audit_trail=current.audit_trail,
+                )
+                return reusable, reusable
             if current is not None and current.state not in {"applied", "expired"}:
                 raise AiBatchAlreadyExistsError(
                     f"sync '{record.sync_name}' already has a batch recovery record"
@@ -1274,6 +1300,11 @@ class _BatchStoreMixin:
                     batch_id=batch_id if to_state == "accepted" else None,
                     lease=current.lease,
                     now=timestamp,
+                    expires_at=(
+                        _timestamp(timestamp + _PROVIDER_RESULT_RETENTION)
+                        if to_state == "ended"
+                        else None
+                    ),
                 )
             return updated, updated
 

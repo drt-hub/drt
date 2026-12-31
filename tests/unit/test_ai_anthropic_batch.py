@@ -828,7 +828,10 @@ def test_batch_lifecycle_over_real_http_with_gzip(monkeypatch: pytest.MonkeyPatc
         def log_message(self, *args: Any) -> None:
             pass
 
-    server = HTTPServer(("127.0.0.1", 0), Handler)
+    try:
+        server = HTTPServer(("127.0.0.1", 0), Handler)
+    except PermissionError:
+        pytest.skip("the test environment does not permit local sockets")
     threading.Thread(target=server.serve_forever, daemon=True).start()
     monkeypatch.setenv(_KEY_ENV, "test-key")
     try:

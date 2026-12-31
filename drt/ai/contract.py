@@ -235,6 +235,8 @@ def ensure_ai_execution_allowed(
     if ai is None or not isinstance(ai, AiConfig):
         return
     if ai.narrative is not None:
+        if dry_run:
+            return
         raise ValueError(
             "sync.ai.narrative execution is not implemented yet; no source extraction or "
             "provider call was made."
