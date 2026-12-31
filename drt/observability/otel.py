@@ -184,21 +184,19 @@ def _resolve_otel_settings(
             or os.environ.get("OTEL_EXPORTER_OTLP_PROTOCOL")
             or _DEFAULT_OTLP_PROTOCOL
         )
-        return (
-            _OtelSettings(
-                traces=_SignalSettings(
-                    endpoint=config.otel.endpoint,
-                    headers=dict(config.otel.headers),
-                    protocol=trace_protocol,
-                ),
-                metrics=_SignalSettings(
-                    endpoint=config.otel.endpoint,
-                    headers=dict(config.otel.headers),
-                    protocol=metric_protocol,
-                ),
-                service_name=config.otel.service_name or _DEFAULT_SERVICE_NAME,
-                span_processor=config.otel.span_processor,
-            )
+        return _OtelSettings(
+            traces=_SignalSettings(
+                endpoint=config.otel.endpoint,
+                headers=dict(config.otel.headers),
+                protocol=trace_protocol,
+            ),
+            metrics=_SignalSettings(
+                endpoint=config.otel.endpoint,
+                headers=dict(config.otel.headers),
+                protocol=metric_protocol,
+            ),
+            service_name=config.otel.service_name or _DEFAULT_SERVICE_NAME,
+            span_processor=config.otel.span_processor,
         )
 
     endpoint = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT")
