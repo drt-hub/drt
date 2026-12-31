@@ -137,9 +137,10 @@ def test_duckdb_apply_runs_source_hook_once_and_reuses_its_outcome(
     assert _rows(destination, "SELECT id, name FROM users ORDER BY id") == [(1, "one"), (2, "two")]
 
     artifact = json.loads((tmp_path / "target" / "drt" / "run_results.json").read_text())
-    assert artifact["results"][0]["hook_outcomes"] == [
-        {"phase": "pre_extract", "index": 1, "status": "success"}
-    ]
+    assert [
+        {k: v for k, v in outcome.items() if k != "duration_seconds"}
+        for outcome in artifact["results"][0]["hook_outcomes"]
+    ] == [{"phase": "pre_extract", "index": 1, "status": "success"}]
 
 
 def test_duckdb_apply_refuses_failed_source_hook_and_marks_claim_failed(
