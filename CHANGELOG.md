@@ -79,6 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Per-row AI provenance metadata** ([#1572](https://github.com/drt-hub/drt/issues/1572), ADR 0028 amendment): `sync.metadata_columns` can opt into `ai_provider`, provider-reported `ai_model` (nullable), a row-content-free `ai_template_hash`, and per-value `ai_generated_at`. The fields are rejected without `sync.ai`, are omitted by default, and do not change request fingerprints. Realtime and Anthropic batch paths preserve the original values through `skip_unchanged`; old cache entries remain cache hits and yield null provenance rather than billing again.
+
 ## [1.5.0] - 2026-12-31
 
 - **AI, OpenAI provider:** `provider: openai` now sends `max_completion_tokens`, which current models require. An output limit too small to finish now fails that row (DLQ under `on_error: skip`) instead of stopping the whole run.
@@ -161,8 +163,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   `psycopg2`.
 
 ### AI step
-
-- **Per-row AI provenance metadata** ([#1572](https://github.com/drt-hub/drt/issues/1572), ADR 0028 amendment): `sync.metadata_columns` can opt into `ai_provider`, provider-reported `ai_model` (nullable), a row-content-free `ai_template_hash`, and per-value `ai_generated_at`. The fields are rejected without `sync.ai`, are omitted by default, and do not change request fingerprints. Realtime and Anthropic batch paths preserve the original values through `skip_unchanged`; old cache entries remain cache hits and yield null provenance rather than billing again.
 
 - **Realtime AI enrichment** ([#1411](https://github.com/drt-hub/drt/pull/1411), [#1415](https://github.com/drt-hub/drt/pull/1415)): `sync.ai` can render a masked row prompt, enforce row and token budgets, call the Anthropic provider with bounded concurrency/retries, and merge validated structured output under `row.ai` during `drt run`. Dry-run may count tokens but never generates output; plan/apply, retry, test/build, library and orchestrator paths remain fail-closed.
 - **Gemini, OpenAI and OpenAI-compatible AI providers** ([#1438](https://github.com/drt-hub/drt/pull/1438), [#1442](https://github.com/drt-hub/drt/pull/1442)): add plain-HTTP adapters with structured-output checks, provider token preflights, bounded rate-limit retries, safe compatible-endpoint validation and delivery-unknown handling. No vendor SDK or new extra is required.
