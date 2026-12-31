@@ -574,7 +574,7 @@ def _is_failed_post_load(metadata: object) -> bool:
     return isinstance(outcomes, list) and any(
         isinstance(outcome, dict)
         and outcome.get("phase") == "post_load"
-        and outcome.get("status") in {"failed", "timeout"}
+        and outcome.get("status") in {"failed", "timeout", "unknown"}
         for outcome in outcomes
     )
 

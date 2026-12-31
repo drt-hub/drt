@@ -2442,3 +2442,10 @@ def test_declining_the_prompt_is_aborted_not_an_error(
     assert result.exit_code == 1
     assert "Aborted. Nothing was written." in result.output
     assert "Error" not in result.output
+
+
+@pytest.mark.parametrize("status", ["failed", "timeout", "unknown"])
+def test_every_unsuccessful_post_load_outcome_gets_apply_recovery_advice(status: str) -> None:
+    from drt.cli.commands.run import _is_failed_post_load
+
+    assert _is_failed_post_load({"hook_outcomes": [{"phase": "post_load", "status": status}]})
