@@ -79,6 +79,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **AI mask-field safety check:** `sync.ai` now fails before any model call when
+  a configured `sync.mask` field is absent from every row in the first non-empty
+  post-lookup/computed/mapped batch, naming the field without exposing row
+  values. A present `null` remains valid. Non-AI syncs retain best-effort
+  behavior and emit one observer warning per run for the same mismatch; realtime,
+  batch, and dry-run paths are covered.
 - **DLQ failures no longer advance incremental watermarks** ([#1452](https://github.com/drt-hub/drt/issues/1452)): buffered dead letters are durably flushed before sync completion/state persistence; a failed flush now fails the run while retaining the in-memory entries for a later retry.
 - **Tests run in parallel with `pytest-xdist`** (dev extra; `make test` and the CI test job use `-n auto`). Measured on a 10-core machine: the unit suite 100s to 41s and the integration suite 146s to 67s with identical test counts. Use `pytest -p no:xdist` or `-n 0` to run serially when debugging.
 - **ClickHouse managed-table `on_schema_change: ignore`** (follow-up in [#1404](https://github.com/drt-hub/drt/issues/1404)): ClickHouse now matches PostgreSQL and MySQL: new source columns are warned about, omitted from every write in the run, and excluded from type/value validation. Existing/shared columns remain checked, and ClickHouse configuration accepts all three managed-table policies.

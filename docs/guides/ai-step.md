@@ -18,6 +18,15 @@ configured state's atomic AI sidecar.
 Batch mode also refuses `sync.match_policy` other than `upsert`, because a
 skipped row would discard its paid result.
 
+Before any AI provider call, drt checks each configured `sync.mask` field on
+the first non-empty batch after destination lookups, `computed_fields`, and
+`field_mappings`. If a field is absent from every row in that batch, the AI
+sync fails closed and names only the configured field (never a row value), so
+a typo cannot send that column to the model. A present field whose value is
+`null` is valid. The same check applies to realtime, batch, and dry-run AI
+paths. Syncs without `sync.ai` keep their existing best-effort masking and
+emit one warning per run for a field absent from that first non-empty batch.
+
 The durable PR 2 sidecar is an additive recovery capability, separate from the
 `skip_unchanged` cache and the frozen state protocol. It stores one atomic,
 sync-scoped pending record under `.drt/state/ai-batch/` for local state, or the

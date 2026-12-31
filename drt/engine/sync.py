@@ -509,6 +509,33 @@ def batch(iterable: Iterator[Any], size: int) -> Iterator[list[Any]]:
         yield chunk
 
 
+def _missing_mask_fields(
+    record_batch: list[dict[str, Any]], mask: dict[str, Any] | None
+) -> list[str]:
+    """Return configured mask fields absent from every row in a non-empty batch."""
+    if not record_batch or not mask:
+        return []
+    return [field for field in mask if not any(field in record for record in record_batch)]
+
+
+def _ai_mask_field_error(missing_fields: list[str]) -> str:
+    """Build a content-free error for an AI mask-field mismatch."""
+    fields = ", ".join(repr(field) for field in missing_fields)
+    return (
+        "sync.ai refuses to call the model because sync.mask field(s) "
+        f"{fields} are absent from every record in the first non-empty transformed batch."
+    )
+
+
+def _mask_field_warning(missing_fields: list[str]) -> str:
+    """Build a content-free warning for a non-AI mask-field mismatch."""
+    fields = ", ".join(repr(field) for field in missing_fields)
+    return (
+        f"sync.mask field(s) {fields} are absent from every record in the first non-empty "
+        "transformed batch; those fields were not masked."
+    )
+
+
 def _preflight_ai(
     records_iter: Iterator[dict[str, Any]],
     sync: SyncConfig,
@@ -546,6 +573,7 @@ def _preflight_ai(
     contract_error: str | None = None
     contract = sync.contract if sync.columns is not None else None
     contract_checked = False
+    mask_fields_checked = False
     for raw_batch in batch(records_iter, sync.sync.batch_size):
         extracted_rows += len(raw_batch)
         record_batch = [dict(record) for record in raw_batch]
@@ -577,6 +605,11 @@ def _preflight_ai(
         )
         record_batch = apply_field_mappings(record_batch, sync.sync.field_mappings)
         _reject_reserved_ai_fields(record_batch)
+        if not mask_fields_checked and record_batch:
+            missing_mask_fields = _missing_mask_fields(record_batch, sync.sync.mask)
+            if missing_mask_fields:
+                raise ValueError(_ai_mask_field_error(missing_mask_fields))
+            mask_fields_checked = True
         identity_records = record_batch
         record_batch = apply_mask(record_batch, sync.sync.mask)
         for record, identity_record in zip(record_batch, identity_records, strict=True):
@@ -3687,6 +3720,7 @@ def _run_sync_body(
     ai_safe_cursor_value: str | None = last_cursor_value
     ai_cache_seen: set[str] = set()
     ai_preflight_cache_skipped: list[int] = []
+    mask_fields_checked = False
     staged_finalize_ran = False
     window_upsert_key = (
         getattr(sync.destination, "upsert_key", None) if window_bounds is not None else None
@@ -4023,6 +4057,14 @@ def _run_sync_body(
             record_batch = apply_field_mappings(record_batch, sync.sync.field_mappings)
             if ai_config is not None:
                 _reject_reserved_ai_fields(record_batch)
+
+            if not mask_fields_checked and record_batch:
+                missing_mask_fields = _missing_mask_fields(record_batch, sync.sync.mask)
+                if missing_mask_fields:
+                    if ai_config is not None:
+                        raise ValueError(_ai_mask_field_error(missing_mask_fields))
+                    observer.on_warning(sync.name, _mask_field_warning(missing_mask_fields))
+                mask_fields_checked = True
 
             # PII masking (#427). Applied after field_mappings, so mask keys
             # reference the destination-facing (post-rename) field names.
