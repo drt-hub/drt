@@ -63,6 +63,11 @@ def ai_output_column_types(ai_config: Any) -> dict[str, str]:
     for property_name, column_name in ai_config.output_columns.items():
         schema = properties.get(property_name, {})
         declared = schema.get("type") if isinstance(schema, dict) else None
+        if isinstance(declared, list):
+            nullable_scalar_types = set(declared) - {"null"}
+            declared = (
+                next(iter(nullable_scalar_types)) if len(nullable_scalar_types) == 1 else None
+            )
         if declared == "string":
             data_type = "string"
         elif declared == "integer":

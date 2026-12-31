@@ -5,6 +5,16 @@ from __future__ import annotations
 from typing import Any
 
 
+def ensure_ai_output_columns_available(record: dict[str, Any], config: Any) -> None:
+    """Reject mapped output columns that already exist in the input row."""
+    existing = {name.casefold() for name in record}
+    for column_name in config.output_columns.values():
+        if column_name.casefold() in existing:
+            raise ValueError(
+                f"sync.ai.output_columns cannot overwrite existing column {column_name!r}."
+            )
+
+
 def apply_ai_output(record: dict[str, Any], output: dict[str, Any], config: Any) -> dict[str, Any]:
     """Merge validated AI output into a destination-facing record.
 
@@ -12,6 +22,7 @@ def apply_ai_output(record: dict[str, Any], output: dict[str, Any], config: Any)
     properties are copied only when the provider returned them; an explicit
     JSON ``null`` is preserved.
     """
+    ensure_ai_output_columns_available(record, config)
     enriched = dict(record)
     if config.include_ai:
         enriched["ai"] = dict(output)

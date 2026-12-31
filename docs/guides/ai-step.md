@@ -237,9 +237,16 @@ sync:
 Only declared top-level schema properties may be mapped. Destination names
 must be distinct and must not collide with source columns, `field_mappings`
 columns, metadata columns, keys, or the reserved `ai` namespace. These checks
-run during `drt validate`, before extraction or model spend. Optional schema
+run during `drt validate`, before extraction or model spend. At runtime, drt
+also refuses a mapped target that is already present in an actual row,
+case-insensitively, before prompt rendering or token counting. Optional schema
 properties are omitted from the mapped column when the provider omits them;
 an explicit JSON `null` is delivered as `NULL`.
+
+drt does not build a destination preflight for mapped AI columns. Schema or
+type incompatibility with the destination is detected only after generation,
+when the generated record is sent to that destination. When introducing a
+mapping, try it with a small `max_rows` first.
 
 The mapping is applied consistently to fresh realtime results, validated
 `skip_unchanged` cache hits, Anthropic batch results and batch cache hits. The

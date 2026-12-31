@@ -30,7 +30,7 @@ from drt.ai.contract import (
     BatchCapableAiClient,
 )
 from drt.config.duration import parse_duration
-from drt.engine.ai_output import apply_ai_output
+from drt.engine.ai_output import apply_ai_output, ensure_ai_output_columns_available
 from drt.state.ai import AiCacheEntry, AiCacheStore
 from drt.state.ai_batch import (
     AiBatchFingerprintMismatchError,
@@ -340,6 +340,7 @@ class AiBatchLifecycle:
         for row in rows:
             if self.stop_requested():
                 break  # execute() reports the interruption before anything is submitted
+            ensure_ai_output_columns_available(row.row, self.config)
             prompt = self.prompt_template
             if prompt is None:
                 raise ValueError(

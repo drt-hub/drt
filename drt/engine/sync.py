@@ -84,7 +84,7 @@ from drt.engine.ai_batch import (
     batch_delivery_scope,
     load_pending_batch,
 )
-from drt.engine.ai_output import apply_ai_output
+from drt.engine.ai_output import apply_ai_output, ensure_ai_output_columns_available
 from drt.engine.backfill import (
     BackfillBound,
     BackfillWindow,
@@ -582,6 +582,7 @@ def _preflight_ai(
         identity_records = record_batch
         record_batch = apply_mask(record_batch, sync.sync.mask)
         for record, identity_record in zip(record_batch, identity_records, strict=True):
+            ensure_ai_output_columns_available(record, ai_config)
             if not ai_config.skip_unchanged:
                 eligible_rows += 1
                 if eligible_rows > ai_config.max_rows:
@@ -1097,6 +1098,7 @@ def _execute_ai_batch(
     for index, record in enumerate(record_batch):
         if stop_event.is_set():
             break
+        ensure_ai_output_columns_available(record, config)
         try:
             prompt = render_sandboxed_template(effective_prompt, record)
             request = adapter.render_request(config, prompt)

@@ -45,6 +45,7 @@ from drt.config.hooks import HookStatement, SyncHooksConfig
 from drt.config.models import DestinationConfig, ProjectConfig, SyncConfig, SyncOptions
 from drt.config.parser import load_syncs_safe
 from drt.destinations.base import SyncResult
+from drt.engine.ai_output import apply_ai_output
 from drt.engine.sync import run_sync
 from drt.state.ai import atomic_write_json
 
@@ -483,6 +484,50 @@ def test_ai_output_columns_reject_destination_collisions(overrides: dict[str, An
         )
 
 
+def test_ai_output_columns_reject_sync_ai_key_collision_without_columns() -> None:
+    with pytest.raises(ValueError, match="ID"):
+        _sync(**_ai(key="id", output_columns={"label": "ID"}))
+
+
+def test_ai_output_column_collision_is_rejected_before_token_counting_without_columns(
+    tmp_path: Path,
+) -> None:
+    class _CountingAiClient(FakeAiClient):
+        estimate_calls = 0
+
+        def estimate_tokens(self, request: Any) -> int:
+            self.estimate_calls += 1
+            return super().estimate_tokens(request)
+
+    client = _CountingAiClient(estimated_tokens=1)
+    with pytest.raises(
+        ValueError,
+        match=r"^sync\.ai\.output_columns cannot overwrite existing column 'ai_label'.$",
+    ):
+        run_sync(
+            _sync(**_ai(output_columns={"label": "ai_label"})),
+            _Source([{"name": "Ada", "AI_LABEL": "existing"}]),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            ai_client=client,
+            allow_ai_execution=True,
+        )
+
+    assert client.estimate_calls == 0
+    assert client.generated == 0
+
+
+def test_apply_ai_output_rejects_case_insensitive_existing_mapped_column() -> None:
+    sync = _sync(**_ai(output_columns={"label": "ai_label"}))
+    assert sync.sync.ai is not None
+    with pytest.raises(
+        ValueError,
+        match=r"^sync\.ai\.output_columns cannot overwrite existing column 'ai_label'.$",
+    ):
+        apply_ai_output({"AI_LABEL": "existing"}, {"label": "new"}, sync.sync.ai)
+
+
 def test_ai_output_columns_reach_destination_and_skip_unchanged_cache(tmp_path: Path) -> None:
     sync = _sync(
         **_ai(
@@ -576,7 +621,7 @@ def test_ai_output_columns_are_retained_in_destination_dlq(tmp_path: Path) -> No
         ({"type": "boolean"}, True, "boolean"),
         ({"type": "array", "items": {"type": "string"}}, ["safe"], "json"),
         ({"type": "object", "properties": {"nested": {"type": "integer"}}}, {"nested": 1}, "json"),
-        ({"type": ["string", "null"]}, "safe", "json"),
+        ({"type": ["string", "null"]}, "safe", "string"),
         ({}, "safe", "json"),
     ],
 )

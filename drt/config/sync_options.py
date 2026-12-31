@@ -1450,6 +1450,8 @@ class SyncConfig(BaseModel):
             *(self.sync.field_mappings or {}).values(),
             *(getattr(self.destination, "upsert_key", None) or []),
         }
+        if ai.key is not None:
+            declared_names.add(ai.key)
         metadata_columns = self.sync.metadata_columns
         if metadata_columns is not None:
             declared_names.update(
@@ -1467,14 +1469,19 @@ class SyncConfig(BaseModel):
                 "sync.ai cannot be used when the row already declares the reserved 'ai' key "
                 "or namespace."
             )
+        declared_names_casefolded = {name.casefold() for name in declared_names}
         collisions = sorted(
             column
             for column in ai.output_columns.values()
-            if column == "ai" or column.startswith("ai.") or column in declared_names
+            if (
+                column.casefold() == "ai"
+                or column.casefold().startswith("ai.")
+                or column.casefold() in declared_names_casefolded
+            )
         )
         if collisions:
             raise ValueError(
-                "sync.ai.output_columns destination columns collide with source, mapped, "
+                "sync.ai.output_columns destination columns collide with source, mapped, key, "
                 f"or reserved columns: {collisions}."
             )
         return self
