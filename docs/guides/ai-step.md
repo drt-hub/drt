@@ -496,11 +496,13 @@ those rows only when their destination confirmation already wrote the AI
 sidecar. A staged destination does not finalize interrupted buffers, so its
 rows are not checkpointed and are not added to that sidecar.
 
-A fatal provider error also sets a shared stop flag: workers do not start new
-provider calls after the flag is set. HTTP calls already in flight cannot be
+With `on_error: fail`, a shared stop flag prevents workers from starting new
+provider calls once they observe the flag. A worker that already passed that
+check can race with the failure and start its call anyway; at most
+`sync.ai.concurrency - 1` such calls may still be made and billed after the
+failure. For a fatal provider error, HTTP calls already in flight cannot be
 force-cancelled, so drt ignores their results and waits for at most one second
-for them to exit before returning the fatal error. Calls already sent may still
-be billed by the provider.
+for them to exit before returning the fatal error.
 
 The OpenAI API adapter follows [structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs), [input token counting](https://developers.openai.com/api/docs/guides/token-counting), and [rate-limit](https://developers.openai.com/api/docs/guides/rate-limits) documentation. It sends Chat Completions `response_format` with `json_schema` and `strict: true`, validates the complete response against the configured schema, and rejects unsupported schema keywords before spend.
 

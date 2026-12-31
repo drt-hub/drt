@@ -612,6 +612,19 @@ def test_ai_failure_metadata_survives_any_row_template_field(destination: Any) -
     assert _ai_destination_record(record, destination, expose_failure_metadata=True) == record
 
 
+@pytest.mark.parametrize("field", ["ai", "ai_failed"])
+def test_ai_failure_metadata_survives_row_get_template_field(field: str) -> None:
+    destination = SlackDestinationConfig(
+        type="slack",
+        webhook_url_env="SLACK_WEBHOOK",
+        message_template=f"{{{{ row.get('{field}') }}}}",
+    )
+
+    record = {"name": "Ada", "ai": {"label": "ok"}, "ai_failed": True}
+
+    assert _ai_destination_record(record, destination, expose_failure_metadata=True) == record
+
+
 def test_ai_failure_metadata_is_not_added_for_raw_row_template() -> None:
     destination = SlackDestinationConfig(
         type="slack", webhook_url_env="SLACK_WEBHOOK", message_template="{{ row }}"

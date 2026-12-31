@@ -24,6 +24,8 @@ from queue import Empty, Queue
 from threading import Lock, Thread
 from typing import Any, Literal
 
+from jinja2 import BaseLoader, Environment, nodes
+from jinja2.exceptions import TemplateError
 from jsonschema import Draft202012Validator
 
 from drt._identifiers import new_run_id as new_correlation_id
@@ -1013,9 +1015,7 @@ def _ai_failed_output(config: Any) -> dict[str, Any]:
 
 
 _AI_HTTP_PROVIDERS = frozenset({"anthropic", "gemini", "openai", "openai_compatible"})
-_AI_ROW_REFERENCE = re.compile(
-    r"\brow\s*(?:\.\s*(?:ai_failed|ai)\b|\[\s*['\"](?:ai_failed|ai)['\"]\s*\])"
-)
+_AI_TEMPLATE_ENV = Environment(loader=BaseLoader())
 
 
 def _ai_failure_can_degrade(config: Any, outcome: AiOutcome) -> bool:
@@ -1047,7 +1047,20 @@ def _ai_template_destination(config: Any) -> bool:
 
     def contains_reference(item: Any) -> bool:
         if isinstance(item, str):
-            return _AI_ROW_REFERENCE.search(item) is not None
+            try:
+                tree = _AI_TEMPLATE_ENV.parse(item)
+            except TemplateError:
+                return False
+            return any(
+                (isinstance(node, nodes.Getattr) and node.attr in {"ai", "ai_failed"})
+                or (
+                    isinstance(node, nodes.Getitem)
+                    and isinstance(node.arg, nodes.Const)
+                    and node.arg.value in {"ai", "ai_failed"}
+                )
+                or (isinstance(node, nodes.Const) and node.value in {"ai", "ai_failed"})
+                for node in tree.find_all((nodes.Getattr, nodes.Getitem, nodes.Const))
+            )
         if isinstance(item, dict):
             return any(contains_reference(child) for child in item.values())
         if isinstance(item, (list, tuple, set, frozenset)):
