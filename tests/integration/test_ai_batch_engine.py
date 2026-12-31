@@ -400,9 +400,7 @@ def test_anthropic_batch_engine_writes_nullable_ai_provenance_columns(tmp_path: 
 
 
 def test_legacy_metadata_columns_preserve_origin_main_batch_fingerprint() -> None:
-    sync = _incremental_sync(
-        Path("users.duckdb"), metadata_columns={"synced_at": "synced_at"}
-    )
+    sync = _incremental_sync(Path("users.duckdb"), metadata_columns={"synced_at": "synced_at"})
     assert sync.sync.ai is not None
     scope = batch_delivery_scope(sync)
     assert scope["sync"]["metadata_columns"] == {
@@ -426,9 +424,7 @@ def test_changed_metadata_target_is_rejected_while_batch_is_pending(tmp_path: Pa
         _run_recovery_case(tmp_path, sync, _adapter(handler), clock=lambda: clock[0])
     clock[0] += timedelta(seconds=301)
 
-    changed = _incremental_sync(
-        database, metadata_columns={"ai_model": "different_ai_model"}
-    )
+    changed = _incremental_sync(database, metadata_columns={"ai_model": "different_ai_model"})
     with pytest.raises(AiBatchFingerprintMismatchError, match="different configuration"):
         _run_recovery_case(tmp_path, changed, _adapter(handler), clock=lambda: clock[0])
     assert counts["post"] == 1
