@@ -1,5 +1,8 @@
 # AI enrichment step (`sync.ai`)
 
+> New here? Start with the [AI step quickstart](ai-step-quickstart.md), then
+> return here for the full configuration and provider behavior reference.
+
 Status: **realtime and the one-batch Anthropic engine execute through `drt run`**. A realtime run renders the post-mask
 prompt, calls the configured Anthropic, Google Gemini, OpenAI, OpenAI-compatible,
 or experimental Claude Code provider per row, and merges the structured result
