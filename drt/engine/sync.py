@@ -13,6 +13,7 @@ import json
 import os
 import re
 import threading
+import sys
 import time
 from collections.abc import Callable, Iterable, Iterator
 from dataclasses import dataclass, field
@@ -988,6 +989,31 @@ def _ai_failure_message(config: Any, outcome: AiOutcome, *, row_ref: str | None 
         f"stop_reason={stop_reason}, attempts={outcome.attempts}"
     )
     return f"{message}, row_ref={row_ref}" if row_ref is not None else message
+
+
+def _probe_plan_destination(records: list[dict[str, Any]], sync: SyncConfig) -> None:
+    """Refuse an unplannable destination before any model call is paid for.
+
+    Reads the destination once with an empty stand-in for ``row.ai``, so a
+    missing table or column, or a column type the diff cannot compare, stops the
+    plan while it is still free.
+    """
+    from drt.engine.diff import compute_diff
+
+    try:
+        result = compute_diff(
+            [{**record, "ai": {}} for record in records],
+            sync.destination,
+            sync.sync,
+            limit=sys.maxsize,
+        )
+    except ValueError as exc:
+        raise ValueError(f"{str(exc).rstrip('.')}. No model call was made.") from exc
+    reason = result.delete_preview_unavailable_reason
+    if not result.supported:
+        reason = result.fallback_reason or "destination cannot report its contents"
+    if reason:
+        raise ValueError(f"{reason.rstrip('.')}. No model call was made.")
 
 
 def _generate_ai_with_policy(
@@ -3815,6 +3841,7 @@ def _run_sync_body(
     ai_cache_seen: set[str] = set()
     ai_preflight_cache_skipped: list[int] = []
     mask_fields_checked = False
+    plan_destination_probed = False
     staged_finalize_ran = False
     window_upsert_key = (
         getattr(sync.destination, "upsert_key", None) if window_bounds is not None else None
@@ -4222,6 +4249,12 @@ def _run_sync_body(
                         for index, record in enumerate(record_batch)
                     )
                     continue
+                if generate_ai and compute_diff and not plan_destination_probed and record_batch:
+                    # A plan that cannot be produced must not cost anything: read
+                    # the destination once, with a stand-in for row.ai, before the
+                    # first model call.
+                    _probe_plan_destination(record_batch, sync)
+                    plan_destination_probed = True
                 ai_input_records = [dict(record) for record in record_batch]
                 ai_cache_candidates: list[tuple[dict[str, Any], str, AiCacheEntry]] = []
                 ai_cache_skipped: list[int] = []

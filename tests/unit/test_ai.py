@@ -799,7 +799,15 @@ def test_ai_dry_run_guards_are_checked_before_model_spend(tmp_path: Path) -> Non
     assert client.generated == 0
 
 
-def test_ai_plan_generation_uses_fake_provider_and_captures_row_ai(tmp_path: Path) -> None:
+def _skip_destination_probe(monkeypatch: pytest.MonkeyPatch) -> None:
+    """These tests use a REST stand-in; the read-back probe has its own tests."""
+    monkeypatch.setattr("drt.engine.sync._probe_plan_destination", lambda *_: None)
+
+
+def test_ai_plan_generation_uses_fake_provider_and_captures_row_ai(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _skip_destination_probe(monkeypatch)
     client = FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"}))
     sync = _sync(**_ai(batch_size=1))
     sync.sync._capture_plan_payload = True
@@ -848,7 +856,10 @@ def test_ai_plan_generation_guards_before_first_model_call(tmp_path: Path) -> No
     assert client.generated == 0
 
 
-def test_ai_plan_generation_refuses_invalid_output_without_partial_payload(tmp_path: Path) -> None:
+def test_ai_plan_generation_refuses_invalid_output_without_partial_payload(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _skip_destination_probe(monkeypatch)
     client = FakeAiClient(outcome=AiOutcome("invalid_output"))
     with pytest.raises(ValueError, match="no partial AI output"):
         run_sync(
@@ -867,7 +878,10 @@ def test_ai_plan_generation_refuses_invalid_output_without_partial_payload(tmp_p
     assert client.generated == 1
 
 
-def test_ai_plan_generation_reuses_skip_unchanged_cache_without_model_spend(tmp_path: Path) -> None:
+def test_ai_plan_generation_reuses_skip_unchanged_cache_without_model_spend(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _skip_destination_probe(monkeypatch)
     sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="classify {{ row.name }}"))
     sync.sync._capture_plan_payload = True
     first = FakeAiClient(outcome=AiOutcome("success", output={"label": "cached"}))
