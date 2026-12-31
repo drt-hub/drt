@@ -14,7 +14,7 @@ from drt.config.models import ProjectConfig, SyncConfig
 from drt.destinations.base import SyncResult
 from drt.engine.observer import StatePersistingObserver
 from drt.engine.sync import run_sync
-from drt.sources.base import HookStatementOutcome, SqlHookExecutionError
+from drt.sources.base import HookExecutionStatement, HookStatementOutcome, SqlHookExecutionError
 from drt.sources.duckdb import DuckDBSource
 from drt.sources.sqlite import SQLiteSource
 from drt.state.history import LocalHistoryManager
@@ -70,6 +70,51 @@ def test_pre_extract_mutation_is_visible_to_following_extract(tmp_path: Path, ki
         {"phase": "pre_extract", "index": 1, "status": "success"},
         {"phase": "pre_extract", "index": 2, "status": "success"},
     ]
+
+
+def test_real_duckdb_source_hook_commits_and_rolls_back_as_one_phase(
+    duckdb_with_users,
+) -> None:
+    """A file-backed DuckDB hook uses one real transactional connection."""
+    duckdb = pytest.importorskip("duckdb")
+    source, profile = duckdb_with_users
+
+    setup = duckdb.connect(profile.database)
+    try:
+        setup.execute("CREATE TABLE hook_audit (id INTEGER PRIMARY KEY, value VARCHAR)")
+    finally:
+        setup.close()
+
+    tags = {"app": "drt", "sync": "duckdb_hooks", "run_id": "duckdb-run"}
+    outcomes = source.execute_hook(
+        [
+            HookExecutionStatement("INSERT INTO hook_audit VALUES (1, 'committed')", 5.0),
+            HookExecutionStatement("INSERT INTO hook_audit VALUES (2, 'same phase')", 5.0),
+        ],
+        profile,
+        {"phase": "pre_extract"},
+        tags,
+    )
+    assert [outcome.status for outcome in outcomes] == ["success", "success"]
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        source.execute_hook(
+            [
+                HookExecutionStatement("INSERT INTO hook_audit VALUES (3, 'rolled back')", 5.0),
+                HookExecutionStatement("INSERT INTO missing_hook_table VALUES (4)", 5.0),
+            ],
+            profile,
+            {"phase": "pre_extract"},
+            tags,
+        )
+    assert raised.value.outcome.status == "failed"
+
+    verify = duckdb.connect(profile.database)
+    try:
+        rows = verify.execute("SELECT id, value FROM hook_audit ORDER BY id").fetchall()
+    finally:
+        verify.close()
+    assert rows == [(1, "committed"), (2, "same phase")]
 
 
 def test_failed_pre_extract_does_not_extract_or_persist(tmp_path: Path) -> None:

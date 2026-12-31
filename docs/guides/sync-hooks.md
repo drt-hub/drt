@@ -84,6 +84,54 @@ SQLite and DuckDB `:memory:` profiles are rejected for source hooks because
 the hook and extraction open separate connections and therefore see different
 in-memory databases. Use a file-backed profile when hooks are needed.
 
+## Grants, replay safety, and query history
+
+Hooks run as the configured source or destination identity. There is no
+additional drt service account or privilege escalation. Grant only the
+database connection/login privilege and the schema, table, view, function, or
+procedure privileges required by the authored SQL. Pre-provision objects when
+possible and avoid granting CREATE, ALTER, DROP, or broad catalog access just
+because a hook might need it. PostgreSQL's transaction-local
+statement_timeout does not need an extra grant. MySQL's timeout watchdog uses a
+second connection as the same identity to issue KILL QUERY; that identity must
+be allowed to kill the hook session, otherwise drt closes the active connection
+and reports an unknown outcome. Test the actual role, not an admin role, before
+enabling a timeout-sensitive hook.
+
+Hooks are at-least-once operations, not an exactly-once ledger. drt does not
+retry a hook statement, but a rerun after a timeout, connection loss, partial
+post_load, or an orchestrator retry can execute already-committed side effects
+again. Prefer idempotent database operations such as keyed upserts,
+INSERT ... ON CONFLICT, INSERT ... ON DUPLICATE KEY UPDATE, idempotent
+refreshes, or a durable ledger keyed by run_id/sync_run_id. A successful hook
+followed by a later sync failure is still replayable; inspect the target before
+retrying.
+
+Every hook statement receives the universal SQL comment. The comment includes
+hook_phase, and post_load also carries the execution sync_run_id; PostgreSQL
+exposes the base payload through application_name, and MySQL exposes it through
+the connection's program_name attribute. The warehouse or database's own
+query/activity history is therefore the source of truth for execution-time
+attribution and may retain the full SQL, including secrets embedded in authored
+SQL. drt's history, plans, run results, logs, and docs artifacts intentionally
+retain only safe hook outcomes and never publish hook SQL. DuckDB has no native
+warehouse query-history surface; its file and driver logs are the available
+local evidence, while the SQL comment remains the only drt-level tag.
+
+The local smoke suite is the executable contract for these seams:
+
+- file-backed DuckDB exercises a real source hook commit and asserts phase
+  rollback;
+- PostgreSQL proves transactional source hooks, native session tags, source
+  timeout classification, and destination timeout plus fast-statement paths;
+- MySQL proves source timeout cancellation and native program_name exposure,
+  while destination smokes cover transactional rollback and the KILL QUERY
+  watchdog.
+
+The container cases require Docker and the optional psycopg2/pymysql drivers.
+They are skipped when Docker is unavailable; they are not substitutes for
+credential-gated warehouse smokes.
+
 `--full-refresh` is rejected for a sync with `sync.hooks.pre_extract` or
 project hooks. Use `drt run` without `--full-refresh`; reset the watermark
 explicitly first if you need to.

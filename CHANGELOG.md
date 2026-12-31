@@ -86,6 +86,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **MySQL source hooks: the server-side `MAX_EXECUTION_TIME` backstop now fires after the hook watchdog** (follow-up to ADR 0022 PR 2): both used the statement timeout, so when the server ended a `SELECT` (for example `SLEEP`) first it returned quietly and the hook was reported as succeeded. The server-side cap is now the timeout plus a 2 second grace.
 ### Hooks
 
+- ADR 0022 PR 7 local connector smokes and operator documentation: added real
+  file-backed DuckDB transaction coverage and PostgreSQL/MySQL container
+  coverage for source transaction/tag/timeout paths plus PostgreSQL destination
+  timeout and fast-statement behavior; fixed DuckDB phase rollback and
+  PostgreSQL/Redshift source cancellation and timeout classification; documented
+  least-privilege grants, at-least-once hook idempotence, database query-history
+  attribution, and unsupported connector shapes.
+
 - **Project-level run hooks for `drt run`** ([#1431](https://github.com/drt-hub/drt/issues/1431), ADR 0022): execute ordered `on_run_start` and `on_run_end` SQL against the source profile with strict run context, start/end barriers for `--threads`, dry-run skipping, fail-closed start failures, and non-success aggregate status for incomplete runs. Other entry points continue to reject project run hooks.
 - **`drt clean --orphans` now supports ClickHouse and MySQL swap shadows**: ClickHouse cleanup matches only the legacy `<table>__drt_swap` and current `<table>__drt_swap_<16 hex>` names, while MySQL matches only `<table>__drt_swap`, protects an active named-lock swap, and never treats `<table>__drt_old` as disposable because it may hold the only surviving copy of the old data. The command remains dry-run by default.
 ### Destinations

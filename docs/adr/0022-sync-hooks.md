@@ -1,5 +1,19 @@
 # ADR 0022 — Pre/post-sync hooks and run-level hooks
 
+## Status amendment — 2026-12-31 (PR 7: connector smoke coverage and documentation)
+
+PR 7 adds real local connector coverage and fixes the hook execution seams it
+exercises: file-backed DuckDB source hooks now use an explicit phase
+transaction;
+PostgreSQL container smokes prove transactional source hooks, native session
+tags, source timeout classification, and destination timeout/fast-statement
+behavior; MySQL container smokes prove source timeout cancellation and native
+program_name exposure alongside the existing transactional destination and
+KILL QUERY coverage. The operator guide now documents least-privilege grants,
+at-least-once/idempotent hook design, database query-history attribution, and
+the intentionally unsupported connector shapes. Container tests require Docker
+and are skipped when it is unavailable.
+
 ## Status amendment — 2026-12-30 (Databricks destination post_load)
 
 Databricks now implements the destination `post_load` capability with a
@@ -757,7 +771,7 @@ when hooks are absent; no existing artifact ever gains SQL text.
 | 4 | Shared invocation runner | **First slice complete (#1431):** add project run hooks to the normal CLI `drt run` path with `--threads` barriers, fail-fast/signal aggregation and fail-closed defaults elsewhere. Remaining work moves the same once-per-invocation orchestration behind one service used by CLI, MCP, serve, Airflow and Prefect. |
 | 5 | Apply and exact replay | Keep plan/replan hook-free; run source hooks only after claim, reverify after them, prevent double execution, skip source hooks for exact replay, run destination `post_load`, and bind hook digests without storing SQL. |
 | 6 | Safe observability and docs | Add safe hook outcomes to results/history/run-results/alerts/spans, optional `HookObserver`, invocation summaries, and structural omission of hook SQL from docs raw YAML, manifest and every full-label path. Add leak-focused tests using secrets in templates, driver errors and block scalars. |
-| 7 | Connector smoke coverage and documentation | Exercise one local transactional source/destination and representative source timeout/tag paths plus a real PostgreSQL destination timeout/fast-statement smoke; document grants, idempotence, warehouse query-history exposure and unsupported connectors. |
+| 7 | Connector smoke coverage and documentation | **Complete.** File-backed DuckDB and PostgreSQL/MySQL container smokes cover transactional hooks, source timeout/cancellation and native tag paths, plus PostgreSQL destination timeout/fast-statement behavior. The hook guide documents grants, idempotence, database query-history exposure and unsupported connectors. |
 
 ## Amendment 2026-11-20 (fact-check)
 

@@ -131,9 +131,11 @@ class _HookCursor:
         if self.fail:
             raise RuntimeError("driver echoed SECRET_FROM_HOOK_SQL")
 
-    def cancel(self) -> None: ...
-
     def close(self) -> None: ...
+
+
+class _DatabricksHookCursor(_HookCursor):
+    def cancel(self) -> None: ...
 
 
 class _HookConnection:
@@ -149,6 +151,8 @@ class _HookConnection:
         self.committed = True
 
     def rollback(self) -> None: ...
+
+    def cancel(self) -> None: ...
 
     def close(self) -> None: ...
 
@@ -174,7 +178,7 @@ def test_cancellable_remote_sources_apply_tags_and_statement_timeout(
     statement = HookExecutionStatement("SELECT 'SECRET_FROM_HOOK_SQL'", 7.0)
     source: Any
     profile: Any
-    cursor = _HookCursor()
+    cursor: _HookCursor = _DatabricksHookCursor() if kind == "databricks" else _HookCursor()
     connection = _HookConnection(cursor)
     native_tag_calls: list[dict[str, Any]] = []
 
@@ -1038,7 +1042,7 @@ def test_dbapi_hook_executor_configures_timeout_and_uses_custom_executor() -> No
 
 
 @pytest.mark.parametrize("explicit_cancel", [False, True])
-def test_dbapi_hook_executor_cancellation_uses_explicit_or_cursor_cancel(
+def test_dbapi_hook_executor_cancellation_uses_explicit_or_connection_cancel(
     monkeypatch: pytest.MonkeyPatch, explicit_cancel: bool
 ) -> None:
     class ImmediateTimer:
@@ -1055,13 +1059,13 @@ def test_dbapi_hook_executor_cancellation_uses_explicit_or_cursor_cancel(
     calls: list[str] = []
 
     class Cursor:
-        def cancel(self) -> None:
-            calls.append("cursor")
-
         def close(self) -> None:
             pass
 
     class Connection:
+        def cancel(self) -> None:
+            calls.append("connection")
+
         def close(self) -> None:
             pass
 
@@ -1081,7 +1085,7 @@ def test_dbapi_hook_executor_cancellation_uses_explicit_or_cursor_cancel(
         )
 
     assert raised.value.outcome.status == "timeout"
-    assert calls == (["explicit"] if explicit_cancel else ["cursor"])
+    assert calls == (["explicit"] if explicit_cancel else ["connection"])
 
 
 def test_mysql_hook_timeout_kills_query_over_a_second_connection(

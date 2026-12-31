@@ -365,11 +365,13 @@ def dbapi_hook_executor(
     def do_cancel(_conn: Any) -> bool | None:
         if cancel is not None:
             return cancel(_conn)
-        else:
-            cur = holder.get("cursor")
-            if cur is not None and callable(getattr(cur, "cancel", None)):
-                cur.cancel()
-            return None
+        connection_cancel = getattr(_conn, "cancel", None)
+        if callable(connection_cancel):
+            # psycopg2 exposes cancellation on the connection, not its cursor.
+            # Connector-specific callbacks still take precedence because some
+            # drivers need a second session or a connection close instead.
+            connection_cancel()
+        return None
 
     return execute_hook_statements(
         statements,
@@ -383,7 +385,7 @@ def dbapi_hook_executor(
         rollback=None if autocommit else lambda conn: conn.rollback(),
         cancel=do_cancel
         if client_watchdog
-        and (cancel is not None or callable(getattr(holder["cursor"], "cancel", None)))
+        and (cancel is not None or callable(getattr(conn, "cancel", None)))
         else None,
         client_watchdog=client_watchdog,
         is_timeout=is_timeout,

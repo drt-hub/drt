@@ -57,6 +57,11 @@ _DIFF_FIELD_SEP = "\x02"
 _DIFF_CONCURRENT_RACE_PGCODES = frozenset({"23505", "42P07", "42710", "42P01"})
 
 
+def _is_postgres_statement_timeout(exc: BaseException) -> bool:
+    """Recognize PostgreSQL's server-side statement timeout error."""
+    return any(getattr(exc, name, None) == "57014" for name in ("pgcode", "sqlstate"))
+
+
 def _reraise_diff_concurrency_race(e: BaseException, sync_name: str) -> None:
     """Reclassify a concurrent scratch-table race (see
     _DIFF_CONCURRENT_RACE_PGCODES) into a clear, actionable error. Returns
@@ -287,6 +292,8 @@ class PostgresSource:
             connect=lambda: self._connect_for_hook(profile, query_tags),
             cursor=lambda conn: conn.cursor(),
             configure_timeout=configure_timeout,
+            cancel=lambda conn: conn.cancel(),
+            is_timeout=_is_postgres_statement_timeout,
         )
 
     def _connect_for_hook(self, profile: PostgresProfile, query_tags: dict[str, str] | None) -> Any:
