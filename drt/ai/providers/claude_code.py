@@ -46,7 +46,9 @@ MAX_STDIN_BYTES = 10 * 1024 * 1024
 MAX_STDOUT_BYTES = 8 * 1024 * 1024
 MAX_STDERR_BYTES = 64 * 1024
 DEFAULT_TIMEOUT_SECONDS = 120.0
-MAX_TURNS = 1
+# Structured output can need more than one turn; with one, some rows failed
+# with error_max_turns on a real run.
+MAX_TURNS = 3
 CLAUDE_CODE_DISABLE_ENV = "DRT_DISABLE_CLAUDE_CODE_PROVIDER"
 CLAUDE_CODE_SKIP_PROMPT_HISTORY_ENV = "CLAUDE_CODE_SKIP_PROMPT_HISTORY"
 NO_SESSION_PERSISTENCE_FLAG = "--no-session-persistence"
@@ -73,6 +75,13 @@ _PASSTHROUGH_ENV_NAMES = frozenset(
 _NEVER_FORWARD_ENV_NAMES = frozenset({"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"})
 _SECRET_ENV_NAME_RE = re.compile(r"(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH)", re.IGNORECASE)
 _RELOGIN_MESSAGE = re.compile(r"another Claude Code process is refreshing the login", re.IGNORECASE)
+_CLAUDE_CODE_ERROR_SUBTYPES = frozenset(
+    {
+        "error_max_turns",
+        "error_max_budget_usd",
+        "error_max_structured_output_retries",
+    }
+)
 logger = logging.getLogger(__name__)
 
 # Hashing is bounded so a malformed or unexpectedly large executable cannot
@@ -505,6 +514,17 @@ def _unknown_option(stderr: bytes) -> bool:
     )
 
 
+def _unknown_option_name(stderr: bytes) -> str | None:
+    text = stderr.decode("utf-8", errors="replace")
+    match = re.search(
+        r"(?:unknown|unrecognized|invalid)\s+(?:option|flag|argument)\s*[:=]?\s*"
+        r"['\"`]?((?:--?)[A-Za-z0-9][A-Za-z0-9_-]*)",
+        text,
+        re.IGNORECASE,
+    )
+    return match.group(1) if match is not None else None
+
+
 def _login_refreshing(stderr: bytes) -> bool:
     return _RELOGIN_MESSAGE.search(stderr.decode("utf-8", errors="replace")) is not None
 
@@ -714,7 +734,6 @@ class ClaudeCodeAdapter(AiClient):
                     "--disable-slash-commands",
                     "--strict-mcp-config",
                     "--setting-sources",
-                    "--max-turns",
                     "--permission-mode",
                 }
                 if flag in help_text_decoded
@@ -727,7 +746,6 @@ class ClaudeCodeAdapter(AiClient):
                 "--strict-mcp-config",
                 "--disable-slash-commands",
                 "--tools",
-                "--max-turns",
                 "--permission-mode",
             }
             if not required <= supported:
@@ -777,7 +795,6 @@ class ClaudeCodeAdapter(AiClient):
                 "--disable-slash-commands",
                 "--strict-mcp-config",
                 "--setting-sources",
-                "--max-turns",
                 "--permission-mode",
             }
         )
@@ -988,6 +1005,14 @@ class ClaudeCodeAdapter(AiClient):
             return served(AiOutcome("invalid_output", error_category="output_too_large"))
 
         if process.returncode != 0:
+            unknown_option = _unknown_option_name(child_output.stderr)
+            if unknown_option is not None and unknown_option in argv:
+                raise AiProviderError(
+                    "Claude Code rejected a configured CLI option before sending the prompt.",
+                    request_sent=False,
+                    status_code=400,
+                    error_code="invalid_cli_option",
+                )
             if _login_refreshing(child_output.stderr):
                 # The child was launched, so this diagnostic does not prove
                 # that the request was never sent. Keep it as a row-level DLQ
@@ -995,6 +1020,21 @@ class ClaudeCodeAdapter(AiClient):
                 return served(
                     AiOutcome("delivery_unknown", error_category="login_refresh_conflict")
                 )
+            try:
+                payload = parse_ai_output(child_output.stdout.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                payload = None
+            if isinstance(payload, dict) and payload.get("is_error") is True:
+                subtype = payload.get("subtype")
+                if isinstance(subtype, str) and subtype in _CLAUDE_CODE_ERROR_SUBTYPES:
+                    usage = AiUsage(total_cost_usd=_safe_cost(payload.get("total_cost_usd")))
+                    return served(
+                        AiOutcome(
+                            "delivery_unknown",
+                            usage=usage,
+                            error_category=subtype,
+                        )
+                    )
             # Once Popen succeeded, communicate may have sent input even when
             # the child exits non-zero.  This is therefore never replayed.
             return served(AiOutcome("delivery_unknown", error_category="process_exit"))
@@ -1029,11 +1069,7 @@ class ClaudeCodeAdapter(AiClient):
                 return served(
                     AiOutcome("delivery_unknown", usage=usage, error_category="provider_error")
                 )
-            if subtype in {
-                "error_max_turns",
-                "error_max_budget_usd",
-                "error_max_structured_output_retries",
-            }:
+            if isinstance(subtype, str) and subtype in _CLAUDE_CODE_ERROR_SUBTYPES:
                 return served(
                     AiOutcome("invalid_output", usage=usage, error_category="provider_error")
                 )

@@ -97,6 +97,14 @@ DagsterDrtResource(
   `allow_ai_execution` are explicit `DagsterDrtResource` constructor
   arguments. Neither sync YAML nor Dagster run config can set them. Dry-runs still skip hook execution and AI
   generation; `claude_code` remains refused outside `drt run`.
+- With `allow_hooks=True`, project `on_run_start` / `on_run_end` hooks run once
+  around each `DagsterDrtResource.run()` invocation, including a multi-asset
+  invocation that selects more than one sync. The legacy asset API has one
+  lifecycle per asset invocation. Dagster components and sensors remain
+  fail-closed.
+- If an `on_run_end` hook fails after materialization events have already been
+  emitted, the resource logs a warning and leaves Dagster's result unchanged;
+  the hook failure is not reported in that Dagster result.
 - An approval covers every asset and op that uses that resource. Run config
   cannot move an approved resource's `project_dir`; if you omit `project_dir`,
   the project comes from each `@drt_assets` definition in your code.
