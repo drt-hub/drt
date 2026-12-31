@@ -80,15 +80,30 @@ applies.
 
 ## Status amendment — 2026-12-27 (project run hooks, first slice)
 
-The first project-run-hook slice is now implemented for the normal `drt run`
-command only. `on_run_start` is a once-per-invocation source phase after
+The first project-run-hook slice was implemented for the normal `drt run`
+command. `on_run_start` is a once-per-invocation source phase after
 selection and CLI preflight and before watermark reset or sync submission;
 `on_run_end` is a once-per-invocation source phase after every submitted sync
 has settled. `--threads` therefore has the required start barrier and end
 join barrier. Dry-runs execute neither phase. A failed start submits no syncs;
-a failed end changes only the invocation exit status. Other entry points keep
-the existing content-free rejection because the shared invocation expansion
-and apply/replay slices remain future work.
+a failed end changes only the invocation exit status.
+
+## Status amendment — 2026-12-31 (PR 4, shared run-hook service)
+
+PR 4 now puts the once-per-invocation project-hook barrier behind
+`InvocationHookService` (`drt/engine/invocation.py`). The normal CLI path keeps
+its existing selection, signal, fail-fast, reporting and exit behavior, while
+MCP `drt_run_sync`, `drt serve`, Airflow and Prefect use the same start/end
+ordering through their shared realtime runner. Each accepted invocation gets
+one `run_id`; `on_run_start` completes before its sync begins and `on_run_end`
+runs after that sync settles. A failed start prevents the sync, and a failed
+end remains an invocation failure without replacing a prior sync exception.
+
+The existing owner-controlled opt-ins remain the admission boundary:
+`--allow-hooks` for MCP/serve and `allow_hooks=True` for Airflow/Prefect.
+They default to off and configured hooks continue to fail closed before source
+or destination work. Dry-runs execute neither project-hook phase. `drt apply`
+and exact replay remain outside this slice and are intentionally unchanged.
 
 ## Status amendment — 2026-12-22 (PR 4 first slice)
 
@@ -107,7 +122,9 @@ default to off, so a client cannot enable paid AI or SQL hooks. Airflow,
 Prefect, and dagster-drt expose the same controls as explicit code-level
 `allow_hooks` / `allow_ai_execution` parameters, also defaulting to off. Their
 owners must opt in; declarative Dagster components and sensors remain
-fail-closed. Project `on_run_start`/`on_run_end` hooks remain unexecuted.
+fail-closed. At that stage, project `on_run_start`/`on_run_end` hooks remained
+unexecuted; the 2026-12-31 amendment above supersedes that limitation for the
+supported realtime invocation paths.
 
 ## Status amendment — 2026-12-11 (PR 3a scope narrowed)
 

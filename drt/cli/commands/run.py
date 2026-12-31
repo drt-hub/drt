@@ -77,8 +77,14 @@ from drt.cli.output import (
     print_sync_result,
     print_sync_start,
 )
-from drt.engine.invocation import SyncInvocationContext, build_observer, run_sync_once
-from drt.engine.run_hooks import aggregate_run_hook_context, run_project_hook
+from drt.engine.invocation import (
+    InvocationHookService,
+    SyncInvocationContext,
+    build_observer,
+    run_hook_failure_metadata,
+    run_sync_once,
+)
+from drt.engine.run_hooks import run_project_hook
 
 
 class LogFormat(str, Enum):
@@ -536,21 +542,7 @@ def _sanitize_entry_for_artifact(entry: dict[str, object]) -> dict[str, object]:
 
 def _run_hook_failure_metadata(phase: str, error: BaseException) -> dict[str, str]:
     """Return content-free metadata for a failed project-level run hook."""
-    outcome = getattr(error, "outcome", None)
-    outcome_phase = getattr(outcome, "phase", None)
-    outcome_status = getattr(outcome, "status", None)
-    outcome_error_code = getattr(outcome, "error_code", None)
-    return {
-        "phase": outcome_phase if isinstance(outcome_phase, str) else phase,
-        "status": (
-            outcome_status if outcome_status in {"failed", "timeout", "skipped"} else "failed"
-        ),
-        "error_code": (
-            outcome_error_code
-            if isinstance(outcome_error_code, str) and outcome_error_code
-            else type(error).__name__
-        ),
-    }
+    return run_hook_failure_metadata(phase, error)
 
 
 def _write_run_results(
@@ -1300,7 +1292,6 @@ def run(
                 )
 
         source = get_source(profile)
-        run_hooks_completed = False
         run_query_tags: dict[str, str] | None = None
         if project.query_tagging.enabled:
             run_query_tags = {
@@ -1309,24 +1300,26 @@ def run(
                 "run_id": run_id,
             }
 
+        run_hook_service = InvocationHookService(
+            source=source,
+            profile=profile,
+            project=project,
+            run_id=run_id,
+            project_variables=project.vars,
+            query_tags=run_query_tags,
+            dry_run=dry_run,
+            # Keep the CLI's established patch/extension seam while moving
+            # lifecycle ownership into the shared service.
+            hook_executor=run_project_hook,
+        )
+
         # Project hooks form the invocation barrier. No watermark reset or
         # sync submission happens until on_run_start completes. The graceful
         # shutdown handlers are installed later, so SIGTERM would otherwise
         # kill the process without cancelling the hook's job.
         previous_sigterm = signal.signal(signal.SIGTERM, _interrupt_on_sigterm)
         try:
-            run_project_hook(
-                source,
-                profile,
-                project.on_run_start,
-                phase="on_run_start",
-                run_id=run_id,
-                rows_synced=0,
-                status="running",
-                project_variables=project.vars,
-                query_tags=run_query_tags,
-                dry_run=dry_run,
-            )
+            run_hook_service.start()
         except Exception as e:
             run_hook_failure = _run_hook_failure_metadata("on_run_start", e)
             if not json_mode:
@@ -1339,8 +1332,6 @@ def run(
             raise typer.Exit(_exit_code_for_signal(signal.SIGTERM)) from None
         finally:
             signal.signal(signal.SIGTERM, previous_sigterm)
-        if run_hook_failure is None:
-            run_hooks_completed = True
 
         received_signal: dict[str, int | None] = {"sig": None}
         force_timer: dict[str, threading.Timer | None] = {"t": None}
@@ -1503,25 +1494,14 @@ def run(
 
             invocation_completed = True
         finally:
-            if run_hooks_completed:
-                rows_synced, run_status = aggregate_run_hook_context(
-                    json_results,
-                    failed=failed if invocation_completed else failed + 1,
-                    skipped=skipped,
-                    interrupted=received_signal["sig"] is not None,
-                )
+            if run_hook_service.started:
                 try:
-                    run_project_hook(
-                        source,
-                        profile,
-                        project.on_run_end,
-                        phase="on_run_end",
-                        run_id=run_id,
-                        rows_synced=rows_synced,
-                        status=run_status,
-                        project_variables=project.vars,
-                        query_tags=run_query_tags,
-                        dry_run=dry_run,
+                    run_hook_service.end(
+                        json_results,
+                        failed=failed,
+                        skipped=skipped,
+                        interrupted=received_signal["sig"] is not None,
+                        invocation_completed=invocation_completed,
                     )
                 except Exception as e:
                     # Per-sync state and history are already settled. A run-end

@@ -8,14 +8,20 @@ Keep this free of any orchestrator dependency.
 from __future__ import annotations
 
 from pathlib import Path
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from drt._identifiers import new_run_id
-from drt.engine.invocation import SyncInvocationContext, get_watermark_storage, run_sync_once
+from drt.destinations.base import SyncResult
+from drt.engine.invocation import (
+    InvocationHookService,
+    SyncInvocationContext,
+    get_watermark_storage,
+    run_query_tags,
+    run_sync_once,
+)
 
 if TYPE_CHECKING:
     from drt.config.sync_options import SyncConfig
-    from drt.destinations.base import SyncResult
     from drt.state.manager import StateStore
 
 
@@ -261,7 +267,12 @@ def _run_drt_sync_scoped(
     # defensive for alternate parser implementations without weakening the
     # validation path for real parsed integrations.
     if isinstance(project, ProjectConfig) and isinstance(sync, SyncConfig):
-        ensure_hook_configuration(project, [sync], source_type=prof.type)
+        ensure_hook_configuration(
+            project,
+            [sync],
+            source_type=prof.type,
+            allow_project_run_hooks=allow_hooks,
+        )
     if isinstance(sync, SyncConfig):
         ensure_sync_hooks_allowed(
             sync,
@@ -269,6 +280,7 @@ def _run_drt_sync_scoped(
             entry_point=hook_entry_point,
             project=project if isinstance(project, ProjectConfig) else None,
             source_type=prof.type,
+            allow_project_run_hooks=allow_hooks,
         )
     source = source_override if source_override is not None else _get_source(prof)
     # Always build the bundle — even when the caller supplies their own
@@ -299,17 +311,41 @@ def _run_drt_sync_scoped(
         project_dir=pdir,
         allow_hooks=allow_hooks,
         hook_entry_point=hook_entry_point,
+        allow_project_run_hooks=allow_hooks,
         allow_ai_execution=allow_ai_execution,
         ai_entry_point="run" if allow_ai_execution else "serve",
         project=project,
     )
-    result = run_sync_once(
-        sync,
-        invocation_context,
-        prof,
-        destination_factory=_get_destination,
-        watermark_factory=_watermark_storage,
+    hook_service = InvocationHookService(
+        source=source,
+        profile=prof,
+        project=project,
+        run_id=invocation_context.run_id,
+        project_variables=project.vars,
+        query_tags=run_query_tags(project.query_tagging, invocation_context.run_id),
+        dry_run=dry_run,
     )
+
+    result = cast(
+        SyncResult,
+        hook_service.execute(
+            lambda: run_sync_once(
+                sync,
+                invocation_context,
+                prof,
+                destination_factory=_get_destination,
+                watermark_factory=_watermark_storage,
+            ),
+            summarize=lambda value: (
+                [{"rows_synced": value.success}],
+                int(value.failed > 0),
+                0,
+                bool(getattr(value, "interrupted", False)),
+            ),
+        ),
+    )
+    if hook_service.end_error is not None:
+        raise hook_service.end_error
     setattr(result, "_drt_ai_enabled", sync.sync.ai is not None)
 
     return result
