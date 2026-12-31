@@ -484,6 +484,13 @@ a filtered write.
   snapshot, but it is still not a destination transaction or lock. A concurrent
   destination writer after verification remains possible.
 
+If a destination `post_load` hook fails during apply, destination rows are
+already committed but state and the watermark are not advanced. This is true for
+full and incremental syncs. A new plan may be a no-op, and a no-op apply does
+not rerun the hook or advance state. Fix the hook and run
+`drt run --select <sync-name>` for that sync; drt deliberately has no
+post-load recovery/replay path.
+
 ### Plans that cannot be applied
 
 A plan is verified by recomputing it, so output that changes by itself between

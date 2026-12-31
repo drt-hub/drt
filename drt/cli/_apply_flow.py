@@ -774,9 +774,12 @@ def apply_plan(
             )
             project_hooks_started = True
             source_hooks_ran = True
-        except BaseException as exc:
+        except Exception as exc:
             _finish_claim(project_dir, plan_id, "failed", claim_store)
             raise ApplyRefused(f"Apply source hook failed: {exc}") from None
+        except BaseException:
+            _finish_claim(project_dir, plan_id, "failed", claim_store)
+            raise
     if not exact:
         project_hooks_started = True
 
@@ -819,10 +822,14 @@ def apply_plan(
                 sync_run_id=sync_run_id,
             )
             source_hooks_ran = True
-        except BaseException as exc:
+        except Exception as exc:
             _finish_claim(project_dir, plan_id, "failed", claim_store)
             run_end_after_failure()
             raise ApplyRefused(f"Apply source hook failed: {exc}") from None
+        except BaseException:
+            _finish_claim(project_dir, plan_id, "failed", claim_store)
+            run_end_after_failure()
+            raise
 
     if not exact and source_hooks_ran:
         try:
@@ -843,6 +850,10 @@ def apply_plan(
                 "Could not reverify the plan after source hooks: "
                 f"{exc} Those hooks already ran and will run again on a new apply."
             ) from None
+        except BaseException:
+            _finish_claim(project_dir, plan_id, "failed", claim_store)
+            run_end_after_failure()
+            raise
         after_hooks = after_hooks_context.plan
         after_hooks_doc = after_hooks.to_dict()
         if (
@@ -941,10 +952,13 @@ def apply_plan(
                 query_tags=source_hook_tags,
                 dry_run=False,
             )
-        except BaseException as exc:
+        except Exception as exc:
             had_error = True
             entry["status"] = "failed"
             entry["error"] = f"Apply source hook failed: {exc}"
+        except BaseException:
+            _finish_claim(project_dir, plan_id, "failed", claim_store)
+            raise
     _finish_claim(project_dir, plan_id, "failed" if had_error else "success", claim_store)
     entry["plan_id"] = plan_id
     if approved_by:

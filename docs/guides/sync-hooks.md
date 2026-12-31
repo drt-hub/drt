@@ -134,6 +134,13 @@ rejected. A failed `post_load` still leaves
 state and watermark promotion untouched, while already-committed destination
 work and a completed hook remain at-least-once on retry.
 
+If `post_load` fails during `drt apply`, do not try to recover by applying a new
+plan. The destination rows are already committed, while state and the watermark
+are not. For both full and incremental syncs, a new plan may therefore be a
+no-op: no-op apply does not rerun the hook or advance state. Fix the hook, then
+run `drt run --select <sync-name>` for that sync. This is intentionally an
+operator-directed recovery path; drt does not build a post-load replay path.
+
 Sync hooks use ordered object lists under `sync.hooks`:
 
 ```yaml
