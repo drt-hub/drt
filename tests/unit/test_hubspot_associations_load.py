@@ -81,12 +81,25 @@ def test_rejected_batch_is_not_counted_as_written(response: httpx.Response) -> N
     assert (result.success, result.failed) == (0, 2)
 
 
-@pytest.mark.parametrize("extra", [{"association_type": 1}])
-def test_unfinished_options_are_refused(extra: dict[str, Any]) -> None:
-    with patch("httpx.Client.post") as post, pytest.raises(ValueError, match="not supported yet"):
-        HubSpotDestination().load(_rows(1), _config(**extra), SyncOptions())
+def test_association_type_uses_the_labelled_endpoint() -> None:
+    body = {"results": [{"fromObjectId": 1, "toObjectId": 900}], "errors": [{"message": "x"}]}
+    with patch("httpx.Client.post", return_value=_response(207, body)) as post:
+        result = HubSpotDestination().load(
+            _rows(2),
+            _config(association_type=36, association_category="USER_DEFINED"),
+            SyncOptions(on_error="skip"),
+        )
 
-    post.assert_not_called()
+    assert (result.success, result.failed) == (1, 1)
+    assert post.call_args.args[0].endswith("/contacts/companies/batch/create")
+    assert post.call_args.kwargs["json"]["inputs"][0]["types"] == [
+        {"associationCategory": "USER_DEFINED", "associationTypeId": 36}
+    ]
+
+
+def test_category_without_a_type_is_rejected() -> None:
+    with pytest.raises(ValueError, match="requires association_type"):
+        _config(association_category="USER_DEFINED")
 
 
 _NO_LINKS = {

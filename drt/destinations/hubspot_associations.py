@@ -1,7 +1,7 @@
 """HubSpot association writes (``object_type: associations``).
 
 Links existing records by HubSpot record ID through the v4 batch endpoint.
-Creates default (unlabelled) links only and never deletes.
+Creates the default link, or the type named by ``association_type``. Never deletes.
 
 With ``only_if_none`` a source record that already has any link to the target
 object type is skipped, and at most one link is written per source record.
@@ -69,7 +69,13 @@ def _written_pairs(response: httpx.Response) -> tuple[set[tuple[str, str]] | Non
     errors = body.get("errors") or []
     if response.status_code != 207 and not errors:
         return None, []
-    pairs = {(str(item["from"]["id"]), str(item["to"]["id"])) for item in body.get("results") or []}
+    pairs: set[tuple[str, str]] = set()
+    for item in body.get("results") or []:
+        # The default endpoint nests the IDs; batch/create returns them flat.
+        if "fromObjectId" in item:
+            pairs.add((str(item["fromObjectId"]), str(item["toObjectId"])))
+        else:
+            pairs.add((str(item["from"]["id"]), str(item["to"]["id"])))
     return pairs, errors
 
 
@@ -92,12 +98,19 @@ def load_associations(
     rate_limiter: RateLimiterBackend,
     retry_config: RetryConfig,
 ) -> SyncResult:
-    """Create one default association per record, in batches."""
+    """Create one association per record, in batches."""
     assert config.from_ is not None and config.to is not None  # config validation
-    if config.association_type is not None:
-        raise ValueError("HubSpot associations: association_type is not supported yet.")
-
     base_url = f"{_ASSOCIATIONS_API}/{config.from_.object_type}/{config.to.object_type}"
+    write_path = "batch/associate/default"
+    extra: dict[str, Any] = {}
+    if config.association_type is not None:
+        write_path = "batch/create"
+        extra["types"] = [
+            {
+                "associationCategory": config.association_category,
+                "associationTypeId": config.association_type,
+            }
+        ]
     result = SyncResult()
     # Sources already written in this load, so a later row cannot add a second link.
     written: set[str] = set()
@@ -193,8 +206,11 @@ def load_associations(
             indexes = [index for index, _, _ in rows]
             try:
                 response = post(
-                    "batch/associate/default",
-                    [{"from": {"id": source}, "to": {"id": target}} for _, source, target in rows],
+                    write_path,
+                    [
+                        {"from": {"id": source}, "to": {"id": target}, **extra}
+                        for _, source, target in rows
+                    ],
                 )
                 confirmed, errors = _written_pairs(response)
             except Exception as e:

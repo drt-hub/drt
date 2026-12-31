@@ -330,6 +330,10 @@ class HubSpotDestinationConfig(DescribableConfig):
     to: HubSpotAssociationEnd | None = None
     # Omitted means HubSpot's default association.
     association_type: int | None = None
+    # Who defined association_type; HubSpot needs both to identify a type.
+    association_category: Literal["HUBSPOT_DEFINED", "USER_DEFINED", "INTEGRATOR_DEFINED"] = (
+        "HUBSPOT_DEFINED"
+    )
     # Leave a record alone if it already has a link to the target object type.
     only_if_none: bool = True
     auth: BearerAuth = Field(default_factory=lambda: BearerAuth(type="bearer"))
@@ -345,8 +349,16 @@ class HubSpotDestinationConfig(DescribableConfig):
                 raise ValueError("object_type: associations requires both 'from' and 'to'.")
             if self.properties_template is not None:
                 raise ValueError("properties_template is not used with object_type: associations.")
+            if "association_category" in self.model_fields_set and self.association_type is None:
+                raise ValueError("association_category requires association_type.")
         else:
-            association_only = {"from_", "to", "association_type", "only_if_none"}
+            association_only = {
+                "from_",
+                "to",
+                "association_type",
+                "association_category",
+                "only_if_none",
+            }
             if association_only & self.model_fields_set:
                 raise ValueError(
                     "from, to, association_type and only_if_none require object_type: associations."
