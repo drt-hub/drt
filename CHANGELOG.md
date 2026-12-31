@@ -79,6 +79,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **MCP failed-sync delivery counts** ([#1564](https://github.com/drt-hub/drt/issues/1564)): `drt_run_sync` now preserves the content-safe `rows_synced`, `rows_failed`, `rows_skipped`, `rows_extracted`, and `sync_run_id` counters when the engine raises after destination writes, matching the CLI failure projection without adding row data or additional error text.
 - **AI, OpenAI provider:** `provider: openai` now sends `max_completion_tokens`, which current models require. An output limit too small to finish now fails that row (DLQ under `on_error: skip`) instead of stopping the whole run.
 
 - **AI mask-field safety check:** `sync.ai` now fails before any model call when

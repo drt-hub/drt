@@ -1412,6 +1412,51 @@ async def test_run_sync_non_guard_exception_still_propagates(
 
 
 @pytest.mark.asyncio
+async def test_run_sync_failure_preserves_delivery_counts(
+    project_dir: Path, monkeypatch: Any
+) -> None:
+    """A raised engine failure keeps the rows delivered before the failure.
+
+    The engine attaches only bounded counters and correlation metadata to the
+    exception. MCP must project those fields just like the CLI does, without
+    exposing row values or changing the existing error text.
+    """
+    error = RuntimeError("destination unavailable")
+    setattr(
+        error,
+        "_drt_sync_failure",
+        {
+            "rows_extracted": 5,
+            "rows_synced": 3,
+            "rows_failed": 1,
+            "rows_skipped": 1,
+            "sync_run_id": "sync-123",
+        },
+    )
+
+    def fail(*_args: Any, **_kwargs: Any) -> Any:
+        raise error
+
+    monkeypatch.setattr("drt.engine.sync.run_sync", fail)
+    monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: object())
+    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: object())
+    monkeypatch.setattr("drt.config.credentials.load_profile", lambda _name: object())
+
+    result = await call(create_server(project_dir), "drt_run_sync", sync_name="notify")
+
+    assert result["success"] == 0
+    assert result["failed"] == 1
+    assert result["errors"] == ["destination unavailable"]
+    assert result["rows_extracted"] == 5
+    assert result["rows_synced"] == 3
+    assert result["rows_failed"] == 1
+    assert result["rows_skipped"] == 1
+    assert result["sync_run_id"] == "sync-123"
+    assert "row_errors" not in result
+    assert "records" not in result
+
+
+@pytest.mark.asyncio
 async def test_run_sync_limit_rejects_non_positive(project_dir: Path, monkeypatch: Any) -> None:
     monkeypatch.setattr("drt.config.credentials.load_profile", lambda _name: object())
     srv = create_server(project_dir)

@@ -290,11 +290,16 @@ def run_sync(
         )
     except Exception as exc:
         from drt.engine.guards import GuardTripped, guards_outcome_of
-        from drt.engine.sync import backfill_failure_metadata, hook_failure_metadata
+        from drt.engine.sync import (
+            backfill_failure_metadata,
+            hook_failure_metadata,
+            sync_failure_metadata,
+        )
         from drt.sources.base import SqlHookExecutionError
 
         failure_metadata = backfill_failure_metadata(exc)
         hook_metadata = hook_failure_metadata(exc)
+        failure_counts = sync_failure_metadata(exc)
         if isinstance(exc, ValueError) and str(exc).startswith("Unknown --diff-fields"):
             return {
                 "sync_name": sync_name,
@@ -318,8 +323,14 @@ def run_sync(
                         "warnings": hook_metadata.get("warnings", []),
                     }
                 )
+            if failure_counts is not None:
+                hook_failure_response.update(failure_counts)
             return hook_failure_response
-        if not isinstance(exc, GuardTripped) and failure_metadata is None:
+        if (
+            not isinstance(exc, GuardTripped)
+            and failure_metadata is None
+            and failure_counts is None
+        ):
             raise
         failure_response: dict[str, Any] = {
             "sync_name": sync_name,
@@ -330,6 +341,8 @@ def run_sync(
         }
         if isinstance(exc, GuardTripped):
             failure_response["guards"] = guards_outcome_of(exc)
+        if failure_counts is not None:
+            failure_response.update(failure_counts)
         if failure_metadata is not None:
             failure_response.update(failure_metadata)
         return failure_response
