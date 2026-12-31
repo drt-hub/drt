@@ -79,6 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **AI, OpenAI provider:** `provider: openai` now sends `max_completion_tokens`, which current models require. An output limit too small to finish now fails that row (DLQ under `on_error: skip`) instead of stopping the whole run.
+
 - **AI mask-field safety check:** `sync.ai` now fails before any model call when
   a configured `sync.mask` field is absent from every row in the first non-empty
   post-lookup/computed/mapped batch, naming the field without exposing row
