@@ -78,6 +78,24 @@ def _usage(body: dict[str, Any]) -> AiUsage:
     )
 
 
+_OUTPUT_LIMIT_MESSAGE = "Could not finish the message because max_tokens or model output limit"
+
+
+def _hit_output_limit(response: httpx.Response) -> bool:
+    """A 400 for an output cap too small to finish: one row's failure, not the run's.
+
+    The response carries no error code, so the message prefix is the only signal
+    (observed against api.openai.com, 2026-12-31).
+    """
+    if response.status_code != 400:
+        return False
+    try:
+        message = response.json()["error"]["message"]
+    except (ValueError, KeyError, TypeError):
+        return False
+    return isinstance(message, str) and message.startswith(_OUTPUT_LIMIT_MESSAGE)
+
+
 def _response_error_fields(response: httpx.Response) -> tuple[str | None, str | None]:
     try:
         body = response.json()
@@ -264,11 +282,16 @@ class OpenAIAdapter(AiClient):
         del usage
 
     def generate(self, request: AiRequest) -> AiOutcome:
+        # OpenAI's newer models reject ``max_tokens``. Compatible servers keep it:
+        # some ignore ``max_completion_tokens``, which would lift the output cap.
+        token_limit_field = (
+            "max_tokens" if request.provider == "openai_compatible" else "max_completion_tokens"
+        )
         payload = {
             "model": request.model,
             "messages": self._messages(request),
             "response_format": self._response_format(request),
-            "max_tokens": request.max_output_tokens,
+            token_limit_field: request.max_output_tokens,
         }
         try:
             response = self._post(request, "/chat/completions", payload)
@@ -282,6 +305,10 @@ class OpenAIAdapter(AiClient):
                 retry_after_seconds=exc.retry_after_seconds,
             )
 
+        if request.provider == "openai" and _hit_output_limit(response):
+            return AiOutcome(
+                "invalid_output", stop_reason="max_tokens", error_category="invalid_output"
+            )
         if response.status_code != 200:
             return self._outcome_for_http_error(response)
         return self._outcome_for_success(response, request.output_schema)
@@ -417,7 +444,8 @@ class OpenAIAdapter(AiClient):
     def _raise_for_http_error(self, response: httpx.Response, *, operation: str) -> None:
         code, error_type = _response_error_fields(response)
         raise _safe_provider_error(
-            f"OpenAI {operation} was rejected; check provider configuration and quota.",
+            f"OpenAI {operation} was rejected with HTTP {response.status_code}; "
+            "check provider configuration and quota.",
             request_sent=True,
             response=response,
             error_code=code or error_type,
@@ -432,7 +460,8 @@ class OpenAIAdapter(AiClient):
             kind = "fatal"
         if kind == "fatal":
             raise _safe_provider_error(
-                "OpenAI request was rejected; check provider configuration and quota.",
+                f"OpenAI request was rejected with HTTP {response.status_code}; "
+                "check provider configuration and quota.",
                 request_sent=True,
                 response=response,
                 error_code=code or error_type,
