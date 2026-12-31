@@ -6,9 +6,18 @@ from pathlib import Path
 
 import pytest
 
-from drt.ai import AiOutcome, AiRequest, FakeAiClient
-from drt.config.models import DuckDBDestinationConfig, SyncConfig, SyncOptions
-from drt.engine.ai_preview import preview_ai
+from drt.ai import AiOutcome, AiRequest, AiUsage, FakeAiClient
+from drt.config.models import (
+    ColumnConfig,
+    ContractConfig,
+    DuckDBDestinationConfig,
+    LookupConfig,
+    PostgresDestinationConfig,
+    SyncConfig,
+    SyncOptions,
+)
+from drt.engine import ai_preview as ai_preview_module
+from drt.engine.ai_preview import AI_PREVIEW_HARD_MAX_ROWS, preview_ai
 from drt.sources.fake import FakeSource
 
 
@@ -94,6 +103,340 @@ def test_preview_fails_input_guard_before_generation(tmp_path: Path) -> None:
             ai_client=client,
         )
     assert client.generated == 0
+
+
+@pytest.mark.parametrize(
+    ("rows", "message"),
+    [
+        (0, "positive integer"),
+        (AI_PREVIEW_HARD_MAX_ROWS + 1, "hard maximum"),
+    ],
+)
+def test_preview_row_limits_fail_before_source_or_provider(
+    tmp_path: Path, rows: int, message: str
+) -> None:
+    source = FakeSource([{"id": 1, "name": "Ada", "email": "ada@example.com"}])
+    client = FakeAiClient()
+
+    with pytest.raises(ValueError, match=message):
+        preview_ai(_sync(tmp_path), source, object(), tmp_path, rows=rows, ai_client=client)
+
+    assert source.queries_executed == []
+    assert client.requests == []
+    assert client.generated == 0
+
+
+def test_preview_configured_row_limit_fails_before_source_or_provider(tmp_path: Path) -> None:
+    source = FakeSource([{"id": 1, "name": "Ada", "email": "ada@example.com"}])
+    client = FakeAiClient()
+
+    with pytest.raises(ValueError, match="sync.ai.max_rows=1"):
+        preview_ai(
+            _sync(tmp_path, max_rows=1), source, object(), tmp_path, rows=2, ai_client=client
+        )
+
+    assert source.queries_executed == []
+    assert client.requests == []
+    assert client.generated == 0
+
+
+def test_preview_requires_ai_configuration(tmp_path: Path) -> None:
+    sync = _sync(tmp_path)
+    sync.sync.ai = None
+
+    with pytest.raises(ValueError, match="requires a sync.ai configuration"):
+        preview_ai(sync, FakeSource([]), object(), tmp_path, rows=1)
+
+
+def test_preview_checks_provider_availability_after_preparing_rows(tmp_path: Path) -> None:
+    class _AvailableClient(FakeAiClient):
+        available_checks = 0
+
+        def ensure_available(self, _config: object) -> None:
+            self.available_checks += 1
+
+    client = _AvailableClient()
+    result = preview_ai(
+        _sync(tmp_path), FakeSource([]), object(), tmp_path, rows=1, ai_client=client
+    )
+
+    assert result.outputs == ()
+    assert client.available_checks == 1
+
+
+def test_preview_contract_failure_happens_before_model_call(tmp_path: Path) -> None:
+    sync = _sync(tmp_path)
+    sync.columns = [ColumnConfig(name="name", type="integer")]
+    sync.contract = ContractConfig(enforced=True)
+    client = FakeAiClient()
+
+    with pytest.raises(ValueError, match="Column contract violation"):
+        preview_ai(
+            sync,
+            FakeSource([{"id": 1, "name": "Ada", "email": "ada@example.com"}]),
+            object(),
+            tmp_path,
+            rows=1,
+            ai_client=client,
+        )
+
+    assert client.requests == []
+    assert client.generated == 0
+
+
+def test_preview_contract_drop_hides_undeclared_columns_from_prompt(tmp_path: Path) -> None:
+    sync = _sync(tmp_path, prompt="{{ row.name }}")
+    sync.columns = [ColumnConfig(name="name", type="string")]
+    sync.contract = ContractConfig(enforced=True, on_extra_columns="drop")
+    sync.sync.mask = None
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "ok"}))
+
+    preview_ai(
+        sync,
+        FakeSource([{"id": 1, "name": "Ada", "email": "private@example.com"}]),
+        object(),
+        tmp_path,
+        rows=1,
+        ai_client=client,
+    )
+
+    assert client.requests[0].prompt == "Ada"
+
+
+def test_preview_fatal_lookup_failure_happens_before_model_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sync = SyncConfig(
+        name="preview",
+        model="SELECT user_id FROM users",
+        destination=PostgresDestinationConfig(
+            type="postgres",
+            host="localhost",
+            dbname="destination",
+            table="target",
+            mode="merge",
+            upsert_key=["team_id"],
+            lookups={
+                "team_id": LookupConfig(table="teams", match={"user_id": "user_id"}, select="id")
+            },
+        ),
+        sync=SyncOptions(
+            ai={
+                "provider": "anthropic",
+                "model": "test-model",
+                "prompt": "{{ row.user_id }}",
+                "output_schema": {"type": "object"},
+            }
+        ),
+    )
+    monkeypatch.setattr(ai_preview_module, "build_lookup_map", lambda *_args: {})
+    monkeypatch.setattr(
+        ai_preview_module,
+        "apply_lookups",
+        lambda records, _maps, _on_error: (records, [], True),
+    )
+    client = FakeAiClient()
+
+    with pytest.raises(ValueError, match="destination lookup failed"):
+        preview_ai(
+            sync,
+            FakeSource([{"user_id": "missing"}]),
+            object(),
+            tmp_path,
+            rows=1,
+            ai_client=client,
+        )
+
+    assert client.requests == []
+    assert client.generated == 0
+
+
+def test_preview_missing_mask_field_fails_before_model_call(tmp_path: Path) -> None:
+    sync = _sync(tmp_path)
+    sync.sync.mask = {"missing": "redact"}
+    client = FakeAiClient()
+
+    with pytest.raises(ValueError, match=r"mask field\(s\).*missing"):
+        preview_ai(
+            sync,
+            FakeSource([{"id": 1, "name": "Ada", "email": "ada@example.com"}]),
+            object(),
+            tmp_path,
+            rows=1,
+            ai_client=client,
+        )
+
+    assert client.requests == []
+    assert client.generated == 0
+
+
+def test_preview_applies_lookup_before_mapping_and_mask(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sync = SyncConfig(
+        name="preview",
+        model="SELECT user_id, email FROM users",
+        destination=PostgresDestinationConfig(
+            type="postgres",
+            host="localhost",
+            dbname="destination",
+            table="target",
+            mode="merge",
+            upsert_key=["team_id"],
+            lookups={
+                "team_id": LookupConfig(
+                    table="teams",
+                    match={"user_id": "user_id"},
+                    select="id",
+                    drop_match_columns=False,
+                )
+            },
+        ),
+        sync=SyncOptions(
+            field_mappings={"email": "contact"},
+            mask={"contact": "redact"},
+            ai={
+                "provider": "anthropic",
+                "model": "test-model",
+                "prompt": "{{ row.team_id }}|{{ row.contact }}|{{ row.user_id }}",
+                "output_schema": {"type": "object", "properties": {"label": {"type": "string"}}},
+            },
+        ),
+    )
+    monkeypatch.setattr(ai_preview_module, "build_lookup_map", lambda *_args: {("u1",): 42})
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "ok"}))
+
+    preview_ai(
+        sync,
+        FakeSource([{"user_id": "u1", "email": "ada@example.com"}]),
+        object(),
+        tmp_path,
+        rows=1,
+        ai_client=client,
+    )
+
+    assert client.requests[0].prompt == "42|[REDACTED]|u1"
+
+
+def test_preview_provider_failure_does_not_leak_prompt_or_output(tmp_path: Path) -> None:
+    secret_prompt = "private prompt: ada@example.com"
+    secret_output = "private model output"
+    sync = _sync(tmp_path, prompt=secret_prompt)
+    client = FakeAiClient(
+        outcome=AiOutcome(
+            "refusal",
+            output={"label": secret_output},
+            error_category="provider_error",
+        )
+    )
+
+    with pytest.raises(ValueError, match="provider_error") as exc_info:
+        preview_ai(
+            sync,
+            FakeSource([{"id": 1, "name": "Ada", "email": "ada@example.com"}]),
+            object(),
+            tmp_path,
+            rows=1,
+            ai_client=client,
+        )
+
+    assert secret_prompt not in str(exc_info.value)
+    assert secret_output not in str(exc_info.value)
+
+
+def test_preview_rejects_unknown_token_estimate_before_generation(tmp_path: Path) -> None:
+    client = FakeAiClient(
+        estimated_tokens=-1,
+        outcome=AiOutcome("success", output={"label": "must not run"}),
+    )
+
+    with pytest.raises(ValueError, match="safe input-token estimate"):
+        preview_ai(
+            _sync(tmp_path),
+            FakeSource([{"id": 1, "name": "Ada", "email": "ada@example.com"}]),
+            object(),
+            tmp_path,
+            rows=1,
+            ai_client=client,
+        )
+
+    assert client.generated == 0
+
+
+def test_preview_rejects_excess_output_before_showing_it(tmp_path: Path) -> None:
+    client = FakeAiClient(
+        outcome=AiOutcome(
+            "success",
+            output={"label": "secret output"},
+            usage=AiUsage(output_tokens=99),
+        )
+    )
+
+    with pytest.raises(ValueError, match="max_output_tokens") as exc_info:
+        preview_ai(
+            _sync(tmp_path, max_output_tokens=3),
+            FakeSource([{"id": 1, "name": "Ada", "email": "ada@example.com"}]),
+            object(),
+            tmp_path,
+            rows=1,
+            ai_client=client,
+        )
+
+    assert "secret output" not in str(exc_info.value)
+
+
+def test_preview_rejects_invalid_output_schema(tmp_path: Path) -> None:
+    client = FakeAiClient(outcome=AiOutcome("success", output={"wrong": "value"}))
+
+    with pytest.raises(ValueError, match="output_schema validation"):
+        preview_ai(
+            _sync(tmp_path),
+            FakeSource([{"id": 1, "name": "Ada", "email": "ada@example.com"}]),
+            object(),
+            tmp_path,
+            rows=1,
+            ai_client=client,
+        )
+
+
+def test_preview_empty_source_makes_no_generation(tmp_path: Path) -> None:
+    client = FakeAiClient()
+
+    result = preview_ai(
+        _sync(tmp_path), FakeSource([]), object(), tmp_path, rows=1, ai_client=client
+    )
+
+    assert result.outputs == ()
+    assert client.generated == 0
+
+
+def test_preview_loads_prompt_file_and_context_before_rendering(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    sync = _sync(
+        tmp_path,
+        prompt=None,
+        prompt_file="prompts/preview.j2",
+        context=[{"name": "policy", "text": "literal context"}],
+    )
+    monkeypatch.setattr(
+        ai_preview_module,
+        "load_prompt_file",
+        lambda *_args, **_kwargs: type("Prompt", (), {"text": "file {{ row.name }}"})(),
+    )
+    monkeypatch.setattr(ai_preview_module, "load_context_blocks", lambda *_args, **_kwargs: ())
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "ok"}))
+
+    preview_ai(
+        sync,
+        FakeSource([{"id": 1, "name": "Ada", "email": "ada@example.com"}]),
+        object(),
+        tmp_path,
+        rows=1,
+        ai_client=client,
+    )
+
+    assert client.requests[0].prompt == "file Ada"
 
 
 @pytest.mark.parametrize(
