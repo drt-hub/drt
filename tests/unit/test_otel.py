@@ -269,6 +269,19 @@ def test_get_tracer_uses_env_fallback_when_observability_block_missing(
     assert exporter.headers == {"Authorization": "Bearer secret"}
 
 
+def test_profiles_otel_without_protocol_keeps_grpc_despite_protocol_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "http/protobuf")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL", "http/protobuf")
+
+    settings = otel._resolve_otel_settings({"otel": {"endpoint": "localhost:4317"}})
+
+    assert settings.traces.protocol == "grpc"
+    assert settings.metrics.protocol == "grpc"
+
+
 def test_http_protobuf_config_adds_standard_signal_paths(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

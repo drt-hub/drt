@@ -173,27 +173,21 @@ def _resolve_otel_settings(
 ) -> _OtelSettings:
     if observability_raw is not None:
         config = ObservabilityConfig.model_validate(observability_raw)
-        configured_protocol = config.otel.protocol
-        trace_protocol = configured_protocol or (
-            os.environ.get("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL")
-            or os.environ.get("OTEL_EXPORTER_OTLP_PROTOCOL")
-            or _DEFAULT_OTLP_PROTOCOL
-        )
-        metric_protocol = configured_protocol or (
-            os.environ.get("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL")
-            or os.environ.get("OTEL_EXPORTER_OTLP_PROTOCOL")
-            or _DEFAULT_OTLP_PROTOCOL
-        )
+        # A profiles.yml observability block is an explicit configuration path.
+        # Preserve the pre-protocol behavior for existing profiles by keeping
+        # the omitted value on the gRPC default; OTEL protocol environment
+        # variables are only consulted by the environment-only path below.
+        configured_protocol = config.otel.protocol or _DEFAULT_OTLP_PROTOCOL
         return _OtelSettings(
             traces=_SignalSettings(
                 endpoint=config.otel.endpoint,
                 headers=dict(config.otel.headers),
-                protocol=trace_protocol,
+                protocol=configured_protocol,
             ),
             metrics=_SignalSettings(
                 endpoint=config.otel.endpoint,
                 headers=dict(config.otel.headers),
-                protocol=metric_protocol,
+                protocol=configured_protocol,
             ),
             service_name=config.otel.service_name or _DEFAULT_SERVICE_NAME,
             span_processor=config.otel.span_processor,
