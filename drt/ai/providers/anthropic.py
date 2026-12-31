@@ -17,6 +17,7 @@ against the official Claude Platform documentation on 2026-12-08:
 
 from __future__ import annotations
 
+import ipaddress
 import json
 import os
 import re
@@ -24,6 +25,7 @@ import tempfile
 from collections.abc import Collection, Iterator
 from dataclasses import dataclass
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx
 from jsonschema import Draft202012Validator
@@ -74,6 +76,33 @@ def _missing_sdk_error() -> ImportError:
     return ImportError(
         "AI provider 'anthropic' requires the optional dependency; install it with "
         "`pip install 'drt-core[ai]'` (or `uv add 'drt-core[ai]'`)."
+    )
+
+
+def _validate_batch_base_url(base_url: str) -> None:
+    """Keep batch API keys on TLS, except for explicit loopback test endpoints."""
+    try:
+        parsed = urlsplit(base_url)
+        host = parsed.hostname
+    except ValueError:
+        host = None
+        parsed = None
+    if parsed is None or not host:
+        raise ValueError("Anthropic batch base URL must be a valid URL with a host.")
+    if parsed.scheme == "https":
+        return
+    if parsed.scheme == "http":
+        normalized_host = host.rstrip(".").lower()
+        is_loopback = normalized_host == "localhost"
+        if not is_loopback:
+            try:
+                is_loopback = ipaddress.ip_address(normalized_host).is_loopback
+            except ValueError:
+                is_loopback = False
+        if is_loopback:
+            return
+    raise ValueError(
+        "Anthropic batch base URL must use https; plain http is allowed only for loopback hosts."
     )
 
 
@@ -294,13 +323,18 @@ class AnthropicAdapter(AiClient):
     client: Any | None = None
     transport: httpx.BaseTransport | None = None
     timeout: float = 60.0
-    base_url: str = _ANTHROPIC_BASE_URL
+    base_url: str | None = None
     api_key_env: str = "ANTHROPIC_API_KEY"
     max_requests: int = 1000
     max_body_bytes: int = _MAX_BATCH_BODY_BYTES
     max_result_bytes: int = _MAX_BATCH_RESULT_BYTES
 
     def __post_init__(self) -> None:
+        if self.base_url is None:
+            # Match the official SDK's endpoint resolution.  The batch API is
+            # issued with raw httpx calls, so it must honor the same supported
+            # ANTHROPIC_BASE_URL override as realtime Messages calls do.
+            self.base_url = os.environ.get("ANTHROPIC_BASE_URL") or _ANTHROPIC_BASE_URL
         if not 0 < self.max_requests <= _MAX_BATCH_REQUESTS:
             raise ValueError("Anthropic batch max_requests must be between 1 and 100000.")
         if self.max_body_bytes <= 0 or self.max_body_bytes > _MAX_BATCH_BODY_BYTES:
@@ -561,6 +595,10 @@ class AnthropicAdapter(AiClient):
         }
 
     def _batch_url(self, suffix: str) -> str:
+        assert self.base_url is not None
+        # Checked here, not at construction: realtime calls go through the SDK,
+        # which keeps its own handling of ANTHROPIC_BASE_URL.
+        _validate_batch_base_url(self.base_url)
         return f"{self.base_url.rstrip('/')}{suffix}"
 
     def _batch_http_error(
