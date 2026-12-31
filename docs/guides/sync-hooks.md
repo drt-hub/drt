@@ -21,9 +21,10 @@ per-statement timeout (default `5m`, maximum `1h`). A failure or timeout fails
 committed, but state, diff baseline, and watermark are not advanced. PostgreSQL
 destination hooks set `SET LOCAL statement_timeout = <ms>` inside the hook
 transaction before each statement. PostgreSQL's `57014` (`query_canceled`) is
-reported as a timeout outcome. The destination path deliberately has no client
-watchdog or cancellation worker; a stuck network call may outlast the timeout,
-subject to the driver's connection/keepalive settings. BigQuery source hooks
+reported as a timeout outcome. PostgreSQL and Redshift source-hook bounds rely
+on the server-side `statement_timeout`; a network partition can leave the
+client waiting beyond the configured hook timeout, subject to the driver's
+connection/keepalive settings. BigQuery source hooks
 submit one query job per statement with both a server-side `job_timeout_ms` and
 a client-side `result(timeout=...)` bound. On a client timeout or interrupt drt
 requests cancellation and confirms `done()` before reporting a timeout. If

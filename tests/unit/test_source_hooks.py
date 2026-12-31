@@ -864,9 +864,45 @@ def test_execute_hook_statements_commit_failure_rolls_back_and_closes_safely() -
             cancel=lambda _conn: None,
         )
 
-    assert raised.value.outcome.error_code == "CommitError:400"
-    assert connection.rollback_count == 2
+    assert raised.value.outcome.status == "unknown"
+    assert raised.value.outcome.error_code == "hook_rollback_failed:CommitError:400"
+    assert connection.rollback_count == 1
     assert connection.close_count == 1
+    assert "secret" not in str(raised.value)
+
+
+def test_execute_hook_statements_rollback_failure_preserves_timeout_category(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    class ImmediateTimer:
+        def __init__(self, _seconds: float, callback: Any) -> None:
+            self.callback = callback
+
+        def start(self) -> None:
+            self.callback()
+
+        def cancel(self) -> None:
+            pass
+
+    class Connection:
+        def rollback(self) -> None:
+            raise OSError("rollback failed for SELECT secret")
+
+    monkeypatch.setattr("drt.sources.hooks.threading.Timer", ImmediateTimer)
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        execute_hook_statements(
+            [HookExecutionStatement("SELECT secret", 0.1)],
+            {"phase": "pre_extract"},
+            None,
+            connect=Connection,
+            execute=lambda *_args: None,
+            rollback=lambda conn: conn.rollback(),
+            cancel=lambda _conn: None,
+        )
+
+    assert raised.value.outcome.status == "unknown"
+    assert raised.value.outcome.error_code == "hook_rollback_failed:hook_timed_out"
     assert "secret" not in str(raised.value)
 
 
@@ -1157,6 +1193,9 @@ def test_mysql_hook_timeout_kills_query_over_a_second_connection(
         def close(self) -> None:
             self.closed = True
 
+        def rollback(self) -> None:
+            pass
+
     primary = Connection(123)
     killer = Connection()
     source = MySQLSource()
@@ -1228,6 +1267,9 @@ def test_mysql_hook_timeout_reports_failed_cancellation_and_closes_primary(
 
         def close(self) -> None:
             self.closed = True
+
+        def rollback(self) -> None:
+            pass
 
     primary = Connection(456)
     killer = Connection(deny_kill=killer_failure == "query")
