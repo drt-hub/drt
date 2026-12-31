@@ -249,6 +249,11 @@ def _run_one(
                 entry.update(hook_metadata)
                 rows_synced = int(hook_metadata.get("rows_synced", 0))
                 status_str = "partial"
+                if ctx.hook_entry_point == "drt apply" and _is_failed_post_load(hook_metadata):
+                    fe.message = f"{fe.message} {_APPLY_POST_LOAD_FAILURE_ADVICE}"
+                    fe.suggestion = _APPLY_POST_LOAD_FAILURE_ADVICE
+                    entry["error"] = f"{entry['error']} {_APPLY_POST_LOAD_FAILURE_ADVICE}"
+                    entry["error_suggestion"] = _APPLY_POST_LOAD_FAILURE_ADVICE
             if ctx.log_json:
                 logging.error(
                     "sync_complete",
@@ -554,6 +559,24 @@ def _run_hook_failure_metadata(phase: str, error: BaseException) -> dict[str, ob
         ),
     }
     return metadata
+
+
+_APPLY_POST_LOAD_FAILURE_ADVICE = (
+    "Destination rows are already committed, so a new plan may be a no-op that does not "
+    "rerun the hook or advance state. Fix the post_load hook, then run `drt run` for this sync."
+)
+
+
+def _is_failed_post_load(metadata: object) -> bool:
+    if not isinstance(metadata, dict):
+        return False
+    outcomes = metadata.get("hook_outcomes")
+    return isinstance(outcomes, list) and any(
+        isinstance(outcome, dict)
+        and outcome.get("phase") == "post_load"
+        and outcome.get("status") in {"failed", "timeout", "unknown"}
+        for outcome in outcomes
+    )
 
 
 def _write_run_results(

@@ -45,6 +45,11 @@ def apply(
         "--force-guards",
         help="Apply even though a sync.guards limit trips (recorded in the run results).",
     ),
+    allow_hooks: bool = typer.Option(
+        False,
+        "--allow-hooks",
+        help="Operator opt-in: execute configured SQL hooks during this apply.",
+    ),
     exact: bool = typer.Option(
         False,
         "--exact",
@@ -168,6 +173,7 @@ def apply(
                 json_output=output == "json",
                 # stderr, so `--output json` stays one parseable document on stdout.
                 notify=lambda message: typer.echo(message, err=True),
+                allow_hooks=allow_hooks,
                 exact_records=loaded_payload.records if loaded_payload is not None else None,
             )
         except ApplyRefused as e:
@@ -178,7 +184,7 @@ def apply(
                 print_error(f"{label}{e}")
             raise typer.Exit(1)
 
-        if exact and not outcome.had_error and not keep_payload:
+        if exact and outcome.applied and not outcome.had_error and not keep_payload:
             sidecar = payload_path_for(source_file)
             try:
                 current = sidecar.stat(follow_symlinks=False)

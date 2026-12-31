@@ -88,6 +88,10 @@ class Plan:
     ddl: list[str] = field(default_factory=list)
     # Metadata only. The real rows stay in an adjacent age-encrypted sidecar.
     payload: dict[str, Any] | None = None
+    # Hook binding is safe metadata only: the keyed digest and phase names
+    # invalidate an artifact without publishing authored or rendered SQL.
+    hook_digest: str | None = None
+    hook_phases: tuple[str, ...] = ()
     # Safe metadata only; narrative input rows never enter a plan artifact.
     ai: dict[str, Any] | None = None
     # Bounded, sensitive review values. These are rendered for text/Markdown
@@ -170,6 +174,11 @@ class Plan:
             body["ai"] = self.ai
         if self.ddl:
             body["ddl"] = self.ddl
+        if self.hook_digest is not None:
+            body["hooks"] = {
+                "digest": self.hook_digest,
+                "phases": list(self.hook_phases),
+            }
         return body
 
     def to_json(self) -> str:
@@ -314,6 +323,8 @@ def build_plan(
     cursor_value: str | None = None,
     created_at: str | None = None,
     ddl: list[str] | None = None,
+    hook_digest: str | None = None,
+    hook_phases: tuple[str, ...] = (),
     ai_narrative: dict[str, Any] | None = None,
     ai_realtime: dict[str, Any] | None = None,
     ai_review_rows: list[dict[str, Any]] | None = None,
@@ -337,6 +348,8 @@ def build_plan(
         redact_keys=redact_keys,
         key_id=key_id_of(plan_key),
         plan_key=plan_key,
+        hook_digest=hook_digest,
+        hook_phases=hook_phases,
         total_source_rows=diff.total_source_rows,
         total_destination_rows=diff.total_destination_rows,
         delete_baseline=diff.delete_baseline,
@@ -492,6 +505,16 @@ def load_plan_document(text: str, plan_key: bytes) -> dict[str, Any]:
         ddl = doc.get("ddl", [])
         if not isinstance(ddl, list) or any(not isinstance(item, str) for item in ddl):
             raise PlanDocumentError("plan ddl must be an array of SQL strings")
+        hooks = doc.get("hooks")
+        if hooks is not None:
+            if not isinstance(hooks, dict):
+                raise PlanDocumentError("plan hooks must be an object")
+            if (
+                not isinstance(hooks.get("digest"), str)
+                or not isinstance(hooks.get("phases"), list)
+                or any(not isinstance(phase, str) for phase in hooks["phases"])
+            ):
+                raise PlanDocumentError("plan hooks must contain a digest and phase names")
     except (KeyError, TypeError) as e:
         raise PlanDocumentError(f"plan file is missing or malformed field: {e}") from e
     return doc
@@ -646,6 +669,14 @@ PLAN_JSON_SCHEMA: dict[str, Any] = {
                 "config_hash": {"type": "string"},
                 "environment_hash": {"type": "string"},
                 "cursor_hash": {"type": ["string", "null"]},
+            },
+        },
+        "hooks": {
+            "type": "object",
+            "required": ["digest", "phases"],
+            "properties": {
+                "digest": {"type": "string"},
+                "phases": {"type": "array", "items": {"type": "string"}},
             },
         },
         "status": {
