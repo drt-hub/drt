@@ -1503,3 +1503,18 @@ def test_redshift_statement_timeout_is_recognised_by_sqlstate(
     setattr(error, attribute, code)
 
     assert _is_redshift_statement_timeout(error) is expected
+
+
+def test_dbapi_hooks_accept_a_driver_that_can_only_cancel_on_the_cursor() -> None:
+    conn = MagicMock(spec=["cursor", "commit", "rollback", "close"])
+
+    outcomes = dbapi_hook_executor(
+        [HookExecutionStatement("SELECT 1", 5.0)],
+        {"phase": "pre_extract"},
+        None,
+        connect=lambda: conn,
+        cursor=lambda connection: connection.cursor(),
+    )
+
+    assert [outcome.status for outcome in outcomes] == ["success"]
+    conn.close.assert_called_once()
