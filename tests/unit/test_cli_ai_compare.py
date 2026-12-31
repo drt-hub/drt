@@ -99,6 +99,112 @@ def test_ai_compare_provider_errors_are_content_free(
     assert "private prediction" not in result.output
 
 
+def test_ai_compare_rejects_an_invalid_output_format_before_loading_project(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    load_project = Mock()
+    monkeypatch.setattr(command, "load_project", load_project)
+
+    result = runner.invoke(
+        app,
+        [
+            "ai-compare",
+            "classify",
+            "--examples",
+            "examples.yml",
+            "--value-field",
+            "label",
+            "--output",
+            "yaml",
+        ],
+    )
+
+    assert result.exit_code == 2
+    assert "--output must be 'text' or 'json'." in result.output
+    load_project.assert_not_called()
+
+
+def test_ai_compare_reports_missing_project_file(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: object
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(
+        command, "load_project", Mock(side_effect=FileNotFoundError("missing project"))
+    )
+
+    result = runner.invoke(
+        app, ["ai-compare", "classify", "--examples", "examples.yml", "--value-field", "label"]
+    )
+
+    assert result.exit_code == 1
+    assert "missing project" in result.output
+
+
+def test_ai_compare_redacts_configuration_exception(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: object
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    dsn = "postgresql://compare_user:super-secret-password@db.internal:5432/app"
+    monkeypatch.setattr(command, "load_project", Mock(side_effect=ValueError(f"bad vars: {dsn}")))
+
+    result = runner.invoke(
+        app,
+        [
+            "ai-compare",
+            "classify",
+            "--examples",
+            "examples.yml",
+            "--value-field",
+            "label",
+            "--output",
+            "json",
+        ],
+    )
+
+    assert result.exit_code == 1
+    payload = json.loads(result.output)
+    assert payload["error_category"] == "config"
+    assert "super-secret-password" not in result.output
+    assert dsn not in result.output
+
+
+def test_ai_compare_reports_unexpected_configuration_exception(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: object
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr(command, "load_project", Mock(side_effect=RuntimeError("config exploded")))
+
+    result = runner.invoke(
+        app, ["ai-compare", "classify", "--examples", "examples.yml", "--value-field", "label"]
+    )
+
+    assert result.exit_code == 1
+    assert "config exploded" in result.output
+
+
+def test_ai_compare_reports_missing_sync(monkeypatch: pytest.MonkeyPatch, tmp_path: object) -> None:
+    monkeypatch.chdir(tmp_path)
+    _wire_project(monkeypatch)
+    monkeypatch.setattr(command, "load_syncs", lambda *_args, **_kwargs: [])
+
+    result = runner.invoke(
+        app, ["ai-compare", "missing", "--examples", "examples.yml", "--value-field", "label"]
+    )
+
+    assert result.exit_code == 1
+    assert "No sync named 'missing' found." in result.output
+
+
+def test_compare_error_payload_uses_default_stage_for_unknown_stage() -> None:
+    class _UnknownStageError(Exception):
+        stage = "source"
+
+    assert command._compare_error_payload(_UnknownStageError("private"), "provider") == {
+        "error_category": "provider",
+        "error": "AI compare provider call failed.",
+    }
+
+
 def test_print_ai_compare_json_contains_only_aggregate_counts(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

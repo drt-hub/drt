@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from drt.ai import AiOutcome, FakeAiClient
+from drt.ai import AiOutcome, AiUsage, FakeAiClient
 from drt.config.models import DuckDBDestinationConfig, SyncConfig, SyncOptions
 from drt.engine.ai_compare import (
     AI_PREVIEW_HARD_MAX_ROWS,
@@ -143,6 +143,138 @@ def test_compare_rejects_unknown_example_fields(tmp_path: Path) -> None:
 
     with pytest.raises(ValueError, match="strict examples"):
         parse_examples(path)
+
+
+def test_compare_reports_a_missing_examples_file(tmp_path: Path) -> None:
+    with pytest.raises(ValueError, match="could not read examples file"):
+        parse_examples(tmp_path / "missing.yml")
+
+
+@pytest.mark.parametrize(
+    ("version_specs", "message"),
+    [
+        ([], "at least one --version"),
+        (["v1"], "name=prompt_file"),
+        (["v1=prompt.j2", "v1=other.j2"], "duplicate prompt version"),
+    ],
+)
+def test_compare_rejects_invalid_version_specs(
+    tmp_path: Path, version_specs: list[str], message: str
+) -> None:
+    examples = _write_inputs(tmp_path, 1)
+    _write_prompt(tmp_path, "prompt")
+    _write_prompt(tmp_path, "other")
+
+    with pytest.raises(ValueError, match=message):
+        compare_ai(
+            _sync(tmp_path),
+            tmp_path,
+            examples_path=examples,
+            version_specs=version_specs,
+            value_field="label",
+            ai_client=FakeAiClient(),
+        )
+
+
+@pytest.mark.parametrize(
+    ("sync_factory", "message"),
+    [
+        ("without_ai", "requires a sync.ai"),
+        ("narrative", "does not support sync.ai.narrative"),
+        ("claude_code", "claude_code is not supported"),
+        ("row_limit", "exceeds sync.ai.max_rows"),
+    ],
+)
+def test_compare_rejects_unsupported_or_unsafe_config(
+    tmp_path: Path, sync_factory: str, message: str
+) -> None:
+    examples = _write_inputs(tmp_path, 2)
+    prompt = _write_prompt(tmp_path, "v1")
+    if sync_factory == "without_ai":
+        sync = _sync(tmp_path)
+        sync.sync.ai = None
+    elif sync_factory == "narrative":
+        sync = _sync(
+            tmp_path,
+            narrative={
+                "prompt": "summary",
+                "output_schema": {"type": "object"},
+                "order_by": ["id"],
+                "key": "id",
+            },
+        )
+    elif sync_factory == "claude_code":
+        sync = _sync(
+            tmp_path,
+            provider="claude_code",
+            enabled=True,
+            acknowledge_experimental=True,
+            binary="claude",
+        )
+    else:
+        sync = _sync(tmp_path, max_rows=1)
+
+    with pytest.raises(ValueError, match=message):
+        compare_ai(
+            sync,
+            tmp_path,
+            examples_path=examples,
+            version_specs=[f"v1={prompt}"],
+            value_field="label",
+            ai_client=FakeAiClient(),
+        )
+
+
+def test_compare_loads_context_and_checks_fake_client_availability(tmp_path: Path) -> None:
+    class _AvailableFakeClient(FakeAiClient):
+        def __init__(self) -> None:
+            super().__init__(outcome=AiOutcome("success", output={"label": "yes"}))
+            self.checked = False
+
+        def ensure_available(self, _config: object) -> None:
+            self.checked = True
+
+    examples = _write_inputs(tmp_path, 1)
+    prompt = _write_prompt(tmp_path, "v1")
+    client = _AvailableFakeClient()
+
+    compare_ai(
+        _sync(tmp_path, context=[{"name": "policy", "text": "Use the label field."}]),
+        tmp_path,
+        examples_path=examples,
+        version_specs=[f"v1={prompt}"],
+        value_field="label",
+        ai_client=client,
+    )
+
+    assert client.checked
+
+
+@pytest.mark.parametrize(
+    ("outcome", "message"),
+    [
+        (
+            AiOutcome("success", output={"label": "yes"}, usage=AiUsage(output_tokens=1025)),
+            "output exceeded",
+        ),
+        (AiOutcome("success", output={"label": 42}), "schema validation"),
+    ],
+)
+def test_compare_rejects_unsafe_fake_provider_outputs(
+    tmp_path: Path, outcome: AiOutcome, message: str
+) -> None:
+    examples = _write_inputs(tmp_path, 1)
+    prompt = _write_prompt(tmp_path, "v1")
+
+    with pytest.raises(ValueError, match=message):
+        compare_ai(
+            _sync(tmp_path),
+            tmp_path,
+            examples_path=examples,
+            version_specs=[f"v1={prompt}"],
+            value_field="label",
+            ai_client=FakeAiClient(outcome=outcome),
+        )
 
 
 def test_compare_rejects_non_realtime_provider_and_unknown_value_field(tmp_path: Path) -> None:

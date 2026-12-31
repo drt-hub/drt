@@ -137,6 +137,10 @@ UNMAPPED_COMMANDS: dict[str, str] = {
         "explicit CLI-only model-generation sample; it displays outputs only on "
         "the operator terminal and deliberately has no MCP surface (#1551)"
     ),
+    "ai-compare": (
+        "explicit CLI-only prompt-version comparison; it runs labelled examples and "
+        "displays aggregate results only on the operator terminal, with no MCP surface (#1573)"
+    ),
 }
 
 # --- Structural exclusions -------------------------------------------------
