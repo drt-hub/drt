@@ -145,6 +145,9 @@ class SyncResult:
     # post-mask rows are process-local and never stored here. Appended after
     # warnings so positional SyncResult construction remains compatible.
     ai_narrative: dict[str, Any] | None = None
+    # Content-safe metadata for a non-fatal project ``on_run_end`` failure in
+    # realtime entry points. Appended for positional-constructor compatibility.
+    run_hook_failure: dict[str, object] | None = None
     # Rows accepted by the destination after their model output failed. This
     # is additive and intentionally separate from normal destination failures.
     # Kept after all pre-existing fields so positional SyncResult construction
