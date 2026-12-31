@@ -81,9 +81,51 @@ def test_rejected_batch_is_not_counted_as_written(response: httpx.Response) -> N
     assert (result.success, result.failed) == (0, 2)
 
 
-@pytest.mark.parametrize("extra", [{"only_if_none": True}, {"association_type": 1}])
+@pytest.mark.parametrize("extra", [{"association_type": 1}])
 def test_unfinished_options_are_refused(extra: dict[str, Any]) -> None:
     with patch("httpx.Client.post") as post, pytest.raises(ValueError, match="not supported yet"):
         HubSpotDestination().load(_rows(1), _config(**extra), SyncOptions())
 
     post.assert_not_called()
+
+
+_NO_LINKS = {
+    "subCategory": "crm.associations.NO_ASSOCIATIONS_FOUND",
+    "context": {"fromObjectId": ["2"]},
+}
+_READ = {"results": [{"from": {"id": "1"}, "to": [{"toObjectId": "5"}]}], "errors": [_NO_LINKS]}
+
+
+def _load_only_if_none(records: list[dict[str, Any]]) -> SyncResult:
+    config = _config(only_if_none=True)
+    return HubSpotDestination().load(records, config, SyncOptions(on_error="skip"))
+
+
+def test_only_if_none_leaves_linked_records_alone() -> None:
+    responses = [_response(207, _READ), _response()]
+    with patch("httpx.Client.post", side_effect=responses) as post:
+        result = _load_only_if_none(_rows(2))
+
+    assert (result.success, result.skipped, result.failed) == (1, 1, 0)
+    assert post.call_args_list[0].args[0].endswith("/batch/read")
+    assert post.call_args_list[1].kwargs["json"]["inputs"] == [
+        {"from": {"id": "2"}, "to": {"id": "900"}}
+    ]
+
+
+def test_only_if_none_writes_one_link_per_source() -> None:
+    rows = [{"contact_id": 2, "company_id": 900}, {"contact_id": 2, "company_id": 901}]
+    responses = [_response(207, _READ), _response()]
+    with patch("httpx.Client.post", side_effect=responses):
+        result = _load_only_if_none(rows)
+
+    assert (result.success, result.skipped) == (1, 1)
+
+
+def test_only_if_none_does_not_write_when_the_read_is_unclear() -> None:
+    unclear = _response(207, {"results": [], "errors": [{"subCategory": "SOMETHING_ELSE"}]})
+    with patch("httpx.Client.post", return_value=unclear) as post:
+        result = _load_only_if_none(_rows(2))
+
+    assert (result.success, result.failed) == (0, 2)
+    assert post.call_count == 1

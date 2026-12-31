@@ -2,6 +2,11 @@
 
 Links existing records by HubSpot record ID through the v4 batch endpoint.
 Creates default (unlabelled) links only and never deletes.
+
+With ``only_if_none`` a source record that already has any link to the target
+object type is skipped, and at most one link is written per source record.
+This is a read followed by a write, not an atomic operation: a link that
+someone adds between the two calls is not seen.
 """
 
 from __future__ import annotations
@@ -31,6 +36,28 @@ def _render_id(template: str, record: dict[str, Any]) -> str:
     return value
 
 
+def _linked_sources(response: httpx.Response, source_ids: list[str]) -> tuple[set[str], set[str]]:
+    """Split a batch read into sources that have a link and sources that have none.
+
+    HubSpot answers 207 for records without links and lists them under
+    ``errors`` as NO_ASSOCIATIONS_FOUND. A source in neither set is unknown,
+    and the caller must not write to it.
+    """
+    body = response.json()
+    if not isinstance(body, dict) or not isinstance(body.get("results"), list):
+        raise ValueError("HubSpot association read has no usable results list")
+
+    linked: set[str] = set()
+    unlinked: set[str] = set()
+    for item in body["results"]:
+        (linked if item["to"] else unlinked).add(str(item["from"]["id"]))
+    for error in body.get("errors") or []:
+        if str(error.get("subCategory", "")).endswith("NO_ASSOCIATIONS_FOUND"):
+            found = (error.get("context") or {}).get("fromObjectId") or []
+            unlinked.update(str(value) for value in found)
+    return linked, unlinked & set(source_ids)
+
+
 def load_associations(
     records: list[dict[str, Any]],
     config: HubSpotDestinationConfig,
@@ -41,16 +68,13 @@ def load_associations(
 ) -> SyncResult:
     """Create one default association per record, in batches."""
     assert config.from_ is not None and config.to is not None  # config validation
-    if config.only_if_none:
-        raise ValueError("HubSpot associations: only_if_none: true is not supported yet.")
     if config.association_type is not None:
         raise ValueError("HubSpot associations: association_type is not supported yet.")
 
-    url = (
-        f"{_ASSOCIATIONS_API}/{config.from_.object_type}/{config.to.object_type}"
-        "/batch/associate/default"
-    )
+    base_url = f"{_ASSOCIATIONS_API}/{config.from_.object_type}/{config.to.object_type}"
     result = SyncResult()
+    # Sources already written in this load, so a later row cannot add a second link.
+    written: set[str] = set()
 
     def fail(
         index: int,
@@ -68,56 +92,96 @@ def load_associations(
         )
 
     with httpx.Client(timeout=30.0) as client:
+
+        def post(path: str, inputs: list[Any]) -> httpx.Response:
+            def send() -> httpx.Response:
+                response = client.post(
+                    f"{base_url}/{path}", json={"inputs": inputs}, headers=headers
+                )
+                response.raise_for_status()
+                return response
+
+            rate_limiter.acquire()
+            # A read changes nothing, and creating a link that already exists
+            # changes nothing, so a replay after a lost response is safe.
+            return with_retry(send, retry_config, operation=OperationSafety.IDEMPOTENT)
+
+        def fail_all(indexes: list[int], error: Exception) -> None:
+            status = None
+            message = None
+            if isinstance(error, httpx.HTTPStatusError):
+                status = error.response.status_code
+                message = error.response.text[:500]
+            for index in indexes:
+                fail(index, error, status, message)
+
         for start in range(0, len(records), _BATCH_SIZE):
-            indexes: list[int] = []
-            inputs: list[dict[str, dict[str, str]]] = []
+            rows: list[tuple[int, str, str]] = []
             stop = False
             for index in range(start, min(start + _BATCH_SIZE, len(records))):
                 try:
-                    pair = {
-                        "from": {"id": _render_id(config.from_.id, records[index])},
-                        "to": {"id": _render_id(config.to.id, records[index])},
-                    }
+                    source = _render_id(config.from_.id, records[index])
+                    target = _render_id(config.to.id, records[index])
                 except ValueError as e:
                     fail(index, e)
                     if sync_options.on_error == "fail":
                         stop = True
                         break
                     continue
-                indexes.append(index)
-                inputs.append(pair)
+                rows.append((index, source, target))
 
             if stop:
                 break
-            if not inputs:
+
+            if config.only_if_none and rows:
+                source_ids = list(dict.fromkeys(source for _, source, _ in rows))
+                try:
+                    response = post("batch/read", [{"id": value} for value in source_ids])
+                    linked, unlinked = _linked_sources(response, source_ids)
+                except Exception as e:
+                    fail_all([index for index, _, _ in rows], e)
+                    if sync_options.on_error == "fail":
+                        break
+                    continue
+
+                allowed: list[tuple[int, str, str]] = []
+                claimed: set[str] = set()
+                for index, source, target in rows:
+                    if source in linked or source in written or source in claimed:
+                        result.skipped += 1
+                    elif source in unlinked:
+                        claimed.add(source)
+                        allowed.append((index, source, target))
+                    else:
+                        fail(index, ValueError(f"could not read existing links for {source}"))
+                        stop = sync_options.on_error == "fail"
+                        if stop:
+                            break
+                if stop:
+                    break
+                rows = allowed
+
+            if not rows:
                 continue
 
-            def post() -> httpx.Response:
-                response = client.post(url, json={"inputs": inputs}, headers=headers)
-                response.raise_for_status()
-                return response
-
-            rate_limiter.acquire()
+            indexes = [index for index, _, _ in rows]
             try:
-                # Creating a link that already exists changes nothing, so a
-                # replay after a lost response is safe.
-                response = with_retry(post, retry_config, operation=OperationSafety.IDEMPOTENT)
+                response = post(
+                    "batch/associate/default",
+                    [{"from": {"id": source}, "to": {"id": target}} for _, source, target in rows],
+                )
                 body = response.json()
                 if response.status_code == 207 or body.get("errors"):
                     # Which rows failed is not worked out yet, so report the
                     # whole batch rather than count a failed link as written.
                     raise ValueError(f"HubSpot partial failure: {response.text[:400]}")
-            except httpx.HTTPStatusError as e:
-                for index in indexes:
-                    fail(index, e, e.response.status_code, e.response.text[:500])
             except Exception as e:
-                for index in indexes:
-                    fail(index, e)
-            else:
-                result.success += len(indexes)
+                fail_all(indexes, e)
+                if sync_options.on_error == "fail":
+                    break
                 continue
 
-            if sync_options.on_error == "fail":
-                break
+            result.success += len(rows)
+            written.update(source for _, source, _ in rows)
 
     return result
