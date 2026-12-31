@@ -309,7 +309,8 @@ model ID and schema behavior it actually verifies.
   subscription login. Use `--setting-sources project` from the empty cwd so
   project settings are the only selected source, and pass
   `--strict-mcp-config`, `--disable-slash-commands`, `--tools ""`,
-  `--no-session-persistence`, `--max-turns 1`, and
+  `--no-session-persistence`, `--max-turns 3` (amended from 1: a real run failed
+  rows with `error_max_turns`), and
   `--permission-mode dontAsk`. The provider verifies every required flag in
   `claude --help` before launch. `--bare` cannot be used with a subscription
   login. Claude Code concurrency defaults to one and is capped at four; the
