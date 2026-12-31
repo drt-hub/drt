@@ -129,20 +129,28 @@ destination:
 |---|---|---|
 | `from`, `to` | required | Object type and a template that renders to a numeric HubSpot record ID. Lookup by email or domain is not supported |
 | `only_if_none` | `true` | Skip a source record that already has any link to the `to` object type |
-| `association_type` | null | Numeric association type ID. Omit for the default association |
+| `association_type` | null | Numeric association type ID. Omit for the default association. Requires `only_if_none: true` |
 | `association_category` | `HUBSPOT_DEFINED` | `HUBSPOT_DEFINED`, `USER_DEFINED` or `INTEGRATOR_DEFINED`; used with `association_type` |
 
 `sync.match_policy`, `sync.write_policy`, `sync.write_policy_overrides` and
 `properties_template` are rejected.
 
-**`only_if_none` is not atomic.** drt reads the existing links and then writes.
-A link that a person or another process adds between the two calls is not seen.
+**`only_if_none` is best effort, not a guarantee.** drt reads the existing links
+and then writes. Overlapping runs can both see an unlinked record and both write,
+and a link that a person adds between the two calls is not seen. With
+`association_type`, a write in that window can replace the pair's existing label.
+Do not run overlapping syncs on the same records.
 Only the first row for each source record is written in a `load()` call; later
 rows are counted as skipped. If the read does not clearly say whether a record
 has a link, the row fails and nothing is written for it.
 
-**Failures.** On a partial response, a row counts as written only if HubSpot
-lists its pair in `results`; the others become row errors. If the whole request
+**`association_type` with `only_if_none: false` is refused.** HubSpot replaces a
+pair's existing label when only a new one is sent, and drt does not yet read and
+resend existing labels.
+
+**Failures.** A row counts as written only if HubSpot returns the expected status
+(200 for default links, 201 for typed ones, or 207), reports the batch
+`COMPLETE`, and lists the row's pair in `results`; the others become row errors. If the whole request
 is rejected, every row in that batch fails.
 
 **Dry run.** An ordinary `--dry-run` does not call the destination, so it counts

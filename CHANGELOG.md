@@ -81,10 +81,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - **HubSpot association writes** ([#1556](https://github.com/drt-hub/drt/issues/1556)):
   `destination.object_type: associations` links existing records by HubSpot ID
-  through the v4 batch endpoints. `only_if_none` (default `true`) leaves records
-  that already have a link unchanged, `association_type` selects a specific
-  type, and partial failures are reported per row. Create only; verified against
-  HTTP mocks.
+  through the v4 batch endpoints. `only_if_none` (default `true`) skips records
+  that already have a link (best effort), `association_type` selects a specific
+  type and requires `only_if_none`, and only confirmed pairs count as written.
+  Create only; verified against HTTP mocks.
 - **AI, OpenAI provider:** `provider: openai` now sends `max_completion_tokens`, which current models require. An output limit too small to finish now fails that row (DLQ under `on_error: skip`) instead of stopping the whole run.
 
 - **AI mask-field safety check:** `sync.ai` now fails before any model call when

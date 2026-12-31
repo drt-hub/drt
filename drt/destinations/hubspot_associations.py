@@ -4,9 +4,13 @@ Links existing records by HubSpot record ID through the v4 batch endpoint.
 Creates the default link, or the type named by ``association_type``. Never deletes.
 
 With ``only_if_none`` a source record that already has any link to the target
-object type is skipped, and at most one link is written per source record.
-This is a read followed by a write, not an atomic operation: a link that
-someone adds between the two calls is not seen.
+object type is skipped, and at most one link is written per source record in a
+``load()`` call. This is best effort, not a guarantee: it is a read followed by
+a write, so overlapping runs or a person editing in between can still add a
+link, and a typed write can then replace that pair's label.
+
+A row counts as written only when HubSpot returns the expected status and lists
+its pair in ``results``.
 """
 
 from __future__ import annotations
@@ -36,6 +40,20 @@ def _render_id(template: str, record: dict[str, Any]) -> str:
     return value
 
 
+def _complete_body(response: httpx.Response, expected_status: int) -> dict[str, Any]:
+    """Return the body of a finished batch response, or raise if it is not one."""
+    if response.status_code not in (expected_status, 207):
+        raise ValueError(f"unexpected HubSpot status {response.status_code}")
+    body = response.json()
+    if (
+        not isinstance(body, dict)
+        or body.get("status") != "COMPLETE"
+        or not isinstance(body.get("results"), list)
+    ):
+        raise ValueError(f"unusable HubSpot batch response: {response.text[:400]}")
+    return body
+
+
 def _linked_sources(response: httpx.Response, source_ids: list[str]) -> tuple[set[str], set[str]]:
     """Split a batch read into sources that have a link and sources that have none.
 
@@ -43,9 +61,7 @@ def _linked_sources(response: httpx.Response, source_ids: list[str]) -> tuple[se
     ``errors`` as NO_ASSOCIATIONS_FOUND. A source in neither set is unknown,
     and the caller must not write to it.
     """
-    body = response.json()
-    if not isinstance(body, dict) or not isinstance(body.get("results"), list):
-        raise ValueError("HubSpot association read has no usable results list")
+    body = _complete_body(response, 200)
 
     linked: set[str] = set()
     unlinked: set[str] = set()
@@ -58,29 +74,25 @@ def _linked_sources(response: httpx.Response, source_ids: list[str]) -> tuple[se
     return linked, unlinked & set(source_ids)
 
 
-def _written_pairs(response: httpx.Response) -> tuple[set[tuple[str, str]] | None, list[Any]]:
-    """Return the pairs a batch write confirmed, plus its errors.
-
-    ``None`` for the pairs means a clean response: every input was written.
-    On a partial failure only pairs listed in ``results`` count as written, so
-    an unfamiliar response fails rows instead of reporting them as linked.
-    """
-    body = response.json()
-    errors = body.get("errors") or []
-    if response.status_code != 207 and not errors:
-        return None, []
+def _written_pairs(
+    response: httpx.Response, expected_status: int
+) -> tuple[set[tuple[str, str]], list[Any]]:
+    """Return the pairs a batch write confirmed, plus its errors."""
+    body = _complete_body(response, expected_status)
     pairs: set[tuple[str, str]] = set()
-    for item in body.get("results") or []:
+    for item in body["results"]:
         # The default endpoint nests the IDs; batch/create returns them flat.
         if "fromObjectId" in item:
             pairs.add((str(item["fromObjectId"]), str(item["toObjectId"])))
         else:
             pairs.add((str(item["from"]["id"]), str(item["to"]["id"])))
-    return pairs, errors
+    return pairs, body.get("errors") or []
 
 
 def _error_for(source: str, target: str, errors: list[Any]) -> str:
     """Pick the errors that name this row's IDs, or all of them if none does."""
+    if not errors:
+        return "HubSpot did not list this pair in the response results"
     matching = []
     for error in errors:
         context = error.get("context") or {}
@@ -102,9 +114,11 @@ def load_associations(
     assert config.from_ is not None and config.to is not None  # config validation
     base_url = f"{_ASSOCIATIONS_API}/{config.from_.object_type}/{config.to.object_type}"
     write_path = "batch/associate/default"
+    write_status = 200
     extra: dict[str, Any] = {}
     if config.association_type is not None:
         write_path = "batch/create"
+        write_status = 201
         extra["types"] = [
             {
                 "associationCategory": config.association_category,
@@ -212,7 +226,7 @@ def load_associations(
                         for _, source, target in rows
                     ],
                 )
-                confirmed, errors = _written_pairs(response)
+                confirmed, errors = _written_pairs(response, write_status)
             except Exception as e:
                 fail_all(indexes, e)
                 if sync_options.on_error == "fail":
@@ -221,7 +235,7 @@ def load_associations(
 
             failed = False
             for index, source, target in rows:
-                if confirmed is None or (source, target) in confirmed:
+                if (source, target) in confirmed:
                     result.success += 1
                     written.add(source)
                 else:

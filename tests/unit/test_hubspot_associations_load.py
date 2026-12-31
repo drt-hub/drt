@@ -33,6 +33,12 @@ def _response(status: int = 200, body: dict[str, Any] | None = None) -> httpx.Re
     return httpx.Response(status, json=body or {}, request=httpx.Request("POST", _URL))
 
 
+def _echo(url: str, **kwargs: Any) -> httpx.Response:
+    """Answer a write the way HubSpot does, confirming every requested pair."""
+    inputs = kwargs["json"]["inputs"]
+    return _response(200, {"status": "COMPLETE", "results": inputs})
+
+
 def _load(records: list[dict[str, Any]], **options: Any) -> SyncResult:
     return HubSpotDestination().load(records, _config(), SyncOptions(**options))
 
@@ -47,7 +53,7 @@ def _rows(count: int) -> list[dict[str, Any]]:
 
 
 def test_creates_links_in_batches() -> None:
-    with patch("httpx.Client.post", return_value=_response()) as post:
+    with patch("httpx.Client.post", side_effect=_echo) as post:
         result = _load(_rows(101))
 
     assert result.success == 101
@@ -62,7 +68,7 @@ def test_creates_links_in_batches() -> None:
 def test_bad_id_fails_only_that_row() -> None:
     rows = _rows(2)
     rows[0]["company_id"] = "acme.com"
-    with patch("httpx.Client.post", return_value=_response()) as post:
+    with patch("httpx.Client.post", side_effect=_echo) as post:
         result = _load(rows, on_error="skip")
 
     assert (result.success, result.failed) == (1, 1)
@@ -82,11 +88,20 @@ def test_rejected_batch_is_not_counted_as_written(response: httpx.Response) -> N
 
 
 def test_association_type_uses_the_labelled_endpoint() -> None:
-    body = {"results": [{"fromObjectId": 1, "toObjectId": 900}], "errors": [{"message": "x"}]}
-    with patch("httpx.Client.post", return_value=_response(207, body)) as post:
+    body = {
+        "status": "COMPLETE",
+        "results": [{"fromObjectId": 1, "toObjectId": 900}],
+        "errors": [{"message": "x"}],
+    }
+    none_linked = {
+        "status": "COMPLETE",
+        "results": [{"from": {"id": i}, "to": []} for i in ("1", "2")],
+    }
+    responses = [_response(200, none_linked), _response(207, body)]
+    with patch("httpx.Client.post", side_effect=responses) as post:
         result = HubSpotDestination().load(
             _rows(2),
-            _config(association_type=36, association_category="USER_DEFINED"),
+            _config(association_type=36, association_category="USER_DEFINED", only_if_none=True),
             SyncOptions(on_error="skip"),
         )
 
@@ -102,11 +117,20 @@ def test_category_without_a_type_is_rejected() -> None:
         _config(association_category="USER_DEFINED")
 
 
+def _written(source: str, target: str) -> httpx.Response:
+    results = [{"from": {"id": source}, "to": {"id": target}}]
+    return _response(200, {"status": "COMPLETE", "results": results})
+
+
 _NO_LINKS = {
     "subCategory": "crm.associations.NO_ASSOCIATIONS_FOUND",
     "context": {"fromObjectId": ["2"]},
 }
-_READ = {"results": [{"from": {"id": "1"}, "to": [{"toObjectId": "5"}]}], "errors": [_NO_LINKS]}
+_READ = {
+    "status": "COMPLETE",
+    "results": [{"from": {"id": "1"}, "to": [{"toObjectId": "5"}]}],
+    "errors": [_NO_LINKS],
+}
 
 
 def _load_only_if_none(records: list[dict[str, Any]]) -> SyncResult:
@@ -115,7 +139,7 @@ def _load_only_if_none(records: list[dict[str, Any]]) -> SyncResult:
 
 
 def test_only_if_none_leaves_linked_records_alone() -> None:
-    responses = [_response(207, _READ), _response()]
+    responses = [_response(207, _READ), _written("2", "900")]
     with patch("httpx.Client.post", side_effect=responses) as post:
         result = _load_only_if_none(_rows(2))
 
@@ -128,7 +152,7 @@ def test_only_if_none_leaves_linked_records_alone() -> None:
 
 def test_only_if_none_writes_one_link_per_source() -> None:
     rows = [{"contact_id": 2, "company_id": 900}, {"contact_id": 2, "company_id": 901}]
-    responses = [_response(207, _READ), _response()]
+    responses = [_response(207, _READ), _written("2", "900")]
     with patch("httpx.Client.post", side_effect=responses):
         result = _load_only_if_none(rows)
 
@@ -136,7 +160,9 @@ def test_only_if_none_writes_one_link_per_source() -> None:
 
 
 def test_only_if_none_does_not_write_when_the_read_is_unclear() -> None:
-    unclear = _response(207, {"results": [], "errors": [{"subCategory": "SOMETHING_ELSE"}]})
+    unclear = _response(
+        207, {"status": "COMPLETE", "results": [], "errors": [{"subCategory": "SOMETHING_ELSE"}]}
+    )
     with patch("httpx.Client.post", return_value=unclear) as post:
         result = _load_only_if_none(_rows(2))
 
@@ -146,6 +172,7 @@ def test_only_if_none_does_not_write_when_the_read_is_unclear() -> None:
 
 def test_partial_failure_fails_only_the_unwritten_row() -> None:
     body = {
+        "status": "COMPLETE",
         "results": [{"from": {"id": "1"}, "to": {"id": "900"}}],
         "errors": [{"message": "no such contact", "context": {"fromObjectId": ["2"]}}],
     }
@@ -156,3 +183,24 @@ def test_partial_failure_fails_only_the_unwritten_row() -> None:
     assert result.row_errors[0].batch_index == 1
     assert result.row_errors[0].http_status == 207
     assert "no such contact" in result.row_errors[0].error_message
+
+
+@pytest.mark.parametrize(
+    "response",
+    [
+        _response(200),
+        _response(200, {"status": "PENDING", "results": []}),
+        _response(200, {"status": "COMPLETE", "results": []}),
+        _response(202, {"status": "COMPLETE", "results": []}),
+    ],
+)
+def test_unconfirmed_2xx_is_not_counted_as_written(response: httpx.Response) -> None:
+    with patch("httpx.Client.post", return_value=response):
+        result = _load(_rows(2), on_error="skip")
+
+    assert (result.success, result.failed) == (0, 2)
+
+
+def test_association_type_needs_only_if_none() -> None:
+    with pytest.raises(ValueError, match="existing labels"):
+        _config(association_type=36, only_if_none=False)

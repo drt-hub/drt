@@ -334,7 +334,7 @@ class HubSpotDestinationConfig(DescribableConfig):
     association_category: Literal["HUBSPOT_DEFINED", "USER_DEFINED", "INTEGRATOR_DEFINED"] = (
         "HUBSPOT_DEFINED"
     )
-    # Leave a record alone if it already has a link to the target object type.
+    # Skip a record that already has a link to the target object type (best effort).
     only_if_none: bool = True
     auth: BearerAuth = Field(default_factory=lambda: BearerAuth(type="bearer"))
     # Blind replay after create reconciliation misses is an explicit duplicate-risk opt-in.
@@ -351,6 +351,12 @@ class HubSpotDestinationConfig(DescribableConfig):
                 raise ValueError("properties_template is not used with object_type: associations.")
             if "association_category" in self.model_fields_set and self.association_type is None:
                 raise ValueError("association_category requires association_type.")
+            if self.association_type is not None and not self.only_if_none:
+                # HubSpot replaces a pair's existing label when only a new one is sent.
+                raise ValueError(
+                    "association_type cannot be used with only_if_none: false, "
+                    "because it can remove a pair's existing labels."
+                )
         else:
             association_only = {
                 "from_",
