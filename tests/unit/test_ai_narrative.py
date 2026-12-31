@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterator
-from dataclasses import replace
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -27,11 +27,14 @@ from drt.config.parser import load_syncs_safe
 from drt.config.profiles import ProfileConfigLike
 from drt.destinations.base import SyncResult
 from drt.engine.narrative import (
+    MAX_NARRATIVE_CHUNK_OBSERVATIONS,
     MAX_NARRATIVE_CHUNK_TEXT,
+    MAX_NARRATIVE_SOURCE_REFERENCE,
     NarrativeEngineError,
     build_narrative_request_plan,
     execute_narrative_request_plan,
     materialize_narrative_snapshot,
+    serialized_ai_request_bytes,
 )
 from drt.engine.sync import _accumulate_result, run_sync
 from drt.sources.duckdb import DuckDBSource
@@ -137,45 +140,11 @@ class _NarrativeSequenceClient(_NarrativeFakeClient):
     def __init__(self, outcomes: list[AiOutcome], *, estimated_tokens: int = 7) -> None:
         super().__init__(estimated_tokens=estimated_tokens)
         self.outcomes = outcomes
-        self.estimate_calls = 0
-
-    def estimate_tokens(self, request: AiRequest) -> int:
-        self.estimate_calls += 1
-        return super().estimate_tokens(request)
 
     def generate(self, request: AiRequest) -> AiOutcome:
         self.requests.append(request)
         self.generated += 1
         return self.outcomes.pop(0)
-
-
-class _NarrativeRowSizeClient(_NarrativeFakeClient):
-    def estimate_tokens(self, request: AiRequest) -> int:
-        payload = json.loads(request.prompt.rsplit("DRT narrative input (JSON):\n", 1)[1])
-        return 30 if len(payload["rows"]) > 1 else 7
-
-
-class _NarrativeChangingEstimateClient(_NarrativeFakeClient):
-    def __init__(self, estimates: list[int]) -> None:
-        super().__init__()
-        self.estimates = estimates
-
-    def estimate_tokens(self, request: AiRequest) -> int:
-        del request
-        return self.estimates.pop(0)
-
-
-class _NarrativeWorstCaseFinalClient(_NarrativeSequenceClient):
-    def __init__(self, outcomes: list[AiOutcome]) -> None:
-        super().__init__(outcomes)
-        self.worst_case_estimates = 0
-
-    def estimate_tokens(self, request: AiRequest) -> int:
-        self.estimate_calls += 1
-        if "x" * MAX_NARRATIVE_CHUNK_TEXT in request.prompt:
-            self.worst_case_estimates += 1
-            return 100
-        return 1
 
 
 def test_narrative_config_is_strict_and_has_bounded_defaults() -> None:
@@ -453,41 +422,78 @@ def test_narrative_plan_rejects_row_count_before_model_spend() -> None:
     assert client.generated == 0
 
 
-def test_narrative_plan_refuses_an_unsafe_token_estimate_before_spend() -> None:
-    sync = _sync()
-    assert sync.sync.ai is not None and sync.sync.ai.narrative is not None
-    snapshot = materialize_narrative_snapshot(
-        [{"report_week": "2026-12-29"}, {"report_week": "2026-12-30"}],
-        sync.sync.ai.narrative,
-    )
-    client = _NarrativeSequenceClient([], estimated_tokens=-1)
-
-    with pytest.raises(NarrativeEngineError, match="safe input-token estimate"):
-        build_narrative_request_plan(snapshot, sync, client)
-    assert client.generated == 0
-
-
 def test_narrative_plan_reserves_worst_case_final_request_before_generation() -> None:
-    sync = _sync(max_input_tokens=10)
+    sync = _sync(max_input_tokens=3_000)
     assert sync.sync.ai is not None and sync.sync.ai.narrative is not None
     snapshot = materialize_narrative_snapshot(
         [{"report_week": "2026-12-29"}, {"report_week": "2026-12-30"}],
         sync.sync.ai.narrative,
     )
-    client = _NarrativeWorstCaseFinalClient([])
+    client = _NarrativeSequenceClient([])
 
     with pytest.raises(NarrativeEngineError, match="max_input_tokens"):
         build_narrative_request_plan(snapshot, sync, client)
 
     assert client.generated == 0
-    assert client.worst_case_estimates == 1
 
 
-def test_narrative_plan_stops_chunk_count_before_another_token_counter(
+def test_serialized_ai_request_bytes_counts_the_complete_request() -> None:
+    request = AiRequest(
+        model="model",
+        prompt="prompt é",
+        output_schema={"type": "object", "description": "説明"},
+        system_prompt="system 😀",
+        max_output_tokens=12,
+        prompt_cache=True,
+        api_key_env="TEST_KEY",
+        base_url="https://example.invalid",
+        provider="test",
+        allow_private_hosts=True,
+        provider_options={"payload": "最大"},
+    )
+
+    expected = json.dumps(
+        asdict(request),
+        ensure_ascii=True,
+        allow_nan=False,
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    assert serialized_ai_request_bytes(request) == len(expected.encode("utf-8"))
+
+
+def test_narrative_request_bytes_include_prompt_that_duplicates_rows() -> None:
+    rows = [{"report_week": "2026-12-29", "value": "duplicated"}]
+    plain_sync = _sync()
+    duplicated_sync = _sync(prompt="{{ rows | tojson_safe }}\n{{ rows | tojson_safe }}")
+    assert plain_sync.sync.ai is not None and plain_sync.sync.ai.narrative is not None
+    assert duplicated_sync.sync.ai is not None and duplicated_sync.sync.ai.narrative is not None
+
+    plain_snapshot = materialize_narrative_snapshot(rows, plain_sync.sync.ai.narrative)
+    duplicated_snapshot = materialize_narrative_snapshot(rows, duplicated_sync.sync.ai.narrative)
+    plain_plan = build_narrative_request_plan(
+        plain_snapshot, plain_sync, _NarrativeSequenceClient([])
+    )
+    duplicated_plan = build_narrative_request_plan(
+        duplicated_snapshot, duplicated_sync, _NarrativeSequenceClient([])
+    )
+
+    assert duplicated_plan.final_request.prompt.count('"report_week"') == 3
+    assert duplicated_plan.reservation.input_tokens > plain_plan.reservation.input_tokens
+
+
+def test_narrative_plan_reserves_unicode_maximal_chunk_outputs(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setattr("drt.engine.narrative.MAX_NARRATIVE_CHUNK_BYTES", 110)
-    sync = _sync(max_chunks=1)
+    maximum_character = "\U0010ffff"
+    maximum_output = {
+        "observations": [maximum_character * MAX_NARRATIVE_CHUNK_TEXT]
+        * MAX_NARRATIVE_CHUNK_OBSERVATIONS,
+        "source_refs": [maximum_character * MAX_NARRATIVE_SOURCE_REFERENCE]
+        * MAX_NARRATIVE_CHUNK_OBSERVATIONS,
+    }
+    sync = _sync()
     assert sync.sync.ai is not None and sync.sync.ai.narrative is not None
     snapshot = materialize_narrative_snapshot(
         [
@@ -497,29 +503,26 @@ def test_narrative_plan_stops_chunk_count_before_another_token_counter(
         ],
         sync.sync.ai.narrative,
     )
-    client = _NarrativeSequenceClient([])
-
-    with pytest.raises(NarrativeEngineError, match="max_chunks"):
-        build_narrative_request_plan(snapshot, sync, client)
-
-    assert client.generated == 0
-    assert client.estimate_calls == 2
-
-
-def test_narrative_plan_splits_when_token_limit_would_be_exceeded() -> None:
-    sync = _sync(max_input_tokens=21)
-    assert sync.sync.ai is not None and sync.sync.ai.narrative is not None
-    snapshot = materialize_narrative_snapshot(
-        [{"report_week": "2026-12-29"}, {"report_week": "2026-12-30"}],
-        sync.sync.ai.narrative,
+    final_output = {"narrative": "done"}
+    client = _NarrativeSequenceClient(
+        [
+            AiOutcome("success", output=maximum_output),
+            AiOutcome("success", output=maximum_output),
+            AiOutcome("success", output=final_output),
+        ]
     )
-    client = _NarrativeRowSizeClient()
 
     plan = build_narrative_request_plan(snapshot, sync, client)
 
-    assert [len(chunk.rows) for chunk in plan.chunks] == [1, 1]
-    assert plan.reservation.input_tokens == 21
-    assert client.generated == 0
+    assert maximum_character in plan.final_request.prompt
+    assert plan.reservation.input_tokens == sum(
+        chunk.serialized_bytes for chunk in plan.chunks
+    ) + serialized_ai_request_bytes(plan.final_request)
+
+    result = execute_narrative_request_plan(plan, sync, client)
+    assert result.output == final_output
+    assert result.calls == 3
+    assert client.generated == 3
 
 
 def test_narrative_plan_rejects_a_row_that_exceeds_chunk_bytes(
@@ -671,20 +674,6 @@ def test_narrative_execution_refuses_a_plan_over_call_budget_before_spend() -> N
     plan = replace(plan, reservation=over_budget)
 
     with pytest.raises(NarrativeEngineError, match="exceeds max_calls"):
-        execute_narrative_request_plan(plan, sync, client)
-    assert client.generated == 0
-
-
-def test_narrative_execution_rechecks_final_input_budget_before_spend() -> None:
-    sync = _sync(max_input_tokens=10)
-    assert sync.sync.ai is not None and sync.sync.ai.narrative is not None
-    snapshot = materialize_narrative_snapshot(
-        [{"report_week": "2026-12-29"}], sync.sync.ai.narrative
-    )
-    client = _NarrativeChangingEstimateClient([7, 11])
-    plan = build_narrative_request_plan(snapshot, sync, client)
-
-    with pytest.raises(NarrativeEngineError, match="before final model spend"):
         execute_narrative_request_plan(plan, sync, client)
     assert client.generated == 0
 

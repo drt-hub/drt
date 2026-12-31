@@ -9,7 +9,7 @@ from __future__ import annotations
 import hashlib
 import json
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import asdict, dataclass, field, replace
 from typing import Any
 
 from jsonschema import Draft202012Validator
@@ -27,9 +27,9 @@ from drt.templates.renderer import render_sandboxed_template_with_context
 MAX_NARRATIVE_SNAPSHOT_BYTES = 10 * 1024 * 1024
 MAX_NARRATIVE_CHUNK_BYTES = 256 * 1024
 MAX_NARRATIVE_CHUNK_ROWS = 1_000
-MAX_NARRATIVE_CHUNK_OBSERVATIONS = 32
-MAX_NARRATIVE_CHUNK_TEXT = 2_048
-MAX_NARRATIVE_SOURCE_REFERENCE = 64
+MAX_NARRATIVE_CHUNK_OBSERVATIONS = 2
+MAX_NARRATIVE_CHUNK_TEXT = 64
+MAX_NARRATIVE_SOURCE_REFERENCE = 8
 
 NARRATIVE_CHUNK_OUTPUT_SCHEMA: dict[str, Any] = {
     "type": "object",
@@ -179,7 +179,6 @@ class NarrativeChunkRequest:
     rows: tuple[dict[str, Any], ...] = field(repr=False)
     request: AiRequest = field(repr=False)
     serialized_bytes: int
-    estimated_input_tokens: int
 
 
 @dataclass(frozen=True)
@@ -227,6 +226,27 @@ def _canonical_json(value: Any) -> str:
         )
     except (TypeError, ValueError) as exc:
         raise NarrativeEngineError("narrative request input is not valid JSON.") from exc
+
+
+def serialized_ai_request_bytes(request: AiRequest) -> int:
+    """Return the UTF-8 size of the fully serialized request wire object.
+
+    ``ensure_ascii=True`` matches the conservative JSON wire representation:
+    non-ASCII characters are counted at their escaped size, and the caller can
+    safely reserve one input token per byte without relying on a provider
+    tokenizer or a network preflight.
+    """
+    try:
+        serialized = json.dumps(
+            asdict(request),
+            ensure_ascii=True,
+            allow_nan=False,
+            sort_keys=True,
+            separators=(",", ":"),
+        )
+    except (TypeError, ValueError) as exc:
+        raise NarrativeEngineError("narrative request is not valid JSON.") from exc
+    return len(serialized.encode("utf-8"))
 
 
 def _narrative_prompt(config: AiNarrativeConfig) -> str:
@@ -289,22 +309,6 @@ def _request(
     )
 
 
-def _estimate(client: AiClient, request: AiRequest) -> int:
-    try:
-        estimate = client.estimate_tokens(request)
-    except Exception as exc:  # noqa: BLE001 - provider error text may be secret-bearing
-        raise NarrativeEngineError(
-            "sync.ai.narrative could not establish a safe input-token estimate; "
-            "no provider call was made."
-        ) from exc
-    if type(estimate) is not int or estimate < 0:
-        raise NarrativeEngineError(
-            "sync.ai.narrative could not establish a safe input-token estimate; "
-            "no provider call was made."
-        )
-    return estimate
-
-
 def _source_ref(index: int) -> str:
     return f"chunk:{index}"
 
@@ -338,7 +342,6 @@ def _chunk_rows(
             _make_chunk_request(
                 len(chunks),
                 current,
-                current_bytes,
                 sync_config,
                 narrative,
                 client,
@@ -346,6 +349,12 @@ def _chunk_rows(
                 metrics,
             )
         )
+        if chunks[-1].serialized_bytes > narrative.max_input_tokens:
+            raise NarrativeEngineError(
+                "sync.ai.narrative.max_input_tokens guard tripped before model spend: "
+                f"chunk request is {chunks[-1].serialized_bytes} conservative request bytes, "
+                f"exceeding max_input_tokens={narrative.max_input_tokens}."
+            )
 
     for row in snapshot.rows:
         row_bytes = canonical_narrative_row_bytes(row)
@@ -372,32 +381,8 @@ def _chunk_rows(
             current_bytes = 2
         candidate = current + [row]
         candidate_bytes = current_bytes + (1 if current else 0) + row_bytes
-        candidate_request = _make_chunk_request(
-            len(chunks),
-            candidate,
-            candidate_bytes,
-            sync_config,
-            narrative,
-            client,
-            prompt_template,
-            metrics,
-        )
-        if current and candidate_request.estimated_input_tokens > narrative.max_input_tokens:
-            # The oversized candidate forces the current chunk and this row
-            # into separate chunks. Check the limit before the forced flush;
-            # the candidate counter above is the last counter needed to prove
-            # that split.
-            if len(chunks) + 2 > narrative.max_chunks:
-                raise NarrativeEngineError(
-                    "sync.ai.narrative.max_chunks guard tripped before model spend: "
-                    f"more than {narrative.max_chunks} chunks would be required."
-                )
-            append_chunk()
-            current = [row]
-            current_bytes = row_bytes + 2
-        else:
-            current = candidate
-            current_bytes = candidate_bytes
+        current = candidate
+        current_bytes = candidate_bytes
     if current:
         append_chunk()
     return tuple(chunks)
@@ -406,7 +391,6 @@ def _chunk_rows(
 def _make_chunk_request(
     index: int,
     rows: list[dict[str, Any]],
-    serialized_bytes: int,
     sync_config: SyncConfig,
     narrative: AiNarrativeConfig,
     client: NarrativeCapableAiClient,
@@ -425,16 +409,18 @@ def _make_chunk_request(
         index=index,
         rows=tuple(rows),
         request=request,
-        serialized_bytes=serialized_bytes,
-        estimated_input_tokens=_estimate(client, request),
+        serialized_bytes=serialized_ai_request_bytes(request),
     )
 
 
 def _maximum_chunk_output() -> dict[str, Any]:
     """Return the largest output accepted by the bounded chunk schema."""
+    maximum_character = "\U0010ffff"
     return {
-        "observations": ["x" * MAX_NARRATIVE_CHUNK_TEXT] * MAX_NARRATIVE_CHUNK_OBSERVATIONS,
-        "source_refs": ["x" * MAX_NARRATIVE_SOURCE_REFERENCE] * MAX_NARRATIVE_CHUNK_OBSERVATIONS,
+        "observations": [maximum_character * MAX_NARRATIVE_CHUNK_TEXT]
+        * MAX_NARRATIVE_CHUNK_OBSERVATIONS,
+        "source_refs": [maximum_character * MAX_NARRATIVE_SOURCE_REFERENCE]
+        * MAX_NARRATIVE_CHUNK_OBSERVATIONS,
     }
 
 
@@ -509,9 +495,9 @@ def build_narrative_request_plan(
         metrics=deterministic_metrics,
         chunks=final_chunks,
     )
-    final_estimate = _estimate(narrative_client, final_request)
+    final_serialized_bytes = serialized_ai_request_bytes(final_request)
     calls = len(chunks) + 1
-    input_tokens = sum(chunk.estimated_input_tokens for chunk in chunks) + final_estimate
+    input_tokens = sum(chunk.serialized_bytes for chunk in chunks) + final_serialized_bytes
     output_tokens = calls * narrative.max_output_tokens
     if calls > narrative.max_calls:
         raise NarrativeEngineError(
@@ -521,7 +507,7 @@ def build_narrative_request_plan(
     if input_tokens > narrative.max_input_tokens:
         raise NarrativeEngineError(
             "sync.ai.narrative.max_input_tokens guard tripped before model spend: "
-            f"{input_tokens} estimated tokens exceeds max_input_tokens="
+            f"{input_tokens} conservative request bytes/tokens exceeds max_input_tokens="
             f"{narrative.max_input_tokens}."
         )
     if output_tokens > narrative.max_total_output_tokens:
@@ -610,6 +596,7 @@ def execute_narrative_request_plan(
 
     chunk_outputs: list[dict[str, Any]] = []
     for chunk in plan.chunks:
+        serialized_ai_request_bytes(chunk.request)
         outcome = narrative_client.generate(chunk.request)
         if outcome.usage is not None:
             narrative_client.report_usage(outcome.usage)
@@ -620,14 +607,7 @@ def execute_narrative_request_plan(
         if not chunk_outputs
         else _final_request_with_outputs(plan, sync_config, narrative_client, chunk_outputs)
     )
-    final_estimate = _estimate(narrative_client, final_request)
-    if (
-        sum(chunk.estimated_input_tokens for chunk in plan.chunks) + final_estimate
-        > narrative.max_input_tokens
-    ):
-        raise NarrativeEngineError(
-            "sync.ai.narrative.max_input_tokens guard tripped before final model spend."
-        )
+    serialized_ai_request_bytes(final_request)
     outcome = narrative_client.generate(final_request)
     if outcome.usage is not None:
         narrative_client.report_usage(outcome.usage)
