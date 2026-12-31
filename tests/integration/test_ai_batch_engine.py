@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import threading
 from collections.abc import Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -27,7 +28,11 @@ from drt.engine.observer import (  # noqa: E402
 )
 from drt.engine.sync import run_sync  # noqa: E402
 from drt.state.ai import LocalAiCacheStore  # noqa: E402
-from drt.state.ai_batch import AiBatchFingerprintMismatchError, LocalAiBatchStore  # noqa: E402
+from drt.state.ai_batch import (  # noqa: E402
+    AiBatchFingerprintMismatchError,
+    AiBatchLeaseError,
+    LocalAiBatchStore,
+)
 from drt.state.manager import LocalStateManager  # noqa: E402
 
 
@@ -427,6 +432,53 @@ def test_run_sync_resumes_after_poll_crash_without_a_second_post(tmp_path: Path)
     assert any("Resumed the pending AI batch" in warning for warning in result.warnings)
     assert counts["post"] == 1
     _assert_two_rows_and_watermark(database, state)
+
+
+def test_destination_result_is_persisted_before_lost_lease_surfaces(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "lease-after-load.duckdb"
+    _prepare_database(database)
+    custom_ids: list[str] = []
+    handler, counts = _batch_handler(custom_ids)
+    sync = _incremental_sync(database)
+    destination = DuckDBDestination()
+    original_load = destination.load
+    load_returned = False
+
+    def load(records: list[dict[str, Any]], config: Any, options: Any) -> SyncResult:
+        nonlocal load_returned
+        result = original_load(records, config, options)
+        load_returned = True
+        return result
+
+    monkeypatch.setattr(destination, "load", load)
+    original_heartbeat = sync_module.AiBatchLifecycle.heartbeat
+
+    @contextmanager
+    def heartbeat_with_lost_lease(lifecycle: Any) -> Iterator[None]:
+        with original_heartbeat(lifecycle):
+            yield
+        if load_returned:
+            lifecycle._set_lease_error(RuntimeError("renewal unavailable"))
+            lifecycle._raise_if_lease_lost()
+
+    monkeypatch.setattr(sync_module.AiBatchLifecycle, "heartbeat", heartbeat_with_lost_lease)
+    state = LocalStateManager(tmp_path)
+
+    with pytest.raises(AiBatchLeaseError, match="lease renewal failed"):
+        _run_recovery_case(
+            tmp_path,
+            sync,
+            _adapter(handler),
+            destination=destination,
+            rows=[{"id": 1, "secret": "one"}, {"id": 2, "secret": "two"}],
+        )
+
+    _assert_two_rows_and_watermark(database, state)
+    sidecar = LocalAiBatchStore(tmp_path).get("enrich")
+    assert sidecar is not None and sidecar.state == "ended"
+    assert counts["post"] == 1
 
 
 def test_run_sync_dry_run_reports_pending_batch_without_posting(tmp_path: Path) -> None:

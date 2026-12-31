@@ -206,6 +206,33 @@ def test_polling_with_main_sidecar_claim_completes_within_lease(tmp_path: Path) 
     assert record is not None and record.state == "ended"
 
 
+def test_polling_longer_than_lease_keeps_ownership_with_fake_clock(tmp_path: Path) -> None:
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    current = [start]
+    client = _BatchClient(statuses=["in_progress"] * 305 + ["ended"])
+
+    def clock() -> datetime:
+        return current[0]
+
+    def sleep(seconds: float) -> None:
+        current[0] += timedelta(seconds=seconds)
+
+    execution = _lifecycle(
+        tmp_path,
+        client,
+        config=_config(batch={"max_requests": 10, "poll_interval": "1s"}),
+        clock=clock,
+        sleep=sleep,
+    ).execute([_row()])
+
+    assert current[0] > start + timedelta(seconds=300)
+    assert execution.successes
+    record = LocalAiBatchStore(tmp_path, clock=clock).get("enrich")
+    assert record is not None and record.state == "ended"
+    assert record.lease is not None
+    assert datetime.fromisoformat(record.lease.expires_at) > current[0]
+
+
 def test_non_creation_submission_failure_is_scrubbed_for_a_safe_retry(tmp_path: Path) -> None:
     class _RejectedClient(_BatchClient):
         def submit_batch(self, requests: list[tuple[str, AiRequest]]) -> AiBatchHandle:
@@ -600,6 +627,72 @@ def test_dry_run_counts_planned_rows_without_creating_a_batch(tmp_path: Path) ->
     assert result.ai_rows == 1
     assert client.submit_calls == 0
     assert not (tmp_path / ".drt" / "state" / "ai-batch" / "enrich.json").exists()
+
+
+def test_batch_missing_mask_field_fails_before_provider_submission(tmp_path: Path) -> None:
+    class _Source:
+        def extract(
+            self,
+            query: str,
+            config: BigQueryProfile,
+            *,
+            query_tags: dict[str, str] | None = None,
+        ) -> Iterator[dict[str, Any]]:
+            del query, config, query_tags
+            yield {"id": 1, "email": "alice@example.com"}
+
+    class _Destination:
+        def load(
+            self,
+            records: list[dict[str, Any]],
+            config: DestinationConfig,
+            sync_options: SyncOptions,
+        ) -> SyncResult:
+            del records, config, sync_options
+            raise AssertionError("dry-run must not load the destination")
+
+    sync = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT 1",
+            "destination": {
+                "type": "duckdb",
+                "database": "target.duckdb",
+                "table": "users",
+                "mode": "merge",
+                "upsert_key": ["id"],
+            },
+            "sync": {
+                "mask": {"emali": "redact"},
+                "ai": {
+                    "provider": "anthropic",
+                    "mode": "batch",
+                    "model": "claude-test",
+                    "prompt": "label {{ row.id }}",
+                    "output_schema": {"type": "object", "properties": {}},
+                    "batch": {"max_requests": 10, "poll_interval": "1s"},
+                },
+            },
+        }
+    )
+    client = _BatchClient()
+
+    with pytest.raises(ValueError, match="emali") as exc_info:
+        run_sync(
+            sync,
+            _Source(),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            dry_run=True,
+            observer=NullObserver(),
+            ai_client=client,
+            ai_batch=LocalAiBatchStore(tmp_path),
+            ai_entry_point="run",
+        )
+
+    assert "alice@example.com" not in str(exc_info.value)
+    assert client.submit_calls == 0
 
 
 @pytest.mark.parametrize("match_policy", ["update_only", "create_only"])

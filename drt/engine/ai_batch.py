@@ -14,7 +14,8 @@ import json
 import secrets
 import threading
 import time
-from collections.abc import Callable, Iterable
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as clock_time
@@ -35,6 +36,7 @@ from drt.state.ai import AiCacheEntry, AiCacheStore
 from drt.state.ai_batch import (
     AiBatchFingerprintMismatchError,
     AiBatchInvalidTransitionError,
+    AiBatchLeaseError,
     AiBatchManifestEntry,
     AiBatchRecord,
     AiBatchStore,
@@ -196,6 +198,11 @@ def validate_batch_keys(rows: Iterable[PreparedAiBatchRow], upsert_key: list[str
 
 def _proves_no_batch_was_created(exc: Exception) -> bool:
     """Allowlist of failures after which no provider batch can exist."""
+    if isinstance(exc, AiBatchLeaseError):
+        # Losing ownership says nothing about whether the provider accepted the
+        # request.  Treating it as a local preflight rejection could authorize
+        # a duplicate paid submission.
+        return False
     if not isinstance(exc, AiProviderError):
         # The adapter's local validation and missing-key errors precede the request.
         return isinstance(exc, (ValueError, RuntimeError))
@@ -318,6 +325,9 @@ class AiBatchLifecycle:
         self.estimate_tokens = estimate_tokens or adapter.estimate_tokens
         self.owner = f"drt-run:{run_id}"
         self._claimed: AiBatchRecord | None = None
+        self._renew_lock = threading.Lock()
+        self._lease_error_lock = threading.Lock()
+        self._lease_error: BaseException | None = None
 
     def _now(self) -> datetime:
         value = self.clock()
@@ -434,12 +444,13 @@ class AiBatchLifecycle:
         return claimed
 
     def renew(self) -> AiBatchRecord:
-        """Renew when the store supports it; otherwise validate the claim."""
-        if self._claimed is None or self._claimed.lease is None:
-            raise AiBatchInvalidTransitionError("AI batch lifecycle has no active claim")
-        renew = getattr(self.store, "renew", None)
-        if callable(renew):
-            self._claimed = renew(
+        """Renew the active fenced claim, failing closed if it was lost."""
+        self._raise_if_lease_lost()
+        with self._renew_lock:
+            self._raise_if_lease_lost()
+            if self._claimed is None or self._claimed.lease is None:
+                raise AiBatchInvalidTransitionError("AI batch lifecycle has no active claim")
+            self._claimed = self.store.renew(
                 self.sync_name,
                 owner=self._claimed.lease.owner,
                 lease_seconds=self.lease_seconds,
@@ -448,6 +459,52 @@ class AiBatchLifecycle:
                 now=self._now(),
             )
         return self._claimed
+
+    def _set_lease_error(self, exc: BaseException) -> None:
+        with self._lease_error_lock:
+            if self._lease_error is None:
+                self._lease_error = exc
+
+    def _get_lease_error(self) -> BaseException | None:
+        with self._lease_error_lock:
+            return self._lease_error
+
+    def _raise_if_lease_lost(self) -> None:
+        error = self._get_lease_error()
+        if error is not None:
+            raise AiBatchLeaseError(
+                "AI batch lease renewal failed; refusing to continue without ownership"
+            ) from error
+
+    @contextmanager
+    def heartbeat(self) -> Iterator[None]:
+        """Keep the fenced lease alive while a provider or destination call blocks."""
+        self._raise_if_lease_lost()
+        stop = threading.Event()
+        interval = max(0.1, min(self.lease_seconds / 3.0, 30.0))
+
+        def beat() -> None:
+            while not stop.wait(interval):
+                try:
+                    self.renew()
+                except BaseException as exc:  # noqa: BLE001 - the caller must fail closed
+                    self._set_lease_error(exc)
+                    stop.set()
+                    return
+
+        worker = threading.Thread(target=beat, name="drt-ai-batch-lease", daemon=True)
+        worker.start()
+        operation_error: BaseException | None = None
+        try:
+            yield
+        except BaseException as exc:
+            operation_error = exc
+        finally:
+            stop.set()
+            worker.join()
+        self._raise_if_lease_lost()
+        if operation_error is not None:
+            raise operation_error
 
     def _transition(self, state: Any, *, batch_id: str | None = None) -> AiBatchRecord:
         if self._claimed is None or self._claimed.lease is None:
@@ -637,7 +694,10 @@ class AiBatchLifecycle:
             attempts += 1
             self.renew()
             try:
-                return read()
+                # This also covers result streaming: ``_map_results`` consumes
+                # the provider iterator before returning from ``read``.
+                with self.heartbeat():
+                    return read()
             except AiProviderError as exc:
                 if exc.error_code != "retryable" or attempts >= max(
                     1, int(self.retry_config.max_attempts)
@@ -658,7 +718,8 @@ class AiBatchLifecycle:
             attempts += 1
             self.renew()
             try:
-                return self.adapter.submit_batch(requests)
+                with self.heartbeat():
+                    return self.adapter.submit_batch(requests)
             except Exception as exc:  # noqa: BLE001 - unknown outcomes fail closed below
                 if not _proves_no_batch_was_created(exc):
                     self.renew()
@@ -701,12 +762,21 @@ class AiBatchLifecycle:
             config_fingerprint=self.config_fingerprint,
             fencing_token=self._claimed.fencing_token,
             now=self._now(),
+            lease_owner=self._claimed.lease.owner,
         )
-        self.store.cleanup(self.sync_name, config_fingerprint=self.config_fingerprint)
+        self.store.cleanup(
+            self.sync_name,
+            config_fingerprint=self.config_fingerprint,
+            fencing_token=self._claimed.fencing_token,
+        )
 
     def apply(self) -> None:
         if self._claimed is None or self._claimed.lease is None:
             return
         self.renew()
         self._transition("applied")
-        self.store.cleanup(self.sync_name, config_fingerprint=self.config_fingerprint)
+        self.store.cleanup(
+            self.sync_name,
+            config_fingerprint=self.config_fingerprint,
+            fencing_token=self._claimed.fencing_token,
+        )
