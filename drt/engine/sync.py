@@ -4409,7 +4409,7 @@ def _run_sync_body(
                 # A fresh non-matching output is still a valid, reusable model
                 # result. Cache it before the row leaves the delivery path;
                 # matched outputs retain the existing post-load cache timing.
-                if filtered_cache_entries and ai_cache is not None:
+                if filtered_cache_entries and ai_config.skip_unchanged and ai_cache is not None:
                     try:
                         ai_cache.put_many(sync.name, filtered_cache_entries)
                     except Exception:  # noqa: BLE001 - cache is best effort

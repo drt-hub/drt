@@ -1171,6 +1171,44 @@ def test_ai_deliver_if_filters_cache_hits_and_condition_is_not_in_fingerprint(
     assert second_destination.calls == [[{"id": 1, "ai": {"label": "drop"}}]]
 
 
+def test_ai_deliver_if_writes_no_cache_when_skip_unchanged_is_off(tmp_path: Path) -> None:
+    common = _ai(
+        key="id",
+        prompt="classify {{ row.id }}",
+        output_schema={
+            "type": "object",
+            "properties": {"label": {"type": "string"}},
+            "required": ["label"],
+        },
+        deliver_if={"path": "label", "equals": "keep"},
+    )
+    profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
+    run_sync(
+        _sync(**common),
+        _Source([{"id": 1}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "drop"})),
+        allow_ai_execution=True,
+    )
+
+    # Turning the cache on later must not reuse output stored while it was off.
+    second_client = FakeAiClient(outcome=AiOutcome("success", output={"label": "keep"}))
+    result = run_sync(
+        _sync(**{**common, "skip_unchanged": True}),
+        _Source([{"id": 1}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=second_client,
+        allow_ai_execution=True,
+    )
+
+    assert second_client.generated == 1
+    assert result.success == 1
+
+
 def test_ai_deliver_if_ignores_a_cache_write_failure_for_filtered_rows(tmp_path: Path) -> None:
     sync = _sync(
         **_ai(
