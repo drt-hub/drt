@@ -24,6 +24,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Literal
 
+from drt.config.ai_schema import infer_ai_output_column_type
 from drt.config.models import ColumnConfig, MaskSpec
 
 PortableType = Literal["string", "number", "integer", "boolean", "timestamp", "date", "json"]
@@ -62,46 +63,12 @@ def ai_output_column_types(ai_config: Any) -> dict[str, str]:
     types: dict[str, str] = {}
     for property_name, column_name in ai_config.output_columns.items():
         schema = properties.get(property_name, {})
-        declared = schema.get("type") if isinstance(schema, dict) else None
-        if isinstance(declared, list):
-            nullable_scalar_types = set(declared) - {"null"}
-            declared = (
-                next(iter(nullable_scalar_types)) if len(nullable_scalar_types) == 1 else None
+        data_type = infer_ai_output_column_type(schema)
+        if data_type is None:
+            raise ValueError(
+                "sync.ai.output_columns contains a property without a determinable JSON type: "
+                f"{property_name!r}."
             )
-        if declared is None and isinstance(schema, dict):
-            for keyword in ("anyOf", "oneOf"):
-                alternatives = schema.get(keyword)
-                if not isinstance(alternatives, list) or len(alternatives) != 2:
-                    continue
-                alternative_types = [
-                    alternative.get("type")
-                    for alternative in alternatives
-                    if isinstance(alternative, dict)
-                ]
-                nullable_alternative_types = [
-                    type_name
-                    for type_name in alternative_types
-                    if isinstance(type_name, str) and type_name != "null"
-                ]
-                if (
-                    len(alternative_types) == 2
-                    and "null" in alternative_types
-                    and len(nullable_alternative_types) == 1
-                ):
-                    declared = nullable_alternative_types[0]
-                    break
-        if declared == "string":
-            data_type = "string"
-        elif declared == "integer":
-            data_type = "integer"
-        elif declared == "number":
-            data_type = "number"
-        elif declared == "boolean":
-            data_type = "boolean"
-        else:
-            # Arrays, objects, nullable/unions and schemas without a simple
-            # scalar type are safest as a destination JSON value.
-            data_type = "json"
         types[column_name] = data_type
     return types
 

@@ -1,6 +1,6 @@
 # AI enrichment step (`sync.ai`)
 
-Status: **realtime and the one-batch Anthropic engine execute through `drt run`**. A realtime run renders the post-mask
+Status: **realtime and the one-batch Anthropic engine execute through `drt run`**. A realtime run applies `sync.mask` to source fields before rendering the prompt, then renders the post-mask
 prompt, calls the configured Anthropic, Google Gemini, OpenAI, OpenAI-compatible,
 or experimental Claude Code provider per row, and merges the structured result
 under `row.ai`. `mode: batch` reads the complete source, persists one masked
@@ -29,6 +29,11 @@ emit one warning per run for a field absent from that first non-empty batch.
 A source whose rows omit a key entirely (rather than returning `null`) can be
 refused when the field only appears in later batches; return the key in every
 row, for example with an explicit column in the source query.
+
+`sync.mask` applies only to source-row values. It is not applied to values the
+model generates, including values copied into `output_columns`; configure the
+output schema and destination deliberately if generated values need different
+handling.
 
 The durable PR 2 sidecar is an additive recovery capability, separate from the
 `skip_unchanged` cache and the frozen state protocol. It stores one atomic,
@@ -272,10 +277,15 @@ case-insensitively, before prompt rendering or token counting. Optional schema
 properties are omitted from the mapped column when the provider omits them;
 an explicit JSON `null` is delivered as `NULL`.
 
-drt does not build a destination preflight for mapped AI columns. Schema or
-type incompatibility with the destination is detected only after generation,
-when the generated record is sent to that destination. When introducing a
-mapping, try it with a small `max_rows` first.
+Mapped AI columns are validated during configuration, before extraction or any
+provider call. Each mapped property must have one determinable JSON type: a
+single scalar type, an object, or an array. Nullable forms are supported when
+there is exactly one non-null type; mixed unions, `$ref`, and mixed-type
+`enum`/`const` schemas are rejected. Scalar columns retain their scalar type,
+while objects and arrays map to destination JSON. Destination-specific schema
+or type incompatibility is still detected when the generated record is sent
+to that destination. When introducing a mapping, try it with a small
+`max_rows` first.
 
 The mapping is applied consistently to fresh realtime results, validated
 `skip_unchanged` cache hits, Anthropic batch results and batch cache hits. The

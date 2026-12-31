@@ -441,6 +441,32 @@ def test_ai_output_columns_are_schema_bound_and_default_ai_is_preserved() -> Non
 
 
 @pytest.mark.parametrize(
+    "property_schema",
+    [
+        {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+        {"oneOf": [{"type": "string"}, {"type": "null"}, {"type": "integer"}]},
+        {"$ref": "#/$defs/label"},
+        {"enum": ["safe", 1]},
+        {"enum": [None]},
+        {"const": None},
+        {},
+    ],
+)
+def test_ai_output_columns_reject_ambiguous_types_before_provider_call(
+    property_schema: dict[str, Any],
+) -> None:
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {"label": property_schema},
+    }
+    if "$ref" in property_schema:
+        schema["$defs"] = {"label": {"type": "string"}}
+
+    with pytest.raises(ValueError, match="one determinable JSON type.*mixed unions"):
+        _sync(**_ai(output_schema=schema, output_columns={"label": "ai_label"}))
+
+
+@pytest.mark.parametrize(
     ("output_columns", "message"),
     [
         ({" ": "ai_label"}, "property names"),
@@ -625,7 +651,9 @@ def test_ai_output_columns_are_retained_in_destination_dlq(tmp_path: Path) -> No
         ({"type": ["string", "null"]}, "safe", "string"),
         ({"anyOf": [{"type": "string"}, {"type": "null"}]}, "safe", "string"),
         ({"oneOf": [{"type": "integer"}, {"type": "null"}]}, 1, "integer"),
-        ({}, "safe", "json"),
+        ({"enum": ["safe", "risky"]}, "safe", "string"),
+        ({"enum": ["safe", None]}, "safe", "string"),
+        ({"const": "safe"}, "safe", "string"),
     ],
 )
 def test_ai_output_columns_reach_managed_table_preparation(
