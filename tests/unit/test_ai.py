@@ -40,14 +40,19 @@ from drt.ai import (
 from drt.cli.output import print_dry_run_summary
 from drt.config.ai import AiAuthConfig, AiConfig
 from drt.config.credentials import BigQueryProfile
-from drt.config.destinations_saas import RestApiDestinationConfig
+from drt.config.destinations_saas import (
+    JiraDestinationConfig,
+    RestApiDestinationConfig,
+    SlackDestinationConfig,
+    TwilioDestinationConfig,
+)
 from drt.config.duration import parse_duration
 from drt.config.hooks import HookStatement, SyncHooksConfig
 from drt.config.models import DestinationConfig, ProjectConfig, SyncConfig, SyncOptions
 from drt.config.parser import load_syncs_safe
 from drt.destinations.base import SyncResult
 from drt.destinations.duckdb import DuckDBDestination
-from drt.engine.sync import run_sync
+from drt.engine.sync import _ai_destination_record, run_sync
 from drt.state.ai import atomic_write_json
 
 
@@ -537,6 +542,88 @@ def test_ai_config_rejects_reserved_namespace_fields(sync_overrides: dict[str, A
         )
 
 
+def test_ai_default_mode_allows_source_ai_failed_column(tmp_path: Path) -> None:
+    sync = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT 1",
+            "columns": [{"name": "ai_failed", "type": "string"}],
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "sync": {"ai": _ai(prompt="classify {{ row.name }}")},
+        }
+    )
+    destination = _Destination()
+
+    result = run_sync(
+        sync,
+        _Source([{"name": "Ada", "ai_failed": "source-value"}]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=_SequenceAiClient([AiOutcome("success", output={"label": "ok"})]),
+        allow_ai_execution=True,
+    )
+
+    assert result.success == 1
+    assert destination.calls == [
+        [{"name": "Ada", "ai_failed": "source-value", "ai": {"label": "ok"}}]
+    ]
+
+
+def test_deliver_without_ai_reserves_source_ai_failed_column() -> None:
+    with pytest.raises(ValueError, match="reserved 'ai' key"):
+        SyncConfig.model_validate(
+            {
+                "name": "enrich",
+                "model": "SELECT 1",
+                "columns": [{"name": "ai_failed", "type": "string"}],
+                "destination": {"type": "rest_api", "url": "https://example.invalid"},
+                "sync": {"ai": _ai(on_failure="deliver_without_ai")},
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "destination",
+    [
+        TwilioDestinationConfig(
+            type="twilio",
+            account_sid_env="TWILIO_ACCOUNT_SID",
+            auth_token_env="TWILIO_AUTH_TOKEN",
+            from_number="+15555550100",
+            to_template="{{ row.ai.phone }}",
+            message_template="{{ row.name }}",
+        ),
+        JiraDestinationConfig(
+            type="jira",
+            base_url_env="JIRA_BASE_URL",
+            email_env="JIRA_EMAIL",
+            token_env="JIRA_TOKEN",
+            project_key="{{ row.project }}",
+            issue_type="{{ row.ai.issue_type }}",
+            summary_template="{{ row.name }}",
+            description_template="{{ row.name }}",
+        ),
+    ],
+)
+def test_ai_failure_metadata_survives_any_row_template_field(destination: Any) -> None:
+    record = {"name": "Ada", "ai": {"label": "ok"}, "ai_failed": True}
+
+    assert _ai_destination_record(record, destination, expose_failure_metadata=True) == record
+
+
+def test_ai_failure_metadata_is_not_added_for_raw_row_template() -> None:
+    destination = SlackDestinationConfig(
+        type="slack", webhook_url_env="SLACK_WEBHOOK", message_template="{{ row }}"
+    )
+
+    assert _ai_destination_record(
+        {"name": "Ada", "ai": {"label": "ok"}, "ai_failed": True},
+        destination,
+        expose_failure_metadata=True,
+    ) == {"name": "Ada"}
+
+
 def test_ai_runtime_rejects_source_reserved_namespace_field(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="reserved 'ai' key"):
         run_sync(
@@ -597,6 +684,30 @@ def test_dry_run_masks_before_prompt_rendering_and_never_generates(tmp_path: Pat
     assert result.ai_prompt_previews == ["Ada|[REDACTED]"]
     assert client.generated == 0
     assert client.requests[0].prompt == "Ada|[REDACTED]"
+
+
+def test_engine_rejects_deliver_without_ai_for_runtime_staged_destination(
+    tmp_path: Path,
+) -> None:
+    sync = _sync(**_ai(on_failure="deliver_without_ai"))
+    source = _Source([{"name": "Ada"}])
+    destination = _StagedDestination()
+    client = FakeAiClient(estimated_tokens=1)
+
+    with pytest.raises(ValueError, match="deliver_without_ai.*staged"):
+        run_sync(
+            sync,
+            source,
+            destination,
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            ai_client=client,
+            allow_ai_execution=True,
+        )
+
+    assert source.extract_calls == 0
+    assert destination.records == []
+    assert client.generated == 0
 
 
 @pytest.mark.parametrize("dry_run", [False, True])

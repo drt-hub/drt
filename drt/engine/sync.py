@@ -577,7 +577,10 @@ def _preflight_ai(
     for raw_batch in batch(records_iter, sync.sync.batch_size):
         extracted_rows += len(raw_batch)
         record_batch = [dict(record) for record in raw_batch]
-        _reject_reserved_ai_fields(record_batch)
+        _reject_reserved_ai_fields(
+            record_batch,
+            reserve_ai_failed=ai_config.on_failure == "deliver_without_ai",
+        )
         if contract is not None and contract.enforced and not contract_checked:
             contract_checked = True
             assert sync.columns is not None
@@ -604,7 +607,10 @@ def _preflight_ai(
             record_batch, sync.sync.computed_fields, sync.sync.on_error
         )
         record_batch = apply_field_mappings(record_batch, sync.sync.field_mappings)
-        _reject_reserved_ai_fields(record_batch)
+        _reject_reserved_ai_fields(
+            record_batch,
+            reserve_ai_failed=ai_config.on_failure == "deliver_without_ai",
+        )
         if not mask_fields_checked and record_batch:
             missing_mask_fields = _missing_mask_fields(record_batch, sync.sync.mask)
             if missing_mask_fields:
@@ -669,14 +675,18 @@ def _preflight_ai(
     return iter(()), eligible_rows, input_tokens, previews, contract_error, extracted_rows
 
 
-def _reject_reserved_ai_fields(records: list[dict[str, Any]]) -> None:
+def _reject_reserved_ai_fields(
+    records: list[dict[str, Any]], *, reserve_ai_failed: bool = False
+) -> None:
     """Fail closed if an AI input row would populate the reserved ``row.ai`` namespace."""
     reserved = sorted(
         {
             name
             for record in records
             for name in record
-            if name == "ai" or name.startswith("ai.") or name == "ai_failed"
+            if name == "ai"
+            or name.startswith("ai.")
+            or (reserve_ai_failed and name == "ai_failed")
         }
     )
     if reserved:
@@ -969,20 +979,24 @@ def _ai_output_is_valid(output: Any, schema: dict[str, Any]) -> bool:
     return bool(Draft202012Validator(schema).is_valid(output))
 
 
-def _ai_safe_record(record: dict[str, Any], ai_enabled: bool) -> dict[str, Any]:
+def _ai_safe_record(
+    record: dict[str, Any], ai_config: Any | None
+) -> dict[str, Any]:
     """Keep model output out of the generic destination DLQ payload."""
-    if not ai_enabled:
+    if ai_config is None:
         return record
     safe = dict(record)
     safe.pop("ai", None)
-    safe.pop("ai_failed", None)
+    if ai_config.on_failure == "deliver_without_ai":
+        safe.pop("ai_failed", None)
     return safe
 
 
 def _ai_safe_optional_record(
-    record: dict[str, Any] | None, ai_enabled: bool
+    record: dict[str, Any] | None,
+    ai_config: Any | None,
 ) -> dict[str, Any] | None:
-    return None if record is None else _ai_safe_record(record, ai_enabled)
+    return None if record is None else _ai_safe_record(record, ai_config)
 
 
 def _ai_failure_message(config: Any, outcome: AiOutcome, *, row_ref: str | None = None) -> str:
@@ -1003,25 +1017,9 @@ def _ai_failed_output(config: Any) -> dict[str, Any]:
 
 
 _AI_HTTP_PROVIDERS = frozenset({"anthropic", "gemini", "openai", "openai_compatible"})
-_AI_ROW_TEMPLATE_FIELDS: dict[str, tuple[str, ...]] = {
-    "rest_api": ("body_template", "batch_template"),
-    "slack": ("message_template",),
-    "twilio": ("message_template",),
-    "discord": ("message_template",),
-    "github_actions": ("inputs_template",),
-    "hubspot": ("properties_template",),
-    "zendesk": ("custom_fields_template",),
-    "amplitude": ("properties_template",),
-    "klaviyo": ("properties_template",),
-    "mixpanel": ("properties_template",),
-    "intercom": ("properties_template",),
-    "sendgrid": ("subject_template", "body_template"),
-    "linear": ("title_template", "description_template"),
-    "teams": ("message_template",),
-    "jira": ("summary_template", "description_template"),
-    "email_smtp": ("subject_template", "body_template"),
-    "notion": ("properties_template",),
-}
+_AI_ROW_REFERENCE = re.compile(
+    r"\brow\s*(?:\.\s*(?:ai_failed|ai)\b|\[\s*['\"](?:ai_failed|ai)['\"]\s*\])"
+)
 
 
 def _ai_failure_can_degrade(config: Any, outcome: AiOutcome) -> bool:
@@ -1043,13 +1041,24 @@ def _ai_template_destination(config: Any) -> bool:
     """Whether failed-row metadata must remain visible to a destination template.
 
     Column writers must not see the synthetic ``ai_failed`` column. The
-    allowlist names destination types and their row-payload template fields;
-    naming templates such as object-store ``key_template`` are intentionally
-    absent. This remains additive and avoids changing the frozen Destination
-    Protocol.
+    destination config is scanned for an explicit ``row.ai`` or
+    ``row.ai_failed`` reference, so newly added row-rendered fields do not need
+    a second hand-written allowlist. A raw-row template such as ``{{ row }}``
+    does not match and therefore does not receive synthetic keys implicitly.
     """
-    fields = _AI_ROW_TEMPLATE_FIELDS.get(str(getattr(config, "type", "")), ())
-    return any(isinstance(getattr(config, field, None), str) for field in fields)
+    model_dump = getattr(config, "model_dump", None)
+    value: Any = model_dump(mode="python") if callable(model_dump) else vars(config)
+
+    def contains_reference(item: Any) -> bool:
+        if isinstance(item, str):
+            return _AI_ROW_REFERENCE.search(item) is not None
+        if isinstance(item, dict):
+            return any(contains_reference(child) for child in item.values())
+        if isinstance(item, (list, tuple, set, frozenset)):
+            return any(contains_reference(child) for child in item)
+        return False
+
+    return contains_reference(value)
 
 
 def _ai_destination_record(
@@ -1532,7 +1541,7 @@ def _deliver_ai_batch_execution(
             [
                 _dead_letter_for_record(
                     sync_name=sync.name,
-                    record=_ai_safe_record(row, True),
+                    record=_ai_safe_record(row, sync.sync.ai),
                     error_message=message,
                     http_status=None,
                     timestamp=datetime.now(timezone.utc).isoformat(),
@@ -1540,7 +1549,7 @@ def _deliver_ai_batch_execution(
                     window_bounds=window_bounds,
                     row_cursor=cursor,
                     validated_upsert_key=window_upsert_key,
-                    pre_metadata_record=_ai_safe_record(row, True),
+                    pre_metadata_record=_ai_safe_record(row, sync.sync.ai),
                 )
             ],
         )
@@ -1609,7 +1618,7 @@ def _deliver_ai_batch_execution(
                     [
                         _dead_letter_for_record(
                             sync_name=sync.name,
-                            record=_ai_safe_record(chunk[index].row, True),
+                            record=_ai_safe_record(chunk[index].row, sync.sync.ai),
                             error_message=message,
                             http_status=None,
                             timestamp=datetime.now(timezone.utc).isoformat(),
@@ -1617,7 +1626,7 @@ def _deliver_ai_batch_execution(
                             window_bounds=window_bounds,
                             row_cursor=cursor,
                             validated_upsert_key=window_upsert_key,
-                            pre_metadata_record=_ai_safe_record(chunk[index].row, True),
+                            pre_metadata_record=_ai_safe_record(chunk[index].row, sync.sync.ai),
                         )
                     ],
                 )
@@ -1952,6 +1961,15 @@ def run_sync(
     # source extraction or model setup so an unvalidated or changed prompt file
     # always fails closed before provider spend.
     ai_config = sync.sync.ai
+    if (
+        ai_config is not None
+        and ai_config.on_failure == "deliver_without_ai"
+        and isinstance(destination, StagedDestination)
+    ):
+        raise ValueError(
+            "sync.ai.on_failure: deliver_without_ai is not supported for staged "
+            f"destination {type(destination).__name__!r}."
+        )
     if (
         ai_config is not None
         and ai_config.mode == "batch"
@@ -3817,7 +3835,7 @@ def _run_sync_body(
                 narrative_prompt_file.metadata
                 if narrative_prompt_file is not None
                 else {"kind": "inline"}
-            )
+    )
     else:
         ai_prompt_metadata = None
     ai_identity_fields = _ai_identity_fields(ai_config, sync.destination) if ai_config else None
@@ -4041,7 +4059,10 @@ def _run_sync_body(
 
             total_result.rows_extracted += len(record_batch)
             if ai_config is not None:
-                _reject_reserved_ai_fields(record_batch)
+                _reject_reserved_ai_fields(
+                    record_batch,
+                    reserve_ai_failed=ai_config.on_failure == "deliver_without_ai",
+                )
 
             if window_bounds is not None:
                 assert cursor_field is not None
@@ -4242,7 +4263,10 @@ def _run_sync_body(
             # Pure transform; no observer side effects.
             record_batch = apply_field_mappings(record_batch, sync.sync.field_mappings)
             if ai_config is not None:
-                _reject_reserved_ai_fields(record_batch)
+                _reject_reserved_ai_fields(
+                    record_batch,
+                    reserve_ai_failed=ai_config.on_failure == "deliver_without_ai",
+                )
 
             if not mask_fields_checked and record_batch:
                 missing_mask_fields = _missing_mask_fields(record_batch, sync.sync.mask)
@@ -4778,7 +4802,8 @@ def _run_sync_body(
                         _dead_letter_for_record(
                             sync_name=sync.name,
                             record=_ai_safe_record(
-                                record_batch[err.batch_index], ai_config is not None
+                                record_batch[err.batch_index],
+                                ai_config,
                             ),
                             error_message=err.error_message,
                             http_status=err.http_status,
@@ -4788,7 +4813,8 @@ def _run_sync_body(
                             row_cursor=batch_window_cursors[err.batch_index],
                             validated_upsert_key=window_upsert_key,
                             pre_metadata_record=_ai_safe_optional_record(
-                                batch_pre_metadata_records[err.batch_index], ai_config is not None
+                                batch_pre_metadata_records[err.batch_index],
+                                ai_config,
                             ),
                         )
                         for err in result.row_errors
@@ -5024,7 +5050,10 @@ def _run_sync_body(
                 dead_letters = [
                     _dead_letter_for_record(
                         sync_name=sync.name,
-                        record=_ai_safe_record(record, ai_config is not None),
+                        record=_ai_safe_record(
+                            record,
+                            ai_config,
+                        ),
                         error_message=(
                             "destination_error for AI-enriched batch"
                             if ai_config is not None
@@ -5037,7 +5066,8 @@ def _run_sync_body(
                         row_cursor=staged_window_cursors[index],
                         validated_upsert_key=window_upsert_key,
                         pre_metadata_record=_ai_safe_optional_record(
-                            staged_pre_metadata_records[index], ai_config is not None
+                            staged_pre_metadata_records[index],
+                            ai_config,
                         ),
                     )
                     for index, record in enumerate(staged_records)
@@ -5047,7 +5077,8 @@ def _run_sync_body(
                     _dead_letter_for_record(
                         sync_name=sync.name,
                         record=_ai_safe_record(
-                            staged_records[error.batch_index], ai_config is not None
+                            staged_records[error.batch_index],
+                            ai_config,
                         ),
                         error_message=(
                             "destination_error for AI-enriched row"
@@ -5061,7 +5092,8 @@ def _run_sync_body(
                         row_cursor=staged_window_cursors[error.batch_index],
                         validated_upsert_key=window_upsert_key,
                         pre_metadata_record=_ai_safe_optional_record(
-                            staged_pre_metadata_records[error.batch_index], ai_config is not None
+                            staged_pre_metadata_records[error.batch_index],
+                            ai_config,
                         ),
                     )
                     for error in finalize_result.row_errors

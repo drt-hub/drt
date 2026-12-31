@@ -1487,9 +1487,15 @@ class SyncConfig(BaseModel):
         reserved_names = {
             name
             for name in declared_names
-            if name == "ai" or name.startswith("ai.") or name == "ai_failed"
+            if name == "ai"
+            or name.startswith("ai.")
+            or (ai.on_failure == "deliver_without_ai" and name == "ai_failed")
         }
-        if reserved_names or ai.key == "ai":
+        if (
+            reserved_names
+            or ai.key == "ai"
+            or (ai.on_failure == "deliver_without_ai" and ai.key == "ai_failed")
+        ):
             raise ValueError(
                 "sync.ai cannot be used when the row already declares the reserved 'ai' key "
                 "or namespace."
