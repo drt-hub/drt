@@ -425,6 +425,26 @@ def test_preview_missing_mask_field_fails_before_model_call(tmp_path: Path) -> N
     assert client.generated == 0
 
 
+def test_preview_preflights_output_column_collisions_before_model_call(tmp_path: Path) -> None:
+    sync = _sync(tmp_path, output_columns={"label": "customer_label"})
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "must not run"}))
+
+    with pytest.raises(ValueError, match="cannot overwrite existing column 'customer_label'"):
+        preview_ai(
+            sync,
+            FakeSource(
+                [{"id": 1, "name": "Ada", "email": "a@example.com", "customer_label": "old"}]
+            ),
+            object(),
+            tmp_path,
+            rows=1,
+            ai_client=client,
+        )
+
+    assert client.requests == []
+    assert client.generated == 0
+
+
 def test_preview_applies_lookup_before_mapping_and_mask(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

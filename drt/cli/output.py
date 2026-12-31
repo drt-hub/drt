@@ -110,6 +110,7 @@ def print_dry_run_summary(
     ai_rows: int = 0,
     ai_input_tokens_estimate: int = 0,
     ai_rows_skipped_unchanged: int = 0,
+    ai_rows_delivered_without_ai: int = 0,
     ai_prompt_source: dict[str, object] | None = None,
     ai_prompt_previews: list[str] | None = None,
     ai_narrative: dict[str, object] | None = None,
@@ -140,6 +141,8 @@ def print_dry_run_summary(
         console.print(f"  AI input token estimate: {ai_input_tokens_estimate}")
         if sync.sync.ai.skip_unchanged:
             console.print(f"  AI cache: {ai_rows_skipped_unchanged} hits, {ai_rows} misses")
+        if ai_rows_delivered_without_ai:
+            console.print(f"  AI rows delivered without AI: {ai_rows_delivered_without_ai}")
         if ai_prompt_source is not None:
             kind = "file" if ai_prompt_source.get("kind") == "file" else "inline"
             console.print(f"  AI prompt_source: {kind}")
@@ -249,8 +252,15 @@ def print_sync_result(sync_name: str, result: SyncResult, elapsed: float) -> Non
             if getattr(result, "kept_values", 0)
             else ""
         )
+        + (
+            f", {result.ai_rows_delivered_without_ai} delivered without AI"
+            if getattr(result, "ai_rows_delivered_without_ai", 0)
+            else ""
+        )
         + f"  [dim]({elapsed:.1f}s)[/dim]"
     )
+    if getattr(result, "skipped_ai_filter", 0):
+        console.print(f"  AI deliver_if skipped: {result.skipped_ai_filter}")
     for err in result.errors[:5]:
         console.print(f"  [red]  • {escape(err)}[/red]")
     for warning in getattr(result, "warnings", []):

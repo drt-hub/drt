@@ -1271,6 +1271,55 @@ _WRITE_POLICY_SQL_DESTINATION_TYPES = frozenset(
     {"postgres", "mysql", "snowflake", "databricks", "bigquery", "sqlserver", "duckdb"}
 )
 
+# ``load()`` for these destinations builds the outgoing payload entirely from
+# user-authored templates. SendGrid is intentionally excluded: it copies the
+# configured recipient field directly from each raw record.
+_AI_DEGRADED_TEMPLATE_DESTINATIONS = frozenset(
+    {"slack", "discord", "teams", "email_smtp", "twilio"}
+)
+_AI_DEGRADED_TEMPLATE_REQUIRED_DESTINATIONS = frozenset({"slack", "discord", "teams"})
+
+
+def validate_ai_compatibility(
+    ai: AiConfig | None, sync_mode: str, destination: DestinationConfig
+) -> None:
+    """Validate the destination/write shape required by AI enrichment."""
+    if ai is None:
+        return
+    if sync_mode in ("replace", "mirror"):
+        raise ValueError(
+            f"sync.ai cannot be combined with sync.mode: {sync_mode}; "
+            "replace/mirror can change the destination before an AI row failure "
+            "can be detected."
+        )
+    if sync_mode == "incremental" and getattr(destination, "mode", None) == "insert":
+        raise ValueError(
+            "sync.ai cannot be combined with mode: incremental and destination.mode: "
+            "insert; append-only AI replay is not idempotent. Use destination.mode: "
+            "merge with destination.upsert_key."
+        )
+
+
+def validate_ai_degraded_destination(ai: AiConfig | None, destination: DestinationConfig) -> None:
+    """Require template-only destinations for ``deliver_without_ai``."""
+    if ai is None or ai.on_failure != "deliver_without_ai":
+        return
+    destination_type = destination.type
+    if destination_type not in _AI_DEGRADED_TEMPLATE_DESTINATIONS:
+        raise ValueError(
+            "sync.ai.on_failure: deliver_without_ai is supported only for destination "
+            "types whose outgoing payload is entirely produced by user templates; "
+            f"destination type {destination_type!r} is not supported."
+        )
+    if (
+        destination_type in _AI_DEGRADED_TEMPLATE_REQUIRED_DESTINATIONS
+        and "message_template" not in destination.model_fields_set
+    ):
+        raise ValueError(
+            "sync.ai.on_failure: deliver_without_ai requires an explicit "
+            f"destination.message_template for destination type {destination_type!r}."
+        )
+
 
 class SyncMetaConfig(BaseModel):
     """``meta`` on a sync (#1226): who owns it and how much to trust it.
@@ -1388,18 +1437,23 @@ class SyncConfig(BaseModel):
                 "sync.ai mode: batch cannot be combined with sync.hooks; refuse hooks "
                 "before extraction or provider calls."
             )
-        if self.sync.mode in ("replace", "mirror"):
+        if ai.on_failure == "deliver_without_ai" and ai.mode != "realtime":
             raise ValueError(
-                f"sync.ai cannot be combined with sync.mode: {self.sync.mode}; "
-                "replace/mirror can change the destination before an AI row failure "
-                "can be detected."
+                "sync.ai.on_failure: deliver_without_ai is supported only with "
+                "sync.ai.mode: realtime."
             )
-        if self.sync.mode == "incremental" and getattr(self.destination, "mode", None) == "insert":
+        if ai.on_failure == "deliver_without_ai" and ai.narrative is not None:
             raise ValueError(
-                "sync.ai cannot be combined with mode: incremental and destination.mode: "
-                "insert; append-only AI replay is not idempotent. Use destination.mode: "
-                "merge with destination.upsert_key."
+                "sync.ai.on_failure: deliver_without_ai cannot be combined with sync.ai.narrative."
             )
+        if ai.on_failure == "deliver_without_ai" and ai.provider == "claude_code":
+            raise ValueError(
+                "sync.ai.on_failure: deliver_without_ai is not supported for provider "
+                "'claude_code'; Claude Code process, login, and workspace failures cannot "
+                "be distinguished safely from row-level delivery failures."
+            )
+        validate_ai_degraded_destination(ai, self.destination)
+        validate_ai_compatibility(ai, self.sync.mode, self.destination)
         if ai.mode == "batch" and getattr(self.destination, "mode", None) == "insert":
             raise ValueError(
                 "sync.ai mode: batch cannot be combined with append-only "
@@ -1450,6 +1504,8 @@ class SyncConfig(BaseModel):
             *(self.sync.field_mappings or {}).values(),
             *(getattr(self.destination, "upsert_key", None) or []),
         }
+        if ai.key is not None:
+            declared_names.add(ai.key)
         metadata_columns = self.sync.metadata_columns
         if metadata_columns is not None:
             declared_names.update(
@@ -1461,11 +1517,36 @@ class SyncConfig(BaseModel):
                 )
                 if value is not None
             )
-        reserved_names = {name for name in declared_names if name == "ai" or name.startswith("ai.")}
-        if reserved_names or ai.key == "ai":
+        reserved_names = {
+            name
+            for name in declared_names
+            if name == "ai"
+            or name.startswith("ai.")
+            or (ai.on_failure == "deliver_without_ai" and name == "ai_failed")
+        }
+        if (
+            reserved_names
+            or ai.key == "ai"
+            or (ai.on_failure == "deliver_without_ai" and ai.key == "ai_failed")
+        ):
             raise ValueError(
                 "sync.ai cannot be used when the row already declares the reserved 'ai' key "
                 "or namespace."
+            )
+        declared_names_casefolded = {name.casefold() for name in declared_names}
+        collisions = sorted(
+            column
+            for column in ai.output_columns.values()
+            if (
+                column.casefold() == "ai"
+                or column.casefold().startswith("ai.")
+                or column.casefold() in declared_names_casefolded
+            )
+        )
+        if collisions:
+            raise ValueError(
+                "sync.ai.output_columns destination columns collide with source, mapped, key, "
+                f"or reserved columns: {collisions}."
             )
         return self
 

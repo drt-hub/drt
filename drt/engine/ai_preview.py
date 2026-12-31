@@ -20,6 +20,7 @@ from drt.config.ai_prompt import load_context_blocks, load_prompt_file
 from drt.config.models import LookupConfig, SyncConfig
 from drt.config.profiles import ProfileConfigLike
 from drt.destinations.lookup import apply_lookups, build_lookup_map
+from drt.engine.ai_output import ensure_ai_output_columns_available
 from drt.engine.computed_fields import apply_computed_fields
 from drt.engine.contract import check_contract, drop_extra_columns
 from drt.engine.field_mappings import apply_field_mappings
@@ -246,7 +247,11 @@ def _post_transform_rows(
                 raise ValueError(_ai_mask_field_error(missing))
             mask_fields_checked = True
 
-        transformed.extend(apply_mask(record_batch, sync.sync.mask))
+        masked_batch = apply_mask(record_batch, sync.sync.mask)
+        if sync.sync.ai is not None:
+            for record in masked_batch:
+                ensure_ai_output_columns_available(record, sync.sync.ai)
+        transformed.extend(masked_batch)
         if len(transformed) >= rows:
             return transformed[:rows]
 
