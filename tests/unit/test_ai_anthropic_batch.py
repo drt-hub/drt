@@ -99,8 +99,11 @@ def test_batch_rejects_non_loopback_http_override_before_request(
         seen.append(request)
         return httpx.Response(200, json={"id": "msgbatch_1"}, request=request)
 
+    # Constructing is fine (realtime uses the SDK); any batch request is refused.
+    adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
+
     with pytest.raises(ValueError, match="https.*loopback"):
-        AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
+        adapter.retrieve_batch_status("msgbatch_1")
 
     assert seen == []
 

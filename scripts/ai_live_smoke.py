@@ -356,6 +356,9 @@ def _write_project(
             "  mode: full",
             "  batch_size: 1",
             f"  on_error: {on_error}",
+            # One attempt per row, so the printed request ceiling is the real one.
+            "  retry:",
+            "    max_attempts: 1",
             *(["  dlq:", "    enabled: true"] if dlq else []),
             "  ai:",
             *ai_lines,
@@ -805,10 +808,15 @@ def _run_batch(
         and _result_value(run.artifact, "ai_rows") == 2
         and status_observation.returncode == 0
     )
+    submitted = len(_batch_provider_ids(project))
+    if not passed or submitted > 1:
+        status = "FAIL"
+    else:
+        status = "PASS" if submitted == 1 else "INCONCLUSIVE"
     return (
         Check(
             "batch rows delivered once per key",
-            "PASS" if passed else "FAIL",
+            status,
             f"destination rows={rows}, rows with ai JSON={ai_rows}, "
             f"structured matches={canary_rows}; `drt ai-batch status` exit="
             f"{status_observation.returncode}; {submission_evidence}",

@@ -335,7 +335,6 @@ class AnthropicAdapter(AiClient):
             # issued with raw httpx calls, so it must honor the same supported
             # ANTHROPIC_BASE_URL override as realtime Messages calls do.
             self.base_url = os.environ.get("ANTHROPIC_BASE_URL") or _ANTHROPIC_BASE_URL
-        _validate_batch_base_url(self.base_url)
         if not 0 < self.max_requests <= _MAX_BATCH_REQUESTS:
             raise ValueError("Anthropic batch max_requests must be between 1 and 100000.")
         if self.max_body_bytes <= 0 or self.max_body_bytes > _MAX_BATCH_BODY_BYTES:
@@ -597,6 +596,9 @@ class AnthropicAdapter(AiClient):
 
     def _batch_url(self, suffix: str) -> str:
         assert self.base_url is not None
+        # Checked here, not at construction: realtime calls go through the SDK,
+        # which keeps its own handling of ANTHROPIC_BASE_URL.
+        _validate_batch_base_url(self.base_url)
         return f"{self.base_url.rstrip('/')}{suffix}"
 
     def _batch_http_error(
