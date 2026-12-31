@@ -45,10 +45,38 @@ def _request(prompt: str = "masked prompt") -> AiRequest:
 
 def _success_message(label: str) -> dict[str, Any]:
     return {
+        "id": "msg_123",
+        "model": "claude-served",
         "stop_reason": "end_turn",
         "content": [{"type": "text", "text": json.dumps({"label": label})}],
         "usage": {"input_tokens": 4, "output_tokens": 2},
     }
+
+
+def test_batch_success_preserves_provider_reported_model_and_id() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path.endswith("/batches"):
+            return httpx.Response(200, json={"id": "msgbatch_model"})
+        if request.url.path.endswith("/msgbatch_model"):
+            return httpx.Response(200, json={"processing_status": "ended"})
+        return httpx.Response(
+            200,
+            content=(
+                json.dumps(
+                    {
+                        "custom_id": "row_a",
+                        "result": {"type": "succeeded", "message": _success_message("ok")},
+                    }
+                ).encode()
+                + b"\n"
+            ),
+        )
+
+    adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
+    adapter.submit_batch([("row_a", _request())])
+    result = next(adapter.stream_batch_results("msgbatch_model", {"row_a"}, _SCHEMA))
+    assert result.outcome.response_model == "claude-served"
+    assert result.outcome.response_id == "msg_123"
 
 
 def test_batch_factory_passes_the_configured_request_bound_to_the_adapter() -> None:

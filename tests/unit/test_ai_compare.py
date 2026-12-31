@@ -422,6 +422,34 @@ def test_compare_rejects_non_realtime_provider_and_unknown_value_field(tmp_path:
     assert client.generated == 0
 
 
+@pytest.mark.parametrize(
+    ("ai_overrides", "message"),
+    [
+        ({"output_columns": {"label": "customer_label"}}, "output_columns"),
+        ({"deliver_if": {"path": "label", "equals": "yes"}}, "deliver_if"),
+    ],
+)
+def test_compare_rejects_delivery_only_ai_options(
+    tmp_path: Path, ai_overrides: dict[str, object], message: str
+) -> None:
+    examples = _write_inputs(tmp_path, 1)
+    prompt = _write_prompt(tmp_path, "v1")
+    client = FakeAiClient()
+
+    with pytest.raises(ValueError, match=message):
+        compare_ai(
+            _sync(tmp_path, **ai_overrides),
+            tmp_path,
+            examples_path=examples,
+            version_specs=[f"v1={prompt}"],
+            value_field="label",
+            ai_client=client,
+        )
+
+    assert client.requests == []
+    assert client.generated == 0
+
+
 def test_compare_does_not_retry_or_leak_provider_output(tmp_path: Path) -> None:
     examples = _write_inputs(tmp_path, 1)
     prompt = _write_prompt(tmp_path, "v1", "private prompt")

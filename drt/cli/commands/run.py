@@ -305,12 +305,15 @@ def _run_one(
         # emitted when present so healthy runs keep a lean entry.
         if result.skipped_no_match:
             entry["rows_skipped_no_match"] = result.skipped_no_match
+        if getattr(result, "skipped_ai_filter", 0):
+            entry["rows_skipped_ai_filter"] = result.skipped_ai_filter
         if getattr(result, "kept_values", 0):
             entry["kept_values"] = result.kept_values
         if sync.sync.ai is not None:
             entry["ai_rows"] = result.ai_rows
             entry["ai_input_tokens_estimate"] = result.ai_input_tokens_estimate
             entry["ai_rows_skipped_unchanged"] = result.ai_rows_skipped_unchanged
+            entry["ai_rows_delivered_without_ai"] = result.ai_rows_delivered_without_ai
             prompt_source = getattr(result, "ai_prompt_source", None)
             if isinstance(prompt_source, dict):
                 entry["ai_prompt_source"] = dict(prompt_source)
@@ -369,6 +372,9 @@ def _run_one(
                         ai_rows=getattr(result, "ai_rows", 0),
                         ai_input_tokens_estimate=getattr(result, "ai_input_tokens_estimate", 0),
                         ai_rows_skipped_unchanged=getattr(result, "ai_rows_skipped_unchanged", 0),
+                        ai_rows_delivered_without_ai=getattr(
+                            result, "ai_rows_delivered_without_ai", 0
+                        ),
                         ai_prompt_source=getattr(result, "ai_prompt_source", None),
                         ai_prompt_previews=(
                             getattr(result, "ai_prompt_previews", []) if ctx.verbose else []

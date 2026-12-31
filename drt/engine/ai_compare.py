@@ -114,6 +114,18 @@ def _validate_compare_config(
             "config",
             "AI compare does not support sync.ai.narrative; use a per-row sync.ai configuration.",
         )
+    if ai_config.output_columns:
+        raise AiPreviewError(
+            "config",
+            "AI compare does not support sync.ai.output_columns; it does not deliver destination "
+            "rows. Remove output_columns for comparison or use drt run for delivery.",
+        )
+    if ai_config.deliver_if is not None:
+        raise AiPreviewError(
+            "config",
+            "AI compare does not support sync.ai.deliver_if; it does not deliver rows. "
+            "Remove deliver_if for comparison or use drt run for delivery.",
+        )
     if ai_config.provider == "claude_code":
         raise AiPreviewError(
             "config",
