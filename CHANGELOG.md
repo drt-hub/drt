@@ -80,6 +80,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 - **AI `sync.ai.deliver_if`** ([#1550](https://github.com/drt-hub/drt/issues/1550)): realtime AI syncs can deliver only rows whose schema-validated `row.ai` output has an exact value at a declared, required top-level path. Filtered rows are normal skips, never enter the DLQ or idempotency ledger, and fresh non-matching outputs remain reusable `skip_unchanged` cache entries. The first slice refuses mirror/replace, batch, dry-run, plan/apply/exact replay, backfill, and staged destinations before extraction; incremental cursors may pass filtered rows, and loosening the condition does not resend them.
+- **Opt-in AI output columns**: `sync.ai.output_columns` maps validated
+  `output_schema` properties to destination columns, while `include_ai` (default
+  `true`) controls whether the original nested `ai` object is also delivered.
+  Mapping targets are validated at config load against schema properties and
+  source/mapped/reserved columns, before any model spend. Realtime results,
+  `skip_unchanged` hits, Anthropic batch delivery, DLQ records, and managed
+  destination-table schema reconciliation use the same destination-shaped row.
 
 ## [1.5.0] - 2026-12-31
 

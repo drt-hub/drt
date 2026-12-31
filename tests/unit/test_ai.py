@@ -51,6 +51,7 @@ from drt.config.models import (
 )
 from drt.config.parser import load_syncs_safe
 from drt.destinations.base import SyncResult
+from drt.engine.ai_output import apply_ai_output
 from drt.engine.sync import run_sync
 from drt.state.ai import atomic_write_json
 
@@ -581,6 +582,299 @@ def test_ai_config_requires_identity_for_skip_unchanged() -> None:
         _sync(**_ai(key="ai"))
     with pytest.raises(ValueError, match="skip_unchanged requires a stable row identity"):
         _sync(**_ai(skip_unchanged=True))
+
+
+def test_ai_output_columns_are_schema_bound_and_default_ai_is_preserved() -> None:
+    sync = _sync(**_ai(prompt="classify {{ row.name }}", output_columns={"label": "ai_label"}))
+    assert sync.sync.ai is not None
+    assert sync.sync.ai.include_ai is True
+
+    with pytest.raises(ValueError, match="only output_schema.properties"):
+        _sync(**_ai(output_columns={"missing": "ai_label"}))
+
+
+@pytest.mark.parametrize(
+    "property_schema",
+    [
+        {"anyOf": [{"type": "string"}, {"type": "integer"}]},
+        {"oneOf": [{"type": "string"}, {"type": "null"}, {"type": "integer"}]},
+        {"$ref": "#/$defs/label"},
+        {"enum": ["safe", 1]},
+        {"enum": [None]},
+        {"const": None},
+        {},
+    ],
+)
+def test_ai_output_columns_reject_ambiguous_types_before_provider_call(
+    property_schema: dict[str, Any],
+) -> None:
+    schema: dict[str, Any] = {
+        "type": "object",
+        "properties": {"label": property_schema},
+    }
+    if "$ref" in property_schema:
+        schema["$defs"] = {"label": {"type": "string"}}
+
+    with pytest.raises(ValueError, match="one determinable JSON type.*mixed unions"):
+        _sync(**_ai(output_schema=schema, output_columns={"label": "ai_label"}))
+
+
+@pytest.mark.parametrize(
+    ("output_columns", "message"),
+    [
+        ({" ": "ai_label"}, "property names"),
+        ({"label": " "}, "destination columns"),
+    ],
+)
+def test_ai_output_columns_reject_blank_property_and_destination_names(
+    output_columns: dict[str, str], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _sync(**_ai(output_columns=output_columns))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"output_columns": {"label": "name"}},
+        {"output_columns": {"label": "mapped_name"}},
+        {"output_columns": {"label": "ai"}},
+        {"output_columns": {"label": "ai.label"}},
+        {"output_columns": {"label": "same", "other": "same"}},
+        {"output_columns": {"label": "Straße", "other": "STRASSE"}},
+    ],
+)
+def test_ai_output_columns_reject_destination_collisions(overrides: dict[str, Any]) -> None:
+    output_schema = {
+        "type": "object",
+        "properties": {"label": {"type": "string"}, "other": {"type": "string"}},
+    }
+    with pytest.raises(ValueError, match="output_columns"):
+        SyncConfig.model_validate(
+            {
+                "name": "enrich",
+                "model": "SELECT 1",
+                "columns": [{"name": "name", "type": "string"}],
+                "destination": {"type": "rest_api", "url": "https://example.invalid"},
+                "sync": {
+                    "field_mappings": {"source_name": "mapped_name"},
+                    "ai": _ai(output_schema=output_schema, **overrides),
+                },
+            }
+        )
+
+
+def test_ai_output_columns_reject_sync_ai_key_collision_without_columns() -> None:
+    with pytest.raises(ValueError, match="ID"):
+        _sync(**_ai(key="id", output_columns={"label": "ID"}))
+
+
+def test_ai_output_column_collision_is_rejected_before_token_counting_without_columns(
+    tmp_path: Path,
+) -> None:
+    class _CountingAiClient(FakeAiClient):
+        estimate_calls = 0
+
+        def estimate_tokens(self, request: Any) -> int:
+            self.estimate_calls += 1
+            return super().estimate_tokens(request)
+
+    client = _CountingAiClient(estimated_tokens=1)
+    with pytest.raises(
+        ValueError,
+        match=r"^sync\.ai\.output_columns cannot overwrite existing column 'ai_label'.$",
+    ):
+        run_sync(
+            _sync(**_ai(output_columns={"label": "ai_label"})),
+            _Source([{"name": "Ada", "AI_LABEL": "existing"}]),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            ai_client=client,
+            allow_ai_execution=True,
+        )
+
+    assert client.estimate_calls == 0
+    assert client.generated == 0
+
+
+def test_apply_ai_output_rejects_case_insensitive_existing_mapped_column() -> None:
+    sync = _sync(**_ai(output_columns={"label": "ai_label"}))
+    assert sync.sync.ai is not None
+    with pytest.raises(
+        ValueError,
+        match=r"^sync\.ai\.output_columns cannot overwrite existing column 'ai_label'.$",
+    ):
+        apply_ai_output({"AI_LABEL": "existing"}, {"label": "new"}, sync.sync.ai)
+
+
+def test_ai_output_columns_reach_destination_and_skip_unchanged_cache(tmp_path: Path) -> None:
+    sync = _sync(
+        **_ai(
+            skip_unchanged=True,
+            key="id",
+            prompt="classify {{ row.name }}",
+            output_columns={"label": "ai_label"},
+            include_ai=False,
+        )
+    )
+    profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
+    first_destination = _Destination()
+    first = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        first_destination,
+        profile,
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"})),
+        allow_ai_execution=True,
+    )
+    second_destination = _Destination()
+    second_client = FakeAiClient(outcome=AiOutcome("refusal"))
+    second = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        second_destination,
+        profile,
+        tmp_path,
+        ai_client=second_client,
+        allow_ai_execution=True,
+    )
+
+    expected = [{"id": 1, "name": "Ada", "ai_label": "safe"}]
+    assert first.success == second.success == 1
+    assert first_destination.calls == [expected]
+    assert second_destination.calls == [expected]
+    assert second.ai_rows_skipped_unchanged == 1
+    assert second_client.generated == 0
+
+
+def test_ai_output_columns_are_retained_in_destination_dlq(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    from drt.destinations.row_errors import RowError
+
+    class _RowErrorDestination(_Destination):
+        def load(
+            self,
+            records: list[dict[str, Any]],
+            config: DestinationConfig,
+            sync_options: SyncOptions,
+        ) -> SyncResult:
+            del config, sync_options
+            self.calls.append(records)
+            return SyncResult(
+                failed=1,
+                row_errors=[
+                    RowError(
+                        batch_index=0,
+                        record_preview="row",
+                        http_status=400,
+                        error_message="rejected",
+                    )
+                ],
+            )
+
+    sync = _sync(**_ai(prompt="classify {{ row.name }}", output_columns={"label": "ai_label"}))
+    observer = MagicMock()
+    run_sync(
+        sync,
+        _Source([{"name": "Ada"}]),
+        _RowErrorDestination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        observer=observer,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"})),
+        allow_ai_execution=True,
+    )
+
+    dead_letter = observer.on_records_failed.call_args.args[1][0]
+    assert dead_letter.record == {"name": "Ada", "ai_label": "safe"}
+
+
+@pytest.mark.parametrize(
+    ("property_schema", "output", "expected_type"),
+    [
+        ({"type": "string"}, "safe", "string"),
+        ({"type": "integer"}, 1, "integer"),
+        ({"type": "number"}, 1.5, "number"),
+        ({"type": "boolean"}, True, "boolean"),
+        ({"type": "array", "items": {"type": "string"}}, ["safe"], "json"),
+        ({"type": "object", "properties": {"nested": {"type": "integer"}}}, {"nested": 1}, "json"),
+        ({"type": ["string", "null"]}, "safe", "string"),
+        ({"anyOf": [{"type": "string"}, {"type": "null"}]}, "safe", "string"),
+        ({"oneOf": [{"type": "integer"}, {"type": "null"}]}, 1, "integer"),
+        ({"enum": ["safe", "risky"]}, "safe", "string"),
+        ({"enum": ["safe", None]}, "safe", "string"),
+        ({"const": "safe"}, "safe", "string"),
+    ],
+)
+def test_ai_output_columns_reach_managed_table_preparation(
+    tmp_path: Path,
+    property_schema: dict[str, Any],
+    output: Any,
+    expected_type: str,
+) -> None:
+    from drt.destinations.base import TablePreparation
+
+    class _ManagedDestination(_Destination):
+        def __init__(self) -> None:
+            super().__init__()
+            self.prepared: list[dict[str, Any]] = []
+            self.source_types: dict[str, str] = {}
+
+        def prepare_table(
+            self,
+            records: list[dict[str, Any]],
+            config: DestinationConfig,
+            sync_options: SyncOptions,
+            *,
+            dry_run: bool,
+        ) -> TablePreparation:
+            del config, dry_run
+            self.prepared.extend(records)
+            self.source_types = dict(sync_options._source_column_types)
+            return TablePreparation(records)
+
+        def reset_write_state(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
+            del config, sync_options
+
+    sync = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT 1",
+            "destination": {
+                "type": "postgres",
+                "host": "localhost",
+                "dbname": "db",
+                "table": "users",
+                "upsert_key": ["id"],
+                "manage_table": True,
+            },
+            "sync": {
+                "ai": _ai(
+                    prompt="classify {{ row.name }}",
+                    output_schema={"type": "object", "properties": {"label": property_schema}},
+                    output_columns={"label": "ai_label"},
+                )
+            },
+        }
+    )
+    destination = _ManagedDestination()
+    run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": output})),
+        allow_ai_execution=True,
+    )
+
+    assert destination.prepared == [
+        {"id": 1, "name": "Ada", "ai": {"label": output}, "ai_label": output}
+    ]
+    assert destination.source_types["ai_label"] == expected_type
 
 
 @pytest.mark.parametrize(
@@ -1118,6 +1412,43 @@ def test_ai_deliver_if_filters_after_validation_and_before_destination(tmp_path:
 
     assert (result.success, result.failed, result.skipped, result.skipped_ai_filter) == (1, 0, 1, 1)
     assert destination.calls == [[{"id": 2, "ai": {"label": "keep"}}]]
+
+
+def test_ai_deliver_if_uses_output_column_when_ai_object_is_omitted(tmp_path: Path) -> None:
+    sync = _sync(
+        **_ai(
+            concurrency=1,
+            prompt="classify {{ row.id }}",
+            output_schema={
+                "type": "object",
+                "properties": {"label": {"type": "string"}},
+                "required": ["label"],
+            },
+            output_columns={"label": "ai_label"},
+            include_ai=False,
+            deliver_if={"path": "label", "equals": "keep"},
+        )
+    )
+    destination = _Destination()
+    client = _SequenceAiClient(
+        [
+            AiOutcome("success", output={"label": "drop"}),
+            AiOutcome("success", output={"label": "keep"}),
+        ]
+    )
+
+    result = run_sync(
+        sync,
+        _Source([{"id": 1}, {"id": 2}]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=client,
+        allow_ai_execution=True,
+    )
+
+    assert (result.success, result.failed, result.skipped, result.skipped_ai_filter) == (1, 0, 1, 1)
+    assert destination.calls == [[{"id": 2, "ai_label": "keep"}]]
 
 
 def test_ai_deliver_if_filters_cache_hits_and_condition_is_not_in_fingerprint(

@@ -218,6 +218,18 @@
           ],
           "default": null
         },
+        "output_columns": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Output Columns",
+          "type": "object"
+        },
+        "include_ai": {
+          "default": true,
+          "title": "Include Ai",
+          "type": "boolean"
+        },
         "narrative": {
           "anyOf": [
             {
