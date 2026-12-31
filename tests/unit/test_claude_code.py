@@ -57,16 +57,19 @@ if probe_name == "help":
             if mode == "old_no_session"
             else "--no-session-persistence --output-format --json-schema "
             "--tools --disable-slash-commands --strict-mcp-config "
-            "--setting-sources --max-turns --permission-mode"
+            "--setting-sources --permission-mode"
             if mode == "minimal_help"
             else "--no-session-persistence --output-format --json-schema "
             "--model --effort --max-budget-usd --safe-mode --restricted --tools "
             "--disallowedTools --disable-slash-commands --strict-mcp-config "
-            "--setting-sources --max-turns --permission-mode --permission-prompts "
+            "--setting-sources --permission-mode --permission-prompts "
             "--settings --mcp-config"
         )
     )
     sys.exit(0)
+if mode == "unknown_max_turns" and "--max-turns" in sys.argv[1:]:
+    print("error: unknown option '--max-turns'", file=sys.stderr)
+    sys.exit(2)
 if mode == "close_stdin":
     sys.exit(0)
 if mode == "replace_after_launch":
@@ -136,6 +139,19 @@ elif mode == "nonzero":
     sys.exit(7)
 elif mode == "partial_nonzero":
     print(json.dumps({"subtype": "success", "structured_output": {"label": "partial"}}))
+    sys.exit(7)
+elif mode == "nonzero_provider_error_max_turns":
+    print(json.dumps({"is_error": True, "subtype": "error_max_turns"}))
+    sys.exit(7)
+elif mode == "nonzero_provider_error_max_budget_usd":
+    print(json.dumps({"is_error": True, "subtype": "error_max_budget_usd"}))
+    sys.exit(7)
+elif mode == "nonzero_provider_error_max_structured_output_retries":
+    print(json.dumps({"is_error": True, "subtype": "error_max_structured_output_retries"}))
+    sys.exit(7)
+elif mode == "nonzero_provider_error_unknown":
+    print(json.dumps({"is_error": True, "subtype": "provider_secret_text"}))
+    print("stderr-secret", file=sys.stderr)
     sys.exit(7)
 elif mode == "unknown_option":
     print("error: unknown option '--restricted'", file=sys.stderr)
@@ -335,7 +351,7 @@ def test_claude_code_fake_executable_asserts_argv_cwd_and_stdin(
         "",
         "--no-session-persistence",
         "--max-turns",
-        "1",
+        "3",
         "--permission-mode",
         "dontAsk",
         "--output-format",
@@ -410,6 +426,14 @@ def test_claude_code_rejects_configured_options_the_binary_lacks(
         ("provider_error", "retryable", "provider_error"),
         ("nonzero", "delivery_unknown", "process_exit"),
         ("partial_nonzero", "delivery_unknown", "process_exit"),
+        ("nonzero_provider_error_max_turns", "delivery_unknown", "error_max_turns"),
+        ("nonzero_provider_error_max_budget_usd", "delivery_unknown", "error_max_budget_usd"),
+        (
+            "nonzero_provider_error_max_structured_output_retries",
+            "delivery_unknown",
+            "error_max_structured_output_retries",
+        ),
+        ("nonzero_provider_error_unknown", "delivery_unknown", "process_exit"),
     ],
 )
 def test_claude_code_fake_failures_are_content_free(
@@ -460,6 +484,20 @@ def test_claude_code_post_launch_unknown_option_is_delivery_unknown(
     outcome = ClaudeCodeAdapter().generate(_request(binary))
 
     assert outcome == AiOutcome("delivery_unknown", error_category="process_exit")
+
+
+def test_claude_code_unknown_max_turns_is_fatal_before_model_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, record_path = _binary(tmp_path, monkeypatch, "unknown_max_turns")
+    adapter = ClaudeCodeAdapter()
+
+    with pytest.raises(AiProviderError) as error:
+        adapter.generate(_request(binary))
+
+    assert error.value.request_sent is False
+    assert adapter.classify_error(error.value, request_sent=False) == "fatal"
+    assert not record_path.exists()
 
 
 def test_claude_code_binary_without_session_flag_is_rejected_before_request(
