@@ -218,6 +218,7 @@ def test_run_hooks_resolve_project_secrets(scoped_project: tuple[Path, Path]) ->
         patch(_P_LOAD_PROJECT) as mock_proj,
         patch(_P_LOAD_PROFILE),
         patch(_P_GET_SOURCE),
+        patch(_P_GET_DEST),
         patch(_P_RUN_SYNC, return_value=_FakeSyncResult(success=1)),
         patch(_P_BUILD_STATE_BUNDLE),
         patch(_P_LOAD_SYNCS) as mock_load_syncs,
