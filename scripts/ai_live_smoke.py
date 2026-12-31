@@ -603,14 +603,19 @@ def _truncation_check(
     destination_rows: int,
     dlq_rows: int,
 ) -> Check:
-    expected_stop_reason = "max_tokens" if provider == "anthropic" else "length"
+    expected_stop_reasons = {"max_tokens"} if provider == "anthropic" else {"length"}
+    if provider == "openai":
+        # Chat Completions normally reports ``length``. OpenAI's 400 response
+        # for an output cap too small to finish is normalized by the adapter to
+        # ``max_tokens`` instead.
+        expected_stop_reasons.add("max_tokens")
     observed_stop_reason = _stop_reason(observation)
     row_failure_shape = observation.returncode != 0 and destination_rows == 0 and dlq_rows == 1
     if not row_failure_shape:
         status: Status = "FAIL"
     elif observed_stop_reason is None:
         status = "INCONCLUSIVE"
-    elif observed_stop_reason != expected_stop_reason:
+    elif observed_stop_reason not in expected_stop_reasons:
         status = "FAIL"
     else:
         status = "PASS"

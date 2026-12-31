@@ -140,18 +140,24 @@ def test_batch_submission_count_is_inconclusive_without_durable_provider_id(
 
 
 @pytest.mark.parametrize(
-    ("stop_reason", "status"),
-    [("max_tokens", "PASS"), ("end_turn", "FAIL"), (None, "INCONCLUSIVE")],
+    ("provider", "stop_reason", "status"),
+    [
+        ("anthropic", "max_tokens", "PASS"),
+        ("openai", "length", "PASS"),
+        ("openai", "max_tokens", "PASS"),
+        ("anthropic", "end_turn", "FAIL"),
+        ("anthropic", None, "INCONCLUSIVE"),
+    ],
 )
 def test_truncation_check_requires_the_provider_stop_reason(
-    stop_reason: str | None, status: ai_live_smoke.Status
+    provider: str, stop_reason: str | None, status: ai_live_smoke.Status
 ) -> None:
     diagnostics = "category=invalid_output"
     if stop_reason is not None:
         diagnostics += f", stop_reason={stop_reason}"
     observation = ai_live_smoke.RunObservation(1, diagnostics, "", {}, ())
 
-    check = ai_live_smoke._truncation_check("anthropic", observation, 0, 1)
+    check = ai_live_smoke._truncation_check(provider, observation, 0, 1)
 
     assert check.status == status
     assert f"stop_reason={stop_reason or 'unavailable'}" in check.evidence
@@ -303,6 +309,7 @@ class _FakeOpenAI(BaseHTTPRequestHandler):
 
     key = "loopback-openai-key-never-a-real-credential"
     generations = 0
+    truncation_status = 200
 
     def log_message(self, *args: Any) -> None:
         del args
@@ -325,15 +332,29 @@ class _FakeOpenAI(BaseHTTPRequestHandler):
             message: dict[str, Any] = {"content": json.dumps(output)}
             finish_reason = "stop"
             if body["max_completion_tokens"] == ai_live_smoke.TRUNCATION_OUTPUT_TOKENS:
-                finish_reason = "length"
+                if type(self).truncation_status == 400:
+                    status = 400
+                    reply = {
+                        "error": {
+                            "type": "invalid_request_error",
+                            "code": None,
+                            "message": (
+                                "Could not finish the message because max_tokens or model output "
+                                "limit was reached. Please try again with higher max_tokens."
+                            ),
+                        }
+                    }
+                else:
+                    finish_reason = "length"
             elif ai_live_smoke.REFUSAL_CANARY in json.dumps(body["messages"]):
                 message = {"refusal": "synthetic refusal"}
-            reply = {
-                "id": "chatcmpl_1",
-                "model": body["model"],
-                "choices": [{"message": message, "finish_reason": finish_reason}],
-                "usage": {"prompt_tokens": 100, "completion_tokens": 5},
-            }
+            if status == 200:
+                reply = {
+                    "id": "chatcmpl_1",
+                    "model": body["model"],
+                    "choices": [{"message": message, "finish_reason": finish_reason}],
+                    "usage": {"prompt_tokens": 100, "completion_tokens": 5},
+                }
         payload = json.dumps(reply).encode()
         self.send_response(status)
         self.send_header("content-type", "application/json")
@@ -405,6 +426,7 @@ def test_openai_smoke_uses_only_the_explicit_loopback_test_endpoint(
 ) -> None:
     pytest.importorskip("duckdb")
     _FakeOpenAI.generations = 0
+    _FakeOpenAI.truncation_status = 200
     try:
         server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeOpenAI)
     except PermissionError:
@@ -434,4 +456,40 @@ def test_openai_smoke_uses_only_the_explicit_loopback_test_endpoint(
     assert {k: v for k, v in statuses.items() if v != "PASS"} == {}
     truncation = next(item for item in report["results"] if "truncation" in item["name"])
     assert "stop_reason=length" in truncation["evidence"]
+    assert _FakeOpenAI.generations == ai_live_smoke.MAX_GENERATIONS
+
+
+def test_openai_smoke_accepts_the_output_limit_400_stop_reason(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("duckdb")
+    _FakeOpenAI.generations = 0
+    _FakeOpenAI.truncation_status = 400
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeOpenAI)
+    except PermissionError:
+        pytest.skip("the test environment does not permit loopback listeners")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("OPENAI_API_KEY", _FakeOpenAI.key)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setattr(
+        ai_live_smoke,
+        "PROVIDER_ENVIRONMENT",
+        {"DRT_SMOKE_TEST_OPENAI_BASE_URL": f"http://127.0.0.1:{server.server_port}"},
+    )
+    try:
+        exit_code = ai_live_smoke.main(
+            ["--yes-spend", "--provider", "openai", "--report-dir", str(tmp_path)]
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    report = json.loads((tmp_path / "ai_live_smoke_openai.json").read_text())
+    statuses = {item["name"]: item["status"] for item in report["results"]}
+    assert exit_code == 0, statuses
+    assert statuses.pop("429 rate-limit behavior") == "INCONCLUSIVE"
+    assert {k: v for k, v in statuses.items() if v != "PASS"} == {}
+    truncation = next(item for item in report["results"] if "truncation" in item["name"])
+    assert "stop_reason=max_tokens" in truncation["evidence"]
     assert _FakeOpenAI.generations == ai_live_smoke.MAX_GENERATIONS
