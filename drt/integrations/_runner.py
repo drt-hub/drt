@@ -349,7 +349,7 @@ def _run_drt_sync_scoped(
                 summarize=lambda value: (
                     [{"rows_synced": value.success}],
                     int(value.failed > 0),
-                    0,
+                    value.skipped,
                     bool(getattr(value, "interrupted", False)),
                 ),
             ),

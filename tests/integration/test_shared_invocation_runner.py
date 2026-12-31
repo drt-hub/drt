@@ -260,6 +260,39 @@ def test_owner_opt_in_runs_project_hooks_once_for_shared_entrypoints(
 
 
 @pytest.mark.parametrize("entrypoint", ["mcp", "serve", "airflow", "prefect"])
+def test_realtime_project_end_hook_status_includes_skipped_rows(
+    tmp_path: Path, entrypoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir, database = _write_project(
+        tmp_path / entrypoint,
+        with_ai=False,
+        with_hooks=False,
+        with_project_hooks=True,
+    )
+    monkeypatch.setattr(
+        "drt.config.credentials._config_dir",
+        lambda override=None, project_dir=project_dir: project_dir,
+    )
+
+    from drt.destinations.base import SyncResult
+
+    class SkippingDestination:
+        def load(self, records: list[dict[str, Any]], _config: Any, _options: Any) -> SyncResult:
+            return SyncResult(skipped=len(records))
+
+    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: SkippingDestination())
+
+    if entrypoint == "mcp":
+        mcp_run_sync(McpContext(project_dir), "users", allow_hooks=True)
+    elif entrypoint == "serve":
+        _serve(project_dir, hooks=True)
+    else:
+        run_drt_sync("users", project_dir=str(project_dir), allow_hooks=True)
+
+    assert _project_hook_log(database) == ["start", "end-failed"]
+
+
+@pytest.mark.parametrize("entrypoint", ["mcp", "serve", "airflow", "prefect"])
 def test_realtime_end_hook_failure_returns_completed_result(
     tmp_path: Path,
     entrypoint: str,

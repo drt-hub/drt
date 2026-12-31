@@ -110,6 +110,9 @@ Dagster return
 the completed sync result instead of raising, because retrying could deliver
 the rows again. The result contains only content-safe `run_hook_failure`
 metadata and a warning is logged; hook SQL and driver error text are omitted.
+For Dagster, materialization events may already have been emitted when the
+failure occurs, so the failure is reported only in the warning log and not in
+Dagster's result.
 If the sync itself raises, its original exception is still raised. The CLI
 continues to report a failed `on_run_end` as an invocation failure, as before.
 

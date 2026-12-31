@@ -308,6 +308,7 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
                             "rows_synced": result.success,
                             "failed": result.failed,
                             "skipped": result.skipped,
+                            "interrupted": result.interrupted,
                         }
                     )
 
@@ -351,7 +352,8 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
                         hook_results,
                         failed=sum(int(item["failed"]) for item in hook_results),
                         skipped=sum(int(item["skipped"]) for item in hook_results),
-                        interrupted=not isinstance(exc, Exception),
+                        interrupted=any(bool(item["interrupted"]) for item in hook_results)
+                        or not isinstance(exc, Exception),
                         invocation_completed=False,
                     )
                 except BaseException:
@@ -367,7 +369,7 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
                         hook_results,
                         failed=sum(int(item["failed"]) for item in hook_results),
                         skipped=sum(int(item["skipped"]) for item in hook_results),
-                        interrupted=False,
+                        interrupted=any(bool(item["interrupted"]) for item in hook_results),
                     )
                 except BaseException as exc:
                     if last_result is not None:

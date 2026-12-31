@@ -517,6 +517,7 @@ class _FakeSyncResult:
     success: int = 10
     failed: int = 0
     skipped: int = 0
+    interrupted: bool = False
     errors: list[str] = field(default_factory=list)
     row_errors: list = field(default_factory=list)
     duration_seconds: float | None = 1.23
@@ -925,6 +926,56 @@ class TestDagsterDrtResourceRun:
         assert all(
             call.kwargs["allow_project_run_hooks"] is True for call in mock_run.call_args_list
         )
+
+    @pytest.mark.parametrize("cancelled", [False, True])
+    def test_run_reports_interruption_to_project_end_hook(
+        self, tmp_path: Path, cancelled: bool
+    ) -> None:
+        """Result interruption and Dagster cancellation both reach on_run_end."""
+        project = _setup_project(tmp_path)
+        from dagster_drt.assets import drt_assets
+        from dagster_drt.resource import DagsterDrtResource
+
+        @drt_assets(project_dir=project)
+        def my_syncs(context, drt: DagsterDrtResource):
+            yield from drt.run(context=context)
+
+        ctx = _make_mock_context(my_syncs)
+        resource = DagsterDrtResource(project_dir=str(project), allow_hooks=True)
+
+        with (
+            patch(_P_LOAD_PROJECT) as mock_proj,
+            patch(_P_LOAD_PROFILE),
+            patch(_P_GET_SOURCE),
+            patch(_P_GET_DEST),
+            patch(_P_RUN_SYNC) as mock_run,
+            patch(_P_BUILD_STATE_BUNDLE),
+            patch(_P_LOAD_SYNCS) as mock_load_syncs,
+            patch("drt.engine.invocation.InvocationHookService") as mock_hooks,
+        ):
+            mock_proj.return_value = MagicMock(
+                profile="local", on_run_start=[object()], on_run_end=[object()]
+            )
+            mock_sync = MagicMock()
+            mock_sync.name = "test_sync"
+            mock_sync.sync.dlq = None
+            mock_load_syncs.return_value = [mock_sync]
+            if cancelled:
+                from dagster import DagsterExecutionInterruptedError
+
+                mock_run.side_effect = DagsterExecutionInterruptedError()
+            else:
+                mock_run.return_value = _FakeSyncResult(interrupted=True)
+
+            if cancelled:
+                from dagster import DagsterExecutionInterruptedError
+
+                with pytest.raises(DagsterExecutionInterruptedError):
+                    list(resource.run(context=ctx))
+            else:
+                list(resource.run(context=ctx))
+
+        assert mock_hooks.return_value.end.call_args.kwargs["interrupted"] is True
 
     def test_run_missing_sync_warns(self, tmp_path: Path) -> None:
         """Resource.run() should warn when sync not found for an asset key."""

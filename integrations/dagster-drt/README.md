@@ -102,6 +102,9 @@ DagsterDrtResource(
   invocation that selects more than one sync. The legacy asset API has one
   lifecycle per asset invocation. Dagster components and sensors remain
   fail-closed.
+- If an `on_run_end` hook fails after materialization events have already been
+  emitted, the resource logs a warning and leaves Dagster's result unchanged;
+  the hook failure is not reported in that Dagster result.
 - An approval covers every asset and op that uses that resource. Run config
   cannot move an approved resource's `project_dir`; if you omit `project_dir`,
   the project comes from each `@drt_assets` definition in your code.
