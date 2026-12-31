@@ -6,6 +6,7 @@ directly from engine, config, or source/destination code.
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 from rich.console import Console
@@ -53,6 +54,41 @@ def print_init_success(paths: list[str]) -> None:
 def print_sync_start(sync_name: str, dry_run: bool) -> None:
     tag = " [dim](dry-run)[/dim]" if dry_run else ""
     console.print(f"\n[bold]→ {sync_name}[/bold]{tag}")
+
+
+def print_ai_preview(result: object, output: str) -> None:
+    """Render AI preview values locally; prompts and source rows are omitted."""
+    from drt.engine.ai_preview import AiPreviewResult
+
+    if not isinstance(result, AiPreviewResult):
+        raise TypeError("invalid AI preview result")
+    payload = {
+        "sync": result.sync_name,
+        "rows": [
+            {"row": index, "ai": value} for index, value in enumerate(result.outputs, start=1)
+        ],
+        "input_tokens_estimate": result.input_tokens_estimate,
+        "max_output_tokens": result.max_output_tokens,
+    }
+    if output == "json":
+        console.print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        return
+
+    console.print(
+        f"AI preview for [bold]{result.sync_name}[/bold] "
+        "[dim](realtime; no destination/state/history/DLQ writes)[/dim]"
+    )
+    console.print(
+        f"  Rows: {len(result.outputs)}   "
+        f"Input token estimate: {result.input_tokens_estimate}   "
+        f"Max output tokens: {result.max_output_tokens}"
+    )
+    table = Table(show_header=True, header_style="bold", box=None, padding=(0, 2))
+    table.add_column("row")
+    table.add_column("row.ai")
+    for index, value in enumerate(result.outputs, start=1):
+        table.add_row(str(index), json.dumps(value, ensure_ascii=False, sort_keys=True))
+    console.print(table)
 
 
 def print_dry_run_summary(

@@ -79,6 +79,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **CLI-only AI step preview** ([#1551](https://github.com/drt-hub/drt/issues/1551)):
+  added explicit `drt ai-preview <sync> --rows N` generation for a small,
+  hard-bounded realtime sample. It reuses the post-lookup,
+  computed-field, field-mapping, mask, prompt, and `row.ai` order; performs
+  input-token preflight and enforces the configured output-token ceiling; and
+  never writes destinations, state, sidecars, watermarks, DLQ, or history, and
+  runs no hooks. Batch mode and run-level narrative are rejected, output is terminal
+  only, and the intentional CLI-only/MCP gap is recorded in the parity audit.
 - **AI mask-field safety check:** `sync.ai` now fails before any model call when
   a configured `sync.mask` field is absent from every row in the first non-empty
   post-lookup/computed/mapped batch, naming the field without exposing row
