@@ -518,3 +518,18 @@ def test_a_failed_delete_preview_reports_only_the_error_class() -> None:
     assert plan.available is False
     assert "OperationalError" in (plan.unavailable_reason or "")
     assert "s3cret" not in plan.to_json() and "db.internal" not in plan.to_json()
+
+
+def test_ai_review_says_what_it_does_not_show() -> None:
+    rows = [{"id": i, "ai": {"note": "x" * 600 if i == 0 else "ok"}} for i in range(53)]
+    plan = build_plan(
+        _diff(added=rows, updated=[], deleted=[]),
+        **_BASE,
+        ai_realtime={"status": "generated"},
+        ai_review_rows=rows,
+    )
+
+    assert (len(plan.ai_review), plan.ai_review_total) == (50, 53)
+    for rendered in (render_text(plan), render_markdown(plan)):
+        assert "NOT SHOWN: 3 of 53 AI outputs" in rendered
+        assert "SHORTENED: 1 shown value(s)" in rendered

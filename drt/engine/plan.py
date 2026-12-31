@@ -97,6 +97,10 @@ class Plan:
     # Bounded, sensitive review values. These are rendered for text/Markdown
     # review only and deliberately never enter the JSON artifact or its seal.
     ai_review: list[dict[str, Any]] = field(default_factory=list, repr=False)
+    # Changed rows with AI output, and how many shown values were shortened, so
+    # a review can never look complete when it is not.
+    ai_review_total: int = 0
+    ai_review_shortened: int = 0
     plan_key: bytes = field(default=b"", repr=False)
 
     @property
@@ -304,6 +308,9 @@ def _entry_sort_key(entry: PlanEntry) -> tuple[int, str, str, str, str]:
     )
 
 
+AI_REVIEW_ROWS = 50
+
+
 def build_plan(
     diff: DiffResult,
     *,
@@ -433,15 +440,17 @@ def build_plan(
             if _canonical(record_key) not in changed_keys:
                 continue
             rendered = json.dumps(record["ai"], sort_keys=True, default=str, separators=(",", ":"))
+            plan.ai_review_total += 1
+            if len(plan.ai_review) >= AI_REVIEW_ROWS:
+                continue
             if len(rendered) > 500:
+                plan.ai_review_shortened += 1
                 rendered = f"{rendered[:497]}..."
             try:
                 bounded = json.loads(rendered)
             except json.JSONDecodeError:
                 bounded = rendered
             plan.ai_review.append({"key": record_key, "ai": bounded})
-            if len(plan.ai_review) >= 50:
-                break
     if guards is not None:
         plan.guards_configured = guards.model_dump(exclude_none=True)
         counts = plan.summary
@@ -812,6 +821,20 @@ def _code(text: str, limit: int = _MARKDOWN_CELL_LIMIT) -> str:
     return f"{fence}{pad}{shown.replace('|', chr(92) + '|')}{pad}{fence}"
 
 
+def _ai_review_notes(plan: Plan) -> list[str]:
+    """Say what the AI review above does not show."""
+    notes: list[str] = []
+    hidden = plan.ai_review_total - len(plan.ai_review)
+    if hidden > 0:
+        notes.append(
+            f"NOT SHOWN: {hidden} of {plan.ai_review_total} AI outputs. "
+            "Applying this plan delivers them too."
+        )
+    if plan.ai_review_shortened:
+        notes.append(f"SHORTENED: {plan.ai_review_shortened} shown value(s) exceed 500 characters.")
+    return notes
+
+
 def render_markdown(plan: Plan) -> str:
     """Markdown for a PR comment or a CI job summary (the JSON stays the artifact).
 
@@ -850,6 +873,7 @@ def render_markdown(plan: Plan) -> str:
                 f"| {_code(json.dumps(item['key'], sort_keys=True, default=str))} | "
                 f"{_code(json.dumps(item['ai'], sort_keys=True, default=str), 500)} |"
             )
+        lines += [f"**{note}**" for note in _ai_review_notes(plan)]
     for trip in plan.guard_trips:
         lines += ["", f"**Guard tripped:** {_code(trip.message, _MARKDOWN_REASON_LIMIT)}"]
     lines += ["", f"{_code(plan.plan_id)} - digest {_code(plan.digest[:23])}", ""]
@@ -885,6 +909,7 @@ def render_text(plan: Plan) -> str:
                     default=str,
                 )
             )
+        lines += [f"    {note}" for note in _ai_review_notes(plan)]
     lines.append(f"  plan_id: {plan.plan_id}")
     lines.append(f"  digest:  {plan.digest}")
     return "\n".join(lines) + "\n"

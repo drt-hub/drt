@@ -1028,3 +1028,13 @@ request, and 429 guidance above were checked against Google's current
 [troubleshooting](https://ai.google.dev/gemini-api/docs/troubleshooting)
 pages. Live model compatibility and billing/account behavior are not claimed
 by the fake-client test suite.
+
+## Reviewing AI output before delivery
+
+`drt plan --select <sync> --include-values --recipient <age key> --generate-ai --out plan.json`
+calls the model (it spends), prints the generated `row.ai` values for changed
+rows, and seals the reviewed rows in the encrypted payload. `drt apply --exact`
+delivers those rows without calling the model again.
+
+The review prints at most 50 rows and shortens values over 500 characters. It
+says how many outputs it did not show; applying the plan delivers those too.
