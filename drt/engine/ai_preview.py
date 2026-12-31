@@ -9,6 +9,7 @@ destination write surface.
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
+from itertools import islice
 from pathlib import Path
 from typing import Any
 
@@ -21,18 +22,23 @@ from drt.engine.computed_fields import apply_computed_fields
 from drt.engine.contract import check_contract, drop_extra_columns
 from drt.engine.field_mappings import apply_field_mappings
 from drt.engine.masking import apply_mask
-from drt.engine.resolver import resolve_model_ref
+from drt.engine.resolver import is_sql_source_profile, resolve_model_ref
 from drt.engine.sync import (
     _ai_input_token_limit_enabled,
     _ai_limiter,
     _ai_mask_field_error,
     _ai_output_is_valid,
+    _apply_watermark_lag,
     _estimate_ai_tokens_with_policy,
     _generate_ai_with_policy,
     _missing_mask_fields,
     _reject_reserved_ai_fields,
+    _staged_source_iter,
     batch,
 )
+from drt.sources.base import IncrementalSource
+from drt.state.manager import LocalStateManager, StateStore
+from drt.state.watermark import WatermarkStorage
 from drt.templates.renderer import render_sandboxed_template
 
 AI_PREVIEW_DEFAULT_ROWS = 5
@@ -56,21 +62,84 @@ def _post_transform_rows(
     project_dir: Path,
     vars: dict[str, Any] | None,
     rows: int,
+    state_manager: StateStore | None,
+    watermark_storage: WatermarkStorage | None,
 ) -> list[dict[str, Any]]:
     """Read at most ``rows`` records through the normal pre-AI transforms."""
+    cursor_field: str | None = None
+    cursor_value: str | None = None
+    if sync.sync.mode == "incremental":
+        if sync.sync.incremental_strategy != "cursor":
+            raise ValueError(
+                "AI preview refuses incremental_strategy: diff; use `drt run` because "
+                "the snapshot diff cannot be reproduced without its normal run lifecycle."
+            )
+        if sync.sync.backfill is not None:
+            raise ValueError(
+                "AI preview refuses sync.backfill; use `drt run` because a partial "
+                "windowed extraction is not a faithful incremental sample."
+            )
+        cursor_field = sync.sync.cursor_field
+        if not cursor_field:
+            raise ValueError(
+                "AI preview cannot filter this incremental sync because sync.cursor_field "
+                "is missing."
+            )
+
+        # Match drt run's read-only fallback chain.  The preview never receives
+        # an observer and never calls save/delete on either backend.
+        configured_storage = watermark_storage
+        if configured_storage is None and sync.sync.watermark is not None:
+            from drt.engine.invocation import get_watermark_storage
+
+            configured_storage = get_watermark_storage(sync, project_dir)
+        if configured_storage is not None:
+            cursor_value = configured_storage.get(sync.name)
+        else:
+            read_state = state_manager or LocalStateManager(project_dir)
+            previous = read_state.get_last_sync(sync.name)
+            cursor_value = previous.last_cursor_value if previous is not None else None
+
+        watermark_source = "storage" if cursor_value is not None else None
+        if cursor_value is None and sync.sync.watermark is not None:
+            cursor_value = sync.sync.watermark.default_value
+            watermark_source = "default_value" if cursor_value is not None else None
+        if (
+            cursor_value is not None
+            and watermark_source == "storage"
+            and sync.sync.watermark is not None
+            and sync.sync.watermark.lag is not None
+        ):
+            cursor_value = _apply_watermark_lag(cursor_value, sync.sync.watermark.lag)
+
+        if not is_sql_source_profile(profile) and not isinstance(source, IncrementalSource):
+            raise ValueError(
+                f"AI preview cannot apply the incremental watermark to source "
+                f"{type(source).__name__}; this source has no extract_incremental "
+                "capability. Use `drt run` or a source with server-side incremental filtering."
+            )
+
     query = resolve_model_ref(
         sync.model,
         project_dir,
         profile,
-        # The preview never reads or advances a watermark. Users can put an
-        # explicit predicate in the model when they want a narrower sample.
-        cursor_field=None,
-        last_cursor_value=None,
+        cursor_field=cursor_field,
+        last_cursor_value=cursor_value,
         vars=vars,
         dbt_relation_name=sync._dbt_relation_name,
         dbt_manifest_resolved=sync._dbt_contract_resolved,
     )
-    records_iter = source.extract(query, profile, query_tags=None)
+    if sync.sync.mode == "incremental":
+        records_iter = _staged_source_iter(
+            source,
+            query,
+            profile,
+            cursor_value=cursor_value,
+            incremental=True,
+            query_tags=None,
+        )
+    else:
+        records_iter = source.extract(query, profile, query_tags=None)
 
     lookup_maps: dict[str, tuple[LookupConfig, dict[tuple[Any, ...], Any]]] = {}
     lookups = getattr(sync.destination, "lookups", None)
@@ -83,7 +152,14 @@ def _post_transform_rows(
     mask_fields_checked = False
     transformed: list[dict[str, Any]] = []
 
-    for raw_batch in batch(records_iter, sync.sync.batch_size):
+    while len(transformed) < rows:
+        # Bound the source iterator before batching.  ``batch`` alone would
+        # consume the configured batch_size (often 100) before this command
+        # noticed that it only needed a few rows.
+        remaining = rows - len(transformed)
+        raw_batch = next(batch(islice(records_iter, remaining), sync.sync.batch_size), [])
+        if not raw_batch:
+            break
         record_batch = [dict(record) for record in raw_batch]
         _reject_reserved_ai_fields(record_batch)
 
@@ -135,6 +211,8 @@ def preview_ai(
     rows: int,
     vars: dict[str, Any] | None = None,
     ai_client: AiClient | None = None,
+    state_manager: StateStore | None = None,
+    watermark_storage: WatermarkStorage | None = None,
 ) -> AiPreviewResult:
     """Generate a bounded AI sample without any delivery or durable side effect."""
     ai_config = sync.sync.ai
@@ -175,7 +253,16 @@ def preview_ai(
         )
     assert prompt_template is not None
 
-    prepared = _post_transform_rows(sync, source, profile, project_dir, vars, rows)
+    prepared = _post_transform_rows(
+        sync,
+        source,
+        profile,
+        project_dir,
+        vars,
+        rows,
+        state_manager,
+        watermark_storage,
+    )
     adapter = ai_client or get_ai_client(ai_config)
     ensure_available = getattr(adapter, "ensure_available", None)
     if callable(ensure_available):

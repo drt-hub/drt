@@ -81,6 +81,14 @@ def test_ai_preview_direct_hard_limit_guard_has_a_safe_exit(
     printer.assert_called_once_with(f"--rows cannot exceed the hard maximum of {command.MAX_ROWS}.")
 
 
+def test_ai_preview_help_explains_source_query_cost_scope() -> None:
+    result = runner.invoke(app, ["ai-preview", "--help"])
+
+    assert result.exit_code == 0
+    assert "warehouse scan/billing is not capped" in result.output
+    assert "source query still runs as in `drt run`" in result.output
+
+
 def test_ai_preview_reports_project_file_errors(
     monkeypatch: pytest.MonkeyPatch, tmp_path: object
 ) -> None:
@@ -214,6 +222,11 @@ def test_print_ai_preview_json_is_machine_readable(monkeypatch: pytest.MonkeyPat
         ],
         "input_tokens_estimate": 14,
         "max_output_tokens": 32,
+        "note": (
+            "--rows caps model calls and rows read from the returned result. The source query "
+            "still runs as in drt run (a warehouse may scan and bill the full query), and "
+            "destination lookups are read as in drt run."
+        ),
     }
 
 
@@ -229,6 +242,7 @@ def test_print_ai_preview_text_renders_rows_as_a_table(monkeypatch: pytest.Monke
     rendered = buffer.getvalue()
     assert "AI preview for preview" in rendered
     assert "Rows: 1" in rendered
+    assert "source query still runs" in rendered
     assert "row.ai" in rendered
     assert '{"label": "ok"}' in rendered
 

@@ -69,6 +69,11 @@ def print_ai_preview(result: object, output: str) -> None:
         ],
         "input_tokens_estimate": result.input_tokens_estimate,
         "max_output_tokens": result.max_output_tokens,
+        "note": (
+            "--rows caps model calls and rows read from the returned result. The source query "
+            "still runs as in drt run (a warehouse may scan and bill the full query), and "
+            "destination lookups are read as in drt run."
+        ),
     }
     if output == "json":
         console.print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
@@ -82,6 +87,11 @@ def print_ai_preview(result: object, output: str) -> None:
         f"  Rows: {len(result.outputs)}   "
         f"Input token estimate: {result.input_tokens_estimate}   "
         f"Max output tokens: {result.max_output_tokens}"
+    )
+    console.print(
+        "  [yellow]Note: --rows caps model calls and rows read from the returned result; "
+        "the source query still runs as in drt run (a warehouse may scan and bill the "
+        "full query), and destination lookups are read as in drt run.[/yellow]"
     )
     table = Table(show_header=True, header_style="bold", box=None, padding=(0, 2))
     table.add_column("row")

@@ -32,7 +32,12 @@ def ai_preview(
         "--rows",
         min=1,
         max=MAX_ROWS,
-        help=f"Rows to generate (default {DEFAULT_ROWS}; hard maximum {MAX_ROWS}).",
+        help=(
+            f"Rows to generate and read from the result (default {DEFAULT_ROWS}; "
+            f"hard maximum {MAX_ROWS}). The source query still runs as in `drt run` "
+            "and destination lookups are read as in `drt run`; warehouse scan/billing "
+            "is not capped."
+        ),
     ),
     output: str = typer.Option("text", "--output", "-o", help="Output format: text or json."),
     profile_name: str | None = typer.Option(
@@ -49,6 +54,10 @@ def ai_preview(
     This command is deliberately CLI-only. It reads the source and destination
     lookup tables, then runs the normal post-lookup/computed/mapping/mask/prompt
     order. It never runs hooks, writes a destination, or persists state.
+    ``--rows`` caps model calls and rows consumed from the returned result. It
+    does not add a SQL limit: the source query still runs as in ``drt run`` and
+    a warehouse may scan and bill the full query. Destination lookups are read
+    as in ``drt run``.
     """
     if output not in {"text", "json"}:
         print_error("--output must be 'text' or 'json'.")
@@ -95,6 +104,13 @@ def ai_preview(
         raise typer.Exit(1)
 
     try:
+        state_manager = None
+        if getattr(sync.sync, "mode", "full") == "incremental":
+            from drt.state.factory import build_state_bundle
+
+            # The preview needs the same state read that drt run uses as the
+            # fallback watermark, but never receives a write-capable path.
+            state_manager = build_state_bundle(project, project_dir).state
         result = preview_ai(
             sync,
             get_source(profile),
@@ -102,6 +118,7 @@ def ai_preview(
             project_dir,
             rows=rows,
             vars=project_vars,
+            state_manager=state_manager,
         )
     except Exception as exc:  # noqa: BLE001 - CLI boundary renders a safe failure
         if output == "json":

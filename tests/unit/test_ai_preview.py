@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from drt.ai import AiOutcome, AiRequest, AiUsage, FakeAiClient
+from drt.config.credentials import DuckDBProfile
 from drt.config.models import (
     ColumnConfig,
     ContractConfig,
@@ -16,9 +18,11 @@ from drt.config.models import (
     SyncConfig,
     SyncOptions,
 )
+from drt.config.sync_options import WatermarkConfig
 from drt.engine import ai_preview as ai_preview_module
 from drt.engine.ai_preview import AI_PREVIEW_HARD_MAX_ROWS, preview_ai
 from drt.sources.fake import FakeSource
+from drt.state.watermark import LocalWatermarkStorage
 
 
 def _sync(tmp_path: Path, **ai_overrides: object) -> SyncConfig:
@@ -84,6 +88,137 @@ def test_preview_uses_post_mask_pipeline_and_forces_output_limit(tmp_path: Path)
     assert "Ada!" in client.requests[0].prompt
     assert "[REDACTED]" in client.requests[0].prompt
     assert "ada@example.com" not in client.requests[0].prompt
+
+
+def test_preview_stops_consuming_source_at_requested_rows(tmp_path: Path) -> None:
+    class _CountingSource:
+        def __init__(self) -> None:
+            self.yielded = 0
+            self.rows = [
+                {"id": index, "name": f"Ada {index}", "email": "a@example.com"}
+                for index in range(10)
+            ]
+
+        def extract(self, _query: str, _profile: object, *, query_tags: object = None):
+            del query_tags
+            for row in self.rows:
+                self.yielded += 1
+                yield row
+
+    source = _CountingSource()
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "ok"}))
+
+    result = preview_ai(_sync(tmp_path), source, object(), tmp_path, rows=2, ai_client=client)
+
+    assert len(result.outputs) == 2
+    assert source.yielded == 2
+    assert client.generated == 2
+
+
+def test_incremental_preview_reads_and_applies_stored_watermark_without_writing(
+    tmp_path: Path,
+) -> None:
+    sync = _sync(tmp_path)
+    sync.sync.mode = "incremental"
+    sync.sync.cursor_field = "updated_at"
+    sync.sync.watermark = WatermarkConfig(storage="local")
+    storage = LocalWatermarkStorage(tmp_path)
+    storage.save(sync.name, "2026-01-01")
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "ok"}))
+
+    source = FakeSource([{"id": 1, "name": "Ada", "email": "a@example.com"}])
+    preview_ai(
+        sync,
+        source,
+        DuckDBProfile(type="duckdb", database=str(tmp_path / "warehouse.duckdb")),
+        tmp_path,
+        rows=1,
+        ai_client=client,
+        watermark_storage=storage,
+    )
+
+    assert "updated_at > '2026-01-01'" in source.queries_executed[0]
+    assert storage.get(sync.name) == "2026-01-01"
+
+
+def test_incremental_preview_passes_watermark_to_api_source(tmp_path: Path) -> None:
+    class _IncrementalSource:
+        def __init__(self) -> None:
+            self.cursor_value: str | None = None
+            self.extract_incremental_calls = 0
+
+        def extract(self, _query: str, _profile: object, *, query_tags: object = None):
+            del query_tags
+            raise AssertionError("preview should use extract_incremental")
+            yield {}
+
+        def extract_incremental(
+            self,
+            _query: str,
+            _profile: object,
+            cursor_value: str | None,
+            *,
+            query_tags: object = None,
+        ):
+            del query_tags
+            self.cursor_value = cursor_value
+            self.extract_incremental_calls += 1
+            yield {"id": 1, "name": "Ada", "email": "a@example.com"}
+
+    sync = _sync(tmp_path)
+    sync.sync.mode = "incremental"
+    sync.sync.cursor_field = "updated_at"
+    sync.sync.watermark = WatermarkConfig(storage="local")
+    storage = LocalWatermarkStorage(tmp_path)
+    storage.save(sync.name, "2026-01-01")
+    source = _IncrementalSource()
+
+    preview_ai(
+        sync,
+        source,
+        SimpleNamespace(type="rest_api"),
+        tmp_path,
+        rows=1,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "ok"})),
+        watermark_storage=storage,
+    )
+
+    assert source.extract_incremental_calls == 1
+    assert source.cursor_value == "2026-01-01"
+    assert storage.get(sync.name) == "2026-01-01"
+
+
+def test_incremental_preview_refuses_source_without_watermark_capability(tmp_path: Path) -> None:
+    sync = _sync(tmp_path)
+    sync.sync.mode = "incremental"
+    sync.sync.cursor_field = "updated_at"
+
+    with pytest.raises(ValueError, match="no extract_incremental capability"):
+        preview_ai(
+            sync,
+            FakeSource([]),
+            SimpleNamespace(type="rest_api"),
+            tmp_path,
+            rows=1,
+            ai_client=FakeAiClient(),
+        )
+
+
+def test_incremental_diff_preview_refuses_to_fake_snapshot_diff(tmp_path: Path) -> None:
+    sync = _sync(tmp_path)
+    sync.sync.mode = "incremental"
+    sync.sync.cursor_field = "updated_at"
+    sync.sync.incremental_strategy = "diff"
+
+    with pytest.raises(ValueError, match="incremental_strategy: diff"):
+        preview_ai(
+            sync,
+            FakeSource([]),
+            SimpleNamespace(type="rest_api"),
+            tmp_path,
+            rows=1,
+            ai_client=FakeAiClient(),
+        )
 
 
 def test_preview_fails_input_guard_before_generation(tmp_path: Path) -> None:

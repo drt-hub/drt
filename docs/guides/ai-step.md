@@ -28,9 +28,13 @@ drt ai-preview classify_users --rows 5
 drt ai-preview classify_users --rows 3 --output json
 ```
 
-The default sample is 5 rows and the hard maximum is 20. The command accepts
-only `sync.ai.mode: realtime`; it rejects batch mode and `sync.ai.narrative`
-before reading the source or calling a provider. It uses the real row order:
+The default sample is 5 rows and the hard maximum is 20. `--rows` caps model
+calls and rows read from the returned result. It does not add a SQL limit: the
+source query still runs as it would for `drt run`, so a warehouse may scan and
+bill the full query. Destination lookup tables are read as they are for
+`drt run`. The command accepts only `sync.ai.mode: realtime`; it rejects batch
+mode and `sync.ai.narrative` before reading the source or calling a provider.
+It uses the real row order:
 
 ```text
 lookups → computed_fields → field_mappings → sync.mask → prompt → model → row.ai
@@ -47,11 +51,12 @@ Preview output is terminal-only: text mode renders a small table and
 `--output json` renders one JSON object. Prompts, source rows and model output
 are not logged or persisted. The command never calls a destination load or
 finalizer, state/watermark/AI sidecar, DLQ, or history write, and it runs no
-hooks. It
-does read the source and any destination lookup tables, and those reads can
-still incur the normal warehouse/database cost. It does not advance an
-incremental watermark; narrow the source model query if the sample must be
-restricted further.
+hooks. It does read the source and any destination lookup tables, and those
+reads can still incur the normal warehouse/database cost. For cursor-based
+incremental syncs it reads the existing watermark and applies the same
+filtering as `drt run`; it never writes the watermark. Incremental snapshot-diff
+and windowed-backfill modes are refused because their normal run lifecycle
+cannot be reproduced cleanly by this command.
 
 This is intentionally a CLI-only gap. It is not exposed through MCP because
 it performs explicit model generation and displays potentially sensitive
