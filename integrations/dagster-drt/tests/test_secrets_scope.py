@@ -74,7 +74,7 @@ def test_resource_run_resolves_project_secrets(scoped_project: tuple[Path, Path]
         patch(_P_BUILD_STATE_BUNDLE),
         patch(_P_LOAD_SYNCS) as mock_load_syncs,
     ):
-        mock_proj.return_value = MagicMock(profile="local")
+        mock_proj.return_value = MagicMock(profile="local", on_run_start=[], on_run_end=[])
         sync = MagicMock()
         sync.name = "test_sync"
         sync.sync.dlq = None
@@ -155,7 +155,7 @@ def test_legacy_asset_resolves_project_secrets(scoped_project: tuple[Path, Path]
         patch(_P_RUN_SYNC, side_effect=_run),
         patch(_P_BUILD_STATE_BUNDLE),
     ):
-        mock_proj.return_value = MagicMock(profile="local")
+        mock_proj.return_value = MagicMock(profile="local", on_run_start=[], on_run_end=[])
         assets[0](context=build_asset_context(), config=DrtConfig(dry_run=True))
 
     assert seen == {"profile": ["project-secret"], "run": ["project-secret"]}

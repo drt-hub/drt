@@ -99,12 +99,14 @@ not opted in; they do not silently skip hooks. All opt-ins use the shared
 invocation runner and are never client/request arguments.
 
 Project run hooks (`on_run_start` / `on_run_end`) are supported by `drt run`,
-MCP, `drt serve`, Airflow, and Prefect when their owner-controlled hook opt-in
-is enabled. They remain rejected as not executed yet through direct library
-calls, `drt build`, `drt plan`/`apply`, Dagster, and `drt retry`.
+MCP, `drt serve`, Airflow, Prefect, and the Python Dagster resource/asset APIs
+when their owner-controlled hook opt-in is enabled. They remain rejected as
+not executed yet through direct library calls, `drt build`, `drt plan`/`apply`,
+Dagster components and sensors, and `drt retry`.
 
 The realtime entry points handle a failed `on_run_end` differently from the
-CLI: once the sync has completed, MCP, `drt serve`, Airflow, and Prefect return
+CLI: once the sync has completed, MCP, `drt serve`, Airflow, Prefect, and
+Dagster return
 the completed sync result instead of raising, because retrying could deliver
 the rows again. The result contains only content-safe `run_hook_failure`
 metadata and a warning is logged; hook SQL and driver error text are omitted.
@@ -200,7 +202,10 @@ The accepted connector matrix is deliberately narrow:
 - `pre_extract`: BigQuery, Databricks, DuckDB, MySQL, PostgreSQL, Redshift,
   SQLite, SQL Server.
 - `on_run_start` and `on_run_end`: `drt run` and the opted-in realtime entry
-  points; other entry points refuse them before execution.
+  points, including the Python Dagster resource/asset APIs; other entry points
+  refuse them before execution. Dagster runs both phases once around one
+  `DagsterDrtResource.run()` invocation, even when that invocation selects
+  multiple sync assets.
 - `post_load`: PostgreSQL, MySQL, Snowflake, Databricks, and registered plugin destinations that declare the
   `SqlHookDestination.execute_hook` capability.
 

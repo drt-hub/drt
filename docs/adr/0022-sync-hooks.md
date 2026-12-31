@@ -96,11 +96,14 @@ its existing selection, signal, fail-fast, reporting and exit behavior, while
 MCP `drt_run_sync`, `drt serve`, Airflow and Prefect use the same start/end
 ordering through their shared realtime runner. Each accepted invocation gets
 one `run_id`; `on_run_start` completes before its sync begins and `on_run_end`
-runs after that sync settles. A failed start prevents the sync, and a failed
+runs after all syncs in that invocation settle. Dagster's resource-level
+barrier remains one barrier for a multi-asset `DagsterDrtResource.run()` call.
+A failed start prevents the sync, and a failed
 end remains an invocation failure without replacing a prior sync exception.
 
 The existing owner-controlled opt-ins remain the admission boundary:
-`--allow-hooks` for MCP/serve and `allow_hooks=True` for Airflow/Prefect.
+`--allow-hooks` for MCP/serve and `allow_hooks=True` for Airflow, Prefect, and
+the Python Dagster resource/asset APIs.
 They default to off and configured hooks continue to fail closed before source
 or destination work. Dry-runs execute neither project-hook phase. `drt apply`
 and exact replay remain outside this slice and are intentionally unchanged.

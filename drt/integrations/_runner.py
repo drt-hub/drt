@@ -106,6 +106,7 @@ def run_drt_sync_result(
     profile_config: Any | None = None,
     source: Any | None = None,
     sync_config: Any | None = None,
+    execute_project_run_hooks: bool = True,
 ) -> SyncResult:
     """Run a sync for an integration that needs the internal result object.
 
@@ -125,6 +126,7 @@ def run_drt_sync_result(
         profile_config=profile_config,
         source=source,
         sync_config=sync_config,
+        execute_project_run_hooks=execute_project_run_hooks,
     )
 
 
@@ -191,6 +193,7 @@ def _run_in_project_result(
     profile_config: Any | None = None,
     source: Any | None = None,
     sync_config: Any | None = None,
+    execute_project_run_hooks: bool = True,
 ) -> SyncResult:
     from drt.config.credentials import secrets_project_dir
 
@@ -214,6 +217,7 @@ def _run_in_project_result(
             profile_config,
             source,
             sync_config,
+            execute_project_run_hooks,
         )
 
 
@@ -229,6 +233,7 @@ def _run_drt_sync_scoped(
     profile_config: Any | None = None,
     source_override: Any | None = None,
     sync_config: Any | None = None,
+    execute_project_run_hooks: bool = True,
 ) -> SyncResult:
     from pydantic import ValidationError
 
@@ -317,36 +322,42 @@ def _run_drt_sync_scoped(
         ai_entry_point="run" if allow_ai_execution else "serve",
         project=project,
     )
-    hook_service = InvocationHookService(
-        source=source,
-        profile=prof,
-        project=project,
-        run_id=invocation_context.run_id,
-        project_variables=project.vars,
-        query_tags=run_query_tags(project.query_tagging, invocation_context.run_id),
-        dry_run=dry_run,
-    )
 
-    result = cast(
-        SyncResult,
-        hook_service.execute(
-            lambda: run_sync_once(
-                sync,
-                invocation_context,
-                prof,
-                destination_factory=_get_destination,
-                watermark_factory=_watermark_storage,
+    def operation() -> SyncResult:
+        return run_sync_once(
+            sync,
+            invocation_context,
+            prof,
+            destination_factory=_get_destination,
+            watermark_factory=_watermark_storage,
+        )
+
+    if execute_project_run_hooks and allow_hooks:
+        hook_service = InvocationHookService(
+            source=source,
+            profile=prof,
+            project=project,
+            run_id=invocation_context.run_id,
+            project_variables=project.vars,
+            query_tags=run_query_tags(project.query_tagging, invocation_context.run_id),
+            dry_run=dry_run,
+        )
+        result = cast(
+            SyncResult,
+            hook_service.execute(
+                operation,
+                summarize=lambda value: (
+                    [{"rows_synced": value.success}],
+                    int(value.failed > 0),
+                    0,
+                    bool(getattr(value, "interrupted", False)),
+                ),
             ),
-            summarize=lambda value: (
-                [{"rows_synced": value.success}],
-                int(value.failed > 0),
-                0,
-                bool(getattr(value, "interrupted", False)),
-            ),
-        ),
-    )
-    if hook_service.end_error is not None:
-        record_run_hook_failure(result, hook_service.end_error)
+        )
+        if hook_service.end_error is not None:
+            record_run_hook_failure(result, hook_service.end_error)
+    else:
+        result = operation()
     setattr(result, "_drt_ai_enabled", sync.sync.ai is not None)
 
     return result
