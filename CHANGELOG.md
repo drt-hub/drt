@@ -100,6 +100,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **MySQL source hooks: the server-side `MAX_EXECUTION_TIME` backstop now fires after the hook watchdog** (follow-up to ADR 0022 PR 2): both used the statement timeout, so when the server ended a `SELECT` (for example `SLEEP`) first it returned quietly and the hook was reported as succeeded. The server-side cap is now the timeout plus a 2 second grace.
 ### Hooks
 
+- **Apply and exact replay hook lifecycle** (ADR 0022 PR 5): plans and
+  verification replans never execute hook SQL, while storing only a keyed hook
+  digest and phase names. Normal CLI apply is now behind the operator-owned
+  `--allow-hooks` flag (off by default): without it, a hook-bearing plan is
+  refused before its claim; with it, apply claims first, runs source hooks once,
+  re-verifies afterward, lists the hook phases in interactive confirmation, and
+  prevents the engine from running `pre_extract` twice. Exact replay skips
+  source/run hooks but still runs destination `post_load`; MCP apply remains
+  behind the server-owner `--allow-hooks` gate.
 - ADR 0022 PR 7 local connector smokes and operator documentation: added real
   file-backed DuckDB transaction coverage and PostgreSQL/MySQL container
   coverage for source transaction/tag/timeout paths plus PostgreSQL destination
