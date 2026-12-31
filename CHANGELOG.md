@@ -79,6 +79,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Documentation
+
+- **Warehouse approval recipe for the AI step** ([#1571](https://github.com/drt-hub/drt/issues/1571)): a two-sync DuckDB example that stores generated values, sends only rows whose value matches an approved one, and documents removing stale rows and where else values remain. BigQuery is not verified.
+
 ## [1.5.0] - 2026-12-31
 
 - **AI, OpenAI provider:** `provider: openai` now sends `max_completion_tokens`, which current models require. An output limit too small to finish now fails that row (DLQ under `on_error: skip`) instead of stopping the whole run.
