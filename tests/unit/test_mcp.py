@@ -1457,6 +1457,60 @@ async def test_run_sync_failure_preserves_delivery_counts(
 
 
 @pytest.mark.asyncio
+async def test_run_sync_sql_hook_failure_preserves_delivery_counts_and_hook_fields(
+    project_dir: Path, monkeypatch: Any
+) -> None:
+    """A SQL hook failure after delivery returns both counter sets and hook details."""
+    from drt.sources.base import HookStatementOutcome, SqlHookExecutionError
+
+    error = SqlHookExecutionError(
+        HookStatementOutcome("post_load", 1, "failed", 0.01, "hook_timed_out")
+    )
+    setattr(
+        error,
+        "_drt_hook_failure",
+        {
+            "status": "partial",
+            "rows_synced": 3,
+            "rows_failed": 0,
+            "hook_outcomes": [error.outcome.to_safe_dict()],
+            "warnings": ["post-load hook warning"],
+        },
+    )
+    setattr(
+        error,
+        "_drt_sync_failure",
+        {
+            "rows_extracted": 5,
+            "rows_synced": 3,
+            "rows_failed": 0,
+            "rows_skipped": 2,
+            "sync_run_id": "sync-123",
+        },
+    )
+
+    def fail(*_args: Any, **_kwargs: Any) -> Any:
+        raise error
+
+    monkeypatch.setattr("drt.engine.sync.run_sync", fail)
+    monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: object())
+    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: object())
+    monkeypatch.setattr("drt.config.credentials.load_profile", lambda _name: object())
+
+    result = await call(create_server(project_dir), "drt_run_sync", sync_name="notify")
+
+    assert result["success"] == 3
+    assert result["failed"] == 0
+    assert result["rows_extracted"] == 5
+    assert result["rows_synced"] == 3
+    assert result["rows_failed"] == 0
+    assert result["rows_skipped"] == 2
+    assert result["sync_run_id"] == "sync-123"
+    assert result["hook_outcomes"] == [error.outcome.to_safe_dict()]
+    assert result["warnings"] == ["post-load hook warning"]
+
+
+@pytest.mark.asyncio
 async def test_run_sync_limit_rejects_non_positive(project_dir: Path, monkeypatch: Any) -> None:
     monkeypatch.setattr("drt.config.credentials.load_profile", lambda _name: object())
     srv = create_server(project_dir)
