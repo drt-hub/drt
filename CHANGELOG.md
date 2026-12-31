@@ -80,6 +80,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 - **AI `sync.ai.deliver_if`** ([#1550](https://github.com/drt-hub/drt/issues/1550)): realtime AI syncs can deliver only rows whose schema-validated `row.ai` output has an exact value at a declared, required top-level path. Filtered rows are normal skips, never enter the DLQ or idempotency ledger, and fresh non-matching outputs remain reusable `skip_unchanged` cache entries. The first slice refuses mirror/replace, batch, dry-run, plan/apply/exact replay, backfill, and staged destinations before extraction; incremental cursors may pass filtered rows, and loosening the condition does not resend them.
+
+- **MCP failed-sync delivery counts** ([#1564](https://github.com/drt-hub/drt/issues/1564)): `drt_run_sync` now returns a content-safe `partial` response with `success=rows_synced` and `failed=rows_failed` only when the engine raises after delivering at least one row; failures before delivery continue to propagate as MCP errors. The partial response preserves `rows_synced`, `rows_failed`, `rows_skipped`, `rows_extracted`, and `sync_run_id` without adding row data or additional error text.
+
+- **AI cache failure warnings:** `sync.ai.skip_unchanged` now reports one
+  content-safe warning per cache read or write failure per run, including the
+  sync name and exception type without row values, prompts, paths, or raw
+  exception text. Cache failures remain non-fatal and do not change delivery.
 - **Opt-in AI output columns**: `sync.ai.output_columns` maps validated
   `output_schema` properties to destination columns, while `include_ai` (default
   `true`) controls whether the original nested `ai` object is also delivered.

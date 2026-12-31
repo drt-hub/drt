@@ -87,14 +87,18 @@ class LocalAiCacheStore:
         encoded_name = quote(sync_name, safe="-_.~")
         return self._directory / f"{encoded_name}.json"
 
-    def _load(self, path: Path) -> dict[str, AiCacheEntry]:
-        if not path.exists():
-            return {}
+    def _load(self, path: Path, *, tolerate_errors: bool = True) -> dict[str, AiCacheEntry]:
         try:
             with path.open() as handle:
                 return _decode_entries(json.load(handle))
+        except FileNotFoundError:
+            # A cache sidecar can disappear between checking and opening it.
+            return {}
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-            # Corrupt sidecar state is a cache miss, never a sync failure.
+            if not tolerate_errors:
+                raise
+            # Corrupt sidecar state is tolerated by read-modify-write
+            # operations, preserving their best-effort cache semantics.
             return {}
 
     def get(
@@ -102,7 +106,7 @@ class LocalAiCacheStore:
     ) -> AiCacheEntry | None:
         path = self._path(sync_name)
         with self._lock:
-            entry = self._load(path).get(identity)
+            entry = self._load(path, tolerate_errors=False).get(identity)
         if entry is None or _entry_expired(entry, ttl_seconds):
             return None
         return entry
@@ -126,7 +130,7 @@ class LocalAiCacheStore:
             return
         with advisory_lock(path):
             with self._lock:
-                entries = self._load(path)
+                entries = self._load(path, tolerate_errors=False)
                 kept = {key: value for key, value in entries.items() if key in identities}
                 if kept != entries:
                     atomic_write_json(path, {key: vars(value) for key, value in kept.items()})
