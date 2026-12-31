@@ -176,8 +176,8 @@ class NarrativeChunkRequest:
     """One bounded chunk request and the rows it represents."""
 
     index: int
-    rows: tuple[dict[str, Any], ...]
-    request: AiRequest
+    rows: tuple[dict[str, Any], ...] = field(repr=False)
+    request: AiRequest = field(repr=False)
     serialized_bytes: int
     estimated_input_tokens: int
 
@@ -199,7 +199,7 @@ class NarrativeRequestPlan:
 
     snapshot_digest: str
     chunks: tuple[NarrativeChunkRequest, ...]
-    final_request: AiRequest
+    final_request: AiRequest = field(repr=False)
     reservation: NarrativeBudgetReservation
     prompt_template: str = field(repr=False)
     metrics: dict[str, Any] = field(default_factory=dict, repr=False)
@@ -290,8 +290,14 @@ def _request(
 
 
 def _estimate(client: AiClient, request: AiRequest) -> int:
-    estimate = client.estimate_tokens(request)
-    if estimate < 0:
+    try:
+        estimate = client.estimate_tokens(request)
+    except Exception as exc:  # noqa: BLE001 - provider error text may be secret-bearing
+        raise NarrativeEngineError(
+            "sync.ai.narrative could not establish a safe input-token estimate; "
+            "no provider call was made."
+        ) from exc
+    if type(estimate) is not int or estimate < 0:
         raise NarrativeEngineError(
             "sync.ai.narrative could not establish a safe input-token estimate; "
             "no provider call was made."
@@ -321,6 +327,26 @@ def _chunk_rows(
     chunks: list[NarrativeChunkRequest] = []
     current: list[dict[str, Any]] = []
     current_bytes = 2
+
+    def append_chunk() -> None:
+        if len(chunks) >= narrative.max_chunks:
+            raise NarrativeEngineError(
+                "sync.ai.narrative.max_chunks guard tripped before model spend: "
+                f"more than {narrative.max_chunks} chunks would be required."
+            )
+        chunks.append(
+            _make_chunk_request(
+                len(chunks),
+                current,
+                current_bytes,
+                sync_config,
+                narrative,
+                client,
+                prompt_template,
+                metrics,
+            )
+        )
+
     for row in snapshot.rows:
         row_bytes = canonical_narrative_row_bytes(row)
         separator = 1 if current else 0
@@ -333,18 +359,15 @@ def _chunk_rows(
         if current and (
             len(current) >= MAX_NARRATIVE_CHUNK_ROWS or next_bytes > MAX_NARRATIVE_CHUNK_BYTES
         ):
-            chunks.append(
-                _make_chunk_request(
-                    len(chunks),
-                    current,
-                    current_bytes,
-                    sync_config,
-                    narrative,
-                    client,
-                    prompt_template,
-                    metrics,
+            # The current rows and this row necessarily require two chunks.
+            # Reject before constructing either request when that would cross
+            # the configured chunk limit, so no more token counters run.
+            if len(chunks) + 2 > narrative.max_chunks:
+                raise NarrativeEngineError(
+                    "sync.ai.narrative.max_chunks guard tripped before model spend: "
+                    f"more than {narrative.max_chunks} chunks would be required."
                 )
-            )
+            append_chunk()
             current = []
             current_bytes = 2
         candidate = current + [row]
@@ -360,41 +383,23 @@ def _chunk_rows(
             metrics,
         )
         if current and candidate_request.estimated_input_tokens > narrative.max_input_tokens:
-            chunks.append(
-                _make_chunk_request(
-                    len(chunks),
-                    current,
-                    current_bytes,
-                    sync_config,
-                    narrative,
-                    client,
-                    prompt_template,
-                    metrics,
+            # The oversized candidate forces the current chunk and this row
+            # into separate chunks. Check the limit before the forced flush;
+            # the candidate counter above is the last counter needed to prove
+            # that split.
+            if len(chunks) + 2 > narrative.max_chunks:
+                raise NarrativeEngineError(
+                    "sync.ai.narrative.max_chunks guard tripped before model spend: "
+                    f"more than {narrative.max_chunks} chunks would be required."
                 )
-            )
+            append_chunk()
             current = [row]
             current_bytes = row_bytes + 2
         else:
             current = candidate
             current_bytes = candidate_bytes
     if current:
-        chunks.append(
-            _make_chunk_request(
-                len(chunks),
-                current,
-                current_bytes,
-                sync_config,
-                narrative,
-                client,
-                prompt_template,
-                metrics,
-            )
-        )
-    if len(chunks) > narrative.max_chunks:
-        raise NarrativeEngineError(
-            "sync.ai.narrative.max_chunks guard tripped before model spend: "
-            f"{len(chunks)} chunks exceeds max_chunks={narrative.max_chunks}."
-        )
+        append_chunk()
     return tuple(chunks)
 
 
@@ -425,6 +430,34 @@ def _make_chunk_request(
     )
 
 
+def _maximum_chunk_output() -> dict[str, Any]:
+    """Return the largest output accepted by the bounded chunk schema."""
+    return {
+        "observations": ["x" * MAX_NARRATIVE_CHUNK_TEXT] * MAX_NARRATIVE_CHUNK_OBSERVATIONS,
+        "source_refs": ["x" * MAX_NARRATIVE_SOURCE_REFERENCE] * MAX_NARRATIVE_CHUNK_OBSERVATIONS,
+    }
+
+
+def _final_request(
+    template: str,
+    sync_config: SyncConfig,
+    narrative: AiNarrativeConfig,
+    client: NarrativeCapableAiClient,
+    *,
+    rows: list[dict[str, Any]],
+    metrics: dict[str, Any],
+    chunks: list[dict[str, Any]],
+) -> AiRequest:
+    prompt = _render_stage_prompt(
+        template,
+        stage="final",
+        rows=rows,
+        metrics=metrics,
+        chunks=chunks,
+    )
+    return _request(client, sync_config, narrative, prompt, narrative.output_schema)
+
+
 def build_narrative_request_plan(
     snapshot: NarrativeSnapshot,
     sync_config: SyncConfig,
@@ -452,25 +485,29 @@ def build_narrative_request_plan(
     chunks = _chunk_rows(
         snapshot, sync_config, narrative, narrative_client, template, deterministic_metrics
     )
-    chunk_descriptors = [
-        {
-            "index": chunk.index,
-            "row_count": len(chunk.rows),
-            "serialized_bytes": chunk.serialized_bytes,
-            "source_refs": [_source_ref(chunk.index)],
-            "summary": "<bounded chunk output reserved here>",
-        }
-        for chunk in chunks
-    ]
-    final_prompt = _render_stage_prompt(
+    final_rows = list(snapshot.rows) if not chunks else []
+    if chunks:
+        # Chunk outputs are schema-bounded, so reserve against the largest
+        # complete final request before any chunk generation can start.
+        maximum_output = _maximum_chunk_output()
+        final_chunks = [
+            {
+                "index": chunk.index,
+                "summary": maximum_output,
+                "source_refs": [_source_ref(chunk.index)],
+            }
+            for chunk in chunks
+        ]
+    else:
+        final_chunks = []
+    final_request = _final_request(
         template,
-        stage="final",
-        rows=list(snapshot.rows) if not chunks else [],
+        sync_config,
+        narrative,
+        narrative_client,
+        rows=final_rows,
         metrics=deterministic_metrics,
-        chunks=chunk_descriptors,
-    )
-    final_request = _request(
-        narrative_client, sync_config, narrative, final_prompt, narrative.output_schema
+        chunks=final_chunks,
     )
     final_estimate = _estimate(narrative_client, final_request)
     calls = len(chunks) + 1
@@ -507,7 +544,7 @@ def build_narrative_request_plan(
         reservation=reservation,
         prompt_template=template,
         metrics=deterministic_metrics,
-        final_rows=tuple(snapshot.rows) if not chunks else (),
+        final_rows=tuple(final_rows),
     )
 
 
@@ -542,14 +579,15 @@ def _final_request_with_outputs(
         {"index": index, "summary": output, "source_refs": [_source_ref(index)]}
         for index, output in enumerate(outputs)
     ]
-    prompt = _render_stage_prompt(
+    return _final_request(
         plan.prompt_template,
-        stage="final",
+        sync_config,
+        narrative,
+        narrative_client,
         rows=list(plan.final_rows),
         metrics=plan.metrics,
         chunks=chunks,
     )
-    return _request(narrative_client, sync_config, narrative, prompt, narrative.output_schema)
 
 
 def execute_narrative_request_plan(

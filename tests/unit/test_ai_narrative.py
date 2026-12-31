@@ -27,6 +27,7 @@ from drt.config.parser import load_syncs_safe
 from drt.config.profiles import ProfileConfigLike
 from drt.destinations.base import SyncResult
 from drt.engine.narrative import (
+    MAX_NARRATIVE_CHUNK_TEXT,
     NarrativeEngineError,
     build_narrative_request_plan,
     execute_narrative_request_plan,
@@ -136,6 +137,11 @@ class _NarrativeSequenceClient(_NarrativeFakeClient):
     def __init__(self, outcomes: list[AiOutcome], *, estimated_tokens: int = 7) -> None:
         super().__init__(estimated_tokens=estimated_tokens)
         self.outcomes = outcomes
+        self.estimate_calls = 0
+
+    def estimate_tokens(self, request: AiRequest) -> int:
+        self.estimate_calls += 1
+        return super().estimate_tokens(request)
 
     def generate(self, request: AiRequest) -> AiOutcome:
         self.requests.append(request)
@@ -157,6 +163,19 @@ class _NarrativeChangingEstimateClient(_NarrativeFakeClient):
     def estimate_tokens(self, request: AiRequest) -> int:
         del request
         return self.estimates.pop(0)
+
+
+class _NarrativeWorstCaseFinalClient(_NarrativeSequenceClient):
+    def __init__(self, outcomes: list[AiOutcome]) -> None:
+        super().__init__(outcomes)
+        self.worst_case_estimates = 0
+
+    def estimate_tokens(self, request: AiRequest) -> int:
+        self.estimate_calls += 1
+        if "x" * MAX_NARRATIVE_CHUNK_TEXT in request.prompt:
+            self.worst_case_estimates += 1
+            return 100
+        return 1
 
 
 def test_narrative_config_is_strict_and_has_bounded_defaults() -> None:
@@ -448,6 +467,45 @@ def test_narrative_plan_refuses_an_unsafe_token_estimate_before_spend() -> None:
     assert client.generated == 0
 
 
+def test_narrative_plan_reserves_worst_case_final_request_before_generation() -> None:
+    sync = _sync(max_input_tokens=10)
+    assert sync.sync.ai is not None and sync.sync.ai.narrative is not None
+    snapshot = materialize_narrative_snapshot(
+        [{"report_week": "2026-12-29"}, {"report_week": "2026-12-30"}],
+        sync.sync.ai.narrative,
+    )
+    client = _NarrativeWorstCaseFinalClient([])
+
+    with pytest.raises(NarrativeEngineError, match="max_input_tokens"):
+        build_narrative_request_plan(snapshot, sync, client)
+
+    assert client.generated == 0
+    assert client.worst_case_estimates == 1
+
+
+def test_narrative_plan_stops_chunk_count_before_another_token_counter(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr("drt.engine.narrative.MAX_NARRATIVE_CHUNK_BYTES", 110)
+    sync = _sync(max_chunks=1)
+    assert sync.sync.ai is not None and sync.sync.ai.narrative is not None
+    snapshot = materialize_narrative_snapshot(
+        [
+            {"report_week": "2026-12-29", "value": "a" * 8},
+            {"report_week": "2026-12-30", "value": "b" * 8},
+            {"report_week": "2026-12-31", "value": "c" * 8},
+        ],
+        sync.sync.ai.narrative,
+    )
+    client = _NarrativeSequenceClient([])
+
+    with pytest.raises(NarrativeEngineError, match="max_chunks"):
+        build_narrative_request_plan(snapshot, sync, client)
+
+    assert client.generated == 0
+    assert client.estimate_calls == 2
+
+
 def test_narrative_plan_splits_when_token_limit_would_be_exceeded() -> None:
     sync = _sync(max_input_tokens=21)
     assert sync.sync.ai is not None and sync.sync.ai.narrative is not None
@@ -539,6 +597,20 @@ def test_narrative_plan_splits_by_bytes_and_executes_validated_reduce(
     assert len(client.reported_usage) == 3
     assert "bounded" in client.requests[-1].prompt
     assert "The values are stable." not in client.requests[-1].prompt
+
+
+def test_narrative_plan_repr_hides_rows_and_rendered_requests() -> None:
+    sync = _sync()
+    assert sync.sync.ai is not None and sync.sync.ai.narrative is not None
+    snapshot = materialize_narrative_snapshot(
+        [{"report_week": "2026-12-29", "private": "row-secret"}],
+        sync.sync.ai.narrative,
+    )
+    plan = build_narrative_request_plan(snapshot, sync, _NarrativeSequenceClient([]))
+
+    rendered = repr(plan)
+    assert "row-secret" not in rendered
+    assert "Summarize the prepared rows" not in rendered
 
 
 @pytest.mark.parametrize(
