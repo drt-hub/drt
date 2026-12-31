@@ -506,6 +506,69 @@ def _dlq_depth(project: Path) -> int:
     return sum(1 for line in path.read_text(encoding="utf-8").splitlines() if line.strip())
 
 
+def _dlq_entries_for_id(project: Path, row_id: int) -> int:
+    """Count valid DLQ entries for the synthetic row key, without exposing data."""
+    path = project / ".drt" / "dlq" / "smoke.jsonl"
+    if not path.exists():
+        return 0
+    matches = 0
+    for line in path.read_text(encoding="utf-8").splitlines():
+        if not line.strip():
+            continue
+        try:
+            entry = json.loads(line)
+        except json.JSONDecodeError:
+            continue
+        record = entry.get("record") if isinstance(entry, dict) else None
+        if isinstance(record, dict) and record.get("id") == row_id:
+            matches += 1
+    return matches
+
+
+def _invocation_value(artifact: dict[str, Any], name: str, default: int = 0) -> int:
+    invocation = artifact.get("invocation")
+    value = invocation.get(name, default) if isinstance(invocation, dict) else default
+    return int(value) if isinstance(value, (int, float)) else default
+
+
+def _batch_provider_ids(project: Path) -> tuple[str, ...]:
+    """Read provider IDs retained by the durable batch manifest/audit trail."""
+    path = project / ".drt" / "state" / "ai-batch" / "smoke.json"
+    try:
+        sidecar = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, OSError, UnicodeDecodeError, json.JSONDecodeError):
+        return ()
+    if not isinstance(sidecar, dict):
+        return ()
+
+    ids: set[str] = set()
+
+    def collect(value: Any) -> None:
+        if isinstance(value, str) and value:
+            ids.add(value)
+
+    collect(sidecar.get("batch_id"))
+    collect(sidecar.get("last_applied_batch_id"))
+    audit_trail = sidecar.get("audit_trail")
+    if isinstance(audit_trail, list):
+        for entry in audit_trail:
+            if isinstance(entry, dict):
+                collect(entry.get("batch_id"))
+                collect(entry.get("last_applied_batch_id"))
+    return tuple(sorted(ids))
+
+
+def _batch_submission_evidence(project: Path) -> str:
+    provider_ids = _batch_provider_ids(project)
+    if not provider_ids:
+        return "provider batch submission count=INCONCLUSIVE (no durable provider batch ID)"
+    rendered_ids = ", ".join(provider_ids)
+    return (
+        f"provider batch submission count={len(provider_ids)}; "
+        f"durable provider batch IDs={rendered_ids}"
+    )
+
+
 def _entry(artifact: dict[str, Any]) -> dict[str, Any]:
     results = artifact.get("results")
     if not isinstance(results, list) or not results or not isinstance(results[0], dict):
@@ -648,9 +711,10 @@ def _run_batch(
     if provider != "anthropic":
         return (
             Check(
-                "batch results delivered exactly once",
+                "batch rows delivered once per key",
                 "INCONCLUSIVE",
-                "OpenAIAdapter has no BatchCapableAiClient implementation; batch is Anthropic-only",
+                "OpenAIAdapter has no BatchCapableAiClient implementation; batch is "
+                "Anthropic-only, so rows and provider submission count are INCONCLUSIVE",
             ),
             [],
             None,
@@ -698,6 +762,7 @@ def _run_batch(
         arguments=["ai-batch", "status", "smoke", "--output", "json"],
     )
     observations.append(status_observation)
+    submission_evidence = _batch_submission_evidence(project)
     if not completed:
         resume = f"cd {shlex.quote(str(project))} && drt run --select smoke --output text"
         lease_path = project / ".drt" / "state" / "ai-batch" / "smoke.json"
@@ -722,9 +787,9 @@ def _run_batch(
             )
         return (
             Check(
-                "batch results delivered exactly once",
+                "batch rows delivered once per key",
                 "INCONCLUSIVE",
-                evidence,
+                f"{evidence}; {submission_evidence}",
             ),
             observations,
             project,
@@ -742,11 +807,11 @@ def _run_batch(
     )
     return (
         Check(
-            "batch results delivered exactly once",
+            "batch rows delivered once per key",
             "PASS" if passed else "FAIL",
             f"destination rows={rows}, rows with ai JSON={ai_rows}, "
             f"structured matches={canary_rows}; `drt ai-batch status` exit="
-            f"{status_observation.returncode}",
+            f"{status_observation.returncode}; {submission_evidence}",
         ),
         observations,
         None,
@@ -918,17 +983,29 @@ def _run_live(
         refusal_observation = _run_drt(refusal, provider=provider, key=key)
         observations.append(refusal_observation)
         refusal_rows, _, _ = _destination_counts(refusal)
+        refusal_dlq = _dlq_depth(refusal)
+        refusal_dlq_for_row = _dlq_entries_for_id(refusal, 1)
+        refusal_run_failed = _invocation_value(refusal_observation.artifact, "failed")
+        refusal_rows_failed = _result_value(refusal_observation.artifact, "rows_failed")
         refusal_text = _safe_text(refusal_observation.stdout + refusal_observation.stderr)
         refusal_observed = "category=refusal" in refusal_text or (
             "stop_reason=refusal" in refusal_text
         )
-        refusal_status: Status = "PASS" if refusal_observed else "INCONCLUSIVE"
+        refusal_passed = (
+            refusal_observed
+            and refusal_rows == 0
+            and refusal_dlq == 1
+            and refusal_dlq_for_row == 1
+            and refusal_run_failed == 1
+            and refusal_rows_failed == 1
+        )
         checks.append(
             Check(
                 "refusal is handled as a row failure",
-                refusal_status,
-                f"provider refusal observed={refusal_observed}, destination rows={refusal_rows}; "
-                "a non-refusal model response is inconclusive",
+                "PASS" if refusal_passed else "FAIL",
+                f"provider refusal observed={refusal_observed}, destination rows={refusal_rows}, "
+                f"DLQ rows={refusal_dlq}, refusal-row DLQ entries={refusal_dlq_for_row}, "
+                f"run-result failed={refusal_run_failed}, rows_failed={refusal_rows_failed}",
             )
         )
 

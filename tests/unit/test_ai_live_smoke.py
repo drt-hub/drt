@@ -133,6 +133,12 @@ def test_batch_timeout_keeps_the_project_without_a_second_worker_run(
     assert "resume after that time" in check.evidence
 
 
+def test_batch_submission_count_is_inconclusive_without_durable_provider_id(
+    tmp_path: Path,
+) -> None:
+    assert "submission count=INCONCLUSIVE" in ai_live_smoke._batch_submission_evidence(tmp_path)
+
+
 def test_leak_scanner_reports_labels_not_secret_values(tmp_path: Path) -> None:
     key = "sk-ant-test-key-that-must-never-be-printed"
     prompt_canary = "prompt-only-canary"
@@ -359,6 +365,15 @@ def test_whole_smoke_passes_against_a_loopback_provider(
     assert exit_code == 0, statuses
     assert statuses.pop("429 rate-limit behavior") == "INCONCLUSIVE"
     assert set(statuses.values()) == {"PASS"}, statuses
+    refusal = next(item for item in report["results"] if "refusal" in item["name"])
+    assert "destination rows=0" in refusal["evidence"]
+    assert "DLQ rows=1" in refusal["evidence"]
+    assert "refusal-row DLQ entries=1" in refusal["evidence"]
+    assert "run-result failed=1" in refusal["evidence"]
+    batch = next(item for item in report["results"] if item["name"].startswith("batch "))
+    assert batch["name"] == "batch rows delivered once per key"
+    assert "provider batch submission count=1" in batch["evidence"]
+    assert "durable provider batch IDs=msgbatch_1" in batch["evidence"]
     assert _FakeAnthropic.generations == ai_live_smoke.MAX_GENERATIONS
     assert _FakeAnthropic.batches == 1
 
