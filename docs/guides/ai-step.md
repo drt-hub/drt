@@ -26,6 +26,9 @@ a typo cannot send that column to the model. A present field whose value is
 `null` is valid. The same check applies to realtime, batch, and dry-run AI
 paths. Syncs without `sync.ai` keep their existing best-effort masking and
 emit one warning per run for a field absent from that first non-empty batch.
+A source whose rows omit a key entirely (rather than returning `null`) can be
+refused when the field only appears in later batches; return the key in every
+row, for example with an explicit column in the source query.
 
 The durable PR 2 sidecar is an additive recovery capability, separate from the
 `skip_unchanged` cache and the frozen state protocol. It stores one atomic,
