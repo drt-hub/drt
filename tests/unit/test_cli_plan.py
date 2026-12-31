@@ -46,6 +46,15 @@ def project(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     return tmp_path
 
 
+def _stub_profile(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Do not depend on the developer's ~/.drt/profiles.yml."""
+    from drt.config import credentials as creds
+
+    monkeypatch.setattr(
+        creds, "load_profile", lambda *_a, **_k: creds.DuckDBProfile(type="duckdb"), raising=False
+    )
+
+
 def _patch_engine(monkeypatch: pytest.MonkeyPatch, diff: DiffResult, calls: list[Any]) -> None:
     from drt.cli import _plan_runner as plan_cmd
     from drt.config import credentials as creds
@@ -126,8 +135,9 @@ def test_generate_ai_is_refused_before_the_plan_runner_is_called(
 
 
 def test_plan_runner_refuses_generate_ai_without_a_realtime_sync(
-    project: Path,
+    project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _stub_profile(monkeypatch)
     from drt.cli._plan_runner import PlanCliError, compute_plan
 
     with pytest.raises(PlanCliError, match="requires a realtime sync.ai configuration"):
@@ -140,15 +150,19 @@ def test_plan_runner_refuses_generate_ai_without_a_realtime_sync(
 
 
 def test_plan_runner_refuses_generate_ai_without_values_even_when_called_directly(
-    project: Path,
+    project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
+    _stub_profile(monkeypatch)
     from drt.cli._plan_runner import PlanCliError, compute_plan
 
     with pytest.raises(PlanCliError, match="requires --include-values and an age recipient"):
         compute_plan("orders_to_pg", project_dir=project, generate_ai=True)
 
 
-def test_plan_runner_refuses_batch_ai_generation(project: Path) -> None:
+def test_plan_runner_refuses_batch_ai_generation(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_profile(monkeypatch)
     from drt.cli import _plan_runner
     from drt.cli._plan_runner import PlanCliError
 
