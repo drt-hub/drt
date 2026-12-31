@@ -1237,6 +1237,9 @@ async def test_run_sync_compute_diff_threads_diff_into_response(
         result = SyncResult()
         result.success = 1
         result.failed = 0
+        result.skipped_ai_filter = 2
+        result.ai_rows_delivered_without_ai = 3
+        result.warnings = ["AI cache read failed for sync 'notify' (OSError)"]
         result.diff = fake_diff  # type: ignore[attr-defined]
         return result
 
@@ -1262,6 +1265,9 @@ async def test_run_sync_compute_diff_threads_diff_into_response(
     )
 
     assert "diff" in result
+    assert result["rows_skipped_ai_filter"] == 2
+    assert result["ai_rows_delivered_without_ai"] == 3
+    assert result["warnings"] == ["AI cache read failed for sync 'notify' (OSError)"]
     assert result["diff"] == {
         "added": [{"id": 1}],
         "updated": [],
@@ -1443,6 +1449,8 @@ async def test_run_sync_failure_preserves_delivery_counts(
             "rows_synced": 3,
             "rows_failed": 1,
             "rows_skipped": 1,
+            "rows_skipped_ai_filter": 2,
+            "ai_rows_delivered_without_ai": 3,
             "sync_run_id": "sync-123",
         },
     )
@@ -1465,6 +1473,8 @@ async def test_run_sync_failure_preserves_delivery_counts(
     assert result["rows_synced"] == 3
     assert result["rows_failed"] == 1
     assert result["rows_skipped"] == 1
+    assert result["rows_skipped_ai_filter"] == 2
+    assert result["ai_rows_delivered_without_ai"] == 3
     assert result["sync_run_id"] == "sync-123"
     assert "row_errors" not in result
     assert "records" not in result

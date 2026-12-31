@@ -2,6 +2,10 @@
 
 > New here? Start with the [AI step quickstart](ai-step-quickstart.md), then
 > return here for the full configuration and provider behavior reference.
+>
+> If output must be reviewed before it reaches a downstream table, use the
+> [warehouse approval recipe](ai-warehouse-approval.md), which separates the
+> enrichment sync from the approved delivery sync.
 
 Status: **realtime and the one-batch Anthropic engine execute through `drt run`**. A realtime run applies `sync.mask` to source fields before rendering the prompt, then renders the post-mask
 prompt, calls the configured Anthropic, Google Gemini, OpenAI, OpenAI-compatible,
@@ -550,6 +554,12 @@ confirms the row. Refused, failed, or destination-rejected rows are not cached.
 After a complete failure-free run, entries for identities no longer present in
 the source are pruned. `cache_ttl` defaults to no expiry and accepts values
 such as `7d` or `1 hour`.
+
+Cache storage is best-effort. If a cache read or write raises an exception, drt
+treats the read as a miss or continues after the write, emits one bounded
+warning for that operation in the run result/logs, and carries on without cache
+support. The warning names only the sync, operation (`read` or `write`), and
+exception class; the exception text and cached/model data are not exposed.
 
 ### `deliver_if` (owner-approved first slice)
 

@@ -4,9 +4,11 @@ Use two DuckDB syncs when model output must be reviewed before it reaches a
 downstream table:
 
 1. An enrichment sync reads the source table, runs `sync.ai`, and writes the
-   source columns plus the model result into an `enriched_records` table. On
-   this branch the model result is the reserved `ai` JSON column;
-   `output_columns` is not available here.
+   source columns plus the model result into an `enriched_records` table. The
+   model result can stay in the reserved `ai` JSON column or use
+   `sync.ai.output_columns` for dedicated destination columns; this recipe
+   keeps it in `ai` so the approval query can compare the current structured
+   result directly.
 2. A delivery sync reads `enriched_records`, joins an `approvals` table, and
    writes only matching rows to `approved_records`. It has no `sync.ai` step.
 
