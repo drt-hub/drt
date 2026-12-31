@@ -58,6 +58,10 @@ class _World:
         )
 
 
+class _OtherBaseException(BaseException):
+    pass
+
+
 class _FakeClaimObjectClient:
     """Conditional object-store fake for shared apply-claim tests."""
 
@@ -303,6 +307,472 @@ def test_apply_writes_through_the_normal_run_path(project: Path, world: _World) 
     assert claim["run_id"] == writes[0]["run_id"]
 
 
+def test_plan_binds_hook_phases_and_digest_without_publishing_sql(
+    project: Path, world: _World
+) -> None:
+    secret = "CALL rotate_secret('do-not-publish')"
+    (project / "drt_project.yml").write_text(
+        yaml.dump(
+            {
+                "name": "t",
+                "version": "0.1",
+                "profile": "default",
+                "on_run_start": [{"sql": "SELECT 'project-secret'"}],
+            }
+        )
+    )
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "sync": {"mode": "upsert", "hooks": {"pre_extract": [{"sql": secret}]}},
+            }
+        )
+    )
+
+    document = _plan(project)
+
+    assert document["hooks"]["phases"] == ["on_run_start", "pre_extract"]
+    assert document["hooks"]["digest"].startswith("hmac-sha256:")
+    assert secret not in json.dumps(document)
+    assert "project-secret" not in json.dumps(document)
+    assert all(call["dry_run"] for call in world.calls)
+
+
+def test_apply_runs_source_hook_after_claim_once_and_marks_engine_skip(
+    project: Path,
+    world: _World,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from drt.engine import sync as sync_module
+    from drt.sources.base import HookStatementOutcome
+
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "sync": {
+                    "mode": "upsert",
+                    "hooks": {"pre_extract": [{"sql": "SELECT 1"}]},
+                },
+            }
+        )
+    )
+    _plan(project)
+    executed: list[tuple[Any, ...]] = []
+
+    def execute_once(**kwargs: Any) -> list[HookStatementOutcome]:
+        executed.append((kwargs["run_id"], kwargs["sync_run_id"]))
+        return [HookStatementOutcome("pre_extract", 1, "success", 0.0)]
+
+    monkeypatch.setattr(sync_module, "execute_pre_extract_hook", execute_once)
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve", "--allow-hooks"])
+
+    assert result.exit_code == 0, result.output
+    assert len(executed) == 1
+    writes = _writes(world)
+    assert len(writes) == 1
+    assert writes[0]["pre_extract_hook_already_run"] is True
+    assert writes[0]["pre_extract_hook_outcomes"][0].status == "success"
+
+
+def test_apply_hooks_use_owner_vars_for_every_phase(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.cli.commands import run as run_command
+    from drt.config.hooks import render_hook_sql
+    from drt.sources.base import HookStatementOutcome
+
+    hook_sql = 'SELECT \'{{ var("owner") }}-{{ var("request", "default") }}-{{ var("env") }}\''
+    (project / "drt_project.yml").write_text(
+        yaml.dump(
+            {
+                "name": "t",
+                "version": "0.1",
+                "profile": "default",
+                "vars": {"owner": "project"},
+                "on_run_start": [{"sql": hook_sql}],
+                "on_run_end": [{"sql": hook_sql}],
+            }
+        )
+    )
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "sync": {
+                    "mode": "upsert",
+                    "hooks": {"pre_extract": [{"sql": hook_sql}], "post_load": [{"sql": hook_sql}]},
+                },
+            }
+        )
+    )
+    monkeypatch.setenv("DRT_VAR_ENV", "environment")
+    plan_result = runner.invoke(
+        app,
+        [
+            "plan",
+            "orders_to_pg",
+            "--out",
+            "plan.json",
+            "--vars",
+            "request: attacker",
+        ],
+    )
+    assert plan_result.exit_code == 0, plan_result.output
+
+    rendered: list[str] = []
+
+    class HookSource:
+        def execute_hook(
+            self,
+            statements: Any,
+            profile: Any,
+            context: Any,
+            query_tags: Any,
+        ) -> list[HookStatementOutcome]:
+            del profile, query_tags
+            rendered.extend(statement.sql for statement in statements)
+            return [HookStatementOutcome(context["phase"], 1, "success", 0.0)]
+
+    monkeypatch.setattr("drt.cli._helpers.get_source", lambda _profile: HookSource())
+
+    def fake_run_one(sync: Any, ctx: Any, _profile: Any) -> tuple[str, dict[str, Any], bool]:
+        rendered.append(
+            render_hook_sql(
+                sync.sync.hooks.post_load[0],
+                "post_load",
+                run_id=ctx.run_id,
+                rows_synced=2,
+                status="success",
+                project_variables=ctx.project_vars,
+                sync_name=sync.name,
+                sync_run_id="sync-run",
+            )
+        )
+        return sync.name, {"status": "success", "rows_synced": 2}, False
+
+    monkeypatch.setattr(run_command, "_run_one", fake_run_one)
+    result = runner.invoke(
+        app,
+        [
+            "apply",
+            "plan.json",
+            "--auto-approve",
+            "--allow-hooks",
+            "--vars",
+            "request: attacker",
+        ],
+    )
+
+    assert result.exit_code == 0, result.output
+    assert rendered == ["SELECT 'project-default-environment'"] * 4
+    assert all("attacker" not in sql for sql in rendered)
+
+
+def test_apply_refuses_hook_plan_without_owner_opt_in(project: Path, world: _World) -> None:
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "sync": {
+                    "mode": "upsert",
+                    "hooks": {"pre_extract": [{"sql": "SELECT 1"}]},
+                },
+            }
+        )
+    )
+    _plan(project)
+
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 1
+    assert "--allow-hooks" in result.output
+    assert not list((project / ".drt" / "applied_plans").glob("*.json"))
+
+
+def test_apply_confirmation_lists_hook_phases(project: Path, world: _World) -> None:
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "sync": {
+                    "mode": "upsert",
+                    "hooks": {"post_load": [{"sql": "SELECT 1"}]},
+                },
+            }
+        )
+    )
+    _plan(project)
+    questions: list[str] = []
+
+    from drt.cli._apply_flow import apply_plan
+
+    outcome = apply_plan(
+        (project / "plan.json").read_text(),
+        project_dir=project,
+        confirm=lambda question: questions.append(question) or True,
+        allow_hooks=True,
+    )
+
+    assert outcome.applied is True
+    assert len(questions) == 1
+    assert "Hook phases to run: post_load" in questions[0]
+
+
+def test_apply_refuses_when_sealed_hook_binding_does_not_match_recomputed_plan(
+    project: Path, world: _World
+) -> None:
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "sync": {"mode": "upsert", "hooks": {"pre_extract": [{"sql": "SELECT 1"}]}},
+            }
+        )
+    )
+    _plan(project)
+    _forge(project, lambda doc: doc["hooks"].update(phases=["post_load"]))
+
+    from drt.cli._apply_flow import ApplyRefused, apply_plan
+
+    with pytest.raises(ApplyRefused, match="hook configuration differs"):
+        apply_plan(
+            (project / "plan.json").read_text(),
+            project_dir=project,
+            approved=True,
+            allow_hooks=True,
+        )
+    assert _writes(world) == []
+
+
+def test_apply_marks_claim_failed_when_source_hook_reverification_cannot_run(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.cli import _plan_runner
+    from drt.engine import sync as sync_module
+    from drt.sources.base import HookStatementOutcome
+
+    (project / "drt_project.yml").write_text(
+        yaml.dump(
+            {
+                "name": "t",
+                "version": "0.1",
+                "profile": "default",
+                "on_run_start": [{"sql": "SELECT 1"}],
+                "on_run_end": [{"sql": "SELECT 2"}],
+            }
+        )
+    )
+
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "sync": {"mode": "upsert", "hooks": {"pre_extract": [{"sql": "SELECT 1"}]}},
+            }
+        )
+    )
+    plan = _plan(project)
+    monkeypatch.setattr(
+        sync_module,
+        "execute_pre_extract_hook",
+        lambda **_kwargs: [HookStatementOutcome("pre_extract", 1, "success", 0.0)],
+    )
+    real_compute_plan = _plan_runner.compute_plan
+    calls = 0
+
+    def compute_plan_then_fail(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise _plan_runner.PlanCliError("reverification backend unavailable")
+        return real_compute_plan(*args, **kwargs)
+
+    monkeypatch.setattr(_plan_runner, "compute_plan", compute_plan_then_fail)
+    phases: list[str] = []
+
+    def record_project_hook(*_args: Any, **kwargs: Any) -> list[Any]:
+        phase = kwargs["phase"]
+        phases.append(phase)
+        if phase == "on_run_end":
+            raise RuntimeError("end hook failed")
+        return []
+
+    monkeypatch.setattr("drt.engine.run_hooks.run_project_hook", record_project_hook)
+
+    from drt.cli._apply_flow import ApplyRefused, apply_plan
+
+    with pytest.raises(
+        ApplyRefused,
+        match="reverification backend unavailable.*hooks already ran and will run again",
+    ):
+        apply_plan(
+            (project / "plan.json").read_text(),
+            project_dir=project,
+            approved=True,
+            allow_hooks=True,
+        )
+    claim = json.loads((project / ".drt" / "applied_plans" / f"{plan['plan_id']}.json").read_text())
+    assert claim["state"] == "failed"
+    assert _writes(world) == []
+    assert phases == ["on_run_start", "on_run_end"]
+
+
+@pytest.mark.parametrize(
+    "interruption",
+    [KeyboardInterrupt(), SystemExit("stop"), _OtherBaseException("stop")],
+)
+def test_apply_re_raises_interruption_after_source_hooks_and_runs_end_once(
+    project: Path,
+    world: _World,
+    monkeypatch: pytest.MonkeyPatch,
+    interruption: BaseException,
+) -> None:
+    from drt.cli import _plan_runner
+    from drt.engine import sync as sync_module
+    from drt.sources.base import HookStatementOutcome
+
+    (project / "drt_project.yml").write_text(
+        yaml.dump(
+            {
+                "name": "t",
+                "version": "0.1",
+                "profile": "default",
+                "on_run_start": [{"sql": "SELECT 1"}],
+                "on_run_end": [{"sql": "SELECT 2"}],
+            }
+        )
+    )
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "sync": {"mode": "upsert", "hooks": {"pre_extract": [{"sql": "SELECT 1"}]}},
+            }
+        )
+    )
+    plan = _plan(project)
+    monkeypatch.setattr(
+        sync_module,
+        "execute_pre_extract_hook",
+        lambda **_kwargs: [HookStatementOutcome("pre_extract", 1, "success", 0.0)],
+    )
+    real_compute_plan = _plan_runner.compute_plan
+    calls = 0
+
+    def compute_plan_then_interrupt(*args: Any, **kwargs: Any) -> Any:
+        nonlocal calls
+        calls += 1
+        if calls == 2:
+            raise interruption
+        return real_compute_plan(*args, **kwargs)
+
+    monkeypatch.setattr(_plan_runner, "compute_plan", compute_plan_then_interrupt)
+    phases: list[str] = []
+    monkeypatch.setattr(
+        "drt.engine.run_hooks.run_project_hook",
+        lambda *_args, **kwargs: phases.append(kwargs["phase"]) or [],
+    )
+
+    from drt.cli._apply_flow import apply_plan
+
+    with pytest.raises(type(interruption)) as raised:
+        apply_plan(
+            (project / "plan.json").read_text(),
+            project_dir=project,
+            approved=True,
+            allow_hooks=True,
+        )
+
+    assert raised.value is interruption
+    claim = json.loads((project / ".drt" / "applied_plans" / f"{plan['plan_id']}.json").read_text())
+    assert claim["state"] == "failed"
+    assert _writes(world) == []
+    assert phases == ["on_run_start", "on_run_end"]
+
+
+def test_apply_runs_on_run_end_once_after_failed_sync(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project / "drt_project.yml").write_text(
+        yaml.dump(
+            {
+                "name": "t",
+                "version": "0.1",
+                "profile": "default",
+                "on_run_start": [{"sql": "SELECT 1"}],
+                "on_run_end": [{"sql": "SELECT 2"}],
+            }
+        )
+    )
+    _plan(project)
+    world.fail_writes = True
+    phases: list[str] = []
+
+    def record_project_hook(*_args: Any, **kwargs: Any) -> list[Any]:
+        phases.append(kwargs["phase"])
+        return []
+
+    monkeypatch.setattr("drt.engine.run_hooks.run_project_hook", record_project_hook)
+
+    from drt.cli._apply_flow import apply_plan
+
+    outcome = apply_plan(
+        (project / "plan.json").read_text(),
+        project_dir=project,
+        approved=True,
+        allow_hooks=True,
+    )
+
+    assert outcome.applied is True
+    assert outcome.had_error is True
+    assert phases == ["on_run_start", "on_run_end"]
+
+
+def test_apply_post_load_failure_explains_operator_recovery(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.engine import sync as sync_module
+    from drt.sources.base import HookStatementOutcome, SqlHookExecutionError
+
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "sync": {"mode": "upsert", "hooks": {"post_load": [{"sql": "SELECT 1"}]}},
+            }
+        )
+    )
+    _plan(project)
+
+    original_run_sync = sync_module.run_sync
+
+    def fail_post_load(*args: Any, **kwargs: Any) -> Any:
+        if args[5]:
+            return original_run_sync(*args, **kwargs)
+        error = SqlHookExecutionError(
+            HookStatementOutcome("post_load", 1, "failed", 0.0, "hook_timed_out")
+        )
+        setattr(
+            error,
+            "_drt_hook_failure",
+            {
+                "status": "partial",
+                "rows_synced": 2,
+                "hook_outcomes": [error.outcome.to_safe_dict()],
+            },
+        )
+        raise error
+
+    monkeypatch.setattr(sync_module, "run_sync", fail_post_load)
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve", "--allow-hooks"])
+
+    assert result.exit_code == 1, result.output
+    assert "Destination rows are already committed" in result.output
+    assert "run `drt run` for this sync" in result.output
+
+
 def test_non_exact_apply_still_installs_configured_dlq_observer(
     project: Path, world: _World
 ) -> None:
@@ -455,7 +925,7 @@ def test_exact_apply_preserves_post_transform_payload_with_column_contract(
     assert loaded_rows == planned_rows
 
 
-def test_noop_exact_apply_deletes_payload_after_success(
+def test_noop_exact_apply_preserves_payload(
     project: Path,
     world: _World,
     monkeypatch: pytest.MonkeyPatch,
@@ -470,7 +940,7 @@ def test_noop_exact_apply_deletes_payload_after_success(
 
     assert result.exit_code == 0, result.output
     assert "nothing to apply" in result.output
-    assert not (project / "plan.json.payload").exists()
+    assert (project / "plan.json.payload").exists()
 
 
 def test_exact_apply_does_not_pass_configured_ledger_to_delivery(
@@ -1378,6 +1848,33 @@ def test_plan_without_changes_applies_nothing(project: Path, world: _World) -> N
     assert _writes(world) == []
 
 
+def test_hook_bearing_noop_apply_says_hooks_were_not_run(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project / "drt_project.yml").write_text(
+        yaml.dump(
+            {
+                "name": "t",
+                "version": "0.1",
+                "profile": "default",
+                "on_run_start": [{"sql": "SELECT 1"}],
+            }
+        )
+    )
+    world.added.clear()
+    _plan(project)
+
+    monkeypatch.setattr(
+        "drt.engine.run_hooks.run_project_hook",
+        lambda *_args, **_kwargs: pytest.fail("no-op apply must not run hooks"),
+    )
+    result = runner.invoke(app, ["apply", "plan.json", "--auto-approve"])
+
+    assert result.exit_code == 0, result.output
+    assert "Configured hooks were not run" in result.output
+    assert _writes(world) == []
+
+
 def test_bad_options_and_missing_file(project: Path) -> None:
     assert runner.invoke(app, ["apply", "nope.json"]).exit_code == 1
     _plan(project)
@@ -1945,3 +2442,10 @@ def test_declining_the_prompt_is_aborted_not_an_error(
     assert result.exit_code == 1
     assert "Aborted. Nothing was written." in result.output
     assert "Error" not in result.output
+
+
+@pytest.mark.parametrize("status", ["failed", "timeout", "unknown"])
+def test_every_unsuccessful_post_load_outcome_gets_apply_recovery_advice(status: str) -> None:
+    from drt.cli.commands.run import _is_failed_post_load
+
+    assert _is_failed_post_load({"hook_outcomes": [{"phase": "post_load", "status": status}]})
