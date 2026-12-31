@@ -231,7 +231,10 @@ call/input/output budget before generation, and validates both bounded chunk
 outputs and the configured final schema. It has no state, destination, artifact,
 retry, or lifecycle behavior. No provider client is called by dry-run, and a
 real `drt run` still refuses before source extraction; narrative generation and
-delivery remain later ADR 0032 slices.
+delivery remain later ADR 0032 slices. Data-dependent templates can render a
+larger final request after real chunk outputs are available; drt refuses that
+final call when it exceeds the size reserved during planning, even if chunk
+calls have already been spent.
 
 ### Repository prompt files
 

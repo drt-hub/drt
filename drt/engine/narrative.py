@@ -607,7 +607,14 @@ def execute_narrative_request_plan(
         if not chunk_outputs
         else _final_request_with_outputs(plan, sync_config, narrative_client, chunk_outputs)
     )
-    serialized_ai_request_bytes(final_request)
+    final_serialized_bytes = serialized_ai_request_bytes(final_request)
+    reserved_final_bytes = serialized_ai_request_bytes(plan.final_request)
+    if final_serialized_bytes > reserved_final_bytes:
+        raise NarrativeEngineError(
+            "sync.ai.narrative final request exceeded its reserved size before model spend: "
+            f"{final_serialized_bytes} serialized request bytes exceeds "
+            f"reserved_final_bytes={reserved_final_bytes}."
+        )
     outcome = narrative_client.generate(final_request)
     if outcome.usage is not None:
         narrative_client.report_usage(outcome.usage)

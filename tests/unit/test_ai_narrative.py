@@ -602,6 +602,30 @@ def test_narrative_plan_splits_by_bytes_and_executes_validated_reduce(
     assert "The values are stable." not in client.requests[-1].prompt
 
 
+def test_narrative_execution_refuses_data_dependent_final_request_after_chunks() -> None:
+    template = (
+        "{% if chunks[0].summary is defined and "
+        "chunks[0].summary.observations[0]|length == 64 %}short{% elif "
+        'chunks[0].summary is defined %}{{ "x" * 5000 }}{% endif %}'
+    )
+    sync = _sync(prompt=template)
+    assert sync.sync.ai is not None and sync.sync.ai.narrative is not None
+    snapshot = materialize_narrative_snapshot(
+        [{"report_week": "2026-12-29"}, {"report_week": "2026-12-30"}],
+        sync.sync.ai.narrative,
+    )
+    chunk_output = {"observations": ["bounded"], "source_refs": ["row:0"]}
+    client = _NarrativeSequenceClient(
+        [AiOutcome("success", output=chunk_output), AiOutcome("success", output={})]
+    )
+
+    plan = build_narrative_request_plan(snapshot, sync, client)
+
+    with pytest.raises(NarrativeEngineError, match="exceeded its reserved size"):
+        execute_narrative_request_plan(plan, sync, client)
+    assert client.generated == 1
+
+
 def test_narrative_plan_repr_hides_rows_and_rendered_requests() -> None:
     sync = _sync()
     assert sync.sync.ai is not None and sync.sync.ai.narrative is not None
