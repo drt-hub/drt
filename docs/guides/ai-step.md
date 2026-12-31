@@ -18,6 +18,54 @@ configured state's atomic AI sidecar.
 Batch mode also refuses `sync.match_policy` other than `upsert`, because a
 skipped row would discard its paid result.
 
+### Tune a realtime step with `drt ai-preview`
+
+Use the explicit, spend-bearing CLI command when tuning a prompt or
+`output_schema`:
+
+```bash
+drt ai-preview classify_users --rows 5
+drt ai-preview classify_users --rows 3 --output json
+```
+
+`claude_code` is not supported by `ai-preview`, because its output cannot be capped per call.
+
+The default sample is 5 rows and the hard maximum is 20. `--rows` caps model
+calls and rows read from the returned result. Each selected row gets exactly
+one provider attempt; preview never retries, even when the sync retry policy
+allows retries. It does not add a SQL limit: the source query still runs as it
+would for `drt run`, so a warehouse may scan and bill the full query.
+Destination lookup tables are read as they are for `drt run`. The command
+accepts only `sync.ai.mode: realtime`; it rejects batch mode and
+`sync.ai.narrative` before reading the source or calling a provider.
+It uses the real row order:
+
+```text
+lookups → computed_fields → field_mappings → sync.mask → prompt → model → row.ai
+```
+
+This means values added by a destination lookup and values renamed by a field
+mapping are available to the prompt, while configured masked values remain
+masked. The command preflights the selected rows before the first generation,
+enforces `sync.ai.max_rows` and `sync.ai.max_input_tokens`, and sends the
+configured `sync.ai.max_output_tokens` on every request. Provider output is
+validated against `sync.ai.output_schema`.
+
+Preview output is terminal-only: text mode renders a small table and
+`--output json` renders one JSON object. Prompts, source rows and model output
+are not logged or persisted. The command never calls a destination load or
+finalizer, state/watermark/AI sidecar, DLQ, or history write, and it runs no
+hooks. It does read the source and any destination lookup tables, and those
+reads can still incur the normal warehouse/database cost. For cursor-based
+incremental syncs it reads the existing watermark and applies the same
+filtering as `drt run`; it never writes the watermark. Incremental snapshot-diff
+and windowed-backfill modes are refused because their normal run lifecycle
+cannot be reproduced cleanly by this command.
+
+This is intentionally a CLI-only gap. It is not exposed through MCP because
+it performs explicit model generation and displays potentially sensitive
+output directly to the operator who opted in.
+
 ## Delivering a row when AI fails
 
 The default is fail-closed:
