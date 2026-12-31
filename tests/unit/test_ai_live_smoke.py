@@ -351,7 +351,8 @@ def test_whole_smoke_passes_against_a_loopback_provider(
                 "--yes-spend",
                 "--include-batch",
                 "--batch-wait-seconds",
-                "2",
+                # An upper bound, not a sleep: a slow runner needs the headroom.
+                "60",
                 "--report-dir",
                 str(tmp_path),
             ]
@@ -364,7 +365,7 @@ def test_whole_smoke_passes_against_a_loopback_provider(
     statuses = {item["name"]: item["status"] for item in report["results"]}
     assert exit_code == 0, statuses
     assert statuses.pop("429 rate-limit behavior") == "INCONCLUSIVE"
-    assert set(statuses.values()) == {"PASS"}, statuses
+    assert {k: v for k, v in statuses.items() if v != "PASS"} == {}
     refusal = next(item for item in report["results"] if "refusal" in item["name"])
     assert "destination rows=0" in refusal["evidence"]
     assert "DLQ rows=1" in refusal["evidence"]
@@ -409,5 +410,5 @@ def test_openai_smoke_uses_only_the_explicit_loopback_test_endpoint(
     statuses = {item["name"]: item["status"] for item in report["results"]}
     assert exit_code == 0, statuses
     assert statuses.pop("429 rate-limit behavior") == "INCONCLUSIVE"
-    assert set(statuses.values()) == {"PASS"}, statuses
+    assert {k: v for k, v in statuses.items() if v != "PASS"} == {}
     assert _FakeOpenAI.generations == ai_live_smoke.MAX_GENERATIONS
