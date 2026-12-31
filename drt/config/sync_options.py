@@ -517,6 +517,9 @@ class MetadataColumnsConfig(BaseModel):
     - ``sync_name`` — the sync's own name, off by default; useful once
       multiple syncs write into a shared table and rows need to name their
       owner.
+    - ``ai_provider`` / ``ai_model`` / ``ai_template_hash`` /
+      ``ai_generated_at`` — per-row provenance for ``sync.ai`` output. These
+      are null for legacy cache entries whose sidecar predates provenance.
 
     Requires the target column to already exist on the destination — this
     is dict enrichment, not DDL. A destination without that column fails the
@@ -526,6 +529,10 @@ class MetadataColumnsConfig(BaseModel):
     synced_at: str | None = None
     run_id: str | None = None
     sync_name: str | None = None
+    ai_provider: str | None = None
+    ai_model: str | None = None
+    ai_template_hash: str | None = None
+    ai_generated_at: str | None = None
 
     @model_validator(mode="after")
     def _check_no_blank_or_duplicate_targets(self) -> MetadataColumnsConfig:
@@ -535,6 +542,10 @@ class MetadataColumnsConfig(BaseModel):
                 ("synced_at", self.synced_at),
                 ("run_id", self.run_id),
                 ("sync_name", self.sync_name),
+                ("ai_provider", self.ai_provider),
+                ("ai_model", self.ai_model),
+                ("ai_template_hash", self.ai_template_hash),
+                ("ai_generated_at", self.ai_generated_at),
             )
             if v is not None
         ]
@@ -1382,6 +1393,20 @@ class SyncConfig(BaseModel):
         """Reserve the nested ``row.ai`` output namespace before extraction."""
         ai = self.sync.ai
         if ai is None:
+            metadata_columns = self.sync.metadata_columns
+            if metadata_columns is not None and any(
+                getattr(metadata_columns, name) is not None
+                for name in (
+                    "ai_provider",
+                    "ai_model",
+                    "ai_template_hash",
+                    "ai_generated_at",
+                )
+            ):
+                raise ValueError(
+                    "sync.metadata_columns ai_* fields require sync.ai; "
+                    "configure sync.ai or remove the AI provenance columns."
+                )
             return self
         if ai.mode == "batch" and self.sync.hooks is not None:
             raise ValueError(
@@ -1458,6 +1483,10 @@ class SyncConfig(BaseModel):
                     metadata_columns.synced_at,
                     metadata_columns.run_id,
                     metadata_columns.sync_name,
+                    metadata_columns.ai_provider,
+                    metadata_columns.ai_model,
+                    metadata_columns.ai_template_hash,
+                    metadata_columns.ai_generated_at,
                 )
                 if value is not None
             )

@@ -94,6 +94,9 @@ _NON_DELIVERY_OPTIONS = {
     "rate_limit",
     "retry",
     "watermark",
+    # Per-row provenance is destination payload metadata, not part of the
+    # provider request or a paid-batch recovery identity.
+    "metadata_columns",
 }
 
 
@@ -283,6 +286,7 @@ class AiBatchLifecycle:
         stop_event: threading.Event | None,
         prompt_template: str | None = None,
         prompt_source: dict[str, Any] | None = None,
+        template_hash: str | None = None,
         delivery_scope: dict[str, Any] | None = None,
         estimate_tokens: Callable[[AiRequest], int] | None = None,
         clock: Callable[[], datetime] | None = None,
@@ -318,6 +322,7 @@ class AiBatchLifecycle:
         self.lease_seconds = 300.0
         self.prompt_template = prompt_template if prompt_template is not None else config.prompt
         self.prompt_source = prompt_source
+        self.template_hash = template_hash
         self.config_fingerprint = batch_config_fingerprint(config, prompt_source, delivery_scope)
         self.estimate_tokens = estimate_tokens or adapter.estimate_tokens
         self.owner = f"drt-run:{run_id}"
@@ -378,7 +383,7 @@ class AiBatchLifecycle:
                 ):
                     enriched = dict(row.row)
                     enriched["ai"] = dict(cached.output)
-                    cached_rows.append(AiBatchOutputRow(enriched, row.cursor, identity, None))
+                    cached_rows.append(AiBatchOutputRow(enriched, row.cursor, identity, cached))
                     continue
             estimate = self.estimate_tokens(request)
             if estimate < 0:
@@ -587,6 +592,7 @@ class AiBatchLifecycle:
                 enriched = dict(row)
                 enriched["ai"] = dict(outcome.output)
                 identity = entry.identity_hash.removeprefix("sha256:")
+                generated_at = self._now().isoformat()
                 successes.append(
                     AiBatchOutputRow(
                         enriched,
@@ -600,7 +606,11 @@ class AiBatchLifecycle:
                                 )
                             ),
                             dict(outcome.output),
-                            self._now().isoformat(),
+                            generated_at,
+                            self.config.provider,
+                            outcome.response_model,
+                            self.template_hash,
+                            generated_at,
                         ),
                     )
                 )

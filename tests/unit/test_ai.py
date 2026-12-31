@@ -899,6 +899,97 @@ def test_realtime_run_masks_then_merges_ai_output_before_destination_write(
     assert client.generated == 1
 
 
+def test_realtime_ai_metadata_records_response_and_static_template_provenance(
+    tmp_path: Path,
+) -> None:
+    sync = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "sync": {
+                "metadata_columns": {
+                    "ai_provider": "_ai_provider",
+                    "ai_model": "_ai_model",
+                    "ai_template_hash": "_ai_template_hash",
+                    "ai_generated_at": "_ai_generated_at",
+                },
+                "ai": _ai(prompt="classify {{ row.name }}", key="id"),
+            },
+        }
+    )
+    destination = _Destination()
+    result = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}, {"id": 2, "name": "Bob"}]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=FakeAiClient(
+            outcome=AiOutcome("success", output={"label": "safe"}, response_model="served-model")
+        ),
+        allow_ai_execution=True,
+    )
+
+    assert result.success == 2
+    rows = destination.calls[0]
+    assert all(row["_ai_provider"] == "anthropic" for row in rows)
+    assert all(row["_ai_model"] == "served-model" for row in rows)
+    assert len({row["_ai_template_hash"] for row in rows}) == 1
+    assert all(isinstance(row["_ai_template_hash"], str) for row in rows)
+    assert len(rows[0]["_ai_template_hash"]) == 64
+    assert all(isinstance(row["_ai_generated_at"], str) for row in rows)
+    assert all(row["_ai_generated_at"] != row.get("synced_at") for row in rows)
+
+
+def test_skip_unchanged_keeps_original_ai_metadata(tmp_path: Path) -> None:
+    sync = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "sync": {
+                "metadata_columns": {
+                    "ai_provider": "_ai_provider",
+                    "ai_model": "_ai_model",
+                    "ai_template_hash": "_ai_template_hash",
+                    "ai_generated_at": "_ai_generated_at",
+                },
+                "ai": _ai(prompt="classify {{ row.name }}", key="id", skip_unchanged=True),
+            },
+        }
+    )
+    profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
+    first_destination = _Destination()
+    run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        first_destination,
+        profile,
+        tmp_path,
+        ai_client=FakeAiClient(
+            outcome=AiOutcome("success", output={"label": "safe"}, response_model="first-model")
+        ),
+        allow_ai_execution=True,
+    )
+    first = first_destination.calls[0][0]
+
+    second_destination = _Destination()
+    second = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        second_destination,
+        profile,
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "wrong"})),
+        allow_ai_execution=True,
+    )
+
+    assert second.ai_rows_skipped_unchanged == 1
+    assert second_destination.calls[0][0]["_ai_model"] == first["_ai_model"] == "first-model"
+    assert second_destination.calls[0][0]["_ai_generated_at"] == first["_ai_generated_at"]
+
+
 def test_ai_skip_unchanged_reuses_cached_row_output_without_model_spend(tmp_path: Path) -> None:
     sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="classify {{ row.name }}"))
     first_client = FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"}))

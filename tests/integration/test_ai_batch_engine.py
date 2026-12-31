@@ -361,6 +361,58 @@ def test_anthropic_batch_engine_uses_masked_rows_and_duckdb(
     assert "raw-secret" not in json.dumps(payload)
 
 
+def test_anthropic_batch_engine_writes_nullable_ai_provenance_columns(tmp_path: Path) -> None:
+    database = tmp_path / "batch-provenance.duckdb"
+    connection = duckdb.connect(str(database))
+    try:
+        connection.execute(
+            "CREATE TABLE users ("
+            "id INTEGER PRIMARY KEY, secret VARCHAR, ai JSON, "
+            "ai_provider VARCHAR, ai_model VARCHAR, ai_template_hash VARCHAR, "
+            "ai_generated_at VARCHAR)"
+        )
+    finally:
+        connection.close()
+
+    sync = _incremental_sync(
+        database,
+        metadata_columns={
+            "ai_provider": "ai_provider",
+            "ai_model": "ai_model",
+            "ai_template_hash": "ai_template_hash",
+            "ai_generated_at": "ai_generated_at",
+        },
+    )
+    handler, _ = _batch_handler([])
+    _run_recovery_case(tmp_path, sync, _adapter(handler), rows=[{"id": 1, "secret": "one"}])
+
+    connection = duckdb.connect(str(database))
+    try:
+        row = connection.execute(
+            "SELECT ai_provider, ai_model, ai_template_hash, ai_generated_at FROM users"
+        ).fetchone()
+    finally:
+        connection.close()
+    assert row[0] == "anthropic"
+    assert row[1] is None
+    assert isinstance(row[2], str) and len(row[2]) == 64
+    assert isinstance(row[3], str)
+
+
+def test_ai_provenance_metadata_does_not_change_batch_fingerprint(tmp_path: Path) -> None:
+    database = tmp_path / "fingerprint.duckdb"
+    base = _incremental_sync(database)
+    changed = _incremental_sync(database, metadata_columns={"ai_model": "ai_model"})
+    assert base.sync.ai is not None and changed.sync.ai is not None
+    assert sync_module.batch_config_fingerprint(
+        base.sync.ai,
+        delivery_scope=batch_delivery_scope(base),
+    ) == sync_module.batch_config_fingerprint(
+        changed.sync.ai,
+        delivery_scope=batch_delivery_scope(changed),
+    )
+
+
 def _prepare_database(path: Path) -> None:
     connection = duckdb.connect(str(path))
     try:
