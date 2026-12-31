@@ -37,6 +37,7 @@ from drt.ai import (
     redact_prompt_preview,
 )
 from drt.ai.providers.claude_code import claude_code_runtime_fingerprint
+from drt.config.ai import validate_ai_on_failure_config
 from drt.config.ai_prompt import (
     PromptFileInfo,
     context_descriptors,
@@ -2036,6 +2037,7 @@ def run_sync(
     # always fails closed before provider spend.
     ai_config = sync.sync.ai
     if ai_config is not None and ai_config.on_failure == "deliver_without_ai":
+        validate_ai_on_failure_config(ai_config)
         validate_ai_degraded_destination(ai_config, sync.destination)
         validate_ai_compatibility(ai_config, sync.sync.mode, sync.destination)
         if isinstance(destination, StagedDestination):

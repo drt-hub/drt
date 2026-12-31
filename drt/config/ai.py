@@ -578,18 +578,7 @@ class AiConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_provider_config(self) -> AiConfig:
-        if self.on_failure == "deliver_without_ai" and self.deliver_if is not None:
-            raise ValueError(
-                "sync.ai.deliver_if cannot be combined with "
-                "sync.ai.on_failure: deliver_without_ai; a failed AI call has no "
-                "condition value to evaluate."
-            )
-        if self.on_failure == "deliver_without_ai" and self.output_columns:
-            raise ValueError(
-                "sync.ai.output_columns cannot be combined with "
-                "sync.ai.on_failure: deliver_without_ai; degraded rows do not have "
-                "safely renderable mapped output columns."
-            )
+        validate_ai_on_failure_config(self)
         if self.deliver_if is not None:
             properties = self.output_schema.get("properties")
             required = self.output_schema.get("required")
@@ -767,6 +756,22 @@ class AiConfig(BaseModel):
         if default_api_key_env is not None and not self.auth.model_fields_set:
             self.auth = self.auth.model_copy(update={"api_key_env": default_api_key_env})
         return self
+
+
+def validate_ai_on_failure_config(ai: AiConfig) -> None:
+    """Reject AI output features that cannot be evaluated for degraded rows."""
+    if ai.on_failure == "deliver_without_ai" and ai.deliver_if is not None:
+        raise ValueError(
+            "sync.ai.deliver_if cannot be combined with "
+            "sync.ai.on_failure: deliver_without_ai; a failed AI call has no "
+            "condition value to evaluate."
+        )
+    if ai.on_failure == "deliver_without_ai" and ai.output_columns:
+        raise ValueError(
+            "sync.ai.output_columns cannot be combined with "
+            "sync.ai.on_failure: deliver_without_ai; degraded rows do not have "
+            "safely renderable mapped output columns."
+        )
 
 
 def _validate_ai_base_url(value: str, *, allow_private_hosts: bool = False) -> None:

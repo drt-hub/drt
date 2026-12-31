@@ -38,7 +38,7 @@ from drt.ai import (
     redact_prompt_preview,
 )
 from drt.cli.output import print_dry_run_summary
-from drt.config.ai import AiAuthConfig, AiConfig
+from drt.config.ai import AiAuthConfig, AiConfig, AiDeliverIfConfig
 from drt.config.credentials import BigQueryProfile
 from drt.config.destinations_saas import (
     DiscordDestinationConfig,
@@ -4515,6 +4515,82 @@ def test_engine_rejects_unsupported_deliver_without_ai_destination_after_model_c
             ai_client=FakeAiClient(estimated_tokens=1),
             allow_ai_execution=True,
         )
+
+
+def test_engine_rejects_deliver_if_with_deliver_without_ai_after_model_copy(
+    tmp_path: Path,
+) -> None:
+    base = _sync(**_ai())
+    ai = base.sync.ai
+    assert ai is not None
+    sync = base.model_copy(
+        update={
+            "sync": base.sync.model_copy(
+                update={
+                    "ai": ai.model_copy(
+                        update={
+                            "on_failure": "deliver_without_ai",
+                            "deliver_if": AiDeliverIfConfig(path="label", equals="keep"),
+                        }
+                    )
+                }
+            )
+        }
+    )
+    source = _Source([{"id": 1}])
+    client = FakeAiClient()
+
+    with pytest.raises(ValueError, match="deliver_if.*deliver_without_ai"):
+        run_sync(
+            sync,
+            source,
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            ai_client=client,
+            allow_ai_execution=True,
+        )
+
+    assert source.extract_calls == 0
+    assert client.generated == 0
+
+
+def test_engine_rejects_output_columns_with_deliver_without_ai_after_model_copy(
+    tmp_path: Path,
+) -> None:
+    base = _sync(**_ai())
+    ai = base.sync.ai
+    assert ai is not None
+    sync = base.model_copy(
+        update={
+            "sync": base.sync.model_copy(
+                update={
+                    "ai": ai.model_copy(
+                        update={
+                            "on_failure": "deliver_without_ai",
+                            "output_columns": {"label": "ai_label"},
+                        }
+                    )
+                }
+            )
+        }
+    )
+    source = _Source([{"id": 1}])
+    client = FakeAiClient()
+
+    with pytest.raises(ValueError, match="output_columns.*deliver_without_ai"):
+        run_sync(
+            sync,
+            source,
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            ai_client=client,
+            allow_ai_execution=True,
+        )
+
+    assert source.extract_calls == 0
+    assert client.generated == 0
 
 
 def test_ai_rejects_incremental_append_only_destination() -> None:
