@@ -45,6 +45,39 @@ def test_generated_ai_requires_plain_overwrite_for_ai() -> None:
         ensure_ai_review_write_policy(SyncOptions(write_policy_overrides={"ai": "fill_empty"}))
 
 
+def test_generated_ai_requires_plain_overwrite_for_mapped_outputs() -> None:
+    options = SyncOptions(
+        write_policy_overrides={"ai_label": "fill_empty"},
+        ai={
+            "provider": "anthropic",
+            "model": "test",
+            "prompt": "{{ row.name }}",
+            "output_schema": {"type": "object", "properties": {"label": {"type": "string"}}},
+            "output_columns": {"label": "ai_label"},
+            "include_ai": False,
+        },
+    )
+
+    with pytest.raises(ValueError, match="ai_label"):
+        ensure_ai_review_write_policy(options)
+
+
+def test_generated_ai_omits_reserved_column_when_include_ai_is_false() -> None:
+    options = SyncOptions(
+        write_policy_overrides={"ai": "fill_empty"},
+        ai={
+            "provider": "anthropic",
+            "model": "test",
+            "prompt": "{{ row.name }}",
+            "output_schema": {"type": "object", "properties": {"label": {"type": "string"}}},
+            "output_columns": {"label": "ai_label"},
+            "include_ai": False,
+        },
+    )
+
+    ensure_ai_review_write_policy(options)
+
+
 def test_default_fill_empty_with_an_overwrite_override() -> None:
     options = SyncOptions(
         write_policy="fill_empty", write_policy_overrides={"lifecycle_stage": "overwrite"}

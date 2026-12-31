@@ -1126,6 +1126,107 @@ def test_ai_plan_generation_uses_fake_provider_and_captures_row_ai(
     ]
 
 
+def test_ai_plan_rejects_mapped_fill_empty_before_provider_call_with_duckdb(
+    tmp_path: Path,
+) -> None:
+    duckdb = pytest.importorskip("duckdb")
+    from drt.destinations.duckdb import DuckDBDestination
+
+    database = tmp_path / "review-policy.duckdb"
+    with duckdb.connect(str(database)) as connection:
+        connection.execute(
+            "CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR, ai_label VARCHAR)"
+        )
+
+    sync = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT 1",
+            "destination": {
+                "type": "duckdb",
+                "database": str(database),
+                "table": "users",
+                "mode": "merge",
+                "upsert_key": ["id"],
+            },
+            "sync": {
+                "write_policy_overrides": {"ai_label": "fill_empty"},
+                "ai": _ai(output_columns={"label": "ai_label"}, include_ai=False),
+            },
+        }
+    )
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"}))
+
+    with pytest.raises(ValueError, match="ai_label"):
+        run_sync(
+            sync,
+            _Source([{"id": 1, "name": "Ada", "email": "ada@example.com"}]),
+            DuckDBDestination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            dry_run=True,
+            ai_client=client,
+            allow_ai_execution=True,
+            ai_entry_point="plan",
+            generate_ai=True,
+        )
+
+    assert client.generated == 0
+
+
+def test_ai_plan_rejects_missing_mapped_duckdb_column_before_provider_call(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    duckdb = pytest.importorskip("duckdb")
+    from drt.destinations.duckdb import DuckDBDestination
+    from drt.engine import diff as diff_module
+
+    database = tmp_path / "missing-output-column.duckdb"
+    with duckdb.connect(str(database)) as connection:
+        connection.execute("CREATE TABLE users (id INTEGER PRIMARY KEY, name VARCHAR)")
+
+    sync = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT 1",
+            "destination": {
+                "type": "duckdb",
+                "database": str(database),
+                "table": "users",
+                "mode": "merge",
+                "upsert_key": ["id"],
+            },
+            "sync": {"ai": _ai(output_columns={"label": "ai_label"}, include_ai=False)},
+        }
+    )
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"}))
+    probed: list[dict[str, Any]] = []
+    real_compute_diff = diff_module.compute_diff
+
+    def capture_probe(records: list[dict[str, Any]], *args: Any, **kwargs: Any) -> Any:
+        probed.extend(dict(record) for record in records)
+        return real_compute_diff(records, *args, **kwargs)
+
+    monkeypatch.setattr(diff_module, "compute_diff", capture_probe)
+
+    with pytest.raises(ValueError, match="No model call was made"):
+        run_sync(
+            sync,
+            _Source([{"id": 1, "name": "Ada", "email": "ada@example.com"}]),
+            DuckDBDestination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            dry_run=True,
+            ai_client=client,
+            allow_ai_execution=True,
+            ai_entry_point="plan",
+            generate_ai=True,
+        )
+
+    assert client.generated == 0
+    assert probed == [{"id": 1, "name": "Ada", "email": "ada@example.com", "ai_label": None}]
+
+
 def test_ai_plan_review_and_payload_capture_mapped_output_columns(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -917,13 +917,23 @@ class SyncOptions(BaseModel):
 
 def ensure_ai_review_write_policy(sync_options: Any) -> None:
     """Refuse reviewed AI output when the destination may keep its old value."""
-    if "ai" not in sync_options.fill_empty_columns({"ai"}, case_insensitive=True):
+    ai_config = getattr(sync_options, "ai", None)
+    output_columns = set(getattr(ai_config, "output_columns", {}).values())
+    if ai_config is None or getattr(ai_config, "include_ai", True):
+        output_columns.add("ai")
+    non_overwriting = sync_options.fill_empty_columns(output_columns, case_insensitive=True)
+    if not non_overwriting:
         return
+    if non_overwriting == {"ai"}:
+        columns = "the ai column"
+    else:
+        columns = "these AI output columns: " + ", ".join(sorted(non_overwriting))
     raise ValueError(
-        "sync.ai reviewed output requires plain overwrite for the ai column; "
+        "sync.ai reviewed output requires plain overwrite for "
+        f"{columns}; "
         "sync.write_policy or sync.write_policy_overrides would allow the destination "
-        "to keep an existing value. Remove fill_empty for ai before using --generate-ai "
-        "or apply --exact."
+        "to keep an existing value. Remove fill_empty before using --generate-ai or "
+        "apply --exact."
     )
 
 

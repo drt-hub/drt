@@ -1025,15 +1025,26 @@ def _ai_failure_message(config: Any, outcome: AiOutcome, *, row_ref: str | None 
 def _probe_plan_destination(records: list[dict[str, Any]], sync: SyncConfig) -> None:
     """Refuse an unplannable destination before any model call is paid for.
 
-    Reads the destination once with an empty stand-in for ``row.ai``, so a
-    missing table or column, or a column type the diff cannot compare, stops the
-    plan while it is still free.
+    Reads the destination once with empty stand-ins for AI output, so a missing
+    table or column, or a column type the diff cannot compare, stops the plan
+    while it is still free.
     """
     from drt.engine.diff import compute_diff
 
+    ai_config = sync.sync.ai
+    probe_records: list[dict[str, Any]] = []
+    for record in records:
+        probe = dict(record)
+        if ai_config is not None and ai_config.include_ai:
+            probe["ai"] = {}
+        else:
+            probe.pop("ai", None)
+        if ai_config is not None:
+            probe.update({column: None for column in ai_config.output_columns.values()})
+        probe_records.append(probe)
     try:
         result = compute_diff(
-            [{**record, "ai": {}} for record in records],
+            probe_records,
             sync.destination,
             sync.sync,
             limit=sys.maxsize,
