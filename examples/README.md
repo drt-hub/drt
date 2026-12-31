@@ -9,6 +9,7 @@ Ready-to-run drt configurations. Each directory is a self-contained project.
 | [quickstart](./quickstart/) | DuckDB | httpbin.org/post | **Start here** — zero external credentials |
 | [ai_enrich_dry_run](./ai_enrich_dry_run/) | DuckDB | JSONL file | AI prompt/token preview with spend guards; a real run needs `ANTHROPIC_API_KEY` |
 | [ai_table_narrative](./ai_table_narrative/) | DuckDB | DuckDB | SQL rollup → one AI explanation; keyed merge and `skip_unchanged` |
+| [ai_approval_gate](./ai_approval_gate/) | DuckDB | DuckDB | Two-sync review gate: enrich into JSON, then deliver only an approved value |
 | [pre_extract_hook](./pre_extract_hook/) | DuckDB | JSONL file | Refresh a DuckDB table in `sync.hooks.pre_extract` before extraction |
 | [duckdb_to_duckdb_merge](./duckdb_to_duckdb_merge/) | DuckDB | DuckDB | Local keyed merge into a pre-created table; zero external credentials |
 | [sqlserver_merge](./sqlserver_merge/) | DuckDB | SQL Server | Keyed merge; requires a SQL Server instance and env-var credentials |
