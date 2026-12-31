@@ -12,6 +12,7 @@ from drt.state._history_columns import (
     column_list_sql,
     decode_optional,
     encode_optional,
+    has_optional_value,
     resolve_optional_columns,
 )
 from drt.state.history import HistoryEntry
@@ -41,6 +42,12 @@ def test_encode_is_json_text_or_null_in_present_order() -> None:
     assert json.loads(encode_optional(_entry(guards=guards), ("guards",))[0] or "") == guards
     assert encode_optional(_entry(), ("guards",)) == [None]
     assert encode_optional(_entry(guards={"x": 1}), ()) == []
+
+
+def test_empty_hook_outcomes_are_absent_from_warehouse_history() -> None:
+    assert not has_optional_value(_entry(), "hook_outcomes")
+    entry = _entry(hook_outcomes=[{"phase": "pre_extract", "index": 1, "status": "success"}])
+    assert has_optional_value(entry, "hook_outcomes")
 
 
 @pytest.mark.parametrize(
@@ -105,7 +112,15 @@ def test_a_successful_add_is_reported_present_and_listing_failure_means_legacy(
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     added: list[str] = []
-    expected = ("guards", "plan_id", "approved_by", "exact", "ddl", "backfill")
+    expected = (
+        "guards",
+        "plan_id",
+        "approved_by",
+        "exact",
+        "ddl",
+        "backfill",
+        "hook_outcomes",
+    )
     assert resolve_optional_columns(lambda: ["sync_name"], added.append, table="t") == expected
     assert added == list(expected)
 

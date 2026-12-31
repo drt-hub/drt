@@ -181,15 +181,17 @@ def test_full_state_machine_scrubs_manifest_on_application(
     assert store.cleanup("enrich", config_fingerprint="fp-1").custom_id_manifest == {}
 
 
-def test_local_record_survives_a_new_store_instance_and_rejects_duplicate_create(
+def test_local_prepared_record_can_be_replaced_after_a_new_store_instance(
     tmp_path: Path,
 ) -> None:
-    LocalAiBatchStore(tmp_path).create_prepared(_record())
+    store = LocalAiBatchStore(tmp_path)
+    created = store.create_prepared(_record())
     resumed = LocalAiBatchStore(tmp_path).get("enrich", config_fingerprint="fp-1")
     assert resumed is not None
     assert next(iter(resumed.custom_id_manifest.values())).post_mask_row["email"] == "[REDACTED]"
-    with pytest.raises(AiBatchAlreadyExistsError):
-        LocalAiBatchStore(tmp_path).create_prepared(_record())
+    replaced = LocalAiBatchStore(tmp_path).create_prepared(_record())
+    assert replaced.state == "prepared"
+    assert replaced.fencing_token == created.fencing_token + 1
 
 
 def test_custom_ids_are_random_salted_and_bounded() -> None:
@@ -404,6 +406,54 @@ def test_expired_batch_is_terminal_until_explicitly_cleaned_up(
 
 
 @pytest.mark.parametrize("store_factory", ["local", "object"])
+def test_ended_batch_uses_provider_retention_window_for_recovery(
+    tmp_path: Path, store_factory: str
+) -> None:
+    store = (
+        LocalAiBatchStore(tmp_path)
+        if store_factory == "local"
+        else ObjectStoreAiBatchStore(MemoryObjectClient(), prefix="team")
+    )
+    start = datetime(2026, 12, 20, tzinfo=timezone.utc)
+    store.create_prepared(_record())
+    current = store.claim(
+        "enrich",
+        owner="worker",
+        lease_seconds=60,
+        config_fingerprint="fp-1",
+        fencing_token=store.get("enrich").fencing_token,  # type: ignore[union-attr]
+        now=start,
+    )
+    for state, batch_id in (
+        ("submitting", None),
+        ("accepted", "batch-1"),
+        ("in_progress", None),
+        ("ended", None),
+    ):
+        current = store.transition(
+            "enrich",
+            to_state=state,  # type: ignore[arg-type]
+            owner=_lease_owner(current),
+            config_fingerprint="fp-1",
+            fencing_token=current.fencing_token,
+            batch_id=batch_id,
+            now=start,
+        )
+
+    assert current.expires_at == "2027-01-18T00:00:00+00:00"
+    resumed = store.claim(
+        "enrich",
+        owner="recovery",
+        lease_seconds=60,
+        config_fingerprint="fp-1",
+        fencing_token=current.fencing_token,
+        now=datetime(2026, 12, 23, tzinfo=timezone.utc),
+    )
+    assert resumed.state == "ended"
+    assert resumed.batch_id == "batch-1"
+
+
+@pytest.mark.parametrize("store_factory", ["local", "object"])
 def test_claimed_prepared_record_cannot_skip_submitting(tmp_path: Path, store_factory: str) -> None:
     store = (
         LocalAiBatchStore(tmp_path)
@@ -558,7 +608,11 @@ def test_every_transition_fails_closed_after_record_expiry(
             fencing_token=current.fencing_token,
         )
 
-    clock[0] = datetime(2026, 12, 23, tzinfo=timezone.utc)
+    clock[0] = (
+        datetime(2027, 1, 19, tzinfo=timezone.utc)
+        if from_state == "ended"
+        else datetime(2026, 12, 23, tzinfo=timezone.utc)
+    )
     with pytest.raises(AiBatchInvalidTransitionError, match="expired"):
         store.transition(
             "enrich",

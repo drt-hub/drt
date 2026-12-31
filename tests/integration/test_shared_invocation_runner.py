@@ -201,10 +201,11 @@ def test_cli_mcp_serve_share_hook_ai_order_and_state(
     for result in results:
         assert result.get("success", result.get("rows_synced")) == 1
         assert result.get("failed", result.get("rows_failed")) == 0
-        assert result["hook_outcomes"] == [
-            {"phase": "pre_extract", "index": 1, "status": "success"},
-            {"phase": "pre_extract", "index": 2, "status": "success"},
-        ]
+        assert [
+            (outcome["phase"], outcome["index"], outcome["status"])
+            for outcome in result["hook_outcomes"]
+        ] == [("pre_extract", 1, "success"), ("pre_extract", 2, "success")]
+        assert all("duration_seconds" in outcome for outcome in result["hook_outcomes"])
     assert logs == [["pre_extract"], ["pre_extract"], ["pre_extract"]]
     assert [result["ai_rows"] for result in results] == [1, 1, 1]
     assert states == ["success", "success", "success"]
@@ -271,10 +272,10 @@ def test_enabled_server_dry_run_skips_hooks_and_provider(
     else:
         result = _serve(project_dir, dry_run=True, hooks=True, ai=True)
     assert result["dry_run"] is True
-    assert result["hook_outcomes"] == [
-        {"phase": "pre_extract", "index": 1, "status": "skipped"},
-        {"phase": "pre_extract", "index": 2, "status": "skipped"},
-    ]
+    assert [
+        (outcome["phase"], outcome["index"], outcome["status"])
+        for outcome in result["hook_outcomes"]
+    ] == [("pre_extract", 1, "skipped"), ("pre_extract", 2, "skipped")]
     assert client.generated == 0
     assert _source_hook_log(database) == []
 
@@ -377,10 +378,10 @@ def test_orchestrator_owner_opt_in_executes_with_safe_result(
     )
 
     assert result["status"] == "success"
-    assert result["hook_outcomes"] == [
-        {"phase": "pre_extract", "index": 1, "status": "success"},
-        {"phase": "pre_extract", "index": 2, "status": "success"},
-    ]
+    assert [
+        (outcome["phase"], outcome["index"], outcome["status"])
+        for outcome in result["hook_outcomes"]
+    ] == [("pre_extract", 1, "success"), ("pre_extract", 2, "success")]
     assert result["ai_rows"] == 1
     assert "Classify" not in repr(result)
     assert "safe" not in repr(result)

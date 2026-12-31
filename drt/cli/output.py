@@ -185,6 +185,8 @@ def print_sync_result(sync_name: str, result: SyncResult, elapsed: float) -> Non
 
     if result.rows_extracted == 0 and result.failed == 0:
         console.print(f"  {status} 0 rows [dim](no rows)[/dim]  [dim]({elapsed:.1f}s)[/dim]")
+        for warning in getattr(result, "warnings", []):
+            console.print(f"  [yellow]⚠ {escape(warning)}[/yellow]")
         return
 
     console.print(
@@ -205,6 +207,8 @@ def print_sync_result(sync_name: str, result: SyncResult, elapsed: float) -> Non
     )
     for err in result.errors[:5]:
         console.print(f"  [red]  • {escape(err)}[/red]")
+    for warning in getattr(result, "warnings", []):
+        console.print(f"  [yellow]  ⚠ {escape(warning)}[/yellow]")
     if len(result.errors) > 5:
         console.print(f"  [red]  … and {len(result.errors) - 5} more errors[/red]")
     for statement in getattr(result, "ddl", []):
