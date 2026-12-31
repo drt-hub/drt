@@ -343,6 +343,145 @@ def test_stale_lease_can_be_reclaimed_but_active_lease_refuses_second_owner(
 
 
 @pytest.mark.parametrize("store_factory", ["local", "object"])
+def test_renew_keeps_a_long_run_owned_and_fences_late_renewal(
+    tmp_path: Path, store_factory: str
+) -> None:
+    start = datetime(2026, 12, 20, tzinfo=timezone.utc)
+    clock = [start]
+    store = (
+        LocalAiBatchStore(tmp_path, clock=lambda: clock[0])
+        if store_factory == "local"
+        else ObjectStoreAiBatchStore(MemoryObjectClient(), prefix="team", clock=lambda: clock[0])
+    )
+    store.create_prepared(_record())
+    prepared = store.get("enrich", config_fingerprint="fp-1")
+    assert prepared is not None
+    claimed = store.claim(
+        "enrich",
+        owner="worker",
+        lease_seconds=5,
+        config_fingerprint="fp-1",
+        fencing_token=prepared.fencing_token,
+        now=start,
+    )
+    submitting = store.transition(
+        "enrich",
+        to_state="submitting",
+        owner=_lease_owner(claimed),
+        config_fingerprint="fp-1",
+        fencing_token=claimed.fencing_token,
+        now=start,
+    )
+
+    # A run that lasts longer than its original five-second lease remains the
+    # same fenced owner as long as it renews before each deadline.
+    clock[0] = start + timedelta(seconds=4)
+    renewed = store.renew(
+        "enrich",
+        owner=_lease_owner(submitting),
+        lease_seconds=5,
+        config_fingerprint="fp-1",
+        fencing_token=submitting.fencing_token,
+    )
+    assert renewed.fencing_token == submitting.fencing_token
+    assert renewed.lease is not None
+    assert renewed.lease.owner == _lease_owner(submitting)
+    assert renewed.lease.expires_at == "2026-12-20T00:00:09+00:00"
+
+    clock[0] = start + timedelta(seconds=8)
+    renewed_again = store.renew(
+        "enrich",
+        owner=renewed.lease.owner,
+        lease_seconds=5,
+        config_fingerprint="fp-1",
+        fencing_token=renewed.fencing_token,
+    )
+    assert renewed_again.lease is not None
+    assert renewed_again.lease.expires_at == "2026-12-20T00:00:13+00:00"
+
+    # Once the lease is missed, renewal closes submitting as ambiguous in the
+    # same CAS rather than reviving the old worker.
+    clock[0] = start + timedelta(seconds=14)
+    with pytest.raises(AiBatchLeaseError, match="expired"):
+        store.renew(
+            "enrich",
+            owner=renewed_again.lease.owner,
+            lease_seconds=5,
+            config_fingerprint="fp-1",
+            fencing_token=renewed_again.fencing_token,
+        )
+    saved = store.get("enrich", config_fingerprint="fp-1")
+    assert saved is not None and saved.state == "submission_unknown" and saved.lease is None
+
+
+@pytest.mark.parametrize("store_factory", ["local", "object"])
+def test_never_submitted_reconciliation_cannot_race_a_renewed_worker(
+    tmp_path: Path, store_factory: str
+) -> None:
+    start = datetime(2026, 12, 20, tzinfo=timezone.utc)
+    clock = [start]
+    store = (
+        LocalAiBatchStore(tmp_path, clock=lambda: clock[0])
+        if store_factory == "local"
+        else ObjectStoreAiBatchStore(MemoryObjectClient(), prefix="team", clock=lambda: clock[0])
+    )
+    store.create_prepared(_record())
+    prepared = store.get("enrich", config_fingerprint="fp-1")
+    assert prepared is not None
+    claimed = store.claim(
+        "enrich",
+        owner="worker-1",
+        lease_seconds=60,
+        config_fingerprint="fp-1",
+        fencing_token=prepared.fencing_token,
+        now=start,
+    )
+    submitting = store.transition(
+        "enrich",
+        to_state="submitting",
+        owner=_lease_owner(claimed),
+        config_fingerprint="fp-1",
+        fencing_token=claimed.fencing_token,
+        now=start,
+    )
+    unknown = store.transition(
+        "enrich",
+        to_state="submission_unknown",
+        owner=_lease_owner(submitting),
+        config_fingerprint="fp-1",
+        fencing_token=submitting.fencing_token,
+        now=start,
+    )
+    assert unknown.lease is not None
+
+    # Simulate the run heartbeat winning immediately before the operator's
+    # --never-submitted CAS. The operator must not be able to scrub ownership
+    # or the manifest out from under that run.
+    clock[0] = start
+    renewed = store.renew(
+        "enrich",
+        owner=_lease_owner(unknown),
+        lease_seconds=60,
+        config_fingerprint="fp-1",
+        fencing_token=unknown.fencing_token,
+        now=start,
+    )
+    with pytest.raises(AiBatchLeaseError, match="actively claimed"):
+        store.reconcile_submission_unknown(
+            "enrich",
+            resolution="never_submitted",
+            actor="operator/alice",
+            reason="verified in provider console",
+            config_fingerprint="fp-1",
+            fencing_token=renewed.fencing_token,
+            now=start,
+        )
+    current = store.get("enrich", config_fingerprint="fp-1")
+    assert current is not None and current.lease is not None
+    assert current.lease.owner == _lease_owner(renewed)
+
+
+@pytest.mark.parametrize("store_factory", ["local", "object"])
 def test_expired_batch_is_terminal_until_explicitly_cleaned_up(
     tmp_path: Path, store_factory: str
 ) -> None:

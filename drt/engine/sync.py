@@ -1438,7 +1438,11 @@ def _deliver_ai_batch_execution(
             sync_name=sync.name,
         )
         with _stage_ctx("destination"):
-            result = destination.load(records, sync.destination, sync.sync)
+            if lifecycle is None:
+                result = destination.load(records, sync.destination, sync.sync)
+            else:
+                with lifecycle.heartbeat():
+                    result = destination.load(records, sync.destination, sync.sync)
         total_result.success += result.success
         total_result.failed += result.failed
         total_result.skipped += result.skipped
@@ -4711,7 +4715,11 @@ def _run_sync_body(
         assert isinstance(destination, StagedDestination)
         staged_finalize_ran = True
         with _stage_ctx("destination"):
-            finalize_result = destination.finalize(sync.destination, sync.sync)
+            if ai_batch_lifecycle is None:
+                finalize_result = destination.finalize(sync.destination, sync.sync)
+            else:
+                with ai_batch_lifecycle.heartbeat():
+                    finalize_result = destination.finalize(sync.destination, sync.sync)
         if window_bounds is not None and finalize_result.total != staged_count:
             raise RuntimeError(
                 f"Destination contract violation for sync '{sync.name}': staged finalize() "

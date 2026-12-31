@@ -193,6 +193,33 @@ def test_polling_with_main_sidecar_claim_completes_within_lease(tmp_path: Path) 
     assert record is not None and record.state == "ended"
 
 
+def test_polling_longer_than_lease_keeps_ownership_with_fake_clock(tmp_path: Path) -> None:
+    start = datetime(2026, 1, 1, tzinfo=timezone.utc)
+    current = [start]
+    client = _BatchClient(statuses=["in_progress"] * 305 + ["ended"])
+
+    def clock() -> datetime:
+        return current[0]
+
+    def sleep(seconds: float) -> None:
+        current[0] += timedelta(seconds=seconds)
+
+    execution = _lifecycle(
+        tmp_path,
+        client,
+        config=_config(batch={"max_requests": 10, "poll_interval": "1s"}),
+        clock=clock,
+        sleep=sleep,
+    ).execute([_row()])
+
+    assert current[0] > start + timedelta(seconds=300)
+    assert execution.successes
+    record = LocalAiBatchStore(tmp_path, clock=clock).get("enrich")
+    assert record is not None and record.state == "ended"
+    assert record.lease is not None
+    assert datetime.fromisoformat(record.lease.expires_at) > current[0]
+
+
 def test_non_creation_submission_failure_is_scrubbed_for_a_safe_retry(tmp_path: Path) -> None:
     class _RejectedClient(_BatchClient):
         def submit_batch(self, requests: list[tuple[str, AiRequest]]) -> AiBatchHandle:

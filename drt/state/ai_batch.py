@@ -278,6 +278,17 @@ class AiBatchStore(Protocol):
         now: datetime | None = None,
     ) -> AiBatchRecord: ...
 
+    def renew(
+        self,
+        sync_name: str,
+        *,
+        owner: str,
+        lease_seconds: float,
+        config_fingerprint: str,
+        fencing_token: int,
+        now: datetime | None = None,
+    ) -> AiBatchRecord: ...
+
     def update(
         self,
         sync_name: str,
@@ -1230,6 +1241,63 @@ class _BatchStoreMixin:
                 "expired submitting lease moved the batch to submission_unknown"
             )
         return claimed
+
+    def renew(
+        self,
+        sync_name: str,
+        *,
+        owner: str,
+        lease_seconds: float,
+        config_fingerprint: str,
+        fencing_token: int,
+        now: datetime | None = None,
+    ) -> AiBatchRecord:
+        """Extend the current lease with an atomic fencing check.
+
+        Renewal never changes the fencing token or lease owner.  A worker that
+        misses its lease deadline, or loses a compare-and-swap race to a new
+        claimant, therefore cannot revive the old generation.
+        """
+        if (
+            not isinstance(owner, str)
+            or not owner
+            or not math.isfinite(lease_seconds)
+            or lease_seconds <= 0
+        ):
+            raise AiBatchLeaseError("batch lease owner and positive duration are required")
+        timestamp = self._now(now)
+
+        def extend(current: AiBatchRecord | None) -> tuple[AiBatchRecord, AiBatchRecord]:
+            if current is None:
+                raise AiBatchNotFoundError(f"no batch recovery record for '{sync_name}'")
+            _assert_fingerprint(current, config_fingerprint)
+            _assert_fencing_token(current, fencing_token)
+            if current.lease is None or current.lease.owner != owner:
+                raise AiBatchLeaseError("batch renewal requires the current lease owner")
+            lease_expired = (
+                _parse_timestamp(current.lease.expires_at, "lease.expires_at") <= timestamp
+            )
+            record_expired = _parse_timestamp(current.expires_at, "expires_at") <= timestamp
+            if lease_expired or record_expired:
+                terminal_state: BatchState = (
+                    "submission_unknown" if current.state == "submitting" else "expired"
+                )
+                lost = _replace_record(current, state=terminal_state, now=timestamp, lease=None)
+                return lost, lost
+            renewed = _replace_record(
+                current,
+                lease=AiBatchLease(
+                    owner,
+                    _timestamp(timestamp + timedelta(seconds=lease_seconds)),
+                ),
+                now=timestamp,
+            )
+            return renewed, renewed
+
+        renewed = self._atomic_update(sync_name, extend)
+        if renewed.lease is None:
+            raise AiBatchLeaseError("batch lease expired before it could be renewed")
+        return renewed
 
     def update(
         self,
