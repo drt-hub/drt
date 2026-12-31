@@ -175,6 +175,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Destinations
 
+- **BigQuery merge plan/diff target read-back**: `destination.mode: merge` can now
+  preview updates and creates with one read-only, named-parameter `SELECT` job,
+  capped at 1,000 distinct source keys and 10,000 total key parameters. Larger
+  previews are unavailable before the target query, avoiding repeated whole-table
+  scans. Duplicate source `upsert_key` tuples are unavailable because BigQuery's
+  `MERGE` rejects multiple source rows for one target key. NULL keys, duplicate
+  target keys, non-exact scalar key types, non-default STRING collations, and
+  unknown collation metadata fail closed; mirror and replace previews remain
+  unavailable. These reads use a fixed 1 GiB (1,073,741,824 bytes)
+  `maximum_bytes_billed` limit and report that limit when BigQuery rejects an
+  over-limit read. They can incur BigQuery bytes-scanned charges and are covered
+  by fake-client tests only, not verified against a live BigQuery project.
 - **ADR 0023 create-retry safety audit coverage** ([#1307](https://github.com/drt-hub/drt/issues/1307)): added commit-then-lost-response behavior tests for Slack, Discord, Microsoft Teams, Twilio, SendGrid, GitHub Actions and Salesforce Bulk. The six HTTP sends and the Salesforce ingest-job submission each make one non-idempotent request and do not blind-retry after the fake transport records the remote side effect and drops the response; the existing `destination.retry_creates` escape hatch remains unchanged where supported.
 - **ADR 0023 create-path safety regression coverage** ([#1307](https://github.com/drt-hub/drt/issues/1307)): commit-then-drop HTTP tests now exercise Notion, Jira, Linear, Zendesk, Intercom, Klaviyo and Pipedrive. They verify that blind creates stop after one ambiguous POST, while keyed/reconciliable paths reuse the existing retry policy and search before any second create. No new option or runtime mechanism is introduced.
 - **DuckDB windowed backfill** for keyed merge into a pre-existing target ([ADR 0021](docs/adr/0021-windowed-backfill.md)): insert mode, managed tables, missing constraints, nullable keys and unsupported key types are rejected.
