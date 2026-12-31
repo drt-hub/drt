@@ -1398,3 +1398,71 @@ promoting unverified backend mapping to a drt contract.
 8. **Should drt integrate with Langfuse prompt management now?**
    **Recommendation:** no. Keep repository-owned `prompt_file` local and
    content-hashed; treat remote prompt management as a separate ADR.
+
+## Amendment proposal (2026-12-31) — opt-in AI generation in `drt plan`
+
+- **Status:** Proposed
+- **Scope:** Realtime AI only. Batch mode (and narrative mode) remains excluded.
+
+### Proposal
+
+Add an explicit `drt plan --generate-ai` opt-in. Without that flag, `drt plan`,
+`drt run --dry-run` and `drt run --dry-run --diff` continue to make no model
+calls and incur no model spend. The opt-in must also request the existing exact
+replay payload (`--include-values` plus an age recipient); otherwise it refuses
+rather than generating output that cannot be replayed exactly. The command
+must preflight cache misses, `max_rows` and `max_input_tokens` before the first
+model call, with the same fail-closed token policy as realtime `drt run`.
+
+Generation uses the existing post-transform, post-`sync.mask` row and merges a
+validated result only under `row.ai`. The human-readable plan review (text or
+Markdown) includes bounded `row.ai` values for the generated changed rows so a
+reviewer can approve the actual output. `plan.json` remains value-free apart
+from payload metadata, hashes and ordinary review metadata; a published review
+render can therefore be sensitive and must be treated as such.
+
+The generated destination-facing rows, including `row.ai`, are serialized into
+the existing adjacent age-encrypted exact-replay sidecar. This reuses ADR 0014's
+actual guarantees: the plan seals the sidecar hash/row-count/byte-count, the
+payload is bounded by the existing 10,000-row and 10 MiB caps, plaintext is
+kept in memory by drt, and the apply side rejects symlinks and oversized or
+swapped files. Masking is not inferred from the sidecar: the planner must pass
+only post-mask rows, and prompts and ordinary logs, run results, alerts and
+DLQ records must not contain raw prompts or outputs.
+
+`drt apply --exact` is the only delivery path for such a plan. It decrypts the
+reviewed rows, treats their `row.ai` values as authoritative, re-diffs those
+rows against the current destination, and sends them through the normal
+destination path without reading the source, consulting the AI cache, or
+calling a model. Thus the approved generated outputs—not a regenerated answer—
+are delivered. A non-exact `drt apply` refuses a generated-AI plan; it must not
+replan and spend, or silently fall back to a new model call.
+
+`skip_unchanged` applies while planning: a valid identity/fingerprint cache hit
+reuses its validated `row.ai` result and is excluded from both spend guards;
+misses consume the guards and call the model. Both hits and newly generated
+outputs are captured in the payload so exact apply delivers the reviewed rows.
+Exact apply bypasses this cache interaction entirely.
+
+Provider refusal, invalid/truncated/schema-invalid output, delivery-unknown
+failure, prompt failure, or a guard failure makes the plan unavailable. A
+partially successful generation must not produce an applicable partial plan or
+sidecar; any in-memory partial results are discarded, and no automatic retry is
+authorized. A provider call that may have been accepted remains subject to the
+existing delivery-unknown accounting, so a later operator retry may spend
+again.
+
+The existing exact-replay controls apply unchanged: `--max-age` bounds the
+payload (24h by default), the plan claim makes it single-use, and a successful
+exact apply—including a no-op—deletes the sidecar unless `--keep-payload` is
+used. A failed apply leaves the sidecar for diagnosis, but its claimed plan is
+not reusable; the operator must create a new plan.
+
+### Smallest first PR
+
+Limit the first PR to realtime planner opt-in, fake-provider coverage for
+pre-spend guards/cache hits/output validation, rendering `row.ai` in the
+review view, extending the existing payload schema, and exact-apply refusal or
+delivery tests. Do not add batch recovery, a new sidecar/state backend, a new
+provider, MCP exposure, or changes to frozen Protocols. No live API calls are
+needed in CI.
