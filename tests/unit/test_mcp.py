@@ -1399,8 +1399,21 @@ async def test_run_sync_guard_refusal_is_structured(project_dir: Path, monkeypat
 async def test_run_sync_non_guard_exception_still_propagates(
     project_dir: Path, monkeypatch: Any
 ) -> None:
+    error = RuntimeError("ordinary failure")
+    setattr(
+        error,
+        "_drt_sync_failure",
+        {
+            "rows_extracted": 5,
+            "rows_synced": 0,
+            "rows_failed": 1,
+            "rows_skipped": 4,
+            "sync_run_id": "sync-123",
+        },
+    )
+
     def boom(*_args: Any, **_kwargs: Any) -> Any:
-        raise RuntimeError("ordinary failure")
+        raise error
 
     monkeypatch.setattr("drt.engine.sync.run_sync", boom)
     monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: object())
@@ -1444,8 +1457,9 @@ async def test_run_sync_failure_preserves_delivery_counts(
 
     result = await call(create_server(project_dir), "drt_run_sync", sync_name="notify")
 
-    assert result["success"] == 0
+    assert result["success"] == 3
     assert result["failed"] == 1
+    assert result["status"] == "partial"
     assert result["errors"] == ["destination unavailable"]
     assert result["rows_extracted"] == 5
     assert result["rows_synced"] == 3

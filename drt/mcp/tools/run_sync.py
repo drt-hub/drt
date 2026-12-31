@@ -326,12 +326,28 @@ def run_sync(
             if failure_counts is not None:
                 hook_failure_response.update(failure_counts)
             return hook_failure_response
-        if (
-            not isinstance(exc, GuardTripped)
-            and failure_metadata is None
-            and failure_counts is None
-        ):
-            raise
+        if not isinstance(exc, GuardTripped) and failure_metadata is None:
+            if failure_counts is None:
+                raise
+            rows_synced = int(failure_counts.get("rows_synced", 0))
+            if rows_synced <= 0:
+                raise
+            partial_failure_response: dict[str, Any] = {
+                "sync_name": sync_name,
+                "dry_run": dry_run,
+                "success": rows_synced,
+                "failed": int(failure_counts.get("rows_failed", 0)),
+                "errors": [str(exc)],
+            }
+            partial_failure_response.update(failure_counts)
+            partial_failure_response.update(
+                {
+                    "success": rows_synced,
+                    "failed": int(failure_counts.get("rows_failed", 0)),
+                    "status": "partial",
+                }
+            )
+            return partial_failure_response
         failure_response: dict[str, Any] = {
             "sync_name": sync_name,
             "dry_run": dry_run,
