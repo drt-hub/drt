@@ -203,9 +203,16 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
         sync_names: Sequence[str] | None,
         row_count_inputs: dict[AssetKey, _SourceRowCountInput],
     ) -> Iterator[DrtEventType]:
+        from drt._identifiers import new_run_id
         from drt.cli.main import _get_source
         from drt.config.credentials import load_profile
         from drt.config.parser import load_project, load_syncs
+        from drt.engine.invocation import (
+            InvocationHookService,
+            invocation_failure_metadata,
+            record_run_hook_failure,
+            run_query_tags,
+        )
         from drt.integrations._runner import run_drt_sync_result
         from drt.state.factory import build_state_bundle
 
@@ -260,53 +267,122 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
         else:
             raise TypeError("context must be an AssetExecutionContext or OpExecutionContext.")
 
-        for key, sync_config in selected_syncs:
-            sync_name = sync_config.name
-            with project_secrets_scope(project_path):
-                result = run_drt_sync_result(
-                    sync_name,
-                    project_dir=str(project_path),
-                    profile=project.profile,
-                    profile_config=profile,
-                    source=source,
-                    sync_config=sync_config,
-                    state_manager=state_mgr,
-                    dry_run=effective_dry_run,
-                    hook_entry_point="Dagster resource",
-                    allow_hooks=self._allow_hooks,
-                    allow_ai_execution=self._allow_ai_execution,
-                )
-
-            context.log.info(
-                f"drt sync '{sync_name}': "
-                f"{result.rows_extracted} extracted, "
-                f"{result.success} synced, {result.failed} failed, "
-                f"{result.skipped} skipped (dry_run={effective_dry_run})"
-            )
-            for row_error in result.row_errors:
-                context.log.warning(f"Row error in '{sync_name}': {row_error}")
-
-            metadata = {
-                "sync_name": MetadataValue.text(sync_name),
-                "rows_extracted": MetadataValue.int(result.rows_extracted),
-                "rows_synced": MetadataValue.int(result.success),
-                "rows_failed": MetadataValue.int(result.failed),
-                "rows_skipped": MetadataValue.int(result.skipped),
-                "duration_seconds": MetadataValue.float(
-                    result.duration_seconds or 0.0,
-                ),
-                "dry_run": MetadataValue.bool(effective_dry_run),
-                "row_errors_count": MetadataValue.int(len(result.row_errors)),
-            }
-            row_count_inputs[key] = _SourceRowCountInput(
+        hook_service = None
+        hook_results: list[dict[str, Any]] = []
+        last_result: Any | None = None
+        if self._allow_hooks and (project.on_run_start or project.on_run_end):
+            hook_run_id = new_run_id()
+            hook_service = InvocationHookService(
                 source=source,
                 profile=profile,
-                sync_config=sync_config,
-                project_path=project_path,
-                query_tagging=project.query_tagging,
-                cursor_value_used=result.cursor_value_used,
+                project=project,
+                run_id=hook_run_id,
+                project_variables=project.vars,
+                query_tags=run_query_tags(project.query_tagging, hook_run_id),
+                dry_run=effective_dry_run,
             )
-            if is_asset_context:
-                yield MaterializeResult(asset_key=key, metadata=metadata)
-            else:
-                yield AssetMaterialization(asset_key=key, metadata=metadata)
+            with project_secrets_scope(project_path):
+                hook_service.start()
+
+        try:
+            for key, sync_config in selected_syncs:
+                sync_name = sync_config.name
+                with project_secrets_scope(project_path):
+                    result = run_drt_sync_result(
+                        sync_name,
+                        project_dir=str(project_path),
+                        profile=project.profile,
+                        profile_config=profile,
+                        source=source,
+                        sync_config=sync_config,
+                        state_manager=state_mgr,
+                        dry_run=effective_dry_run,
+                        hook_entry_point="Dagster resource",
+                        allow_hooks=self._allow_hooks,
+                        allow_ai_execution=self._allow_ai_execution,
+                        execute_project_run_hooks=hook_service is None,
+                    )
+                last_result = result
+
+                if hook_service is not None:
+                    hook_results.append(
+                        {
+                            "rows_synced": result.success,
+                            "failed": result.failed,
+                            "skipped": result.skipped,
+                            "interrupted": result.interrupted,
+                        }
+                    )
+
+                context.log.info(
+                    f"drt sync '{sync_name}': "
+                    f"{result.rows_extracted} extracted, "
+                    f"{result.success} synced, {result.failed} failed, "
+                    f"{result.skipped} skipped (dry_run={effective_dry_run})"
+                )
+                for row_error in result.row_errors:
+                    context.log.warning(f"Row error in '{sync_name}': {row_error}")
+
+                metadata = {
+                    "sync_name": MetadataValue.text(sync_name),
+                    "rows_extracted": MetadataValue.int(result.rows_extracted),
+                    "rows_synced": MetadataValue.int(result.success),
+                    "rows_failed": MetadataValue.int(result.failed),
+                    "rows_skipped": MetadataValue.int(result.skipped),
+                    "duration_seconds": MetadataValue.float(
+                        result.duration_seconds or 0.0,
+                    ),
+                    "dry_run": MetadataValue.bool(effective_dry_run),
+                    "row_errors_count": MetadataValue.int(len(result.row_errors)),
+                }
+                row_count_inputs[key] = _SourceRowCountInput(
+                    source=source,
+                    profile=profile,
+                    sync_config=sync_config,
+                    project_path=project_path,
+                    query_tagging=project.query_tagging,
+                    cursor_value_used=result.cursor_value_used,
+                )
+                if is_asset_context:
+                    yield MaterializeResult(asset_key=key, metadata=metadata)
+                else:
+                    yield AssetMaterialization(asset_key=key, metadata=metadata)
+        except BaseException as exc:
+            if hook_service is not None:
+                try:
+                    failure_metadata = invocation_failure_metadata(exc)
+                    if failure_metadata is not None:
+                        hook_results.append(failure_metadata)
+                    with project_secrets_scope(project_path):
+                        hook_service.end(
+                            hook_results,
+                            failed=sum(int(item.get("failed", 0)) for item in hook_results),
+                            skipped=sum(int(item.get("skipped", 0)) for item in hook_results),
+                            interrupted=any(
+                                bool(item.get("interrupted", False)) for item in hook_results
+                            )
+                            or not isinstance(exc, Exception),
+                            invocation_completed=False,
+                        )
+                except BaseException:
+                    # Preserve the sync/cancellation exception that caused the
+                    # invocation to fail; it is more actionable than a cleanup
+                    # hook exception and matches the shared runner contract.
+                    pass
+            raise
+        else:
+            if hook_service is not None:
+                try:
+                    with project_secrets_scope(project_path):
+                        hook_service.end(
+                            hook_results,
+                            failed=sum(int(item["failed"]) for item in hook_results),
+                            skipped=sum(int(item["skipped"]) for item in hook_results),
+                            interrupted=any(bool(item["interrupted"]) for item in hook_results),
+                        )
+                except BaseException as exc:
+                    if last_result is not None:
+                        record_run_hook_failure(last_result, exc)
+                    context.log.warning(
+                        "Dagster on_run_end hook failed after sync completion; details omitted."
+                    )
