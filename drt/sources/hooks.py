@@ -384,8 +384,7 @@ def dbapi_hook_executor(
         commit=None if autocommit else lambda conn: conn.commit(),
         rollback=None if autocommit else lambda conn: conn.rollback(),
         cancel=do_cancel
-        if client_watchdog
-        and (cancel is not None or callable(getattr(conn, "cancel", None)))
+        if client_watchdog and (cancel is not None or callable(getattr(conn, "cancel", None)))
         else None,
         client_watchdog=client_watchdog,
         is_timeout=is_timeout,
