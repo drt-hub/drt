@@ -335,6 +335,7 @@ def build_plan(
     ai_narrative: dict[str, Any] | None = None,
     ai_realtime: dict[str, Any] | None = None,
     ai_review_rows: list[dict[str, Any]] | None = None,
+    ai_output_columns: dict[str, str] | None = None,
 ) -> Plan:
     """Build a :class:`Plan` from a *complete* (un-truncated) diff.
 
@@ -434,12 +435,34 @@ def build_plan(
     if ai_review_rows:
         changed_keys = {_canonical(entry.key) for entry in plan.entries if entry.action != "delete"}
         for record in ai_review_rows:
-            if "ai" not in record or not isinstance(record["ai"], dict):
+            review_field: str
+            review_value: Any
+            mapped_review: dict[str, Any] | None = None
+            if isinstance(record.get("ai"), dict):
+                review_field = "ai"
+                review_value = record["ai"]
+                if ai_output_columns:
+                    mapped_review = {
+                        destination_column: record[destination_column]
+                        for destination_column in ai_output_columns.values()
+                        if destination_column in record
+                    }
+            elif ai_output_columns:
+                mapped_review = {
+                    destination_column: record[destination_column]
+                    for destination_column in ai_output_columns.values()
+                    if destination_column in record
+                }
+                if not mapped_review:
+                    continue
+                review_field = "output_columns"
+                review_value = mapped_review
+            else:
                 continue
             record_key = key(record)
             if _canonical(record_key) not in changed_keys:
                 continue
-            rendered = json.dumps(record["ai"], sort_keys=True, default=str, separators=(",", ":"))
+            rendered = json.dumps(review_value, sort_keys=True, default=str, separators=(",", ":"))
             plan.ai_review_total += 1
             if len(plan.ai_review) >= AI_REVIEW_ROWS:
                 continue
@@ -450,7 +473,10 @@ def build_plan(
                 bounded = json.loads(rendered)
             except json.JSONDecodeError:
                 bounded = rendered
-            plan.ai_review.append({"key": record_key, "ai": bounded})
+            item: dict[str, Any] = {"key": record_key, review_field: bounded}
+            if review_field == "ai" and mapped_review:
+                item["output_columns"] = mapped_review
+            plan.ai_review.append(item)
     if guards is not None:
         plan.guards_configured = guards.model_dump(exclude_none=True)
         counts = plan.summary
@@ -835,6 +861,13 @@ def _ai_review_notes(plan: Plan) -> list[str]:
     return notes
 
 
+def _ai_review_value(item: dict[str, Any]) -> Any:
+    """Return the sensitive value from either AI review representation."""
+    if "output_columns" in item and "ai" in item:
+        return {"ai": item["ai"], "output_columns": item["output_columns"]}
+    return item.get("ai", item.get("output_columns"))
+
+
 def render_markdown(plan: Plan) -> str:
     """Markdown for a PR comment or a CI job summary (the JSON stays the artifact).
 
@@ -867,11 +900,11 @@ def render_markdown(plan: Plan) -> str:
         lines += ["", "DDL that would run:"]
         lines += [f"- {_code(statement, _MARKDOWN_REASON_LIMIT)}" for statement in plan.ddl]
     if plan.ai_review:
-        lines += ["", "AI `row.ai` review (sensitive):", "", "| Key | row.ai |", "|---|---|"]
+        lines += ["", "AI output review (sensitive):", "", "| Key | output |", "|---|---|"]
         for item in plan.ai_review:
             lines.append(
                 f"| {_code(json.dumps(item['key'], sort_keys=True, default=str))} | "
-                f"{_code(json.dumps(item['ai'], sort_keys=True, default=str), 500)} |"
+                f"{_code(json.dumps(_ai_review_value(item), sort_keys=True, default=str), 500)} |"
             )
         lines += [f"**{note}**" for note in _ai_review_notes(plan)]
     for trip in plan.guard_trips:
@@ -899,12 +932,12 @@ def render_text(plan: Plan) -> str:
     for trip in plan.guard_trips:
         lines.append(f"  GUARD TRIPPED: {trip.message}")
     if plan.ai_review:
-        lines.append("  AI row.ai review (sensitive):")
+        lines.append("  AI output review (sensitive):")
         for item in plan.ai_review:
             lines.append(
                 "    "
                 + json.dumps(
-                    {"key": item["key"], "ai": item["ai"]},
+                    {"key": item["key"], "output": _ai_review_value(item)},
                     sort_keys=True,
                     default=str,
                 )

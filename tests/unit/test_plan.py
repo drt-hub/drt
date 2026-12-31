@@ -281,6 +281,21 @@ def test_realtime_ai_review_is_rendered_but_not_written_to_plan_json() -> None:
     assert bounded.endswith("...")
 
 
+def test_realtime_ai_review_renders_mapped_output_columns() -> None:
+    rows = [{"id": 3, "ai_label": "safe"}]
+    plan = build_plan(
+        _diff(),
+        **_BASE,
+        ai_realtime={"status": "generated"},
+        ai_review_rows=rows,
+        ai_output_columns={"label": "ai_label"},
+    )
+
+    assert plan.ai_review == [{"key": {"id": 3}, "output_columns": {"ai_label": "safe"}}]
+    assert "ai_label" in render_text(plan)
+    assert "safe" in render_markdown(plan)
+
+
 def test_markdown_lists_actions() -> None:
     diff = _diff(added=[{"id": 7}], updated=[], deleted=[])
     text = render_markdown(build_plan(diff, **_BASE))

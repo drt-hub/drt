@@ -396,6 +396,7 @@ def compute_plan(
             else None
         ),
         ai_review_rows=payload_records if generate_ai else None,
+        ai_output_columns=(sync.sync.ai.output_columns if sync.sync.ai is not None else None),
     )
     return PlanContext(
         plan,
@@ -461,6 +462,32 @@ def compute_plan_from_records(
             f"Sync name '{sync_name}' is defined more than once; sync names must be unique."
         )
     sync = matches[0]
+    if generated_ai:
+        ai_config = sync.sync.ai
+        if ai_config is None:
+            raise PlanCliError(
+                "The generated-AI exact replay payload has no realtime AI configuration; "
+                "refusing delivery. Re-run drt plan --generate-ai."
+            )
+        if ai_config.include_ai:
+            missing_output = any(not isinstance(record.get("ai"), dict) for record in records)
+        else:
+            required = set(ai_config.output_schema.get("required", []))
+            required_columns = {
+                ai_config.output_columns[property_name]
+                for property_name in required
+                if property_name in ai_config.output_columns
+            }
+            missing_output = any(
+                any(column not in record for column in required_columns) for record in records
+            )
+            if not ai_config.output_columns:
+                missing_output = True
+        if missing_output:
+            raise PlanCliError(
+                "The generated-AI exact replay payload is missing validated AI output; "
+                "refusing delivery. Re-run drt plan --generate-ai."
+            )
     destination_impl = get_destination(sync)
     from drt.ai import ensure_ai_execution_allowed
 

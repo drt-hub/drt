@@ -400,14 +400,6 @@ def load_exact_payload(
 
     try:
         records = decrypt_rows(ciphertext, expected)
-        ai = doc.get("ai")
-        realtime = ai.get("realtime") if isinstance(ai, dict) else None
-        if isinstance(realtime, dict) and realtime.get("status") == "generated":
-            if any(not isinstance(row.get("ai"), dict) for row in records):
-                raise ApplyRefused(
-                    "The generated-AI exact replay payload is missing validated row.ai output; "
-                    "refusing delivery. Re-run drt plan --generate-ai."
-                )
         return LoadedExactPayload(
             records=records,
             identity=(file_stat.st_dev, file_stat.st_ino),
