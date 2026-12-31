@@ -39,6 +39,32 @@ def test_secret_gate_returns_only_environment_value() -> None:
     assert ai_live_smoke.gate_start(yes_spend=True, env={"ANTHROPIC_API_KEY": key}) == key
 
 
+def test_secret_gate_supports_openai_api_key_env_only() -> None:
+    key = "sk-openai-test-key-that-must-never-be-printed"
+    assert (
+        ai_live_smoke.gate_start(
+            yes_spend=True,
+            env={"OPENAI_API_KEY": key, "OPENAI_BASE_URL": "https://example.invalid"},
+            provider="openai",
+        )
+        == key
+    )
+
+
+def test_openai_batch_is_reported_inconclusive_without_a_provider_call(tmp_path: Path) -> None:
+    check, observations, kept_project = ai_live_smoke._run_batch(
+        tmp_path,
+        provider="openai",
+        model=ai_live_smoke.DEFAULT_OPENAI_MODEL,
+        key="loopback-openai-key",
+        wait_seconds=1,
+    )
+    assert check.status == "INCONCLUSIVE"
+    assert "Anthropic-only" in check.evidence
+    assert observations == []
+    assert kept_project is None
+
+
 def test_leak_scanner_reports_labels_not_secret_values(tmp_path: Path) -> None:
     key = "sk-ant-test-key-that-must-never-be-printed"
     prompt_canary = "prompt-only-canary"
@@ -85,6 +111,8 @@ class _FakeAnthropic(BaseHTTPRequestHandler):
 
     key = "loopback-key-never-a-real-credential"
     generations = 0
+    batches = 0
+    batch_custom_ids: list[str] = []
 
     def log_message(self, *args: Any) -> None:
         del args
@@ -97,6 +125,10 @@ class _FakeAnthropic(BaseHTTPRequestHandler):
         if not sent & {self.key, f"Bearer {self.key}"}:
             status = 401
             reply = {"type": "error", "error": {"type": "authentication_error", "message": "no"}}
+        elif self.path.endswith("/messages/batches"):
+            type(self).batches += 1
+            type(self).batch_custom_ids = [item["custom_id"] for item in body["requests"]]
+            reply = {"id": "msgbatch_1", "processing_status": "in_progress"}
         elif self.path.endswith("/count_tokens"):
             reply = {"input_tokens": 100}
         else:
@@ -126,6 +158,96 @@ class _FakeAnthropic(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(payload)
 
+    def do_GET(self) -> None:  # noqa: N802 - http.server API
+        sent = {self.headers.get("x-api-key"), self.headers.get("authorization")}
+        if not sent & {self.key, f"Bearer {self.key}"}:
+            self.send_response(401)
+            self.end_headers()
+            return
+        if self.path.endswith("/results"):
+            lines = []
+            for custom_id in type(self).batch_custom_ids:
+                lines.append(
+                    json.dumps(
+                        {
+                            "custom_id": custom_id,
+                            "result": {
+                                "type": "succeeded",
+                                "message": {
+                                    "content": [
+                                        {
+                                            "type": "text",
+                                            "text": json.dumps(
+                                                {
+                                                    "label": "batch",
+                                                    "output_canary": ai_live_smoke.OUTPUT_CANARY,
+                                                }
+                                            ),
+                                        }
+                                    ],
+                                    "stop_reason": "end_turn",
+                                    "usage": {"input_tokens": 100, "output_tokens": 5},
+                                },
+                            },
+                        }
+                    )
+                )
+            body = ("\n".join(lines) + "\n").encode()
+        else:
+            body = json.dumps({"id": "msgbatch_1", "processing_status": "ended"}).encode()
+        self.send_response(200)
+        self.send_header(
+            "content-type",
+            "application/jsonl" if self.path.endswith("/results") else "application/json",
+        )
+        self.send_header("content-length", str(len(body)))
+        self.end_headers()
+        self.wfile.write(body)
+
+
+class _FakeOpenAI(BaseHTTPRequestHandler):
+    """Loopback stand-in for the raw OpenAI adapter."""
+
+    key = "loopback-openai-key-never-a-real-credential"
+    generations = 0
+
+    def log_message(self, *args: Any) -> None:
+        del args
+
+    def do_POST(self) -> None:  # noqa: N802 - http.server API
+        body = json.loads(self.rfile.read(int(self.headers["content-length"])))
+        status = 200
+        reply: dict[str, Any]
+        if self.headers.get("authorization") != f"Bearer {self.key}":
+            status = 401
+            reply = {"error": {"type": "authentication_error", "message": "no"}}
+        elif self.path.endswith("/responses/input_tokens"):
+            reply = {"input_tokens": 100}
+        else:
+            type(self).generations += 1
+            schema = body["response_format"]["json_schema"]["schema"]
+            output: dict[str, str] = {"label": "x"}
+            if "output_canary" in schema["properties"]:
+                output["output_canary"] = ai_live_smoke.OUTPUT_CANARY
+            message: dict[str, Any] = {"content": json.dumps(output)}
+            finish_reason = "stop"
+            if body["max_tokens"] == ai_live_smoke.TRUNCATION_OUTPUT_TOKENS:
+                finish_reason = "length"
+            elif "Refuse this request" in json.dumps(body["messages"]):
+                message = {"refusal": "synthetic refusal"}
+            reply = {
+                "id": "chatcmpl_1",
+                "model": body["model"],
+                "choices": [{"message": message, "finish_reason": finish_reason}],
+                "usage": {"prompt_tokens": 100, "completion_tokens": 5},
+            }
+        payload = json.dumps(reply).encode()
+        self.send_response(status)
+        self.send_header("content-type", "application/json")
+        self.send_header("content-length", str(len(payload)))
+        self.end_headers()
+        self.wfile.write(payload)
+
 
 def test_whole_smoke_passes_against_a_loopback_provider(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
@@ -133,7 +255,12 @@ def test_whole_smoke_passes_against_a_loopback_provider(
     pytest.importorskip("anthropic")
     pytest.importorskip("duckdb")
     _FakeAnthropic.generations = 0
-    server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeAnthropic)
+    _FakeAnthropic.batches = 0
+    _FakeAnthropic.batch_custom_ids = []
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeAnthropic)
+    except PermissionError:
+        pytest.skip("the test environment does not permit loopback listeners")
     threading.Thread(target=server.serve_forever, daemon=True).start()
     # An inherited endpoint must be ignored; only the explicit test hook applies.
     monkeypatch.setenv("ANTHROPIC_BASE_URL", "http://127.0.0.1:9")
@@ -145,14 +272,59 @@ def test_whole_smoke_passes_against_a_loopback_provider(
     monkeypatch.setenv("ANTHROPIC_API_KEY", _FakeAnthropic.key)
     monkeypatch.setenv("NO_PROXY", "127.0.0.1")
     try:
-        exit_code = ai_live_smoke.main(["--yes-spend", "--report-dir", str(tmp_path)])
+        exit_code = ai_live_smoke.main(
+            [
+                "--yes-spend",
+                "--include-batch",
+                "--batch-wait-seconds",
+                "2",
+                "--report-dir",
+                str(tmp_path),
+            ]
+        )
     finally:
         server.shutdown()
         server.server_close()
 
-    report = json.loads((tmp_path / "ai_live_smoke.json").read_text())
+    report = json.loads((tmp_path / "ai_live_smoke_anthropic.json").read_text())
     statuses = {item["name"]: item["status"] for item in report["results"]}
     assert exit_code == 0, statuses
     assert statuses.pop("429 rate-limit behavior") == "INCONCLUSIVE"
     assert set(statuses.values()) == {"PASS"}, statuses
     assert _FakeAnthropic.generations == ai_live_smoke.MAX_GENERATIONS
+    assert _FakeAnthropic.batches == 1
+
+
+def test_openai_smoke_uses_only_the_explicit_loopback_test_endpoint(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    pytest.importorskip("duckdb")
+    _FakeOpenAI.generations = 0
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", 0), _FakeOpenAI)
+    except PermissionError:
+        pytest.skip("the test environment does not permit loopback listeners")
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    monkeypatch.setenv("OPENAI_API_KEY", _FakeOpenAI.key)
+    monkeypatch.setenv("OPENAI_BASE_URL", "http://127.0.0.1:9")
+    monkeypatch.setenv("OPENAI_ORG_ID", "inherited-org-must-be-scrubbed")
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    monkeypatch.setattr(
+        ai_live_smoke,
+        "PROVIDER_ENVIRONMENT",
+        {"DRT_SMOKE_TEST_OPENAI_BASE_URL": f"http://127.0.0.1:{server.server_port}"},
+    )
+    try:
+        exit_code = ai_live_smoke.main(
+            ["--yes-spend", "--provider", "openai", "--report-dir", str(tmp_path)]
+        )
+    finally:
+        server.shutdown()
+        server.server_close()
+
+    report = json.loads((tmp_path / "ai_live_smoke_openai.json").read_text())
+    statuses = {item["name"]: item["status"] for item in report["results"]}
+    assert exit_code == 0, statuses
+    assert statuses.pop("429 rate-limit behavior") == "INCONCLUSIVE"
+    assert set(statuses.values()) == {"PASS"}, statuses
+    assert _FakeOpenAI.generations == ai_live_smoke.MAX_GENERATIONS

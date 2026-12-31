@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
-"""Owner-run live smoke for the realtime ``sync.ai`` Anthropic path.
+"""Owner-run live smoke for realtime ``sync.ai`` provider paths.
 
 This is intentionally a script, not a pytest test or a CI entry point.  It
 creates disposable DuckDB projects and invokes the installed checkout through
-the real ``drt run`` command.  The only credential source is
-``ANTHROPIC_API_KEY``; the value is never included in an argument, report,
+the real ``drt run`` command.  Credential values are read only from the
+provider-specific environment and are never included in an argument, report,
 exception, or printed subprocess output.
 
 The script is safe to import: importing it performs no filesystem or network
@@ -17,9 +17,12 @@ import argparse
 import json
 import os
 import re
+import shlex
+import shutil
 import subprocess
 import sys
 import tempfile
+import time
 from collections.abc import Sequence
 from dataclasses import dataclass
 from importlib.metadata import PackageNotFoundError, version
@@ -31,6 +34,9 @@ from drt import __version__ as drt_version
 Status = Literal["PASS", "FAIL", "INCONCLUSIVE"]
 
 DEFAULT_MODEL = "claude-haiku-5-5"
+DEFAULT_OPENAI_MODEL = "gpt-4.1-mini"
+PROVIDERS = ("anthropic", "openai")
+KEY_ENV = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
 MAX_ROWS = 4
 MAX_INPUT_TOKENS = 10_000
 MAX_OUTPUT_TOKENS = 128
@@ -40,6 +46,9 @@ TOTAL_PLANNED_ROWS = 16
 # invalid-key checks stop before generating.
 MAX_GENERATIONS = 9
 MAX_TOTAL_OUTPUT_TOKENS = (MAX_GENERATIONS - 1) * MAX_OUTPUT_TOKENS + TRUNCATION_OUTPUT_TOKENS
+MAX_BATCH_ROWS = 3
+DEFAULT_BATCH_WAIT_SECONDS = 600
+MAX_BATCH_POLL_INTERVAL_SECONDS = 1
 # Only the unit test overrides this, to point the SDK at a loopback fake.
 PROVIDER_ENVIRONMENT: dict[str, str] = {}
 
@@ -61,6 +70,7 @@ class RunObservation:
     stderr: str
     artifact: dict[str, Any]
     leaks: tuple[str, ...]
+    timed_out: bool = False
 
 
 class SmokeError(RuntimeError):
@@ -69,17 +79,39 @@ class SmokeError(RuntimeError):
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
-        description="Owner-run live Anthropic smoke for drt sync.ai (network and spend)."
+        description="Owner-run live AI smoke for drt sync.ai (network and spend)."
+    )
+    parser.add_argument(
+        "--provider",
+        choices=[*PROVIDERS, "all"],
+        default="anthropic",
+        help="Provider to smoke (default: anthropic).",
     )
     parser.add_argument(
         "--yes-spend",
         action="store_true",
-        help="Acknowledge that this command calls Anthropic and may incur spend.",
+        help="Acknowledge that this command calls a provider and may incur spend.",
     )
     parser.add_argument(
         "--model",
         default=DEFAULT_MODEL,
         help=f"Anthropic model to use (default: {DEFAULT_MODEL}).",
+    )
+    parser.add_argument(
+        "--openai-model",
+        default=DEFAULT_OPENAI_MODEL,
+        help=f"OpenAI model to use (default: {DEFAULT_OPENAI_MODEL}).",
+    )
+    parser.add_argument(
+        "--include-batch",
+        action="store_true",
+        help="Opt in to the provider batch smoke where the adapter supports it.",
+    )
+    parser.add_argument(
+        "--batch-wait-seconds",
+        type=int,
+        default=DEFAULT_BATCH_WAIT_SECONDS,
+        help=f"Maximum batch polling window (default: {DEFAULT_BATCH_WAIT_SECONDS}).",
     )
     parser.add_argument(
         "--report-dir",
@@ -90,21 +122,53 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
-def print_plan(*, model: str, stream: Any = None) -> None:
+def print_plan(
+    *,
+    model: str,
+    provider: str = "anthropic",
+    openai_model: str = DEFAULT_OPENAI_MODEL,
+    include_batch: bool = False,
+    batch_wait_seconds: int = DEFAULT_BATCH_WAIT_SECONDS,
+    stream: Any = None,
+) -> None:
     """Print the spend plan before checking the acknowledgement or key."""
     output = stream if stream is not None else sys.stdout
     print("Planned live AI smoke spend:", file=output)
-    print(f"  model: {model}", file=output)
+    selected = PROVIDERS if provider == "all" else (provider,)
+    print(f"  providers: {', '.join(selected)}", file=output)
+    for selected_provider in selected:
+        selected_model = model if selected_provider == "anthropic" else openai_model
+        print(f"  {selected_provider} model: {selected_model}", file=output)
     print(f"  max_rows per config: {MAX_ROWS}", file=output)
     print(f"  max_input_tokens per config: {MAX_INPUT_TOKENS}", file=output)
     print(f"  max_output_tokens per config: {MAX_OUTPUT_TOKENS}", file=output)
     print(f"  truncation check max_output_tokens: {TRUNCATION_OUTPUT_TOKENS}", file=output)
-    print(f"  planned synthetic source rows across checks: {TOTAL_PLANNED_ROWS}", file=output)
-    print(f"  generation calls in total, at most: {MAX_GENERATIONS}", file=output)
-    print(f"  output tokens in total, at most: {MAX_TOTAL_OUTPUT_TOKENS}", file=output)
+    print(
+        "  planned synthetic source rows per provider across realtime checks: "
+        f"{TOTAL_PLANNED_ROWS}",
+        file=output,
+    )
+    generation_calls = MAX_GENERATIONS * len(selected)
+    print(f"  realtime generation calls in total, at most: {generation_calls}", file=output)
+    print(
+        f"  realtime output tokens in total, at most: {MAX_TOTAL_OUTPUT_TOKENS * len(selected)}",
+        file=output,
+    )
+    if include_batch:
+        # Include the immediate status poll on each process restart and one
+        # boundary poll so the printed ceiling is never optimistic.
+        batch_status_polls = batch_wait_seconds // MAX_BATCH_POLL_INTERVAL_SECONDS + 2
+        batch_calls = 1 + batch_status_polls + 1
+        print(f"  batch rows per provider: {MAX_BATCH_ROWS}", file=output)
+        print(
+            "  batch provider calls per supported provider, at most: "
+            f"1 submit + {batch_status_polls} status polls + 1 results fetch = {batch_calls}",
+            file=output,
+        )
+        print("  batch CLI status checks: 1 per provider", file=output)
 
 
-def gate_start(*, yes_spend: bool, env: dict[str, str]) -> str:
+def gate_start(*, yes_spend: bool, env: dict[str, str], provider: str = "anthropic") -> str:
     """Return the key after enforcing the two start gates.
 
     Keeping this function small makes the no-spend and secret-source contract
@@ -112,15 +176,18 @@ def gate_start(*, yes_spend: bool, env: dict[str, str]) -> str:
     """
     if not yes_spend:
         raise SmokeError("Refusing to start without --yes-spend; no API call was made.")
-    key = env.get("ANTHROPIC_API_KEY")
+    key_name = KEY_ENV[provider]
+    key = env.get(key_name)
     if not key or not key.strip():
         raise SmokeError(
-            "ANTHROPIC_API_KEY is not set; export it in the environment before running this smoke."
+            f"{key_name} is not set; export it in the environment before running this smoke."
         )
     return key
 
 
-def _provider_version() -> str:
+def _provider_version(provider: str) -> str:
+    if provider == "openai":
+        return "raw httpx adapter"
     try:
         return version("anthropic")
     except PackageNotFoundError:
@@ -197,6 +264,8 @@ def _write_project(
     project: Path,
     *,
     rows: list[dict[str, Any]],
+    provider: str = "anthropic",
+    mode: str = "realtime",
     model: str,
     prompt: str,
     output_schema: dict[str, Any],
@@ -206,6 +275,7 @@ def _write_project(
     on_error: str = "fail",
     dlq: bool = False,
     key: bool = False,
+    batch_poll_interval: str = "1s",
 ) -> None:
     if not 0 < len(rows) < MAX_ROWS + 1:
         raise SmokeError(f"Internal smoke setup exceeded the hard row cap of {MAX_ROWS}.")
@@ -229,9 +299,14 @@ def _write_project(
         f"local:\n  type: duckdb\n  database: {json.dumps(str(source))}\n",
         encoding="utf-8",
     )
+    if provider not in PROVIDERS:
+        raise SmokeError(f"Internal smoke setup has unsupported provider: {provider}.")
+    if mode not in {"realtime", "batch"}:
+        raise SmokeError(f"Internal smoke setup has unsupported AI mode: {mode}.")
+    api_key_env = KEY_ENV[provider]
     ai_lines = [
-        "    provider: anthropic",
-        "    mode: realtime",
+        f"    provider: {provider}",
+        f"    mode: {mode}",
         f"    model: {model}",
         f"    prompt: {json.dumps(prompt)}",
         "    output_schema:",
@@ -245,9 +320,17 @@ def _write_project(
             f"    max_output_tokens: {max_output_tokens}",
             f"    skip_unchanged: {'true' if skip_unchanged else 'false'}",
             "    auth:",
-            "      api_key_env: ANTHROPIC_API_KEY",
+            f"      api_key_env: {api_key_env}",
         ]
     )
+    if mode == "batch":
+        ai_lines.extend(
+            [
+                "    batch:",
+                f"      max_requests: {MAX_BATCH_ROWS}",
+                f"      poll_interval: {batch_poll_interval}",
+            ]
+        )
     if key:
         ai_lines.append("    key: id")
     sync_text = "\n".join(
@@ -284,7 +367,34 @@ def _run_results(project: Path) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _run_drt(project: Path, *, key: str, key_override: str | None = None) -> RunObservation:
+def _cli_code(provider: str) -> str:
+    """Return the child entry point, with a loopback-only unit-test seam.
+
+    The production path never sets this seam, so OpenAI remains pinned to its
+    official endpoint.  The unit test uses it to redirect the raw HTTP adapter
+    to a local fake without changing the adapter's production endpoint guard.
+    """
+    if provider == "openai" and PROVIDER_ENVIRONMENT.get("DRT_SMOKE_TEST_OPENAI_BASE_URL"):
+        return (
+            "import drt.config.ai as _drt_ai_config; "
+            "import drt.ai.providers.openai as _drt_openai; "
+            "_drt_ai_config._OPENAI_BASE_URL = "
+            "__import__('os').environ['DRT_SMOKE_TEST_OPENAI_BASE_URL']; "
+            "_drt_openai._OPENAI_BASE_URL = "
+            "__import__('os').environ['DRT_SMOKE_TEST_OPENAI_BASE_URL']; "
+            "from drt.cli.main import app; app()"
+        )
+    return _CLI_CODE
+
+
+def _run_drt(
+    project: Path,
+    *,
+    provider: str,
+    key: str,
+    key_override: str | None = None,
+    timeout: float | None = None,
+) -> RunObservation:
     repo_root = Path(__file__).resolve().parents[1]
     environment = os.environ.copy()
     environment["PYTHONPATH"] = os.pathsep.join(
@@ -292,54 +402,68 @@ def _run_drt(project: Path, *, key: str, key_override: str | None = None) -> Run
     )
     # The key must only go to the official endpoint: inherited SDK settings could
     # redirect it, or replace the credential the invalid-key check relies on.
-    for name in [name for name in environment if name.startswith("ANTHROPIC_")]:
-        if name != "ANTHROPIC_API_KEY":
+    key_name = KEY_ENV[provider]
+    provider_prefix = f"{provider.upper()}_"
+    for name in [name for name in environment if name.startswith(provider_prefix)]:
+        if name != key_name:
             del environment[name]
     environment.update(PROVIDER_ENVIRONMENT)
     environment["HOME"] = str(project / "home")
     environment["DRT_TELEMETRY"] = "0"
+    environment[key_name] = key
     if key_override is not None:
         # The invalid-key check still uses the only supported credential
         # channel.  It deliberately replaces the inherited value only in the
         # child process and never reports the replacement.
-        environment["ANTHROPIC_API_KEY"] = key_override
-    completed = subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            _CLI_CODE,
-            "run",
-            "--select",
-            "smoke",
-            "--output",
-            "text",
-            "--verbose",
-            "--log-format",
-            "json",
-        ],
-        cwd=project,
-        env=environment,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
-    stdout = completed.stdout
-    stderr = completed.stderr
+        environment[key_name] = key_override
+    command = [
+        sys.executable,
+        "-c",
+        _cli_code(provider),
+        "run",
+        "--select",
+        "smoke",
+        "--output",
+        "text",
+        "--verbose",
+        "--log-format",
+        "json",
+    ]
+    timed_out = False
+    try:
+        completed = subprocess.run(
+            command,
+            cwd=project,
+            env=environment,
+            capture_output=True,
+            text=True,
+            check=False,
+            timeout=timeout,
+        )
+        returncode = completed.returncode
+        stdout = completed.stdout
+        stderr = completed.stderr
+    except subprocess.TimeoutExpired as exc:
+        timed_out = True
+        returncode = 124
+        stdout = exc.stdout if isinstance(exc.stdout, str) else ""
+        stderr = exc.stderr if isinstance(exc.stderr, str) else ""
     leaks = leak_findings(
         text_payloads={"stdout": stdout, "stderr": stderr},
         files=_artifact_files(project),
         secrets={
-            "anthropic_api_key": key,
+            f"{provider}_api_key": key,
             "prompt_canary": PROMPT_CANARY,
             "output_canary": OUTPUT_CANARY,
         },
     )
     return RunObservation(
-        returncode=completed.returncode,
+        returncode=returncode,
         stdout=stdout,
         stderr=stderr,
         artifact=_run_results(project),
         leaks=tuple(leaks),
+        timed_out=timed_out,
     )
 
 
@@ -440,18 +564,13 @@ def _prompt(*, include_output_canary: bool = True, refusal: bool = False) -> str
 
 
 def _diagnostics(observations: Sequence[RunObservation], *, key: str) -> str:
-    """Child output of failed runs with the key and canaries removed.
-
-    The data is synthetic, so once those are gone the text is safe to show.
-    """
+    """Return failure metadata without ever printing provider output."""
+    del key
     parts: list[str] = []
     for index, observation in enumerate(observations, start=1):
         if observation.returncode == 0:
             continue
-        text = observation.stdout + observation.stderr
-        for secret in (key, PROMPT_CANARY, OUTPUT_CANARY):
-            text = text.replace(secret, "[redacted]")
-        parts.append(f"--- run {index} (exit {observation.returncode})\n{text[-1500:].strip()}")
+        parts.append(f"--- run {index} (exit {observation.returncode}; provider output suppressed)")
     return "\n".join(parts)
 
 
@@ -459,20 +578,170 @@ def _tokens(*observations: RunObservation) -> int:
     return sum(_result_value(item.artifact, "ai_input_tokens_estimate") for item in observations)
 
 
-def _run_live(model: str, key: str) -> tuple[list[Check], dict[str, Any]]:
-    observations: list[RunObservation] = []
-    with tempfile.TemporaryDirectory(prefix="drt-ai-live-smoke-") as temporary:
-        root = Path(temporary)
+def _run_cli_command(
+    project: Path,
+    *,
+    provider: str,
+    key: str,
+    arguments: Sequence[str],
+) -> RunObservation:
+    repo_root = Path(__file__).resolve().parents[1]
+    environment = os.environ.copy()
+    environment["PYTHONPATH"] = os.pathsep.join(
+        part for part in (str(repo_root), environment.get("PYTHONPATH", "")) if part
+    )
+    key_name = KEY_ENV[provider]
+    provider_prefix = f"{provider.upper()}_"
+    for name in [name for name in environment if name.startswith(provider_prefix)]:
+        if name != key_name:
+            del environment[name]
+    environment.update(PROVIDER_ENVIRONMENT)
+    environment["HOME"] = str(project / "home")
+    environment["DRT_TELEMETRY"] = "0"
+    environment[key_name] = key
+    completed = subprocess.run(
+        [sys.executable, "-c", _cli_code(provider), *arguments],
+        cwd=project,
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    stdout = completed.stdout
+    stderr = completed.stderr
+    leaks = leak_findings(
+        text_payloads={"stdout": stdout, "stderr": stderr},
+        files=_artifact_files(project),
+        secrets={
+            f"{provider}_api_key": key,
+            "prompt_canary": PROMPT_CANARY,
+            "output_canary": OUTPUT_CANARY,
+        },
+    )
+    return RunObservation(
+        returncode=completed.returncode,
+        stdout=stdout,
+        stderr=stderr,
+        artifact=_run_results(project),
+        leaks=tuple(leaks),
+    )
 
+
+def _run_batch(
+    root: Path,
+    *,
+    provider: str,
+    model: str,
+    key: str,
+    wait_seconds: int,
+) -> tuple[Check, list[RunObservation], Path | None]:
+    if provider != "anthropic":
+        return (
+            Check(
+                "batch results delivered exactly once",
+                "INCONCLUSIVE",
+                "OpenAIAdapter has no BatchCapableAiClient implementation; batch is Anthropic-only",
+            ),
+            [],
+            None,
+        )
+
+    project = root / "batch"
+    _write_project(
+        project,
+        rows=[{"id": 1, "name": "Batch Ada"}, {"id": 2, "name": "Batch Grace"}],
+        provider=provider,
+        mode="batch",
+        model=model,
+        prompt=_prompt(),
+        output_schema=_success_schema(),
+        key=True,
+    )
+    observations: list[RunObservation] = []
+    deadline = time.monotonic() + wait_seconds
+    completed = False
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        observation = _run_drt(
+            project,
+            provider=provider,
+            key=key,
+            timeout=max(0.1, remaining),
+        )
+        observations.append(observation)
+        if observation.returncode == 0:
+            completed = True
+            break
+        if not observation.timed_out:
+            break
+
+    status_observation = _run_cli_command(
+        project,
+        provider=provider,
+        key=key,
+        arguments=["ai-batch", "status", "smoke", "--output", "json"],
+    )
+    observations.append(status_observation)
+    if not completed:
+        resume = f"cd {shlex.quote(str(project))} && drt run --select smoke --output text"
+        return (
+            Check(
+                "batch results delivered exactly once",
+                "INCONCLUSIVE",
+                f"batch did not finish within {wait_seconds}s; project kept at "
+                f"{project}; resume with: {resume}",
+            ),
+            observations,
+            project,
+        )
+
+    rows, ai_rows, canary_rows = _destination_counts(project)
+    run = observations[0]
+    passed = (
+        run.returncode == 0
+        and rows == 2
+        and ai_rows == 2
+        and canary_rows == 2
+        and _result_value(run.artifact, "ai_rows") == 2
+        and status_observation.returncode == 0
+    )
+    return (
+        Check(
+            "batch results delivered exactly once",
+            "PASS" if passed else "FAIL",
+            f"destination rows={rows}, rows with ai JSON={ai_rows}, "
+            f"structured matches={canary_rows}; `drt ai-batch status` exit="
+            f"{status_observation.returncode}",
+        ),
+        observations,
+        None,
+    )
+
+
+def _run_live(
+    provider: str,
+    model: str,
+    key: str,
+    *,
+    include_batch: bool = False,
+    batch_wait_seconds: int = DEFAULT_BATCH_WAIT_SECONDS,
+) -> tuple[list[Check], dict[str, Any]]:
+    observations: list[RunObservation] = []
+    root = Path(tempfile.mkdtemp(prefix="drt-ai-live-smoke-"))
+    kept_project: Path | None = None
+    try:
         base = root / "base"
         _write_project(
             base,
             rows=[{"id": 1, "name": "Ada"}, {"id": 2, "name": "Grace"}, {"id": 3, "name": "Lin"}],
+            provider=provider,
             model=model,
             prompt=_prompt(),
             output_schema=_success_schema(),
         )
-        base_observation = _run_drt(base, key=key)
+        base_observation = _run_drt(base, provider=provider, key=key)
         observations.append(base_observation)
         base_rows, base_ai, base_canary = _destination_counts(base)
         base_passed = (
@@ -495,14 +764,15 @@ def _run_live(model: str, key: str) -> tuple[list[Check], dict[str, Any]]:
         _write_project(
             skip,
             rows=[{"id": 1, "name": "Ada"}, {"id": 2, "name": "Grace"}, {"id": 3, "name": "Lin"}],
+            provider=provider,
             model=model,
             prompt=_prompt(include_output_canary=False),
             output_schema=_label_schema(),
             skip_unchanged=True,
             key=True,
         )
-        first_skip = _run_drt(skip, key=key)
-        second_skip = _run_drt(skip, key=key)
+        first_skip = _run_drt(skip, provider=provider, key=key)
+        second_skip = _run_drt(skip, provider=provider, key=key)
         try:
             import duckdb
 
@@ -513,7 +783,7 @@ def _run_live(model: str, key: str) -> tuple[list[Check], dict[str, Any]]:
                 connection.close()
         except ImportError as exc:  # pragma: no cover - environment setup
             raise SmokeError("DuckDB is required; install drt-core[duckdb].") from exc
-        changed_skip = _run_drt(skip, key=key)
+        changed_skip = _run_drt(skip, provider=provider, key=key)
         observations.extend((first_skip, second_skip, changed_skip))
         skip_passed = (
             first_skip.returncode == 0
@@ -538,12 +808,13 @@ def _run_live(model: str, key: str) -> tuple[list[Check], dict[str, Any]]:
         _write_project(
             guard,
             rows=[{"id": 1, "name": "Guard"}],
+            provider=provider,
             model=model,
             prompt=_prompt(include_output_canary=False),
             output_schema=_label_schema(),
             max_input_tokens=1,
         )
-        guard_observation = _run_drt(guard, key=key)
+        guard_observation = _run_drt(guard, provider=provider, key=key)
         observations.append(guard_observation)
         guard_rows, guard_ai, _ = _destination_counts(guard)
         guard_text = _safe_text(guard_observation.stdout + guard_observation.stderr)
@@ -566,6 +837,7 @@ def _run_live(model: str, key: str) -> tuple[list[Check], dict[str, Any]]:
         _write_project(
             truncation,
             rows=[{"id": 1, "name": "Truncate"}],
+            provider=provider,
             model=model,
             prompt=_prompt(),
             output_schema=_success_schema(),
@@ -573,16 +845,21 @@ def _run_live(model: str, key: str) -> tuple[list[Check], dict[str, Any]]:
             on_error="skip",
             dlq=True,
         )
-        truncation_observation = _run_drt(truncation, key=key)
+        truncation_observation = _run_drt(truncation, provider=provider, key=key)
         observations.append(truncation_observation)
         truncation_rows, _, _ = _destination_counts(truncation)
         truncation_dlq = _dlq_depth(truncation)
         truncation_text = _safe_text(truncation_observation.stdout + truncation_observation.stderr)
+        truncation_marker = (
+            "stop_reason=max_tokens" if provider == "anthropic" else "stop_reason=length"
+        )
         truncation_passed = (
             truncation_observation.returncode != 0
             and truncation_rows == 0
             and truncation_dlq == 1
-            and "stop_reason=max_tokens" in truncation_text
+            and (
+                truncation_marker in truncation_text or "category=invalid_output" in truncation_text
+            )
         )
         checks.append(
             Check(
@@ -598,13 +875,14 @@ def _run_live(model: str, key: str) -> tuple[list[Check], dict[str, Any]]:
         _write_project(
             refusal,
             rows=[{"id": 1, "name": "Refusal"}],
+            provider=provider,
             model=model,
             prompt=_prompt(refusal=True),
             output_schema=_label_schema(),
             on_error="skip",
             dlq=True,
         )
-        refusal_observation = _run_drt(refusal, key=key)
+        refusal_observation = _run_drt(refusal, provider=provider, key=key)
         observations.append(refusal_observation)
         refusal_rows, _, _ = _destination_counts(refusal)
         refusal_text = _safe_text(refusal_observation.stdout + refusal_observation.stderr)
@@ -625,6 +903,7 @@ def _run_live(model: str, key: str) -> tuple[list[Check], dict[str, Any]]:
         _write_project(
             invalid,
             rows=[{"id": 1, "name": "Invalid key"}],
+            provider=provider,
             model=model,
             prompt=_prompt(include_output_canary=False),
             output_schema=_label_schema(),
@@ -632,8 +911,9 @@ def _run_live(model: str, key: str) -> tuple[list[Check], dict[str, Any]]:
         )
         invalid_observation = _run_drt(
             invalid,
+            provider=provider,
             key=key,
-            key_override="invalid-anthropic-key-for-drt-live-smoke",
+            key_override=f"invalid-{provider}-key-for-drt-live-smoke",
         )
         observations.append(invalid_observation)
         invalid_rows, _, _ = _destination_counts(invalid)
@@ -658,6 +938,17 @@ def _run_live(model: str, key: str) -> tuple[list[Check], dict[str, Any]]:
                 "no 429 was observed; this smoke never provokes a rate-limit response",
             )
         )
+
+        if include_batch:
+            batch_check, batch_observations, kept_project = _run_batch(
+                root,
+                provider=provider,
+                model=model,
+                key=key,
+                wait_seconds=batch_wait_seconds,
+            )
+            observations.extend(batch_observations)
+            checks.append(batch_check)
         checks.append(_check_leaks(observations))
 
         if any(check.status == "FAIL" for check in checks):
@@ -667,7 +958,8 @@ def _run_live(model: str, key: str) -> tuple[list[Check], dict[str, Any]]:
         report = {
             "schema_version": 1,
             "drt_version": drt_version,
-            "anthropic_sdk_version": _provider_version(),
+            "provider": provider,
+            "provider_implementation": _provider_version(provider),
             "model": model,
             "tokens_used": {
                 "input_tokens_estimate": tokens,
@@ -678,25 +970,32 @@ def _run_live(model: str, key: str) -> tuple[list[Check], dict[str, Any]]:
                 "max_input_tokens": MAX_INPUT_TOKENS,
                 "max_output_tokens": MAX_OUTPUT_TOKENS,
                 "total_planned_rows": TOTAL_PLANNED_ROWS,
+                "batch_rows": MAX_BATCH_ROWS if include_batch else 0,
             },
+            **({"preserved_project_dir": str(kept_project)} if kept_project else {}),
             "results": [
                 {"name": check.name, "status": check.status, "evidence": check.evidence}
                 for check in checks
             ],
         }
-    return checks, report
+        return checks, report
+    finally:
+        if kept_project is None:
+            shutil.rmtree(root, ignore_errors=True)
 
 
 def _write_report(report_dir: Path, report: dict[str, Any]) -> tuple[Path, Path]:
     report_dir.mkdir(parents=True, exist_ok=True)
-    json_path = report_dir / "ai_live_smoke.json"
-    markdown_path = report_dir / "ai_live_smoke.md"
+    provider = str(report["provider"])
+    json_path = report_dir / f"ai_live_smoke_{provider}.json"
+    markdown_path = report_dir / f"ai_live_smoke_{provider}.md"
     json_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     lines = [
         "# drt AI live smoke",
         "",
         f"- drt: `{report['drt_version']}`",
-        f"- Anthropic SDK: `{report['anthropic_sdk_version']}`",
+        f"- provider: `{report['provider']}`",
+        f"- implementation: `{report['provider_implementation']}`",
         f"- model: `{report['model']}`",
         f"- input tokens (drt estimate): `{report['tokens_used']['input_tokens_estimate']}`",
         f"- output tokens: `{report['tokens_used']['output_tokens']}`",
@@ -712,16 +1011,44 @@ def _write_report(report_dir: Path, report: dict[str, Any]) -> tuple[Path, Path]
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
-    print_plan(model=args.model)
+    if args.batch_wait_seconds <= 0:
+        print("--batch-wait-seconds must be positive.", file=sys.stderr)
+        return 2
+    selected_providers = PROVIDERS if args.provider == "all" else (args.provider,)
+    print_plan(
+        model=args.model,
+        provider=args.provider,
+        openai_model=args.openai_model,
+        include_batch=args.include_batch,
+        batch_wait_seconds=args.batch_wait_seconds,
+    )
+    keys: dict[str, str] = {}
     try:
-        key = gate_start(yes_spend=args.yes_spend, env=dict(os.environ))
+        environment = dict(os.environ)
+        for selected_provider in selected_providers:
+            keys[selected_provider] = gate_start(
+                yes_spend=args.yes_spend,
+                env=environment,
+                provider=selected_provider,
+            )
     except SmokeError as exc:
         print(str(exc), file=sys.stderr)
         return 2
 
+    all_checks: list[Check] = []
+    report_paths: list[tuple[Path, Path]] = []
     try:
-        checks, report = _run_live(args.model, key)
-        json_path, markdown_path = _write_report(args.report_dir, report)
+        for selected_provider in selected_providers:
+            selected_model = args.model if selected_provider == "anthropic" else args.openai_model
+            checks, report = _run_live(
+                selected_provider,
+                selected_model,
+                keys[selected_provider],
+                include_batch=args.include_batch,
+                batch_wait_seconds=args.batch_wait_seconds,
+            )
+            all_checks.extend(checks)
+            report_paths.append(_write_report(args.report_dir, report))
     except SmokeError as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -734,12 +1061,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         )
         return 2
 
-    for check in checks:
+    for check in all_checks:
         print(f"{check.status}: {check.name} — {check.evidence}")
-    unproven = sum(check.status == "INCONCLUSIVE" for check in checks)
+    unproven = sum(check.status == "INCONCLUSIVE" for check in all_checks)
     print(f"{unproven} check(s) INCONCLUSIVE: not verified by this run.")
-    print(f"Reports: {json_path} and {markdown_path}")
-    return 1 if any(check.status == "FAIL" for check in checks) else 0
+    print("Reports: " + ", ".join(f"{json} and {markdown}" for json, markdown in report_paths))
+    return 1 if any(check.status == "FAIL" for check in all_checks) else 0
 
 
 if __name__ == "__main__":  # pragma: no cover - manual entry point
