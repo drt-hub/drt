@@ -365,6 +365,7 @@ def create_server(
             profile_name=profile_name,
             manifest_path=manifest_path,
             vars=vars,
+            allow_hooks=allow_hooks,
         )
 
     # -----------------------------------------------------------------------

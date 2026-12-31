@@ -228,7 +228,7 @@ drt mcp run   # starts stdio MCP server
 | `drt_state_show(sync_name=None)` | Returns last-run state without the stored cursor value |
 | `drt_state_reset(...)` | Explicitly resets watermark, run, and/or tracked-mirror state |
 | `drt_plan(sync_name, redact_keys=False, max_entries=100)` | Read-only change set (keys, actions, counts, tripped guards) + `plan_id`; never row values |
-| `drt_apply(plan_id, approved_by, ...)` | Applies a plan fetched with `drt_plan` only if recomputing it matches; `approved_by` is mandatory; call only after a human approved |
+| `drt_apply(plan_id, approved_by, ...)` | Applies a plan fetched with `drt_plan` only if recomputing it matches; `approved_by` is mandatory; call only after a human approved. A hook-bearing no-op succeeds without running hooks and says so in `message`; hook templates never receive this call's `vars`. |
 | `drt_get_history(sync_name=None, limit=20)` | Returns past execution entries with cursor values removed and errors reduced to runtime categories |
 | `drt_validate()` | Validates all sync YAMLs; returns valid list and errors dict. `manifest_path`, when supplied, must resolve to a file inside the MCP project. |
 | `drt_get_schema(schema_type="sync")` | Returns JSON Schema for "sync" or "project" config |
