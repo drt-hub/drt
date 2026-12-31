@@ -1471,6 +1471,27 @@ async def test_run_sync_failure_preserves_delivery_counts(
 
 
 @pytest.mark.asyncio
+async def test_run_sync_replace_failure_is_not_reported_as_partial_delivery(
+    project_dir: Path, monkeypatch: Any
+) -> None:
+    sync_file = next((project_dir / "syncs").glob("*.yml"))
+    sync_file.write_text(sync_file.read_text() + "sync:\n  mode: replace\n")
+    error = RuntimeError("swap failed after loading the shadow table")
+    setattr(error, "_drt_sync_failure", {"rows_extracted": 3, "rows_synced": 3})
+
+    def fail(*_args: Any, **_kwargs: Any) -> Any:
+        raise error
+
+    monkeypatch.setattr("drt.engine.sync.run_sync", fail)
+    monkeypatch.setattr("drt.cli.main._get_source", lambda _profile: object())
+    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: object())
+    monkeypatch.setattr("drt.config.credentials.load_profile", lambda _name: object())
+
+    with pytest.raises(Exception, match="swap failed"):
+        await call(create_server(project_dir), "drt_run_sync", sync_name="notify")
+
+
+@pytest.mark.asyncio
 async def test_run_sync_dry_run_failure_is_not_reported_as_partial_delivery(
     project_dir: Path, monkeypatch: Any
 ) -> None:

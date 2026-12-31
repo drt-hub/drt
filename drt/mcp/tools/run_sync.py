@@ -331,7 +331,9 @@ def run_sync(
                 raise
             rows_synced = int(failure_counts.get("rows_synced", 0))
             # A dry run counts previewed rows as synced; nothing was delivered.
-            if dry_run or rows_synced <= 0:
+            # Under replace, loaded rows may still sit in a shadow table that was
+            # never swapped in, so the count does not prove delivery.
+            if dry_run or sync.sync.mode == "replace" or rows_synced <= 0:
                 raise
             partial_failure_response: dict[str, Any] = {
                 "sync_name": sync_name,
