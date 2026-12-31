@@ -10,6 +10,7 @@ from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from pathlib import Path
+from typing import cast
 
 import pytest
 
@@ -26,6 +27,7 @@ from drt.state.ai_batch import (
     AiBatchManifestEntry,
     AiBatchNotFoundError,
     AiBatchRecord,
+    BatchState,
     LocalAiBatchStore,
     make_custom_id,
 )
@@ -864,6 +866,46 @@ def test_cleanup_scrubs_manifest_without_rewriting_terminal_audit(
     assert cleanup_event.event == "cleanup"
     assert cleanup_event.event_at == "2026-12-21T12:00:00+00:00"
     assert cleanup_event.updated_at == terminal.updated_at
+    assert cleaned.custom_id_manifest == {}
+
+
+def test_ended_cleanup_requires_explicit_provider_terminal_confirmation(tmp_path: Path) -> None:
+    store = LocalAiBatchStore(tmp_path)
+    store.create_prepared(_record())
+    prepared = store.get("enrich")
+    assert prepared is not None
+    current = store.claim(
+        "enrich",
+        owner="worker",
+        lease_seconds=60,
+        config_fingerprint="fp-1",
+        fencing_token=prepared.fencing_token,
+        now=datetime(2026, 12, 20, tzinfo=timezone.utc),
+    )
+    for state, batch_id in (
+        ("submitting", None),
+        ("accepted", "batch-ended"),
+        ("in_progress", None),
+        ("ended", None),
+    ):
+        current = store.transition(
+            "enrich",
+            to_state=cast("BatchState", state),
+            owner=_lease_owner(current),
+            config_fingerprint="fp-1",
+            fencing_token=current.fencing_token,
+            batch_id=batch_id,
+            now=datetime(2026, 12, 20, tzinfo=timezone.utc),
+        )
+
+    before = store.get("enrich", config_fingerprint="fp-1")
+    assert before is not None and before.state == "ended"
+    with pytest.raises(AiBatchInvalidTransitionError, match="terminal"):
+        store.cleanup("enrich", config_fingerprint="fp-1")
+    assert store.get("enrich", config_fingerprint="fp-1") == before
+
+    cleaned = store.cleanup("enrich", config_fingerprint="fp-1", provider_batch_terminal=True)
+    assert cleaned.state == "expired"
     assert cleaned.custom_id_manifest == {}
 
 
