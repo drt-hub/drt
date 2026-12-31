@@ -3587,9 +3587,7 @@ def test_ai_rejects_destructive_modes_before_execution(mode: str) -> None:
 
 
 @pytest.mark.parametrize("mutation", ["replace", "mirror", "incremental_insert"])
-def test_engine_rechecks_ai_compatibility_after_model_copy(
-    tmp_path: Path, mutation: str
-) -> None:
+def test_engine_rechecks_ai_compatibility_after_model_copy(tmp_path: Path, mutation: str) -> None:
     base = _sync(**_ai())
     ai = base.sync.ai
     assert ai is not None
