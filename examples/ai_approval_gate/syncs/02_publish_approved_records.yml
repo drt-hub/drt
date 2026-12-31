@@ -1,0 +1,24 @@
+name: publish_approved_records
+description: Deliver only the candidate value that is currently approved
+model: |
+  SELECT
+    enriched.record_id,
+    enriched.source_value,
+    enriched.ai
+  FROM enriched_records AS enriched
+  INNER JOIN approvals AS approval
+    ON approval.record_id = enriched.record_id
+   AND json_extract_string(enriched.ai, '$.value') = approval.approved_value
+  WHERE enriched.ai IS NOT NULL
+
+destination:
+  type: duckdb
+  database: ./data/approval_gate.duckdb
+  table: approved_records
+  mode: merge
+  upsert_key: [record_id]
+
+sync:
+  mode: full
+  batch_size: 50
+  on_error: fail

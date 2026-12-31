@@ -1,0 +1,49 @@
+name: enrich_records
+description: Generate a candidate value and store it for review
+model: ref('source_records')
+
+destination:
+  type: duckdb
+  database: ./data/approval_gate.duckdb
+  table: enriched_records
+  mode: merge
+  upsert_key: [record_id]
+
+sync:
+  mode: full
+  batch_size: 50
+  on_error: fail
+  ai:
+    provider: anthropic
+    mode: realtime
+    model: claude-sonnet-5-5
+    prompt: >-
+      Suggest a candidate value for this record. Return a JSON object with a
+      concise value and rationale. record_id={{ row.record_id }}
+      source_value={{ row.source_value }}
+    output_schema:
+      type: object
+      properties:
+        value:
+          type: string
+          description: The candidate value that a human may approve.
+        rationale:
+          type: string
+          description: A short explanation for the candidate.
+      required: [value, rationale]
+      additionalProperties: false
+    max_rows: 100
+    max_output_tokens: 256
+    concurrency: 2
+    auth:
+      api_key_env: ANTHROPIC_API_KEY
+
+# To remove rows that left source_records, add an idempotent pre_extract hook
+# or run equivalent scheduled SQL. Review the empty-source warning in the guide
+# before enabling cleanup that would delete every result on a bad extract.
+# sync:
+#   hooks:
+#     pre_extract:
+#       - sql: |
+#           DELETE FROM enriched_records
+#           WHERE record_id NOT IN (SELECT record_id FROM source_records)
