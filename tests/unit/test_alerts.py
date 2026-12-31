@@ -9,6 +9,7 @@ import pytest
 from drt.alerts.dispatcher import build_context, dispatch_alerts
 from drt.config.models import AlertsConfig, SlackAlertConfig, WebhookAlertConfig
 from drt.destinations.base import SyncResult
+from drt.sources.base import HookStatementOutcome, SqlHookExecutionError
 
 
 class TestBuildContext:
@@ -71,6 +72,26 @@ class TestBuildContext:
         assert ctx["last_completed_checkpoint"] == "3"
         assert "[3, 6)" in ctx["error"]
         assert "record" not in ctx and "secret" not in repr(ctx)
+
+    def test_hook_context_is_content_free(self) -> None:
+        result = SyncResult(success=2, run_id="run", sync_run_id="sync")
+        result.hook_outcomes = [
+            {
+                "phase": "post_load",
+                "index": 1,
+                "status": "failed",
+                "duration_seconds": 0.1,
+                "error_code": "OperationalError",
+            }
+        ]
+        error = SqlHookExecutionError(
+            HookStatementOutcome("post_load", 1, "failed", 0.1, "OperationalError")
+        )
+        ctx = build_context("s", result, 1.0, "t", exception=error)
+        assert "OperationalError" in ctx["error"]
+        assert "TEMPLATE_SECRET" not in repr(ctx)
+        assert "SELECT" not in repr(ctx)
+        assert ctx["hook_outcomes"] == result.hook_outcomes
 
 
 class TestSlackSender:

@@ -141,15 +141,15 @@ class InvocationHookService:
         """The end-hook failure, if one occurred after a successful operation."""
         return self._end_error
 
-    def start(self) -> None:
+    def start(self) -> list[Any]:
         """Run ``on_run_start`` and mark the invocation eligible for ``end``."""
         if self._dry_run:
             self._started = True
-            return
+            return []
         from drt.engine.run_hooks import run_project_hook
 
         executor = self._hook_executor or run_project_hook
-        executor(
+        outcomes = executor(
             self._source,
             self._profile,
             self._project.on_run_start,
@@ -162,6 +162,7 @@ class InvocationHookService:
             dry_run=self._dry_run,
         )
         self._started = True
+        return outcomes
 
     def end(
         self,
@@ -171,12 +172,12 @@ class InvocationHookService:
         skipped: int,
         interrupted: bool,
         invocation_completed: bool = True,
-    ) -> None:
+    ) -> list[Any]:
         """Run ``on_run_end`` after all submitted work has settled."""
         if not self._started:
-            return
+            return []
         if self._dry_run:
-            return
+            return []
         from drt.engine.run_hooks import aggregate_run_hook_context, run_project_hook
 
         rows_synced, status = aggregate_run_hook_context(
@@ -186,7 +187,7 @@ class InvocationHookService:
             interrupted=interrupted,
         )
         executor = self._hook_executor or run_project_hook
-        executor(
+        return executor(
             self._source,
             self._profile,
             self._project.on_run_end,
@@ -252,7 +253,7 @@ def run_query_tags(query_tagging: Any, run_id: str) -> dict[str, str] | None:
     return {"app": "drt", **query_tagging.extra, "run_id": run_id}
 
 
-def run_hook_failure_metadata(phase: str, error: BaseException) -> dict[str, str]:
+def run_hook_failure_metadata(phase: str, error: BaseException) -> dict[str, object]:
     """Return bounded metadata for a failed project-level hook."""
     outcome = getattr(error, "outcome", None)
     outcome_phase = getattr(outcome, "phase", None)
@@ -261,7 +262,9 @@ def run_hook_failure_metadata(phase: str, error: BaseException) -> dict[str, str
     return {
         "phase": outcome_phase if isinstance(outcome_phase, str) else phase,
         "status": (
-            outcome_status if outcome_status in {"failed", "timeout", "skipped"} else "failed"
+            outcome_status
+            if outcome_status in {"failed", "timeout", "unknown", "skipped"}
+            else "failed"
         ),
         "error_code": (
             outcome_error_code

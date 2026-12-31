@@ -540,7 +540,7 @@ def _sanitize_entry_for_artifact(entry: dict[str, object]) -> dict[str, object]:
     return sanitized
 
 
-def _run_hook_failure_metadata(phase: str, error: BaseException) -> dict[str, str]:
+def _run_hook_failure_metadata(phase: str, error: BaseException) -> dict[str, object]:
     """Return content-free metadata for a failed project-level run hook."""
     return run_hook_failure_metadata(phase, error)
 
@@ -556,7 +556,8 @@ def _write_run_results(
     skipped: int,
     total_duration: float,
     exit_code: int,
-    run_hook_failure: dict[str, str] | None = None,
+    run_hook_failure: dict[str, object] | None = None,
+    run_hook_outcomes: dict[str, list[dict[str, object]]] | None = None,
 ) -> None:
     """Write ``<target_path>/run_results.json`` (#778) — a durable,
     machine-readable per-invocation record, dbt's ``run_results.json``
@@ -625,6 +626,11 @@ def _write_run_results(
     }
     if run_hook_failure is not None:
         invocation["run_hook_failure"] = run_hook_failure
+    if run_hook_outcomes:
+        invocation["hooks"] = {
+            phase: [dict(outcome) for outcome in outcomes]
+            for phase, outcomes in run_hook_outcomes.items()
+        }
     run_results = {
         "schema_version": 1,
         "invocation": invocation,
@@ -1066,7 +1072,8 @@ def run(
     # never attempts a sync -- both would otherwise write byte-identical
     # empty-results artifacts.
     exit_code = 0
-    run_hook_failure: dict[str, str] | None = None
+    run_hook_failure: dict[str, object] | None = None
+    run_hook_outcomes: dict[str, list[dict[str, object]]] = {}
     range_override = backfill_start is not None or backfill_end is not None
 
     try:
@@ -1319,9 +1326,17 @@ def run(
         # kill the process without cancelling the hook's job.
         previous_sigterm = signal.signal(signal.SIGTERM, _interrupt_on_sigterm)
         try:
-            run_hook_service.start()
+            start_outcomes = run_hook_service.start()
+            if start_outcomes:
+                run_hook_outcomes["on_run_start"] = [
+                    outcome.to_safe_dict() for outcome in start_outcomes
+                ]
         except Exception as e:
             run_hook_failure = _run_hook_failure_metadata("on_run_start", e)
+            outcome = getattr(e, "outcome", None)
+            to_safe_dict = getattr(outcome, "to_safe_dict", None)
+            if callable(to_safe_dict):
+                run_hook_outcomes["on_run_start"] = [to_safe_dict()]
             if not json_mode:
                 print_error(str(e))
             # No sync may be submitted after a failed invocation barrier. Keep
@@ -1496,17 +1511,25 @@ def run(
         finally:
             if run_hook_service.started:
                 try:
-                    run_hook_service.end(
+                    end_outcomes = run_hook_service.end(
                         json_results,
                         failed=failed,
                         skipped=skipped,
                         interrupted=received_signal["sig"] is not None,
                         invocation_completed=invocation_completed,
                     )
+                    if end_outcomes:
+                        run_hook_outcomes["on_run_end"] = [
+                            outcome.to_safe_dict() for outcome in end_outcomes
+                        ]
                 except Exception as e:
                     # Per-sync state and history are already settled. A run-end
                     # failure affects only the invocation exit status.
                     run_hook_failure = _run_hook_failure_metadata("on_run_end", e)
+                    outcome = getattr(e, "outcome", None)
+                    to_safe_dict = getattr(outcome, "to_safe_dict", None)
+                    if callable(to_safe_dict):
+                        run_hook_outcomes["on_run_end"] = [to_safe_dict()]
                     if force_timer["t"] is not None:
                         force_timer["t"].cancel()
                     if not json_mode:
@@ -1540,6 +1563,11 @@ def run(
             }
             if run_hook_failure is not None:
                 json_output["run_hook_failure"] = run_hook_failure
+            if run_hook_outcomes:
+                json_output["hooks"] = {
+                    phase: [dict(outcome) for outcome in outcomes]
+                    for phase, outcomes in run_hook_outcomes.items()
+                }
             print(json.dumps(json_output, indent=2))
 
         # Graceful shutdown path (#279) takes precedence over the failure exit
@@ -1581,4 +1609,5 @@ def run(
             ),
             exit_code=exit_code,
             run_hook_failure=run_hook_failure,
+            run_hook_outcomes=run_hook_outcomes,
         )

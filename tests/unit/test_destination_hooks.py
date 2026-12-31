@@ -341,10 +341,10 @@ def test_post_load_runs_after_finalize_and_keeps_non_hook_tags_unchanged(
     )
 
     assert result.success == 1
-    assert result.hook_outcomes == [
-        {"phase": "pre_extract", "index": 1, "status": "success"},
-        {"phase": "post_load", "index": 1, "status": "success"},
-    ]
+    assert [
+        (outcome["phase"], outcome["index"], outcome["status"]) for outcome in result.hook_outcomes
+    ] == [("pre_extract", 1, "success"), ("post_load", 1, "success")]
+    assert all("duration_seconds" in outcome for outcome in result.hook_outcomes)
     assert destination.events == ["load", "finalize", "post_load"]
     expected_tags = {"app": "drt", "sync": "destination_hook", "run_id": "query-run"}
     assert source.query_tags == expected_tags
@@ -411,7 +411,10 @@ def test_post_load_failure_carries_partial_counts_and_does_not_promote_state(
     assert metadata is not None
     assert metadata["status"] == "partial"
     assert metadata["rows_synced"] == 1
-    assert metadata["hook_outcomes"] == [{"phase": "post_load", "index": 1, "status": "failed"}]
+    assert metadata["hook_outcomes"][0]["phase"] == "post_load"
+    assert metadata["hook_outcomes"][0]["status"] == "failed"
+    assert metadata["hook_outcomes"][0]["error_code"] == "hook_timed_out"
+    assert "duration_seconds" in metadata["hook_outcomes"][0]
     assert infer_stage(raised.value) is Stage.DESTINATION
     assert "secret_password" not in str(raised.value)
     assert destination.events == ["load", "finalize", "post_load"]
@@ -436,7 +439,9 @@ def test_completed_post_load_hook_warns_when_a_later_step_fails(tmp_path: Path) 
 
     metadata = hook_failure_metadata(raised.value)
     assert metadata is not None
-    assert metadata["hook_outcomes"] == [{"phase": "post_load", "index": 1, "status": "success"}]
+    assert metadata["hook_outcomes"][0]["phase"] == "post_load"
+    assert metadata["hook_outcomes"][0]["status"] == "success"
+    assert "duration_seconds" in metadata["hook_outcomes"][0]
     assert metadata["warnings"] == [
         "post_load hook completed before the sync failed; retry/replay may execute its "
         "side effects again (hooks are at-least-once)."
@@ -481,7 +486,14 @@ def test_post_load_is_skipped_for_dry_run(tmp_path: Path) -> None:
         hook_entry_point="test",
     )
 
-    assert result.hook_outcomes == [{"phase": "post_load", "index": 1, "status": "skipped"}]
+    assert result.hook_outcomes == [
+        {
+            "phase": "post_load",
+            "index": 1,
+            "status": "skipped",
+            "duration_seconds": 0.0,
+        }
+    ]
     assert destination.events == []
 
 
@@ -505,8 +517,18 @@ def test_post_load_skip_records_each_statement(tmp_path: Path) -> None:
     )
 
     assert result.hook_outcomes == [
-        {"phase": "post_load", "index": 1, "status": "skipped"},
-        {"phase": "post_load", "index": 2, "status": "skipped"},
+        {
+            "phase": "post_load",
+            "index": 1,
+            "status": "skipped",
+            "duration_seconds": 0.0,
+        },
+        {
+            "phase": "post_load",
+            "index": 2,
+            "status": "skipped",
+            "duration_seconds": 0.0,
+        },
     ]
 
 
@@ -525,7 +547,14 @@ def test_post_load_is_skipped_for_a_limited_run(tmp_path: Path) -> None:
     )
 
     assert result.success == 1
-    assert result.hook_outcomes == [{"phase": "post_load", "index": 1, "status": "skipped"}]
+    assert result.hook_outcomes == [
+        {
+            "phase": "post_load",
+            "index": 1,
+            "status": "skipped",
+            "duration_seconds": 0.0,
+        }
+    ]
     assert "post_load" not in destination.events
 
 
@@ -657,7 +686,9 @@ def test_post_load_runs_for_a_successful_zero_row_load(tmp_path: Path) -> None:
 
     assert result.success == 0
     assert destination.events == ["finalize", "post_load"]
-    assert result.hook_outcomes == [{"phase": "post_load", "index": 1, "status": "success"}]
+    assert result.hook_outcomes[0]["phase"] == "post_load"
+    assert result.hook_outcomes[0]["status"] == "success"
+    assert "duration_seconds" in result.hook_outcomes[0]
 
 
 def test_post_load_runs_after_partial_on_error_skip_load(tmp_path: Path) -> None:
