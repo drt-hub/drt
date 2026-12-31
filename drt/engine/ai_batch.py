@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as clock_time
 from decimal import Decimal
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 from uuid import UUID
 
 from drt.ai.contract import (
@@ -31,6 +31,7 @@ from drt.ai.contract import (
     BatchCapableAiClient,
 )
 from drt.config.duration import parse_duration
+from drt.engine.ai_output import apply_ai_output, ensure_ai_output_columns_available
 from drt.state.ai import AiCacheEntry, AiCacheStore
 from drt.state.ai_batch import (
     AiBatchFingerprintMismatchError,
@@ -151,6 +152,12 @@ def batch_config_fingerprint(
         # strand a paid provider result.
         "delivery": delivery_scope,
     }
+    # These fields were added after v1.5.0. Omit their defaults so a config
+    # that does not use the new output surface retains the released digest.
+    if config.output_columns:
+        payload["output_columns"] = config.output_columns
+    if not config.include_ai:
+        payload["include_ai"] = False
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode()
     ).hexdigest()
@@ -302,6 +309,7 @@ class AiBatchLifecycle:
         estimate_tokens: Callable[[AiRequest], int] | None = None,
         clock: Callable[[], datetime] | None = None,
         sleep: Callable[[float], None] | None = None,
+        cache_warning_reporter: Callable[[Literal["read"], BaseException], None] | None = None,
         deliver_cached: (
             Callable[[tuple[AiBatchOutputRow, ...]], tuple[bool, str | None]] | None
         ) = None,
@@ -336,6 +344,7 @@ class AiBatchLifecycle:
         self.template_hash = template_hash
         self.config_fingerprint = batch_config_fingerprint(config, prompt_source, delivery_scope)
         self.estimate_tokens = estimate_tokens or adapter.estimate_tokens
+        self.cache_warning_reporter = cache_warning_reporter
         self.owner = f"drt-run:{run_id}"
         self._claimed: AiBatchRecord | None = None
         self._renew_lock = threading.Lock()
@@ -363,6 +372,7 @@ class AiBatchLifecycle:
         for row in rows:
             if self.stop_requested():
                 break  # execute() reports the interruption before anything is submitted
+            ensure_ai_output_columns_available(row.row, self.config)
             prompt = self.prompt_template
             if prompt is None:
                 raise ValueError(
@@ -385,15 +395,16 @@ class AiBatchLifecycle:
                         else None
                     )
                     cached = self.cache.get(self.sync_name, identity, ttl_seconds=ttl_seconds)
-                except Exception:  # noqa: BLE001 - cache failures are misses
+                except Exception as exc:  # noqa: BLE001 - cache failures are misses
+                    if self.cache_warning_reporter is not None:
+                        self.cache_warning_reporter("read", exc)
                     cached = None
                 if (
                     cached is not None
                     and cached.fingerprint == fingerprint
                     and self.output_is_valid(cached.output, self.config.output_schema)
                 ):
-                    enriched = dict(row.row)
-                    enriched["ai"] = dict(cached.output)
+                    enriched = apply_ai_output(row.row, cached.output, self.config)
                     cached_rows.append(AiBatchOutputRow(enriched, row.cursor, identity, cached))
                     continue
             estimate = self.estimate_tokens(request)
@@ -600,8 +611,7 @@ class AiBatchLifecycle:
             row = _decode_snapshot(entry.post_mask_row)
             cursor = None if entry.cursor is None else str(entry.cursor)
             if outcome.kind == "success" and outcome.output is not None:
-                enriched = dict(row)
-                enriched["ai"] = dict(outcome.output)
+                enriched = apply_ai_output(row, outcome.output, self.config)
                 identity = entry.identity_hash.removeprefix("sha256:")
                 generated_at = self._now().isoformat()
                 successes.append(

@@ -378,6 +378,8 @@ def _result_to_dict(sync_name: str, dry_run: bool, result: SyncResult) -> dict[s
     }
     if result.hook_outcomes:
         response["hook_outcomes"] = [dict(outcome) for outcome in result.hook_outcomes]
+    if getattr(result, "skipped_ai_filter", 0):
+        response["rows_skipped_ai_filter"] = result.skipped_ai_filter
     if result.warnings:
         response["warnings"] = list(result.warnings)
     if result.run_hook_failure is not None:

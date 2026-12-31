@@ -18,6 +18,7 @@ from drt.config.ai import (
     AiAuthConfig,
     AiBatchConfig,
     AiConfig,
+    AiDeliverIfConfig,
     AiNarrativeConfig,
     NarrativeDeliveryConfig,
 )
@@ -130,6 +131,7 @@ __all__ = [
     "AiAuthConfig",
     "AiBatchConfig",
     "AiConfig",
+    "AiDeliverIfConfig",
     "AiNarrativeConfig",
     "NarrativeDeliveryConfig",
     "AcceptedValuesTest",

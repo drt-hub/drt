@@ -16,6 +16,7 @@ from __future__ import annotations
 # docs, mcp) sit alongside top-level commands.
 from drt.cli.commands import (
     ai_batch,  # noqa: F401 — registers `drt ai-batch` recovery commands
+    ai_preview,  # noqa: F401 — registers `drt ai-preview` (CLI-only, #1551)
     apply,  # noqa: F401 — registers `drt apply` (#1217)
     build,  # noqa: F401 — registers `drt build` (run + test in one pass)
     clean,  # noqa: F401

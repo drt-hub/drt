@@ -127,6 +127,16 @@
           "title": "Mode",
           "type": "string"
         },
+        "on_failure": {
+          "default": "error",
+          "description": "Row failure policy. deliver_without_ai is limited to slack, discord, teams, email_smtp, and twilio destinations with template-produced payloads.",
+          "enum": [
+            "error",
+            "deliver_without_ai"
+          ],
+          "title": "On Failure",
+          "type": "string"
+        },
         "model": {
           "anyOf": [
             {
@@ -206,6 +216,29 @@
           "additionalProperties": true,
           "title": "Output Schema",
           "type": "object"
+        },
+        "deliver_if": {
+          "anyOf": [
+            {
+              "$ref": "#/$defs/AiDeliverIfConfig"
+            },
+            {
+              "type": "null"
+            }
+          ],
+          "default": null
+        },
+        "output_columns": {
+          "additionalProperties": {
+            "type": "string"
+          },
+          "title": "Output Columns",
+          "type": "object"
+        },
+        "include_ai": {
+          "default": true,
+          "title": "Include Ai",
+          "type": "boolean"
         },
         "narrative": {
           "anyOf": [
@@ -458,6 +491,26 @@
         "name"
       ],
       "title": "AiContextBlock",
+      "type": "object"
+    },
+    "AiDeliverIfConfig": {
+      "additionalProperties": false,
+      "description": "Exact match against one required top-level per-row AI output property.",
+      "properties": {
+        "path": {
+          "minLength": 1,
+          "title": "Path",
+          "type": "string"
+        },
+        "equals": {
+          "title": "Equals"
+        }
+      },
+      "required": [
+        "path",
+        "equals"
+      ],
+      "title": "AiDeliverIfConfig",
       "type": "object"
     },
     "AiNarrativeConfig": {

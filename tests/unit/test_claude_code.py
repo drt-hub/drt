@@ -1806,6 +1806,68 @@ def test_claude_code_post_launch_failure_is_a_dlq_row(
     assert category in dead_letters[0].error_message
 
 
+def test_claude_code_failure_does_not_write_or_advance_watermark(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.engine.observer import StatePersistingObserver
+    from drt.state.manager import StateManager, SyncState
+
+    binary, _ = _binary(tmp_path, monkeypatch, "partial_nonzero")
+    sync = SyncConfig.model_validate(
+        {
+            "name": "claude-enrich",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "sync": {
+                "mode": "incremental",
+                "cursor_field": "id",
+                "batch_size": 1,
+                "ai": {
+                    "provider": "claude_code",
+                    "enabled": True,
+                    "acknowledge_experimental": True,
+                    "binary": binary,
+                    "prompt": "{{ row.name }}",
+                    "output_schema": {
+                        "type": "object",
+                        "properties": {"label": {"type": "string"}},
+                        "required": ["label"],
+                    },
+                },
+            },
+        }
+    )
+    state = StateManager(tmp_path)
+    state.save_sync(
+        SyncState(
+            sync_name=sync.name,
+            last_run_at="2026-01-01T00:00:00Z",
+            records_synced=0,
+            status="success",
+            last_cursor_value="0",
+        )
+    )
+    destination = _Destination()
+
+    result = run_sync(
+        sync,
+        _Source(),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        state_manager=state,
+        observer=StatePersistingObserver(state, None),
+        ai_client=ClaudeCodeAdapter(),
+        allow_ai_execution=True,
+    )
+
+    assert result.failed == 1
+    assert destination.records == []
+    saved = state.get_last_sync(sync.name)
+    assert saved is not None
+    assert saved.last_cursor_value == "0"
+
+
 def test_claude_code_prompt_cap_is_enforced(tmp_path: Path) -> None:
     adapter = ClaudeCodeAdapter()
     with pytest.raises(ValueError, match="10MB"):
