@@ -4,9 +4,12 @@ from __future__ import annotations
 
 import pytest
 
+from drt.config.credentials import PostgresProfile
 from drt.config.models import PostgresDestinationConfig
+from drt.config.query_tags import render_postgres_application_name
 from drt.destinations.postgres import PostgresDestination
 from drt.sources.base import HookExecutionStatement, SqlHookExecutionError
+from drt.sources.postgres import PostgresSource
 
 from .conftest import require_docker
 
@@ -275,6 +278,124 @@ def test_postgres_destination_hook_uses_server_timeout_and_allows_fast_sql() -> 
                 config,
                 {"phase": "post_load"},
                 None,
+            )
+
+        assert raised.value.outcome.status == "timeout"
+        assert raised.value.outcome.error_code == "hook_timed_out"
+
+
+def test_postgres_source_hook_is_transactional_and_exposes_native_query_tag() -> None:
+    """Source hooks commit a phase, roll it back on failure, and tag sessions."""
+    require_docker()
+    with testcontainers_postgres.PostgresContainer(
+        "postgres:16-alpine",
+        username="admin",
+        password="adminpass",
+        dbname="testdb",
+        driver=None,
+    ) as container:
+        host = container.get_container_host_ip()
+        port = int(container.get_exposed_port(5432))
+        profile = PostgresProfile(
+            type="postgres",
+            host=host,
+            port=port,
+            dbname="testdb",
+            user="admin",
+            password="adminpass",
+        )
+        setup = psycopg2.connect(
+            host=host,
+            port=port,
+            dbname="testdb",
+            user="admin",
+            password="adminpass",
+        )
+        try:
+            with setup.cursor() as cursor:
+                cursor.execute(
+                    "CREATE TABLE source_hook_audit (id INTEGER PRIMARY KEY, application_name TEXT)"
+                )
+            setup.commit()
+        finally:
+            setup.close()
+
+        tags = {"app": "drt", "sync": "postgres_source_hooks", "run_id": "source-run"}
+        source = PostgresSource()
+        outcomes = source.execute_hook(
+            [
+                HookExecutionStatement(
+                    "INSERT INTO source_hook_audit VALUES (1, current_setting('application_name'))",
+                    5.0,
+                ),
+                HookExecutionStatement(
+                    "INSERT INTO source_hook_audit VALUES (2, current_setting('application_name'))",
+                    5.0,
+                ),
+            ],
+            profile,
+            {"phase": "pre_extract"},
+            tags,
+        )
+        assert [outcome.status for outcome in outcomes] == ["success", "success"]
+
+        with pytest.raises(SqlHookExecutionError) as raised:
+            source.execute_hook(
+                [
+                    HookExecutionStatement(
+                        "INSERT INTO source_hook_audit VALUES "
+                        "(3, current_setting('application_name'))",
+                        5.0,
+                    ),
+                    HookExecutionStatement("INSERT INTO missing_source_hook VALUES (4)", 5.0),
+                ],
+                profile,
+                {"phase": "pre_extract"},
+                tags,
+            )
+        assert raised.value.outcome.status == "failed"
+
+        verify = psycopg2.connect(
+            host=host,
+            port=port,
+            dbname="testdb",
+            user="admin",
+            password="adminpass",
+        )
+        try:
+            with verify.cursor() as cursor:
+                cursor.execute("SELECT id, application_name FROM source_hook_audit ORDER BY id")
+                assert cursor.fetchall() == [
+                    (1, render_postgres_application_name(tags)),
+                    (2, render_postgres_application_name(tags)),
+                ]
+        finally:
+            verify.close()
+
+
+def test_postgres_source_hook_timeout_is_reported_by_the_server() -> None:
+    require_docker()
+    with testcontainers_postgres.PostgresContainer(
+        "postgres:16-alpine",
+        username="admin",
+        password="adminpass",
+        dbname="testdb",
+        driver=None,
+    ) as container:
+        profile = PostgresProfile(
+            type="postgres",
+            host=container.get_container_host_ip(),
+            port=int(container.get_exposed_port(5432)),
+            dbname="testdb",
+            user="admin",
+            password="adminpass",
+        )
+        with pytest.raises(SqlHookExecutionError) as raised:
+            PostgresSource().execute_hook(
+                [HookExecutionStatement("SELECT pg_sleep(1)", 0.05)],
+                profile,
+                {"phase": "pre_extract"},
+                {"app": "drt", "sync": "postgres_source_timeout", "run_id": "timeout-run"},
             )
 
         assert raised.value.outcome.status == "timeout"

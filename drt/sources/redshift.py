@@ -32,6 +32,11 @@ from drt.sources.base import (
 from drt.sources.hooks import dbapi_hook_executor
 
 
+def _is_redshift_statement_timeout(exc: BaseException) -> bool:
+    """Recognize Redshift's PostgreSQL-compatible statement timeout error."""
+    return any(getattr(exc, name, None) == "57014" for name in ("pgcode", "sqlstate"))
+
+
 class RedshiftSource:
     """Extract records from an Amazon Redshift cluster.
 
@@ -188,6 +193,8 @@ class RedshiftSource:
             connect=lambda: self._connect(profile),
             cursor=lambda conn: conn.cursor(),
             configure_timeout=configure_timeout,
+            cancel=lambda conn: conn.cancel(),
+            is_timeout=_is_redshift_statement_timeout,
         )
 
     def _connect(self, config: RedshiftProfile) -> Any:
