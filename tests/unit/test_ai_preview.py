@@ -622,3 +622,24 @@ def test_preview_rejects_non_realtime_surfaces(
             rows=1,
             ai_client=FakeAiClient(),
         )
+
+
+def test_preview_refuses_claude_code_before_reading_the_source(tmp_path: Path) -> None:
+    sync = _sync(
+        tmp_path,
+        provider="claude_code",
+        enabled=True,
+        acknowledge_experimental=True,
+        binary="claude",
+    )
+    client = FakeAiClient()
+
+    with pytest.raises(ValueError, match="claude_code"):
+        preview_ai(
+            sync,
+            FakeSource([]),
+            SimpleNamespace(type="bigquery"),
+            tmp_path,
+            rows=1,
+            ai_client=client,
+        )

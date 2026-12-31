@@ -28,6 +28,8 @@ drt ai-preview classify_users --rows 5
 drt ai-preview classify_users --rows 3 --output json
 ```
 
+`claude_code` is not supported by `ai-preview`, because its output cannot be capped per call.
+
 The default sample is 5 rows and the hard maximum is 20. `--rows` caps model
 calls and rows read from the returned result. Each selected row gets exactly
 one provider attempt; preview never retries, even when the sync retry policy

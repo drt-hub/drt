@@ -87,6 +87,11 @@ def _post_transform_rows(
     watermark_storage: WatermarkStorage | None,
 ) -> list[dict[str, Any]]:
     """Read at most ``rows`` records through the normal pre-AI transforms."""
+    if sync.sync.ai is not None and sync.sync.ai.provider == "claude_code":
+        raise ValueError(
+            "AI preview does not support provider claude_code: its output cannot be capped "
+            "per call, so the preview could not bound what it spends."
+        )
     cursor_field: str | None = None
     cursor_value: str | None = None
     if sync.sync.mode == "incremental":
