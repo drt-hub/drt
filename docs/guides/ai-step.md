@@ -50,16 +50,21 @@ fail closed.
 
 With `on_failure: error` (the default), successful destination records are
 unchanged by the AI failure policy: drt never adds `ai_failed` or another
-synthetic field. With `on_failure: deliver_without_ai`, a degraded row exposes
-`row.ai_failed == true` and every top-level property declared by
-`output_schema` under `row.ai` with a `null` value, so templates can branch
-without attempting to render model output. This branchable shape is provided
-only for the explicitly template-driven destination types; filename/key and
-other naming templates do not qualify. Column-oriented destinations do not
-receive the synthetic `ai_failed` field or a null `ai` column. In particular,
-an upsert preserves a previously stored `ai` value when the new model call
-failed; mixed successful/degraded batches are written using their homogeneous
-column shapes.
+synthetic field. `deliver_without_ai` is a configuration error unless the
+destination type is `slack`, `discord`, `teams`, `email_smtp`, or `twilio`. Those
+five loaders build their outgoing payload from user templates only; destinations
+such as REST, SQL, storage, staged upload, and SendGrid copy raw record fields
+or otherwise have a non-template payload shape and are rejected. Slack,
+Discord, and Teams must set `destination.message_template` explicitly because
+their default sends the raw row.
+
+For an allowed destination, every delivered row has the same synthetic shape:
+successful rows carry `row.ai` plus `row.ai_failed == false`; degraded rows
+carry `row.ai` with every top-level `output_schema` property set to `null` plus
+`row.ai_failed == true`. These keys are always available to the destination
+templates, so no template-reference detection or per-field allowlist is
+needed. DLQ records strip both synthetic keys before persistence and replay;
+they are never sent with the AI-only shape into another destination.
 
 The run result and CLI summary include the additive counter
 `ai_rows_delivered_without_ai`. A destination failure for such a row is an

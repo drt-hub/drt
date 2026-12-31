@@ -79,6 +79,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **AI `deliver_without_ai` destination contract:** restricted the opt-in to
+  Slack, Discord, Teams, Twilio, and SMTP email, whose outgoing payloads are entirely
+  template-produced; all other destination types, including SendGrid, now fail
+  configuration validation and `run_sync` refuses them too. Slack, Discord, and
+  Teams require an explicit `message_template` instead of their raw-row
+  default. Removed template-reference detection and the destination field
+  allowlist: allowed destinations always receive `ai` plus `ai_failed: false` on
+  success, or null-valued `ai` properties plus `ai_failed: true` on degradation.
+  DLQ records strip both synthetic fields before replay.
+
 - **AI, OpenAI provider:** `provider: openai` now sends `max_completion_tokens`, which current models require. An output limit too small to finish now fails that row (DLQ under `on_error: skip`) instead of stopping the whole run.
 
 - **AI mask-field safety check:** `sync.ai` now fails before any model call when
@@ -165,9 +175,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   model call refused, produced invalid/truncated output, became
   delivery-unknown, or exhausted provider retries. The default `error`
   behavior is unchanged; auth/configuration/spend-guard failures remain fatal.
-  Template rows expose nullable declared AI properties plus `ai_failed`, while
-  column destinations preserve existing `ai` values and omit the synthetic
-  field. The additive `ai_rows_delivered_without_ai` counter is included in
+  Only template-produced message destinations can use the option; successful
+  rows carry `ai_failed: false`, degraded rows carry nullable declared AI
+  properties plus `ai_failed: true`, and DLQ persistence strips both synthetic
+  fields. The additive `ai_rows_delivered_without_ai` counter is included in
   results and CLI output; failed rows never enter `skip_unchanged`.
 - **Realtime AI enrichment** ([#1411](https://github.com/drt-hub/drt/pull/1411), [#1415](https://github.com/drt-hub/drt/pull/1415)): `sync.ai` can render a masked row prompt, enforce row and token budgets, call the Anthropic provider with bounded concurrency/retries, and merge validated structured output under `row.ai` during `drt run`. Dry-run may count tokens but never generates output; plan/apply, retry, test/build, library and orchestrator paths remain fail-closed.
 - **Gemini, OpenAI and OpenAI-compatible AI providers** ([#1438](https://github.com/drt-hub/drt/pull/1438), [#1442](https://github.com/drt-hub/drt/pull/1442)): add plain-HTTP adapters with structured-output checks, provider token preflights, bounded rate-limit retries, safe compatible-endpoint validation and delivery-unknown handling. No vendor SDK or new extra is required.

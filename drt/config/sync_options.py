@@ -1271,6 +1271,14 @@ _WRITE_POLICY_SQL_DESTINATION_TYPES = frozenset(
     {"postgres", "mysql", "snowflake", "databricks", "bigquery", "sqlserver", "duckdb"}
 )
 
+# ``load()`` for these destinations builds the outgoing payload entirely from
+# user-authored templates. SendGrid is intentionally excluded: it copies the
+# configured recipient field directly from each raw record.
+_AI_DEGRADED_TEMPLATE_DESTINATIONS = frozenset(
+    {"slack", "discord", "teams", "email_smtp", "twilio"}
+)
+_AI_DEGRADED_TEMPLATE_REQUIRED_DESTINATIONS = frozenset({"slack", "discord", "teams"})
+
 
 def validate_ai_compatibility(
     ai: AiConfig | None, sync_mode: str, destination: DestinationConfig
@@ -1289,6 +1297,27 @@ def validate_ai_compatibility(
             "sync.ai cannot be combined with mode: incremental and destination.mode: "
             "insert; append-only AI replay is not idempotent. Use destination.mode: "
             "merge with destination.upsert_key."
+        )
+
+
+def validate_ai_degraded_destination(ai: AiConfig | None, destination: DestinationConfig) -> None:
+    """Require template-only destinations for ``deliver_without_ai``."""
+    if ai is None or ai.on_failure != "deliver_without_ai":
+        return
+    destination_type = destination.type
+    if destination_type not in _AI_DEGRADED_TEMPLATE_DESTINATIONS:
+        raise ValueError(
+            "sync.ai.on_failure: deliver_without_ai is supported only for destination "
+            "types whose outgoing payload is entirely produced by user templates; "
+            f"destination type {destination_type!r} is not supported."
+        )
+    if (
+        destination_type in _AI_DEGRADED_TEMPLATE_REQUIRED_DESTINATIONS
+        and "message_template" not in destination.model_fields_set
+    ):
+        raise ValueError(
+            "sync.ai.on_failure: deliver_without_ai requires an explicit "
+            f"destination.message_template for destination type {destination_type!r}."
         )
 
 
@@ -1423,14 +1452,7 @@ class SyncConfig(BaseModel):
                 "'claude_code'; Claude Code process, login, and workspace failures cannot "
                 "be distinguished safely from row-level delivery failures."
             )
-        if ai.on_failure == "deliver_without_ai" and self.destination.type in {
-            "salesforce_bulk",
-            "staged_upload",
-        }:
-            raise ValueError(
-                "sync.ai.on_failure: deliver_without_ai is not supported for staged "
-                f"destination type {self.destination.type!r}."
-            )
+        validate_ai_degraded_destination(ai, self.destination)
         validate_ai_compatibility(ai, self.sync.mode, self.destination)
         if ai.mode == "batch" and getattr(self.destination, "mode", None) == "insert":
             raise ValueError(

@@ -1148,22 +1148,31 @@ with no model output. Configuration, authentication/401/403, and spend-guard
 errors remain fatal. The option is rejected for batch and narrative, and plan
 continues to fail closed.
 
-Template destinations receive a branchable degraded shape: every declared
-top-level `output_schema` property under `row.ai` is `null`, with
-`row.ai_failed: true`. Column destinations omit both synthetic fields. This
-keeps sparse mixed batches from binding a null `ai` value or adding an
-`ai_failed` column; keyed upserts preserve a previously stored `ai` value.
-The additive `ai_rows_delivered_without_ai` result/CLI counter is credited only
-when the destination accepts the row, and a later destination failure remains
-an ordinary row failure. Degraded rows are never placed in the
-`skip_unchanged` cache. For incremental syncs, a row accepted without AI is
-delivered and is not retried by the watermark merely because generation failed.
+`deliver_without_ai` is allowed only for `slack`, `discord`, `teams`,
+`email_smtp`, and `twilio`, whose `load()` implementations construct outgoing
+payloads entirely from user templates. SendGrid is deliberately excluded
+because its loader copies the recipient field from the raw record. Slack,
+Discord, and Teams must receive an explicit `message_template`; their default
+template sends the raw row.
+
+For an allowed destination, successful rows carry `row.ai` and
+`row.ai_failed: false`; degraded rows carry every declared top-level
+`output_schema` property under `row.ai` as `null`, plus `row.ai_failed: true`.
+The shape is unconditional, so template-reference detection and a per-field
+allowlist are unnecessary. DLQ persistence removes both synthetic keys before
+replay, preventing a degraded row's internal shape from being delivered into a
+different destination. The additive `ai_rows_delivered_without_ai` result/CLI
+counter is credited only when the destination accepts the row, and a later
+destination failure remains an ordinary row failure. Degraded rows are never
+placed in the `skip_unchanged` cache. For incremental syncs, a row accepted
+without AI is delivered and is not retried by the watermark merely because
+generation failed.
 
 This amendment deliberately does not widen the frozen source, destination,
 state, or AI Protocols. The engine continues to route all persistence and
-logging through its existing boundaries. The column/template distinction is a
-pure engine payload normalization, and staged destinations that cannot prove
-the same delivery shape are rejected at configuration time.
+logging through its existing boundaries. The destination-type check is a pure
+configuration/payload-shape rule, and every non-template destination is
+rejected at configuration time.
 
 Per-row free text is already supported by the structured-output contract. A
 sync can place categorical and explanatory fields together under `row.ai`:

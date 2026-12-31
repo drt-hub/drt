@@ -380,7 +380,13 @@ class AiConfig(BaseModel):
     # A failed row normally fails the sync / reaches the DLQ.  The opt-in
     # degradation is deliberately realtime-only: async batch recovery has a
     # separate durable lifecycle and narrative execution is not implemented.
-    on_failure: Literal["error", "deliver_without_ai"] = "error"
+    on_failure: Literal["error", "deliver_without_ai"] = Field(
+        default="error",
+        description=(
+            "Row failure policy. deliver_without_ai is limited to slack, discord, teams, "
+            "email_smtp, and twilio destinations with template-produced payloads."
+        ),
+    )
     model: str | None = Field(default=None, min_length=1)
     base_url: str | None = None
     allow_private_hosts: bool = False

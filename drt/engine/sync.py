@@ -24,8 +24,6 @@ from queue import Empty, Queue
 from threading import Lock, Thread
 from typing import Any, Literal
 
-from jinja2 import BaseLoader, Environment, nodes
-from jinja2.exceptions import TemplateError
 from jsonschema import Draft202012Validator
 
 from drt._identifiers import new_run_id as new_correlation_id
@@ -58,7 +56,7 @@ from drt.config.hooks import (
 from drt.config.models import LookupConfig, ProjectConfig, SyncConfig
 from drt.config.profiles import ProfileConfigLike
 from drt.config.query_tags import build_query_tags, new_run_id, render_comment_header
-from drt.config.sync_options import validate_ai_compatibility
+from drt.config.sync_options import validate_ai_compatibility, validate_ai_degraded_destination
 from drt.destinations.base import (
     Destination,
     ManagedDestinationTableCapable,
@@ -1016,7 +1014,6 @@ def _ai_failed_output(config: Any) -> dict[str, Any]:
 
 
 _AI_HTTP_PROVIDERS = frozenset({"anthropic", "gemini", "openai", "openai_compatible"})
-_AI_TEMPLATE_ENV = Environment(loader=BaseLoader(), autoescape=True)
 
 
 def _ai_failure_can_degrade(config: Any, outcome: AiOutcome) -> bool:
@@ -1032,66 +1029,6 @@ def _ai_failure_can_degrade(config: Any, outcome: AiOutcome) -> bool:
         "delivery_unknown",
         "retryable",
     }
-
-
-def _ai_template_destination(config: Any) -> bool:
-    """Whether failed-row metadata must remain visible to a destination template.
-
-    Column writers must not see the synthetic ``ai_failed`` column. The
-    destination config is scanned for an explicit ``row.ai`` or
-    ``row.ai_failed`` reference, so newly added row-rendered fields do not need
-    a second hand-written allowlist. A raw-row template such as ``{{ row }}``
-    does not match and therefore does not receive synthetic keys implicitly.
-    """
-    model_dump = getattr(config, "model_dump", None)
-    value: Any = model_dump(mode="python") if callable(model_dump) else vars(config)
-
-    def contains_reference(item: Any) -> bool:
-        if isinstance(item, str):
-            try:
-                tree = _AI_TEMPLATE_ENV.parse(item)
-            except TemplateError:
-                return False
-            return any(
-                (isinstance(node, nodes.Getattr) and node.attr in {"ai", "ai_failed"})
-                or (
-                    isinstance(node, nodes.Getitem)
-                    and isinstance(node.arg, nodes.Const)
-                    and node.arg.value in {"ai", "ai_failed"}
-                )
-                or (isinstance(node, nodes.Const) and node.value in {"ai", "ai_failed"})
-                for node in tree.find_all((nodes.Getattr, nodes.Getitem, nodes.Const))
-            )
-        if isinstance(item, dict):
-            return any(contains_reference(child) for child in item.values())
-        if isinstance(item, (list, tuple, set, frozenset)):
-            return any(contains_reference(child) for child in item)
-        return False
-
-    return contains_reference(value)
-
-
-def _ai_destination_record(
-    record: dict[str, Any], destination_config: Any, *, expose_failure_metadata: bool
-) -> dict[str, Any]:
-    """Strip degradation-only keys before a column/document destination write."""
-    if not expose_failure_metadata:
-        return record
-    template_destination = _ai_template_destination(destination_config)
-    if template_destination:
-        # Keep a stable boolean so one template can branch for both successful
-        # and degraded rows without StrictUndefined on the success path.
-        if "ai_failed" not in record:
-            templated = dict(record)
-            templated["ai_failed"] = False
-            return templated
-        return record
-    if not record.get("ai_failed", False):
-        return record
-    clean = dict(record)
-    clean.pop("ai", None)
-    clean.pop("ai_failed", None)
-    return clean
 
 
 def _generate_ai_with_policy(
@@ -1261,6 +1198,8 @@ def _execute_ai_batch(
             if cached is not None:
                 enriched = dict(record)
                 enriched["ai"] = dict(cached.output)
+                if config.on_failure == "deliver_without_ai":
+                    enriched["ai_failed"] = False
                 cached_successes.append((index, enriched))
                 if cache_skipped is not None:
                     cache_skipped.append(1)
@@ -1436,6 +1375,8 @@ def _execute_ai_batch(
         if outcome.kind == "success" and outcome.output is not None:
             enriched = dict(record)
             enriched["ai"] = dict(outcome.output)
+            if config.on_failure == "deliver_without_ai":
+                enriched["ai_failed"] = False
             successes_by_index[index] = enriched
             if cache_candidates is not None:
                 identity_record = record if identity_records is None else identity_records[index]
@@ -1973,16 +1914,13 @@ def run_sync(
     # always fails closed before provider spend.
     ai_config = sync.sync.ai
     if ai_config is not None and ai_config.on_failure == "deliver_without_ai":
+        validate_ai_degraded_destination(ai_config, sync.destination)
         validate_ai_compatibility(ai_config, sync.sync.mode, sync.destination)
-    if (
-        ai_config is not None
-        and ai_config.on_failure == "deliver_without_ai"
-        and isinstance(destination, StagedDestination)
-    ):
-        raise ValueError(
-            "sync.ai.on_failure: deliver_without_ai is not supported for staged "
-            f"destination {type(destination).__name__!r}."
-        )
+        if isinstance(destination, StagedDestination):
+            raise ValueError(
+                "sync.ai.on_failure: deliver_without_ai is not supported for staged "
+                "destination implementations."
+            )
     if (
         ai_config is not None
         and ai_config.mode == "batch"
@@ -2059,11 +1997,7 @@ def run_sync(
                 "'claude_code'; Claude Code process, login, and workspace failures cannot "
                 "be distinguished safely from row-level delivery failures."
             )
-        if sync.destination.type in {"salesforce_bulk", "staged_upload"}:
-            raise ValueError(
-                "sync.ai.on_failure: deliver_without_ai is not supported for staged "
-                f"destination type {sync.destination.type!r}."
-            )
+        validate_ai_degraded_destination(ai_config, sync.destination)
     ensure_ai_execution_allowed(
         sync,
         dry_run=dry_run,
@@ -4528,20 +4462,6 @@ def _run_sync_body(
                     if ai_batch_interrupted:
                         break
                     continue
-
-                # ``ai`` and ``ai_failed`` are an internal branchable shape for
-                # template destinations only. Column/document writers must not
-                # receive either synthetic field; their existing write-shape
-                # partitioning then keeps successful rows' ai column intact
-                # and never binds NULL for a failed row.
-                record_batch = [
-                    _ai_destination_record(
-                        record,
-                        sync.destination,
-                        expose_failure_metadata=ai_config.on_failure == "deliver_without_ai",
-                    )
-                    for record in record_batch
-                ]
 
             # Opt-in engine metadata columns (#762). Applied last — after
             # field_mappings and mask — since column names are already
