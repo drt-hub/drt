@@ -13,7 +13,7 @@ from drt.config.hooks import HookStatement
 from drt.config.models import ProjectConfig, SyncConfig
 from drt.destinations.base import SyncResult
 from drt.engine.observer import StatePersistingObserver
-from drt.engine.sync import run_sync
+from drt.engine.sync import execute_pre_extract_hook, run_sync
 from drt.sources.base import HookExecutionStatement, HookStatementOutcome, SqlHookExecutionError
 from drt.sources.duckdb import DuckDBSource
 from drt.sources.sqlite import SQLiteSource
@@ -28,6 +28,19 @@ class CaptureDestination:
     def load(self, records: list[dict[str, Any]], config: Any, sync_options: Any) -> SyncResult:
         self.rows.extend(records)
         return SyncResult(success=len(records))
+
+
+class PostLoadHookDestination(CaptureDestination):
+    def __init__(self) -> None:
+        super().__init__()
+        self.hooks = 0
+
+    def execute_hook(
+        self, statements: Any, config: Any, context: Any, query_tags: Any
+    ) -> list[HookStatementOutcome]:
+        del statements, config, context, query_tags
+        self.hooks += 1
+        return [HookStatementOutcome("post_load", 1, "success", 0.0)]
 
 
 def _sync(name: str, hook_sql: str) -> SyncConfig:
@@ -208,6 +221,72 @@ def test_source_hook_is_skipped_for_preview_and_exact_replay(
             "duration_seconds": 0.0,
         }
     ]
+
+
+def test_execute_pre_extract_hook_is_a_noop_without_configured_statements() -> None:
+    sync = _sync("no_hook", "SELECT 1")
+    sync.sync.hooks = None
+
+    assert (
+        execute_pre_extract_hook(
+            sync=sync,
+            source=RecordingHookSource(),
+            profile=SQLiteProfile(type="sqlite", database=":memory:"),
+            query_tags=None,
+            project_vars=None,
+            run_id="run",
+            sync_run_id="sync-run",
+        )
+        == []
+    )
+
+
+def test_exact_replay_skips_source_hook_but_runs_destination_post_load(
+    tmp_path: Path,
+) -> None:
+    source = RecordingHookSource()
+    destination = PostLoadHookDestination()
+    sync = SyncConfig.model_validate(
+        {
+            "name": "exact_hooks",
+            "model": "SELECT id FROM hook_table",
+            "destination": {
+                "type": "postgres",
+                "host": "localhost",
+                "dbname": "d",
+                "user": "u",
+                "password": "p",
+                "table": "target",
+                "upsert_key": ["id"],
+            },
+            "sync": {
+                "hooks": {
+                    "pre_extract": [{"sql": "SELECT 1"}],
+                    "post_load": [{"sql": "UPDATE target SET id = id"}],
+                }
+            },
+        }
+    )
+
+    result = run_sync(
+        sync,
+        source,  # type: ignore[arg-type]
+        destination,
+        SQLiteProfile(type="sqlite", database=":memory:"),
+        tmp_path,
+        allow_hooks=True,
+        hook_entry_point="drt apply",
+        exact=True,
+    )
+
+    assert source.hooks == 0
+    assert destination.hooks == 1
+    assert {outcome["phase"] for outcome in result.hook_outcomes} == {
+        "pre_extract",
+        "post_load",
+    }
+    assert result.hook_outcomes[0]["status"] == "skipped"
+    assert result.hook_outcomes[1]["status"] == "success"
 
 
 def test_timeout_error_is_content_free() -> None:

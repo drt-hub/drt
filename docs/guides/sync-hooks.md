@@ -138,8 +138,19 @@ project hooks. Use `drt run` without `--full-refresh`; reset the watermark
 explicitly first if you need to.
 
 Configured `sync.hooks` are rejected before extraction through `drt build`,
-`drt plan`, `drt apply`, `drt retry`, and direct library calls. Airflow, Prefect,
-and supported Dagster resource/asset APIs also reject them by default; their
+`drt retry`, and direct library calls. `drt plan` and apply verification
+replans validate and bind hooks but remain hook-free: they never execute SQL.
+Normal `drt apply` requires the operator-owned `--allow-hooks` flag (off by
+default) for a hook-bearing change. Without it, apply refuses before claiming
+the plan and tells the operator to pass `--allow-hooks`. With it, apply claims
+the plan before running source hooks, re-verifies the hook-free plan afterward,
+and passes an already-executed marker into the real sync so `pre_extract`
+cannot run twice. If source hooks have already run when re-verification refuses
+the apply, the refusal says so; they will run again on a new apply. Hooks used
+by apply must therefore be idempotent. Interactive confirmation lists the hook
+phases that will run.
+Airflow, Prefect, and supported Dagster
+resource/asset APIs also reject them by default; their
 owners must pass the explicit code-level `allow_hooks=True` opt-in. Dagster
 components and sensors remain fail-closed. MCP and `drt serve` require the
 server-owner `--allow-hooks` setting. These entry points report
@@ -149,9 +160,11 @@ invocation runner and are never client/request arguments.
 
 Project run hooks (`on_run_start` / `on_run_end`) are supported by `drt run`,
 MCP, `drt serve`, Airflow, Prefect, and the Python Dagster resource/asset APIs
-when their owner-controlled hook opt-in is enabled. They remain rejected as
-not executed yet through direct library calls, `drt build`, `drt plan`/`apply`,
-Dagster components and sensors, and `drt retry`.
+when their owner-controlled hook opt-in is enabled. Normal CLI and MCP apply
+also execute project/source hooks after the plan claim when their corresponding
+owner-controlled `--allow-hooks` setting is enabled. They remain rejected as
+not executed yet through direct library calls, `drt build`, `drt plan`, Dagster
+components and sensors, and `drt retry`.
 
 The realtime entry points handle a failed `on_run_end` differently from the
 CLI: once the sync has completed, MCP, `drt serve`, Airflow, Prefect, and
@@ -164,6 +177,9 @@ failure occurs, so the failure is reported only in the warning log and not in
 Dagster's result.
 If the sync itself raises, its original exception is still raised. The CLI
 continues to report a failed `on_run_end` as an invocation failure, as before.
+Exact replay skips `on_run_start`, `pre_extract`, and `on_run_end` because it
+has no real source; it still runs destination `post_load` after replay
+finalization.
 
 `post_load`
 is supported for PostgreSQL, MySQL, Snowflake, Databricks, and registered plugin
@@ -182,6 +198,13 @@ that the server accepts as one statement, but all `SELECT ... INTO` forms are
 rejected. A failed `post_load` still leaves
 state and watermark promotion untouched, while already-committed destination
 work and a completed hook remain at-least-once on retry.
+
+If `post_load` fails during `drt apply`, do not try to recover by applying a new
+plan. The destination rows are already committed, while state and the watermark
+are not. For both full and incremental syncs, a new plan may therefore be a
+no-op: no-op apply does not rerun the hook or advance state. Fix the hook, then
+run `drt run --select <sync-name>` for that sync. This is intentionally an
+operator-directed recovery path; drt does not build a post-load replay path.
 
 Sync hooks use ordered object lists under `sync.hooks`:
 
