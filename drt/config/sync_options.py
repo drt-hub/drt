@@ -1397,6 +1397,12 @@ class SyncConfig(BaseModel):
             raise ValueError(
                 "sync.ai.on_failure: deliver_without_ai cannot be combined with sync.ai.narrative."
             )
+        if ai.on_failure == "deliver_without_ai" and ai.provider == "claude_code":
+            raise ValueError(
+                "sync.ai.on_failure: deliver_without_ai is not supported for provider "
+                "'claude_code'; Claude Code process, login, and workspace failures cannot "
+                "be distinguished safely from row-level delivery failures."
+            )
         if ai.on_failure == "deliver_without_ai" and self.destination.type in {
             "salesforce_bulk",
             "staged_upload",

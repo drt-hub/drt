@@ -471,6 +471,19 @@ def test_deliver_without_ai_is_rejected_for_narrative() -> None:
         )
 
 
+def test_deliver_without_ai_is_rejected_for_claude_code() -> None:
+    with pytest.raises(ValueError, match="deliver_without_ai.*claude_code"):
+        _sync(
+            **_ai(
+                provider="claude_code",
+                on_failure="deliver_without_ai",
+                enabled=True,
+                acknowledge_experimental=True,
+                binary="claude",
+            )
+        )
+
+
 @pytest.mark.parametrize("destination_type", ["salesforce_bulk", "staged_upload"])
 def test_deliver_without_ai_is_rejected_for_staged_destination(destination_type: str) -> None:
     if destination_type == "salesforce_bulk":
@@ -1948,6 +1961,74 @@ def test_ai_refusal_is_row_dlq_without_prompt_or_output(tmp_path: Path) -> None:
     assert dead_letters[0].record == {"name": "Ada"}
     assert "secret" not in dead_letters[0].error_message
     assert "output" not in dead_letters[0].error_message
+
+
+def test_ai_error_does_not_add_synthetic_fields_to_template_rows(tmp_path: Path) -> None:
+    sync = _sync(**_ai(prompt="classify {{ row.name }}")).model_copy(
+        update={
+            "destination": RestApiDestinationConfig(
+                type="rest_api",
+                url="https://example.invalid",
+                body_template="{{ row.ai.label }}",
+            )
+        }
+    )
+    destination = _Destination()
+
+    result = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"})),
+        allow_ai_execution=True,
+    )
+
+    assert result.success == 1
+    assert destination.calls == [[{"id": 1, "name": "Ada", "ai": {"label": "safe"}}]]
+
+
+def test_ai_degradation_does_not_treat_storage_key_template_as_row_template(
+    tmp_path: Path,
+) -> None:
+    from drt.config.destinations_storage import S3DestinationConfig
+
+    sync = _sync(
+        **_ai(
+            on_failure="deliver_without_ai",
+            prompt="classify {{ row.name }}",
+            batch_size=2,
+            concurrency=1,
+        )
+    ).model_copy(
+        update={
+            "destination": S3DestinationConfig(
+                type="s3",
+                bucket="example",
+                key_template="fixed-{timestamp}",
+            )
+        }
+    )
+    destination = _Destination()
+
+    result = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}, {"id": 2, "name": "Grace"}]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=_SequenceAiClient(
+            [AiOutcome("success", output={"label": "safe"}), AiOutcome("refusal")]
+        ),
+        allow_ai_execution=True,
+    )
+
+    assert result.success == 2
+    assert result.ai_rows_delivered_without_ai == 1
+    assert destination.calls == [
+        [{"id": 1, "name": "Ada", "ai": {"label": "safe"}}, {"id": 2, "name": "Grace"}]
+    ]
 
 
 def test_ai_deliver_without_ai_does_not_swallow_authentication_failure(tmp_path: Path) -> None:

@@ -37,15 +37,25 @@ sync:
     on_failure: deliver_without_ai
 ```
 
-Configuration, authentication (including provider HTTP 401/403), `max_rows`,
-and `max_input_tokens` errors remain fatal. The option is rejected for
-`mode: batch` and for the currently non-executable run-level `narrative`; plan
-and `drt plan --generate-ai` continue to fail closed.
+Only row-level model outcomes are degradable: refusal, invalid or truncated
+output, delivery-unknown, and exhausted retries from the HTTP providers
+(`anthropic`, `gemini`, `openai`, and `openai_compatible`). Configuration,
+authentication (including provider HTTP 401/403), `max_rows`, and
+`max_input_tokens` errors remain fatal. The option is rejected for
+`mode: batch`, for the currently non-executable run-level `narrative`, and for
+`provider: claude_code`; Claude Code process exits, expired or missing login,
+missing binary, and workspace/setup failures cannot be distinguished safely
+from an ambiguous invocation. Plan and `drt plan --generate-ai` continue to
+fail closed.
 
-For a template-driven destination, a degraded row exposes
+With `on_failure: error` (the default), successful destination records are
+unchanged by the AI failure policy: drt never adds `ai_failed` or another
+synthetic field. With `on_failure: deliver_without_ai`, a degraded row exposes
 `row.ai_failed == true` and every top-level property declared by
 `output_schema` under `row.ai` with a `null` value, so templates can branch
-without attempting to render model output. Column-oriented destinations do not
+without attempting to render model output. This branchable shape is provided
+only for the explicitly template-driven destination types; filename/key and
+other naming templates do not qualify. Column-oriented destinations do not
 receive the synthetic `ai_failed` field or a null `ai` column. In particular,
 an upsert preserves a previously stored `ai` value when the new model call
 failed; mixed successful/degraded batches are written using their homogeneous
@@ -563,6 +573,11 @@ Sources: [headless mode](https://code.claude.com/docs/en/headless) and the
 are authoritative for the quoted behavior. drt does not send an empty
 `CLAUDE_CONFIG_DIR`, `--settings`, or `--mcp-config`, and does not claim to
 disable telemetry because no documented telemetry-disable variable was found.
+
+`claude_code` cannot be combined with `on_failure: deliver_without_ai`.
+Non-zero exits, expired or missing login, a missing binary, and workspace/setup
+failures remain fatal: no destination write is attempted and an incremental
+watermark is not advanced.
 The child explicitly sets `CLAUDE_CODE_SKIP_PROMPT_HISTORY=1`; it is not
 inherited from the parent.
 

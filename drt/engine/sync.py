@@ -1002,33 +1002,62 @@ def _ai_failed_output(config: Any) -> dict[str, Any]:
     return {name: None for name in properties} if isinstance(properties, dict) else {}
 
 
+_AI_HTTP_PROVIDERS = frozenset({"anthropic", "gemini", "openai", "openai_compatible"})
+_AI_ROW_TEMPLATE_FIELDS: dict[str, tuple[str, ...]] = {
+    "rest_api": ("body_template", "batch_template"),
+    "slack": ("message_template",),
+    "twilio": ("message_template",),
+    "discord": ("message_template",),
+    "github_actions": ("inputs_template",),
+    "hubspot": ("properties_template",),
+    "zendesk": ("custom_fields_template",),
+    "amplitude": ("properties_template",),
+    "klaviyo": ("properties_template",),
+    "mixpanel": ("properties_template",),
+    "intercom": ("properties_template",),
+    "sendgrid": ("subject_template", "body_template"),
+    "linear": ("title_template", "description_template"),
+    "teams": ("message_template",),
+    "jira": ("summary_template", "description_template"),
+    "email_smtp": ("subject_template", "body_template"),
+    "notion": ("properties_template",),
+}
+
+
 def _ai_failure_can_degrade(config: Any, outcome: AiOutcome) -> bool:
-    """Return whether an outcome is a row-level model failure, not config setup."""
-    return (
-        config.on_failure == "deliver_without_ai"
-        and outcome.kind in {"refusal", "invalid_output", "retryable", "delivery_unknown"}
-        and outcome.error_category != "prompt_render_error"
-    )
+    """Return whether an outcome is an explicitly safe row-level model failure."""
+    if config.on_failure != "deliver_without_ai" or outcome.error_category == "prompt_render_error":
+        return False
+    if outcome.kind in {"refusal", "invalid_output"}:
+        return True
+    # ``retryable`` reaches this point only after the shared retry policy has
+    # exhausted its attempts. Delivery-unknown and exhausted HTTP retries are
+    # the only transport-level failures that may be row-degraded.
+    return config.provider in _AI_HTTP_PROVIDERS and outcome.kind in {
+        "delivery_unknown",
+        "retryable",
+    }
 
 
 def _ai_template_destination(config: Any) -> bool:
     """Whether failed-row metadata must remain visible to a destination template.
 
-    Column writers must not see the synthetic ``ai_failed`` column. Template
-    destinations need the branchable row.ai/null shape instead. Only fields
-    whose names end in ``_template`` count: object-store ``key_template``
-    fields name files, not rows, and must not make a file writer receive
-    synthetic columns. This remains additive and avoids changing the frozen
-    Destination Protocol.
+    Column writers must not see the synthetic ``ai_failed`` column. The
+    allowlist names destination types and their row-payload template fields;
+    naming templates such as object-store ``key_template`` are intentionally
+    absent. This remains additive and avoids changing the frozen Destination
+    Protocol.
     """
-    for name, value in config.model_dump(mode="python").items():
-        if name.endswith("_template") and isinstance(value, str):
-            return True
-    return False
+    fields = _AI_ROW_TEMPLATE_FIELDS.get(getattr(config, "type", None), ())
+    return any(isinstance(getattr(config, field, None), str) for field in fields)
 
 
-def _ai_destination_record(record: dict[str, Any], destination_config: Any) -> dict[str, Any]:
+def _ai_destination_record(
+    record: dict[str, Any], destination_config: Any, *, expose_failure_metadata: bool
+) -> dict[str, Any]:
     """Strip degradation-only keys before a column/document destination write."""
+    if not expose_failure_metadata:
+        return record
     template_destination = _ai_template_destination(destination_config)
     if template_destination:
         # Keep a stable boolean so one template can branch for both successful
@@ -1992,6 +2021,12 @@ def run_sync(
         if ai_config.narrative is not None:
             raise ValueError(
                 "sync.ai.on_failure: deliver_without_ai cannot be combined with sync.ai.narrative."
+            )
+        if ai_config.provider == "claude_code":
+            raise ValueError(
+                "sync.ai.on_failure: deliver_without_ai is not supported for provider "
+                "'claude_code'; Claude Code process, login, and workspace failures cannot "
+                "be distinguished safely from row-level delivery failures."
             )
         if sync.destination.type in {"salesforce_bulk", "staged_upload"}:
             raise ValueError(
@@ -4463,7 +4498,12 @@ def _run_sync_body(
                 # partitioning then keeps successful rows' ai column intact
                 # and never binds NULL for a failed row.
                 record_batch = [
-                    _ai_destination_record(record, sync.destination) for record in record_batch
+                    _ai_destination_record(
+                        record,
+                        sync.destination,
+                        expose_failure_metadata=ai_config.on_failure == "deliver_without_ai",
+                    )
+                    for record in record_batch
                 ]
 
             # Opt-in engine metadata columns (#762). Applied last — after
