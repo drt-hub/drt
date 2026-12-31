@@ -73,6 +73,13 @@ _PASSTHROUGH_ENV_NAMES = frozenset(
 _NEVER_FORWARD_ENV_NAMES = frozenset({"ANTHROPIC_API_KEY", "ANTHROPIC_AUTH_TOKEN"})
 _SECRET_ENV_NAME_RE = re.compile(r"(?:KEY|TOKEN|SECRET|PASSWORD|CREDENTIAL|AUTH)", re.IGNORECASE)
 _RELOGIN_MESSAGE = re.compile(r"another Claude Code process is refreshing the login", re.IGNORECASE)
+_CLAUDE_CODE_ERROR_SUBTYPES = frozenset(
+    {
+        "error_max_turns",
+        "error_max_budget_usd",
+        "error_max_structured_output_retries",
+    }
+)
 logger = logging.getLogger(__name__)
 
 # Hashing is bounded so a malformed or unexpectedly large executable cannot
@@ -1011,6 +1018,21 @@ class ClaudeCodeAdapter(AiClient):
                 return served(
                     AiOutcome("delivery_unknown", error_category="login_refresh_conflict")
                 )
+            try:
+                payload = parse_ai_output(child_output.stdout.decode("utf-8"))
+            except (UnicodeDecodeError, ValueError):
+                payload = None
+            if isinstance(payload, dict) and payload.get("is_error") is True:
+                subtype = payload.get("subtype")
+                if isinstance(subtype, str) and subtype in _CLAUDE_CODE_ERROR_SUBTYPES:
+                    usage = AiUsage(total_cost_usd=_safe_cost(payload.get("total_cost_usd")))
+                    return served(
+                        AiOutcome(
+                            "delivery_unknown",
+                            usage=usage,
+                            error_category=subtype,
+                        )
+                    )
             # Once Popen succeeded, communicate may have sent input even when
             # the child exits non-zero.  This is therefore never replayed.
             return served(AiOutcome("delivery_unknown", error_category="process_exit"))
@@ -1045,11 +1067,7 @@ class ClaudeCodeAdapter(AiClient):
                 return served(
                     AiOutcome("delivery_unknown", usage=usage, error_category="provider_error")
                 )
-            if subtype in {
-                "error_max_turns",
-                "error_max_budget_usd",
-                "error_max_structured_output_retries",
-            }:
+            if isinstance(subtype, str) and subtype in _CLAUDE_CODE_ERROR_SUBTYPES:
                 return served(
                     AiOutcome("invalid_output", usage=usage, error_category="provider_error")
                 )

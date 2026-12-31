@@ -140,6 +140,19 @@ elif mode == "nonzero":
 elif mode == "partial_nonzero":
     print(json.dumps({"subtype": "success", "structured_output": {"label": "partial"}}))
     sys.exit(7)
+elif mode == "nonzero_provider_error_max_turns":
+    print(json.dumps({"is_error": True, "subtype": "error_max_turns"}))
+    sys.exit(7)
+elif mode == "nonzero_provider_error_max_budget_usd":
+    print(json.dumps({"is_error": True, "subtype": "error_max_budget_usd"}))
+    sys.exit(7)
+elif mode == "nonzero_provider_error_max_structured_output_retries":
+    print(json.dumps({"is_error": True, "subtype": "error_max_structured_output_retries"}))
+    sys.exit(7)
+elif mode == "nonzero_provider_error_unknown":
+    print(json.dumps({"is_error": True, "subtype": "provider_secret_text"}))
+    print("stderr-secret", file=sys.stderr)
+    sys.exit(7)
 elif mode == "unknown_option":
     print("error: unknown option '--restricted'", file=sys.stderr)
     sys.exit(2)
@@ -413,6 +426,14 @@ def test_claude_code_rejects_configured_options_the_binary_lacks(
         ("provider_error", "retryable", "provider_error"),
         ("nonzero", "delivery_unknown", "process_exit"),
         ("partial_nonzero", "delivery_unknown", "process_exit"),
+        ("nonzero_provider_error_max_turns", "delivery_unknown", "error_max_turns"),
+        ("nonzero_provider_error_max_budget_usd", "delivery_unknown", "error_max_budget_usd"),
+        (
+            "nonzero_provider_error_max_structured_output_retries",
+            "delivery_unknown",
+            "error_max_structured_output_retries",
+        ),
+        ("nonzero_provider_error_unknown", "delivery_unknown", "process_exit"),
     ],
 )
 def test_claude_code_fake_failures_are_content_free(
