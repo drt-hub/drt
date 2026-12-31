@@ -11,7 +11,8 @@
 Anthropic, OpenAI, OpenAI-compatible endpoints, and Gemini, plus the explicit
 experimental `claude_code` path. No live-provider verification is claimed.
 `mode: batch` is executable only through the narrow `drt run` path described in
-the third amendment; recovery CLI commands remain out of scope.
+the third amendment; `drt ai-batch` is the explicit, provider-free recovery
+surface for its durable sidecar.
 
 ## Context
 
@@ -181,14 +182,14 @@ secret redaction rules and the privacy posture of [#696](https://github.com/drt-
 
 ### 6. Later work and explicit non-goals
 
-The following are not v1.5 Phase 1 commitments: the recovery CLI for Anthropic
-batch mode, the
+The following are not v1.5 Phase 1 commitments: broader batch orchestration, the
 `claude_code` provider, server tools, and Bedrock, Vertex or Foundry provider
 adapters. They may be separate ADRs or amendments after Phase 1 evidence.
 
 **Implementation status (2026-12-30):** The one-batch `drt run` engine path is
-implemented with fake-transport coverage. Recovery CLI commands and live
-provider smoke remain out of scope. The `claude_code` amendment below shipped
+implemented with fake-transport coverage. Recovery CLI commands now provide
+the narrow status/reconcile/discard slice described in the third amendment;
+live provider smoke remains out of scope. The `claude_code` amendment below shipped
 as an explicit experimental opt-in.
 
 `claude_code` is specifically **not planned** until the owner decides. Shared
@@ -501,7 +502,7 @@ listed as **unverified** must not be promoted by a fake-client test.
 
 ## THIRD AMENDMENT (2026-12-15) — Anthropic `mode: batch`
 
-- **Status:** Accepted 2026-12-19 (owner approved the design; the configuration seam, durable sidecar, Anthropic adapter and narrow `drt run` engine slice are implemented; recovery CLI and live smoke remain out of scope)
+- **Status:** Accepted 2026-12-19 (owner approved the design; the configuration seam, durable sidecar, Anthropic adapter, narrow `drt run` engine slice, and recovery CLI slice are implemented; live smoke remains out of scope)
 - **Decision owner/date:** The repository owner confirmed on 2026-12-15 that
   Anthropic Message Batches support is a MUST for issue #1406. This amendment
   decides the design and implementation boundary; the engine slice implements
@@ -521,8 +522,9 @@ listed as **unverified** must not be promoted by a fake-client test.
 sync after complete extraction and guard checks, persists the provider ID before
 polling, resumes pending results, and delivers them through the normal
 destination path. Unsupported combinations fail before provider calls;
-ambiguous creation is persisted as `submission_unknown`. Recovery CLI and
-live-provider verification are intentionally not included.
+ambiguous creation is persisted as `submission_unknown`. Recovery commands
+never call Anthropic and live-provider verification remains intentionally
+outside this amendment's automated tests.
 
 ### 1. Anthropic facts verified on 2026-12-15
 
@@ -912,8 +914,8 @@ not claim live Message Batches compatibility.
 | 1 | Config and capability seam | Add `mode: batch`, bounded `batch` settings and an additive batch-capability protocol; reject unsupported providers/backends before spend; preserve frozen Protocols and lazy imports. |
 | 2 | Durable batch sidecar | Add atomic prepared/submitting/accepted/in-progress/ended state, custom-ID manifests, leases, config fingerprints, crash-resume reads and `submission_unknown` blocking; cover local/GCS/S3 only where their conditional-write guarantees are proven. |
 | 3 | Anthropic adapter | **Implemented:** pinned Message Batches create/retrieve/results/cancel operations, pre-send request-count/body guards, streamed JSONL parsing, status/result types, delivery-unknown create handling, custom-ID integrity checks and SDK retry disablement. Contract tests use `httpx.MockTransport`; no engine lifecycle wiring is included. |
-| 4 | Engine integration | Implement preflight guards, skip/cache interaction, submit → poll → custom-ID mapping, sequential multi-batch execution, existing row merge, destination path, watermark rules and `on_error` behavior. The engine PR must add an end-to-end test proving the persisted snapshot holds masked values only; the sidecar cannot prove masking itself. |
-| 5 | Recovery, privacy and CLI surfaces | Add bounded status/cleanup diagnostics, pending/submission-unknown messaging, redaction, DLQ categories and explicit dry-run/plan/apply/`--exact` behavior without exposing payloads. |
+| 4 | Engine integration | Implemented for the narrow one-batch `drt run` path: preflight guards, skip/cache interaction, submit → poll → custom-ID mapping, existing row merge, destination path, watermark rules and `on_error` behavior. The engine refuses runs that would need broader orchestration before submission. |
+| 5 | Recovery, privacy and CLI surfaces | **Implemented narrowly:** `drt ai-batch status`, `resolve`, and `discard` provide bounded content-free diagnostics, explicit submission-unknown reconciliation, terminal-record cleanup, and next-action guidance without provider calls or payload output. |
 | 6 | Owner-approved live smoke and release docs | Run the pinned non-production smoke with explicit limits, document provider retention/cleanup and operational recovery, and only then decide whether the proposed amendment can be accepted. |
 
 ## FOURTH AMENDMENT (2026-12-19) — prompt files, static context and tracing
