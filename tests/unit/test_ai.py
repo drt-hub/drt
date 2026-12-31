@@ -139,6 +139,25 @@ class _BrokenAiCache:
 
     def prune(self, sync_name: str, identities: set[str]) -> None:
         del sync_name, identities
+
+    def reset(self, sync_name: str) -> bool:
+        del sync_name
+        return False
+
+
+class _PruneFailingAiCache:
+    def get(self, sync_name: str, identity: str, *, ttl_seconds: float | None) -> None:
+        del sync_name, identity, ttl_seconds
+        return None
+
+    def put(self, sync_name: str, identity: str, entry: Any) -> None:
+        del sync_name, identity, entry
+
+    def put_many(self, sync_name: str, entries: dict[str, Any]) -> None:
+        del sync_name, entries
+
+    def prune(self, sync_name: str, identities: set[str]) -> None:
+        del sync_name, identities
         raise OSError("cache prune failed")
 
     def reset(self, sync_name: str) -> bool:
@@ -1454,6 +1473,30 @@ def test_ai_skip_unchanged_cache_read_failure_is_a_miss(
     assert caplog.text.count("AI cache read failed") == 1
     assert "do not expose this cache failure" not in caplog.text
     assert "do not expose this cache failure" not in result.warnings[0]
+
+
+def test_ai_skip_unchanged_cache_prune_failure_is_nonfatal_and_reported(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="classify {{ row.name }}"))
+
+    result = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        observer=LoggingObserver(),
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"})),
+        ai_cache=_PruneFailingAiCache(),
+        allow_ai_execution=True,
+    )
+
+    assert result.success == 1
+    assert result.warnings == [
+        "AI cache write failed for sync 'enrich' (OSError); continuing without cache support."
+    ]
+    assert caplog.text.count("AI cache write failed") == 1
 
 
 def test_ai_skip_unchanged_expired_entry_generates_and_replaces_sidecar(tmp_path: Path) -> None:

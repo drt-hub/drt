@@ -5153,8 +5153,9 @@ def _run_sync_body(
     ):
         try:
             ai_cache.prune(sync.name, ai_cache_seen)
-        except Exception:
-            pass
+        except Exception as exc:  # noqa: BLE001 - cache is best effort
+            if cache_warning_reporter is not None:
+                cache_warning_reporter.report("write", exc)
 
     # Compute the record-level diff after extraction completes (#413).
     # Only meaningful when dry_run is set; the engine collected all

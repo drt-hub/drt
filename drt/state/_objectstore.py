@@ -209,21 +209,24 @@ class ObjectStoreAiCacheStore(_ObjectStoreBase):
             return {}
 
     @staticmethod
+    def _decode_for_get(body: bytes | None) -> dict[str, AiCacheEntry]:
+        if body is None:
+            return {}
+        return _decode_entries(json.loads(body.decode()))
+
+    @staticmethod
     def _encode(entries: dict[str, AiCacheEntry]) -> bytes:
         return json.dumps({key: vars(value) for key, value in entries.items()}).encode()
 
     def get(
         self, sync_name: str, identity: str, *, ttl_seconds: float | None
     ) -> AiCacheEntry | None:
-        try:
-            with self._lock:
-                body, _ = self._client.read_for_update(self._ai_key(sync_name))
-                entry = self._decode(body).get(identity)
-            if entry is None or _entry_expired(entry, ttl_seconds):
-                return None
-            return entry
-        except Exception:  # noqa: BLE001 - a cache read error is a miss
+        with self._lock:
+            body, _ = self._client.read_for_update(self._ai_key(sync_name))
+            entry = self._decode_for_get(body).get(identity)
+        if entry is None or _entry_expired(entry, ttl_seconds):
             return None
+        return entry
 
     def _rewrite(self, sync_name: str, update: Any) -> bool:
         key = self._ai_key(sync_name)
