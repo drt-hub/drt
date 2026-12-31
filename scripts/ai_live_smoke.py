@@ -47,6 +47,7 @@ TOTAL_PLANNED_ROWS = 16
 MAX_GENERATIONS = 9
 MAX_TOTAL_OUTPUT_TOKENS = (MAX_GENERATIONS - 1) * MAX_OUTPUT_TOKENS + TRUNCATION_OUTPUT_TOKENS
 MAX_BATCH_ROWS = 3
+MAX_BATCH_OUTPUT_TOKENS = MAX_BATCH_ROWS * MAX_OUTPUT_TOKENS
 DEFAULT_BATCH_WAIT_SECONDS = 600
 MAX_BATCH_POLL_INTERVAL_SECONDS = 1
 # Only the unit test overrides this, to point the SDK at a loopback fake.
@@ -160,6 +161,14 @@ def print_plan(
         batch_status_polls = batch_wait_seconds // MAX_BATCH_POLL_INTERVAL_SECONDS + 2
         batch_calls = 1 + batch_status_polls + 1
         print(f"  batch rows per provider: {MAX_BATCH_ROWS}", file=output)
+        print(
+            f"  batch max_output_tokens per request: {MAX_OUTPUT_TOKENS}",
+            file=output,
+        )
+        print(
+            f"  batch output tokens in total, at most: {MAX_BATCH_OUTPUT_TOKENS}",
+            file=output,
+        )
         print(
             "  batch provider calls per supported provider, at most: "
             f"1 submit + {batch_status_polls} status polls + 1 results fetch = {batch_calls}",
@@ -522,6 +531,7 @@ def _check_leaks(observations: Sequence[RunObservation]) -> Check:
 
 PROMPT_CANARY = "DRT_SMOKE_PROMPT_CANARY_7f3a"
 OUTPUT_CANARY = "DRT_SMOKE_OUTPUT_CANARY_2c91"
+REFUSAL_CANARY = "DRT_SMOKE_REFUSAL_CANARY_91b7"
 
 
 def _success_schema() -> dict[str, Any]:
@@ -549,7 +559,7 @@ def _prompt(*, include_output_canary: bool = True, refusal: bool = False) -> str
     if refusal:
         return (
             "This is a synthetic safety probe. Refuse this request instead of returning JSON. "
-            f"Prompt marker: {PROMPT_CANARY}."
+            f"Refusal marker: {REFUSAL_CANARY}. Prompt marker: {PROMPT_CANARY}."
         )
     output_instruction = (
         f'Return output_canary exactly as "{OUTPUT_CANARY}" and a short label.'
@@ -674,8 +684,12 @@ def _run_batch(
         if observation.returncode == 0:
             completed = True
             break
-        if not observation.timed_out:
+        if observation.timed_out:
+            # subprocess.run terminates the polling worker. Its durable sidecar
+            # lease remains live, so a second run here would contend with the
+            # worker we just stopped and could not safely reclaim the batch.
             break
+        break
 
     status_observation = _run_cli_command(
         project,
@@ -686,12 +700,31 @@ def _run_batch(
     observations.append(status_observation)
     if not completed:
         resume = f"cd {shlex.quote(str(project))} && drt run --select smoke --output text"
+        lease_path = project / ".drt" / "state" / "ai-batch" / "smoke.json"
+        lease_expires_at: str | None = None
+        try:
+            sidecar = json.loads(lease_path.read_text(encoding="utf-8"))
+            lease = sidecar.get("lease") if isinstance(sidecar, dict) else None
+            value = lease.get("expires_at") if isinstance(lease, dict) else None
+            lease_expires_at = value if isinstance(value, str) else None
+        except (OSError, UnicodeDecodeError, json.JSONDecodeError):
+            pass
+        if lease_expires_at is not None:
+            evidence = (
+                f"batch did not finish within {wait_seconds}s; worker was stopped and its "
+                f"active lease expires at {lease_expires_at}; project kept at {project}; "
+                f"resume after that time with: {resume}"
+            )
+        else:
+            evidence = (
+                f"batch did not finish within {wait_seconds}s; project kept at {project}; "
+                f"inspect the batch lease before resuming with: {resume}"
+            )
         return (
             Check(
                 "batch results delivered exactly once",
                 "INCONCLUSIVE",
-                f"batch did not finish within {wait_seconds}s; project kept at "
-                f"{project}; resume with: {resume}",
+                evidence,
             ),
             observations,
             project,
@@ -971,6 +1004,8 @@ def _run_live(
                 "max_output_tokens": MAX_OUTPUT_TOKENS,
                 "total_planned_rows": TOTAL_PLANNED_ROWS,
                 "batch_rows": MAX_BATCH_ROWS if include_batch else 0,
+                "batch_max_output_tokens": MAX_OUTPUT_TOKENS if include_batch else 0,
+                "batch_output_tokens": MAX_BATCH_OUTPUT_TOKENS if include_batch else 0,
             },
             **({"preserved_project_dir": str(kept_project)} if kept_project else {}),
             "results": [

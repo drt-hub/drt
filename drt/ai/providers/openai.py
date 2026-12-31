@@ -305,7 +305,7 @@ class OpenAIAdapter(AiClient):
                 retry_after_seconds=exc.retry_after_seconds,
             )
 
-        if _hit_output_limit(response):
+        if request.provider == "openai" and _hit_output_limit(response):
             return AiOutcome(
                 "invalid_output", stop_reason="max_tokens", error_category="invalid_output"
             )

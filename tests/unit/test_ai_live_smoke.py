@@ -27,6 +27,16 @@ def test_defaults_and_printed_token_totals_account_for_reasoning_budget() -> Non
     assert "truncation check max_output_tokens: 1" in rendered
     assert "realtime output tokens in total, at most: 16385" in rendered
 
+    batch_output = io.StringIO()
+    ai_live_smoke.print_plan(
+        model=ai_live_smoke.DEFAULT_MODEL,
+        include_batch=True,
+        stream=batch_output,
+    )
+    batch_rendered = batch_output.getvalue()
+    assert "batch max_output_tokens per request: 2048" in batch_rendered
+    assert "batch output tokens in total, at most: 6144" in batch_rendered
+
 
 class _FakeProvider:
     """Fake flow input used to prove the scanner sees provider material safely."""
@@ -78,6 +88,49 @@ def test_openai_batch_is_reported_inconclusive_without_a_provider_call(tmp_path:
     assert "Anthropic-only" in check.evidence
     assert observations == []
     assert kept_project is None
+
+
+def test_batch_timeout_keeps_the_project_without_a_second_worker_run(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    run_calls: list[Path] = []
+
+    def fake_write_project(project: Path, **kwargs: Any) -> None:
+        del kwargs
+        project.mkdir(parents=True, exist_ok=True)
+
+    def fake_run_drt(project: Path, **kwargs: Any) -> ai_live_smoke.RunObservation:
+        del kwargs
+        run_calls.append(project)
+        lease_path = project / ".drt" / "state" / "ai-batch" / "smoke.json"
+        lease_path.parent.mkdir(parents=True, exist_ok=True)
+        lease_path.write_text(
+            json.dumps({"lease": {"expires_at": "2099-01-01T00:05:00+00:00"}}),
+            encoding="utf-8",
+        )
+        return ai_live_smoke.RunObservation(124, "", "", {}, (), timed_out=True)
+
+    def fake_status(project: Path, **kwargs: Any) -> ai_live_smoke.RunObservation:
+        del project, kwargs
+        return ai_live_smoke.RunObservation(0, "{}", "", {}, ())
+
+    monkeypatch.setattr(ai_live_smoke, "_write_project", fake_write_project)
+    monkeypatch.setattr(ai_live_smoke, "_run_drt", fake_run_drt)
+    monkeypatch.setattr(ai_live_smoke, "_run_cli_command", fake_status)
+
+    check, observations, kept_project = ai_live_smoke._run_batch(
+        tmp_path,
+        provider="anthropic",
+        model=ai_live_smoke.DEFAULT_MODEL,
+        key="loopback-key",
+        wait_seconds=1,
+    )
+
+    assert check.status == "INCONCLUSIVE"
+    assert len(run_calls) == 1
+    assert len(observations) == 2
+    assert kept_project is not None
+    assert "resume after that time" in check.evidence
 
 
 def test_leak_scanner_reports_labels_not_secret_values(tmp_path: Path) -> None:
@@ -154,7 +207,7 @@ class _FakeAnthropic(BaseHTTPRequestHandler):
             stop = "end_turn"
             if body["max_tokens"] == ai_live_smoke.TRUNCATION_OUTPUT_TOKENS:
                 stop, text = "max_tokens", '{"la'
-            elif "Refuse this request" in json.dumps(body["messages"]):
+            elif ai_live_smoke.REFUSAL_CANARY in json.dumps(body["messages"]):
                 stop, text = "refusal", ""
             reply = {
                 "id": "msg_1",
@@ -248,7 +301,7 @@ class _FakeOpenAI(BaseHTTPRequestHandler):
             finish_reason = "stop"
             if body["max_completion_tokens"] == ai_live_smoke.TRUNCATION_OUTPUT_TOKENS:
                 finish_reason = "length"
-            elif "Refuse this request" in json.dumps(body["messages"]):
+            elif ai_live_smoke.REFUSAL_CANARY in json.dumps(body["messages"]):
                 message = {"refusal": "synthetic refusal"}
             reply = {
                 "id": "chatcmpl_1",

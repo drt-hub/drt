@@ -967,6 +967,49 @@ def test_output_limit_400_fails_the_row_not_the_run(message: str, row_failure: b
             adapter.generate(request)
 
 
+def test_output_limit_400_remains_fatal_for_openai_compatible() -> None:
+    message = (
+        "Could not finish the message because max_tokens or model output limit was "
+        "reached. Please try again with higher max_tokens."
+    )
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            400,
+            json={
+                "error": {
+                    "type": "invalid_request_error",
+                    "code": None,
+                    "message": message,
+                }
+            },
+            request=request,
+        )
+
+    adapter = OpenAIAdapter(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    client = adapter.client
+    assert client is not None
+    setattr(
+        adapter,
+        "_post",
+        lambda request, path, payload: client.post("https://example.invalid" + path, json=payload),
+    )
+    request = AiRequest(
+        model="m",
+        prompt="p",
+        output_schema={"type": "object"},
+        system_prompt=None,
+        max_output_tokens=1,
+        api_key_env="UNUSED",
+        base_url="https://example.invalid",
+        provider="openai_compatible",
+        allow_private_hosts=False,
+    )
+
+    with pytest.raises(AiProviderError):
+        adapter.generate(request)
+
+
 def test_output_limit_check_ignores_unreadable_bodies() -> None:
     from drt.ai.providers.openai import _hit_output_limit
 
