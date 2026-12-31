@@ -78,6 +78,24 @@ def _usage(body: dict[str, Any]) -> AiUsage:
     )
 
 
+_OUTPUT_LIMIT_MESSAGE = "Could not finish the message because max_tokens or model output limit"
+
+
+def _hit_output_limit(response: httpx.Response) -> bool:
+    """A 400 for an output cap too small to finish: one row's failure, not the run's.
+
+    The response carries no error code, so the message prefix is the only signal
+    (observed against api.openai.com, 2026-12-31).
+    """
+    if response.status_code != 400:
+        return False
+    try:
+        message = response.json()["error"]["message"]
+    except (ValueError, KeyError, TypeError):
+        return False
+    return isinstance(message, str) and message.startswith(_OUTPUT_LIMIT_MESSAGE)
+
+
 def _response_error_fields(response: httpx.Response) -> tuple[str | None, str | None]:
     try:
         body = response.json()
@@ -287,6 +305,10 @@ class OpenAIAdapter(AiClient):
                 retry_after_seconds=exc.retry_after_seconds,
             )
 
+        if _hit_output_limit(response):
+            return AiOutcome(
+                "invalid_output", stop_reason="max_tokens", error_category="invalid_output"
+            )
         if response.status_code != 200:
             return self._outcome_for_http_error(response)
         return self._outcome_for_success(response, request.output_schema)

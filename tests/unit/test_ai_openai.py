@@ -925,3 +925,43 @@ def test_output_token_limit_field_per_provider(provider: str, sent: str, absent:
     )
     assert bodies[0][sent] == 7
     assert absent not in bodies[0]
+
+
+@pytest.mark.parametrize(
+    ("message", "row_failure"),
+    [
+        (
+            "Could not finish the message because max_tokens or model output limit was "
+            "reached. Please try again with higher max_tokens.",
+            True,
+        ),
+        ("Unknown parameter: 'foo'.", False),
+    ],
+)
+def test_output_limit_400_fails_the_row_not_the_run(message: str, row_failure: bool) -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        error = {"type": "invalid_request_error", "code": None, "message": message}
+        return httpx.Response(400, json={"error": error})
+
+    adapter = OpenAIAdapter(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    adapter._post = lambda request, path, payload: adapter.client.post(  # type: ignore[method-assign,union-attr]
+        "https://example.invalid" + path, json=payload
+    )
+    request = AiRequest(
+        model="m",
+        prompt="p",
+        output_schema={"type": "object"},
+        system_prompt=None,
+        max_output_tokens=1,
+        api_key_env="UNUSED",
+        base_url="https://example.invalid",
+        provider="openai",
+        allow_private_hosts=False,
+    )
+
+    if row_failure:
+        outcome = adapter.generate(request)
+        assert (outcome.kind, outcome.stop_reason) == ("invalid_output", "max_tokens")
+    else:
+        with pytest.raises(AiProviderError):
+            adapter.generate(request)
