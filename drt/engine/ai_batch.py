@@ -94,10 +94,11 @@ _NON_DELIVERY_OPTIONS = {
     "rate_limit",
     "retry",
     "watermark",
-    # Per-row provenance is destination payload metadata, not part of the
-    # provider request or a paid-batch recovery identity.
-    "metadata_columns",
 }
+
+_NEW_AI_METADATA_COLUMNS = frozenset(
+    {"ai_provider", "ai_model", "ai_template_hash", "ai_generated_at"}
+)
 
 
 def batch_delivery_scope(sync: Any) -> dict[str, Any]:
@@ -116,6 +117,16 @@ def batch_delivery_scope(sync: Any) -> dict[str, Any]:
     }
     # Listed by exclusion, so a write option added later is bound by default.
     options = sync.sync.model_dump(mode="json", exclude=_NON_DELIVERY_OPTIONS)
+    metadata_columns = options.get("metadata_columns")
+    if isinstance(metadata_columns, dict):
+        # Keep the serialized shape byte-compatible with v1.5.0, whose
+        # MetadataColumnsConfig did not have the AI provenance fields yet.
+        metadata_columns = {
+            key: value
+            for key, value in metadata_columns.items()
+            if key not in _NEW_AI_METADATA_COLUMNS or value is not None
+        }
+        options["metadata_columns"] = metadata_columns
     return {"destination": destination, "sync": options}
 
 

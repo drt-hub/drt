@@ -399,18 +399,39 @@ def test_anthropic_batch_engine_writes_nullable_ai_provenance_columns(tmp_path: 
     assert isinstance(row[3], str)
 
 
-def test_ai_provenance_metadata_does_not_change_batch_fingerprint(tmp_path: Path) -> None:
-    database = tmp_path / "fingerprint.duckdb"
-    base = _incremental_sync(database)
-    changed = _incremental_sync(database, metadata_columns={"ai_model": "ai_model"})
-    assert base.sync.ai is not None and changed.sync.ai is not None
-    assert sync_module.batch_config_fingerprint(
-        base.sync.ai,
-        delivery_scope=batch_delivery_scope(base),
-    ) == sync_module.batch_config_fingerprint(
-        changed.sync.ai,
-        delivery_scope=batch_delivery_scope(changed),
+def test_legacy_metadata_columns_preserve_origin_main_batch_fingerprint() -> None:
+    sync = _incremental_sync(
+        Path("users.duckdb"), metadata_columns={"synced_at": "synced_at"}
     )
+    assert sync.sync.ai is not None
+    scope = batch_delivery_scope(sync)
+    assert scope["sync"]["metadata_columns"] == {
+        "synced_at": "synced_at",
+        "run_id": None,
+        "sync_name": None,
+    }
+    assert (
+        sync_module.batch_config_fingerprint(sync.sync.ai, delivery_scope=scope)
+        == "13ece5723a09f600d5b1ecbe26f929586047869da20ae625c77fd7314998f841"
+    )
+
+
+def test_changed_metadata_target_is_rejected_while_batch_is_pending(tmp_path: Path) -> None:
+    database = tmp_path / "changed-metadata.duckdb"
+    _prepare_database(database)
+    clock = [datetime(2000, 1, 1, tzinfo=timezone.utc)]
+    handler, counts = _batch_handler([], crash_on_first_poll=True)
+    sync = _incremental_sync(database, metadata_columns={"ai_model": "ai_model"})
+    with pytest.raises(_Killed):
+        _run_recovery_case(tmp_path, sync, _adapter(handler), clock=lambda: clock[0])
+    clock[0] += timedelta(seconds=301)
+
+    changed = _incremental_sync(
+        database, metadata_columns={"ai_model": "different_ai_model"}
+    )
+    with pytest.raises(AiBatchFingerprintMismatchError, match="different configuration"):
+        _run_recovery_case(tmp_path, changed, _adapter(handler), clock=lambda: clock[0])
+    assert counts["post"] == 1
 
 
 def _prepare_database(path: Path) -> None:
