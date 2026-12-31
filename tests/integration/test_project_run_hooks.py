@@ -120,6 +120,13 @@ def test_run_hooks_bracket_sync_and_render_run_context(
         ("sync", 0, "running"),
         ("end", 2, "success"),
     ]
+    artifact = json.loads((tmp_path / "target" / "drt" / "run_results.json").read_text())
+    assert [
+        (outcome["phase"], outcome["status"])
+        for outcome in artifact["invocation"]["hooks"]["on_run_start"]
+    ] == [("on_run_start", "success"), ("on_run_start", "success")]
+    assert artifact["invocation"]["hooks"]["on_run_end"][0]["status"] == "success"
+    assert "SELECT" not in json.dumps(artifact)
 
 
 def test_failed_sync_runs_end_hook_with_non_success_status(

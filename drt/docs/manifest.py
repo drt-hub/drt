@@ -157,6 +157,7 @@ class SyncRun:
     guards: dict[str, Any] | None = None
     approved_by: str | None = None  # only populated with --full-labels
     exact: bool | None = None  # schema v7; omitted for ordinary runs
+    hook_outcomes: tuple[dict[str, Any], ...] = ()  # ADR 0022; safe fields only
 
 
 @dataclass(frozen=True)
@@ -224,6 +225,8 @@ class Sync:
     # Schema v8: complete, ordered input relation list for parsed raw SQL.
     # ``source`` remains the deterministic first input for legacy consumers.
     sources: tuple[str, ...] = ()
+    pre_extract_configured: bool | None = None  # ADR 0022; omitted when absent
+    post_load_configured: bool | None = None  # ADR 0022; omitted when absent
 
 
 @dataclass(frozen=True)
@@ -293,6 +296,10 @@ def _sync_to_dict(s: Sync) -> dict[str, Any]:
         d["config_hash"] = s.config_hash
     if s.sources:
         d["sources"] = list(s.sources)
+    if s.pre_extract_configured is not None:
+        d["pre_extract_configured"] = s.pre_extract_configured
+    if s.post_load_configured is not None:
+        d["post_load_configured"] = s.post_load_configured
     if s.state is not None:
         d["state"] = {
             "last_sync_at": s.state.last_sync_at,
@@ -369,6 +376,8 @@ def _run_to_dict(r: SyncRun) -> dict[str, Any]:
         d["approved_by"] = r.approved_by
     if r.exact is not None:
         d["exact"] = r.exact
+    if r.hook_outcomes:
+        d["hook_outcomes"] = [dict(outcome) for outcome in r.hook_outcomes]
     return d
 
 
@@ -475,6 +484,9 @@ def _sync_from_dict(d: dict[str, Any]) -> Sync:
         "append_new_columns",
     }:
         raise ValueError("manifest syncs[].on_schema_change is malformed")
+    for key in ("pre_extract_configured", "post_load_configured"):
+        if d.get(key) is not None and not isinstance(d[key], bool):
+            raise ValueError(f"manifest syncs[].{key} must be a boolean")
     sources = d.get("sources", [])
     if not isinstance(sources, list) or not all(isinstance(source, str) for source in sources):
         raise ValueError("manifest syncs[].sources must be an array of strings")
@@ -503,4 +515,6 @@ def _sync_from_dict(d: dict[str, Any]) -> Sync:
         manage_table=manage_table,
         on_schema_change=on_schema_change,
         sources=tuple(sources),
+        pre_extract_configured=d.get("pre_extract_configured"),
+        post_load_configured=d.get("post_load_configured"),
     )
