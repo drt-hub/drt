@@ -228,13 +228,13 @@ class ObjectStoreAiCacheStore(_ObjectStoreBase):
             return None
         return entry
 
-    def _rewrite(self, sync_name: str, update: Any) -> bool:
+    def _rewrite(self, sync_name: str, update: Any, *, strict_decode: bool = False) -> bool:
         key = self._ai_key(sync_name)
         with self._lock:
             for attempt in range(1, self.MAX_WRITE_ATTEMPTS + 1):
                 try:
                     body, token = self._client.read_for_update(key)
-                    entries = self._decode(body)
+                    entries = self._decode_for_get(body) if strict_decode else self._decode(body)
                     changed = bool(update(entries))
                     if changed:
                         self._client.write_if(key, self._encode(entries), token)
@@ -268,7 +268,7 @@ class ObjectStoreAiCacheStore(_ObjectStoreBase):
                 del entries[identity]
             return bool(stale)
 
-        self._rewrite(sync_name, update)
+        self._rewrite(sync_name, update, strict_decode=True)
 
     def reset(self, sync_name: str) -> bool:
         def update(entries: dict[str, AiCacheEntry]) -> bool:

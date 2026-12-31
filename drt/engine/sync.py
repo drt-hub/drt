@@ -4838,6 +4838,9 @@ def _run_sync_body(
             ),
             clock=ai_batch_clock,
             sleep=ai_batch_sleep,
+            cache_warning_reporter=(
+                cache_warning_reporter.report if cache_warning_reporter is not None else None
+            ),
             deliver_cached=deliver_cached_rows,
         ).execute(ai_batch_rows)
         if ai_batch_resume:

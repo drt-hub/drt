@@ -66,6 +66,21 @@ def test_local_cache_get_raises_for_corrupt_state_but_missing_is_a_miss(tmp_path
     assert store.get("enrich", "one", ttl_seconds=None) is None
 
 
+def test_local_cache_prune_raises_for_corrupt_state_without_overwriting(
+    tmp_path: Path,
+) -> None:
+    store = LocalAiCacheStore(tmp_path)
+    store.put("enrich", "one", _entry())
+    path = tmp_path / ".drt/state/ai/enrich.json"
+    path.write_text("not-json")
+
+    with pytest.raises(json.JSONDecodeError):
+        store.prune("enrich", set())
+
+    assert path.read_text() == "not-json"
+    LocalAiCacheStore(tmp_path).prune("missing", set())
+
+
 def test_local_cache_ignores_malformed_entries_and_timestamps(tmp_path: Path) -> None:
     path = tmp_path / ".drt/state/ai/enrich.json"
     path.parent.mkdir(parents=True)
@@ -196,3 +211,16 @@ def test_object_cache_get_raises_for_corruption_and_outage_but_not_found_is_a_mi
 
     with pytest.raises(OSError, match="remote read failed"):
         ObjectStoreAiCacheStore(BrokenClient()).get("enrich", "one", ttl_seconds=None)
+
+
+def test_object_cache_prune_raises_for_corrupt_state_without_overwriting() -> None:
+    client = _ObjectClient()
+    client.body = b"not-json"
+    store = ObjectStoreAiCacheStore(client)
+
+    with pytest.raises(json.JSONDecodeError):
+        store.prune("enrich", set())
+
+    assert client.body == b"not-json"
+    client.body = None
+    store.prune("missing", set())

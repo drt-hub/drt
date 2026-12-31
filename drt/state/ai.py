@@ -130,7 +130,7 @@ class LocalAiCacheStore:
             return
         with advisory_lock(path):
             with self._lock:
-                entries = self._load(path)
+                entries = self._load(path, tolerate_errors=False)
                 kept = {key: value for key, value in entries.items() if key in identities}
                 if kept != entries:
                     atomic_write_json(path, {key: vars(value) for key, value in kept.items()})
