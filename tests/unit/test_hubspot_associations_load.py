@@ -129,3 +129,17 @@ def test_only_if_none_does_not_write_when_the_read_is_unclear() -> None:
 
     assert (result.success, result.failed) == (0, 2)
     assert post.call_count == 1
+
+
+def test_partial_failure_fails_only_the_unwritten_row() -> None:
+    body = {
+        "results": [{"from": {"id": "1"}, "to": {"id": "900"}}],
+        "errors": [{"message": "no such contact", "context": {"fromObjectId": ["2"]}}],
+    }
+    with patch("httpx.Client.post", return_value=_response(207, body)):
+        result = _load(_rows(2), on_error="skip")
+
+    assert (result.success, result.failed) == (1, 1)
+    assert result.row_errors[0].batch_index == 1
+    assert result.row_errors[0].http_status == 207
+    assert "no such contact" in result.row_errors[0].error_message

@@ -58,6 +58,32 @@ def _linked_sources(response: httpx.Response, source_ids: list[str]) -> tuple[se
     return linked, unlinked & set(source_ids)
 
 
+def _written_pairs(response: httpx.Response) -> tuple[set[tuple[str, str]] | None, list[Any]]:
+    """Return the pairs a batch write confirmed, plus its errors.
+
+    ``None`` for the pairs means a clean response: every input was written.
+    On a partial failure only pairs listed in ``results`` count as written, so
+    an unfamiliar response fails rows instead of reporting them as linked.
+    """
+    body = response.json()
+    errors = body.get("errors") or []
+    if response.status_code != 207 and not errors:
+        return None, []
+    pairs = {(str(item["from"]["id"]), str(item["to"]["id"])) for item in body.get("results") or []}
+    return pairs, errors
+
+
+def _error_for(source: str, target: str, errors: list[Any]) -> str:
+    """Pick the errors that name this row's IDs, or all of them if none does."""
+    matching = []
+    for error in errors:
+        context = error.get("context") or {}
+        named = {str(value) for values in context.values() for value in values}
+        if source in named or target in named:
+            matching.append(error)
+    return json.dumps(matching or errors, default=str)[:500]
+
+
 def load_associations(
     records: list[dict[str, Any]],
     config: HubSpotDestinationConfig,
@@ -170,18 +196,23 @@ def load_associations(
                     "batch/associate/default",
                     [{"from": {"id": source}, "to": {"id": target}} for _, source, target in rows],
                 )
-                body = response.json()
-                if response.status_code == 207 or body.get("errors"):
-                    # Which rows failed is not worked out yet, so report the
-                    # whole batch rather than count a failed link as written.
-                    raise ValueError(f"HubSpot partial failure: {response.text[:400]}")
+                confirmed, errors = _written_pairs(response)
             except Exception as e:
                 fail_all(indexes, e)
                 if sync_options.on_error == "fail":
                     break
                 continue
 
-            result.success += len(rows)
-            written.update(source for _, source, _ in rows)
+            failed = False
+            for index, source, target in rows:
+                if confirmed is None or (source, target) in confirmed:
+                    result.success += 1
+                    written.add(source)
+                else:
+                    message = _error_for(source, target, errors)
+                    fail(index, ValueError(message), response.status_code, message)
+                    failed = True
+            if failed and sync_options.on_error == "fail":
+                break
 
     return result
