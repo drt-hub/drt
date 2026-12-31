@@ -127,6 +127,16 @@
           "title": "Mode",
           "type": "string"
         },
+        "on_failure": {
+          "default": "error",
+          "description": "Row failure policy. deliver_without_ai is limited to slack, discord, teams, email_smtp, and twilio destinations with template-produced payloads.",
+          "enum": [
+            "error",
+            "deliver_without_ai"
+          ],
+          "title": "On Failure",
+          "type": "string"
+        },
         "model": {
           "anyOf": [
             {

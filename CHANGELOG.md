@@ -79,6 +79,30 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **AI `deliver_without_ai` destination contract:** restricted the opt-in to
+  Slack, Discord, Teams, Twilio, and SMTP email, whose outgoing payloads are entirely
+  template-produced; all other destination types, including SendGrid, now fail
+  configuration validation and `run_sync` refuses them too. Slack, Discord, and
+  Teams require an explicit `message_template` instead of their raw-row
+  default. Removed template-reference detection and the destination field
+  allowlist: allowed destinations always receive `ai` plus `ai_failed: false` on
+  success, or null-valued `ai` properties plus `ai_failed: true` on degradation.
+  DLQ records strip both synthetic fields before replay.
+
+- **Opt-in AI failure delivery** ([#1555](https://github.com/drt-hub/drt/issues/1555)):
+  realtime `sync.ai.on_failure: deliver_without_ai` can deliver rows whose
+  model call refused, produced invalid/truncated output, became
+  delivery-unknown, or exhausted provider retries. The default `error`
+  behavior is unchanged; auth/configuration/spend-guard failures remain fatal.
+  Only template-produced message destinations can use the option; successful
+  rows carry `ai_failed: false`, degraded rows carry nullable declared AI
+  properties plus `ai_failed: true`, and DLQ persistence strips both synthetic
+  fields. The additive `ai_rows_delivered_without_ai` counter is included in
+  results and CLI output; failed rows never enter `skip_unchanged`. The
+  configuration rejects combining this option with `deliver_if` or
+  `output_columns`, because degraded rows do not provide a safe condition or
+  mapped template value.
+
 - **AI `sync.ai.deliver_if`** ([#1550](https://github.com/drt-hub/drt/issues/1550)): realtime AI syncs can deliver only rows whose schema-validated `row.ai` output has an exact value at a declared, required top-level path. Filtered rows are normal skips, never enter the DLQ or idempotency ledger, and fresh non-matching outputs remain reusable `skip_unchanged` cache entries. The first slice refuses mirror/replace, batch, dry-run, plan/apply/exact replay, backfill, and staged destinations before extraction; incremental cursors may pass filtered rows, and loosening the condition does not resend them.
 
 - **MCP failed-sync delivery counts** ([#1564](https://github.com/drt-hub/drt/issues/1564)): `drt_run_sync` now returns a content-safe `partial` response with `success=rows_synced` and `failed=rows_failed` only when the engine raises after delivering at least one row; failures before delivery continue to propagate as MCP errors. The partial response preserves `rows_synced`, `rows_failed`, `rows_skipped`, `rows_extracted`, and `sync_run_id` without adding row data or additional error text.

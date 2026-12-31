@@ -38,8 +38,16 @@ from drt.ai import (
     redact_prompt_preview,
 )
 from drt.cli.output import print_dry_run_summary
-from drt.config.ai import AiAuthConfig, AiConfig
+from drt.config.ai import AiAuthConfig, AiConfig, AiDeliverIfConfig
 from drt.config.credentials import BigQueryProfile
+from drt.config.destinations_saas import (
+    DiscordDestinationConfig,
+    EmailSmtpDestinationConfig,
+    RestApiDestinationConfig,
+    SlackDestinationConfig,
+    TeamsDestinationConfig,
+    TwilioDestinationConfig,
+)
 from drt.config.duration import parse_duration
 from drt.config.hooks import HookStatement, SyncHooksConfig
 from drt.config.models import (
@@ -51,6 +59,7 @@ from drt.config.models import (
 )
 from drt.config.parser import load_syncs_safe
 from drt.destinations.base import SyncResult
+from drt.destinations.row_errors import RowError
 from drt.engine.ai_output import apply_ai_output
 from drt.engine.observer import LoggingObserver
 from drt.engine.sync import run_sync
@@ -113,6 +122,28 @@ class _FailOnIdDestination(_Destination):
         if records[0]["id"] == 2:
             return SyncResult(failed=len(records))
         return SyncResult(success=len(records))
+
+
+class _RowErrorDestination(_Destination):
+    def load(
+        self,
+        records: list[dict[str, Any]],
+        config: DestinationConfig,
+        sync_options: SyncOptions,
+    ) -> SyncResult:
+        del config, sync_options
+        self.calls.append(records)
+        return SyncResult(
+            failed=len(records),
+            row_errors=[
+                RowError(
+                    batch_index=0,
+                    record_preview="redacted",
+                    http_status=400,
+                    error_message="rejected",
+                )
+            ],
+        )
 
 
 class _StagedDestination:
@@ -226,6 +257,16 @@ class _SequenceAiClient(FakeAiClient):
         return next(self._outcomes)
 
 
+class _AuthFailingAiClient(FakeAiClient):
+    def classify_error(self, error: BaseException, *, request_sent: bool) -> str:
+        del error, request_sent
+        return "fatal"
+
+    def generate(self, request: AiRequest) -> AiOutcome:
+        del request
+        raise AiProviderError("unauthorized", request_sent=True, status_code=401)
+
+
 class _BatchCapableFakeAiClient(FakeAiClient):
     def submit_batch(self, requests: list[tuple[str, AiRequest]]) -> AiBatchHandle:
         del requests
@@ -244,6 +285,12 @@ class _BatchCapableFakeAiClient(FakeAiClient):
 def _sync(**ai: Any) -> SyncConfig:
     batch_size = ai.pop("batch_size", 10)
     destination: dict[str, Any] = {"type": "rest_api", "url": "https://example.invalid"}
+    if ai.get("on_failure") == "deliver_without_ai":
+        destination = {
+            "type": "slack",
+            "webhook_url": "https://example.invalid/webhook",
+            "message_template": "{{ row.name }} {{ row.ai.label }} {{ row.ai_failed }}",
+        }
     if ai.get("mode") == "batch":
         destination = {
             "type": "duckdb",
@@ -604,6 +651,176 @@ def test_ai_config_requires_identity_for_skip_unchanged() -> None:
         _sync(**_ai(skip_unchanged=True))
 
 
+@pytest.mark.parametrize("mode", ["batch"])
+def test_deliver_without_ai_is_realtime_only(mode: str) -> None:
+    with pytest.raises(ValueError, match="deliver_without_ai.*realtime"):
+        _sync(**_ai(mode=mode, on_failure="deliver_without_ai"))
+
+
+def test_deliver_without_ai_is_rejected_for_narrative() -> None:
+    with pytest.raises(ValueError, match="deliver_without_ai.*narrative"):
+        SyncConfig.model_validate(
+            {
+                "name": "narrative",
+                "model": "SELECT 1",
+                "destination": {
+                    "type": "slack",
+                    "webhook_url": "https://example.invalid/webhook",
+                    "message_template": "{{ row.name }}",
+                },
+                "sync": {
+                    "ai": {
+                        **_ai(on_failure="deliver_without_ai"),
+                        "narrative": {
+                            "input": "prepared_rows",
+                            "prompt": "Summarize {{ rows | tojson_safe }}",
+                            "output_schema": {"type": "object"},
+                            "order_by": ["id"],
+                            "key": "summary",
+                        },
+                    }
+                },
+            }
+        )
+
+
+def test_deliver_without_ai_is_rejected_for_claude_code() -> None:
+    with pytest.raises(ValueError, match="deliver_without_ai.*claude_code"):
+        _sync(
+            **_ai(
+                provider="claude_code",
+                on_failure="deliver_without_ai",
+                enabled=True,
+                acknowledge_experimental=True,
+                binary="claude",
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "destination_type", ["rest_api", "sendgrid", "salesforce_bulk", "staged_upload"]
+)
+def test_deliver_without_ai_requires_template_only_destination(destination_type: str) -> None:
+    destination: dict[str, Any] = {"type": destination_type, "url": "https://example.invalid"}
+    if destination_type == "sendgrid":
+        destination = {
+            "type": destination_type,
+            "from_email": "sender@example.com",
+            "subject_template": "Subject",
+            "body_template": "Body",
+        }
+    if destination_type == "salesforce_bulk":
+        destination = {
+            "type": destination_type,
+            "instance_url_env": "SF_INSTANCE_URL",
+            "object_name": "Contact",
+            "client_id_env": "SF_CLIENT_ID",
+            "client_secret_env": "SF_CLIENT_SECRET",
+            "username_env": "SF_USERNAME",
+            "password_env": "SF_PASSWORD",
+        }
+    if destination_type == "staged_upload":
+        destination = {
+            "type": destination_type,
+            "stage": {"url": "https://example.invalid/stage"},
+            "trigger": {"url": "https://example.invalid/trigger"},
+        }
+    with pytest.raises(ValueError, match="deliver_without_ai.*destination type"):
+        SyncConfig.model_validate(
+            {
+                "name": "enrich",
+                "model": "SELECT 1",
+                "destination": destination,
+                "sync": {"ai": _ai(on_failure="deliver_without_ai")},
+            }
+        )
+
+
+@pytest.mark.parametrize("destination_type", ["slack", "discord", "teams"])
+def test_deliver_without_ai_requires_explicit_message_template(destination_type: str) -> None:
+    with pytest.raises(ValueError, match="requires an explicit.*message_template"):
+        SyncConfig.model_validate(
+            {
+                "name": "enrich",
+                "model": "SELECT 1",
+                "destination": {"type": destination_type},
+                "sync": {"ai": _ai(on_failure="deliver_without_ai")},
+            }
+        )
+
+
+@pytest.mark.parametrize(
+    "destination",
+    [
+        SlackDestinationConfig(
+            type="slack",
+            webhook_url="https://example.invalid/webhook",
+            message_template="{{ row.name }} {{ row.ai.label }} {{ row.ai_failed }}",
+        ),
+        DiscordDestinationConfig(
+            type="discord",
+            webhook_url="https://example.invalid/webhook",
+            message_template="{{ row.name }} {{ row.ai.label }} {{ row.ai_failed }}",
+        ),
+        TeamsDestinationConfig(
+            type="teams",
+            webhook_url="https://example.invalid/webhook",
+            message_template="{{ row.name }} {{ row.ai.label }} {{ row.ai_failed }}",
+        ),
+        EmailSmtpDestinationConfig(
+            type="email_smtp",
+            host="smtp.example.invalid",
+            sender="sender@example.invalid",
+            recipients=["recipient@example.invalid"],
+            subject_template="{{ row.name }}",
+            body_template="{{ row.ai.label }} {{ row.ai_failed }}",
+            username="user",
+            password="password",
+        ),
+        TwilioDestinationConfig(
+            type="twilio",
+            account_sid="sid",
+            auth_token="token",
+            from_number="+15555550100",
+            to_template="{{ row.phone }}",
+            message_template="{{ row.ai.label }} {{ row.ai_failed }}",
+        ),
+    ],
+)
+def test_deliver_without_ai_allows_template_only_message_destinations(
+    destination: DestinationConfig,
+) -> None:
+    sync = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT 1",
+            "destination": destination,
+            "sync": {"ai": _ai(on_failure="deliver_without_ai")},
+        }
+    )
+    assert sync.destination.type == destination.type
+
+
+def test_deliver_without_ai_rejects_deliver_if() -> None:
+    with pytest.raises(ValueError, match="deliver_if.*deliver_without_ai"):
+        _sync(
+            **_ai(
+                on_failure="deliver_without_ai",
+                deliver_if={"path": "label", "equals": "keep"},
+            )
+        )
+
+
+def test_deliver_without_ai_rejects_output_columns() -> None:
+    with pytest.raises(ValueError, match="output_columns.*deliver_without_ai"):
+        _sync(
+            **_ai(
+                on_failure="deliver_without_ai",
+                output_columns={"label": "ai_label"},
+            )
+        )
+
+
 def test_ai_output_columns_are_schema_bound_and_default_ai_is_preserved() -> None:
     sync = _sync(**_ai(prompt="classify {{ row.name }}", output_columns={"label": "ai_label"}))
     assert sync.sync.ai is not None
@@ -921,6 +1138,51 @@ def test_ai_config_rejects_reserved_namespace_fields(sync_overrides: dict[str, A
         )
 
 
+def test_ai_default_mode_allows_source_ai_failed_column(tmp_path: Path) -> None:
+    sync = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT 1",
+            "columns": [{"name": "ai_failed", "type": "string"}],
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "sync": {"ai": _ai(prompt="classify {{ row.name }}")},
+        }
+    )
+    destination = _Destination()
+
+    result = run_sync(
+        sync,
+        _Source([{"name": "Ada", "ai_failed": "source-value"}]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=_SequenceAiClient([AiOutcome("success", output={"label": "ok"})]),
+        allow_ai_execution=True,
+    )
+
+    assert result.success == 1
+    assert destination.calls == [
+        [{"name": "Ada", "ai_failed": "source-value", "ai": {"label": "ok"}}]
+    ]
+
+
+def test_deliver_without_ai_reserves_source_ai_failed_column() -> None:
+    with pytest.raises(ValueError, match="reserved 'ai' key"):
+        SyncConfig.model_validate(
+            {
+                "name": "enrich",
+                "model": "SELECT 1",
+                "columns": [{"name": "ai_failed", "type": "string"}],
+                "destination": {
+                    "type": "slack",
+                    "webhook_url": "https://example.invalid/webhook",
+                    "message_template": "{{ row.name }}",
+                },
+                "sync": {"ai": _ai(on_failure="deliver_without_ai")},
+            }
+        )
+
+
 def test_ai_runtime_rejects_source_reserved_namespace_field(tmp_path: Path) -> None:
     with pytest.raises(ValueError, match="reserved 'ai' key"):
         run_sync(
@@ -981,6 +1243,30 @@ def test_dry_run_masks_before_prompt_rendering_and_never_generates(tmp_path: Pat
     assert result.ai_prompt_previews == ["Ada|[REDACTED]"]
     assert client.generated == 0
     assert client.requests[0].prompt == "Ada|[REDACTED]"
+
+
+def test_engine_rejects_deliver_without_ai_for_runtime_staged_destination(
+    tmp_path: Path,
+) -> None:
+    sync = _sync(**_ai(on_failure="deliver_without_ai"))
+    source = _Source([{"name": "Ada"}])
+    destination = _StagedDestination()
+    client = FakeAiClient(estimated_tokens=1)
+
+    with pytest.raises(ValueError, match="deliver_without_ai.*staged"):
+        run_sync(
+            sync,
+            source,
+            destination,
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            ai_client=client,
+            allow_ai_execution=True,
+        )
+
+    assert source.extract_calls == 0
+    assert destination.records == []
+    assert client.generated == 0
 
 
 @pytest.mark.parametrize("dry_run", [False, True])
@@ -2094,6 +2380,42 @@ def test_ai_skip_unchanged_does_not_cache_refused_output(tmp_path: Path) -> None
     assert retry.generated == 1
 
 
+def test_ai_skip_unchanged_does_not_cache_delivered_without_ai(tmp_path: Path) -> None:
+    sync = _sync(
+        **_ai(
+            skip_unchanged=True,
+            key="id",
+            on_failure="deliver_without_ai",
+            prompt="classify {{ row.name }}",
+        )
+    )
+    profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
+    first = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("refusal")),
+        allow_ai_execution=True,
+    )
+    retry = FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"}))
+    second = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=retry,
+        allow_ai_execution=True,
+    )
+
+    assert first.success == 1
+    assert first.ai_rows_delivered_without_ai == 1
+    assert second.success == 1
+    assert retry.generated == 1
+
+
 def test_ai_skip_unchanged_does_not_cache_destination_failure(tmp_path: Path) -> None:
     sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="classify {{ row.name }}"))
     profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
@@ -2732,6 +3054,139 @@ def test_ai_refusal_is_row_dlq_without_prompt_or_output(tmp_path: Path) -> None:
     assert dead_letters[0].record == {"name": "Ada"}
     assert "secret" not in dead_letters[0].error_message
     assert "output" not in dead_letters[0].error_message
+
+
+def test_ai_error_does_not_add_synthetic_fields_to_template_rows(tmp_path: Path) -> None:
+    sync = _sync(**_ai(prompt="classify {{ row.name }}")).model_copy(
+        update={
+            "destination": RestApiDestinationConfig(
+                type="rest_api",
+                url="https://example.invalid",
+                body_template="{{ row.ai.label }}",
+            )
+        }
+    )
+    destination = _Destination()
+
+    result = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"})),
+        allow_ai_execution=True,
+    )
+
+    assert result.success == 1
+    assert destination.calls == [[{"id": 1, "name": "Ada", "ai": {"label": "safe"}}]]
+
+
+def test_ai_deliver_without_ai_does_not_swallow_authentication_failure(tmp_path: Path) -> None:
+    sync = _sync(**_ai(on_failure="deliver_without_ai", prompt="classify {{ row.name }}"))
+    with pytest.raises(AiProviderError, match="unauthorized"):
+        run_sync(
+            sync,
+            _Source([{"name": "Ada"}]),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            ai_client=_AuthFailingAiClient(),
+            allow_ai_execution=True,
+        )
+
+
+def test_ai_deliver_without_ai_exposes_branchable_shape_to_templates(tmp_path: Path) -> None:
+    sync = _sync(
+        **_ai(
+            on_failure="deliver_without_ai",
+            prompt="classify {{ row.name }}",
+            output_schema={
+                "type": "object",
+                "properties": {"label": {"type": "string"}, "score": {"type": "number"}},
+            },
+            batch_size=2,
+            concurrency=1,
+        )
+    ).model_copy(
+        update={
+            "destination": SlackDestinationConfig(
+                type="slack",
+                webhook_url="https://example.invalid/webhook",
+                message_template="{{ row.ai.label if row.ai_failed else row.ai.label }}",
+            )
+        }
+    )
+    destination = _Destination()
+    result = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}, {"id": 2, "name": "Grace"}]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=_SequenceAiClient(
+            [AiOutcome("success", output={"label": "ok", "score": 1}), AiOutcome("refusal")]
+        ),
+        allow_ai_execution=True,
+    )
+
+    assert result.success == 2
+    assert result.failed == 0
+    assert result.ai_rows_delivered_without_ai == 1
+    assert destination.calls[0][0]["ai_failed"] is False
+    assert destination.calls[0][1]["ai"] == {"label": None, "score": None}
+    assert destination.calls[0][1]["ai_failed"] is True
+
+
+def test_ai_deliver_without_ai_destination_failure_is_normal_failure(tmp_path: Path) -> None:
+    sync = _sync(
+        **_ai(
+            on_failure="deliver_without_ai",
+            prompt="classify {{ row.name }}",
+            batch_size=1,
+            concurrency=1,
+        )
+    )
+    destination = _FailOnIdDestination()
+    result = run_sync(
+        sync,
+        _Source([{"id": 2, "name": "Grace"}]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("refusal")),
+        allow_ai_execution=True,
+    )
+
+    assert result.success == 0
+    assert result.failed == 1
+    assert result.ai_rows_delivered_without_ai == 0
+
+
+def test_ai_deliver_without_ai_dlq_strips_synthetic_fields(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    sync = _sync(
+        **_ai(
+            on_failure="deliver_without_ai",
+            prompt="classify {{ row.name }}",
+        )
+    )
+    observer = MagicMock()
+    result = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        _RowErrorDestination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        observer=observer,
+        ai_client=FakeAiClient(outcome=AiOutcome("refusal")),
+        allow_ai_execution=True,
+    )
+
+    assert result.failed == 1
+    dead_letters = observer.on_records_failed.call_args.args[1]
+    assert dead_letters[0].record == {"id": 1, "name": "Ada"}
 
 
 def test_ai_failure_skips_mirror_finalize(tmp_path: Path) -> None:
@@ -4004,6 +4459,140 @@ def test_ai_rejects_destructive_modes_before_execution(mode: str) -> None:
         )
 
 
+@pytest.mark.parametrize("mutation", ["replace", "mirror"])
+def test_engine_rechecks_ai_compatibility_after_model_copy(tmp_path: Path, mutation: str) -> None:
+    base = _sync(**_ai(on_failure="deliver_without_ai"))
+    ai = base.sync.ai
+    assert ai is not None
+    sync = base.model_copy(
+        update={
+            "sync": base.sync.model_copy(
+                update={
+                    "mode": mutation,
+                    "ai": ai.model_copy(update={"on_failure": "deliver_without_ai"}),
+                }
+            ),
+        }
+    )
+    source = _Source([{"id": 1, "name": "Ada"}])
+    client = FakeAiClient()
+    with pytest.raises(ValueError, match=r"sync\.ai cannot be combined"):
+        run_sync(
+            sync,
+            source,
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            ai_client=client,
+            allow_ai_execution=True,
+        )
+
+    assert source.extract_calls == 0
+    assert client.generated == 0
+
+
+def test_engine_rejects_unsupported_deliver_without_ai_destination_after_model_copy(
+    tmp_path: Path,
+) -> None:
+    base = _sync(**_ai())
+    ai = base.sync.ai
+    assert ai is not None
+    sync = base.model_copy(
+        update={
+            "sync": base.sync.model_copy(
+                update={"ai": ai.model_copy(update={"on_failure": "deliver_without_ai"})}
+            )
+        }
+    )
+
+    with pytest.raises(ValueError, match="deliver_without_ai.*destination type"):
+        run_sync(
+            sync,
+            _Source([{"id": 1}]),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            ai_client=FakeAiClient(estimated_tokens=1),
+            allow_ai_execution=True,
+        )
+
+
+def test_engine_rejects_deliver_if_with_deliver_without_ai_after_model_copy(
+    tmp_path: Path,
+) -> None:
+    base = _sync(**_ai())
+    ai = base.sync.ai
+    assert ai is not None
+    sync = base.model_copy(
+        update={
+            "sync": base.sync.model_copy(
+                update={
+                    "ai": ai.model_copy(
+                        update={
+                            "on_failure": "deliver_without_ai",
+                            "deliver_if": AiDeliverIfConfig(path="label", equals="keep"),
+                        }
+                    )
+                }
+            )
+        }
+    )
+    source = _Source([{"id": 1}])
+    client = FakeAiClient()
+
+    with pytest.raises(ValueError, match="deliver_if.*deliver_without_ai"):
+        run_sync(
+            sync,
+            source,
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            ai_client=client,
+            allow_ai_execution=True,
+        )
+
+    assert source.extract_calls == 0
+    assert client.generated == 0
+
+
+def test_engine_rejects_output_columns_with_deliver_without_ai_after_model_copy(
+    tmp_path: Path,
+) -> None:
+    base = _sync(**_ai())
+    ai = base.sync.ai
+    assert ai is not None
+    sync = base.model_copy(
+        update={
+            "sync": base.sync.model_copy(
+                update={
+                    "ai": ai.model_copy(
+                        update={
+                            "on_failure": "deliver_without_ai",
+                            "output_columns": {"label": "ai_label"},
+                        }
+                    )
+                }
+            )
+        }
+    )
+    source = _Source([{"id": 1}])
+    client = FakeAiClient()
+
+    with pytest.raises(ValueError, match="output_columns.*deliver_without_ai"):
+        run_sync(
+            sync,
+            source,
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            ai_client=client,
+            allow_ai_execution=True,
+        )
+
+    assert source.extract_calls == 0
+    assert client.generated == 0
+
+
 def test_ai_rejects_incremental_append_only_destination() -> None:
     with pytest.raises(ValueError, match=r"destination\.mode: insert.*upsert_key"):
         SyncConfig.model_validate(
@@ -4993,6 +5582,40 @@ def test_ai_execution_is_bounded_and_preserves_row_order() -> None:
     assert adapter.maximum == 2
 
 
+def test_ai_request_render_failure_stops_later_generation() -> None:
+    from drt.engine.sync import _execute_ai_batch
+
+    class _RenderFailingClient(FakeAiClient):
+        def render_request(self, config: Any, prompt: str) -> AiRequest:
+            if prompt == "fail":
+                raise ValueError("request render failed")
+            return super().render_request(config, prompt)
+
+    sync = _sync(
+        **_ai(
+            on_failure="deliver_without_ai",
+            prompt="{{ row.id }}",
+            batch_size=2,
+            concurrency=1,
+        )
+    )
+    config = sync.sync.ai
+    assert config is not None
+    client = _RenderFailingClient()
+
+    successes, failures, cancelled = _execute_ai_batch(
+        [{"id": "fail"}, {"id": "later"}],
+        config,
+        client,
+        SyncOptions(on_error="fail"),
+    )
+
+    assert successes == []
+    assert [index for index, _, _ in failures] == [0]
+    assert cancelled == []
+    assert client.generated == 0
+
+
 def test_ai_execution_gate_allows_non_ai_sync_and_rejects_unknown_provider() -> None:
     ensure_ai_execution_allowed(
         SyncConfig.model_validate(
@@ -5112,3 +5735,32 @@ def test_shutdown_during_an_in_flight_call_keeps_the_paid_result(
     assert received == delivered
     saved = state.get_last_sync(sync.name)
     assert saved is not None and saved.last_cursor_value == cursor
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("mode", "batch", "mode: batch is supported only"),
+        ("narrative", object(), "narrative"),
+        ("provider", "claude_code", "claude_code"),
+    ],
+)
+def test_engine_refuses_unsupported_fail_open_even_if_config_was_changed(
+    tmp_path: Path, field: str, value: object, message: str
+) -> None:
+    sync = _sync(**_ai(on_failure="deliver_without_ai"))
+    setattr(sync.sync.ai, field, value)
+    client = FakeAiClient(estimated_tokens=1)
+
+    with pytest.raises(ValueError, match=message):
+        run_sync(
+            sync,
+            _Source([{"id": 1}]),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            ai_client=client,
+            allow_ai_execution=True,
+        )
+
+    assert client.generated == 0

@@ -18,6 +18,62 @@ configured state's atomic AI sidecar.
 Batch mode also refuses `sync.match_policy` other than `upsert`, because a
 skipped row would discard its paid result.
 
+## Delivering a row when AI fails
+
+The default is fail-closed:
+
+```yaml
+sync:
+  ai:
+    on_failure: error # default; refusal, invalid output/truncation,
+                      # delivery-unknown, and exhausted provider retries fail the row
+```
+
+Realtime `drt run` can opt into delivery without model output:
+
+```yaml
+sync:
+  ai:
+    on_failure: deliver_without_ai
+```
+
+Only row-level model outcomes are degradable: refusal, invalid or truncated
+output, delivery-unknown, and exhausted retries from the HTTP providers
+(`anthropic`, `gemini`, `openai`, and `openai_compatible`). Configuration,
+authentication (including provider HTTP 401/403), `max_rows`, and
+`max_input_tokens` errors remain fatal. The option is rejected for
+`mode: batch`, for the currently non-executable run-level `narrative`, and for
+`provider: claude_code`; Claude Code process exits, expired or missing login,
+missing binary, and workspace/setup failures cannot be distinguished safely
+from an ambiguous invocation. Plan and `drt plan --generate-ai` continue to
+fail closed.
+
+With `on_failure: error` (the default), successful destination records are
+unchanged by the AI failure policy: drt never adds `ai_failed` or another
+synthetic field. `deliver_without_ai` is a configuration error unless the
+destination type is `slack`, `discord`, `teams`, `email_smtp`, or `twilio`. Those
+five loaders build their outgoing payload from user templates only; destinations
+such as REST, SQL, storage, staged upload, and SendGrid copy raw record fields
+or otherwise have a non-template payload shape and are rejected. Slack,
+Discord, and Teams must set `destination.message_template` explicitly because
+their default sends the raw row.
+
+For an allowed destination, every delivered row has the same synthetic shape:
+successful rows carry `row.ai` plus `row.ai_failed == false`; degraded rows
+carry `row.ai` with every top-level `output_schema` property set to `null` plus
+`row.ai_failed == true`. These keys are always available to the destination
+templates, so no template-reference detection or per-field allowlist is
+needed. DLQ records strip both synthetic keys before persistence and replay;
+they are never sent with the AI-only shape into another destination.
+
+The run result and CLI summary include the additive counter
+`ai_rows_delivered_without_ai`. A destination failure for such a row is an
+ordinary destination failure. Failed model rows are never written to the
+`skip_unchanged` cache. With an incremental sync, a row delivered without AI
+is considered delivered and is **not retried** merely because its model call
+failed; use the normal source/destination replay mechanisms if a later model
+attempt is required.
+
 Before any AI provider call, drt checks each configured `sync.mask` field on
 the first non-empty batch after destination lookups, `computed_fields`, and
 `field_mappings`. If a field is absent from every row in that batch, the AI
@@ -481,6 +537,11 @@ loosening the condition later does not resend rows whose cursor was already
 passed. `--limit` retains its existing behavior and never advances the
 watermark.
 
+`deliver_if` cannot be combined with `on_failure: deliver_without_ai`: a row
+whose AI call failed has no condition value to evaluate. Likewise,
+`output_columns` cannot be combined with `deliver_without_ai`, because degraded
+rows do not have safely renderable mapped values for destination templates.
+
 This slice is supported for ordinary realtime `drt run` and opted-in realtime
 MCP/serve/integration execution for providers those entry points permit. The
 experimental `claude_code` provider remains a normal-`drt run`-only path, as
@@ -551,11 +612,13 @@ those rows only when their destination confirmation already wrote the AI
 sidecar. A staged destination does not finalize interrupted buffers, so its
 rows are not checkpointed and are not added to that sidecar.
 
-A fatal provider error also sets a shared stop flag: workers do not start new
-provider calls after the flag is set. HTTP calls already in flight cannot be
+With `on_error: fail`, a shared stop flag prevents workers from starting new
+provider calls once they observe the flag. A worker that already passed that
+check can race with the failure and start its call anyway; at most
+`sync.ai.concurrency - 1` such calls may still be made and billed after the
+failure. For a fatal provider error, HTTP calls already in flight cannot be
 force-cancelled, so drt ignores their results and waits for at most one second
-for them to exit before returning the fatal error. Calls already sent may still
-be billed by the provider.
+for them to exit before returning the fatal error.
 
 The OpenAI API adapter follows [structured outputs](https://developers.openai.com/api/docs/guides/structured-outputs), [input token counting](https://developers.openai.com/api/docs/guides/token-counting), and [rate-limit](https://developers.openai.com/api/docs/guides/rate-limits) documentation. It sends Chat Completions `response_format` with `json_schema` and `strict: true`, validates the complete response against the configured schema, and rejects unsupported schema keywords before spend.
 
@@ -632,6 +695,11 @@ Sources: [headless mode](https://code.claude.com/docs/en/headless) and the
 are authoritative for the quoted behavior. drt does not send an empty
 `CLAUDE_CONFIG_DIR`, `--settings`, or `--mcp-config`, and does not claim to
 disable telemetry because no documented telemetry-disable variable was found.
+
+`claude_code` cannot be combined with `on_failure: deliver_without_ai`.
+Non-zero exits, expired or missing login, a missing binary, and workspace/setup
+failures remain fatal: no destination write is attempted and an incremental
+watermark is not advanced.
 The child explicitly sets `CLAUDE_CODE_SKIP_PROMPT_HISTORY=1`; it is not
 inherited from the parent.
 

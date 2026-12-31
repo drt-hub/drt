@@ -404,6 +404,16 @@ class AiConfig(BaseModel):
         "anthropic"
     )
     mode: Literal["realtime", "batch"] = "realtime"
+    # A failed row normally fails the sync / reaches the DLQ.  The opt-in
+    # degradation is deliberately realtime-only: async batch recovery has a
+    # separate durable lifecycle and narrative execution is not implemented.
+    on_failure: Literal["error", "deliver_without_ai"] = Field(
+        default="error",
+        description=(
+            "Row failure policy. deliver_without_ai is limited to slack, discord, teams, "
+            "email_smtp, and twilio destinations with template-produced payloads."
+        ),
+    )
     model: str | None = Field(default=None, min_length=1)
     base_url: str | None = None
     allow_private_hosts: bool = False
@@ -568,6 +578,7 @@ class AiConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_provider_config(self) -> AiConfig:
+        validate_ai_on_failure_config(self)
         if self.deliver_if is not None:
             properties = self.output_schema.get("properties")
             required = self.output_schema.get("required")
@@ -745,6 +756,22 @@ class AiConfig(BaseModel):
         if default_api_key_env is not None and not self.auth.model_fields_set:
             self.auth = self.auth.model_copy(update={"api_key_env": default_api_key_env})
         return self
+
+
+def validate_ai_on_failure_config(ai: AiConfig) -> None:
+    """Reject AI output features that cannot be evaluated for degraded rows."""
+    if ai.on_failure == "deliver_without_ai" and ai.deliver_if is not None:
+        raise ValueError(
+            "sync.ai.deliver_if cannot be combined with "
+            "sync.ai.on_failure: deliver_without_ai; a failed AI call has no "
+            "condition value to evaluate."
+        )
+    if ai.on_failure == "deliver_without_ai" and ai.output_columns:
+        raise ValueError(
+            "sync.ai.output_columns cannot be combined with "
+            "sync.ai.on_failure: deliver_without_ai; degraded rows do not have "
+            "safely renderable mapped output columns."
+        )
 
 
 def _validate_ai_base_url(value: str, *, allow_private_hosts: bool = False) -> None:

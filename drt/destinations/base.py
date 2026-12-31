@@ -148,6 +148,11 @@ class SyncResult:
     # Content-safe metadata for a non-fatal project ``on_run_end`` failure in
     # realtime entry points. Appended for positional-constructor compatibility.
     run_hook_failure: dict[str, object] | None = None
+    # Rows accepted by the destination after their model output failed. This
+    # is additive and intentionally separate from normal destination failures.
+    # Kept after all pre-existing fields so positional SyncResult construction
+    # retains the meaning of every existing slot.
+    ai_rows_delivered_without_ai: int = 0
     # Subset of ``skipped``: rows whose schema-validated AI output did not
     # satisfy ``sync.ai.deliver_if``. These rows never reach a destination,
     # DLQ, or idempotency ledger. Appended for positional-constructor
