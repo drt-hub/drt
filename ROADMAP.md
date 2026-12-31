@@ -342,6 +342,8 @@ The remaining v1.6 track is the work below that is not done: run-level AI narrat
 
 **v1.7.x:** read-only web tools for the experimental `claude_code` provider ([#1557](https://github.com/drt-hub/drt/issues/1557)).
 
+**Later, not scheduled: more than one AI step per sync.** Today a sync has a single `sync.ai` step; one call can already return several fields, and two syncs can be run in sequence through a table. A multi-step form (for example, classify every row with a small model, then write text only for the rows that need it with a larger one) needs a design first: cost ceilings, failure handling and caching per step. It is taken up when a concrete use case asks for it.
+
 **Every other open issue, and where it sits (reviewed 2026-12-31 against the current branch).**
 
 | Issue | Where |
