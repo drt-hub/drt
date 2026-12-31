@@ -108,6 +108,74 @@ def test_plan_writes_a_complete_unsampled_plan_file(
     assert "plan_id" in result.output
 
 
+def test_generate_ai_is_refused_before_the_plan_runner_is_called(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.cli import _plan_runner
+
+    monkeypatch.setattr(
+        _plan_runner,
+        "compute_plan",
+        lambda *_args, **_kwargs: pytest.fail("the command guard must run first"),
+    )
+
+    result = runner.invoke(app, ["plan", "orders_to_pg", "--generate-ai"])
+
+    assert result.exit_code == 1
+    assert "--generate-ai requires --include-values and an age recipient" in result.output
+
+
+def test_plan_runner_refuses_generate_ai_without_a_realtime_sync(
+    project: Path,
+) -> None:
+    from drt.cli._plan_runner import PlanCliError, compute_plan
+
+    with pytest.raises(PlanCliError, match="requires a realtime sync.ai configuration"):
+        compute_plan(
+            "orders_to_pg",
+            project_dir=project,
+            include_values=True,
+            generate_ai=True,
+        )
+
+
+def test_plan_runner_refuses_generate_ai_without_values_even_when_called_directly(
+    project: Path,
+) -> None:
+    from drt.cli._plan_runner import PlanCliError, compute_plan
+
+    with pytest.raises(PlanCliError, match="requires --include-values and an age recipient"):
+        compute_plan("orders_to_pg", project_dir=project, generate_ai=True)
+
+
+def test_plan_runner_refuses_batch_ai_generation(project: Path) -> None:
+    from drt.cli import _plan_runner
+    from drt.cli._plan_runner import PlanCliError
+
+    batch_sync = {
+        **SYNC_YML,
+        "sync": {
+            "mode": "upsert",
+            "ai": {
+                "provider": "anthropic",
+                "mode": "batch",
+                "model": "claude-sonnet-test",
+                "prompt": "classify {{ row.id }}",
+                "output_schema": {"type": "object"},
+            },
+        },
+    }
+    (project / "syncs" / "orders_to_pg.yml").write_text(yaml.dump(batch_sync))
+
+    with pytest.raises(PlanCliError, match="supports only sync.ai mode: realtime"):
+        _plan_runner.compute_plan(
+            "orders_to_pg",
+            project_dir=project,
+            include_values=True,
+            generate_ai=True,
+        )
+
+
 def test_redshift_plan_is_unavailable_before_source_or_diff(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -181,6 +181,10 @@ COMMAND_EXCLUSIONS: dict[str, dict[str, str]] = {
     "plan": {
         "--out": "drt_plan stores the plan itself and returns its plan_id (#1220)",
         "--detailed-exitcode": "exit codes do not exist over MCP; the response carries has_changes",
+        "--generate-ai": (
+            "opts into model generation, which can spend money or consume a user's quota; "
+            "MCP must remain value-free and never expose a spending switch (#1228)"
+        ),
         "--all": (
             "CI convenience that plans every sync into one comment; drt_plan plans one "
             "sync per call and an agent lists syncs with drt_list_syncs (#1219)"

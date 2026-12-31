@@ -184,6 +184,15 @@ def test_870_run_exclusions_are_structural_not_gaps() -> None:
         assert option in mod.COMMAND_EXCLUSIONS["run"]
 
 
+def test_generate_ai_is_an_intentional_cli_only_plan_option() -> None:
+    gaps = dict(mod.find_gaps(mod.collect_cli_options(), mod.collect_mcp_parameters()))
+
+    assert "plan:--generate-ai" not in gaps
+    reason = mod.COMMAND_EXCLUSIONS["plan"]["--generate-ai"]
+    assert "spend money" in reason
+    assert "MCP" in reason
+
+
 def test_gaps_are_all_baselined_so_the_audit_is_green() -> None:
     """Every gap reported today must be recorded in the ratchet.
 

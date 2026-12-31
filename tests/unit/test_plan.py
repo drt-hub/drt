@@ -254,13 +254,19 @@ def test_plan_carries_only_safe_narrative_snapshot_metadata() -> None:
 
 
 def test_realtime_ai_review_is_rendered_but_not_written_to_plan_json() -> None:
+    long_ai = {"label": "x" * 600}
     plan = build_plan(
         _diff(),
         **_BASE,
         ai_realtime={"status": "generated"},
         ai_review_rows=[
+            {"id": 3, "email": "ignored@example.com"},
+            {"id": 3, "email": "ignored@example.com", "ai": "not-an-object"},
+            {"id": 9, "email": "deleted@example.com", "ai": {"label": "deleted"}},
             {"id": 3, "email": "c@example.com", "ai": {"label": "safe"}},
             {"id": 2, "email": "new@example.com", "ai": {"label": "changed"}},
+            {"id": 3, "email": "c@example.com", "ai": long_ai},
+            *[{"id": 2, "email": "new@example.com", "ai": {"label": "changed"}} for _ in range(47)],
         ],
     )
 
@@ -268,6 +274,11 @@ def test_realtime_ai_review_is_rendered_but_not_written_to_plan_json() -> None:
     assert "safe" not in plan.to_json()
     assert "safe" in render_text(plan)
     assert "changed" in render_markdown(plan)
+    assert len(plan.ai_review) == 50
+    assert all(item["key"] != {"id": 9} for item in plan.ai_review)
+    bounded = next(item["ai"] for item in plan.ai_review if isinstance(item["ai"], str))
+    assert len(bounded) == 500
+    assert bounded.endswith("...")
 
 
 def test_markdown_lists_actions() -> None:
