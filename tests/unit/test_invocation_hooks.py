@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from typing import Any
 
 import pytest
@@ -131,3 +132,69 @@ def test_service_returns_completed_value_and_exposes_end_failure() -> None:
     assert service.execute(lambda: "completed", summarize=_summary) == "completed"
     assert isinstance(service.end_error, RuntimeError)
     assert calls == ["on_run_start", "on_run_end"]
+
+
+def test_service_preserves_sync_error_when_end_hook_also_fails() -> None:
+    def execute_hook(*args: Any, **kwargs: Any) -> list[Any]:
+        del args
+        if kwargs["phase"] == "on_run_end":
+            raise RuntimeError("end hook failed")
+        return []
+
+    service = InvocationHookService(
+        source=object(),
+        profile=object(),
+        project=_project(),
+        run_id="run-1",
+        project_variables=None,
+        query_tags=None,
+        dry_run=False,
+        hook_executor=execute_hook,
+    )
+
+    with pytest.raises(ValueError, match="sync failed"):
+        service.execute(
+            lambda: (_ for _ in ()).throw(ValueError("sync failed")),
+            summarize=_summary,
+        )
+
+    assert isinstance(service.end_error, RuntimeError)
+
+
+@pytest.mark.parametrize(
+    "cancellation",
+    [KeyboardInterrupt(), asyncio.CancelledError(), SystemExit("stop")],
+    ids=["keyboard-interrupt", "asyncio-cancelled", "other-base-exception"],
+)
+def test_service_reports_base_exception_cancellation_as_interrupted(
+    cancellation: BaseException,
+) -> None:
+    calls: list[dict[str, Any]] = []
+
+    def execute_hook(*args: Any, **kwargs: Any) -> list[Any]:
+        del args
+        calls.append(kwargs)
+        return []
+
+    service = InvocationHookService(
+        source=object(),
+        profile=object(),
+        project=_project(),
+        run_id="run-1",
+        project_variables=None,
+        query_tags=None,
+        dry_run=False,
+        hook_executor=execute_hook,
+    )
+
+    with pytest.raises(type(cancellation)) as raised:
+        service.execute(
+            lambda: (_ for _ in ()).throw(cancellation),
+            summarize=_summary,
+        )
+
+    assert raised.value is cancellation
+    assert [(call["phase"], call["status"]) for call in calls] == [
+        ("on_run_start", "running"),
+        ("on_run_end", "interrupted"),
+    ]

@@ -16,6 +16,7 @@ from drt.engine.invocation import (
     InvocationHookService,
     SyncInvocationContext,
     get_watermark_storage,
+    record_run_hook_failure,
     run_query_tags,
     run_sync_once,
 )
@@ -345,7 +346,7 @@ def _run_drt_sync_scoped(
         ),
     )
     if hook_service.end_error is not None:
-        raise hook_service.end_error
+        record_run_hook_failure(result, hook_service.end_error)
     setattr(result, "_drt_ai_enabled", sync.sync.ai is not None)
 
     return result
@@ -366,6 +367,10 @@ def _result_to_dict(sync_name: str, dry_run: bool, result: SyncResult) -> dict[s
     }
     if result.hook_outcomes:
         response["hook_outcomes"] = [dict(outcome) for outcome in result.hook_outcomes]
+    if result.warnings:
+        response["warnings"] = list(result.warnings)
+    if result.run_hook_failure is not None:
+        response["run_hook_failure"] = dict(result.run_hook_failure)
     if getattr(result, "_drt_ai_enabled", False):
         response["ai_rows"] = result.ai_rows
         response["ai_input_tokens_estimate"] = result.ai_input_tokens_estimate

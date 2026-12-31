@@ -13,6 +13,7 @@ lifecycle semantics.
 
 from __future__ import annotations
 
+import logging
 import threading
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -229,6 +230,9 @@ class InvocationHookService:
         except BaseException as exc:
             operation_error = exc
             operation_traceback = exc.__traceback__
+            if not isinstance(exc, Exception):
+                failed = 0
+                interrupted = True
         try:
             self.end(
                 results,
@@ -272,6 +276,27 @@ def run_hook_failure_metadata(phase: str, error: BaseException) -> dict[str, obj
             else type(error).__name__
         ),
     }
+
+
+def record_run_hook_failure(result: SyncResult, error: BaseException) -> dict[str, object]:
+    """Attach safe metadata for a non-fatal realtime end-hook failure.
+
+    The sync has already delivered its rows when this is called.  Retrying the
+    whole operation would therefore risk delivering them again, so realtime
+    callers return the completed result and expose only bounded metadata.
+    """
+    metadata = run_hook_failure_metadata("on_run_end", error)
+    result.run_hook_failure = metadata
+    warning = "on_run_end hook failed after sync completion; details omitted."
+    if warning not in result.warnings:
+        result.warnings.append(warning)
+    logging.getLogger(__name__).warning(
+        "on_run_end hook failed after sync completion; returning the completed "
+        "sync result (phase=%s, error_code=%s)",
+        metadata["phase"],
+        metadata["error_code"],
+    )
+    return metadata
 
 
 def _get_destination(sync: SyncConfig) -> Destination | StagedDestination:

@@ -145,6 +145,9 @@ class SyncResult:
     # post-mask rows are process-local and never stored here. Appended after
     # warnings so positional SyncResult construction remains compatible.
     ai_narrative: dict[str, Any] | None = None
+    # Content-safe metadata for a non-fatal project ``on_run_end`` failure in
+    # realtime entry points. Appended for positional-constructor compatibility.
+    run_hook_failure: dict[str, object] | None = None
     # Internal signal used by the sequential window driver.  It distinguishes
     # a fully consumed stream from an on_error=fail/contract/interruption break.
     _stream_consumed: bool = field(default=True, init=False, repr=False, compare=False)

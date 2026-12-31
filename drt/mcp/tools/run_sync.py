@@ -18,7 +18,7 @@ from drt._identifiers import new_run_id
 from drt.engine.invocation import (
     InvocationHookService,
     SyncInvocationContext,
-    run_hook_failure_metadata,
+    record_run_hook_failure,
     run_query_tags,
     run_sync_once,
 )
@@ -380,8 +380,7 @@ def run_sync(
 
         response["diff"] = diff_to_dict(diff_value)
     if hook_service.end_error is not None:
-        response["run_hook_failure"] = run_hook_failure_metadata(
-            "on_run_end", hook_service.end_error
-        )
-        response["failed"] = max(int(response.get("failed", 0)), 1)
+        failure_metadata = record_run_hook_failure(result, hook_service.end_error)
+        response["run_hook_failure"] = failure_metadata
+        response["warnings"] = list(result.warnings)
     return response

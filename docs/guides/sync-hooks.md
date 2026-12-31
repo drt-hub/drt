@@ -98,10 +98,18 @@ server-owner `--allow-hooks` setting. These entry points report
 not opted in; they do not silently skip hooks. All opt-ins use the shared
 invocation runner and are never client/request arguments.
 
-Project run hooks (`on_run_start` / `on_run_end`) are supported only by
-`drt run` in this slice. They remain rejected as not executed yet through direct
-library calls, MCP, `drt serve`, `drt build`, `drt plan`/`apply`,
-Airflow/Prefect, Dagster, and `drt retry`.
+Project run hooks (`on_run_start` / `on_run_end`) are supported by `drt run`,
+MCP, `drt serve`, Airflow, and Prefect when their owner-controlled hook opt-in
+is enabled. They remain rejected as not executed yet through direct library
+calls, `drt build`, `drt plan`/`apply`, Dagster, and `drt retry`.
+
+The realtime entry points handle a failed `on_run_end` differently from the
+CLI: once the sync has completed, MCP, `drt serve`, Airflow, and Prefect return
+the completed sync result instead of raising, because retrying could deliver
+the rows again. The result contains only content-safe `run_hook_failure`
+metadata and a warning is logged; hook SQL and driver error text are omitted.
+If the sync itself raises, its original exception is still raised. The CLI
+continues to report a failed `on_run_end` as an invocation failure, as before.
 
 `post_load`
 is supported for PostgreSQL, MySQL, Snowflake, Databricks, and registered plugin
@@ -191,8 +199,8 @@ The accepted connector matrix is deliberately narrow:
 
 - `pre_extract`: BigQuery, Databricks, DuckDB, MySQL, PostgreSQL, Redshift,
   SQLite, SQL Server.
-- `on_run_start` and `on_run_end`: normal `drt run` only; other entry points
-  refuse them before execution.
+- `on_run_start` and `on_run_end`: `drt run` and the opted-in realtime entry
+  points; other entry points refuse them before execution.
 - `post_load`: PostgreSQL, MySQL, Snowflake, Databricks, and registered plugin destinations that declare the
   `SqlHookDestination.execute_hook` capability.
 
@@ -208,10 +216,14 @@ rows and `failed` otherwise. A signal produces `interrupted`. `drt run`
 force-exits 30 seconds after the signal. That budget covers in-flight syncs and
 `on_run_end` together, whatever the hook's own `timeout` says, so keep cleanup
 that must survive an interruption short: a hook cut off this way may not commit,
-and `run_results.json` may not be written. A failed
+and `run_results.json` may not be written. Cancellation exceptions such as
+`KeyboardInterrupt`, `asyncio.CancelledError`, and other non-`Exception`
+`BaseException` values reach `on_run_end` as `interrupted` and are re-raised
+unchanged. A failed
 `on_run_start` submits no syncs and suppresses `on_run_end`; a failed
-`on_run_end` changes the invocation exit to failure but does not rewrite the
-per-sync state or history already persisted.
+`on_run_end` changes the `drt run` invocation exit to failure but does not
+rewrite the per-sync state or history already persisted. The realtime behavior
+is described above.
 
 When `post_load` runs, its template receives `status: success` for a clean load
 or `status: partial` when `on_error: skip` allowed row failures to continue.

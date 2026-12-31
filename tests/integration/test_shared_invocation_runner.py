@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -256,6 +257,49 @@ def test_owner_opt_in_runs_project_hooks_once_for_shared_entrypoints(
 
     assert result.get("status", "success") == "success"
     assert _project_hook_log(database) == ["start", "end-success"]
+
+
+@pytest.mark.parametrize("entrypoint", ["mcp", "serve", "airflow", "prefect"])
+def test_realtime_end_hook_failure_returns_completed_result(
+    tmp_path: Path,
+    entrypoint: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    project_dir, _database = _write_project(
+        tmp_path / entrypoint,
+        with_ai=False,
+        with_hooks=False,
+        with_project_hooks=True,
+    )
+    project = yaml.safe_load((project_dir / "drt_project.yml").read_text())
+    project["on_run_end"] = [{"sql": "INSERT INTO missing_table VALUES (1)"}]
+    (project_dir / "drt_project.yml").write_text(yaml.safe_dump(project))
+    monkeypatch.setattr(
+        "drt.config.credentials._config_dir",
+        lambda override=None, project_dir=project_dir: project_dir,
+    )
+    caplog.set_level(logging.WARNING)
+
+    if entrypoint == "mcp":
+        result = mcp_run_sync(McpContext(project_dir), "users", allow_hooks=True)
+    elif entrypoint == "serve":
+        result = _serve(project_dir, hooks=True)
+    else:
+        result = run_drt_sync("users", project_dir=str(project_dir), allow_hooks=True)
+
+    assert result.get("success", result.get("rows_synced")) == 1
+    assert result.get("failed", result.get("rows_failed")) == 0
+    assert result["run_hook_failure"] == {
+        "phase": "on_run_end",
+        "status": "failed",
+        "error_code": "OperationalError",
+    }
+    assert "missing_table" not in repr(result)
+    assert any(
+        "on_run_end hook failed after sync completion" in record.message
+        for record in caplog.records
+    )
 
 
 @pytest.mark.parametrize("entrypoint", ["mcp", "serve", "airflow", "prefect"])
