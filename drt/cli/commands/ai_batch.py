@@ -280,6 +280,7 @@ def _resolve_record(
         resolved = store.cleanup(
             sync_name,
             config_fingerprint=resolved.config_fingerprint,
+            fencing_token=resolved.fencing_token,
             provider_batch_terminal=False,
         )
     return resolved
@@ -376,9 +377,15 @@ def ai_batch_discard(
         discarded = store.cleanup(
             sync_name,
             config_fingerprint=record.config_fingerprint,
+            fencing_token=record.fencing_token,
             provider_batch_terminal=True,
         )
-    except (AiBatchInvalidTransitionError, AiBatchNotFoundError, ValueError) as exc:
+    except (
+        AiBatchInvalidTransitionError,
+        AiBatchLeaseError,
+        AiBatchNotFoundError,
+        ValueError,
+    ) as exc:
         print_error(str(exc))
         raise typer.Exit(1) from exc
     payload = _status_payload(discarded, sync_name, sync)

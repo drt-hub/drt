@@ -699,12 +699,21 @@ class AiBatchLifecycle:
             config_fingerprint=self.config_fingerprint,
             fencing_token=self._claimed.fencing_token,
             now=self._now(),
+            lease_owner=self._claimed.lease.owner,
         )
-        self.store.cleanup(self.sync_name, config_fingerprint=self.config_fingerprint)
+        self.store.cleanup(
+            self.sync_name,
+            config_fingerprint=self.config_fingerprint,
+            fencing_token=self._claimed.fencing_token,
+        )
 
     def apply(self) -> None:
         if self._claimed is None or self._claimed.lease is None:
             return
         self.renew()
         self._transition("applied")
-        self.store.cleanup(self.sync_name, config_fingerprint=self.config_fingerprint)
+        self.store.cleanup(
+            self.sync_name,
+            config_fingerprint=self.config_fingerprint,
+            fencing_token=self._claimed.fencing_token,
+        )

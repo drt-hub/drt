@@ -125,13 +125,18 @@ def _to_submission_unknown(store) -> AiBatchRecord:
         config_fingerprint="fp-1",
         fencing_token=claimed.fencing_token,
     )
-    return store.transition(
-        "enrich",
-        to_state="submission_unknown",
-        owner=_lease_owner(submitting),
-        config_fingerprint="fp-1",
-        fencing_token=submitting.fencing_token,
-    )
+    with pytest.raises(AiBatchInvalidTransitionError, match="submission_unknown"):
+        store.claim(
+            "enrich",
+            owner="recovery",
+            lease_seconds=60,
+            config_fingerprint="fp-1",
+            fencing_token=submitting.fencing_token,
+            now=datetime(2026, 12, 20, 0, 2, 0, tzinfo=timezone.utc),
+        )
+    unknown = store.get("enrich", config_fingerprint="fp-1")
+    assert unknown is not None and unknown.state == "submission_unknown"
+    return unknown
 
 
 @pytest.mark.parametrize("store_factory", ["local", "object"])
@@ -180,7 +185,12 @@ def test_full_state_machine_scrubs_manifest_on_application(
     assert "[REDACTED]" not in json.dumps(recovered.__dict__)
     assert "prompt" not in json.dumps(recovered.__dict__)
     assert "api_key" not in json.dumps(recovered.__dict__)
-    assert store.cleanup("enrich", config_fingerprint="fp-1").custom_id_manifest == {}
+    assert (
+        store.cleanup(
+            "enrich", config_fingerprint="fp-1", fencing_token=claimed.fencing_token
+        ).custom_id_manifest
+        == {}
+    )
 
 
 def test_local_prepared_record_can_be_replaced_after_a_new_store_instance(
@@ -391,10 +401,17 @@ def test_expired_batch_is_terminal_until_explicitly_cleaned_up(
     before_cleanup = store.get("enrich", config_fingerprint="fp-1")
     assert before_cleanup == expired
     with pytest.raises(AiBatchInvalidTransitionError, match="provider_batch_terminal=True"):
-        store.cleanup("enrich", config_fingerprint="fp-1")
+        store.cleanup(
+            "enrich", config_fingerprint="fp-1", fencing_token=before_cleanup.fencing_token
+        )
     assert store.get("enrich", config_fingerprint="fp-1") == before_cleanup
 
-    cleaned = store.cleanup("enrich", config_fingerprint="fp-1", provider_batch_terminal=True)
+    cleaned = store.cleanup(
+        "enrich",
+        config_fingerprint="fp-1",
+        fencing_token=before_cleanup.fencing_token,
+        provider_batch_terminal=True,
+    )
     assert cleaned.state == "expired"
     assert cleaned.custom_id_manifest == {}
     assert cleaned.audit_trail[-1].reason == "provider_batch_terminal=True"
@@ -853,7 +870,9 @@ def test_cleanup_scrubs_manifest_without_rewriting_terminal_audit(
         )
     terminal = current
 
-    cleaned = store.cleanup("enrich", config_fingerprint="fp-1")
+    cleaned = store.cleanup(
+        "enrich", config_fingerprint="fp-1", fencing_token=terminal.fencing_token
+    )
 
     assert cleaned.updated_at == terminal.updated_at
     assert cleaned.last_applied_run_id == terminal.last_applied_run_id
@@ -869,8 +888,122 @@ def test_cleanup_scrubs_manifest_without_rewriting_terminal_audit(
     assert cleaned.custom_id_manifest == {}
 
 
+@pytest.mark.parametrize("store_factory", ["local", "object"])
+def test_cleanup_refuses_a_live_lease_and_stale_fencing_token(
+    tmp_path: Path, store_factory: str
+) -> None:
+    start = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    clock = [start]
+    store = (
+        LocalAiBatchStore(tmp_path, clock=lambda: clock[0])
+        if store_factory == "local"
+        else ObjectStoreAiBatchStore(MemoryObjectClient(), prefix="team", clock=lambda: clock[0])
+    )
+    store.create_prepared(_record())
+    current = store.claim(
+        "enrich",
+        owner="worker",
+        lease_seconds=60,
+        config_fingerprint="fp-1",
+        fencing_token=0,
+        now=start,
+    )
+    for state, batch_id in (
+        ("submitting", None),
+        ("accepted", "batch-live"),
+        ("in_progress", None),
+        ("ended", None),
+    ):
+        current = store.transition(
+            "enrich",
+            to_state=cast("BatchState", state),
+            owner=_lease_owner(current),
+            config_fingerprint="fp-1",
+            fencing_token=current.fencing_token,
+            batch_id=batch_id,
+            now=start,
+        )
+
+    with pytest.raises(AiBatchLeaseError, match="actively claimed"):
+        store.cleanup(
+            "enrich",
+            config_fingerprint="fp-1",
+            fencing_token=current.fencing_token,
+            provider_batch_terminal=True,
+        )
+    assert store.get("enrich", config_fingerprint="fp-1") == current
+
+    with pytest.raises(AiBatchLeaseError, match="stale"):
+        store.cleanup(
+            "enrich",
+            config_fingerprint="fp-1",
+            fencing_token=current.fencing_token - 1,
+            provider_batch_terminal=True,
+        )
+    assert store.get("enrich", config_fingerprint="fp-1") == current
+
+    clock[0] = start + timedelta(seconds=61)
+    cleaned = store.cleanup(
+        "enrich",
+        config_fingerprint="fp-1",
+        fencing_token=current.fencing_token,
+        provider_batch_terminal=True,
+    )
+    assert cleaned.state == "expired"
+    assert cleaned.custom_id_manifest == {}
+
+
+@pytest.mark.parametrize("store_factory", ["local", "object"])
+def test_reconcile_refuses_a_live_lease_inside_the_cas(tmp_path: Path, store_factory: str) -> None:
+    start = datetime(2026, 12, 20, 12, 0, tzinfo=timezone.utc)
+    store = (
+        LocalAiBatchStore(tmp_path, clock=lambda: start)
+        if store_factory == "local"
+        else ObjectStoreAiBatchStore(MemoryObjectClient(), prefix="team", clock=lambda: start)
+    )
+    store.create_prepared(_record())
+    current = store.claim(
+        "enrich",
+        owner="worker",
+        lease_seconds=60,
+        config_fingerprint="fp-1",
+        fencing_token=0,
+        now=start,
+    )
+    current = store.transition(
+        "enrich",
+        to_state="submitting",
+        owner=_lease_owner(current),
+        config_fingerprint="fp-1",
+        fencing_token=current.fencing_token,
+        now=start,
+    )
+    current = store.transition(
+        "enrich",
+        to_state="submission_unknown",
+        owner=_lease_owner(current),
+        config_fingerprint="fp-1",
+        fencing_token=current.fencing_token,
+        now=start,
+    )
+
+    with pytest.raises(AiBatchLeaseError, match="actively claimed"):
+        store.reconcile_submission_unknown(
+            "enrich",
+            resolution="never_submitted",
+            actor="operator/alice",
+            reason="verified in provider console",
+            config_fingerprint="fp-1",
+            fencing_token=current.fencing_token,
+            now=start,
+        )
+    assert store.get("enrich", config_fingerprint="fp-1") == current
+
+
 def test_ended_cleanup_requires_explicit_provider_terminal_confirmation(tmp_path: Path) -> None:
-    store = LocalAiBatchStore(tmp_path)
+    store = LocalAiBatchStore(
+        tmp_path, clock=lambda: datetime(2026, 12, 20, 0, 2, tzinfo=timezone.utc)
+    )
     store.create_prepared(_record())
     prepared = store.get("enrich")
     assert prepared is not None
@@ -901,10 +1034,15 @@ def test_ended_cleanup_requires_explicit_provider_terminal_confirmation(tmp_path
     before = store.get("enrich", config_fingerprint="fp-1")
     assert before is not None and before.state == "ended"
     with pytest.raises(AiBatchInvalidTransitionError, match="terminal"):
-        store.cleanup("enrich", config_fingerprint="fp-1")
+        store.cleanup("enrich", config_fingerprint="fp-1", fencing_token=before.fencing_token)
     assert store.get("enrich", config_fingerprint="fp-1") == before
 
-    cleaned = store.cleanup("enrich", config_fingerprint="fp-1", provider_batch_terminal=True)
+    cleaned = store.cleanup(
+        "enrich",
+        config_fingerprint="fp-1",
+        fencing_token=before.fencing_token,
+        provider_batch_terminal=True,
+    )
     assert cleaned.state == "expired"
     assert cleaned.custom_id_manifest == {}
 
@@ -989,7 +1127,9 @@ def test_submission_unknown_reconciliation_is_operator_only_and_shared(
             fencing_token=resolved.fencing_token,
         )
     if resolution == "never_submitted":
-        cleaned = store.cleanup("enrich", config_fingerprint="fp-1")
+        cleaned = store.cleanup(
+            "enrich", config_fingerprint="fp-1", fencing_token=resolved.fencing_token
+        )
         assert cleaned.state == "expired"
         assert cleaned.custom_id_manifest == {}
         assert store.create_prepared(_record("run-2")).run_id == "run-2"
@@ -1261,11 +1401,13 @@ def test_local_store_returns_none_for_a_missing_record_and_guards_cleanup(
     store = LocalAiBatchStore(tmp_path)
     assert store.get("missing") is None
     with pytest.raises(AiBatchNotFoundError):
-        store.cleanup("missing", config_fingerprint="fp-1")
+        store.cleanup("missing", config_fingerprint="fp-1", fencing_token=0)
 
     store.create_prepared(_record())
+    prepared = store.get("enrich", config_fingerprint="fp-1")
+    assert prepared is not None
     with pytest.raises(AiBatchInvalidTransitionError, match="only an applied"):
-        store.cleanup("enrich", config_fingerprint="fp-1")
+        store.cleanup("enrich", config_fingerprint="fp-1", fencing_token=prepared.fencing_token)
 
 
 def test_local_store_rejects_invalid_initial_state_and_record_shapes(tmp_path: Path) -> None:

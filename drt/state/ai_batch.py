@@ -313,6 +313,7 @@ class AiBatchStore(Protocol):
         fencing_token: int,
         provider_batch_id: str | None = None,
         now: datetime | None = None,
+        lease_owner: str | None = None,
     ) -> AiBatchRecord: ...
 
     def cleanup(
@@ -320,6 +321,7 @@ class AiBatchStore(Protocol):
         sync_name: str,
         *,
         config_fingerprint: str,
+        fencing_token: int,
         provider_batch_terminal: bool = False,
     ) -> AiBatchRecord: ...
 
@@ -1357,13 +1359,14 @@ class _BatchStoreMixin:
         fencing_token: int,
         provider_batch_id: str | None = None,
         now: datetime | None = None,
+        lease_owner: str | None = None,
     ) -> AiBatchRecord:
         """Apply one owner-recorded resolution to ``submission_unknown``.
 
         This is deliberately the only recovery path for an ambiguous create.
         The conditional object-store write and local advisory lock both run
         through ``_atomic_update``; the fencing token is the operator's CAS
-        precondition.
+        precondition and an active lease can only be reconciled by its holder.
         """
 
         if resolution not in {"accepted", "never_submitted"}:
@@ -1387,6 +1390,14 @@ class _BatchStoreMixin:
                 raise AiBatchNotFoundError(f"no batch recovery record for '{sync_name}'")
             _assert_fingerprint(current, config_fingerprint)
             _assert_fencing_token(current, fencing_token)
+            if (
+                current.lease is not None
+                and _parse_timestamp(current.lease.expires_at, "lease.expires_at") > timestamp
+                and current.lease.owner != lease_owner
+            ):
+                raise AiBatchLeaseError(
+                    "batch recovery record is actively claimed by another process"
+                )
             if current.state != "submission_unknown":
                 raise AiBatchInvalidTransitionError(
                     "submission_unknown reconciliation is only valid for that state"
@@ -1428,6 +1439,7 @@ class _BatchStoreMixin:
         sync_name: str,
         *,
         config_fingerprint: str,
+        fencing_token: int,
         provider_batch_terminal: bool = False,
     ) -> AiBatchRecord:
         """Scrub the recovery manifest after application or explicit discard.
@@ -1436,7 +1448,9 @@ class _BatchStoreMixin:
         replacing an applied record with this minimal tombstone gives the same
         privacy guarantee without weakening its conditional-write contract. An
         ``ended`` record additionally requires an explicit confirmation that
-        the provider batch is terminal before permanently abandoning rows.
+        the provider batch is terminal before permanently abandoning rows. The
+        expected fencing token and an inactive lease are checked in the same
+        compare-and-swap as the scrub.
         """
 
         timestamp = self._now()
@@ -1445,6 +1459,14 @@ class _BatchStoreMixin:
             if current is None:
                 raise AiBatchNotFoundError(f"no batch recovery record for '{sync_name}'")
             _assert_fingerprint(current, config_fingerprint)
+            _assert_fencing_token(current, fencing_token)
+            if (
+                current.lease is not None
+                and _parse_timestamp(current.lease.expires_at, "lease.expires_at") > timestamp
+            ):
+                raise AiBatchLeaseError(
+                    "batch recovery record is actively claimed by another process"
+                )
             if current.state not in {"applied", "ended", "expired"}:
                 raise AiBatchInvalidTransitionError(
                     "only an applied, ended, or expired batch can be cleaned up"

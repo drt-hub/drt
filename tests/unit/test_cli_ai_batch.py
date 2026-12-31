@@ -106,11 +106,22 @@ def _seed_unknown(project_dir: Path) -> LocalAiBatchStore:
     return store
 
 
-def _seed_ended(project_dir: Path) -> LocalAiBatchStore:
+def _seed_ended(
+    project_dir: Path,
+    *,
+    claim_at: datetime = _NOW,
+    lease_seconds: float = 300,
+) -> LocalAiBatchStore:
     store = LocalAiBatchStore(project_dir, clock=lambda: _NOW)
+    transition_at = claim_at
     store.create_prepared(_record())
     claimed = store.claim(
-        "enrich", owner="worker", lease_seconds=300, config_fingerprint="fp-1", fencing_token=0
+        "enrich",
+        owner="worker",
+        lease_seconds=lease_seconds,
+        config_fingerprint="fp-1",
+        fencing_token=0,
+        now=claim_at,
     )
     owner = claimed.lease.owner if claimed.lease else "missing"
     submitting = store.transition(
@@ -119,6 +130,7 @@ def _seed_ended(project_dir: Path) -> LocalAiBatchStore:
         owner=owner,
         config_fingerprint="fp-1",
         fencing_token=claimed.fencing_token,
+        now=transition_at,
     )
     accepted = store.transition(
         "enrich",
@@ -127,7 +139,7 @@ def _seed_ended(project_dir: Path) -> LocalAiBatchStore:
         config_fingerprint="fp-1",
         fencing_token=submitting.fencing_token,
         batch_id="msgbatch_terminal",
-        now=_NOW,
+        now=transition_at,
     )
     in_progress = store.transition(
         "enrich",
@@ -135,7 +147,7 @@ def _seed_ended(project_dir: Path) -> LocalAiBatchStore:
         owner=owner,
         config_fingerprint="fp-1",
         fencing_token=accepted.fencing_token,
-        now=_NOW,
+        now=transition_at,
     )
     store.transition(
         "enrich",
@@ -143,7 +155,7 @@ def _seed_ended(project_dir: Path) -> LocalAiBatchStore:
         owner=owner,
         config_fingerprint="fp-1",
         fencing_token=in_progress.fencing_token,
-        now=_NOW,
+        now=transition_at,
     )
     return store
 
@@ -326,7 +338,7 @@ def test_terminal_pending_batch_can_be_discarded_explicitly(
 ) -> None:
     _write_project(tmp_path)
     monkeypatch.chdir(tmp_path)
-    store = _seed_ended(tmp_path)
+    store = _seed_ended(tmp_path, claim_at=_NOW - timedelta(seconds=2), lease_seconds=1)
     declined = runner.invoke(app, ["ai-batch", "discard", "enrich"], input="n\n")
     assert declined.exit_code == 1 and store.get("enrich") is not None
     result = runner.invoke(app, ["ai-batch", "discard", "enrich", "--yes", "--output", "json"])
@@ -336,6 +348,19 @@ def test_terminal_pending_batch_can_be_discarded_explicitly(
     record = store.get("enrich")
     assert record is not None and record.state == "expired" and record.custom_id_manifest == {}
     store.create_prepared(_record())
+
+
+def test_discard_refuses_an_ended_batch_with_a_live_lease(tmp_path: Path, monkeypatch: Any) -> None:
+    _write_project(tmp_path)
+    monkeypatch.chdir(tmp_path)
+    store = _seed_ended(tmp_path)
+    monkeypatch.setattr("drt.state.ai_batch.datetime", _FrozenDatetime)
+
+    result = runner.invoke(app, ["ai-batch", "discard", "enrich", "--yes"])
+
+    assert result.exit_code == 1 and "actively claimed" in result.output
+    current = store.get("enrich")
+    assert current is not None and current.state == "ended" and current.custom_id_manifest
 
 
 def test_discard_refuses_nonterminal_states(tmp_path: Path, monkeypatch: Any) -> None:
@@ -633,7 +658,7 @@ def test_discard_reports_a_concurrent_local_state_change_without_leaking_rows(
 
     monkeypatch.setattr(LocalAiBatchStore, "cleanup", race)
     result = runner.invoke(app, ["ai-batch", "discard", "enrich", "--yes", "--output", "json"])
-    assert result.exit_code == 1 and "only an applied, ended, or expired" in result.output
+    assert result.exit_code == 1 and "stale" in result.output
     assert "ROW-VALUE" not in result.output and "ROW-SECRET" not in result.output
     current = store.get("enrich")
     assert current is not None and current.state == "prepared"
