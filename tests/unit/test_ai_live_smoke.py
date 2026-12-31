@@ -139,6 +139,25 @@ def test_batch_submission_count_is_inconclusive_without_durable_provider_id(
     assert "submission count=INCONCLUSIVE" in ai_live_smoke._batch_submission_evidence(tmp_path)
 
 
+@pytest.mark.parametrize(
+    ("stop_reason", "status"),
+    [("max_tokens", "PASS"), ("end_turn", "FAIL"), (None, "INCONCLUSIVE")],
+)
+def test_truncation_check_requires_the_provider_stop_reason(
+    stop_reason: str | None, status: ai_live_smoke.Status
+) -> None:
+    diagnostics = "category=invalid_output"
+    if stop_reason is not None:
+        diagnostics += f", stop_reason={stop_reason}"
+    observation = ai_live_smoke.RunObservation(1, diagnostics, "", {}, ())
+
+    check = ai_live_smoke._truncation_check("anthropic", observation, 0, 1)
+
+    assert check.status == status
+    assert f"stop_reason={stop_reason or 'unavailable'}" in check.evidence
+    assert "output" not in check.evidence
+
+
 def test_leak_scanner_reports_labels_not_secret_values(tmp_path: Path) -> None:
     key = "sk-ant-test-key-that-must-never-be-printed"
     prompt_canary = "prompt-only-canary"
@@ -371,6 +390,8 @@ def test_whole_smoke_passes_against_a_loopback_provider(
     assert "DLQ rows=1" in refusal["evidence"]
     assert "refusal-row DLQ entries=1" in refusal["evidence"]
     assert "run-result failed=1" in refusal["evidence"]
+    truncation = next(item for item in report["results"] if "truncation" in item["name"])
+    assert "stop_reason=max_tokens" in truncation["evidence"]
     batch = next(item for item in report["results"] if item["name"].startswith("batch "))
     assert batch["name"] == "batch rows delivered once per key"
     assert "provider batch submission count=1" in batch["evidence"]
@@ -411,4 +432,6 @@ def test_openai_smoke_uses_only_the_explicit_loopback_test_endpoint(
     assert exit_code == 0, statuses
     assert statuses.pop("429 rate-limit behavior") == "INCONCLUSIVE"
     assert {k: v for k, v in statuses.items() if v != "PASS"} == {}
+    truncation = next(item for item in report["results"] if "truncation" in item["name"])
+    assert "stop_reason=length" in truncation["evidence"]
     assert _FakeOpenAI.generations == ai_live_smoke.MAX_GENERATIONS
