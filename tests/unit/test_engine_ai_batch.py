@@ -256,6 +256,30 @@ def test_poll_interval_is_not_a_batch_fingerprint_field() -> None:
     ) == batch_config_fingerprint(_config(batch={"max_requests": 10, "poll_interval": "10m"}))
 
 
+def test_default_output_features_preserve_v15_batch_fingerprint() -> None:
+    config = _config()
+    legacy_payload = {
+        "provider": config.provider,
+        "mode": config.mode,
+        "model": config.model,
+        "prompt": config.prompt,
+        "prompt_file": config.prompt_file,
+        "prompt_source": None,
+        "context": [block.model_dump(mode="json") for block in config.context],
+        "output_schema": config.output_schema,
+        "max_output_tokens": config.max_output_tokens,
+        "prompt_cache": config.prompt_cache,
+        "delivery": None,
+    }
+    expected = hashlib.sha256(
+        json.dumps(legacy_payload, sort_keys=True, separators=(",", ":"), default=str).encode()
+    ).hexdigest()
+
+    assert config.output_columns == {}
+    assert config.include_ai is True
+    assert batch_config_fingerprint(config) == expected
+
+
 def test_moving_the_api_key_variable_does_not_strand_a_pending_batch() -> None:
     assert batch_config_fingerprint(
         _config(auth={"api_key_env": "OLD_KEY"})

@@ -116,7 +116,7 @@ from drt.engine.cursor import cursor_gt as _cursor_gt
 from drt.engine.field_mappings import apply_field_mappings
 from drt.engine.key_safety import backfill_key_safety_error
 from drt.engine.masking import apply_mask
-from drt.engine.metadata_columns import apply_metadata_columns
+from drt.engine.metadata_columns import AiProvenance, apply_metadata_columns
 from drt.engine.narrative import (
     MAX_NARRATIVE_SNAPSHOT_BYTES,
     canonical_narrative_row_bytes,
@@ -953,6 +953,39 @@ def _ai_request_fingerprint(
     return hashlib.sha256(encoded).hexdigest()
 
 
+def _ai_template_hash(config: Any, prompt_template: str | None = None) -> str:
+    """Hash static prompt inputs without including any row content."""
+    prompt = prompt_template if prompt_template is not None else getattr(config, "prompt", "")
+    infos = getattr(config, "_context_info", ())
+    if infos:
+        context = [{"name": info.name, "text": info.text} for info in infos]
+    else:
+        context = [
+            {"name": block.name, "text": block.text or ""}
+            for block in getattr(config, "context", ())
+        ]
+    payload = {
+        "prompt": prompt,
+        "context": context,
+        "output_schema": getattr(config, "output_schema", {}),
+    }
+    encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(
+        "utf-8"
+    )
+    return hashlib.sha256(encoded).hexdigest()
+
+
+def _ai_provenance(entry: AiCacheEntry | None) -> AiProvenance | None:
+    if entry is None:
+        return None
+    return AiProvenance(
+        provider=entry.ai_provider,
+        model=entry.ai_model,
+        template_hash=entry.ai_template_hash,
+        generated_at=entry.ai_generated_at,
+    )
+
+
 @dataclass
 class _AiCacheWarningReporter:
     """Emit at most one warning for each AI cache failure kind per run."""
@@ -1247,6 +1280,8 @@ def _execute_ai_batch(
     cache_seen: set[str] | None = None,
     prompt_template: str | None = None,
     prompt_source: dict[str, Any] | None = None,
+    template_hash: str | None = None,
+    ai_provenance_candidates: list[tuple[dict[str, Any], AiProvenance]] | None = None,
     ai_parent_context: Any = None,
     shutdown_event: threading.Event | None = None,
     cancel_in_flight: bool = True,
@@ -1316,6 +1351,12 @@ def _execute_ai_batch(
                 if config.on_failure == "deliver_without_ai":
                     enriched["ai_failed"] = False
                 cached_successes.append((index, enriched))
+                if cache_candidates is not None:
+                    cache_candidates.append((enriched, identity, cached))
+                if ai_provenance_candidates is not None:
+                    provenance = _ai_provenance(cached)
+                    if provenance is not None:
+                        ai_provenance_candidates.append((enriched, provenance))
                 if cache_skipped is not None:
                     cache_skipped.append(1)
                 continue
@@ -1495,20 +1536,32 @@ def _execute_ai_batch(
             if cache_candidates is not None:
                 identity_record = record if identity_records is None else identity_records[index]
                 identity = _ai_identity_digest(identity_record, identity_fields)
+                generated_at = datetime.now(timezone.utc).isoformat()
+                entry = AiCacheEntry(
+                    fingerprint=_ai_request_fingerprint(
+                        config,
+                        request_by_index[index],
+                        prompt_source,
+                        outcome.runtime_fingerprint,
+                    ),
+                    output=dict(outcome.output),
+                    cached_at=generated_at,
+                    ai_provider=request_by_index[index].provider,
+                    ai_model=outcome.response_model,
+                    ai_template_hash=template_hash,
+                    ai_generated_at=generated_at,
+                )
                 if identity is not None and outcome.cacheable:
-                    cache_candidates.append(
+                    cache_candidates.append((enriched, identity, entry))
+                if ai_provenance_candidates is not None:
+                    ai_provenance_candidates.append(
                         (
                             enriched,
-                            identity,
-                            AiCacheEntry(
-                                fingerprint=_ai_request_fingerprint(
-                                    config,
-                                    request_by_index[index],
-                                    prompt_source,
-                                    outcome.runtime_fingerprint,
-                                ),
-                                output=dict(outcome.output),
-                                cached_at=datetime.now(timezone.utc).isoformat(),
+                            AiProvenance(
+                                provider=entry.ai_provider,
+                                model=entry.ai_model,
+                                template_hash=entry.ai_template_hash,
+                                generated_at=entry.ai_generated_at,
                             ),
                         )
                     )
@@ -1641,6 +1694,7 @@ def _deliver_ai_batch_execution(
             synced_at=started_at,
             run_id=total_result.run_id,
             sync_name=sync.name,
+            ai_provenance=[_ai_provenance(item.cache_entry) for item in chunk],
         )
         with _stage_ctx("destination"):
             if lifecycle is None:
@@ -3904,6 +3958,7 @@ def _run_sync_body(
     ai_prompt_file_info: PromptFileInfo | None = None
     ai_prompt_template: str | None = None
     ai_prompt_source: dict[str, Any] | None = None
+    ai_template_hash: str | None = None
     if ai_config is not None:
         ai_prompt_template = ai_config.prompt
         ai_prompt_metadata: dict[str, object] | None = (
@@ -4041,6 +4096,7 @@ def _run_sync_body(
                     **(ai_prompt_metadata or {}),
                     "context": context_metadata(ai_config),
                 }
+            ai_template_hash = _ai_template_hash(ai_config, ai_prompt_template)
             if ai_config.mode == "batch" and ai_batch is not None:
                 pending_batch = load_pending_batch(
                     ai_batch,
@@ -4364,6 +4420,7 @@ def _run_sync_body(
             record_batch = apply_mask(record_batch, sync.sync.mask)
             batch_ai_cache_entries: list[AiCacheEntry | None] = [None] * len(record_batch)
             batch_ai_cache_identities: list[str | None] = [None] * len(record_batch)
+            batch_ai_provenance: list[AiProvenance | None] = [None] * len(record_batch)
             batch_ai_failed_flags: list[bool] = [False] * len(record_batch)
 
             if ai_config is not None and ai_config.narrative is not None and dry_run:
@@ -4420,6 +4477,7 @@ def _run_sync_body(
                     continue
                 ai_input_records = [dict(record) for record in record_batch]
                 ai_cache_candidates: list[tuple[dict[str, Any], str, AiCacheEntry]] = []
+                ai_provenance_candidates: list[tuple[dict[str, Any], AiProvenance]] = []
                 ai_cache_skipped: list[int] = []
                 ai_successes, ai_failures, ai_cancelled_indices = _execute_ai_batch(
                     ai_input_records,
@@ -4437,6 +4495,8 @@ def _run_sync_body(
                     cancel_in_flight=ai_client_owned,
                     prompt_template=ai_prompt_template,
                     prompt_source=ai_prompt_source,
+                    template_hash=ai_template_hash,
+                    ai_provenance_candidates=ai_provenance_candidates,
                     shutdown_event=stop_event,
                     ai_parent_context=ai_parent_context,
                     cache_warning_reporter=cache_warning_reporter,
@@ -4444,6 +4504,9 @@ def _run_sync_body(
                 total_result.ai_rows_skipped_unchanged += len(ai_cache_skipped)
                 cache_entries_by_record = {
                     id(record): (identity, entry) for record, identity, entry in ai_cache_candidates
+                }
+                provenance_by_record = {
+                    id(record): provenance for record, provenance in ai_provenance_candidates
                 }
                 if ai_spend_budget is not None:
                     total_result.ai_rows = ai_spend_budget.rows
@@ -4576,6 +4639,9 @@ def _run_sync_body(
                     cache_entries_by_record.get(id(record), (None, None))[1]
                     for record in record_batch
                 ]
+                batch_ai_provenance = [
+                    provenance_by_record.get(id(record)) for record in record_batch
+                ]
                 batch_ai_cache_identities = [
                     cache_entries_by_record.get(id(record), (None, None))[0]
                     for record in record_batch
@@ -4638,6 +4704,7 @@ def _run_sync_body(
                 synced_at=started_at,
                 run_id=total_result.run_id,
                 sync_name=sync.name,
+                ai_provenance=batch_ai_provenance,
             )
 
             if window_bounds is not None:
@@ -5032,6 +5099,7 @@ def _run_sync_body(
             stop_event=stop_event,
             prompt_template=ai_prompt_template,
             prompt_source=ai_prompt_source,
+            template_hash=ai_template_hash,
             delivery_scope=batch_delivery_scope(sync),
             estimate_tokens=lambda request: _estimate_ai_tokens_with_policy(
                 ai_adapter, request, sync.sync.retry, batch_limiter

@@ -97,6 +97,10 @@ _NON_DELIVERY_OPTIONS = {
     "watermark",
 }
 
+_NEW_AI_METADATA_COLUMNS = frozenset(
+    {"ai_provider", "ai_model", "ai_template_hash", "ai_generated_at"}
+)
+
 
 def batch_delivery_scope(sync: Any) -> dict[str, Any]:
     """Settings that decide where, and in which shape, saved results are delivered.
@@ -114,6 +118,16 @@ def batch_delivery_scope(sync: Any) -> dict[str, Any]:
     }
     # Listed by exclusion, so a write option added later is bound by default.
     options = sync.sync.model_dump(mode="json", exclude=_NON_DELIVERY_OPTIONS)
+    metadata_columns = options.get("metadata_columns")
+    if isinstance(metadata_columns, dict):
+        # Keep the serialized shape byte-compatible with v1.5.0, whose
+        # MetadataColumnsConfig did not have the AI provenance fields yet.
+        metadata_columns = {
+            key: value
+            for key, value in metadata_columns.items()
+            if key not in _NEW_AI_METADATA_COLUMNS or value is not None
+        }
+        options["metadata_columns"] = metadata_columns
     return {"destination": destination, "sync": options}
 
 
@@ -132,14 +146,18 @@ def batch_config_fingerprint(
         "prompt_source": prompt_source,
         "context": [block.model_dump(mode="json") for block in config.context],
         "output_schema": config.output_schema,
-        "output_columns": config.output_columns,
-        "include_ai": config.include_ai,
         "max_output_tokens": config.max_output_tokens,
         "prompt_cache": config.prompt_cache,
         # sync.ai.batch only holds polling and size limits; changing those must not
         # strand a paid provider result.
         "delivery": delivery_scope,
     }
+    # These fields were added after v1.5.0. Omit their defaults so a config
+    # that does not use the new output surface retains the released digest.
+    if config.output_columns:
+        payload["output_columns"] = config.output_columns
+    if not config.include_ai:
+        payload["include_ai"] = False
     return hashlib.sha256(
         json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode()
     ).hexdigest()
@@ -286,6 +304,7 @@ class AiBatchLifecycle:
         stop_event: threading.Event | None,
         prompt_template: str | None = None,
         prompt_source: dict[str, Any] | None = None,
+        template_hash: str | None = None,
         delivery_scope: dict[str, Any] | None = None,
         estimate_tokens: Callable[[AiRequest], int] | None = None,
         clock: Callable[[], datetime] | None = None,
@@ -322,6 +341,7 @@ class AiBatchLifecycle:
         self.lease_seconds = 300.0
         self.prompt_template = prompt_template if prompt_template is not None else config.prompt
         self.prompt_source = prompt_source
+        self.template_hash = template_hash
         self.config_fingerprint = batch_config_fingerprint(config, prompt_source, delivery_scope)
         self.estimate_tokens = estimate_tokens or adapter.estimate_tokens
         self.cache_warning_reporter = cache_warning_reporter
@@ -385,7 +405,7 @@ class AiBatchLifecycle:
                     and self.output_is_valid(cached.output, self.config.output_schema)
                 ):
                     enriched = apply_ai_output(row.row, cached.output, self.config)
-                    cached_rows.append(AiBatchOutputRow(enriched, row.cursor, identity, None))
+                    cached_rows.append(AiBatchOutputRow(enriched, row.cursor, identity, cached))
                     continue
             estimate = self.estimate_tokens(request)
             if estimate < 0:
@@ -593,6 +613,7 @@ class AiBatchLifecycle:
             if outcome.kind == "success" and outcome.output is not None:
                 enriched = apply_ai_output(row, outcome.output, self.config)
                 identity = entry.identity_hash.removeprefix("sha256:")
+                generated_at = self._now().isoformat()
                 successes.append(
                     AiBatchOutputRow(
                         enriched,
@@ -606,7 +627,11 @@ class AiBatchLifecycle:
                                 )
                             ),
                             dict(outcome.output),
-                            self._now().isoformat(),
+                            generated_at,
+                            self.config.provider,
+                            outcome.response_model,
+                            self.template_hash,
+                            generated_at,
                         ),
                     )
                 )

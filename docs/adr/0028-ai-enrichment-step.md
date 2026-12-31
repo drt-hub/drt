@@ -1437,3 +1437,26 @@ promoting unverified backend mapping to a drt contract.
 8. **Should drt integrate with Langfuse prompt management now?**
    **Recommendation:** no. Keep repository-owned `prompt_file` local and
    content-hashed; treat remote prompt management as a separate ADR.
+
+### Amendment — per-row AI provenance metadata (#1572)
+
+`sync.metadata_columns` may opt into four additional destination column names:
+`ai_provider`, `ai_model`, `ai_template_hash`, and `ai_generated_at`. They are
+valid only when `sync.ai` is configured; a non-AI sync is rejected rather than
+silently writing null bookkeeping. The fields are independent and absent by
+default, so existing configurations and payloads are unchanged.
+
+For a successful generation, `ai_provider` is the configured provider,
+`ai_model` is the model reported by the response (or `null` when that provider
+does not report one), and `ai_generated_at` is a per-value UTC timestamp,
+distinct from the run-level `synced_at`. `ai_template_hash` is a SHA-256 over
+the prompt template or loaded prompt-file content, ordered static context block
+content, and `output_schema`; row content is deliberately excluded. The same
+provenance is carried through realtime and Anthropic Message Batch delivery.
+
+The AI cache entry is extended additively with these four nullable values.
+Missing fields in old sidecars decode as null and remain cache hits, so enabling
+provenance cannot cause a second billed request. Cache hits retain the original
+provenance rather than receiving the current run's timestamp. None of these
+metadata settings participate in the request or batch configuration fingerprint;
+changing them cannot strand or invalidate a paid request.
