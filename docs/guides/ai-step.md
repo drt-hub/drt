@@ -18,6 +18,47 @@ configured state's atomic AI sidecar.
 Batch mode also refuses `sync.match_policy` other than `upsert`, because a
 skipped row would discard its paid result.
 
+## Delivering a row when AI fails
+
+The default is fail-closed:
+
+```yaml
+sync:
+  ai:
+    on_failure: error # default; refusal, invalid output/truncation,
+                      # delivery-unknown, and exhausted provider retries fail the row
+```
+
+Realtime `drt run` can opt into delivery without model output:
+
+```yaml
+sync:
+  ai:
+    on_failure: deliver_without_ai
+```
+
+Configuration, authentication (including provider HTTP 401/403), `max_rows`,
+and `max_input_tokens` errors remain fatal. The option is rejected for
+`mode: batch` and for the currently non-executable run-level `narrative`; plan
+and `drt plan --generate-ai` continue to fail closed.
+
+For a template-driven destination, a degraded row exposes
+`row.ai_failed == true` and every top-level property declared by
+`output_schema` under `row.ai` with a `null` value, so templates can branch
+without attempting to render model output. Column-oriented destinations do not
+receive the synthetic `ai_failed` field or a null `ai` column. In particular,
+an upsert preserves a previously stored `ai` value when the new model call
+failed; mixed successful/degraded batches are written using their homogeneous
+column shapes.
+
+The run result and CLI summary include the additive counter
+`ai_rows_delivered_without_ai`. A destination failure for such a row is an
+ordinary destination failure. Failed model rows are never written to the
+`skip_unchanged` cache. With an incremental sync, a row delivered without AI
+is considered delivered and is **not retried** merely because its model call
+failed; use the normal source/destination replay mechanisms if a later model
+attempt is required.
+
 Before any AI provider call, drt checks each configured `sync.mask` field on
 the first non-empty batch after destination lookups, `computed_fields`, and
 `field_mappings`. If a field is absent from every row in that batch, the AI

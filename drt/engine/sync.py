@@ -672,7 +672,12 @@ def _preflight_ai(
 def _reject_reserved_ai_fields(records: list[dict[str, Any]]) -> None:
     """Fail closed if an AI input row would populate the reserved ``row.ai`` namespace."""
     reserved = sorted(
-        {name for record in records for name in record if name == "ai" or name.startswith("ai.")}
+        {
+            name
+            for record in records
+            for name in record
+            if name == "ai" or name.startswith("ai.") or name == "ai_failed"
+        }
     )
     if reserved:
         names = ", ".join(repr(name) for name in reserved)
@@ -970,6 +975,7 @@ def _ai_safe_record(record: dict[str, Any], ai_enabled: bool) -> dict[str, Any]:
         return record
     safe = dict(record)
     safe.pop("ai", None)
+    safe.pop("ai_failed", None)
     return safe
 
 
@@ -988,6 +994,56 @@ def _ai_failure_message(config: Any, outcome: AiOutcome, *, row_ref: str | None 
         f"stop_reason={stop_reason}, attempts={outcome.attempts}"
     )
     return f"{message}, row_ref={row_ref}" if row_ref is not None else message
+
+
+def _ai_failed_output(config: Any) -> dict[str, Any]:
+    """Build the branchable, content-free AI value for a degraded row."""
+    properties = config.output_schema.get("properties", {})
+    return {name: None for name in properties} if isinstance(properties, dict) else {}
+
+
+def _ai_failure_can_degrade(config: Any, outcome: AiOutcome) -> bool:
+    """Return whether an outcome is a row-level model failure, not config setup."""
+    return (
+        config.on_failure == "deliver_without_ai"
+        and outcome.kind in {"refusal", "invalid_output", "retryable", "delivery_unknown"}
+        and outcome.error_category != "prompt_render_error"
+    )
+
+
+def _ai_template_destination(config: Any) -> bool:
+    """Whether failed-row metadata must remain visible to a destination template.
+
+    Column writers must not see the synthetic ``ai_failed`` column. Template
+    destinations need the branchable row.ai/null shape instead. Only fields
+    whose names end in ``_template`` count: object-store ``key_template``
+    fields name files, not rows, and must not make a file writer receive
+    synthetic columns. This remains additive and avoids changing the frozen
+    Destination Protocol.
+    """
+    for name, value in config.model_dump(mode="python").items():
+        if name.endswith("_template") and isinstance(value, str):
+            return True
+    return False
+
+
+def _ai_destination_record(record: dict[str, Any], destination_config: Any) -> dict[str, Any]:
+    """Strip degradation-only keys before a column/document destination write."""
+    template_destination = _ai_template_destination(destination_config)
+    if template_destination:
+        # Keep a stable boolean so one template can branch for both successful
+        # and degraded rows without StrictUndefined on the success path.
+        if "ai_failed" not in record:
+            templated = dict(record)
+            templated["ai_failed"] = False
+            return templated
+        return record
+    if not record.get("ai_failed", False):
+        return record
+    clean = dict(record)
+    clean.pop("ai", None)
+    clean.pop("ai_failed", None)
+    return clean
 
 
 def _generate_ai_with_policy(
@@ -1139,7 +1195,7 @@ def _execute_ai_batch(
                     AiOutcome("invalid_output", error_category="prompt_render_error"),
                 )
             )
-            if sync_options.on_error == "fail":
+            if sync_options.on_error == "fail" and config.on_failure == "error":
                 stop_event.set()
             continue
         identity_record = record if identity_records is None else identity_records[index]
@@ -1207,6 +1263,7 @@ def _execute_ai_batch(
         # drop an ambiguous delivery instead of writing its row-level DLQ.
         if (
             sync_options.on_error == "fail"
+            and config.on_failure == "error"
             and outcome.kind != "success"
             and outcome.error_category != "cancelled"
         ):
@@ -1275,6 +1332,7 @@ def _execute_ai_batch(
         completed.append(payload)
         if (
             sync_options.on_error == "fail"
+            and config.on_failure == "error"
             and payload[2].kind != "success"
             and payload[2].error_category != "cancelled"
         ):
@@ -1350,6 +1408,13 @@ def _execute_ai_batch(
                             ),
                         )
                     )
+        elif _ai_failure_can_degrade(config, outcome):
+            degraded = dict(record)
+            degraded["ai"] = _ai_failed_output(config)
+            degraded["ai_failed"] = True
+            successes_by_index[index] = degraded
+            # It is returned in the ordinary ordered delivery stream, but is
+            # intentionally not added to ``failures`` or the AI cache.
         else:
             failures.append((index, record, outcome))
     successes = [successes_by_index[index] for index in sorted(successes_by_index)]
@@ -1918,6 +1983,21 @@ def run_sync(
             "sync.ai mode: batch is supported only by `drt run`; MCP, serve, "
             "library/orchestrator, plan/apply, and retry do not submit batches."
         )
+    if ai_config is not None and ai_config.on_failure == "deliver_without_ai":
+        if ai_config.mode != "realtime":
+            raise ValueError(
+                "sync.ai.on_failure: deliver_without_ai is supported only with "
+                "sync.ai.mode: realtime."
+            )
+        if ai_config.narrative is not None:
+            raise ValueError(
+                "sync.ai.on_failure: deliver_without_ai cannot be combined with sync.ai.narrative."
+            )
+        if sync.destination.type in {"salesforce_bulk", "staged_upload"}:
+            raise ValueError(
+                "sync.ai.on_failure: deliver_without_ai is not supported for staged "
+                f"destination type {sync.destination.type!r}."
+            )
     ensure_ai_execution_allowed(
         sync,
         dry_run=dry_run,
@@ -2447,6 +2527,7 @@ def _accumulate_result(total: SyncResult, window: SyncResult) -> None:
     total.ai_rows += window.ai_rows
     total.ai_input_tokens_estimate += window.ai_input_tokens_estimate
     total.ai_rows_skipped_unchanged += window.ai_rows_skipped_unchanged
+    total.ai_rows_delivered_without_ai += window.ai_rows_delivered_without_ai
     total.ai_prompt_previews.extend(window.ai_prompt_previews)
     if window.ai_prompt_source is not None:
         total.ai_prompt_source = dict(window.ai_prompt_source)
@@ -4143,6 +4224,7 @@ def _run_sync_body(
             record_batch = apply_mask(record_batch, sync.sync.mask)
             batch_ai_cache_entries: list[AiCacheEntry | None] = [None] * len(record_batch)
             batch_ai_cache_identities: list[str | None] = [None] * len(record_batch)
+            batch_ai_failed_flags: list[bool] = [False] * len(record_batch)
 
             if ai_config is not None and ai_config.narrative is not None and dry_run:
                 for record in record_batch:
@@ -4325,6 +4407,7 @@ def _run_sync_body(
                     if index not in failed_indices and index not in cancelled_indices
                 ]
                 record_batch = ai_successes
+                batch_ai_failed_flags = [bool(record.get("ai_failed")) for record in record_batch]
                 batch_ai_cache_entries = [
                     cache_entries_by_record.get(id(record), (None, None))[1]
                     for record in record_batch
@@ -4373,6 +4456,15 @@ def _run_sync_body(
                     if ai_batch_interrupted:
                         break
                     continue
+
+                # ``ai`` and ``ai_failed`` are an internal branchable shape for
+                # template destinations only. Column/document writers must not
+                # receive either synthetic field; their existing write-shape
+                # partitioning then keeps successful rows' ai column intact
+                # and never binds NULL for a failed row.
+                record_batch = [
+                    _ai_destination_record(record, sync.destination) for record in record_batch
+                ]
 
             # Opt-in engine metadata columns (#762). Applied last — after
             # field_mappings and mask — since column names are already
@@ -4552,6 +4644,10 @@ def _run_sync_body(
                 total_result.skipped += result.skipped
                 total_result.skipped_no_match += result.skipped_no_match
                 total_result.kept_values += result.kept_values
+                confirmed_indices = successful_indices(record_batch, result)
+                total_result.ai_rows_delivered_without_ai += sum(
+                    1 for index in confirmed_indices if batch_ai_failed_flags[index]
+                )
                 if ai_config is None:
                     total_result.errors.extend(result.errors)
                 else:
@@ -4601,7 +4697,6 @@ def _run_sync_body(
                     and any(k is not None for k in batch_idempotency_keys)
                 ) or _audit_enabled
                 if needs_delivered_at:
-                    confirmed_indices = successful_indices(record_batch, result)
                     delivered_keys = [
                         key
                         for i, key in enumerate(batch_idempotency_keys)

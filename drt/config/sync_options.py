@@ -1388,6 +1388,23 @@ class SyncConfig(BaseModel):
                 "sync.ai mode: batch cannot be combined with sync.hooks; refuse hooks "
                 "before extraction or provider calls."
             )
+        if ai.on_failure == "deliver_without_ai" and ai.mode != "realtime":
+            raise ValueError(
+                "sync.ai.on_failure: deliver_without_ai is supported only with "
+                "sync.ai.mode: realtime."
+            )
+        if ai.on_failure == "deliver_without_ai" and ai.narrative is not None:
+            raise ValueError(
+                "sync.ai.on_failure: deliver_without_ai cannot be combined with sync.ai.narrative."
+            )
+        if ai.on_failure == "deliver_without_ai" and self.destination.type in {
+            "salesforce_bulk",
+            "staged_upload",
+        }:
+            raise ValueError(
+                "sync.ai.on_failure: deliver_without_ai is not supported for staged "
+                f"destination type {self.destination.type!r}."
+            )
         if self.sync.mode in ("replace", "mirror"):
             raise ValueError(
                 f"sync.ai cannot be combined with sync.mode: {self.sync.mode}; "
@@ -1461,7 +1478,11 @@ class SyncConfig(BaseModel):
                 )
                 if value is not None
             )
-        reserved_names = {name for name in declared_names if name == "ai" or name.startswith("ai.")}
+        reserved_names = {
+            name
+            for name in declared_names
+            if name == "ai" or name.startswith("ai.") or name == "ai_failed"
+        }
         if reserved_names or ai.key == "ai":
             raise ValueError(
                 "sync.ai cannot be used when the row already declares the reserved 'ai' key "

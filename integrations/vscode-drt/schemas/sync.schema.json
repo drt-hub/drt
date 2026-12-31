@@ -127,6 +127,15 @@
           "title": "Mode",
           "type": "string"
         },
+        "on_failure": {
+          "default": "error",
+          "enum": [
+            "error",
+            "deliver_without_ai"
+          ],
+          "title": "On Failure",
+          "type": "string"
+        },
         "model": {
           "anyOf": [
             {

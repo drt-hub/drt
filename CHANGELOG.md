@@ -155,6 +155,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### AI step
 
+- **Opt-in AI failure delivery** ([#1555](https://github.com/drt-hub/drt/issues/1555)):
+  realtime `sync.ai.on_failure: deliver_without_ai` can deliver rows whose
+  model call refused, produced invalid/truncated output, became
+  delivery-unknown, or exhausted provider retries. The default `error`
+  behavior is unchanged; auth/configuration/spend-guard failures remain fatal.
+  Template rows expose nullable declared AI properties plus `ai_failed`, while
+  column destinations preserve existing `ai` values and omit the synthetic
+  field. The additive `ai_rows_delivered_without_ai` counter is included in
+  results and CLI output; failed rows never enter `skip_unchanged`.
 - **Realtime AI enrichment** ([#1411](https://github.com/drt-hub/drt/pull/1411), [#1415](https://github.com/drt-hub/drt/pull/1415)): `sync.ai` can render a masked row prompt, enforce row and token budgets, call the Anthropic provider with bounded concurrency/retries, and merge validated structured output under `row.ai` during `drt run`. Dry-run may count tokens but never generates output; plan/apply, retry, test/build, library and orchestrator paths remain fail-closed.
 - **Gemini, OpenAI and OpenAI-compatible AI providers** ([#1438](https://github.com/drt-hub/drt/pull/1438), [#1442](https://github.com/drt-hub/drt/pull/1442)): add plain-HTTP adapters with structured-output checks, provider token preflights, bounded rate-limit retries, safe compatible-endpoint validation and delivery-unknown handling. No vendor SDK or new extra is required.
 - **OpenAI-compatible AI execution**: omitting `max_input_tokens` no longer invokes the unsupported compatible-endpoint token counter; explicit limits still fail closed, while `max_rows` remains enforced.

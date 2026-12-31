@@ -377,6 +377,10 @@ class AiConfig(BaseModel):
         "anthropic"
     )
     mode: Literal["realtime", "batch"] = "realtime"
+    # A failed row normally fails the sync / reaches the DLQ.  The opt-in
+    # degradation is deliberately realtime-only: async batch recovery has a
+    # separate durable lifecycle and narrative execution is not implemented.
+    on_failure: Literal["error", "deliver_without_ai"] = "error"
     model: str | None = Field(default=None, min_length=1)
     base_url: str | None = None
     allow_private_hosts: bool = False
