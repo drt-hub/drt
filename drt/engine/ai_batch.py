@@ -20,7 +20,7 @@ from dataclasses import dataclass
 from datetime import date, datetime, timedelta, timezone
 from datetime import time as clock_time
 from decimal import Decimal
-from typing import Any, TypeVar
+from typing import Any, Literal, TypeVar
 from uuid import UUID
 
 from drt.ai.contract import (
@@ -290,6 +290,7 @@ class AiBatchLifecycle:
         estimate_tokens: Callable[[AiRequest], int] | None = None,
         clock: Callable[[], datetime] | None = None,
         sleep: Callable[[float], None] | None = None,
+        cache_warning_reporter: Callable[[Literal["read"], BaseException], None] | None = None,
         deliver_cached: (
             Callable[[tuple[AiBatchOutputRow, ...]], tuple[bool, str | None]] | None
         ) = None,
@@ -323,6 +324,7 @@ class AiBatchLifecycle:
         self.prompt_source = prompt_source
         self.config_fingerprint = batch_config_fingerprint(config, prompt_source, delivery_scope)
         self.estimate_tokens = estimate_tokens or adapter.estimate_tokens
+        self.cache_warning_reporter = cache_warning_reporter
         self.owner = f"drt-run:{run_id}"
         self._claimed: AiBatchRecord | None = None
         self._renew_lock = threading.Lock()
@@ -373,7 +375,9 @@ class AiBatchLifecycle:
                         else None
                     )
                     cached = self.cache.get(self.sync_name, identity, ttl_seconds=ttl_seconds)
-                except Exception:  # noqa: BLE001 - cache failures are misses
+                except Exception as exc:  # noqa: BLE001 - cache failures are misses
+                    if self.cache_warning_reporter is not None:
+                        self.cache_warning_reporter("read", exc)
                     cached = None
                 if (
                     cached is not None
