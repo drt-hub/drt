@@ -1003,6 +1003,46 @@ def test_sql_hook_execution_error_replaces_unsafe_error_code() -> None:
     assert "secret" not in str(error)
 
 
+def test_engine_hook_result_rejects_driver_text_and_keeps_only_safe_outcome() -> None:
+    from drt.engine.sync import _run_pre_extract_hook
+
+    class DriverFailure:
+        def execute_hook(
+            self,
+            statements: Any,
+            profile: Any,
+            context: Any,
+            query_tags: Any,
+        ) -> list[HookStatementOutcome]:
+            raise RuntimeError("driver echoed SELECT 'TEMPLATE_SECRET'")
+
+    result = SyncResult(run_id="run", sync_run_id="sync-run")
+    with pytest.raises(SqlHookExecutionError) as raised:
+        _run_pre_extract_hook(
+            sync=_sync("SELECT 'TEMPLATE_SECRET'"),
+            source=DriverFailure(),
+            profile=SQLiteProfile(type="sqlite", database=":memory:"),
+            query_tags=None,
+            project_vars=None,
+            dry_run=False,
+            exact=False,
+            skipped=False,
+            result=result,
+            observer=MagicMock(),
+        )
+
+    assert "TEMPLATE_SECRET" not in str(raised.value)
+    assert result.hook_outcomes == [
+        {
+            "phase": "pre_extract",
+            "index": 1,
+            "status": "failed",
+            "duration_seconds": 0.0,
+            "error_code": "RuntimeError",
+        }
+    ]
+
+
 def test_dbapi_hook_executor_configures_timeout_and_uses_custom_executor() -> None:
     calls: list[tuple[str, Any]] = []
 
@@ -1309,7 +1349,14 @@ def test_engine_pre_extract_hook_records_skipped_outcomes_without_execution() ->
         observer=NullObserver(),
     )
 
-    assert result.hook_outcomes == [{"phase": "pre_extract", "index": 1, "status": "skipped"}]
+    assert result.hook_outcomes == [
+        {
+            "phase": "pre_extract",
+            "index": 1,
+            "status": "skipped",
+            "duration_seconds": 0.0,
+        }
+    ]
 
 
 def test_engine_pre_extract_hook_reports_unsupported_source_diagnostic() -> None:
@@ -1332,7 +1379,15 @@ def test_engine_pre_extract_hook_reports_unsupported_source_diagnostic() -> None
         )
 
     assert raised.value.outcome.error_code == "unsupported_source_capability"
-    assert result.hook_outcomes == [{"phase": "pre_extract", "index": 1, "status": "failed"}]
+    assert result.hook_outcomes == [
+        {
+            "phase": "pre_extract",
+            "index": 1,
+            "status": "failed",
+            "duration_seconds": 0.0,
+            "error_code": "unsupported_source_capability",
+        }
+    ]
 
 
 def test_engine_pre_extract_hook_redacts_render_diagnostic_and_notifies_observer() -> None:
@@ -1374,7 +1429,15 @@ def test_engine_pre_extract_hook_redacts_render_diagnostic_and_notifies_observer
     assert source.called is False
     assert raised.value.outcome.error_code == "render:ValueError"
     assert "missing_secret" not in str(raised.value)
-    assert result.hook_outcomes == [{"phase": "pre_extract", "index": 1, "status": "failed"}]
+    assert result.hook_outcomes == [
+        {
+            "phase": "pre_extract",
+            "index": 1,
+            "status": "failed",
+            "duration_seconds": 0.0,
+            "error_code": "render:ValueError",
+        }
+    ]
     assert observer.on_warning.call_args.args == (
         "hook_safety",
         "Hook observer failure: RuntimeError.",
