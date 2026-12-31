@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import threading
 from pathlib import Path
 from typing import Any
 from unittest.mock import MagicMock
@@ -1518,3 +1519,23 @@ def test_dbapi_hooks_accept_a_driver_that_can_only_cancel_on_the_cursor() -> Non
 
     assert [outcome.status for outcome in outcomes] == ["success"]
     conn.close.assert_called_once()
+
+
+def test_dbapi_hook_timeout_cancels_through_the_cursor_when_that_is_all_there_is() -> None:
+    conn = MagicMock(spec=["cursor", "commit", "rollback", "close"])
+    cursor = conn.cursor.return_value
+    cancelled = threading.Event()
+    cursor.cancel.side_effect = cancelled.set
+    cursor.execute.side_effect = lambda *_: cancelled.wait(5)
+
+    with pytest.raises(SqlHookExecutionError) as raised:
+        dbapi_hook_executor(
+            [HookExecutionStatement("SELECT 1", 0.05)],
+            {"phase": "pre_extract"},
+            None,
+            connect=lambda: conn,
+            cursor=lambda connection: connection.cursor(),
+        )
+
+    assert raised.value.outcome.status == "timeout"
+    cursor.cancel.assert_called_once()
