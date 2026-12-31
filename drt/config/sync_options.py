@@ -1272,6 +1272,26 @@ _WRITE_POLICY_SQL_DESTINATION_TYPES = frozenset(
 )
 
 
+def validate_ai_compatibility(
+    ai: AiConfig | None, sync_mode: str, destination: DestinationConfig
+) -> None:
+    """Validate the destination/write shape required by AI enrichment."""
+    if ai is None:
+        return
+    if sync_mode in ("replace", "mirror"):
+        raise ValueError(
+            f"sync.ai cannot be combined with sync.mode: {sync_mode}; "
+            "replace/mirror can change the destination before an AI row failure "
+            "can be detected."
+        )
+    if sync_mode == "incremental" and getattr(destination, "mode", None) == "insert":
+        raise ValueError(
+            "sync.ai cannot be combined with mode: incremental and destination.mode: "
+            "insert; append-only AI replay is not idempotent. Use destination.mode: "
+            "merge with destination.upsert_key."
+        )
+
+
 class SyncMetaConfig(BaseModel):
     """``meta`` on a sync (#1226): who owns it and how much to trust it.
 
@@ -1411,18 +1431,7 @@ class SyncConfig(BaseModel):
                 "sync.ai.on_failure: deliver_without_ai is not supported for staged "
                 f"destination type {self.destination.type!r}."
             )
-        if self.sync.mode in ("replace", "mirror"):
-            raise ValueError(
-                f"sync.ai cannot be combined with sync.mode: {self.sync.mode}; "
-                "replace/mirror can change the destination before an AI row failure "
-                "can be detected."
-            )
-        if self.sync.mode == "incremental" and getattr(self.destination, "mode", None) == "insert":
-            raise ValueError(
-                "sync.ai cannot be combined with mode: incremental and destination.mode: "
-                "insert; append-only AI replay is not idempotent. Use destination.mode: "
-                "merge with destination.upsert_key."
-            )
+        validate_ai_compatibility(ai, self.sync.mode, self.destination)
         if ai.mode == "batch" and getattr(self.destination, "mode", None) == "insert":
             raise ValueError(
                 "sync.ai mode: batch cannot be combined with append-only "

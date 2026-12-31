@@ -46,6 +46,7 @@ from drt.config.destinations_saas import (
     SlackDestinationConfig,
     TwilioDestinationConfig,
 )
+from drt.config.destinations_sql import BigQueryDestinationConfig
 from drt.config.duration import parse_duration
 from drt.config.hooks import HookStatement, SyncHooksConfig
 from drt.config.models import DestinationConfig, ProjectConfig, SyncConfig, SyncOptions
@@ -3583,6 +3584,49 @@ def test_ai_rejects_destructive_modes_before_execution(mode: str) -> None:
                 "sync": {"mode": mode, "ai": _ai()},
             }
         )
+
+
+@pytest.mark.parametrize("mutation", ["replace", "mirror", "incremental_insert"])
+def test_engine_rechecks_ai_compatibility_after_model_copy(
+    tmp_path: Path, mutation: str
+) -> None:
+    base = _sync(**_ai())
+    ai = base.sync.ai
+    assert ai is not None
+    sync = base.model_copy(
+        update={
+            "sync": base.sync.model_copy(
+                update={
+                    "mode": "incremental" if mutation == "incremental_insert" else mutation,
+                    "ai": ai.model_copy(update={"on_failure": "deliver_without_ai"}),
+                }
+            ),
+        }
+    )
+    if mutation == "incremental_insert":
+        sync = sync.model_copy(
+            update={
+                "destination": BigQueryDestinationConfig(
+                    type="bigquery", project="p", dataset="d", table="target", mode="insert"
+                )
+            }
+        )
+
+    source = _Source([{"id": 1, "name": "Ada"}])
+    client = FakeAiClient()
+    with pytest.raises(ValueError, match=r"sync\.ai cannot be combined"):
+        run_sync(
+            sync,
+            source,
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            ai_client=client,
+            allow_ai_execution=True,
+        )
+
+    assert source.extract_calls == 0
+    assert client.generated == 0
 
 
 def test_ai_rejects_incremental_append_only_destination() -> None:

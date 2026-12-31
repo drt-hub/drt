@@ -58,6 +58,7 @@ from drt.config.hooks import (
 from drt.config.models import LookupConfig, ProjectConfig, SyncConfig
 from drt.config.profiles import ProfileConfigLike
 from drt.config.query_tags import build_query_tags, new_run_id, render_comment_header
+from drt.config.sync_options import validate_ai_compatibility
 from drt.destinations.base import (
     Destination,
     ManagedDestinationTableCapable,
@@ -1015,7 +1016,7 @@ def _ai_failed_output(config: Any) -> dict[str, Any]:
 
 
 _AI_HTTP_PROVIDERS = frozenset({"anthropic", "gemini", "openai", "openai_compatible"})
-_AI_TEMPLATE_ENV = Environment(loader=BaseLoader())
+_AI_TEMPLATE_ENV = Environment(loader=BaseLoader(), autoescape=True)
 
 
 def _ai_failure_can_degrade(config: Any, outcome: AiOutcome) -> bool:
@@ -1971,6 +1972,8 @@ def run_sync(
     # source extraction or model setup so an unvalidated or changed prompt file
     # always fails closed before provider spend.
     ai_config = sync.sync.ai
+    if ai_config is not None and ai_config.on_failure == "deliver_without_ai":
+        validate_ai_compatibility(ai_config, sync.sync.mode, sync.destination)
     if (
         ai_config is not None
         and ai_config.on_failure == "deliver_without_ai"
