@@ -316,6 +316,85 @@ def test_http_protobuf_config_adds_standard_signal_paths(
     assert metric_exporter.headers == {"Authorization": "Bearer secret"}
 
 
+def test_http_metrics_dependency_failure_keeps_trace_and_shuts_it_down(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setattr(
+        otel,
+        "_load_observability_block",
+        lambda _config_dir=None: {
+            "otel": {
+                "endpoint": "https://collector.example.test/otlp",
+                "protocol": "http/protobuf",
+                "headers": {"Authorization": "Bearer do-not-log"},
+            }
+        },
+    )
+
+    trace_api = _FakeTraceApi()
+    metrics_api = _FakeMetricsApi()
+    fake_import = _build_fake_import(trace_api, metrics_api, _FakeResourceModule())
+
+    def import_without_http_metrics(name: str) -> Any:
+        if name == "opentelemetry.exporter.otlp.proto.http.metric_exporter":
+            raise ImportError(name)
+        return fake_import(name)
+
+    monkeypatch.setattr(otel.importlib, "import_module", import_without_http_metrics)
+
+    with caplog.at_level("WARNING"):
+        tracer = otel.get_tracer()
+
+    assert isinstance(tracer.provider, _FakeTracerProvider)
+    assert isinstance(tracer.provider.span_processors[0], _FakeBatchSpanProcessor)
+    assert otel._STATE.trace_provider is tracer.provider
+    assert otel._STATE.meter_provider is None
+    assert len(caplog.records) == 1
+    assert "do-not-log" not in caplog.text
+    assert "Authorization" not in caplog.text
+
+    otel.shutdown_telemetry()
+    assert tracer.provider.shutdown_calls == 1
+
+
+def test_provider_created_before_trace_setup_failure_is_shut_down(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        otel,
+        "_load_observability_block",
+        lambda _config_dir=None: {"otel": {"endpoint": "localhost:4317"}},
+    )
+    created: list[_FakeTracerProvider] = []
+
+    class _BrokenTraceApi(_FakeTraceApi):
+        def set_tracer_provider(self, provider: Any) -> None:
+            raise RuntimeError("cannot install provider")
+
+    class _TrackingTracerProvider(_FakeTracerProvider):
+        def __init__(self, *, resource: _FakeResource) -> None:
+            super().__init__(resource=resource)
+            created.append(self)
+
+    trace_api = _BrokenTraceApi()
+    fake_import = _build_fake_import(trace_api, _FakeMetricsApi(), _FakeResourceModule())
+
+    def import_with_tracking_provider(name: str) -> Any:
+        imported = fake_import(name)
+        if name == "opentelemetry.sdk.trace":
+            return SimpleNamespace(TracerProvider=_TrackingTracerProvider)
+        return imported
+
+    monkeypatch.setattr(otel.importlib, "import_module", import_with_tracking_provider)
+
+    otel.get_tracer()
+
+    assert len(created) == 1
+    assert created[0].shutdown_calls == 1
+    assert otel._STATE.trace_provider is None
+
+
 def test_signal_env_protocol_endpoint_and_headers_override_global_values(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

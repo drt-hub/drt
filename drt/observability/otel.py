@@ -313,6 +313,15 @@ def _load_noop_tracer_and_meter() -> tuple[Tracer, Meter]:
     return trace_api.get_tracer(_TRACER_SCOPE), metrics_api.get_meter(_METER_SCOPE)
 
 
+def _load_noop_meter(metrics_api: Any | None = None) -> Meter:
+    if metrics_api is None:
+        try:
+            metrics_api = importlib.import_module("opentelemetry.metrics")
+        except ImportError:
+            return cast(Meter, _FallbackNoOpMeter())
+    return cast(Meter, metrics_api.get_meter(_METER_SCOPE))
+
+
 def _warn_once(message: str) -> None:
     if not _STATE.warned:
         logger.warning(message)
@@ -420,6 +429,99 @@ def safe_start_span(tracer: Any, name: str, *, context: Any = None) -> _SafeSpan
         return _SafeSpan()
 
 
+def _shutdown_provider(provider: Any) -> None:
+    try:
+        provider.shutdown()
+    except Exception:
+        logger.debug("OTel provider shutdown failed", exc_info=True)
+
+
+def _initialize_trace_signal(
+    settings: _SignalSettings,
+    *,
+    service_name: str,
+    span_processor: str,
+) -> tuple[Tracer, Any]:
+    provider = None
+    try:
+        protocol = _validate_protocol(settings.protocol)
+        trace_api = importlib.import_module("opentelemetry.trace")
+        resources_mod = importlib.import_module("opentelemetry.sdk.resources")
+        resource = resources_mod.Resource.create({"service.name": service_name})
+        trace_sdk = importlib.import_module("opentelemetry.sdk.trace")
+        trace_export_mod = importlib.import_module("opentelemetry.sdk.trace.export")
+        trace_exporter_mod = importlib.import_module(_exporter_module(protocol, signal="trace"))
+        trace_headers = _expand_headers(settings.headers)
+        tracer_exporter = _create_exporter(
+            trace_exporter_mod.OTLPSpanExporter,
+            settings,
+            signal="traces",
+            headers=trace_headers,
+        )
+        provider = trace_sdk.TracerProvider(resource=resource)
+        # BatchSpanProcessor (default) exports on a background thread, off the
+        # sync's critical path — so per-batch spans (#619) don't block the run
+        # thread on a synchronous gRPC export per span. "simple" restores
+        # synchronous export for local debugging (#658).
+        if span_processor == "simple":
+            processor = trace_export_mod.SimpleSpanProcessor(tracer_exporter)
+        else:
+            processor = trace_export_mod.BatchSpanProcessor(tracer_exporter)
+        provider.add_span_processor(processor)
+        trace_api.set_tracer_provider(provider)
+        return trace_api.get_tracer(_TRACER_SCOPE), provider
+    except Exception:
+        if provider is not None:
+            _shutdown_provider(provider)
+        raise
+
+
+def _initialize_metrics_signal(
+    settings: _SignalSettings,
+    *,
+    service_name: str,
+) -> tuple[Meter, Any]:
+    provider = None
+    try:
+        protocol = _validate_protocol(settings.protocol)
+        metrics_api = importlib.import_module("opentelemetry.metrics")
+        resources_mod = importlib.import_module("opentelemetry.sdk.resources")
+        resource = resources_mod.Resource.create({"service.name": service_name})
+        metrics_sdk = importlib.import_module("opentelemetry.sdk.metrics")
+        metric_export_mod = importlib.import_module("opentelemetry.sdk.metrics.export")
+        metric_exporter_mod = importlib.import_module(_exporter_module(protocol, signal="metric"))
+        metric_headers = _expand_headers(settings.headers)
+        metric_exporter = _create_exporter(
+            metric_exporter_mod.OTLPMetricExporter,
+            settings,
+            signal="metrics",
+            headers=metric_headers,
+        )
+        metric_reader = metric_export_mod.PeriodicExportingMetricReader(metric_exporter)
+        provider = metrics_sdk.MeterProvider(
+            resource=resource,
+            metric_readers=[metric_reader],
+        )
+        metrics_api.set_meter_provider(provider)
+        return metrics_api.get_meter(_METER_SCOPE), provider
+    except Exception:
+        if provider is not None:
+            _shutdown_provider(provider)
+        raise
+
+
+def _warn_signal_initialization_failure(signal: str, exc: Exception) -> None:
+    # Keep the useful protocol validation detail, but never include exception
+    # text from exporter construction: it may contain an endpoint or a secret.
+    if isinstance(exc, ValueError) and str(exc).startswith("Unsupported OTLP protocol"):
+        _warn_once(f"{exc}; falling back to no-op {signal}.")
+    else:
+        _warn_once(
+            "Failed to initialize OTEL exporters; "
+            f"{signal} signal is unavailable, continuing with other signals."
+        )
+
+
 def _initialize_if_needed() -> None:
     if _STATE.initialized:
         return
@@ -435,93 +537,44 @@ def _initialize_if_needed() -> None:
             _STATE.initialized = True
             return
 
-        try:
-            trace_protocol = (
-                _validate_protocol(settings.traces.protocol)
-                if settings.traces.endpoint
-                else _DEFAULT_OTLP_PROTOCOL
-            )
-            metric_protocol = (
-                _validate_protocol(settings.metrics.protocol)
-                if settings.metrics.endpoint
-                else _DEFAULT_OTLP_PROTOCOL
-            )
-            trace_api = importlib.import_module("opentelemetry.trace")
-            metrics_api = importlib.import_module("opentelemetry.metrics")
-            resources_mod = importlib.import_module("opentelemetry.sdk.resources")
-            resource = resources_mod.Resource.create({"service.name": settings.service_name})
+        trace_provider = None
+        meter_provider = None
 
-            trace_provider = None
-            meter_provider = None
-
-            if settings.traces.endpoint:
-                trace_sdk = importlib.import_module("opentelemetry.sdk.trace")
-                trace_export_mod = importlib.import_module("opentelemetry.sdk.trace.export")
-                trace_exporter_mod = importlib.import_module(
-                    _exporter_module(trace_protocol, signal="trace")
-                )
-                trace_headers = _expand_headers(settings.traces.headers)
-                tracer_exporter = _create_exporter(
-                    trace_exporter_mod.OTLPSpanExporter,
+        if settings.traces.endpoint:
+            try:
+                _STATE.tracer, trace_provider = _initialize_trace_signal(
                     settings.traces,
-                    signal="traces",
-                    headers=trace_headers,
+                    service_name=settings.service_name,
+                    span_processor=settings.span_processor,
                 )
-                trace_provider = trace_sdk.TracerProvider(resource=resource)
-                # BatchSpanProcessor (default) exports on a background thread, off
-                # the sync's critical path — so per-batch spans (#619) don't block
-                # the run thread on a synchronous gRPC export per span. "simple"
-                # restores synchronous export for local debugging (#658).
-                if settings.span_processor == "simple":
-                    processor = trace_export_mod.SimpleSpanProcessor(tracer_exporter)
-                else:
-                    processor = trace_export_mod.BatchSpanProcessor(tracer_exporter)
-                trace_provider.add_span_processor(processor)
+            except Exception as exc:
+                _warn_signal_initialization_failure("trace", exc)
+                _STATE.tracer, _ = _load_noop_tracer_and_meter()
+        else:
+            _STATE.tracer, _ = _load_noop_tracer_and_meter()
 
-            if settings.metrics.endpoint:
-                metrics_sdk = importlib.import_module("opentelemetry.sdk.metrics")
-                metric_export_mod = importlib.import_module("opentelemetry.sdk.metrics.export")
-                metric_exporter_mod = importlib.import_module(
-                    _exporter_module(metric_protocol, signal="metric")
-                )
-                metric_headers = _expand_headers(settings.metrics.headers)
-                metric_exporter = _create_exporter(
-                    metric_exporter_mod.OTLPMetricExporter,
+        if settings.metrics.endpoint:
+            try:
+                _STATE.meter, meter_provider = _initialize_metrics_signal(
                     settings.metrics,
-                    signal="metrics",
-                    headers=metric_headers,
+                    service_name=settings.service_name,
                 )
-                metric_reader = metric_export_mod.PeriodicExportingMetricReader(metric_exporter)
-                meter_provider = metrics_sdk.MeterProvider(
-                    resource=resource,
-                    metric_readers=[metric_reader],
-                )
+            except Exception as exc:
+                _warn_signal_initialization_failure("metrics", exc)
+                _STATE.meter = _load_noop_meter()
+        else:
+            _STATE.meter = _load_noop_meter()
 
-            if trace_provider is not None:
-                trace_api.set_tracer_provider(trace_provider)
-            if meter_provider is not None:
-                metrics_api.set_meter_provider(meter_provider)
-
-            _STATE.tracer = trace_api.get_tracer(_TRACER_SCOPE)
-            _STATE.meter = metrics_api.get_meter(_METER_SCOPE)
-            # Retain providers and flush on exit. With batched export, buffered
-            # spans would otherwise be lost when a short-lived `drt run` process
-            # exits before the exporter drains. atexit fires on normal completion
-            # and on the #279 graceful-shutdown path (which exits cleanly after
-            # finishing the current batch); only the 30s watchdog os._exit skips
-            # it, which is an intentional hard-kill.
-            _STATE.trace_provider = trace_provider
-            _STATE.meter_provider = meter_provider
+        # Retain providers and flush on exit. With batched export, buffered
+        # spans would otherwise be lost when a short-lived `drt run` process
+        # exits before the exporter drains. atexit fires on normal completion
+        # and on the #279 graceful-shutdown path (which exits cleanly after
+        # finishing the current batch); only the 30s watchdog os._exit skips
+        # it, which is an intentional hard-kill.
+        _STATE.trace_provider = trace_provider
+        _STATE.meter_provider = meter_provider
+        if trace_provider is not None or meter_provider is not None:
             atexit.register(shutdown_telemetry)
-        except ImportError:
-            _warn_once("OTEL extras are unavailable; falling back to no-op tracing.")
-            _STATE.tracer, _STATE.meter = _load_noop_tracer_and_meter()
-        except ValueError as exc:
-            _warn_once(f"{exc}; falling back to no-op tracing.")
-            _STATE.tracer, _STATE.meter = _load_noop_tracer_and_meter()
-        except Exception:
-            _warn_once("Failed to initialize OTEL exporters; falling back to no-op tracing.")
-            _STATE.tracer, _STATE.meter = _load_noop_tracer_and_meter()
 
         _STATE.initialized = True
 
@@ -542,12 +595,9 @@ def shutdown_telemetry() -> None:
     for provider in (trace_provider, meter_provider):
         if provider is None:
             continue
-        try:
-            # TracerProvider.shutdown() / MeterProvider.shutdown() force-flush
-            # their processors/readers before stopping the background worker.
-            provider.shutdown()
-        except Exception:
-            logger.debug("OTel provider shutdown failed", exc_info=True)
+        # TracerProvider.shutdown() / MeterProvider.shutdown() force-flush
+        # their processors/readers before stopping the background worker.
+        _shutdown_provider(provider)
 
 
 def build_status(*, ok: bool, description: str = "") -> Any:
