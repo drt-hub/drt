@@ -14,6 +14,7 @@ from drt.engine.ai_compare import (
     compare_ai,
     parse_examples,
 )
+from drt.engine.ai_preview import AiPreviewError
 
 
 def _sync(tmp_path: Path, **ai_overrides: object) -> SyncConfig:
@@ -176,6 +177,31 @@ def test_compare_masks_example_inputs_before_rendering(tmp_path: Path) -> None:
     )
 
     assert client.requests[0].prompt == "[REDACTED]"
+
+
+def test_compare_preparation_failure_does_not_leak_example_contents(tmp_path: Path) -> None:
+    secret = "sensitive customer text that must stay private"
+    examples = tmp_path / "examples.yml"
+    examples.write_text(
+        f'version: 1\nexamples:\n  - input: {{text: {secret!r}}}\n    expected: "yes"\n'
+    )
+    prompt = _write_prompt(tmp_path, "v1")
+    sync = _sync(tmp_path)
+    sync.sync.computed_fields = {"derived": "{{ row.missing }}"}
+
+    with pytest.raises(AiPreviewError) as exc_info:
+        compare_ai(
+            sync,
+            tmp_path,
+            examples_path=examples,
+            version_specs=[f"v1={prompt}"],
+            value_field="label",
+            ai_client=FakeAiClient(),
+        )
+
+    assert str(exc_info.value) == "AI input preparation failed for computed field 'derived'."
+    assert secret not in str(exc_info.value)
+    assert exc_info.value.__suppress_context__
 
 
 @pytest.mark.parametrize(
