@@ -267,7 +267,7 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
             raise TypeError("context must be an AssetExecutionContext or OpExecutionContext.")
 
         hook_service = None
-        hook_results: list[dict[str, object]] = []
+        hook_results: list[dict[str, int]] = []
         last_result: Any | None = None
         if self._allow_hooks and (project.on_run_start or project.on_run_end):
             hook_run_id = new_run_id()
