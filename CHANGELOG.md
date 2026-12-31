@@ -86,6 +86,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   type and requires `only_if_none`, and only confirmed pairs count as written.
   Create only; verified against HTTP mocks.
 
+- **Opt-in AI output columns**: `sync.ai.output_columns` maps validated
+  `output_schema` properties to destination columns, while `include_ai` (default
+  `true`) controls whether the original nested `ai` object is also delivered.
+  Mapping targets are validated at config load against schema properties and
+  source/mapped/reserved columns, before any model spend. Realtime results,
+  `skip_unchanged` hits, Anthropic batch delivery, DLQ records, and managed
+  destination-table schema reconciliation use the same destination-shaped row.
+
 ## [1.5.0] - 2026-12-31
 
 - **AI, OpenAI provider:** `provider: openai` now sends `max_completion_tokens`, which current models require. An output limit too small to finish now fails that row (DLQ under `on_error: skip`) instead of stopping the whole run.

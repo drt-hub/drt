@@ -31,6 +31,7 @@ from drt.ai.contract import (
     BatchCapableAiClient,
 )
 from drt.config.duration import parse_duration
+from drt.engine.ai_output import apply_ai_output, ensure_ai_output_columns_available
 from drt.state.ai import AiCacheEntry, AiCacheStore
 from drt.state.ai_batch import (
     AiBatchFingerprintMismatchError,
@@ -131,6 +132,8 @@ def batch_config_fingerprint(
         "prompt_source": prompt_source,
         "context": [block.model_dump(mode="json") for block in config.context],
         "output_schema": config.output_schema,
+        "output_columns": config.output_columns,
+        "include_ai": config.include_ai,
         "max_output_tokens": config.max_output_tokens,
         "prompt_cache": config.prompt_cache,
         # sync.ai.batch only holds polling and size limits; changing those must not
@@ -347,6 +350,7 @@ class AiBatchLifecycle:
         for row in rows:
             if self.stop_requested():
                 break  # execute() reports the interruption before anything is submitted
+            ensure_ai_output_columns_available(row.row, self.config)
             prompt = self.prompt_template
             if prompt is None:
                 raise ValueError(
@@ -376,8 +380,7 @@ class AiBatchLifecycle:
                     and cached.fingerprint == fingerprint
                     and self.output_is_valid(cached.output, self.config.output_schema)
                 ):
-                    enriched = dict(row.row)
-                    enriched["ai"] = dict(cached.output)
+                    enriched = apply_ai_output(row.row, cached.output, self.config)
                     cached_rows.append(AiBatchOutputRow(enriched, row.cursor, identity, None))
                     continue
             estimate = self.estimate_tokens(request)
@@ -584,8 +587,7 @@ class AiBatchLifecycle:
             row = _decode_snapshot(entry.post_mask_row)
             cursor = None if entry.cursor is None else str(entry.cursor)
             if outcome.kind == "success" and outcome.output is not None:
-                enriched = dict(row)
-                enriched["ai"] = dict(outcome.output)
+                enriched = apply_ai_output(row, outcome.output, self.config)
                 identity = entry.identity_hash.removeprefix("sha256:")
                 successes.append(
                     AiBatchOutputRow(

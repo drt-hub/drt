@@ -359,6 +359,9 @@ sync:                       # optional: all fields have defaults
     prompt: "Classify: {{ row | tojson_safe }}"  # exactly one of prompt / prompt_file
     # prompt_file: prompts/classify-customer.md  # project-relative UTF-8 Jinja file
     output_schema: {type: object, properties: {segment: {type: string}}, required: [segment]}
+    output_columns:                       # optional: output_schema property -> destination column
+      segment: customer_segment           # only declared top-level properties; targets must be unique
+    include_ai: true                      # optional, default true; also deliver the nested `ai` object
     max_rows: 1000
     max_input_tokens: 200000
     skip_unchanged: false   # true requires ai.key or destination.upsert_key
@@ -375,6 +378,8 @@ sync:                       # optional: all fields have defaults
     compatible_profile: {strict_json_schema: true}  # required for openai_compatible
     # unknown fields are rejected; prompt sees the post-mask row only
     # skip_unchanged caches validated row.ai output in the atomic state sidecar
+    # output_columns/include_ai are validated before extraction/model spend and apply to
+    # realtime, cache-hit, batch, DLQ, and managed-table delivery paths.
     narrative:                 # ADR 0032 PR 1: validated configuration, not executable yet
       input: prepared_rows     # only accepted input shape
       prompt: "Summarize: {{ rows | tojson_safe }}"  # exactly one of prompt / prompt_file
