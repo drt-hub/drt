@@ -4574,7 +4574,7 @@ def test_shutdown_during_an_in_flight_call_keeps_the_paid_result(
 @pytest.mark.parametrize(
     ("field", "value", "message"),
     [
-        ("mode", "batch", "mode: realtime"),
+        ("mode", "batch", "mode: batch is supported only"),
         ("narrative", object(), "narrative"),
         ("provider", "claude_code", "claude_code"),
     ],
