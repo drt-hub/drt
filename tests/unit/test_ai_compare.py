@@ -116,6 +116,99 @@ def test_compare_preflights_all_versions_before_generation(tmp_path: Path) -> No
     assert len(client.requests) == 4
 
 
+def test_compare_max_rows_bounds_total_calls_across_versions(tmp_path: Path) -> None:
+    examples = _write_inputs(tmp_path)
+    v1 = _write_prompt(tmp_path, "v1")
+    v2 = _write_prompt(tmp_path, "v2")
+    client = FakeAiClient()
+
+    with pytest.raises(ValueError, match=r"total calls.*4.*max_rows=3"):
+        compare_ai(
+            _sync(tmp_path, max_rows=3),
+            tmp_path,
+            examples_path=examples,
+            version_specs=[f"first={v1}", f"second={v2}"],
+            value_field="label",
+            ai_client=client,
+        )
+
+    assert client.requests == []
+    assert client.generated == 0
+
+
+def test_compare_max_input_tokens_bounds_total_across_versions(tmp_path: Path) -> None:
+    examples = _write_inputs(tmp_path)
+    v1 = _write_prompt(tmp_path, "v1")
+    v2 = _write_prompt(tmp_path, "v2")
+    client = FakeAiClient(estimated_tokens=3)
+
+    with pytest.raises(ValueError, match=r"total estimated input tokens.*12.*max_input_tokens=7"):
+        compare_ai(
+            _sync(tmp_path, max_input_tokens=7),
+            tmp_path,
+            examples_path=examples,
+            version_specs=[f"first={v1}", f"second={v2}"],
+            value_field="label",
+            ai_client=client,
+        )
+
+    assert client.generated == 0
+    assert len(client.requests) == 4
+
+
+def test_compare_masks_example_inputs_before_rendering(tmp_path: Path) -> None:
+    examples = tmp_path / "examples.yml"
+    examples.write_text(
+        'version: 1\nexamples:\n  - input: {email: ada@example.com}\n    expected: "yes"\n'
+    )
+    prompt = _write_prompt(tmp_path, "v1", "{{ row.email }}")
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "yes"}))
+
+    sync = _sync(tmp_path)
+    sync.sync.mask = {"email": "redact"}
+    compare_ai(
+        sync,
+        tmp_path,
+        examples_path=examples,
+        version_specs=[f"v1={prompt}"],
+        value_field="label",
+        ai_client=client,
+    )
+
+    assert client.requests[0].prompt == "[REDACTED]"
+
+
+@pytest.mark.parametrize(
+    "property_schema",
+    [
+        {"type": "number"},
+        {"type": ["string", "null"]},
+        {"type": "string", "enum": ["yes", None]},
+    ],
+)
+def test_compare_rejects_non_string_or_nullable_value_field_schema(
+    tmp_path: Path, property_schema: dict[str, object]
+) -> None:
+    examples = _write_inputs(tmp_path, 1)
+    prompt = _write_prompt(tmp_path, "v1")
+    sync = _sync(tmp_path)
+    sync.sync.ai.output_schema["properties"] = {"label": property_schema}
+    client = FakeAiClient()
+
+    with pytest.raises(ValueError, match="non-null string|enum"):
+        compare_ai(
+            sync,
+            tmp_path,
+            examples_path=examples,
+            version_specs=[f"v1={prompt}"],
+            value_field="label",
+            ai_client=client,
+        )
+
+    assert client.requests == []
+    assert client.generated == 0
+
+
 @pytest.mark.parametrize("count", [AI_PREVIEW_HARD_MAX_ROWS + 1])
 def test_compare_never_truncates_over_preview_cap(tmp_path: Path, count: int) -> None:
     examples = _write_inputs(tmp_path, count)

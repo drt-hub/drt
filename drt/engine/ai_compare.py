@@ -16,6 +16,7 @@ from drt.config.parser import _load_strict_yaml
 from drt.engine.ai_preview import (
     AI_PREVIEW_HARD_MAX_ROWS,
     AiPreviewError,
+    _prepare_ai_prompt_records,
     _preview_stage,
     preflight_ai_requests,
 )
@@ -97,7 +98,9 @@ def _parse_versions(version_specs: list[str], project_dir: Path) -> list[tuple[s
     return versions
 
 
-def _validate_compare_config(sync: SyncConfig, value_field: str, row_count: int) -> None:
+def _validate_compare_config(
+    sync: SyncConfig, value_field: str | None, example_count: int, version_count: int
+) -> None:
     ai_config = sync.sync.ai
     if ai_config is None:
         raise AiPreviewError("config", "AI compare requires a sync.ai configuration.")
@@ -116,23 +119,41 @@ def _validate_compare_config(sync: SyncConfig, value_field: str, row_count: int)
             "config",
             "AI compare supports realtime API providers only; claude_code is not supported.",
         )
-    if row_count > AI_PREVIEW_HARD_MAX_ROWS:
+    if example_count > AI_PREVIEW_HARD_MAX_ROWS:
         raise AiPreviewError(
             "config",
-            f"examples count {row_count} exceeds the hard maximum of "
+            f"examples count {example_count} exceeds the hard maximum of "
             f"{AI_PREVIEW_HARD_MAX_ROWS}; examples are never truncated.",
         )
-    if row_count > ai_config.max_rows:
+    total_calls = example_count * version_count
+    if total_calls > ai_config.max_rows:
         raise AiPreviewError(
             "config",
-            f"examples count {row_count} exceeds sync.ai.max_rows={ai_config.max_rows}; "
+            "AI compare total calls (examples × prompt versions) "
+            f"{total_calls} exceeds sync.ai.max_rows={ai_config.max_rows} "
+            f"({example_count} examples × {version_count} prompt versions); "
             "examples are never truncated.",
         )
     properties = ai_config.output_schema.get("properties")
-    if not isinstance(properties, dict) or value_field not in properties:
+    if not isinstance(value_field, str) or not value_field:
         raise AiPreviewError(
             "config",
-            f"--value-field '{value_field}' must name a property in sync.ai.output_schema.",
+            "--value-field must name a non-null string property in sync.ai.output_schema.",
+        )
+    property_schema = properties.get(value_field) if isinstance(properties, dict) else None
+    if not isinstance(property_schema, dict) or property_schema.get("type") != "string":
+        raise AiPreviewError(
+            "config",
+            f"--value-field '{value_field}' must name a non-null string property "
+            "in sync.ai.output_schema.",
+        )
+    enum = property_schema.get("enum")
+    if enum is not None and (
+        not isinstance(enum, list) or not enum or any(not isinstance(value, str) for value in enum)
+    ):
+        raise AiPreviewError(
+            "config",
+            f"--value-field '{value_field}' enum must contain only non-null strings.",
         )
 
 
@@ -163,9 +184,18 @@ def compare_ai(
     performs no durable run lifecycle work.
     """
     examples = parse_examples(examples_path)
-    _validate_compare_config(sync, value_field, len(examples))
     versions = _parse_versions(version_specs, project_dir)
+    _validate_compare_config(sync, value_field, len(examples), len(versions))
     loaded_versions = _load_version_prompts(versions, project_dir)
+
+    with _preview_stage("config"):
+        prepared_examples, errors = _prepare_ai_prompt_records(
+            [example.input for example in examples], sync.sync
+        )
+        if errors or len(prepared_examples) != len(examples):
+            raise AiPreviewError(
+                "config", "AI compare could not prepare an example input for rendering."
+            )
 
     ai_config = sync.sync.ai
     assert ai_config is not None
@@ -183,19 +213,21 @@ def compare_ai(
         limiter = _ai_limiter(ai_config, sync.sync)
         retry_config = sync.sync.retry.model_copy(update={"max_attempts": 1})
 
-    # Keep all rendered requests private until every version has passed its
-    # independent row and input-token guards.
+    # Keep all rendered requests private until every version has passed the
+    # aggregate call and input-token guards.
     preflighted: list[tuple[str, tuple[Any, ...]]] = []
     preflight_error: AiPreviewError | None = None
+    total_input_tokens = 0
     for name, prompt_template in loaded_versions:
         try:
             preflight = preflight_ai_requests(
                 ai_config,
                 adapter,
-                [example.input for example in examples],
+                prepared_examples,
                 prompt_template,
                 retry_config=retry_config,
                 limiter=limiter,
+                enforce_input_limit=False,
             )
         except AiPreviewError as exc:
             # Finish the other version preflights before surfacing the first
@@ -204,8 +236,17 @@ def compare_ai(
                 preflight_error = exc
             continue
         preflighted.append((name, preflight.requests))
+        total_input_tokens += preflight.input_tokens
     if preflight_error is not None:
         raise preflight_error
+    if total_input_tokens > ai_config.max_input_tokens:
+        raise AiPreviewError(
+            "config",
+            "sync.ai.max_input_tokens guard tripped before model spend: AI compare total "
+            "estimated input tokens across all prompt versions "
+            f"{total_input_tokens} exceeds sync.ai.max_input_tokens="
+            f"{ai_config.max_input_tokens}; no model call was made.",
+        )
 
     results: list[AiCompareVersionResult] = []
     for name, requests in preflighted:

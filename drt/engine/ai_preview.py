@@ -92,6 +92,7 @@ def preflight_ai_requests(
     *,
     retry_config: Any,
     limiter: Any,
+    enforce_input_limit: bool = True,
 ) -> AiRequestPreflight:
     """Render and estimate requests before any generation call.
 
@@ -119,7 +120,7 @@ def preflight_ai_requests(
                     "no model call was made.",
                 )
             input_tokens += estimate
-            if input_tokens > ai_config.max_input_tokens:
+            if enforce_input_limit and input_tokens > ai_config.max_input_tokens:
                 raise AiPreviewError(
                     "config",
                     "sync.ai.max_input_tokens guard tripped before model spend: "
@@ -128,6 +129,24 @@ def preflight_ai_requests(
                 )
         requests.append(request)
     return AiRequestPreflight(tuple(requests), input_tokens)
+
+
+def _prepare_ai_prompt_records(
+    records: list[dict[str, Any]], sync_options: Any, *, check_mask_fields: bool = True
+) -> tuple[list[dict[str, Any]], list[Any]]:
+    """Apply the pure row preparation that must precede AI prompt rendering."""
+    record_batch = [dict(record) for record in records]
+    _reject_reserved_ai_fields(record_batch)
+    record_batch, errors = apply_computed_fields(
+        record_batch, sync_options.computed_fields, sync_options.on_error
+    )
+    record_batch = apply_field_mappings(record_batch, sync_options.field_mappings)
+    _reject_reserved_ai_fields(record_batch)
+    if check_mask_fields:
+        missing = _missing_mask_fields(record_batch, sync_options.mask)
+        if missing:
+            raise ValueError(_ai_mask_field_error(missing))
+    return apply_mask(record_batch, sync_options.mask), errors
 
 
 def _post_transform_rows(
@@ -270,18 +289,13 @@ def _post_transform_rows(
             if not record_batch:
                 continue
 
-        record_batch, _errors = apply_computed_fields(
-            record_batch, sync.sync.computed_fields, sync.sync.on_error
+        prepared_batch, _errors = _prepare_ai_prompt_records(
+            record_batch, sync.sync, check_mask_fields=not mask_fields_checked
         )
-        record_batch = apply_field_mappings(record_batch, sync.sync.field_mappings)
-        _reject_reserved_ai_fields(record_batch)
-        if not mask_fields_checked and record_batch:
-            missing = _missing_mask_fields(record_batch, sync.sync.mask)
-            if missing:
-                raise ValueError(_ai_mask_field_error(missing))
+        if not mask_fields_checked and prepared_batch:
             mask_fields_checked = True
 
-        transformed.extend(apply_mask(record_batch, sync.sync.mask))
+        transformed.extend(prepared_batch)
         if len(transformed) >= rows:
             return transformed[:rows]
 

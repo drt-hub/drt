@@ -89,20 +89,25 @@ examples:
     expected: "person"
 ```
 
-`input` is rendered as `row` in each prompt, just like `sync.ai.prompt`, and
-`--value-field` names a top-level property in `sync.ai.output_schema`. Matching
-uses exact string equality. The command reports only total, correct, and
-incorrect counts per prompt version and expected value; it never prints inputs,
-prompts, predictions, example IDs, or provider error text.
+`input` is prepared like an AI source row before it is rendered as `row`: pure
+`computed_fields`, `field_mappings`, and `sync.mask` transformations are applied
+in that order. Destination lookups are not read by this source-free command.
+`--value-field` must name a non-null string property in
+`sync.ai.output_schema`, optionally with a string-only `enum`. Matching uses
+exact string equality. The command reports only total, correct, and incorrect
+counts per prompt version and expected value; it never prints inputs, prompts,
+predictions, example IDs, or provider error text.
 
-Every version receives the complete examples file. The row hard maximum (20),
-`sync.ai.max_rows`, `sync.ai.max_input_tokens`, and configured
-`sync.ai.max_output_tokens` guards are reused exactly as in `ai-preview`,
-independently per version. Examples are never truncated, all versions are
-preflighted before the first generation, and each row gets one provider attempt
-with no retries. Only realtime API providers are supported; batch mode and
-`claude_code` are refused. The command never reads the source, writes a
-destination, state, cache, history, DLQ, or run result.
+Every version receives the complete examples file. The row hard maximum (20)
+still limits the examples file, while `sync.ai.max_rows` limits the total
+provider calls across all examples and versions (`examples × prompt versions`).
+`sync.ai.max_input_tokens` likewise limits the aggregate estimated input tokens
+across all versions. Both guards are checked before the first generation;
+examples are never truncated. Configured `sync.ai.max_output_tokens` is checked
+per response. Each row gets one provider attempt with no retries. Only realtime
+API providers are supported; batch mode and `claude_code` are refused. The
+command never reads the source, writes a destination, state, cache, history,
+DLQ, or run result.
 
 Before any AI provider call, drt checks each configured `sync.mask` field on
 the first non-empty batch after destination lookups, `computed_fields`, and
