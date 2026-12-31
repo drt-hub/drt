@@ -16,7 +16,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import patch
+from unittest.mock import MagicMock, patch
 
 import httpx
 import pytest
@@ -243,6 +243,47 @@ def test_ai_config_is_strict_and_validates_schema() -> None:
                     "type": "object",
                     "properties": {"created": {"type": "string", "format": "date-time"}},
                 }
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    "deliver_if, output_schema, match",
+    [
+        (
+            {"path": "label", "equals": "keep", "extra": True},
+            {"type": "object", "properties": {"label": {"type": "string"}}, "required": ["label"]},
+            "Extra inputs are not permitted",
+        ),
+        (
+            {"path": "missing", "equals": "keep"},
+            {"type": "object", "properties": {"label": {"type": "string"}}, "required": ["label"]},
+            "declared and required",
+        ),
+        (
+            {"path": "label", "equals": "keep"},
+            {"type": "object", "properties": {"label": {"type": "string"}}},
+            "declared and required",
+        ),
+    ],
+)
+def test_ai_deliver_if_is_strict_and_bound_to_required_output_property(
+    deliver_if: dict[str, Any], output_schema: dict[str, Any], match: str
+) -> None:
+    with pytest.raises(ValueError, match=match):
+        _sync(**_ai(deliver_if=deliver_if, output_schema=output_schema))
+
+
+def test_ai_deliver_if_rejects_non_json_equals() -> None:
+    with pytest.raises(ValueError, match="exact JSON value"):
+        _sync(
+            **_ai(
+                deliver_if={"path": "label", "equals": float("nan")},
+                output_schema={
+                    "type": "object",
+                    "properties": {"label": {"type": "number"}},
+                    "required": ["label"],
+                },
             )
         )
 
@@ -930,6 +971,191 @@ def test_ai_skip_unchanged_reuses_cached_row_output_without_model_spend(tmp_path
     assert second_client.generated == 0
     assert second.ai_rows_skipped_unchanged == 1
     assert second_destination.calls == [[{"id": 1, "name": "Ada", "ai": {"label": "safe"}}]]
+
+
+def test_ai_deliver_if_filters_after_validation_and_before_destination(tmp_path: Path) -> None:
+    sync = _sync(
+        **_ai(
+            concurrency=1,
+            prompt="classify {{ row.id }}",
+            output_schema={
+                "type": "object",
+                "properties": {"label": {"type": "string"}},
+                "required": ["label"],
+            },
+            deliver_if={"path": "label", "equals": "keep"},
+        )
+    )
+    destination = _Destination()
+    client = _SequenceAiClient(
+        [
+            AiOutcome("success", output={"label": "drop"}),
+            AiOutcome("success", output={"label": "keep"}),
+        ]
+    )
+
+    result = run_sync(
+        sync,
+        _Source([{"id": 1}, {"id": 2}]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=client,
+        allow_ai_execution=True,
+    )
+
+    assert (result.success, result.failed, result.skipped, result.skipped_ai_filter) == (1, 0, 1, 1)
+    assert destination.calls == [[{"id": 2, "ai": {"label": "keep"}}]]
+
+
+def test_ai_deliver_if_filters_cache_hits_and_condition_is_not_in_fingerprint(
+    tmp_path: Path,
+) -> None:
+    common = _ai(
+        skip_unchanged=True,
+        key="id",
+        prompt="classify {{ row.id }}",
+        output_schema={
+            "type": "object",
+            "properties": {"label": {"type": "string"}},
+            "required": ["label"],
+        },
+        deliver_if={"path": "label", "equals": "keep"},
+    )
+    first = _sync(**common)
+    first_destination = _Destination()
+    first_client = FakeAiClient(outcome=AiOutcome("success", output={"label": "drop"}))
+    first_result = run_sync(
+        first,
+        _Source([{"id": 1}]),
+        first_destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=first_client,
+        allow_ai_execution=True,
+    )
+
+    second_config = dict(common)
+    second_config["deliver_if"] = {"path": "label", "equals": "drop"}
+    second = _sync(**second_config)
+    second_destination = _Destination()
+    second_client = FakeAiClient(outcome=AiOutcome("refusal"))
+    second_result = run_sync(
+        second,
+        _Source([{"id": 1}]),
+        second_destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=second_client,
+        allow_ai_execution=True,
+    )
+
+    assert first_result.skipped_ai_filter == 1
+    assert first_destination.calls == []
+    assert second_result.success == 1
+    assert second_result.skipped_ai_filter == 0
+    assert second_result.ai_rows_skipped_unchanged == 1
+    assert second_client.generated == 0
+    assert second_destination.calls == [[{"id": 1, "ai": {"label": "drop"}}]]
+
+
+def test_ai_deliver_if_filtered_incremental_row_can_pass_cursor_but_limit_cannot(
+    tmp_path: Path,
+) -> None:
+    sync = _sync(
+        **_ai(
+            prompt="classify {{ row.id }}",
+            output_schema={
+                "type": "object",
+                "properties": {"label": {"type": "string"}},
+                "required": ["label"],
+            },
+            deliver_if={"path": "label", "equals": "keep"},
+        )
+    )
+    sync = sync.model_copy(
+        update={
+            "sync": sync.sync.model_copy(
+                update={"mode": "incremental", "cursor_field": "updated_at"}
+            )
+        }
+    )
+    observer = MagicMock()
+    source = _Source([{"id": 1, "updated_at": "2026-01-02"}])
+    result = run_sync(
+        sync,
+        source,
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "drop"})),
+        allow_ai_execution=True,
+        observer=observer,
+    )
+
+    assert result.skipped_ai_filter == 1
+    observer.on_sync_completed.assert_called_once()
+    assert observer.on_sync_completed.call_args.args[3] == "2026-01-02"
+
+    limited_observer = MagicMock()
+    limited_result = run_sync(
+        sync,
+        _Source([{"id": 1, "updated_at": "2026-01-02"}]),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path / "limited",
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "drop"})),
+        allow_ai_execution=True,
+        observer=limited_observer,
+        extract_limit=1,
+    )
+
+    assert limited_result.skipped_ai_filter == 1
+    assert limited_result.limit_applied == 1
+    limited_observer.on_sync_completed.assert_called_once()
+    assert limited_observer.on_sync_completed.call_args.args[3] is None
+
+
+@pytest.mark.parametrize("unsupported", ["dry_run", "mirror", "replace", "batch", "plan", "apply"])
+def test_ai_deliver_if_refuses_unsupported_paths_before_extraction(
+    tmp_path: Path, unsupported: str
+) -> None:
+    output_schema = {
+        "type": "object",
+        "properties": {"label": {"type": "string"}},
+        "required": ["label"],
+    }
+    ai_values = _ai(output_schema=output_schema, deliver_if={"path": "label", "equals": "keep"})
+    kwargs: dict[str, Any] = {}
+    if unsupported == "dry_run":
+        kwargs["dry_run"] = True
+    if unsupported in {"mirror", "replace"}:
+        kwargs["sync"] = {"mode": unsupported}
+    if unsupported == "batch":
+        ai_values["mode"] = "batch"
+    sync = _sync(**ai_values)
+    if unsupported in {"mirror", "replace"}:
+        sync = sync.model_copy(update={"sync": sync.sync.model_copy(update=kwargs.pop("sync"))})
+    if unsupported == "plan":
+        sync.sync._planning = True
+    if unsupported == "apply":
+        kwargs["plan_id"] = "plan-1"
+    source = _Source([{"id": 1}])
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "keep"}))
+
+    with pytest.raises(ValueError, match="deliver_if"):
+        run_sync(
+            sync,
+            source,
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            ai_client=client,
+            allow_ai_execution=True,
+            **kwargs,
+        )
+    assert source.extract_calls == 0
+    assert client.generated == 0
 
 
 def test_ai_prompt_file_change_invalidates_cache_and_stale_config_fails_closed(

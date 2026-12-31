@@ -138,6 +138,31 @@ class AiBatchConfig(BaseModel):
         return value
 
 
+class AiDeliverIfConfig(BaseModel):
+    """Exact match against one required top-level per-row AI output property."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: StrictStr = Field(min_length=1)
+    equals: Any
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("sync.ai.deliver_if.path must not be blank.")
+        return value
+
+    @field_validator("equals")
+    @classmethod
+    def _validate_json_value(cls, value: Any) -> Any:
+        try:
+            json.dumps(value, allow_nan=False)
+        except (TypeError, ValueError):
+            raise ValueError("sync.ai.deliver_if.equals must be an exact JSON value.") from None
+        return value
+
+
 class AiContextBlock(BaseModel):
     """One literal, repository-owned static context block."""
 
@@ -385,6 +410,7 @@ class AiConfig(BaseModel):
     prompt_file: StrictStr | None = Field(default=None, min_length=1)
     context: list[AiContextBlock] = Field(default_factory=list, max_length=MAX_CONTEXT_BLOCKS)
     output_schema: dict[str, Any]
+    deliver_if: AiDeliverIfConfig | None = None
     narrative: AiNarrativeConfig | None = None
     max_rows: int = Field(default=1000, gt=0)
     max_input_tokens: int = Field(default=200_000, gt=0)
@@ -525,6 +551,21 @@ class AiConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_provider_config(self) -> AiConfig:
+        if self.deliver_if is not None:
+            properties = self.output_schema.get("properties")
+            required = self.output_schema.get("required")
+            if (
+                not isinstance(properties, dict)
+                or self.deliver_if.path not in properties
+                or not isinstance(required, list)
+                or self.deliver_if.path not in required
+            ):
+                raise ValueError(
+                    "sync.ai.deliver_if.path must name a top-level property declared and "
+                    "required in sync.ai.output_schema."
+                )
+            if self.narrative is not None:
+                raise ValueError("sync.ai.deliver_if cannot be combined with sync.ai.narrative.")
         if self.narrative is not None and self.mode != "realtime":
             raise ValueError(
                 "sync.ai.narrative cannot be combined with sync.ai.mode: batch; "

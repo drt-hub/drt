@@ -305,6 +305,8 @@ def _run_one(
         # emitted when present so healthy runs keep a lean entry.
         if result.skipped_no_match:
             entry["rows_skipped_no_match"] = result.skipped_no_match
+        if getattr(result, "skipped_ai_filter", 0):
+            entry["rows_skipped_ai_filter"] = result.skipped_ai_filter
         if getattr(result, "kept_values", 0):
             entry["kept_values"] = result.kept_values
         if sync.sync.ai is not None:

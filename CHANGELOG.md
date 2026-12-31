@@ -79,6 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **AI `sync.ai.deliver_if`** ([#1550](https://github.com/drt-hub/drt/issues/1550)): realtime AI syncs can deliver only rows whose schema-validated `row.ai` output has an exact value at a declared, required top-level path. Filtered rows are normal skips, never enter the DLQ or idempotency ledger, and fresh non-matching outputs remain reusable `skip_unchanged` cache entries. The first slice refuses mirror/replace, batch, dry-run, plan/apply/exact replay, backfill, and staged destinations before extraction; incremental cursors may pass filtered rows, and loosening the condition does not resend them.
+
 - **AI, OpenAI provider:** `provider: openai` now sends `max_completion_tokens`, which current models require. An output limit too small to finish now fails that row (DLQ under `on_error: skip`) instead of stopping the whole run.
 
 - **AI mask-field safety check:** `sync.ai` now fails before any model call when

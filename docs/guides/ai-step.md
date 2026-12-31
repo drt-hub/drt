@@ -385,6 +385,53 @@ After a complete failure-free run, entries for identities no longer present in
 the source are pruned. `cache_ttl` defaults to no expiry and accepts values
 such as `7d` or `1 hour`.
 
+### `deliver_if` (owner-approved first slice)
+
+Use `deliver_if` to deliver only rows whose validated per-row AI output has an
+exact value:
+
+```yaml
+sync:
+  ai:
+    prompt: 'Classify {{ row | tojson_safe }}'
+    output_schema:
+      type: object
+      properties:
+        segment: {type: string}
+      required: [segment]
+    deliver_if:
+      path: segment
+      equals: qualified
+```
+
+`path` must name a declared, required top-level property in `output_schema`.
+`equals` is one exact JSON value. The first slice intentionally has no
+expressions, comparisons, regex, AND/OR, or source-field predicates. Invalid
+shapes are configuration errors.
+
+The condition is evaluated after the provider result is schema-validated and
+attached under `row.ai`, including `skip_unchanged` cache hits. A non-matching
+row is a normal skip: it is not a failure, DLQ entry, destination input, or
+idempotency-ledger mark. A fresh non-matching result is still cached by
+`skip_unchanged`, and changing only `deliver_if` does not invalidate that cache.
+The text summary reports `AI deliver_if skipped`; JSON and `run_results.json`
+report `rows_skipped_ai_filter`.
+
+In incremental cursor mode, a filtered row may be passed by the cursor, so
+loosening the condition later does not resend rows whose cursor was already
+passed. `--limit` retains its existing behavior and never advances the
+watermark.
+
+This slice is supported for ordinary realtime `drt run` and opted-in realtime
+MCP/serve/integration execution for providers those entry points permit. The
+experimental `claude_code` provider remains a normal-`drt run`-only path, as
+documented above. It is
+refused before extraction/provider work for mirror and replace modes, batch
+AI, dry-run, `drt plan`, `drt apply`/exact replay, backfill, and staged
+destinations. `drt retry` remains refused for `sync.ai` by the existing
+fail-closed retry behavior; it does not rerun AI or re-evaluate the condition,
+and deliver_if-filtered rows never enter the DLQ.
+
 ### OpenTelemetry metadata spans
 
 When OpenTelemetry tracing is configured, each realtime provider generation

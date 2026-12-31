@@ -341,6 +341,8 @@ def run_sync(
         "failed": result.failed,
         "errors": result.errors[:10],  # cap at 10 to avoid huge payloads
     }
+    if getattr(result, "skipped_ai_filter", 0):
+        response["rows_skipped_ai_filter"] = result.skipped_ai_filter
     if result.ddl:
         response["ddl"] = result.ddl
     if result.hook_outcomes:

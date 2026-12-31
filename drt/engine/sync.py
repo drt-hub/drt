@@ -298,6 +298,7 @@ def _attach_sync_failure_metadata(exc: BaseException, result: SyncResult) -> Non
         "rows_synced": result.success,
         "rows_failed": result.failed,
         "rows_skipped": result.skipped,
+        "rows_skipped_ai_filter": result.skipped_ai_filter,
         "sync_run_id": result.sync_run_id,
     }
     if result.hook_outcomes:
@@ -962,6 +963,62 @@ def _ai_output_is_valid(output: Any, schema: dict[str, Any]) -> bool:
     except (TypeError, ValueError):
         return False
     return bool(Draft202012Validator(schema).is_valid(output))
+
+
+def _exact_json_value_equal(left: Any, right: Any) -> bool:
+    """Compare JSON values without Python's bool/int equality surprise."""
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(
+            _exact_json_value_equal(left[key], right[key]) for key in left
+        )
+    if isinstance(left, list):
+        return len(left) == len(right) and all(
+            _exact_json_value_equal(a, b) for a, b in zip(left, right, strict=True)
+        )
+    return bool(left == right)
+
+
+def _ai_deliver_if_matches(row: dict[str, Any], config: Any) -> bool:
+    condition = getattr(config, "deliver_if", None)
+    if condition is None:
+        return True
+    return _exact_json_value_equal(row["ai"][condition.path], condition.equals)
+
+
+def _ensure_ai_deliver_if_supported(
+    sync: SyncConfig,
+    destination: Destination | StagedDestination,
+    *,
+    dry_run: bool,
+    exact: bool | None,
+    plan_id: str | None,
+) -> None:
+    """Refuse lifecycle shapes whose delivery semantics are not implemented."""
+    ai = sync.sync.ai
+    if ai is None or ai.deliver_if is None:
+        return
+    reasons: list[str] = []
+    if sync.sync.mode in {"mirror", "replace"}:
+        reasons.append(f"sync.mode: {sync.sync.mode}")
+    if ai.mode == "batch":
+        reasons.append("sync.ai.mode: batch")
+    if dry_run:
+        reasons.append("--dry-run")
+    if sync.sync._planning:
+        reasons.append("drt plan")
+    if plan_id is not None or exact:
+        reasons.append("drt apply/exact replay")
+    if sync.sync.backfill is not None:
+        reasons.append("sync.backfill")
+    if isinstance(destination, StagedDestination):
+        reasons.append("staged destinations")
+    if reasons:
+        raise ValueError(
+            "sync.ai.deliver_if is not supported with "
+            f"{', '.join(reasons)}; no source extraction or provider call was made."
+        )
 
 
 def _ai_safe_record(record: dict[str, Any], ai_enabled: bool) -> dict[str, Any]:
@@ -1843,6 +1900,13 @@ def run_sync(
         Aggregated SyncResult across all batches, with ``run_id`` and
         ``sync_run_id`` stamped on it.
     """
+    _ensure_ai_deliver_if_supported(
+        sync,
+        destination,
+        dry_run=dry_run,
+        exact=exact,
+        plan_id=plan_id,
+    )
     # A config-only destination can be reached without destination.load() when
     # extraction yields no rows or every row is filtered before loading. Fail
     # closed before touching the source so an unsupported write path cannot be
@@ -2442,6 +2506,7 @@ def _accumulate_result(total: SyncResult, window: SyncResult) -> None:
     total.failed += window.failed
     total.skipped += window.skipped
     total.skipped_no_match += window.skipped_no_match
+    total.skipped_ai_filter += window.skipped_ai_filter
     total.skipped_duplicate += window.skipped_duplicate
     total.kept_values += window.kept_values
     total.ai_rows += window.ai_rows
@@ -4324,7 +4389,30 @@ def _run_sync_body(
                     for index in range(len(record_batch))
                     if index not in failed_indices and index not in cancelled_indices
                 ]
-                record_batch = ai_successes
+                matched_successes: list[dict[str, Any]] = []
+                matched_original_indices: list[int] = []
+                filtered_cache_entries: dict[str, AiCacheEntry] = {}
+                for original_index, enriched in zip(
+                    successful_original_indices, ai_successes, strict=True
+                ):
+                    if _ai_deliver_if_matches(enriched, ai_config):
+                        matched_successes.append(enriched)
+                        matched_original_indices.append(original_index)
+                    else:
+                        total_result.skipped += 1
+                        total_result.skipped_ai_filter += 1
+                        cache_candidate = cache_entries_by_record.get(id(enriched))
+                        if cache_candidate is not None and cache_candidate[0] is not None:
+                            filtered_cache_entries[cache_candidate[0]] = cache_candidate[1]
+                # A fresh non-matching output is still a valid, reusable model
+                # result. Cache it before the row leaves the delivery path;
+                # matched outputs retain the existing post-load cache timing.
+                if filtered_cache_entries and ai_cache is not None:
+                    try:
+                        ai_cache.put_many(sync.name, filtered_cache_entries)
+                    except Exception:  # noqa: BLE001 - cache is best effort
+                        pass
+                record_batch = matched_successes
                 batch_ai_cache_entries = [
                     cache_entries_by_record.get(id(record), (None, None))[1]
                     for record in record_batch
@@ -4334,10 +4422,10 @@ def _run_sync_body(
                     for record in record_batch
                 ]
                 batch_window_cursors = [
-                    batch_window_cursors[index] for index in successful_original_indices
+                    batch_window_cursors[index] for index in matched_original_indices
                 ]
                 if cursor_field and extract_limit is None:
-                    for index in successful_original_indices:
+                    for index in matched_original_indices:
                         cursor = batch_cursor_values[index]
                         if cursor is None:
                             continue
