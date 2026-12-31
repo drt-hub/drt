@@ -108,6 +108,7 @@ def _lifecycle(
     clock: Any = None,
     stop_event: threading.Event | None = None,
     sleep: Any = None,
+    cache_warning_reporter: Any = None,
 ) -> AiBatchLifecycle:
     return AiBatchLifecycle(
         sync_name="enrich",
@@ -129,6 +130,7 @@ def _lifecycle(
         stop_event=stop_event,
         clock=clock,
         sleep=sleep,
+        cache_warning_reporter=cache_warning_reporter,
     )
 
 
@@ -555,6 +557,28 @@ def test_cache_hit_is_excluded_from_batch_submission(tmp_path: Path) -> None:
     ).execute([_row()])
     assert execution.successes[0].row["ai"] == {"label": "cached"}
     assert client.submit_calls == 0
+
+
+def test_cache_read_failure_is_reported_and_treated_as_a_miss(tmp_path: Path) -> None:
+    class _BrokenCache:
+        def get(self, sync_name: str, identity: str, *, ttl_seconds: float | None) -> None:
+            del sync_name, identity, ttl_seconds
+            raise OSError("cache backend unavailable")
+
+    failures: list[tuple[str, BaseException]] = []
+    client = _BatchClient()
+    execution = _lifecycle(
+        tmp_path,
+        client,
+        config=_config(skip_unchanged=True),
+        cache=_BrokenCache(),
+        cache_warning_reporter=lambda operation, error: failures.append((operation, error)),
+    ).execute([_row()])
+
+    assert len(execution.successes) == 1
+    assert len(execution.failures) == 0
+    assert client.submit_calls == 1
+    assert [(operation, type(error)) for operation, error in failures] == [("read", OSError)]
 
 
 def test_terminal_row_failure_stays_paired_to_its_custom_id(tmp_path: Path) -> None:
