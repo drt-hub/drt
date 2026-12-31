@@ -68,6 +68,27 @@ def test_batch_factory_passes_the_configured_request_bound_to_the_adapter() -> N
     assert adapter.api_key_env == "ANTHROPIC_API_KEY"
 
 
+def test_batch_uses_the_sdk_base_url_environment_override(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    endpoint = "https://batch-loopback.example.test"
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", endpoint)
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            200,
+            json={"id": "msgbatch_1", "processing_status": "in_progress"},
+            request=request,
+        )
+
+    adapter = AnthropicAdapter(transport=httpx.MockTransport(handler), api_key_env=_KEY_ENV)
+    adapter.submit_batch([("row_a", _request())])
+
+    assert seen[0].url == f"{endpoint}/v1/messages/batches"
+
+
 @pytest.fixture(autouse=True)
 def _batch_key(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setenv(_KEY_ENV, "batch-secret-key")

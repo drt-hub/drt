@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import io
 import json
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -11,6 +12,20 @@ from typing import Any
 import pytest
 
 from scripts import ai_live_smoke
+
+
+def test_defaults_and_printed_token_totals_account_for_reasoning_budget() -> None:
+    assert ai_live_smoke.DEFAULT_OPENAI_MODEL == "gpt-5.6-luna"
+    assert ai_live_smoke.MAX_OUTPUT_TOKENS == 2048
+    assert ai_live_smoke.TRUNCATION_OUTPUT_TOKENS == 1
+    output = io.StringIO()
+
+    ai_live_smoke.print_plan(model=ai_live_smoke.DEFAULT_MODEL, stream=output)
+
+    rendered = output.getvalue()
+    assert "max_output_tokens per config: 2048" in rendered
+    assert "truncation check max_output_tokens: 1" in rendered
+    assert "realtime output tokens in total, at most: 16385" in rendered
 
 
 class _FakeProvider:
@@ -231,7 +246,7 @@ class _FakeOpenAI(BaseHTTPRequestHandler):
                 output["output_canary"] = ai_live_smoke.OUTPUT_CANARY
             message: dict[str, Any] = {"content": json.dumps(output)}
             finish_reason = "stop"
-            if body["max_tokens"] == ai_live_smoke.TRUNCATION_OUTPUT_TOKENS:
+            if body["max_completion_tokens"] == ai_live_smoke.TRUNCATION_OUTPUT_TOKENS:
                 finish_reason = "length"
             elif "Refuse this request" in json.dumps(body["messages"]):
                 message = {"refusal": "synthetic refusal"}

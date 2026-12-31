@@ -264,11 +264,16 @@ class OpenAIAdapter(AiClient):
         del usage
 
     def generate(self, request: AiRequest) -> AiOutcome:
+        # OpenAI's newer models reject ``max_tokens``. Compatible servers keep it:
+        # some ignore ``max_completion_tokens``, which would lift the output cap.
+        token_limit_field = (
+            "max_tokens" if request.provider == "openai_compatible" else "max_completion_tokens"
+        )
         payload = {
             "model": request.model,
             "messages": self._messages(request),
             "response_format": self._response_format(request),
-            "max_tokens": request.max_output_tokens,
+            token_limit_field: request.max_output_tokens,
         }
         try:
             response = self._post(request, "/chat/completions", payload)
@@ -417,7 +422,8 @@ class OpenAIAdapter(AiClient):
     def _raise_for_http_error(self, response: httpx.Response, *, operation: str) -> None:
         code, error_type = _response_error_fields(response)
         raise _safe_provider_error(
-            f"OpenAI {operation} was rejected; check provider configuration and quota.",
+            f"OpenAI {operation} was rejected with HTTP {response.status_code}; "
+            "check provider configuration and quota.",
             request_sent=True,
             response=response,
             error_code=code or error_type,
@@ -432,7 +438,8 @@ class OpenAIAdapter(AiClient):
             kind = "fatal"
         if kind == "fatal":
             raise _safe_provider_error(
-                "OpenAI request was rejected; check provider configuration and quota.",
+                f"OpenAI request was rejected with HTTP {response.status_code}; "
+                "check provider configuration and quota.",
                 request_sent=True,
                 response=response,
                 error_code=code or error_type,

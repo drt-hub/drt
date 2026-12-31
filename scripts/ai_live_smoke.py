@@ -34,12 +34,12 @@ from drt import __version__ as drt_version
 Status = Literal["PASS", "FAIL", "INCONCLUSIVE"]
 
 DEFAULT_MODEL = "claude-haiku-5-5"
-DEFAULT_OPENAI_MODEL = "gpt-4.1-mini"
+DEFAULT_OPENAI_MODEL = "gpt-5.6-luna"
 PROVIDERS = ("anthropic", "openai")
 KEY_ENV = {"anthropic": "ANTHROPIC_API_KEY", "openai": "OPENAI_API_KEY"}
 MAX_ROWS = 4
 MAX_INPUT_TOKENS = 10_000
-MAX_OUTPUT_TOKENS = 128
+MAX_OUTPUT_TOKENS = 2048
 TRUNCATION_OUTPUT_TOKENS = 1
 TOTAL_PLANNED_ROWS = 16
 # 3 structured + 3 + 0 + 1 cache runs + truncation + refusal. The guard and

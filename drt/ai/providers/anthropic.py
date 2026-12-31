@@ -294,13 +294,18 @@ class AnthropicAdapter(AiClient):
     client: Any | None = None
     transport: httpx.BaseTransport | None = None
     timeout: float = 60.0
-    base_url: str = _ANTHROPIC_BASE_URL
+    base_url: str | None = None
     api_key_env: str = "ANTHROPIC_API_KEY"
     max_requests: int = 1000
     max_body_bytes: int = _MAX_BATCH_BODY_BYTES
     max_result_bytes: int = _MAX_BATCH_RESULT_BYTES
 
     def __post_init__(self) -> None:
+        if self.base_url is None:
+            # Match the official SDK's endpoint resolution.  The batch API is
+            # issued with raw httpx calls, so it must honor the same supported
+            # ANTHROPIC_BASE_URL override as realtime Messages calls do.
+            self.base_url = os.environ.get("ANTHROPIC_BASE_URL") or _ANTHROPIC_BASE_URL
         if not 0 < self.max_requests <= _MAX_BATCH_REQUESTS:
             raise ValueError("Anthropic batch max_requests must be between 1 and 100000.")
         if self.max_body_bytes <= 0 or self.max_body_bytes > _MAX_BATCH_BODY_BYTES:
@@ -561,6 +566,7 @@ class AnthropicAdapter(AiClient):
         }
 
     def _batch_url(self, suffix: str) -> str:
+        assert self.base_url is not None
         return f"{self.base_url.rstrip('/')}{suffix}"
 
     def _batch_http_error(

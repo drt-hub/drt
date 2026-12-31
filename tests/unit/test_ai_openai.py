@@ -89,6 +89,9 @@ def test_openai_request_shape_and_success_without_key_in_url(
     assert "test-secret-key" not in str(seen[0].url)
     assert seen[0].headers["authorization"] == "Bearer test-secret-key"
     body = json.loads(seen[0].content)
+    assert body["max_completion_tokens"] == config.max_output_tokens
+    assert "max_tokens" not in body
+    assert "temperature" not in body
     assert body["response_format"] == {
         "type": "json_schema",
         "json_schema": {
@@ -319,6 +322,30 @@ def test_openai_429_type_field_controls_retry_classification(
 
     with pytest.raises(AiProviderError):
         OpenAIAdapter(client=_client(billing)).generate(request)
+
+
+def test_openai_http_error_keeps_status_in_safe_error_text(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "test-key")
+    request = AiRequest(
+        "gpt-test",
+        "prompt",
+        _schema(label={"type": "string"}),
+        api_key_env="OPENAI_API_KEY",
+        provider="openai",
+    )
+
+    def handler(http_request: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            401,
+            json={"error": {"type": "authentication_error", "message": "secret detail"}},
+            request=http_request,
+        )
+
+    with pytest.raises(AiProviderError, match="HTTP 401") as exc_info:
+        OpenAIAdapter(client=_client(handler)).generate(request)
+    assert "secret detail" not in str(exc_info.value)
 
 
 @pytest.mark.parametrize(
@@ -863,3 +890,38 @@ def test_private_compatible_base_url_requires_opt_in_and_key_is_not_sent_over_ht
 def test_openai_schema_capability_rejection(schema: dict[str, Any]) -> None:
     with pytest.raises(ValueError, match="OpenAI|additionalProperties|unsupported|valid JSON"):
         _config(output_schema=schema)
+
+
+@pytest.mark.parametrize(
+    ("provider", "sent", "absent"),
+    [
+        ("openai", "max_completion_tokens", "max_tokens"),
+        ("openai_compatible", "max_tokens", "max_completion_tokens"),
+    ],
+)
+def test_output_token_limit_field_per_provider(provider: str, sent: str, absent: str) -> None:
+    bodies: list[dict[str, object]] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        bodies.append(json.loads(request.content))
+        return httpx.Response(200, json={})
+
+    adapter = OpenAIAdapter(client=httpx.Client(transport=httpx.MockTransport(handler)))
+    adapter._post = lambda request, path, payload: adapter.client.post(  # type: ignore[method-assign,union-attr]
+        "https://example.invalid" + path, json=payload
+    )
+    adapter.generate(
+        AiRequest(
+            model="m",
+            prompt="p",
+            output_schema={"type": "object"},
+            system_prompt=None,
+            max_output_tokens=7,
+            api_key_env="UNUSED",
+            base_url="https://example.invalid",
+            provider=provider,
+            allow_private_hosts=False,
+        )
+    )
+    assert bodies[0][sent] == 7
+    assert absent not in bodies[0]
