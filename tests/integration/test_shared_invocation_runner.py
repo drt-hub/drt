@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 import sqlite3
 from pathlib import Path
 from typing import Any
@@ -34,7 +35,11 @@ def _serve(
 
 
 def _write_project(
-    tmp_path: Path, *, with_ai: bool = True, with_hooks: bool = True
+    tmp_path: Path,
+    *,
+    with_ai: bool = True,
+    with_hooks: bool = True,
+    with_project_hooks: bool = False,
 ) -> tuple[Path, Path]:
     tmp_path.mkdir(parents=True, exist_ok=True)
     database = tmp_path / "source.sqlite"
@@ -45,9 +50,18 @@ def _write_project(
     (tmp_path / "profiles.yml").write_text(
         yaml.safe_dump({"default": {"type": "sqlite", "database": str(database)}})
     )
-    (tmp_path / "drt_project.yml").write_text(
-        yaml.safe_dump({"name": "parity", "version": "1", "profile": "default"})
-    )
+    project_config: dict[str, Any] = {"name": "parity", "version": "1", "profile": "default"}
+    if with_project_hooks:
+        project_config.update(
+            {
+                "on_run_start": [
+                    {"sql": "CREATE TABLE run_hook_log (marker TEXT)"},
+                    {"sql": "INSERT INTO run_hook_log VALUES ('start')"},
+                ],
+                "on_run_end": [{"sql": "INSERT INTO run_hook_log VALUES ('end-{{ status }}')"}],
+            }
+        )
+    (tmp_path / "drt_project.yml").write_text(yaml.safe_dump(project_config))
     sync = {
         "name": "users",
         "model": "SELECT id, name FROM users ORDER BY id",
@@ -102,6 +116,14 @@ def _source_hook_log(database: Path) -> list[str]:
     with sqlite3.connect(database) as connection:
         try:
             return [row[0] for row in connection.execute("SELECT marker FROM hook_log")]
+        except sqlite3.OperationalError:
+            return []
+
+
+def _project_hook_log(database: Path) -> list[str]:
+    with sqlite3.connect(database) as connection:
+        try:
+            return [row[0] for row in connection.execute("SELECT marker FROM run_hook_log")]
         except sqlite3.OperationalError:
             return []
 
@@ -209,6 +231,132 @@ def test_cli_mcp_serve_share_hook_ai_order_and_state(
     assert logs == [["pre_extract"], ["pre_extract"], ["pre_extract"]]
     assert [result["ai_rows"] for result in results] == [1, 1, 1]
     assert states == ["success", "success", "success"]
+
+
+@pytest.mark.parametrize("entrypoint", ["mcp", "serve", "airflow", "prefect"])
+def test_owner_opt_in_runs_project_hooks_once_for_shared_entrypoints(
+    tmp_path: Path, entrypoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir, database = _write_project(
+        tmp_path / entrypoint,
+        with_ai=False,
+        with_hooks=False,
+        with_project_hooks=True,
+    )
+    monkeypatch.setattr(
+        "drt.config.credentials._config_dir",
+        lambda override=None, project_dir=project_dir: project_dir,
+    )
+
+    if entrypoint == "mcp":
+        result = mcp_run_sync(McpContext(project_dir), "users", allow_hooks=True)
+    elif entrypoint == "serve":
+        result = _serve(project_dir, hooks=True)
+    else:
+        result = run_drt_sync("users", project_dir=str(project_dir), allow_hooks=True)
+
+    assert result.get("status", "success") == "success"
+    assert _project_hook_log(database) == ["start", "end-success"]
+
+
+@pytest.mark.parametrize("entrypoint", ["mcp", "serve", "airflow", "prefect"])
+def test_realtime_project_end_hook_status_includes_skipped_rows(
+    tmp_path: Path, entrypoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir, database = _write_project(
+        tmp_path / entrypoint,
+        with_ai=False,
+        with_hooks=False,
+        with_project_hooks=True,
+    )
+    monkeypatch.setattr(
+        "drt.config.credentials._config_dir",
+        lambda override=None, project_dir=project_dir: project_dir,
+    )
+
+    from drt.destinations.base import SyncResult
+
+    class SkippingDestination:
+        def load(self, records: list[dict[str, Any]], _config: Any, _options: Any) -> SyncResult:
+            return SyncResult(skipped=len(records))
+
+    monkeypatch.setattr("drt.cli.main._get_destination", lambda _sync: SkippingDestination())
+
+    if entrypoint == "mcp":
+        mcp_run_sync(McpContext(project_dir), "users", allow_hooks=True)
+    elif entrypoint == "serve":
+        _serve(project_dir, hooks=True)
+    else:
+        run_drt_sync("users", project_dir=str(project_dir), allow_hooks=True)
+
+    assert _project_hook_log(database) == ["start", "end-failed"]
+
+
+@pytest.mark.parametrize("entrypoint", ["mcp", "serve", "airflow", "prefect"])
+def test_realtime_end_hook_failure_returns_completed_result(
+    tmp_path: Path,
+    entrypoint: str,
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    project_dir, _database = _write_project(
+        tmp_path / entrypoint,
+        with_ai=False,
+        with_hooks=False,
+        with_project_hooks=True,
+    )
+    project = yaml.safe_load((project_dir / "drt_project.yml").read_text())
+    project["on_run_end"] = [{"sql": "INSERT INTO missing_table VALUES (1)"}]
+    (project_dir / "drt_project.yml").write_text(yaml.safe_dump(project))
+    monkeypatch.setattr(
+        "drt.config.credentials._config_dir",
+        lambda override=None, project_dir=project_dir: project_dir,
+    )
+    caplog.set_level(logging.WARNING)
+
+    if entrypoint == "mcp":
+        result = mcp_run_sync(McpContext(project_dir), "users", allow_hooks=True)
+    elif entrypoint == "serve":
+        result = _serve(project_dir, hooks=True)
+    else:
+        result = run_drt_sync("users", project_dir=str(project_dir), allow_hooks=True)
+
+    assert result.get("success", result.get("rows_synced")) == 1
+    assert result.get("failed", result.get("rows_failed")) == 0
+    assert result["run_hook_failure"] == {
+        "phase": "on_run_end",
+        "status": "failed",
+        "error_code": "OperationalError",
+    }
+    assert "missing_table" not in repr(result)
+    assert any(
+        "on_run_end hook failed after sync completion" in record.message
+        for record in caplog.records
+    )
+
+
+@pytest.mark.parametrize("entrypoint", ["mcp", "serve", "airflow", "prefect"])
+def test_project_hooks_remain_fail_closed_without_owner_opt_in(
+    tmp_path: Path, entrypoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir, database = _write_project(
+        tmp_path / entrypoint,
+        with_ai=False,
+        with_hooks=False,
+        with_project_hooks=True,
+    )
+    monkeypatch.setattr(
+        "drt.config.credentials._config_dir",
+        lambda override=None, project_dir=project_dir: project_dir,
+    )
+
+    if entrypoint == "mcp":
+        result = mcp_run_sync(McpContext(project_dir), "users")
+        assert "not executed yet" in result["error"]
+    else:
+        with pytest.raises(ValueError, match="not executed yet"):
+            run_drt_sync("users", project_dir=str(project_dir))
+    assert _project_hook_log(database) == []
 
 
 @pytest.mark.parametrize("entrypoint", ["mcp", "serve"])

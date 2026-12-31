@@ -21,6 +21,8 @@ dependencies = [
     # to the actual tag now that it exists.
     # Before the next dagster-drt release: raise this floor to the first
     # drt-core release that has drt.integrations._runner.run_drt_sync_result.
+    # The same release must provide drt.engine.invocation.InvocationHookService
+    # (project run hooks) and run_drt_sync_result(execute_project_run_hooks=...).
     "drt-core>=1.0.0",
 ]
 classifiers = [
