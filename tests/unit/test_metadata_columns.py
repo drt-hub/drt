@@ -12,7 +12,7 @@ from pydantic import ValidationError
 from drt.config.credentials import BigQueryProfile
 from drt.config.models import DestinationConfig, MetadataColumnsConfig, SyncConfig, SyncOptions
 from drt.destinations.base import SyncResult
-from drt.engine.metadata_columns import apply_metadata_columns
+from drt.engine.metadata_columns import AiProvenance, apply_metadata_columns
 
 
 def _rows() -> list[dict[str, Any]]:
@@ -92,6 +92,32 @@ class TestApplyMetadataColumns:
         )
         assert {r["_drt_synced_at"] for r in out} == {"2026-08-11T00:00:00Z"}
 
+    def test_ai_fields_are_per_row_and_null_without_provenance(self) -> None:
+        out = apply_metadata_columns(
+            _rows(),
+            MetadataColumnsConfig(
+                ai_provider="_ai_provider",
+                ai_model="_ai_model",
+                ai_template_hash="_ai_template_hash",
+                ai_generated_at="_ai_generated_at",
+            ),
+            synced_at="2026-08-11T00:00:00Z",
+            run_id="r1",
+            sync_name="s",
+            ai_provenance=[
+                AiProvenance("anthropic", "claude-sonnet", "abc123", "2026-08-11T01:00:00Z"),
+                None,
+            ],
+        )
+        assert out[0]["_ai_provider"] == "anthropic"
+        assert out[0]["_ai_model"] == "claude-sonnet"
+        assert out[0]["_ai_template_hash"] == "abc123"
+        assert out[0]["_ai_generated_at"] == "2026-08-11T01:00:00Z"
+        assert out[1]["_ai_provider"] is None
+        assert out[1]["_ai_model"] is None
+        assert out[1]["_ai_template_hash"] is None
+        assert out[1]["_ai_generated_at"] is None
+
     def test_empty_records_list(self) -> None:
         out = apply_metadata_columns(
             [],
@@ -122,6 +148,10 @@ class TestMetadataColumnsConfigValidation:
         assert cfg.synced_at is None
         assert cfg.run_id is None
         assert cfg.sync_name is None
+        assert cfg.ai_provider is None
+        assert cfg.ai_model is None
+        assert cfg.ai_template_hash is None
+        assert cfg.ai_generated_at is None
 
     def test_rejects_duplicate_target_column_names(self) -> None:
         with pytest.raises(ValidationError, match="distinct column names"):
@@ -140,6 +170,17 @@ class TestMetadataColumnsConfigValidation:
         cfg = MetadataColumnsConfig(synced_at="_drt_synced_at", run_id="_drt_run_id")
         assert cfg.synced_at == "_drt_synced_at"
         assert cfg.run_id == "_drt_run_id"
+
+    def test_ai_fields_require_sync_ai(self) -> None:
+        with pytest.raises(ValidationError, match=r"ai_\* fields require sync.ai"):
+            SyncConfig.model_validate(
+                {
+                    "name": "plain",
+                    "model": "SELECT 1",
+                    "destination": {"type": "rest_api", "url": "https://example.com"},
+                    "sync": {"metadata_columns": {"ai_provider": "_ai_provider"}},
+                }
+            )
 
     def test_sync_options_default_is_none(self) -> None:
         opts = SyncOptions.model_validate(

@@ -25,7 +25,7 @@ from drt.cli._helpers import (
     resolve_profile_name,
 )
 from drt.config.models import SyncConfig
-from drt.config.sync_options import ensure_ai_review_write_policy
+from drt.config.sync_options import ensure_ai_exact_replay_policy, ensure_ai_review_write_policy
 from drt.destinations.base import writes_disabled_reason
 from drt.engine.diff import DiffResult
 from drt.engine.plan import (
@@ -245,6 +245,7 @@ def compute_plan(
     if generate_ai:
         try:
             ensure_ai_review_write_policy(sync.sync)
+            ensure_ai_exact_replay_policy(sync.sync)
         except ValueError as exc:
             raise PlanCliError(str(exc)) from None
         from drt.cli._plan_payload import MAX_PAYLOAD_BYTES, serialize_rows
@@ -496,6 +497,7 @@ def compute_plan_from_records(
             ensure_ai_execution_allowed(sync, dry_run=True, entrypoint="apply")
         else:
             ensure_ai_review_write_policy(sync.sync)
+            ensure_ai_exact_replay_policy(sync.sync)
     except ValueError as exc:
         raise PlanCliError(str(exc)) from None
     from drt.config.hooks import ensure_hook_configuration

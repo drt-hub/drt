@@ -935,6 +935,66 @@ def test_exact_apply_ignores_source_drift_and_deletes_payload_after_success(
     assert not (project / "plan.json.payload").exists()
 
 
+@pytest.mark.parametrize(
+    ("ai_update", "match"),
+    [
+        (
+            {"ai": {"on_failure": "deliver_without_ai"}},
+            "on_failure.*deliver_without_ai.*apply --exact",
+        ),
+        (
+            {"metadata_columns": {"ai_generated_at": "_ai_generated_at"}},
+            "metadata_columns.*ai_generated_at",
+        ),
+    ],
+)
+def test_exact_apply_refuses_ai_config_it_cannot_replay(
+    project: Path,
+    world: _World,
+    ai_update: dict[str, Any],
+    match: str,
+) -> None:
+    from drt.cli._plan_runner import PlanCliError, compute_plan_from_records
+
+    ai = {
+        "provider": "anthropic",
+        "model": "fake-model",
+        "prompt": "classify {{ row.name }}",
+        "output_schema": {
+            "type": "object",
+            "properties": {"label": {"type": "string"}},
+            "required": ["label"],
+        },
+    }
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "destination": {
+                    "type": "slack",
+                    "webhook_url_env": "SLACK_WEBHOOK",
+                    "message_template": "{{ row.name }}",
+                },
+                "sync": {
+                    "mode": "upsert",
+                    "ai": {**ai, **ai_update.get("ai", {})},
+                    **{key: value for key, value in ai_update.items() if key != "ai"},
+                },
+            }
+        )
+    )
+
+    with pytest.raises(PlanCliError, match=match):
+        compute_plan_from_records(
+            "orders_to_pg",
+            [{"id": 1, "name": "a", "ai": {"label": "approved"}}],
+            project_dir=project,
+            generated_ai=True,
+        )
+
+    assert _writes(world) == []
+
+
 def test_generated_ai_plan_refuses_non_exact_apply(
     project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
 ) -> None:

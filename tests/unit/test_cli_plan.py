@@ -193,6 +193,68 @@ def test_generate_ai_refuses_fill_empty_for_reviewed_ai(
         )
 
 
+@pytest.mark.parametrize(
+    ("ai_update", "match"),
+    [
+        (
+            {"ai": {"on_failure": "deliver_without_ai"}},
+            "on_failure.*deliver_without_ai.*apply --exact",
+        ),
+        (
+            {"metadata_columns": {"ai_generated_at": "_ai_generated_at"}},
+            "metadata_columns.*ai_generated_at",
+        ),
+    ],
+)
+def test_generate_ai_refuses_exact_replay_incompatible_config_before_spend(
+    project: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    ai_update: dict[str, Any],
+    match: str,
+) -> None:
+    """Reviewed AI output must be replayable before the first provider call."""
+    _stub_profile(monkeypatch)
+    from drt.cli._plan_runner import PlanCliError, compute_plan
+    from drt.engine import sync as sync_module
+
+    ai = {
+        "provider": "anthropic",
+        "model": "test-model",
+        "prompt": "label {{ row.id }}",
+        "output_schema": {
+            "type": "object",
+            "properties": {"label": {"type": "string"}},
+            "required": ["label"],
+        },
+    }
+    sync_values = {
+        "mode": "upsert",
+        "ai": {**ai, **ai_update.get("ai", {})},
+        **{key: value for key, value in ai_update.items() if key != "ai"},
+    }
+    destination = {
+        "type": "slack",
+        "webhook_url_env": "SLACK_WEBHOOK",
+        "message_template": "{{ row.name }}",
+    }
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump({**SYNC_YML, "destination": destination, "sync": sync_values})
+    )
+    monkeypatch.setattr(
+        sync_module,
+        "run_sync",
+        lambda *_args, **_kwargs: pytest.fail("provider spend started before config refusal"),
+    )
+
+    with pytest.raises(PlanCliError, match=match):
+        compute_plan(
+            "orders_to_pg",
+            project_dir=project,
+            include_values=True,
+            generate_ai=True,
+        )
+
+
 def test_exact_replan_refuses_fill_empty_for_reviewed_ai(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -26,6 +26,13 @@ class AiCacheEntry:
     fingerprint: str
     output: dict[str, Any]
     cached_at: str
+    # Additive provenance fields. Defaults keep old constructors and sidecars
+    # readable; old entries deliberately produce null metadata rather than
+    # becoming cache misses.
+    ai_provider: str | None = None
+    ai_model: str | None = None
+    ai_template_hash: str | None = None
+    ai_generated_at: str | None = None
 
 
 @runtime_checkable
@@ -56,7 +63,23 @@ def _decode_entries(value: Any) -> dict[str, AiCacheEntry]:
         output = raw.get("output")
         cached_at = raw.get("cached_at")
         if isinstance(fingerprint, str) and isinstance(output, dict) and isinstance(cached_at, str):
-            entries[identity] = AiCacheEntry(fingerprint, output, cached_at)
+            entries[identity] = AiCacheEntry(
+                fingerprint,
+                output,
+                cached_at,
+                raw.get("ai_provider") if isinstance(raw.get("ai_provider"), str) else None,
+                raw.get("ai_model") if isinstance(raw.get("ai_model"), str) else None,
+                (
+                    raw.get("ai_template_hash")
+                    if isinstance(raw.get("ai_template_hash"), str)
+                    else None
+                ),
+                (
+                    raw.get("ai_generated_at")
+                    if isinstance(raw.get("ai_generated_at"), str)
+                    else None
+                ),
+            )
     return entries
 
 
@@ -87,14 +110,18 @@ class LocalAiCacheStore:
         encoded_name = quote(sync_name, safe="-_.~")
         return self._directory / f"{encoded_name}.json"
 
-    def _load(self, path: Path) -> dict[str, AiCacheEntry]:
-        if not path.exists():
-            return {}
+    def _load(self, path: Path, *, tolerate_errors: bool = True) -> dict[str, AiCacheEntry]:
         try:
             with path.open() as handle:
                 return _decode_entries(json.load(handle))
+        except FileNotFoundError:
+            # A cache sidecar can disappear between checking and opening it.
+            return {}
         except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-            # Corrupt sidecar state is a cache miss, never a sync failure.
+            if not tolerate_errors:
+                raise
+            # Corrupt sidecar state is tolerated by read-modify-write
+            # operations, preserving their best-effort cache semantics.
             return {}
 
     def get(
@@ -102,7 +129,7 @@ class LocalAiCacheStore:
     ) -> AiCacheEntry | None:
         path = self._path(sync_name)
         with self._lock:
-            entry = self._load(path).get(identity)
+            entry = self._load(path, tolerate_errors=False).get(identity)
         if entry is None or _entry_expired(entry, ttl_seconds):
             return None
         return entry
@@ -126,7 +153,7 @@ class LocalAiCacheStore:
             return
         with advisory_lock(path):
             with self._lock:
-                entries = self._load(path)
+                entries = self._load(path, tolerate_errors=False)
                 kept = {key: value for key, value in entries.items() if key in identities}
                 if kept != entries:
                     atomic_write_json(path, {key: vars(value) for key, value in kept.items()})

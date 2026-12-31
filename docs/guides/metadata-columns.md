@@ -8,7 +8,8 @@ throws away between runs, not in the row itself.
 
 **`metadata_columns`** adds opt-in engine-owned columns to every record a
 sync writes — `_drt_synced_at`, `_drt_run_id`, `_drt_sync_name` (names are
-yours to choose). Prior art: dlt's `_dlt_load_id` + `_dlt_id`, dbt's
+yours to choose). AI syncs can additionally record which provider response
+produced the nested `ai` value. Prior art: dlt's `_dlt_load_id` + `_dlt_id`, dbt's
 `invocation_id`.
 
 ## Quick start
@@ -51,6 +52,27 @@ write the same way any other unknown-column write would, governed by
 All three are independently opt-in: set only the ones you want.
 `metadata_columns` absent entirely (the default) adds nothing — zero
 behavior change for every sync that doesn't configure it.
+
+## AI provenance fields
+
+These four fields are valid only when the sync has `sync.ai`. They are
+independently opt-in and are written per row, so a row reused by
+`skip_unchanged` keeps the values from the generation that originally produced
+its cached `ai` output.
+
+| Key | Column holds | Default |
+| --- | --- | --- |
+| `ai_provider` | The configured provider name, such as `anthropic` or `openai`. | not added |
+| `ai_model` | The model name reported by the provider. `null` when that provider does not report one. | not added |
+| `ai_template_hash` | SHA-256 of the prompt template or prompt-file content, static context block content and `output_schema`; row values are never included. | not added |
+| `ai_generated_at` | UTC ISO-8601 time captured for the successful model result. This is separate from `synced_at`; cached rows retain their original value. | not added |
+
+Older AI cache sidecars do not contain provenance. They remain valid cache hits
+to avoid billing the model again, and requested AI provenance columns are
+written as `null`. Changing these metadata settings does not alter the AI
+request fingerprint. Anthropic realtime and Message Batch executions support
+the fields; batch results use the model returned in the provider result and
+otherwise write `null`.
 
 ## Order: last, after masking
 
