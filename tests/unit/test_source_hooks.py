@@ -1446,3 +1446,18 @@ def test_engine_pre_extract_hook_redacts_render_diagnostic_and_notifies_observer
         "hook_safety",
         "Hook observer failure: RuntimeError.",
     )
+
+
+@pytest.mark.parametrize(
+    ("attribute", "code", "expected"),
+    [("pgcode", "57014", True), ("sqlstate", "57014", True), ("pgcode", "42601", False)],
+)
+def test_redshift_statement_timeout_is_recognised_by_sqlstate(
+    attribute: str, code: str, expected: bool
+) -> None:
+    from drt.sources.redshift import _is_redshift_statement_timeout
+
+    error = RuntimeError("driver error")
+    setattr(error, attribute, code)
+
+    assert _is_redshift_statement_timeout(error) is expected
