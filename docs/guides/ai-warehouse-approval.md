@@ -12,7 +12,9 @@ downstream table:
 
 The runnable version is in
 [examples/ai_approval_gate](../../examples/ai_approval_gate/). Both targets use
-`destination.mode: merge` with `upsert_key: [record_id]`.
+`upsert_key: [record_id]`. Enrichment uses `destination.mode: merge`; publish
+uses `sync.mode: replace` so a non-empty approved snapshot removes rows that
+are no longer currently approved.
 
 ## Approve the value, not the row
 
@@ -42,6 +44,18 @@ value could be sent as if it were still approved. Comparing the current value
 to the separately stored approved value makes regeneration fail closed. When a
 reviewer approves the new candidate, update `approvals.approved_value` and run
 the delivery sync again.
+
+DuckDB's replace implementation deliberately treats a zero-row source as a
+no-op. Therefore, if every row is unapproved, the publish sync alone does not
+empty `approved_records`. After verifying that the approval query succeeded and
+that zero approved rows is intentional, run this reconciliation SQL:
+
+```sql
+DELETE FROM approved_records;
+```
+
+Do not describe the replace sync as handling the zero-row case automatically;
+the explicit reconciliation is part of this recipe's contract.
 
 ## Rows that leave the source
 
@@ -79,10 +93,10 @@ of a model value:
   The AI-safe DLQ path omits the generated `ai` field for AI-enriched failures,
   but it can still retain the source record and failure metadata; inspect and
   clear the queue under your retention policy.
-- The enrichment destination retains the latest generated value, and the
-  approved destination retains the last value that passed the approval join.
-  A merge does not delete a destination row merely because the next delivery
-  query returns no matching row.
+- The enrichment destination retains the latest generated value. Publish uses a
+  replacement snapshot, so it removes rows omitted by a non-empty approval
+  query. If the query returns zero rows, use the explicit reconciliation SQL
+  above; DuckDB intentionally leaves the old table unchanged in that case.
 
 Provider retention and logs are outside drt's control as well; use masking and
 the provider's data-retention controls for sensitive prompts.
@@ -91,8 +105,14 @@ the provider's data-retention controls for sensitive prompts.
 
 This recipe is verified end to end only with a local, file-backed DuckDB source
 and DuckDB destinations. The repository test injects a deterministic fake AI
-client, so it makes no model calls or network requests and checks that a
-regenerated value is not delivered until the approvals row is updated.
+client, so it makes no model or network calls. It checks revoked approvals, the
+all-unapproved reconciliation, and that an unchanged enrichment rerun makes no
+model calls.
+
+The example's `sync.ai.skip_unchanged: true` stores validated output in drt's
+per-sync AI cache and reuses it when the rendered prompt and model configuration
+are unchanged. `sync.ai.max_rows` remains a per-run guard, not a cumulative
+budget across reruns.
 
 BigQuery is **not verified for this recipe**. Do not infer BigQuery support from
 the SQL shape or from the general AI and destination capability docs; validate

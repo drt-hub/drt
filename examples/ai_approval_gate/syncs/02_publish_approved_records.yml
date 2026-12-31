@@ -19,6 +19,8 @@ destination:
   upsert_key: [record_id]
 
 sync:
-  mode: full
+  # Replace the published snapshot so revoked or regenerated candidates are
+  # removed whenever at least one currently approved row is returned.
+  mode: replace
   batch_size: 50
   on_error: fail

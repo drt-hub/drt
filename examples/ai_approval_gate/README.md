@@ -5,14 +5,35 @@ currently approved output to a second table. It uses two ordinary syncs:
 
 1. `enrich_records` reads `source_records`, runs `sync.ai`, and keyed-merges
    the source columns plus the one JSON `ai` column into `enriched_records`.
+   `skip_unchanged` reuses validated output when the prompt and model inputs
+   have not changed.
 2. `publish_approved_records` joins `enriched_records` to `approvals` and
-   keyed-merges only rows whose current `ai.value` equals the approved value.
-   This sync has no AI step.
+   replaces `approved_records` with only rows whose current `ai.value` equals
+   the approved value. This sync has no AI step.
 
 The approval is a value, not a boolean on `enriched_records`. If a later AI run
 regenerates a row, the merge updates `ai` but does not update `approvals`; the
 second sync therefore stops delivering that row until someone approves its new
-value.
+value. Because publish is a replacement snapshot, a revoked or regenerated row
+is removed when the publish query still returns another approved row.
+
+DuckDB treats a replace run whose query returns zero rows as a no-op so that an
+empty or failed-looking extract cannot erase a table accidentally. If no rows
+are currently approved, reconcile the published table explicitly after checking
+that the approval query was healthy:
+
+```bash
+python - <<'PY'
+import duckdb
+
+with duckdb.connect("data/approval_gate.duckdb") as connection:
+    connection.execute("DELETE FROM approved_records")
+PY
+```
+
+The `sync.ai.max_rows` setting in the enrichment config is a per-run guard, not
+a cumulative budget. Each rerun may process up to that many eligible rows;
+`skip_unchanged` prevents unchanged rows from making another model call.
 
 Install DuckDB and the AI extra, then stage the example-local profile:
 

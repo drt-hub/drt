@@ -17,6 +17,9 @@ sync:
     provider: anthropic
     mode: realtime
     model: claude-sonnet-5-5
+    # Reuse a validated result when the rendered prompt and model config are
+    # unchanged. The cache is keyed by the destination upsert key.
+    skip_unchanged: true
     prompt: >-
       Suggest a candidate value for this record. Return a JSON object with a
       concise value and rationale. record_id={{ row.record_id }}
@@ -32,6 +35,7 @@ sync:
           description: A short explanation for the candidate.
       required: [value, rationale]
       additionalProperties: false
+    # This is a per-run guard, not a cumulative spend budget across reruns.
     max_rows: 100
     max_output_tokens: 256
     concurrency: 2

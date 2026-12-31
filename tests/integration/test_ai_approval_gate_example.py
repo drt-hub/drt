@@ -75,6 +75,9 @@ def test_approval_gate_regeneration_requires_reapproval(tmp_path: Path) -> None:
     assert syncs["enrich_records"].destination.mode == "merge"
     assert syncs["enrich_records"].destination.upsert_key == ["record_id"]
     assert syncs["enrich_records"].sync.ai is not None
+    assert syncs["enrich_records"].sync.ai.skip_unchanged is True
+    assert syncs["enrich_records"].sync.ai.max_rows == 100
+    assert syncs["publish_approved_records"].sync.mode == "replace"
     assert syncs["publish_approved_records"].sync.ai is None
 
     source = DuckDBSource()
@@ -93,22 +96,57 @@ def test_approval_gate_regeneration_requires_reapproval(tmp_path: Path) -> None:
     assert first_enrichment.success == 2
     assert client.generated == 2
 
+    unchanged_enrichment = _run(
+        syncs["enrich_records"],
+        source,
+        destination,
+        profile,
+        project,
+        ai_client=client,
+    )
+    assert unchanged_enrichment.success == 2
+    assert client.generated == 2
+
     with duckdb.connect(str(database)) as connection:
-        initial_value = connection.execute(
-            "SELECT json_extract_string(ai, '$.value') FROM enriched_records WHERE record_id = 1"
-        ).fetchone()[0]
+        initial_values = dict(
+            connection.execute(
+                "SELECT record_id, json_extract_string(ai, '$.value') "
+                "FROM enriched_records ORDER BY record_id"
+            ).fetchall()
+        )
         connection.execute(
             "UPDATE approvals SET approved_value = ? WHERE record_id = 1",
-            [initial_value],
+            [initial_values[1]],
+        )
+        connection.execute(
+            "UPDATE approvals SET approved_value = ? WHERE record_id = 2",
+            [initial_values[2]],
         )
 
     first_publish = _run(syncs["publish_approved_records"], source, destination, profile, project)
-    assert first_publish.success == 1
+    assert first_publish.success == 2
 
     with duckdb.connect(str(database)) as connection:
-        published_before_regeneration = connection.execute(
-            "SELECT json_extract_string(ai, '$.value') FROM approved_records WHERE record_id = 1"
-        ).fetchone()[0]
+        assert connection.execute("SELECT COUNT(*) FROM approved_records").fetchone()[0] == 2
+        connection.execute("UPDATE approvals SET approved_value = NULL WHERE record_id = 1")
+
+    revoked_publish = _run(syncs["publish_approved_records"], source, destination, profile, project)
+    assert revoked_publish.success == 1
+    with duckdb.connect(str(database)) as connection:
+        assert connection.execute(
+            "SELECT record_id FROM approved_records ORDER BY record_id"
+        ).fetchall() == [(2,)]
+        connection.execute(
+            "UPDATE approvals SET approved_value = ? WHERE record_id = 1",
+            [initial_values[1]],
+        )
+
+    restored_publish = _run(
+        syncs["publish_approved_records"], source, destination, profile, project
+    )
+    assert restored_publish.success == 2
+
+    with duckdb.connect(str(database)) as connection:
         connection.execute(
             "UPDATE source_records SET source_value = 'changed source value' WHERE record_id = 1"
         )
@@ -122,39 +160,29 @@ def test_approval_gate_regeneration_requires_reapproval(tmp_path: Path) -> None:
         ai_client=client,
     )
     assert second_enrichment.success == 2
-    assert client.generated == 4
+    assert client.generated == 3
 
     with duckdb.connect(str(database)) as connection:
         regenerated_value = connection.execute(
             "SELECT json_extract_string(ai, '$.value') FROM enriched_records WHERE record_id = 1"
         ).fetchone()[0]
-        assert regenerated_value != published_before_regeneration
+        assert regenerated_value != initial_values[1]
 
     blocked_publish = _run(syncs["publish_approved_records"], source, destination, profile, project)
-    assert blocked_publish.success == 0
+    assert blocked_publish.success == 1
     with duckdb.connect(str(database)) as connection:
-        assert (
-            connection.execute(
-                "SELECT json_extract_string(ai, '$.value') "
-                "FROM approved_records WHERE record_id = 1"
-            ).fetchone()[0]
-            == published_before_regeneration
-        )
+        assert connection.execute(
+            "SELECT record_id FROM approved_records ORDER BY record_id"
+        ).fetchall() == [(2,)]
+        connection.execute("UPDATE approvals SET approved_value = NULL")
 
-        connection.execute(
-            "UPDATE approvals SET approved_value = ? WHERE record_id = 1",
-            [regenerated_value],
-        )
-
-    approved_publish = _run(
+    all_unapproved_publish = _run(
         syncs["publish_approved_records"], source, destination, profile, project
     )
-    assert approved_publish.success == 1
+    assert all_unapproved_publish.success == 0
     with duckdb.connect(str(database)) as connection:
-        assert (
-            connection.execute(
-                "SELECT json_extract_string(ai, '$.value') "
-                "FROM approved_records WHERE record_id = 1"
-            ).fetchone()[0]
-            == regenerated_value
-        )
+        # DuckDB replace intentionally leaves the previous table untouched for
+        # an empty extracted result; the guide documents the explicit cleanup.
+        assert connection.execute("SELECT COUNT(*) FROM approved_records").fetchone()[0] == 1
+        connection.execute("DELETE FROM approved_records")
+        assert connection.execute("SELECT COUNT(*) FROM approved_records").fetchone()[0] == 0
