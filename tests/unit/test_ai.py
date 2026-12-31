@@ -4561,6 +4561,40 @@ def test_ai_execution_is_bounded_and_preserves_row_order() -> None:
     assert adapter.maximum == 2
 
 
+def test_ai_request_render_failure_stops_later_generation() -> None:
+    from drt.engine.sync import _execute_ai_batch
+
+    class _RenderFailingClient(FakeAiClient):
+        def render_request(self, config: Any, prompt: str) -> AiRequest:
+            if prompt == "fail":
+                raise ValueError("request render failed")
+            return super().render_request(config, prompt)
+
+    sync = _sync(
+        **_ai(
+            on_failure="deliver_without_ai",
+            prompt="{{ row.id }}",
+            batch_size=2,
+            concurrency=1,
+        )
+    )
+    config = sync.sync.ai
+    assert config is not None
+    client = _RenderFailingClient()
+
+    successes, failures, cancelled = _execute_ai_batch(
+        [{"id": "fail"}, {"id": "later"}],
+        config,
+        client,
+        SyncOptions(on_error="fail"),
+    )
+
+    assert successes == []
+    assert [index for index, _, _ in failures] == [0]
+    assert cancelled == []
+    assert client.generated == 0
+
+
 def test_ai_execution_gate_allows_non_ai_sync_and_rejects_unknown_provider() -> None:
     ensure_ai_execution_allowed(
         SyncConfig.model_validate(

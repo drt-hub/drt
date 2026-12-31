@@ -1222,14 +1222,15 @@ def _execute_ai_batch(
             prompt = render_sandboxed_template(effective_prompt, record)
             request = adapter.render_request(config, prompt)
         except Exception:
+            outcome = AiOutcome("invalid_output", error_category="prompt_render_error")
             prompt_failures.append(
                 (
                     index,
                     record,
-                    AiOutcome("invalid_output", error_category="prompt_render_error"),
+                    outcome,
                 )
             )
-            if sync_options.on_error == "fail" and config.on_failure == "error":
+            if sync_options.on_error == "fail" and not _ai_failure_can_degrade(config, outcome):
                 stop_event.set()
             continue
         identity_record = record if identity_records is None else identity_records[index]
@@ -1297,9 +1298,9 @@ def _execute_ai_batch(
         # drop an ambiguous delivery instead of writing its row-level DLQ.
         if (
             sync_options.on_error == "fail"
-            and config.on_failure == "error"
             and outcome.kind != "success"
             and outcome.error_category != "cancelled"
+            and not _ai_failure_can_degrade(config, outcome)
         ):
             stop_event.set()
         return index, record, outcome
@@ -1366,9 +1367,9 @@ def _execute_ai_batch(
         completed.append(payload)
         if (
             sync_options.on_error == "fail"
-            and config.on_failure == "error"
             and payload[2].kind != "success"
             and payload[2].error_category != "cancelled"
+            and not _ai_failure_can_degrade(config, payload[2])
         ):
             stop_event.set()
             cancel = getattr(adapter, "cancel", None) if cancel_in_flight else None
