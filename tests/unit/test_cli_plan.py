@@ -159,6 +159,74 @@ def test_plan_runner_refuses_generate_ai_without_values_even_when_called_directl
         compute_plan("orders_to_pg", project_dir=project, generate_ai=True)
 
 
+def test_generate_ai_refuses_fill_empty_for_reviewed_ai(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_profile(monkeypatch)
+    from drt.cli._plan_runner import PlanCliError, compute_plan
+
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "destination": {**SYNC_YML["destination"], "mode": "merge"},
+                "sync": {
+                    "mode": "upsert",
+                    "write_policy": "fill_empty",
+                    "ai": {
+                        "provider": "anthropic",
+                        "model": "test-model",
+                        "prompt": "label {{ row.id }}",
+                        "output_schema": {"type": "object"},
+                    },
+                },
+            }
+        )
+    )
+
+    with pytest.raises(PlanCliError, match="plain overwrite for the ai column"):
+        compute_plan(
+            "orders_to_pg",
+            project_dir=project,
+            include_values=True,
+            generate_ai=True,
+        )
+
+
+def test_exact_replan_refuses_fill_empty_for_reviewed_ai(
+    project: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    _stub_profile(monkeypatch)
+    from drt.cli._plan_runner import PlanCliError, compute_plan_from_records
+
+    (project / "syncs" / "orders_to_pg.yml").write_text(
+        yaml.dump(
+            {
+                **SYNC_YML,
+                "destination": {**SYNC_YML["destination"], "mode": "merge"},
+                "sync": {
+                    "mode": "upsert",
+                    "write_policy_overrides": {"ai": "fill_empty"},
+                    "ai": {
+                        "provider": "anthropic",
+                        "model": "test-model",
+                        "prompt": "label {{ row.id }}",
+                        "output_schema": {"type": "object"},
+                    },
+                },
+            }
+        )
+    )
+
+    with pytest.raises(PlanCliError, match="plain overwrite for the ai column"):
+        compute_plan_from_records(
+            "orders_to_pg",
+            [{"id": 1, "ai": {"label": "reviewed"}}],
+            project_dir=project,
+            generated_ai=True,
+        )
+
+
 def test_plan_runner_refuses_batch_ai_generation(
     project: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:

@@ -57,6 +57,7 @@ from drt.config.hooks import (
 from drt.config.models import LookupConfig, ProjectConfig, SyncConfig
 from drt.config.profiles import ProfileConfigLike
 from drt.config.query_tags import build_query_tags, new_run_id, render_comment_header
+from drt.config.sync_options import ensure_ai_review_write_policy
 from drt.destinations.base import (
     Destination,
     ManagedDestinationTableCapable,
@@ -575,6 +576,10 @@ def _preflight_ai(
     contract = sync.contract if sync.columns is not None else None
     contract_checked = False
     mask_fields_checked = False
+    plan_payload_max_rows = sync.sync._plan_payload_max_rows
+    plan_snapshot: list[dict[str, Any]] | None = (
+        [] if plan_payload_max_rows is not None else None
+    )
     for raw_batch in batch(records_iter, sync.sync.batch_size):
         extracted_rows += len(raw_batch)
         record_batch = [dict(record) for record in raw_batch]
@@ -614,6 +619,15 @@ def _preflight_ai(
         identity_records = record_batch
         record_batch = apply_mask(record_batch, sync.sync.mask)
         for record, identity_record in zip(record_batch, identity_records, strict=True):
+            if plan_snapshot is not None:
+                assert plan_payload_max_rows is not None
+                plan_snapshot.append(dict(record))
+                if len(plan_snapshot) > plan_payload_max_rows:
+                    raise ValueError(
+                        "exact replay payload has more than "
+                        f"{plan_payload_max_rows} rows; --max-payload-rows is "
+                        f"{plan_payload_max_rows}. No model call was made."
+                    )
             if not ai_config.skip_unchanged:
                 eligible_rows += 1
                 if eligible_rows > ai_config.max_rows:
@@ -664,6 +678,22 @@ def _preflight_ai(
                 # path-less file-content dump in that case.
                 if prompt_source is None or prompt != effective_prompt:
                     previews.append(redact_prompt_preview(prompt))
+
+    if plan_snapshot is not None:
+        serializer = sync.sync._plan_payload_serializer
+        if serializer is not None and sync.sync._plan_payload_max_bytes is not None:
+            try:
+                snapshot_bytes = len(serializer(plan_snapshot))
+            except ValueError as exc:
+                raise ValueError(f"{exc}. No model call was made.") from exc
+            if snapshot_bytes > sync.sync._plan_payload_max_bytes:
+                raise ValueError(
+                    f"exact replay payload without row.ai output is {snapshot_bytes} bytes; "
+                    f"the byte cap is {sync.sync._plan_payload_max_bytes} bytes. "
+                    "No model call was made."
+                )
+        if plan_snapshot:
+            _probe_plan_destination(plan_snapshot, sync)
 
     # This iterator is intentionally empty because preflight must never itself
     # write or generate; the caller re-extracts after the guards pass.
@@ -1885,6 +1915,8 @@ def run_sync(
     # source extraction or model setup so an unvalidated or changed prompt file
     # always fails closed before provider spend.
     ai_config = sync.sync.ai
+    if generate_ai and ai_config is not None:
+        ensure_ai_review_write_policy(sync.sync)
     if (
         ai_config is not None
         and ai_config.mode == "batch"
@@ -3841,7 +3873,6 @@ def _run_sync_body(
     ai_cache_seen: set[str] = set()
     ai_preflight_cache_skipped: list[int] = []
     mask_fields_checked = False
-    plan_destination_probed = False
     staged_finalize_ran = False
     window_upsert_key = (
         getattr(sync.destination, "upsert_key", None) if window_bounds is not None else None
@@ -4249,12 +4280,6 @@ def _run_sync_body(
                         for index, record in enumerate(record_batch)
                     )
                     continue
-                if generate_ai and compute_diff and not plan_destination_probed and record_batch:
-                    # A plan that cannot be produced must not cost anything: read
-                    # the destination once, with a stand-in for row.ai, before the
-                    # first model call.
-                    _probe_plan_destination(record_batch, sync)
-                    plan_destination_probed = True
                 ai_input_records = [dict(record) for record in record_batch]
                 ai_cache_candidates: list[tuple[dict[str, Any], str, AiCacheEntry]] = []
                 ai_cache_skipped: list[int] = []

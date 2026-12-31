@@ -6,7 +6,7 @@ the three ``destinations_*`` modules and consumed by :class:`SyncConfig`.
 
 from __future__ import annotations
 
-from collections.abc import Iterable
+from collections.abc import Callable, Iterable
 from difflib import get_close_matches
 from typing import Annotated, Any, Literal, get_args
 
@@ -706,6 +706,13 @@ class SyncOptions(BaseModel):
     # snapshot (including metadata_columns) in memory so it can be encrypted
     # directly into an exact-replay sidecar (#1221).
     _capture_plan_payload: bool = PrivateAttr(default=False)
+    # Planner-only exact-payload preflight controls. The CLI supplies these
+    # through private attributes so the frozen engine call surface stays put.
+    _plan_payload_max_rows: int | None = PrivateAttr(default=None)
+    _plan_payload_max_bytes: int | None = PrivateAttr(default=None)
+    _plan_payload_serializer: Callable[[list[dict[str, Any]]], bytes] | None = PrivateAttr(
+        default=None
+    )
     # Managed destination table preview/execution state (#760). These are
     # per-run signals shared with the diff/plan path without widening the
     # frozen Destination Protocol.
@@ -906,6 +913,18 @@ class SyncOptions(BaseModel):
                 "path (mode: full / upsert / incremental)."
             )
         return self
+
+
+def ensure_ai_review_write_policy(sync_options: Any) -> None:
+    """Refuse reviewed AI output when the destination may keep its old value."""
+    if "ai" not in sync_options.fill_empty_columns({"ai"}, case_insensitive=True):
+        return
+    raise ValueError(
+        "sync.ai reviewed output requires plain overwrite for the ai column; "
+        "sync.write_policy or sync.write_policy_overrides would allow the destination "
+        "to keep an existing value. Remove fill_empty for ai before using --generate-ai "
+        "or apply --exact."
+    )
 
 
 class RowCountTest(BaseModel):

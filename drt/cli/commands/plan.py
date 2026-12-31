@@ -170,6 +170,7 @@ def plan(
             manifest_path=manifest_path,
             include_values=include_values,
             generate_ai=generate_ai,
+            max_payload_rows=max_payload_rows,
         )
         plan_obj = plan_ctx.plan
         payload_bytes = (
@@ -384,6 +385,7 @@ def _plan_all(
                 manifest_path=manifest_path,
                 include_values=include_values,
                 generate_ai=generate_ai,
+                max_payload_rows=max_payload_rows,
             )
             one = context.plan
             if include_values:

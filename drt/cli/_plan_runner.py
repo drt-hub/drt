@@ -25,6 +25,7 @@ from drt.cli._helpers import (
     resolve_profile_name,
 )
 from drt.config.models import SyncConfig
+from drt.config.sync_options import ensure_ai_review_write_policy
 from drt.destinations.base import writes_disabled_reason
 from drt.engine.diff import DiffResult
 from drt.engine.plan import (
@@ -182,6 +183,7 @@ def compute_plan(
     preflight: Callable[[Any, Any, SyncConfig], None] | None = None,
     include_values: bool = False,
     generate_ai: bool = False,
+    max_payload_rows: int = 10_000,
 ) -> PlanContext:
     """Plan one sync, read-only. Raises :class:`PlanCliError` when it cannot run at all.
 
@@ -240,6 +242,16 @@ def compute_plan(
             "--generate-ai requires a realtime sync.ai configuration; batch and narrative "
             "plans remain unavailable."
         )
+    if generate_ai:
+        try:
+            ensure_ai_review_write_policy(sync.sync)
+        except ValueError as exc:
+            raise PlanCliError(str(exc)) from None
+        from drt.cli._plan_payload import MAX_PAYLOAD_BYTES, serialize_rows
+
+        sync.sync._plan_payload_max_rows = max_payload_rows
+        sync.sync._plan_payload_max_bytes = MAX_PAYLOAD_BYTES
+        sync.sync._plan_payload_serializer = serialize_rows
     if include_values and sync.sync.ai is not None and sync.sync.ai.narrative is not None:
         raise PlanCliError(
             "--include-values is not supported for sync.ai.narrative: narrative execution is "
@@ -455,6 +467,8 @@ def compute_plan_from_records(
     try:
         if not generated_ai:
             ensure_ai_execution_allowed(sync, dry_run=True, entrypoint="apply")
+        else:
+            ensure_ai_review_write_policy(sync.sync)
     except ValueError as exc:
         raise PlanCliError(str(exc)) from None
     from drt.config.hooks import ensure_hook_configuration

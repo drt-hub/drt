@@ -1036,11 +1036,15 @@ calls the model (it spends), prints the generated `row.ai` values for changed
 rows, and seals the reviewed rows in the encrypted payload. `drt apply --exact`
 delivers those rows without calling the model again.
 
-Before the first model call drt reads the destination once. If a plan cannot be
-produced (the destination cannot be read back, or its table or `ai` column is
-missing), it stops there and nothing is spent. `row.ai` is an object, so DuckDB
-destinations cannot be planned with `--generate-ai`; `drt run` still writes to
-them.
+Before the first model call drt consumes the complete post-transform, post-mask
+source snapshot, checks the payload row cap, and reads the destination once with
+an empty `row.ai` stand-in. NULL or duplicate keys, unsupported destination
+values, or an unreadable destination therefore stop the plan before anything is
+spent. The 10 MiB payload cap is also checked against the snapshot without
+`row.ai`; generated output is unknowable until after the model call, so a plan
+can still become unavailable if the final reviewed payload crosses that
+remaining limit. `row.ai` is an object, so DuckDB destinations cannot be planned
+with `--generate-ai`; `drt run` still writes to them.
 
 The review prints at most 50 rows and shortens values over 500 characters. It
 says how many outputs it did not show; applying the plan delivers those too.

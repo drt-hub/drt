@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 
 import pytest
 
+from drt.ai.contract import AiOutcome, FakeAiClient
 from drt.config.credentials import BigQueryProfile, ProfileConfig
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
 from drt.destinations.base import SyncResult
@@ -191,6 +192,113 @@ def test_exact_plan_payload_capture_includes_metadata_columns(tmp_path: Path) ->
     assert captured["_run_id"] == "plan-run-id"
     assert captured["_sync_name"] == "metadata_payload"
     assert captured["_synced_at"]
+
+
+def _ai_plan_sync() -> SyncConfig:
+    return SyncConfig.model_validate(
+        {
+            "name": "ai_plan",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.com"},
+            "sync": {
+                "batch_size": 1,
+                "ai": {
+                    "provider": "anthropic",
+                    "model": "test-model",
+                    "prompt": "label {{ row.id }}",
+                    "output_schema": {
+                        "type": "object",
+                        "properties": {"label": {"type": "string"}},
+                        "required": ["label"],
+                        "additionalProperties": False,
+                    },
+                },
+            },
+        }
+    )
+
+
+def test_generated_ai_destination_probe_uses_the_complete_snapshot(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from drt.engine import sync as sync_module
+
+    sync = _ai_plan_sync()
+    sync.sync._plan_payload_max_rows = 10
+    seen: list[dict] = []
+
+    def probe(records: list[dict], _sync: SyncConfig) -> None:
+        seen.extend(records)
+        raise ValueError("duplicate upsert key")
+
+    monkeypatch.setattr(sync_module, "_probe_plan_destination", probe)
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "x"}))
+
+    with pytest.raises(ValueError, match="duplicate upsert key"):
+        run_sync(
+            sync,
+            FakeSource([{"id": 1}, {"id": 2}]),
+            FakeDestination(),
+            _make_profile(),
+            tmp_path,
+            dry_run=True,
+            compute_diff=True,
+            ai_client=client,
+            allow_ai_execution=True,
+            ai_entry_point="run",
+            generate_ai=True,
+        )
+
+    assert [row["id"] for row in seen] == [1, 2]
+    assert client.generated == 0
+
+
+def test_generated_ai_payload_row_cap_runs_before_model_calls(tmp_path: Path) -> None:
+    sync = _ai_plan_sync()
+    sync.sync._plan_payload_max_rows = 1
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "x"}))
+
+    with pytest.raises(ValueError, match="--max-payload-rows is 1"):
+        run_sync(
+            sync,
+            FakeSource([{"id": 1}, {"id": 2}]),
+            FakeDestination(),
+            _make_profile(),
+            tmp_path,
+            dry_run=True,
+            compute_diff=True,
+            ai_client=client,
+            allow_ai_execution=True,
+            ai_entry_point="run",
+            generate_ai=True,
+        )
+
+    assert client.generated == 0
+
+
+def test_generated_ai_snapshot_byte_cap_runs_before_model_calls(tmp_path: Path) -> None:
+    sync = _ai_plan_sync()
+    sync.sync._plan_payload_max_rows = 10
+    sync.sync._plan_payload_max_bytes = 3
+    sync.sync._plan_payload_serializer = lambda rows: b"xxxx"
+    client = FakeAiClient(outcome=AiOutcome("success", output={"label": "x"}))
+
+    with pytest.raises(ValueError, match="without row.ai output"):
+        run_sync(
+            sync,
+            FakeSource([{"id": 1}]),
+            FakeDestination(),
+            _make_profile(),
+            tmp_path,
+            dry_run=True,
+            compute_diff=True,
+            ai_client=client,
+            allow_ai_execution=True,
+            ai_entry_point="run",
+            generate_ai=True,
+        )
+
+    assert client.generated == 0
 
 
 def test_run_sync_on_error_fail_stops(tmp_path: Path) -> None:
