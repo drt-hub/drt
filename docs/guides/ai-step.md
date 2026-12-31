@@ -18,6 +18,18 @@ configured state's atomic AI sidecar.
 Batch mode also refuses `sync.match_policy` other than `upsert`, because a
 skipped row would discard its paid result.
 
+Before any AI provider call, drt checks each configured `sync.mask` field on
+the first non-empty batch after destination lookups, `computed_fields`, and
+`field_mappings`. If a field is absent from every row in that batch, the AI
+sync fails closed and names only the configured field (never a row value), so
+a typo cannot send that column to the model. A present field whose value is
+`null` is valid. The same check applies to realtime, batch, and dry-run AI
+paths. Syncs without `sync.ai` keep their existing best-effort masking and
+emit one warning per run for a field absent from that first non-empty batch.
+A source whose rows omit a key entirely (rather than returning `null`) can be
+refused when the field only appears in later batches; return the key in every
+row, for example with an explicit column in the source query.
+
 The durable PR 2 sidecar is an additive recovery capability, separate from the
 `skip_unchanged` cache and the frozen state protocol. It stores one atomic,
 sync-scoped pending record under `.drt/state/ai-batch/` for local state, or the
@@ -211,7 +223,7 @@ known. An incremental sync also cannot use an append-only
 `destination.mode: insert`, because replay after an AI failure would duplicate
 rows; use `destination.mode: merge` with an `upsert_key` instead.
 
-### Run-level narrative snapshot (ADR 0032, slice 2)
+### Run-level narrative snapshot and chunk/reduce seam (ADR 0032, slices 2–3)
 
 `sync.ai.narrative` is currently a snapshot-and-plan capability only. A
 read-only `drt run --dry-run` or `drt plan` performs one source extraction,
@@ -223,9 +235,18 @@ digest. Source arrival order is never used. Missing order fields and duplicate
 order keys fail closed.
 
 The snapshot metadata is safe to include in dry-run output, plan JSON and run
-results; raw rows, prompts and model output are not included. No provider
-client is called, and a real `drt run` still refuses before source extraction:
-narrative generation, delivery and execution remain later ADR 0032 slices.
+results; raw rows, prompts and model output are not included. Slice 3 adds a
+pure, provider-neutral chunk/reduce request-plan seam for tests and future
+lifecycle wiring. It partitions the in-memory post-mask snapshot by bounded
+row count, serialized bytes and provider token estimates, reserves the complete
+call/input/output budget before generation, and validates both bounded chunk
+outputs and the configured final schema. It has no state, destination, artifact,
+retry, or lifecycle behavior. No provider client is called by dry-run, and a
+real `drt run` still refuses before source extraction; narrative generation and
+delivery remain later ADR 0032 slices. Data-dependent templates can render a
+larger final request after real chunk outputs are available; drt refuses that
+final call when it exceeds the size reserved during planning, even if chunk
+calls have already been spent.
 
 ### Repository prompt files
 

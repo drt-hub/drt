@@ -13,7 +13,7 @@ from drt.config.credentials import BigQueryProfile, ProfileConfig
 from drt.config.models import DestinationConfig, SyncConfig, SyncOptions
 from drt.destinations.base import SyncResult
 from drt.destinations.salesforce_bulk import SalesforceBulkDestination
-from drt.engine.observer import StatePersistingObserver
+from drt.engine.observer import StatePersistingObserver, SyncObserver
 from drt.engine.sync import batch, run_sync
 
 # ---------------------------------------------------------------------------
@@ -2529,6 +2529,36 @@ def test_field_mappings_none_is_passthrough(tmp_path: Path) -> None:
 
     received = [r for call in dest.calls for r in call]
     assert received == [{"id": 1, "name": "Alice"}]
+
+
+def test_missing_mask_field_warns_once_without_changing_non_ai_sync(
+    tmp_path: Path,
+) -> None:
+    sync = SyncConfig.model_validate(
+        {
+            "name": "test_sync",
+            "model": "ref('table')",
+            "destination": {"type": "rest_api", "url": "https://example.com"},
+            "sync": {"batch_size": 1, "mask": {"emali": "redact"}},
+        }
+    )
+    observer = MagicMock(spec=SyncObserver)
+    destination = FakeDestination()
+
+    result = run_sync(
+        sync,
+        FakeSource([{"id": 1, "email": "alice@example.com"}, {"id": 2, "emali": "x"}]),
+        destination,
+        _make_profile(),
+        tmp_path,
+        observer=observer,
+    )
+
+    assert result.success == 2
+    warning_calls = [call for call in observer.on_warning.call_args_list if "emali" in call.args[1]]
+    assert len(warning_calls) == 1
+    assert "alice@example.com" not in warning_calls[0].args[1]
+    assert destination.calls[0][0]["email"] == "alice@example.com"
 
 
 def test_field_mappings_cursor_field_uses_source_name(tmp_path: Path) -> None:

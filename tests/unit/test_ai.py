@@ -516,6 +516,68 @@ def test_dry_run_masks_before_prompt_rendering_and_never_generates(tmp_path: Pat
     assert client.requests[0].prompt == "Ada|[REDACTED]"
 
 
+@pytest.mark.parametrize("dry_run", [False, True])
+def test_ai_missing_mask_field_fails_before_model_call_and_does_not_leak_values(
+    tmp_path: Path, dry_run: bool
+) -> None:
+    sync = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "sync": {
+                "mask": {"emali": "redact"},
+                "ai": _ai(prompt="classify {{ row.email }}"),
+            },
+        }
+    )
+    client = FakeAiClient(estimated_tokens=1)
+
+    with pytest.raises(ValueError, match="emali") as exc_info:
+        run_sync(
+            sync,
+            _Source([{"id": 1, "email": "alice@example.com"}]),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            dry_run=dry_run,
+            ai_client=client,
+            allow_ai_execution=not dry_run,
+        )
+
+    assert "alice@example.com" not in str(exc_info.value)
+    assert client.generated == 0
+    assert client.requests == []
+
+
+def test_ai_mask_field_present_with_null_value_is_valid(tmp_path: Path) -> None:
+    sync = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT 1",
+            "destination": {"type": "rest_api", "url": "https://example.invalid"},
+            "sync": {
+                "mask": {"email": "redact"},
+                "ai": _ai(prompt="classify {{ row.email }}"),
+            },
+        }
+    )
+    client = FakeAiClient(estimated_tokens=1)
+
+    result = run_sync(
+        sync,
+        _Source([{"id": 1, "email": None}]),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        dry_run=True,
+        ai_client=client,
+    )
+
+    assert result.ai_rows == 1
+    assert client.generated == 0
+
+
 def test_ai_prompt_preview_redacts_token_looking_values() -> None:
     token = "sk-test-token-1234567890123456"
 

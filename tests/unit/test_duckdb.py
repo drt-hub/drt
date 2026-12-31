@@ -205,9 +205,10 @@ def test_execute_hook_runs_statements_and_returns_outcome(tmp_path: Path) -> Non
         )
 
     assert [outcome.status for outcome in outcomes] == ["success"]
-    connect.return_value.execute.assert_called_once_with(
-        "/* drt app=drt hook_phase=pre_extract */\nSELECT 1"
-    )
+    assert [call.args for call in connect.return_value.execute.call_args_list] == [
+        ("BEGIN TRANSACTION",),
+        ("/* drt app=drt hook_phase=pre_extract */\nSELECT 1",),
+    ]
 
 
 class TestStreamingExtraction:

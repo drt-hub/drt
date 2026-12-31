@@ -317,9 +317,7 @@ def write_result(result: BenchmarkResult, results_dir: Path) -> Path:
     """Write one result JSON under ``results_dir`` and return its path."""
     results_dir.mkdir(parents=True, exist_ok=True)
     timestamp_slug = result.timestamp.replace("-", "").replace(":", "").replace(".", "")
-    path = results_dir / (
-        f"{timestamp_slug}-{result.scenario}-{result.git_commit[:8]}.json"
-    )
+    path = results_dir / (f"{timestamp_slug}-{result.scenario}-{result.git_commit[:8]}.json")
     path.write_text(json.dumps(result.to_dict(), indent=2, sort_keys=True) + "\n")
     return path
 
