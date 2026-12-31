@@ -1915,7 +1915,7 @@ def run_sync(
     ai_config = sync.sync.ai
     if generate_ai and ai_config is not None:
         ensure_ai_review_write_policy(sync.sync)
-        configured = getattr(sync.destination, "model_fields_set", set())
+        configured: set[str] = getattr(sync.destination, "model_fields_set", set())
         if getattr(sync.destination, "manage_table", False) or (
             {"on_schema_change", "version_column"} & configured
         ):
