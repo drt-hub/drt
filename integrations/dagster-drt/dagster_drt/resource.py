@@ -209,6 +209,7 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
         from drt.config.parser import load_project, load_syncs
         from drt.engine.invocation import (
             InvocationHookService,
+            invocation_failure_metadata,
             record_run_hook_failure,
             run_query_tags,
         )
@@ -267,7 +268,7 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
             raise TypeError("context must be an AssetExecutionContext or OpExecutionContext.")
 
         hook_service = None
-        hook_results: list[dict[str, int]] = []
+        hook_results: list[dict[str, Any]] = []
         last_result: Any | None = None
         if self._allow_hooks and (project.on_run_start or project.on_run_end):
             hook_run_id = new_run_id()
@@ -349,12 +350,17 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
         except BaseException as exc:
             if hook_service is not None:
                 try:
+                    failure_metadata = invocation_failure_metadata(exc)
+                    if failure_metadata is not None:
+                        hook_results.append(failure_metadata)
                     with project_secrets_scope(project_path):
                         hook_service.end(
                             hook_results,
-                            failed=sum(int(item["failed"]) for item in hook_results),
-                            skipped=sum(int(item["skipped"]) for item in hook_results),
-                            interrupted=any(bool(item["interrupted"]) for item in hook_results)
+                            failed=sum(int(item.get("failed", 0)) for item in hook_results),
+                            skipped=sum(int(item.get("skipped", 0)) for item in hook_results),
+                            interrupted=any(
+                                bool(item.get("interrupted", False)) for item in hook_results
+                            )
                             or not isinstance(exc, Exception),
                             invocation_completed=False,
                         )

@@ -104,6 +104,26 @@ class SyncInvocationContext:
     ai_client: Any | None = None
 
 
+def invocation_failure_metadata(error: BaseException) -> dict[str, Any] | None:
+    """Merge the bounded counts attached to a failed engine invocation.
+
+    The CLI projects both metadata surfaces into its failure entry.  Keep the
+    same order here: the generic sync metadata is applied first and the
+    post-load metadata can add/override its fields when both are present.
+    """
+    from drt.engine import sync as sync_engine
+
+    metadata: dict[str, Any] = {}
+    for getter_name in ("sync_failure_metadata", "hook_failure_metadata"):
+        getter = getattr(sync_engine, getter_name, None)
+        if not callable(getter):
+            continue
+        attached = getter(error)
+        if attached is not None:
+            metadata.update(attached)
+    return metadata or None
+
+
 class InvocationHookService:
     """Run project hooks once around one realtime invocation.
 
@@ -192,6 +212,11 @@ class InvocationHookService:
             skipped=skipped,
             interrupted=interrupted,
         )
+        if not invocation_completed and not interrupted:
+            # The operation raised even if it had already delivered rows. The
+            # counts are useful observability, but the invocation itself stays
+            # failed rather than becoming a successful/partial completion.
+            status = "failed"
         executor = self._hook_executor or run_project_hook
         return executor(
             self._source,
@@ -235,6 +260,9 @@ class InvocationHookService:
         except BaseException as exc:
             operation_error = exc
             operation_traceback = exc.__traceback__
+            failure_metadata = invocation_failure_metadata(exc)
+            if failure_metadata is not None:
+                results = [failure_metadata]
             if not isinstance(exc, Exception):
                 failed = 0
                 interrupted = True

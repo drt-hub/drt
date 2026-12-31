@@ -72,6 +72,28 @@ def test_service_runs_end_after_operation_failure_without_replacing_it() -> None
     ]
 
 
+@pytest.mark.parametrize("metadata_attribute", ["_drt_sync_failure", "_drt_hook_failure"])
+def test_service_uses_failure_metadata_for_end_hook_counts(
+    metadata_attribute: str,
+) -> None:
+    calls: list[dict[str, Any]] = []
+    service = _service(calls)
+    error = RuntimeError("sync failed after delivery")
+    setattr(
+        error,
+        metadata_attribute,
+        {"rows_synced": 7, "rows_skipped": 2},
+    )
+
+    with pytest.raises(RuntimeError, match="after delivery"):
+        service.execute(lambda: (_ for _ in ()).throw(error), summarize=_summary)
+
+    end_call = calls[-1]
+    assert end_call["phase"] == "on_run_end"
+    assert end_call["rows_synced"] == 7
+    assert end_call["status"] == "failed"
+
+
 def test_service_skips_both_phases_for_dry_run() -> None:
     calls: list[dict[str, Any]] = []
     service = _service(calls, dry_run=True)

@@ -977,6 +977,48 @@ class TestDagsterDrtResourceRun:
 
         assert mock_hooks.return_value.end.call_args.kwargs["interrupted"] is True
 
+    def test_run_passes_failed_sync_metadata_to_project_end_hook(self, tmp_path: Path) -> None:
+        """A raised sync still reports rows delivered before the failure."""
+        project = _setup_project(tmp_path)
+        from dagster_drt.assets import drt_assets
+        from dagster_drt.resource import DagsterDrtResource
+
+        @drt_assets(project_dir=project)
+        def my_syncs(context, drt: DagsterDrtResource):
+            yield from drt.run(context=context)
+
+        ctx = _make_mock_context(my_syncs)
+        resource = DagsterDrtResource(project_dir=str(project), allow_hooks=True)
+        failure = RuntimeError("observer failed after delivery")
+        failure._drt_sync_failure = {"rows_synced": 7, "rows_skipped": 2}
+
+        with (
+            patch(_P_LOAD_PROJECT) as mock_proj,
+            patch(_P_LOAD_PROFILE),
+            patch(_P_GET_SOURCE),
+            patch(_P_GET_DEST),
+            patch(_P_RUN_SYNC) as mock_run,
+            patch(_P_BUILD_STATE_BUNDLE),
+            patch(_P_LOAD_SYNCS) as mock_load_syncs,
+            patch("drt.engine.invocation.InvocationHookService") as mock_hooks,
+        ):
+            mock_proj.return_value = MagicMock(
+                profile="local", on_run_start=[object()], on_run_end=[object()]
+            )
+            mock_sync = MagicMock()
+            mock_sync.name = "test_sync"
+            mock_sync.sync.dlq = None
+            mock_load_syncs.return_value = [mock_sync]
+            mock_run.side_effect = failure
+
+            with pytest.raises(RuntimeError, match="observer failed"):
+                list(resource.run(context=ctx))
+
+        end_call = mock_hooks.return_value.end.call_args
+        assert end_call is not None
+        assert end_call.args[0] == [{"rows_synced": 7, "rows_skipped": 2}]
+        assert end_call.kwargs["invocation_completed"] is False
+
     def test_run_missing_sync_warns(self, tmp_path: Path) -> None:
         """Resource.run() should warn when sync not found for an asset key."""
         project = _setup_project(tmp_path)
