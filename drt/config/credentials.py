@@ -65,6 +65,9 @@ class OtelConfig(BaseModel):
     endpoint: str | None = None
     service_name: str = "drt"
     headers: dict[str, str] = Field(default_factory=dict)
+    # ``None`` means use the standard OTEL_EXPORTER_OTLP_* protocol
+    # environment variables. The effective default remains gRPC.
+    protocol: str | None = None
     span_processor: Literal["batch", "simple"] = "batch"
 
 

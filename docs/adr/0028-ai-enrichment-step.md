@@ -1252,11 +1252,14 @@ outcome of a sync. The current tracer already falls back to no-op when the
 extra/configuration is unavailable and catches exporter initialization and
 shutdown errors; the AI code must preserve that property.
 
-The current drt exporter is OTLP/gRPC, while Langfuse's current ingestion
-documentation says gRPC is not supported. Therefore direct drt-to-Langfuse
-export is **not verified by this amendment** and should not be advertised as
-working: it needs an OTLP/HTTP exporter or an operator-managed collector
-bridge, which is a separate implementation choice. Langfuse documentation
+drt now supports opt-in OTLP/HTTP protobuf export alongside the unchanged
+OTLP/gRPC default. Langfuse's current ingestion documentation says gRPC is
+not supported, so direct drt-to-Langfuse export remains **not verified live by
+this amendment** and must not be advertised as a verified integration. Use the
+standard OTLP/HTTP signal endpoint and header variables, or the additive drt
+protocol setting, only after verifying the exact path and authentication for
+the operator's deployment. An operator-managed collector bridge remains a
+valid alternative. Langfuse documentation
 also shows different authentication examples across its endpoint and
 migration pages (Basic auth in the endpoint guide; Bearer plus project-id in
 the migration example), so the exact headers must be verified for the

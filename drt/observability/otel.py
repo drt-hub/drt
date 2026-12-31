@@ -34,6 +34,9 @@ logger = logging.getLogger("drt.observability.otel")
 _DEFAULT_SERVICE_NAME = "drt"
 _TRACER_SCOPE = "drt.observability"
 _METER_SCOPE = "drt.observability"
+_DEFAULT_OTLP_PROTOCOL = "grpc"
+_HTTP_PROTOBUF_PROTOCOL = "http/protobuf"
+_SUPPORTED_OTLP_PROTOCOLS = {_DEFAULT_OTLP_PROTOCOL, _HTTP_PROTOBUF_PROTOCOL}
 
 
 @dataclass
@@ -51,6 +54,25 @@ class _ProviderState:
 
 _STATE = _ProviderState()
 _LOCK = threading.Lock()
+
+
+@dataclass(frozen=True)
+class _SignalSettings:
+    endpoint: str | None
+    headers: dict[str, str]
+    protocol: str
+    # Standard OTLP uses the generic endpoint as a base and appends the signal
+    # path. A signal-specific endpoint is already complete and must be used as
+    # supplied.
+    endpoint_is_signal_specific: bool = False
+
+
+@dataclass(frozen=True)
+class _OtelSettings:
+    traces: _SignalSettings
+    metrics: _SignalSettings
+    service_name: str
+    span_processor: str
 
 
 class _FallbackNoOpSpan:
@@ -148,19 +170,67 @@ def _parse_otlp_headers_env(raw: str | None) -> dict[str, str]:
 
 def _resolve_otel_settings(
     observability_raw: dict[str, Any] | None,
-) -> tuple[str | None, str, dict[str, str], str]:
+) -> _OtelSettings:
     if observability_raw is not None:
         config = ObservabilityConfig.model_validate(observability_raw)
+        configured_protocol = config.otel.protocol
+        trace_protocol = configured_protocol or (
+            os.environ.get("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL")
+            or os.environ.get("OTEL_EXPORTER_OTLP_PROTOCOL")
+            or _DEFAULT_OTLP_PROTOCOL
+        )
+        metric_protocol = configured_protocol or (
+            os.environ.get("OTEL_EXPORTER_OTLP_METRICS_PROTOCOL")
+            or os.environ.get("OTEL_EXPORTER_OTLP_PROTOCOL")
+            or _DEFAULT_OTLP_PROTOCOL
+        )
         return (
-            config.otel.endpoint,
-            config.otel.service_name or _DEFAULT_SERVICE_NAME,
-            dict(config.otel.headers),
-            config.otel.span_processor,
+            _OtelSettings(
+                traces=_SignalSettings(
+                    endpoint=config.otel.endpoint,
+                    headers=dict(config.otel.headers),
+                    protocol=trace_protocol,
+                ),
+                metrics=_SignalSettings(
+                    endpoint=config.otel.endpoint,
+                    headers=dict(config.otel.headers),
+                    protocol=metric_protocol,
+                ),
+                service_name=config.otel.service_name or _DEFAULT_SERVICE_NAME,
+                span_processor=config.otel.span_processor,
+            )
         )
 
     endpoint = os.environ.get("OTEL_EXPORTER_OTLP_ENDPOINT")
-    headers = _parse_otlp_headers_env(os.environ.get("OTEL_EXPORTER_OTLP_HEADERS"))
-    return endpoint, _DEFAULT_SERVICE_NAME, headers, "batch"
+
+    def signal_settings(signal: str) -> _SignalSettings:
+        endpoint_name = f"OTEL_EXPORTER_OTLP_{signal.upper()}_ENDPOINT"
+        headers_name = f"OTEL_EXPORTER_OTLP_{signal.upper()}_HEADERS"
+        protocol_name = f"OTEL_EXPORTER_OTLP_{signal.upper()}_PROTOCOL"
+        signal_endpoint = os.environ.get(endpoint_name)
+        signal_headers = (
+            _parse_otlp_headers_env(os.environ.get(headers_name))
+            if headers_name in os.environ
+            else _parse_otlp_headers_env(os.environ.get("OTEL_EXPORTER_OTLP_HEADERS"))
+        )
+        signal_protocol = (
+            os.environ.get(protocol_name)
+            or os.environ.get("OTEL_EXPORTER_OTLP_PROTOCOL")
+            or _DEFAULT_OTLP_PROTOCOL
+        )
+        return _SignalSettings(
+            endpoint=signal_endpoint or endpoint,
+            headers=signal_headers,
+            protocol=signal_protocol,
+            endpoint_is_signal_specific=bool(signal_endpoint),
+        )
+
+    return _OtelSettings(
+        traces=signal_settings("traces"),
+        metrics=signal_settings("metrics"),
+        service_name=_DEFAULT_SERVICE_NAME,
+        span_processor="batch",
+    )
 
 
 def _expand_headers(headers: dict[str, str]) -> dict[str, str]:
@@ -184,6 +254,58 @@ def _normalize_endpoint(endpoint: str) -> tuple[str, bool]:
     # Scheme-less endpoints (e.g. "localhost:4317") are returned as-is with
     # insecure=False, which means default TLS — the correct gRPC OTLP convention.
     return endpoint, False
+
+
+def _normalize_http_endpoint(endpoint: str, signal: str, *, signal_specific: bool) -> str:
+    """Return an OTLP/HTTP endpoint using the standard signal path rules."""
+    if signal_specific:
+        return endpoint
+
+    parsed = urlparse(endpoint)
+    if parsed.scheme not in {"http", "https"} or not parsed.netloc:
+        raise ValueError(
+            "OTLP/HTTP endpoints must include an http:// or https:// scheme; "
+            f"got an invalid endpoint for {signal}"
+        )
+
+    path = parsed.path.rstrip("/") + f"/v1/{signal}"
+    return parsed._replace(path=path).geturl()
+
+
+def _validate_protocol(protocol: str) -> str:
+    if protocol not in _SUPPORTED_OTLP_PROTOCOLS:
+        supported = ", ".join(sorted(repr(value) for value in _SUPPORTED_OTLP_PROTOCOLS))
+        raise ValueError(
+            f"Unsupported OTLP protocol {protocol!r}; supported values are {supported}"
+        )
+    return protocol
+
+
+def _exporter_module(protocol: str, *, signal: str) -> str:
+    if protocol == _DEFAULT_OTLP_PROTOCOL:
+        transport = "grpc"
+    else:
+        transport = "http"
+    return f"opentelemetry.exporter.otlp.proto.{transport}.{signal}_exporter"
+
+
+def _create_exporter(
+    exporter_class: Any,
+    settings: _SignalSettings,
+    *,
+    signal: str,
+    headers: dict[str, str],
+) -> Any:
+    if settings.protocol == _HTTP_PROTOBUF_PROTOCOL:
+        endpoint = _normalize_http_endpoint(
+            settings.endpoint or "",
+            signal,
+            signal_specific=settings.endpoint_is_signal_specific,
+        )
+        return exporter_class(endpoint=endpoint, headers=headers or None)
+
+    endpoint, insecure = _normalize_endpoint(settings.endpoint or "")
+    return exporter_class(endpoint=endpoint, headers=headers or None, insecure=insecure)
 
 
 def _load_noop_tracer_and_meter() -> tuple[Tracer, Meter]:
@@ -315,60 +437,78 @@ def _initialize_if_needed() -> None:
             return
 
         observability_raw = _load_observability_block()
-        endpoint, service_name, headers, span_processor = _resolve_otel_settings(observability_raw)
-        if not endpoint:
+        settings = _resolve_otel_settings(observability_raw)
+        if not settings.traces.endpoint and not settings.metrics.endpoint:
             _STATE.tracer, _STATE.meter = _load_noop_tracer_and_meter()
             _STATE.initialized = True
             return
 
         try:
+            trace_protocol = (
+                _validate_protocol(settings.traces.protocol)
+                if settings.traces.endpoint
+                else _DEFAULT_OTLP_PROTOCOL
+            )
+            metric_protocol = (
+                _validate_protocol(settings.metrics.protocol)
+                if settings.metrics.endpoint
+                else _DEFAULT_OTLP_PROTOCOL
+            )
             trace_api = importlib.import_module("opentelemetry.trace")
             metrics_api = importlib.import_module("opentelemetry.metrics")
             resources_mod = importlib.import_module("opentelemetry.sdk.resources")
-            trace_sdk = importlib.import_module("opentelemetry.sdk.trace")
-            trace_export_mod = importlib.import_module("opentelemetry.sdk.trace.export")
-            trace_exporter_mod = importlib.import_module(
-                "opentelemetry.exporter.otlp.proto.grpc.trace_exporter"
-            )
-            metrics_sdk = importlib.import_module("opentelemetry.sdk.metrics")
-            metric_export_mod = importlib.import_module("opentelemetry.sdk.metrics.export")
-            metric_exporter_mod = importlib.import_module(
-                "opentelemetry.exporter.otlp.proto.grpc.metric_exporter"
-            )
+            resource = resources_mod.Resource.create({"service.name": settings.service_name})
 
-            headers = _expand_headers(headers)
-            endpoint, insecure = _normalize_endpoint(endpoint)
-            resource = resources_mod.Resource.create({"service.name": service_name})
+            trace_provider = None
+            meter_provider = None
 
-            tracer_exporter = trace_exporter_mod.OTLPSpanExporter(
-                endpoint=endpoint,
-                headers=headers or None,
-                insecure=insecure,
-            )
-            trace_provider = trace_sdk.TracerProvider(resource=resource)
-            # BatchSpanProcessor (default) exports on a background thread, off
-            # the sync's critical path — so per-batch spans (#619) don't block
-            # the run thread on a synchronous gRPC export per span. "simple"
-            # restores synchronous export for local debugging (#658).
-            if span_processor == "simple":
-                processor = trace_export_mod.SimpleSpanProcessor(tracer_exporter)
-            else:
-                processor = trace_export_mod.BatchSpanProcessor(tracer_exporter)
-            trace_provider.add_span_processor(processor)
+            if settings.traces.endpoint:
+                trace_sdk = importlib.import_module("opentelemetry.sdk.trace")
+                trace_export_mod = importlib.import_module("opentelemetry.sdk.trace.export")
+                trace_exporter_mod = importlib.import_module(
+                    _exporter_module(trace_protocol, signal="trace")
+                )
+                trace_headers = _expand_headers(settings.traces.headers)
+                tracer_exporter = _create_exporter(
+                    trace_exporter_mod.OTLPSpanExporter,
+                    settings.traces,
+                    signal="traces",
+                    headers=trace_headers,
+                )
+                trace_provider = trace_sdk.TracerProvider(resource=resource)
+                # BatchSpanProcessor (default) exports on a background thread, off
+                # the sync's critical path — so per-batch spans (#619) don't block
+                # the run thread on a synchronous gRPC export per span. "simple"
+                # restores synchronous export for local debugging (#658).
+                if settings.span_processor == "simple":
+                    processor = trace_export_mod.SimpleSpanProcessor(tracer_exporter)
+                else:
+                    processor = trace_export_mod.BatchSpanProcessor(tracer_exporter)
+                trace_provider.add_span_processor(processor)
 
-            metric_exporter = metric_exporter_mod.OTLPMetricExporter(
-                endpoint=endpoint,
-                headers=headers or None,
-                insecure=insecure,
-            )
-            metric_reader = metric_export_mod.PeriodicExportingMetricReader(metric_exporter)
-            meter_provider = metrics_sdk.MeterProvider(
-                resource=resource,
-                metric_readers=[metric_reader],
-            )
+            if settings.metrics.endpoint:
+                metrics_sdk = importlib.import_module("opentelemetry.sdk.metrics")
+                metric_export_mod = importlib.import_module("opentelemetry.sdk.metrics.export")
+                metric_exporter_mod = importlib.import_module(
+                    _exporter_module(metric_protocol, signal="metric")
+                )
+                metric_headers = _expand_headers(settings.metrics.headers)
+                metric_exporter = _create_exporter(
+                    metric_exporter_mod.OTLPMetricExporter,
+                    settings.metrics,
+                    signal="metrics",
+                    headers=metric_headers,
+                )
+                metric_reader = metric_export_mod.PeriodicExportingMetricReader(metric_exporter)
+                meter_provider = metrics_sdk.MeterProvider(
+                    resource=resource,
+                    metric_readers=[metric_reader],
+                )
 
-            trace_api.set_tracer_provider(trace_provider)
-            metrics_api.set_meter_provider(meter_provider)
+            if trace_provider is not None:
+                trace_api.set_tracer_provider(trace_provider)
+            if meter_provider is not None:
+                metrics_api.set_meter_provider(meter_provider)
 
             _STATE.tracer = trace_api.get_tracer(_TRACER_SCOPE)
             _STATE.meter = metrics_api.get_meter(_METER_SCOPE)
@@ -383,6 +523,9 @@ def _initialize_if_needed() -> None:
             atexit.register(shutdown_telemetry)
         except ImportError:
             _warn_once("OTEL extras are unavailable; falling back to no-op tracing.")
+            _STATE.tracer, _STATE.meter = _load_noop_tracer_and_meter()
+        except ValueError as exc:
+            _warn_once(f"{exc}; falling back to no-op tracing.")
             _STATE.tracer, _STATE.meter = _load_noop_tracer_and_meter()
         except Exception:
             _warn_once("Failed to initialize OTEL exporters; falling back to no-op tracing.")

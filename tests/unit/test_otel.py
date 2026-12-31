@@ -82,6 +82,18 @@ class _FakeOTLPMetricExporter:
         self.insecure = insecure
 
 
+class _FakeHTTPSpanExporter:
+    def __init__(self, *, endpoint: str, headers: dict[str, str] | None) -> None:
+        self.endpoint = endpoint
+        self.headers = headers
+
+
+class _FakeHTTPMetricExporter:
+    def __init__(self, *, endpoint: str, headers: dict[str, str] | None) -> None:
+        self.endpoint = endpoint
+        self.headers = headers
+
+
 class _FakeTraceApi:
     def __init__(self) -> None:
         self.providers: list[Any] = []
@@ -257,6 +269,95 @@ def test_get_tracer_uses_env_fallback_when_observability_block_missing(
     assert exporter.headers == {"Authorization": "Bearer secret"}
 
 
+def test_http_protobuf_config_adds_standard_signal_paths(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(
+        otel,
+        "_load_observability_block",
+        lambda _config_dir=None: {
+            "otel": {
+                "endpoint": "https://collector.example.test/otlp",
+                "protocol": "http/protobuf",
+                "headers": {"Authorization": "Bearer secret"},
+            }
+        },
+    )
+
+    monkeypatch.setattr(
+        otel.importlib,
+        "import_module",
+        _build_fake_import(_FakeTraceApi(), _FakeMetricsApi(), _FakeResourceModule()),
+    )
+
+    tracer = otel.get_tracer()
+    meter = otel.get_meter()
+
+    trace_exporter = tracer.provider.span_processors[0].exporter
+    metric_exporter = meter.provider.metric_readers[0].exporter
+    assert isinstance(trace_exporter, _FakeHTTPSpanExporter)
+    assert trace_exporter.endpoint == "https://collector.example.test/otlp/v1/traces"
+    assert trace_exporter.headers == {"Authorization": "Bearer secret"}
+    assert isinstance(metric_exporter, _FakeHTTPMetricExporter)
+    assert metric_exporter.endpoint == "https://collector.example.test/otlp/v1/metrics"
+    assert metric_exporter.headers == {"Authorization": "Bearer secret"}
+
+
+def test_signal_env_protocol_endpoint_and_headers_override_global_values(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.example.test/base")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/protobuf")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "x-global=global-secret")
+    monkeypatch.setenv(
+        "OTEL_EXPORTER_OTLP_TRACES_ENDPOINT",
+        "https://traces.example.test/custom-path",
+    )
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_PROTOCOL", "grpc")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_TRACES_HEADERS", "x-trace=trace-secret")
+
+    monkeypatch.setattr(
+        otel.importlib,
+        "import_module",
+        _build_fake_import(_FakeTraceApi(), _FakeMetricsApi(), _FakeResourceModule()),
+    )
+
+    tracer = otel.get_tracer()
+    meter = otel.get_meter()
+    trace_exporter = tracer.provider.span_processors[0].exporter
+    metric_exporter = meter.provider.metric_readers[0].exporter
+
+    assert isinstance(trace_exporter, _FakeOTLPSpanExporter)
+    assert trace_exporter.endpoint == "traces.example.test/custom-path"
+    assert trace_exporter.insecure is False
+    assert trace_exporter.headers == {"x-trace": "trace-secret"}
+    assert isinstance(metric_exporter, _FakeHTTPMetricExporter)
+    assert metric_exporter.endpoint == "http://collector.example.test/base/v1/metrics"
+    assert metric_exporter.headers == {"x-global": "global-secret"}
+
+
+def test_unsupported_protocol_is_clear_and_does_not_log_headers(
+    monkeypatch: pytest.MonkeyPatch,
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_ENDPOINT", "http://collector.example.test")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_PROTOCOL", "http/json")
+    monkeypatch.setenv("OTEL_EXPORTER_OTLP_HEADERS", "authorization=Bearer do-not-log")
+    monkeypatch.setattr(
+        otel,
+        "_load_noop_tracer_and_meter",
+        lambda: (otel._FallbackNoOpTracer(), otel._FallbackNoOpMeter()),
+    )
+
+    with caplog.at_level("WARNING"):
+        tracer = otel.get_tracer()
+
+    assert isinstance(tracer, otel._FallbackNoOpTracer)
+    messages = " ".join(record.message for record in caplog.records)
+    assert "Unsupported OTLP protocol 'http/json'" in messages
+    assert "do-not-log" not in messages
+
+
 def test_get_tracer_falls_back_when_exporter_init_fails(
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
@@ -426,6 +527,12 @@ def _build_fake_import(
             ),
             "opentelemetry.exporter.otlp.proto.grpc.metric_exporter": SimpleNamespace(
                 OTLPMetricExporter=_FakeOTLPMetricExporter,
+            ),
+            "opentelemetry.exporter.otlp.proto.http.trace_exporter": SimpleNamespace(
+                OTLPSpanExporter=_FakeHTTPSpanExporter,
+            ),
+            "opentelemetry.exporter.otlp.proto.http.metric_exporter": SimpleNamespace(
+                OTLPMetricExporter=_FakeHTTPMetricExporter,
             ),
         }
         return mapping[name]
