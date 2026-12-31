@@ -1,191 +1,87 @@
 # Fan out one model to multiple destinations
 
-The supported fan-out pattern is one independently named sync per destination.
-Give every leg the same `model` and tag, then select the tag when you want to
-run the legs together:
-
-```bash
-drt run --select tag:customer_fanout
-```
-
-Each leg remains an ordinary sync. That is important: its destination config,
-progress, failures, retries, and operational history are unambiguous even when
-another leg succeeds or fails differently.
-
-## Define one sync per destination
-
-For example, these two files activate the same dbt model into two independent
-file destinations. `file` is used here so the configuration is runnable
-without credentials; the pattern is the same for SaaS, queue, and database
-destinations.
+The supported fan-out pattern is **N ordinary syncs**: give each destination a
+unique sync name, repeat the same `model`, and share a tag.
 
 ```yaml
-# syncs/active_customers_to_csv.yml
-name: active_customers_to_csv
-tags: [customer_fanout]
+# syncs/customers_to_csv.yml
+name: customers_to_csv
+tags: [customers_fanout]
 model: ref('active_customers')
 
 destination:
   type: file
-  path: ./output/active_customers.csv
+  path: ./output/customers.csv
   format: csv
 
 sync:
   mode: full
-  batch_size: 100
-  on_error: fail
 ```
 
-```yaml
-# syncs/active_customers_to_jsonl.yml
-name: active_customers_to_jsonl
-tags: [customer_fanout]
-model: ref('active_customers')
-
-destination:
-  type: file
-  path: ./output/active_customers.jsonl
-  format: jsonl
-
-sync:
-  mode: full
-  batch_size: 100
-  on_error: fail
-```
-
-Validate and run both legs:
+Create another sync with the same `model` and `tags`, but a different `name`
+and destination. Then run both legs with:
 
 ```bash
-drt validate --strict
-drt run --select tag:customer_fanout
+drt run --select tag:customers_fanout
 ```
 
-The zero-credential [fan-out example](../../examples/fan-out/) contains this
-configuration as a complete mini-project.
+## Minimal runnable example
 
-## One model, independent reads
-
-Each selected sync resolves and reads its model independently. Two legs mean
-two source queries; drt does not extract once and broadcast a shared snapshot.
-`--threads 2` can make those queries overlap, but it does not combine them.
-
-If every destination must see an identical source snapshot, materialize the
-model as a table (or another stable warehouse relation) before running the
-fan-out, and do not rebuild it until all legs finish. For dbt, run or build the
-model first and use the same exact ref in every sync:
-
-```yaml
-model: ref('active_customers')
-```
-
-drt resolves that ref through `target/manifest.json`. Keep the compiled dbt
-artifact at that default project-relative path for ordinary model resolution:
+The repository includes this example in [`examples/fan-out`](../../examples/fan-out/).
+It uses a real local DuckDB source and two file destinations, so it needs no
+service credentials:
 
 ```bash
-dbt build --select active_customers
-drt validate --strict
-drt run --select tag:customer_fanout
+cd examples/fan-out
+pip install 'drt-core[duckdb]'
+mkdir -p .demo-home/.drt data
+cp profiles.yml.example .demo-home/.drt/profiles.yml
+python -c "import duckdb; duckdb.connect('data/source.duckdb').close()"
+env HOME="$PWD/.demo-home" drt validate
+env HOME="$PWD/.demo-home" drt run --select tag:customer_fanout --threads 2
 ```
 
-An ephemeral model or a query over changing base tables can return different
-rows to different legs. Tags do not add snapshot isolation.
+The two syncs execute the same model against DuckDB and write
+`output/active_customers.csv` and `output/active_customers.jsonl`.
 
-## Progress and recovery belong to each leg
+## State and failure isolation
 
-The sync name is the durable identity. Each fan-out leg has its own:
+Each sync is its own recovery unit. State, incremental watermark, history,
+dead-letter queue, retry target, and idempotency namespace are keyed by the
+sync name. There is no group watermark: one successful leg never advances a
+failed or lagging leg.
 
-- latest state and run status;
-- incremental watermark;
-- dead-letter queue (when `sync.dlq.enabled: true`);
-- run history (when history is enabled); and
-- idempotency-ledger namespace (when the configured state backend provides
-  the ledger).
-
-There is no group watermark. For incremental fan-out, every leg reads from and
-advances its own cursor. A leg that falls behind resumes from its own
-watermark; another leg's success cannot advance it.
-
-### Partial failure
-
-Fan-out is not atomic. If `active_customers_to_csv` succeeds and
-`active_customers_to_jsonl` fails, the CSV write and its persisted progress are
-not rolled back. The JSONL leg retains its own recovery position.
-
-Choose the recovery command for the work you intend to repeat:
+Fan-out is not atomic. If the CSV leg succeeds and the JSONL leg fails, drt
+does not roll back the CSV write. Retry or re-run the failed leg by name:
 
 ```bash
-# Re-run syncs whose last persisted status is not success.
-drt run --failed
-
-# Re-extract and run exactly one leg.
 drt run --select active_customers_to_jsonl
-
-# Replay only that leg's persisted dead-letter rows; do not re-read the model.
-drt retry active_customers_to_jsonl
+drt retry active_customers_to_jsonl  # only rows already in its DLQ
 ```
 
-`--failed` uses the last persisted status. A fatal exception can happen before
-a new status is persisted, so use `--select <leg>` when you know exactly which
-leg must be re-extracted. `drt retry <leg>` only applies to records already in
-that leg's enabled DLQ.
+`drt run --failed` uses persisted status, but a fatal exception can happen
+before a new status is saved. Use `--select <sync-name>` when the exact leg is
+known.
 
-An ordinary `drt run` with no `--select` starts from every sync in the project.
-It therefore runs every fan-out leg again, including legs that already
-succeeded (and it also runs unrelated project syncs unless excluded). Use
-destination-native upsert or idempotency behavior when repeat delivery is a
-concern.
+## Tags and threads
 
-## Concurrency and shared destination quotas
-
-The default is one worker. Add threads only when the source and destinations
-can safely handle concurrent work:
+`--select tag:customers_fanout` selects the tagged syncs; it does not create a
+new group or dependency. With `--threads N`, selected syncs may run
+concurrently:
 
 ```bash
-drt run --select tag:customer_fanout --threads 2
+drt run --select tag:customers_fanout --threads 2
 ```
 
-Within one drt process, destination requests that resolve to the same
-connector `rate_limit_key()` share one limiter bucket. The key represents the
-real quota holder—for example, an API host, portal, integration token, or
-workspace depending on the connector. If matching keys request different
-rates, the strictest positive rate and smallest burst win.
+Each leg still performs its own source query. drt does not extract once and
+broadcast a shared snapshot, cache extracted rows for other legs, or guarantee
+that changing source tables are observed identically. Materialize a stable
+model before the run if that matters.
 
-This coordination covers `--threads`; separate drt processes do not coordinate
-by default. Confirm that legs sharing a vendor quota also resolve to the same
-connector quota key, and size source concurrency independently because rate
-limiting does not reduce the number of source queries. See [Rate
-limiting](rate-limiting.md) for configuration and the cross-process boundary.
+## What drt does not do
 
-## What this pattern does not provide
-
-drt-core deliberately has no:
-
-- `destinations:` list on a sync;
-- fan-out group construct beyond ordinary tags;
-- shared extraction or cached broadcast between legs;
-- cross-destination transaction or rollback; or
-- `depends_on` graph or dependency scheduler.
-
-A tag is a selection label, not a new execution or recovery unit. Do not infer
-ordering from a shared tag, model lineage, or sync filename order. In
-particular, `--threads` may run selected legs concurrently.
-
-## When you need ordering
-
-Put each drt sync in an orchestrator task and declare the dependency there.
-The orchestrator decides whether to block, retry, or continue after an upstream
-failure; drt keeps responsibility for each sync's source-to-destination work
-and recovery state.
-
-- [dagster-drt](../../integrations/dagster-drt/) exposes drt syncs as Dagster
-  assets with dependencies, subsetting, and observability.
-- [Using drt with Airflow](using-with-airflow.md) shows one sync per Airflow
-  task and task-to-task ordering.
-- [Using drt with Prefect](using-with-prefect.md) shows the equivalent task and
-  flow integration.
-- [CI/CD integration](ci-cd-integration.md) covers explicit CI workflows; for a
-  small serial chain, separate `drt run --select <sync>` commands with `&&` so
-  a failed upstream command prevents the downstream write.
-
-Do not use `drt run --select tag:<name>` as a dependency graph. It selects the
-set of syncs to attempt; it does not create edges between them.
+This pattern provides no `destinations:` list, shared watermark, cross-
+destination transaction/rollback, or dependency scheduler. A shared tag and
+filename order do not establish ordering. Put dependencies, retries, and
+blocking rules in an orchestrator such as Dagster, Airflow, Prefect, or CI;
+each task should invoke one ordinary drt sync.
