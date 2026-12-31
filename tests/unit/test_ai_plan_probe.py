@@ -103,7 +103,10 @@ def test_model_only_sees_the_rows_that_were_checked(
     assert client.generated == 1
 
 
-def test_managed_table_destination_is_refused_before_the_model(tmp_path: Path) -> None:
+@pytest.mark.parametrize("option", [{"manage_table": True}, {"on_schema_change": "ignore"}])
+def test_managed_table_destination_is_refused_before_the_model(
+    tmp_path: Path, option: dict[str, object]
+) -> None:
     client = FakeAiClient(estimated_tokens=1)
     sync = SyncConfig.model_validate(
         {
@@ -115,7 +118,7 @@ def test_managed_table_destination_is_refused_before_the_model(tmp_path: Path) -
                 "table": "out",
                 "mode": "merge",
                 "upsert_key": ["id"],
-                "manage_table": True,
+                **option,
             },
             "sync": {"ai": _ai(prompt="classify {{ row.id }}")},
         }

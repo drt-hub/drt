@@ -1046,7 +1046,8 @@ can still become unavailable if the final reviewed payload crosses that
 remaining limit. `row.ai` is an object, so DuckDB destinations cannot be planned
 with `--generate-ai`; `drt run` still writes to them.
 
-`manage_table: true` destinations are not supported with `--generate-ai` yet. The
+Destinations with `manage_table: true`, `on_schema_change` or `version_column` are
+not supported with `--generate-ai` yet. The
 source is read once, so the rows that were checked are the rows the model sees.
 
 The review prints at most 50 rows and shortens values over 500 characters. It

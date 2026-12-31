@@ -1915,11 +1915,15 @@ def run_sync(
     ai_config = sync.sync.ai
     if generate_ai and ai_config is not None:
         ensure_ai_review_write_policy(sync.sync)
-        if getattr(sync.destination, "manage_table", False):
+        configured = getattr(sync.destination, "model_fields_set", set())
+        if getattr(sync.destination, "manage_table", False) or (
+            {"on_schema_change", "version_column"} & configured
+        ):
             # Table preparation and schema validation run at write time, after
             # the model has been paid for, so they cannot be checked here.
             raise ValueError(
-                "--generate-ai does not support manage_table destinations yet. "
+                "--generate-ai does not support destinations with manage_table, "
+                "on_schema_change or version_column yet. "
                 "No model call was made."
             )
         # The pre-generation checks must not depend on the caller having set a cap.
