@@ -25,10 +25,11 @@ version: "0.1"
 profile: local
 ```
 
-Create the local destination file and its target table:
+Create the local destination file and its target table. The primary key makes
+the destination merge idempotent if the sync is ever rerun:
 
 ```bash
-python -c "import duckdb; from pathlib import Path; Path('data').mkdir(exist_ok=True); c=duckdb.connect('data/ai-first-run.duckdb'); c.execute('CREATE TABLE IF NOT EXISTS main.enriched_customers (customer_id INTEGER, email VARCHAR, annual_value INTEGER, ai JSON)'); c.close()"
+python -c "import duckdb; from pathlib import Path; Path('data').mkdir(exist_ok=True); c=duckdb.connect('data/ai-first-run.duckdb'); c.execute('CREATE TABLE IF NOT EXISTS main.enriched_customers (customer_id INTEGER PRIMARY KEY, email VARCHAR, annual_value INTEGER, ai JSON)'); c.close()"
 ```
 
 Create `syncs/enrich_customers.yml`:
@@ -46,6 +47,8 @@ destination:
   type: duckdb
   database: ./data/ai-first-run.duckdb
   table: main.enriched_customers
+  mode: merge
+  upsert_key: [customer_id]
 
 sync:
   mode: full
@@ -64,11 +67,13 @@ sync:
     max_rows: 3
     max_input_tokens: 1000
     max_output_tokens: 128
+    skip_unchanged: true
+    key: customer_id
     auth:
       api_key_env: ANTHROPIC_API_KEY
 ```
 
-## Check before sending
+## Review without writing destination rows
 
 From the directory containing `drt_project.yml`:
 
@@ -84,27 +89,41 @@ run:
 drt run --select enrich_customers --dry-run --verbose
 ```
 
-The dry-run extracts rows, renders bounded prompt previews, and calls the
-provider's input-token counting endpoint so it can report an estimate. It does
-not call the generation endpoint, create AI output, or write destination rows.
+For a realtime AI step, this dry-run extracts the source rows, renders bounded
+prompt previews, and calls the provider's input-token counting endpoint so it
+can report an estimate and check the AI guards. With Anthropic, that is the
+`messages.count_tokens` endpoint; it is not a generation request. The dry-run
+does not call `generate`, create `row.ai` output, call `destination.load`, write
+destination rows, or advance the watermark. It can still contact the provider
+and may write the normal `target/drt/run_results.json` run artifact. Use
+`drt validate` when you want a config-only check with no source extraction or
+provider call.
 
-## Run a few rows, then send
+`drt plan` is not an AI preview: the current command rejects syncs with
+`sync.ai` and never calls the model. `drt test` and `drt test --dry-run` are
+not alternatives for this sync either: the current AI execution gate rejects
+both before destination tests run. In general, `drt test --dry-run` only
+previews configured post-sync destination tests; it does not extract source
+rows or render AI prompts, and this example defines no destination tests.
 
-The config has three inline rows. To sample a larger source safely, use the
-existing run limit; it freezes watermarks for that invocation:
+## Send once
 
-```bash
-drt run --select enrich_customers --limit 3
-```
-
-After reviewing the result, send the rows with the normal run:
+The config already has exactly three inline rows. Do not use `--limit` as a
+review step: it is a real run that generates model output and writes rows (it
+only prevents the watermark from advancing). Run the sync once after reviewing:
 
 ```bash
 drt run --select enrich_customers
 ```
 
-The real run generates one structured result per eligible row and writes the
-enriched rows to `main.enriched_customers`.
+This one real run generates one structured result per eligible row and writes
+the enriched rows to `main.enriched_customers`. Do not blindly rerun it: a
+rerun can call the model again and append duplicates in an append-only
+destination. This example uses `destination.mode: merge` with the
+`customer_id` primary key, so destination rows converge instead of duplicating;
+`sync.ai.skip_unchanged` also reuses successful cached output for unchanged
+`customer_id` values instead of generating it again. A changed prompt, model,
+output schema, or deleted local AI cache can still cause another model call.
 
 ## Keep the spend bounded
 
