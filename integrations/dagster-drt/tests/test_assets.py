@@ -354,7 +354,7 @@ class TestLegacyDrtAssets:
             patch(_P_RUN_SYNC) as mock_run,
             patch(_P_BUILD_STATE_BUNDLE) as mock_bundle,
         ):
-            mock_proj.return_value = MagicMock(profile="local")
+            mock_proj.return_value = MagicMock(profile="local", on_run_start=[], on_run_end=[])
             mock_proj.return_value.state.audit_trail.fields = ["id"]
             mock_proj.return_value.state.audit_trail.retain_days = 30
             mock_run.return_value = _FakeSyncResult(success=1)
@@ -517,6 +517,7 @@ class _FakeSyncResult:
     success: int = 10
     failed: int = 0
     skipped: int = 0
+    interrupted: bool = False
     errors: list[str] = field(default_factory=list)
     row_errors: list = field(default_factory=list)
     duration_seconds: float | None = 1.23
@@ -572,7 +573,7 @@ class TestDagsterDrtResourceRun:
             patch(_P_BUILD_STATE_BUNDLE),
             patch(_P_LOAD_SYNCS) as mock_load_syncs,
         ):
-            mock_proj.return_value = MagicMock(profile="local")
+            mock_proj.return_value = MagicMock(profile="local", on_run_start=[], on_run_end=[])
             mock_sync = MagicMock()
             mock_sync.name = "test_sync"
             mock_sync.sync.dlq = None
@@ -619,7 +620,7 @@ class TestDagsterDrtResourceRun:
             patch(_P_BUILD_STATE_BUNDLE) as mock_bundle,
             patch(_P_LOAD_SYNCS) as mock_load_syncs,
         ):
-            mock_proj.return_value = MagicMock(profile="local")
+            mock_proj.return_value = MagicMock(profile="local", on_run_start=[], on_run_end=[])
             mock_sync = MagicMock()
             mock_sync.name = "test_sync"
             mock_sync.sync.dlq = None
@@ -662,7 +663,7 @@ class TestDagsterDrtResourceRun:
             patch(_P_BUILD_STATE_BUNDLE) as mock_bundle,
             patch(_P_LOAD_SYNCS) as mock_load_syncs,
         ):
-            mock_proj.return_value = MagicMock(profile="local")
+            mock_proj.return_value = MagicMock(profile="local", on_run_start=[], on_run_end=[])
             mock_sync = MagicMock()
             mock_sync.name = "test_sync"
             mock_sync.sync.dlq = None
@@ -704,7 +705,7 @@ class TestDagsterDrtResourceRun:
             patch(_P_BUILD_STATE_BUNDLE) as mock_bundle,
             patch(_P_LOAD_SYNCS) as mock_load_syncs,
         ):
-            mock_proj.return_value = MagicMock(profile="local")
+            mock_proj.return_value = MagicMock(profile="local", on_run_start=[], on_run_end=[])
             mock_proj.return_value.state.audit_trail.fields = ["id"]
             mock_proj.return_value.state.audit_trail.retain_days = 30
             mock_sync = MagicMock()
@@ -752,7 +753,7 @@ class TestDagsterDrtResourceRun:
             patch(_P_BUILD_STATE_BUNDLE),
             patch(_P_LOAD_SYNCS) as mock_load_syncs,
         ):
-            mock_proj.return_value = MagicMock(profile="local")
+            mock_proj.return_value = MagicMock(profile="local", on_run_start=[], on_run_end=[])
             mock_proj.return_value.history.enabled = False
             mock_sync = MagicMock()
             mock_sync.name = "test_sync"
@@ -787,7 +788,7 @@ class TestDagsterDrtResourceRun:
             patch(_P_BUILD_STATE_BUNDLE),
             patch(_P_LOAD_SYNCS) as mock_load_syncs,
         ):
-            mock_proj.return_value = MagicMock(profile="local")
+            mock_proj.return_value = MagicMock(profile="local", on_run_start=[], on_run_end=[])
             mock_a = MagicMock()
             mock_a.name = "a"
             mock_a.sync.dlq = None
@@ -826,7 +827,7 @@ class TestDagsterDrtResourceRun:
             patch(_P_BUILD_STATE_BUNDLE),
             patch(_P_LOAD_SYNCS) as mock_load_syncs,
         ):
-            mock_proj.return_value = MagicMock(profile="local")
+            mock_proj.return_value = MagicMock(profile="local", on_run_start=[], on_run_end=[])
             mock_sync = MagicMock()
             mock_sync.name = "test_sync"
             mock_sync.sync.dlq = None
@@ -863,7 +864,7 @@ class TestDagsterDrtResourceRun:
             patch(_P_BUILD_STATE_BUNDLE),
             patch(_P_LOAD_SYNCS) as mock_load_syncs,
         ):
-            mock_proj.return_value = MagicMock(profile="local")
+            mock_proj.return_value = MagicMock(profile="local", on_run_start=[], on_run_end=[])
             mock_sync = MagicMock()
             mock_sync.name = "test_sync"
             mock_sync.sync.dlq = None
@@ -874,6 +875,149 @@ class TestDagsterDrtResourceRun:
 
         assert mock_run.call_args.kwargs["allow_hooks"] is True
         assert mock_run.call_args.kwargs["allow_ai_execution"] is True
+
+    def test_run_executes_project_hooks_once_for_one_resource_invocation(
+        self, tmp_path: Path
+    ) -> None:
+        """A multi-asset Dagster call has one project-hook lifecycle."""
+        project = _setup_project(tmp_path, TWO_SYNCS)
+        from dagster_drt.assets import drt_assets
+        from dagster_drt.resource import DagsterDrtResource
+
+        @drt_assets(project_dir=project)
+        def my_syncs(context, drt: DagsterDrtResource):
+            yield from drt.run(context=context)
+
+        ctx = _make_mock_context(
+            my_syncs,
+            selected_keys={AssetKey("drt_a"), AssetKey("drt_b")},
+        )
+        resource = DagsterDrtResource(project_dir=str(project), allow_hooks=True)
+
+        with (
+            patch(_P_LOAD_PROJECT) as mock_proj,
+            patch(_P_LOAD_PROFILE),
+            patch(_P_GET_SOURCE),
+            patch(_P_GET_DEST),
+            patch(_P_RUN_SYNC) as mock_run,
+            patch(_P_BUILD_STATE_BUNDLE),
+            patch(_P_LOAD_SYNCS) as mock_load_syncs,
+            patch("drt.engine.invocation.InvocationHookService") as mock_hooks,
+        ):
+            mock_proj.return_value = MagicMock(
+                profile="local",
+                on_run_start=[object()],
+                on_run_end=[object()],
+            )
+            mock_a = MagicMock(name="a")
+            mock_a.name = "a"
+            mock_a.sync.dlq = None
+            mock_b = MagicMock(name="b")
+            mock_b.name = "b"
+            mock_b.sync.dlq = None
+            mock_load_syncs.return_value = [mock_a, mock_b]
+            mock_run.return_value = _FakeSyncResult(success=1)
+
+            list(resource.run(context=ctx))
+
+        mock_hooks.return_value.start.assert_called_once_with()
+        mock_hooks.return_value.end.assert_called_once()
+        assert mock_run.call_count == 2
+        assert all(
+            call.kwargs["allow_project_run_hooks"] is True for call in mock_run.call_args_list
+        )
+
+    @pytest.mark.parametrize("cancelled", [False, True])
+    def test_run_reports_interruption_to_project_end_hook(
+        self, tmp_path: Path, cancelled: bool
+    ) -> None:
+        """Result interruption and Dagster cancellation both reach on_run_end."""
+        project = _setup_project(tmp_path)
+        from dagster_drt.assets import drt_assets
+        from dagster_drt.resource import DagsterDrtResource
+
+        @drt_assets(project_dir=project)
+        def my_syncs(context, drt: DagsterDrtResource):
+            yield from drt.run(context=context)
+
+        ctx = _make_mock_context(my_syncs)
+        resource = DagsterDrtResource(project_dir=str(project), allow_hooks=True)
+
+        with (
+            patch(_P_LOAD_PROJECT) as mock_proj,
+            patch(_P_LOAD_PROFILE),
+            patch(_P_GET_SOURCE),
+            patch(_P_GET_DEST),
+            patch(_P_RUN_SYNC) as mock_run,
+            patch(_P_BUILD_STATE_BUNDLE),
+            patch(_P_LOAD_SYNCS) as mock_load_syncs,
+            patch("drt.engine.invocation.InvocationHookService") as mock_hooks,
+        ):
+            mock_proj.return_value = MagicMock(
+                profile="local", on_run_start=[object()], on_run_end=[object()]
+            )
+            mock_sync = MagicMock()
+            mock_sync.name = "test_sync"
+            mock_sync.sync.dlq = None
+            mock_load_syncs.return_value = [mock_sync]
+            if cancelled:
+                from dagster import DagsterExecutionInterruptedError
+
+                mock_run.side_effect = DagsterExecutionInterruptedError()
+            else:
+                mock_run.return_value = _FakeSyncResult(interrupted=True)
+
+            if cancelled:
+                from dagster import DagsterExecutionInterruptedError
+
+                with pytest.raises(DagsterExecutionInterruptedError):
+                    list(resource.run(context=ctx))
+            else:
+                list(resource.run(context=ctx))
+
+        assert mock_hooks.return_value.end.call_args.kwargs["interrupted"] is True
+
+    def test_run_passes_failed_sync_metadata_to_project_end_hook(self, tmp_path: Path) -> None:
+        """A raised sync still reports rows delivered before the failure."""
+        project = _setup_project(tmp_path)
+        from dagster_drt.assets import drt_assets
+        from dagster_drt.resource import DagsterDrtResource
+
+        @drt_assets(project_dir=project)
+        def my_syncs(context, drt: DagsterDrtResource):
+            yield from drt.run(context=context)
+
+        ctx = _make_mock_context(my_syncs)
+        resource = DagsterDrtResource(project_dir=str(project), allow_hooks=True)
+        failure = RuntimeError("observer failed after delivery")
+        failure._drt_sync_failure = {"rows_synced": 7, "rows_skipped": 2}
+
+        with (
+            patch(_P_LOAD_PROJECT) as mock_proj,
+            patch(_P_LOAD_PROFILE),
+            patch(_P_GET_SOURCE),
+            patch(_P_GET_DEST),
+            patch(_P_RUN_SYNC) as mock_run,
+            patch(_P_BUILD_STATE_BUNDLE),
+            patch(_P_LOAD_SYNCS) as mock_load_syncs,
+            patch("drt.engine.invocation.InvocationHookService") as mock_hooks,
+        ):
+            mock_proj.return_value = MagicMock(
+                profile="local", on_run_start=[object()], on_run_end=[object()]
+            )
+            mock_sync = MagicMock()
+            mock_sync.name = "test_sync"
+            mock_sync.sync.dlq = None
+            mock_load_syncs.return_value = [mock_sync]
+            mock_run.side_effect = failure
+
+            with pytest.raises(RuntimeError, match="observer failed"):
+                list(resource.run(context=ctx))
+
+        end_call = mock_hooks.return_value.end.call_args
+        assert end_call is not None
+        assert end_call.args[0] == [{"rows_synced": 7, "rows_skipped": 2}]
+        assert end_call.kwargs["invocation_completed"] is False
 
     def test_run_missing_sync_warns(self, tmp_path: Path) -> None:
         """Resource.run() should warn when sync not found for an asset key."""
@@ -895,7 +1039,7 @@ class TestDagsterDrtResourceRun:
             patch(_P_BUILD_STATE_BUNDLE),
             patch(_P_LOAD_SYNCS) as mock_load_syncs,
         ):
-            mock_proj.return_value = MagicMock(profile="local")
+            mock_proj.return_value = MagicMock(profile="local", on_run_start=[], on_run_end=[])
             # Return empty sync list — sync won't be found.
             mock_load_syncs.return_value = []
 
@@ -927,7 +1071,7 @@ class TestDagsterDrtResourceRun:
             patch(_P_BUILD_STATE_BUNDLE),
             patch(_P_LOAD_SYNCS) as mock_load_syncs,
         ):
-            mock_proj.return_value = MagicMock(profile="local")
+            mock_proj.return_value = MagicMock(profile="local", on_run_start=[], on_run_end=[])
             mock_sync = MagicMock()
             mock_sync.name = "test_sync"
             mock_sync.sync.dlq = None
@@ -974,7 +1118,7 @@ class TestDagsterDrtResourceRun:
             patch(_P_BUILD_STATE_BUNDLE),
             patch(_P_LOAD_SYNCS) as mock_load_syncs,
         ):
-            mock_proj.return_value = MagicMock(profile="local")
+            mock_proj.return_value = MagicMock(profile="local", on_run_start=[], on_run_end=[])
             mock_sync = MagicMock()
             mock_sync.name = "test_sync"
             mock_sync.sync.dlq = None
@@ -1014,7 +1158,7 @@ class TestDagsterDrtResourceRun:
             patch(_P_LOAD_SYNCS) as mock_load_syncs,
             patch("drt.cli.main._get_watermark_storage") as mock_wm,
         ):
-            mock_proj.return_value = MagicMock(profile="local")
+            mock_proj.return_value = MagicMock(profile="local", on_run_start=[], on_run_end=[])
             mock_sync = MagicMock()
             mock_sync.name = "test_sync"
             mock_sync.sync.dlq = None
@@ -1103,7 +1247,7 @@ class TestDagsterDrtResourceRun:
             patch(_P_BUILD_STATE_BUNDLE),
             patch(_P_LOAD_SYNCS) as mock_load_syncs,
         ):
-            mock_proj.return_value = MagicMock(profile="local")
+            mock_proj.return_value = MagicMock(profile="local", on_run_start=[], on_run_end=[])
             mock_sync = MagicMock()
             mock_sync.name = "test_sync"
             mock_sync.model = "SELECT * FROM source_users WHERE updated_at > '{{ cursor_value }}'"
@@ -1134,7 +1278,7 @@ class TestDagsterDrtResourceRun:
             patch(_P_BUILD_STATE_BUNDLE),
             patch(_P_LOAD_SYNCS) as mock_load_syncs,
         ):
-            mock_proj.return_value = MagicMock(profile="local")
+            mock_proj.return_value = MagicMock(profile="local", on_run_start=[], on_run_end=[])
             mock_sync = MagicMock()
             mock_sync.name = "test_sync"
             mock_sync.model = "SELECT * FROM source_users"
@@ -1172,7 +1316,7 @@ class TestDagsterDrtResourceRun:
             patch(_P_BUILD_STATE_BUNDLE),
             patch(_P_LOAD_SYNCS, return_value=[]),
         ):
-            mock_proj.return_value = MagicMock(profile="local")
+            mock_proj.return_value = MagicMock(profile="local", on_run_start=[], on_run_end=[])
             with pytest.raises(ValueError, match="sync_names is required"):
                 list(resource.run(context=context))
 
