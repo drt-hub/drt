@@ -1915,6 +1915,13 @@ def run_sync(
     ai_config = sync.sync.ai
     if generate_ai and ai_config is not None:
         ensure_ai_review_write_policy(sync.sync)
+        if getattr(sync.destination, "manage_table", False):
+            # Table preparation and schema validation run at write time, after
+            # the model has been paid for, so they cannot be checked here.
+            raise ValueError(
+                "--generate-ai does not support manage_table destinations yet. "
+                "No model call was made."
+            )
         # The pre-generation checks must not depend on the caller having set a cap.
         if sync.sync._plan_payload_max_rows is None:
             sync.sync._plan_payload_max_rows = 10_000
@@ -3747,6 +3754,19 @@ def _run_sync_body(
     # for REST/file sources and avoids per-dialect LIMIT/TOP SQL rendering).
     if extract_limit is not None:
         records_iter = islice(records_iter, extract_limit)
+
+    # A reviewed plan reads the source once: the rows that pass the checks are
+    # exactly the rows the model sees, even if the source changes meanwhile.
+    reviewed_rows: list[dict[str, Any]] | None = None
+    if generate_ai and sync.sync.ai is not None:
+        cap = sync.sync._plan_payload_max_rows or 10_000
+        reviewed_rows = list(islice(records_iter, cap + 1))
+        if len(reviewed_rows) > cap:
+            raise ValueError(
+                f"exact replay payload has more than {cap} rows; --max-payload-rows is "
+                f"{cap}. No model call was made."
+            )
+        records_iter = iter(reviewed_rows)
     new_cursor_value: str | None = last_cursor_value
     is_staged = isinstance(destination, StagedDestination)
     staged_count = 0
@@ -3968,7 +3988,9 @@ def _run_sync_body(
                     total_result.failed += 1
                     total_result.errors.append(preflight_contract_error)
                 elif not contract_failed and not ai_batch_resume:
-                    records_iter = _reextract_for_ai()
+                    records_iter = (
+                        iter(reviewed_rows) if reviewed_rows is not None else _reextract_for_ai()
+                    )
                     if extract_limit is not None:
                         records_iter = islice(records_iter, extract_limit)
                 if (not dry_run or generate_ai) and not ai_batch_resume:
