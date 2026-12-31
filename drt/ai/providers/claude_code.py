@@ -505,6 +505,17 @@ def _unknown_option(stderr: bytes) -> bool:
     )
 
 
+def _unknown_option_name(stderr: bytes) -> str | None:
+    text = stderr.decode("utf-8", errors="replace")
+    match = re.search(
+        r"(?:unknown|unrecognized|invalid)\s+(?:option|flag|argument)\s*[:=]?\s*"
+        r"['\"`]?((?:--?)[A-Za-z0-9][A-Za-z0-9_-]*)",
+        text,
+        re.IGNORECASE,
+    )
+    return match.group(1) if match is not None else None
+
+
 def _login_refreshing(stderr: bytes) -> bool:
     return _RELOGIN_MESSAGE.search(stderr.decode("utf-8", errors="replace")) is not None
 
@@ -714,7 +725,6 @@ class ClaudeCodeAdapter(AiClient):
                     "--disable-slash-commands",
                     "--strict-mcp-config",
                     "--setting-sources",
-                    "--max-turns",
                     "--permission-mode",
                 }
                 if flag in help_text_decoded
@@ -727,7 +737,6 @@ class ClaudeCodeAdapter(AiClient):
                 "--strict-mcp-config",
                 "--disable-slash-commands",
                 "--tools",
-                "--max-turns",
                 "--permission-mode",
             }
             if not required <= supported:
@@ -777,7 +786,6 @@ class ClaudeCodeAdapter(AiClient):
                 "--disable-slash-commands",
                 "--strict-mcp-config",
                 "--setting-sources",
-                "--max-turns",
                 "--permission-mode",
             }
         )
@@ -988,6 +996,14 @@ class ClaudeCodeAdapter(AiClient):
             return served(AiOutcome("invalid_output", error_category="output_too_large"))
 
         if process.returncode != 0:
+            unknown_option = _unknown_option_name(child_output.stderr)
+            if unknown_option is not None and unknown_option in argv:
+                raise AiProviderError(
+                    "Claude Code rejected a configured CLI option before sending the prompt.",
+                    request_sent=False,
+                    status_code=400,
+                    error_code="invalid_cli_option",
+                )
             if _login_refreshing(child_output.stderr):
                 # The child was launched, so this diagnostic does not prove
                 # that the request was never sent. Keep it as a row-level DLQ

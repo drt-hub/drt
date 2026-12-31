@@ -57,16 +57,19 @@ if probe_name == "help":
             if mode == "old_no_session"
             else "--no-session-persistence --output-format --json-schema "
             "--tools --disable-slash-commands --strict-mcp-config "
-            "--setting-sources --max-turns --permission-mode"
+            "--setting-sources --permission-mode"
             if mode == "minimal_help"
             else "--no-session-persistence --output-format --json-schema "
             "--model --effort --max-budget-usd --safe-mode --restricted --tools "
             "--disallowedTools --disable-slash-commands --strict-mcp-config "
-            "--setting-sources --max-turns --permission-mode --permission-prompts "
+            "--setting-sources --permission-mode --permission-prompts "
             "--settings --mcp-config"
         )
     )
     sys.exit(0)
+if mode == "unknown_max_turns" and "--max-turns" in sys.argv[1:]:
+    print("error: unknown option '--max-turns'", file=sys.stderr)
+    sys.exit(2)
 if mode == "close_stdin":
     sys.exit(0)
 if mode == "replace_after_launch":
@@ -460,6 +463,20 @@ def test_claude_code_post_launch_unknown_option_is_delivery_unknown(
     outcome = ClaudeCodeAdapter().generate(_request(binary))
 
     assert outcome == AiOutcome("delivery_unknown", error_category="process_exit")
+
+
+def test_claude_code_unknown_max_turns_is_fatal_before_model_request(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    binary, record_path = _binary(tmp_path, monkeypatch, "unknown_max_turns")
+    adapter = ClaudeCodeAdapter()
+
+    with pytest.raises(AiProviderError) as error:
+        adapter.generate(_request(binary))
+
+    assert error.value.request_sent is False
+    assert adapter.classify_error(error.value, request_sent=False) == "fatal"
+    assert not record_path.exists()
 
 
 def test_claude_code_binary_without_session_flag_is_rejected_before_request(

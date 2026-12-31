@@ -484,8 +484,11 @@ the required CLI isolation flags `--setting-sources project`,
 `--permission-mode dontAsk`. drt sets
 `CLAUDE_CODE_SKIP_PROMPT_HISTORY=1` as an additional session-history guard.
 The provider checks `claude --version` and `claude --help` before the first
-model request and refuses a binary that does not document every required flag
-with `claude binary too old: upgrade`. The provider is serialized to one child
+model request and refuses a binary that does not document the required
+isolation and structured-output flags with `claude binary too old: upgrade`.
+`--max-turns 1` is still passed on every invocation, but is not required to
+appear in `claude --help` because current Claude Code accepts it without
+listing it there. The provider is serialized to one child
 process at a time; `sync.ai.concurrency` defaults to 1 for this provider and
 cannot exceed 4. This limit is local to one drt process; it does not coordinate
 separate drt processes that share the same Claude login. Those processes can
