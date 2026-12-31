@@ -440,6 +440,20 @@ def test_ai_output_columns_are_schema_bound_and_default_ai_is_preserved() -> Non
 
 
 @pytest.mark.parametrize(
+    ("output_columns", "message"),
+    [
+        ({" ": "ai_label"}, "property names"),
+        ({"label": " "}, "destination columns"),
+    ],
+)
+def test_ai_output_columns_reject_blank_property_and_destination_names(
+    output_columns: dict[str, str], message: str
+) -> None:
+    with pytest.raises(ValueError, match=message):
+        _sync(**_ai(output_columns=output_columns))
+
+
+@pytest.mark.parametrize(
     "overrides",
     [
         {"output_columns": {"label": "name"}},
@@ -553,7 +567,25 @@ def test_ai_output_columns_are_retained_in_destination_dlq(tmp_path: Path) -> No
     assert dead_letter.record == {"name": "Ada", "ai_label": "safe"}
 
 
-def test_ai_output_columns_reach_managed_table_preparation(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    ("property_schema", "output", "expected_type"),
+    [
+        ({"type": "string"}, "safe", "string"),
+        ({"type": "integer"}, 1, "integer"),
+        ({"type": "number"}, 1.5, "number"),
+        ({"type": "boolean"}, True, "boolean"),
+        ({"type": "array", "items": {"type": "string"}}, ["safe"], "json"),
+        ({"type": "object", "properties": {"nested": {"type": "integer"}}}, {"nested": 1}, "json"),
+        ({"type": ["string", "null"]}, "safe", "json"),
+        ({}, "safe", "json"),
+    ],
+)
+def test_ai_output_columns_reach_managed_table_preparation(
+    tmp_path: Path,
+    property_schema: dict[str, Any],
+    output: Any,
+    expected_type: str,
+) -> None:
     from drt.destinations.base import TablePreparation
 
     class _ManagedDestination(_Destination):
@@ -593,6 +625,7 @@ def test_ai_output_columns_reach_managed_table_preparation(tmp_path: Path) -> No
             "sync": {
                 "ai": _ai(
                     prompt="classify {{ row.name }}",
+                    output_schema={"type": "object", "properties": {"label": property_schema}},
                     output_columns={"label": "ai_label"},
                 )
             },
@@ -605,14 +638,14 @@ def test_ai_output_columns_reach_managed_table_preparation(tmp_path: Path) -> No
         destination,
         BigQueryProfile(type="bigquery", project="p", dataset="d"),
         tmp_path,
-        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"})),
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": output})),
         allow_ai_execution=True,
     )
 
     assert destination.prepared == [
-        {"id": 1, "name": "Ada", "ai": {"label": "safe"}, "ai_label": "safe"}
+        {"id": 1, "name": "Ada", "ai": {"label": output}, "ai_label": output}
     ]
-    assert destination.source_types["ai_label"] == "string"
+    assert destination.source_types["ai_label"] == expected_type
 
 
 @pytest.mark.parametrize(
