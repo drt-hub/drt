@@ -320,6 +320,7 @@ def _sync_runs(entries: list[HistoryEntry], redact: bool) -> tuple[SyncRun, ...]
                 # A person's name: same opt-in as the other redacted labels (#696).
                 approved_by=None if redact else e.approved_by,
                 exact=e.exact,
+                hook_outcomes=tuple(dict(outcome) for outcome in e.hook_outcomes),
             )
         )
     return tuple(runs)
@@ -574,6 +575,14 @@ def build_manifest(
                 manage_table=manage_table,
                 on_schema_change=on_schema_change,
                 sources=relations,
+                pre_extract_configured=bool(
+                    sync_cfg.sync.hooks is not None and sync_cfg.sync.hooks.pre_extract
+                )
+                or None,
+                post_load_configured=bool(
+                    sync_cfg.sync.hooks is not None and sync_cfg.sync.hooks.post_load
+                )
+                or None,
             )
         )
 
@@ -711,7 +720,7 @@ def _omit_hook_sql(raw: str, parsed: dict[str, Any]) -> tuple[str, bool]:
     safe = copy.deepcopy(parsed)
     safe_hooks = safe["sync"]["hooks"]
     hook_sql_nodes: set[int] = set()
-    for phase in ("pre_extract", "post_load"):
+    for phase in ("pre_extract", "post_load", "on_run_start", "on_run_end"):
         statements = safe_hooks.get(phase)
         if not isinstance(statements, list):
             continue

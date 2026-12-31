@@ -7,6 +7,8 @@ from typing import Any, Literal
 
 from drt.config.hooks import HookPhase, HookStatement, HookStatus, render_hook_sql
 from drt.config.profiles import ProfileConfigLike
+from drt.observability import get_tracer
+from drt.observability.otel import safe_start_as_current_span
 from drt.sources.base import (
     HookExecutionStatement,
     HookStatementOutcome,
@@ -41,6 +43,7 @@ def run_project_hook(
 
     if not is_sql_hook_capable(source):
         outcome = HookStatementOutcome(phase, 1, "failed", 0.0, "unsupported_source_capability")
+        _record_hook_span(outcome)
         raise SqlHookExecutionError(outcome) from None
 
     rendered: list[HookExecutionStatement] = []
@@ -58,23 +61,41 @@ def run_project_hook(
             outcome = HookStatementOutcome(
                 phase, index, "failed", 0.0, f"render:{type(exc).__name__}"
             )
+            _record_hook_span(outcome)
             raise SqlHookExecutionError(outcome) from None
         rendered.append(HookExecutionStatement(sql, statement.timeout_seconds))
 
     try:
         outcomes = source.execute_hook(rendered, profile, {"phase": phase}, query_tags)
     except SqlHookExecutionError as exc:
-        raise SqlHookExecutionError(_safe_outcome(exc, phase=phase, index=1)) from None
+        outcome = _safe_outcome(exc, phase=phase, index=1)
+        _record_hook_span(outcome)
+        raise SqlHookExecutionError(outcome) from None
     except Exception as exc:
         outcome = HookStatementOutcome(phase, 1, "failed", 0.0, type(exc).__name__)
+        _record_hook_span(outcome)
         raise SqlHookExecutionError(outcome) from None
     except BaseException:
         raise
 
     if not _valid_outcomes(outcomes, len(rendered), phase):
         outcome = HookStatementOutcome(phase, 1, "failed", 0.0, "hook_outcome_invalid")
+        _record_hook_span(outcome)
         raise SqlHookExecutionError(outcome) from None
+    for outcome in outcomes:
+        _record_hook_span(outcome)
     return outcomes
+
+
+def _record_hook_span(outcome: HookStatementOutcome) -> None:
+    """Emit only bounded hook metadata; tracing must never affect execution."""
+    with safe_start_as_current_span(get_tracer(), "drt.sync.hook") as span:
+        span.set_attribute("hook.phase", outcome.phase)
+        span.set_attribute("hook.statement_index", outcome.index)
+        span.set_attribute("hook.status", outcome.status)
+        span.set_attribute("hook.duration_seconds", outcome.duration_seconds)
+        if outcome.error_code is not None:
+            span.set_attribute("hook.error_code", outcome.error_code)
 
 
 def _valid_outcomes(outcomes: object, statement_count: int, phase: HookPhase) -> bool:
