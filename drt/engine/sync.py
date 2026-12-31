@@ -684,9 +684,7 @@ def _reject_reserved_ai_fields(
             name
             for record in records
             for name in record
-            if name == "ai"
-            or name.startswith("ai.")
-            or (reserve_ai_failed and name == "ai_failed")
+            if name == "ai" or name.startswith("ai.") or (reserve_ai_failed and name == "ai_failed")
         }
     )
     if reserved:
@@ -979,9 +977,7 @@ def _ai_output_is_valid(output: Any, schema: dict[str, Any]) -> bool:
     return bool(Draft202012Validator(schema).is_valid(output))
 
 
-def _ai_safe_record(
-    record: dict[str, Any], ai_config: Any | None
-) -> dict[str, Any]:
+def _ai_safe_record(record: dict[str, Any], ai_config: Any | None) -> dict[str, Any]:
     """Keep model output out of the generic destination DLQ payload."""
     if ai_config is None:
         return record
@@ -3835,7 +3831,7 @@ def _run_sync_body(
                 narrative_prompt_file.metadata
                 if narrative_prompt_file is not None
                 else {"kind": "inline"}
-    )
+            )
     else:
         ai_prompt_metadata = None
     ai_identity_fields = _ai_identity_fields(ai_config, sync.destination) if ai_config else None
