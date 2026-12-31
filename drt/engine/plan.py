@@ -309,6 +309,19 @@ def _entry_sort_key(entry: PlanEntry) -> tuple[int, str, str, str, str]:
 
 
 AI_REVIEW_ROWS = 50
+AI_REVIEW_VALUE_LIMIT = 500
+
+
+def _bounded_ai_review_value(value: Any) -> tuple[Any, bool]:
+    rendered = json.dumps(value, sort_keys=True, default=str, separators=(",", ":"))
+    shortened = len(rendered) > AI_REVIEW_VALUE_LIMIT
+    if shortened:
+        rendered = f"{rendered[: AI_REVIEW_VALUE_LIMIT - 3]}..."
+    try:
+        bounded = json.loads(rendered)
+    except json.JSONDecodeError:
+        bounded = rendered
+    return bounded, shortened
 
 
 def build_plan(
@@ -462,20 +475,18 @@ def build_plan(
             record_key = key(record)
             if _canonical(record_key) not in changed_keys:
                 continue
-            rendered = json.dumps(review_value, sort_keys=True, default=str, separators=(",", ":"))
             plan.ai_review_total += 1
             if len(plan.ai_review) >= AI_REVIEW_ROWS:
                 continue
-            if len(rendered) > 500:
+            bounded, shortened = _bounded_ai_review_value(review_value)
+            if shortened:
                 plan.ai_review_shortened += 1
-                rendered = f"{rendered[:497]}..."
-            try:
-                bounded = json.loads(rendered)
-            except json.JSONDecodeError:
-                bounded = rendered
             item: dict[str, Any] = {"key": record_key, review_field: bounded}
             if review_field == "ai" and mapped_review:
-                item["output_columns"] = mapped_review
+                bounded_mapped, mapped_shortened = _bounded_ai_review_value(mapped_review)
+                if mapped_shortened:
+                    plan.ai_review_shortened += 1
+                item["output_columns"] = bounded_mapped
             plan.ai_review.append(item)
     if guards is not None:
         plan.guards_configured = guards.model_dump(exclude_none=True)
@@ -902,9 +913,13 @@ def render_markdown(plan: Plan) -> str:
     if plan.ai_review:
         lines += ["", "AI output review (sensitive):", "", "| Key | output |", "|---|---|"]
         for item in plan.ai_review:
+            rendered_value = _code(
+                json.dumps(_ai_review_value(item), sort_keys=True, default=str),
+                AI_REVIEW_VALUE_LIMIT,
+            )
             lines.append(
                 f"| {_code(json.dumps(item['key'], sort_keys=True, default=str))} | "
-                f"{_code(json.dumps(_ai_review_value(item), sort_keys=True, default=str), 500)} |"
+                f"{rendered_value} |"
             )
         lines += [f"**{note}**" for note in _ai_review_notes(plan)]
     for trip in plan.guard_trips:

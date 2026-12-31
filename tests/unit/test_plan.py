@@ -296,6 +296,26 @@ def test_realtime_ai_review_renders_mapped_output_columns() -> None:
     assert "safe" in render_markdown(plan)
 
 
+def test_realtime_ai_review_bounds_mapped_output_columns_in_all_renders() -> None:
+    secret = "x" * 600
+    plan = build_plan(
+        _diff(),
+        **_BASE,
+        ai_realtime={"status": "generated"},
+        ai_review_rows=[{"id": 3, "ai": {"label": "safe"}, "ai_label": secret}],
+        ai_output_columns={"label": "ai_label"},
+    )
+
+    mapped = plan.ai_review[0]["output_columns"]
+    assert isinstance(mapped, str)
+    assert len(mapped) == 500
+    assert mapped.endswith("...")
+    assert plan.ai_review_shortened == 1
+    for rendered in (render_text(plan), render_markdown(plan)):
+        assert secret not in rendered
+        assert "SHORTENED: 1 shown value(s)" in rendered
+
+
 def test_markdown_lists_actions() -> None:
     diff = _diff(added=[{"id": 7}], updated=[], deleted=[])
     text = render_markdown(build_plan(diff, **_BASE))
