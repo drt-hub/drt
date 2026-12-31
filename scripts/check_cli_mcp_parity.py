@@ -121,6 +121,18 @@ UNMAPPED_COMMANDS: dict[str, str] = {
         "agent-orchestration primitive: it reports what is installed in the "
         "environment, which an agent can neither change nor act on mid-session"
     ),
+    "ai-batch status": (
+        "operator-only recovery diagnostic for a non-idempotent provider batch; "
+        "deliberately not exposed through MCP"
+    ),
+    "ai-batch resolve": (
+        "operator-only reconciliation of an ambiguous provider submission; "
+        "deliberately not exposed through MCP"
+    ),
+    "ai-batch discard": (
+        "operator-confirmed cleanup of a terminal provider batch; deliberately "
+        "not exposed through MCP"
+    ),
 }
 
 # --- Structural exclusions -------------------------------------------------

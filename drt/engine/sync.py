@@ -156,7 +156,7 @@ from drt.sources.base import (
     is_window_capable,
 )
 from drt.state.ai import AiCacheEntry, AiCacheStore, LocalAiCacheStore
-from drt.state.ai_batch import AiBatchStore, LocalAiBatchStore
+from drt.state.ai_batch import AiBatchLeaseError, AiBatchStore, LocalAiBatchStore
 from drt.state.audit_trail import AuditEntry, ComplianceAuditTrail, json_safe_audit_value
 from drt.state.dlq import (
     DeadLetter,
@@ -509,6 +509,33 @@ def batch(iterable: Iterator[Any], size: int) -> Iterator[list[Any]]:
         yield chunk
 
 
+def _missing_mask_fields(
+    record_batch: list[dict[str, Any]], mask: dict[str, Any] | None
+) -> list[str]:
+    """Return configured mask fields absent from every row in a non-empty batch."""
+    if not record_batch or not mask:
+        return []
+    return [field for field in mask if not any(field in record for record in record_batch)]
+
+
+def _ai_mask_field_error(missing_fields: list[str]) -> str:
+    """Build a content-free error for an AI mask-field mismatch."""
+    fields = ", ".join(repr(field) for field in missing_fields)
+    return (
+        "sync.ai refuses to call the model because sync.mask field(s) "
+        f"{fields} are absent from every record in the first non-empty transformed batch."
+    )
+
+
+def _mask_field_warning(missing_fields: list[str]) -> str:
+    """Build a content-free warning for a non-AI mask-field mismatch."""
+    fields = ", ".join(repr(field) for field in missing_fields)
+    return (
+        f"sync.mask field(s) {fields} are absent from every record in the first non-empty "
+        "transformed batch; those fields were not masked."
+    )
+
+
 def _preflight_ai(
     records_iter: Iterator[dict[str, Any]],
     sync: SyncConfig,
@@ -546,6 +573,7 @@ def _preflight_ai(
     contract_error: str | None = None
     contract = sync.contract if sync.columns is not None else None
     contract_checked = False
+    mask_fields_checked = False
     for raw_batch in batch(records_iter, sync.sync.batch_size):
         extracted_rows += len(raw_batch)
         record_batch = [dict(record) for record in raw_batch]
@@ -577,6 +605,11 @@ def _preflight_ai(
         )
         record_batch = apply_field_mappings(record_batch, sync.sync.field_mappings)
         _reject_reserved_ai_fields(record_batch)
+        if not mask_fields_checked and record_batch:
+            missing_mask_fields = _missing_mask_fields(record_batch, sync.sync.mask)
+            if missing_mask_fields:
+                raise ValueError(_ai_mask_field_error(missing_mask_fields))
+            mask_fields_checked = True
         identity_records = record_batch
         record_batch = apply_mask(record_batch, sync.sync.mask)
         for record, identity_record in zip(record_batch, identity_records, strict=True):
@@ -1367,6 +1400,7 @@ class _AiBatchDelivery:
     # The provider batch is fully consumed and its record can be closed.
     consumed: bool = True
     lowest_failed_cursor: str | None = None
+    lease_error: AiBatchLeaseError | None = None
 
 
 def _deliver_ai_batch_execution(
@@ -1425,6 +1459,7 @@ def _deliver_ai_batch_execution(
 
     rows = list(execution.successes)
     delivered_cursors: list[str | None] = []
+    lease_error: AiBatchLeaseError | None = None
     for chunk in batch(iter(rows), sync.sync.batch_size):
         if lifecycle is not None:
             if lifecycle.stop_requested():
@@ -1438,7 +1473,18 @@ def _deliver_ai_batch_execution(
             sync_name=sync.name,
         )
         with _stage_ctx("destination"):
-            result = destination.load(records, sync.destination, sync.sync)
+            if lifecycle is None:
+                result = destination.load(records, sync.destination, sync.sync)
+            else:
+                load_returned = False
+                try:
+                    with lifecycle.heartbeat():
+                        result = destination.load(records, sync.destination, sync.sync)
+                        load_returned = True
+                except AiBatchLeaseError as exc:
+                    if not load_returned:
+                        raise
+                    lease_error = exc
         total_result.success += result.success
         total_result.failed += result.failed
         total_result.skipped += result.skipped
@@ -1512,6 +1558,8 @@ def _deliver_ai_batch_execution(
             # Stop this delivery pass, but use the same pending outcome as
             # on_error=skip below. The paid batch must remain replayable either way.
             break
+        if lease_error is not None:
+            break
 
     lowest_failed = _lowest_cursor(failed_cursors)
     if destination_failed:
@@ -1526,6 +1574,7 @@ def _deliver_ai_batch_execution(
             notify_completion=False,
             consumed=False,
             lowest_failed_cursor=_lowest_cursor(failed_cursors),
+            lease_error=lease_error,
         )
     if ai_failures_require_replay:
         total_result.warnings.append(
@@ -1540,6 +1589,7 @@ def _deliver_ai_batch_execution(
             notify_completion=False,
             consumed=False,
             lowest_failed_cursor=lowest_failed,
+            lease_error=lease_error,
         )
     safe_cursor = durable_cursor_value
     for candidate in delivered_cursors:
@@ -1549,7 +1599,12 @@ def _deliver_ai_batch_execution(
             continue
         if safe_cursor is None or _cursor_gt(candidate, safe_cursor):
             safe_cursor = candidate
-    return _AiBatchDelivery(True, safe_cursor, lowest_failed_cursor=lowest_failed)
+    return _AiBatchDelivery(
+        True,
+        safe_cursor,
+        lowest_failed_cursor=lowest_failed,
+        lease_error=lease_error,
+    )
 
 
 class _stage_ctx:
@@ -3632,6 +3687,7 @@ def _run_sync_body(
     ai_batch_rows: list[PreparedAiBatchRow] = []
     ai_batch_resume = False
     ai_batch_lifecycle: AiBatchLifecycle | None = None
+    ai_batch_lease_error: AiBatchLeaseError | None = None
     if ai_config is not None:
         input_token_limit_enabled = False
         if ai_config.narrative is None:
@@ -3711,6 +3767,7 @@ def _run_sync_body(
     ai_safe_cursor_value: str | None = last_cursor_value
     ai_cache_seen: set[str] = set()
     ai_preflight_cache_skipped: list[int] = []
+    mask_fields_checked = False
     staged_finalize_ran = False
     window_upsert_key = (
         getattr(sync.destination, "upsert_key", None) if window_bounds is not None else None
@@ -4049,6 +4106,14 @@ def _run_sync_body(
             record_batch = apply_field_mappings(record_batch, sync.sync.field_mappings)
             if ai_config is not None:
                 _reject_reserved_ai_fields(record_batch)
+
+            if not mask_fields_checked and record_batch:
+                missing_mask_fields = _missing_mask_fields(record_batch, sync.sync.mask)
+                if missing_mask_fields:
+                    if ai_config is not None:
+                        raise ValueError(_ai_mask_field_error(missing_mask_fields))
+                    observer.on_warning(sync.name, _mask_field_warning(missing_mask_fields))
+                mask_fields_checked = True
 
             # PII masking (#427). Applied after field_mappings, so mask keys
             # reference the destination-facing (post-rename) field names.
@@ -4716,6 +4781,7 @@ def _run_sync_body(
             stream_consumed = delivery.completed
             new_cursor_value = delivery.cursor
             notify_completion = delivery.notify_completion
+            ai_batch_lease_error = delivery.lease_error
             if delivery.consumed:
                 ai_batch_lifecycle = execution.lifecycle
             interrupted = (
@@ -4742,7 +4808,11 @@ def _run_sync_body(
         assert isinstance(destination, StagedDestination)
         staged_finalize_ran = True
         with _stage_ctx("destination"):
-            finalize_result = destination.finalize(sync.destination, sync.sync)
+            if ai_batch_lifecycle is None:
+                finalize_result = destination.finalize(sync.destination, sync.sync)
+            else:
+                with ai_batch_lifecycle.heartbeat():
+                    finalize_result = destination.finalize(sync.destination, sync.sync)
         if window_bounds is not None and finalize_result.total != staged_count:
             raise RuntimeError(
                 f"Destination contract violation for sync '{sync.name}': staged finalize() "
@@ -5056,6 +5126,12 @@ def _run_sync_body(
         except BaseException as exc:
             _mark_post_load_replay_warning(exc, total_result, observer, sync.name)
             raise
+
+    if ai_batch_lease_error is not None:
+        # The destination result was already accounted for and the normal
+        # observer persistence boundary ran. Do not apply the sidecar: another
+        # worker may have acquired the lease while renewal was unavailable.
+        raise ai_batch_lease_error
 
     if ai_batch_lifecycle is not None:
         # Last on purpose: a crash before this line redelivers the paid results

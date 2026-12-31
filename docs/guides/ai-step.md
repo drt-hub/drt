@@ -18,6 +18,18 @@ configured state's atomic AI sidecar.
 Batch mode also refuses `sync.match_policy` other than `upsert`, because a
 skipped row would discard its paid result.
 
+Before any AI provider call, drt checks each configured `sync.mask` field on
+the first non-empty batch after destination lookups, `computed_fields`, and
+`field_mappings`. If a field is absent from every row in that batch, the AI
+sync fails closed and names only the configured field (never a row value), so
+a typo cannot send that column to the model. A present field whose value is
+`null` is valid. The same check applies to realtime, batch, and dry-run AI
+paths. Syncs without `sync.ai` keep their existing best-effort masking and
+emit one warning per run for a field absent from that first non-empty batch.
+A source whose rows omit a key entirely (rather than returning `null`) can be
+refused when the field only appears in later batches; return the key in every
+row, for example with an explicit column in the source query.
+
 The durable PR 2 sidecar is an additive recovery capability, separate from the
 `skip_unchanged` cache and the frozen state protocol. It stores one atomic,
 sync-scoped pending record under `.drt/state/ai-batch/` for local state, or the
@@ -69,8 +81,8 @@ recorded in the cleanup audit event.
 Both choices require bounded, non-empty actor and reason references, use a
 compare-and-swap fencing token, and write an audit event. Actor and reason
 references are limited to 256 characters. Reconciliation never submits a
-batch and is rejected from every other state. It is not exposed by a CLI in
-this PR.
+batch and is rejected from every other state. The `drt ai-batch` commands never
+call the provider.
 
 ### Anthropic batch execution
 
@@ -100,20 +112,37 @@ extraction or any AI provider call.
 
 Delivery is at-least-once into the keyed target. A crash after a destination
 write, or a lease expiring during a long load, may replay a result; the
-allowlisted keyed upsert/merge target makes that replay converge. Under
-The `ended` sidecar is marked `applied` and cleaned only after every successful
-AI result has been delivered by the destination. Any destination failure keeps
-the paid batch pending, regardless of `on_error: skip` or `on_error: fail`; the
-watermark does not advance. The next run resumes that same provider batch and
-does not submit a new paid batch. Failed rows are recorded in the DLQ and the
-run emits a pending-batch warning; fix the cause and rerun, or explicitly
-discard the sidecar only after accepting that those failed rows will not be
-delivered. There is no dedicated discard command yet: for local state, remove
-`.drt/state/ai-batch/<sync>.json`; for GCS/S3, remove the equivalent object
-through the state backend after operator review.
+allowlisted keyed upsert/merge target makes that replay converge. After a lost
+lease, delivery is still at-least-once: drt records the returned destination
+result before surfacing the lease error, but leaves the provider batch
+replayable. A hung state-store call can stall the run while that result is being
+persisted. The `ended` sidecar is marked `applied` and cleaned only after every
+successful AI result has been delivered by the destination. Any destination
+failure keeps the paid batch pending, regardless of `on_error: skip` or
+`on_error: fail`; the watermark does not advance. The next run resumes that
+same provider batch and does not submit a new paid batch.
 
-`drt run --dry-run` does not submit or poll a batch. Recovery CLI commands and
-live Anthropic smoke tests are not part of this engine slice. All automated
+#### Batch recovery
+
+- **`submission_unknown`:** check the provider batch list, then use
+  `drt ai-batch resolve <sync> --accepted <batch-id> --reason <text>` or
+  `drt ai-batch resolve <sync> --never-submitted --reason <text>`. Both ask for
+  confirmation unless `--yes` is passed. A wrong `--never-submitted` can pay
+  twice, and a wrong batch ID cannot be corrected later. These commands never
+  call Anthropic or inspect it automatically; do not delete the record by hand.
+- **Permanently failing destination rows:** rerun to retry delivery of the same
+  paid results. If the provider batch is terminal and the rows are intentionally
+  being abandoned, first confirm that no `drt run` for the sync is still active,
+  including one stalled in a state-store call. Only then use `drt ai-batch
+  discard <sync> --yes`; it scrubs the recovery manifest and permits a future
+  run to start fresh. It refuses active or ambiguous submissions. Expired
+  results require the same operator confirmation; an expired lease alone does
+  not prove that a run has stopped.
+
+`drt ai-batch status` prints only bounded state, batch ID, timestamps, counts,
+and next-action guidance; it never prints keys, prompts, or row values.
+`drt run --dry-run` does not submit or poll a batch. Recovery CLI commands do
+not submit, poll, or cancel a provider batch. All automated
 coverage uses fake clients or `httpx.MockTransport`; no paid API call is made.
 
 ```yaml
