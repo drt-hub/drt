@@ -1,6 +1,6 @@
 # AI enrichment step (`sync.ai`)
 
-Status: **realtime and the one-batch Anthropic engine execute through `drt run`**. A realtime run renders the post-mask
+Status: **realtime and the one-batch Anthropic engine execute through `drt run`**. A realtime run applies `sync.mask` to source fields before rendering the prompt, then renders the post-mask
 prompt, calls the configured Anthropic, Google Gemini, OpenAI, OpenAI-compatible,
 or experimental Claude Code provider per row, and merges the structured result
 under `row.ai`. `mode: batch` reads the complete source, persists one masked
@@ -115,6 +115,11 @@ emit one warning per run for a field absent from that first non-empty batch.
 A source whose rows omit a key entirely (rather than returning `null`) can be
 refused when the field only appears in later batches; return the key in every
 row, for example with an explicit column in the source query.
+
+`sync.mask` applies only to source-row values. It is not applied to values the
+model generates, including values copied into `output_columns`; configure the
+output schema and destination deliberately if generated values need different
+handling.
 
 The durable PR 2 sidecar is an additive recovery capability, separate from the
 `skip_unchanged` cache and the frozen state protocol. It stores one atomic,
@@ -325,6 +330,60 @@ those modes can change or delete destination rows before a failed AI row is
 known. An incremental sync also cannot use an append-only
 `destination.mode: insert`, because replay after an AI failure would duplicate
 rows; use `destination.mode: merge` with an `upsert_key` instead.
+
+### Mapping output to destination columns
+
+By default, a successful model response is delivered unchanged under the
+reserved top-level `ai` key. `output_columns` is an optional mapping from
+top-level `output_schema.properties` names to destination columns. Set
+`include_ai: false` when the nested JSON object should not also be delivered:
+
+```yaml
+sync:
+  ai:
+    output_schema:
+      type: object
+      properties:
+        segment: {type: string}
+        explanation: {type: string}
+      required: [segment, explanation]
+      additionalProperties: false
+    output_columns:
+      segment: customer_segment
+      explanation: customer_explanation
+    include_ai: false # default: true
+```
+
+Only declared top-level schema properties may be mapped. Destination names
+must be distinct and must not collide with source columns, `field_mappings`
+columns, metadata columns, keys, or the reserved `ai` namespace. These checks
+run during `drt validate`, before extraction or model spend. At runtime, drt
+also refuses a mapped target that is already present in an actual row,
+case-insensitively, before prompt rendering or token counting. Optional schema
+properties are omitted from the mapped column when the provider omits them;
+an explicit JSON `null` is delivered as `NULL`.
+
+Mapped AI columns are validated during configuration, before extraction or any
+provider call. Each mapped property must have one determinable JSON type: a
+single scalar type, an object, or an array. Nullable forms are supported when
+there is exactly one non-null type; mixed unions, `$ref`, and mixed-type
+`enum`/`const` schemas are rejected. Scalar columns retain their scalar type,
+while objects and arrays map to destination JSON. Destination-specific schema
+or type incompatibility is still detected when the generated record is sent
+to that destination. When introducing a mapping, try it with a small
+`max_rows` first.
+
+The mapping is applied consistently to fresh realtime results, validated
+`skip_unchanged` cache hits, Anthropic batch results and batch cache hits. The
+mapped columns are part of the ordinary destination record, so they also flow
+into managed-table schema reconciliation and are retained in DLQ records for
+replay. Cache sidecars continue to store the validated AI object rather than
+the destination-shaped row.
+
+drt checks the mapping against the output schema, not against the destination
+table. A column whose type cannot hold the value fails at write time, after the
+model has been called. Before a large run, try one row with
+`drt run --select <sync> --limit 1`.
 
 ### Run-level narrative snapshot and chunk/reduce seam (ADR 0032, slices 2–3)
 
@@ -849,7 +908,7 @@ sync:
     ai.explanation: explanation # not a supported nested-path mapping
 ```
 
-For a SQL destination, the current engine can persist the whole nested result
+For a SQL destination, the default engine can persist the whole nested result
 in one JSON/JSONB column when that column is configured as JSON. For example,
 PostgreSQL accepts an explicit JSON-column allowlist:
 
@@ -862,10 +921,9 @@ destination:
 ```
 
 That writes `segment` and `explanation` inside the destination's `ai` column;
-it does not create a separate `explanation` column. A dedicated SQL column
-requires a source/top-level field or a future flattening transform—neither
-`field_mappings` nor `computed_fields` can read AI output because both run
-before the AI step.
+it does not create separate columns. Use `output_columns` above when dedicated
+columns are wanted. `field_mappings` and `computed_fields` still cannot read
+AI output because both run before the AI step.
 
 Templated destinations can address the nested value after the AI merge. In a
 REST record request, use the existing `body_template` syntax and JSON-encode
@@ -971,12 +1029,12 @@ can be updated without duplicating the period row. The local, GCS, and S3
 state backends support this atomic AI sidecar; a warehouse state backend does
 not.
 
-The current output is the top-level SQL columns next to the reserved `ai`
-object, for example `total_events` beside `ai.explanation`. `sync.ai` cannot
-flatten its nested result into a dedicated SQL text column: `field_mappings`
-and `computed_fields` run before AI. Configure the destination's JSON column
-appropriately (DuckDB infers this from a pre-created `JSON` column; PostgreSQL
-uses `json_columns: [ai]`).
+The default output is the top-level SQL columns next to the reserved `ai`
+object, for example `total_events` beside `ai.explanation`. Add
+`output_columns` to copy selected properties into dedicated destination
+columns, and set `include_ai: false` to omit the nested object. Configure the
+destination's JSON column appropriately when retaining `ai` (DuckDB infers
+this from a pre-created `JSON` column; PostgreSQL uses `json_columns: [ai]`).
 
 `drt run --dry-run` renders and counts prompts without generating or writing,
 but it still calls the configured provider's token-counting endpoint for every
