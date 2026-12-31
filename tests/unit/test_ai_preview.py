@@ -20,7 +20,7 @@ from drt.config.models import (
 )
 from drt.config.sync_options import WatermarkConfig
 from drt.engine import ai_preview as ai_preview_module
-from drt.engine.ai_preview import AI_PREVIEW_HARD_MAX_ROWS, preview_ai
+from drt.engine.ai_preview import AI_PREVIEW_HARD_MAX_ROWS, AiPreviewError, preview_ai
 from drt.sources.fake import FakeSource
 from drt.state.watermark import LocalWatermarkStorage
 
@@ -88,6 +88,26 @@ def test_preview_uses_post_mask_pipeline_and_forces_output_limit(tmp_path: Path)
     assert "Ada!" in client.requests[0].prompt
     assert "[REDACTED]" in client.requests[0].prompt
     assert "ada@example.com" not in client.requests[0].prompt
+
+
+def test_preview_preparation_failure_does_not_leak_source_contents(tmp_path: Path) -> None:
+    secret = "sensitive customer text that must stay private"
+    sync = _sync(tmp_path)
+    sync.sync.computed_fields = {"derived": "{{ row.missing }}"}
+
+    with pytest.raises(AiPreviewError) as exc_info:
+        preview_ai(
+            sync,
+            FakeSource([{"id": 1, "text": secret, "name": "Ada", "email": "a@example.com"}]),
+            object(),
+            tmp_path,
+            rows=1,
+            ai_client=FakeAiClient(),
+        )
+
+    assert str(exc_info.value) == "AI input preparation failed for computed field 'derived'."
+    assert secret not in str(exc_info.value)
+    assert exc_info.value.__suppress_context__
 
 
 def test_preview_stops_consuming_source_at_requested_rows(tmp_path: Path) -> None:

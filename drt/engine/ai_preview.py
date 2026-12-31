@@ -76,6 +76,17 @@ class AiPreviewResult:
     max_output_tokens: int
 
 
+def _computed_field_name_from_error(
+    exc: Exception, computed_fields: dict[str, str] | None
+) -> str | None:
+    """The configured computed field a row error names, without quoting the row."""
+    message = str(exc)
+    for field_name in computed_fields or {}:
+        if message.startswith(f"computed_fields[{field_name!r}]:"):
+            return field_name
+    return None
+
+
 def _post_transform_rows(
     sync: SyncConfig,
     source: Any,
@@ -216,9 +227,17 @@ def _post_transform_rows(
             if not record_batch:
                 continue
 
-        record_batch, _errors = apply_computed_fields(
-            record_batch, sync.sync.computed_fields, sync.sync.on_error
-        )
+        try:
+            record_batch, _errors = apply_computed_fields(
+                record_batch, sync.sync.computed_fields, sync.sync.on_error
+            )
+        except Exception as exc:  # noqa: BLE001 - the error quotes the row
+            field_name = _computed_field_name_from_error(exc, sync.sync.computed_fields)
+            if field_name is None:
+                raise
+            raise AiPreviewError(
+                "config", f"AI input preparation failed for computed field {field_name!r}."
+            ) from None
         record_batch = apply_field_mappings(record_batch, sync.sync.field_mappings)
         _reject_reserved_ai_fields(record_batch)
         if not mask_fields_checked and record_batch:
