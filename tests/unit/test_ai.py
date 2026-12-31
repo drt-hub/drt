@@ -42,7 +42,13 @@ from drt.config.ai import AiAuthConfig, AiConfig
 from drt.config.credentials import BigQueryProfile
 from drt.config.duration import parse_duration
 from drt.config.hooks import HookStatement, SyncHooksConfig
-from drt.config.models import DestinationConfig, ProjectConfig, SyncConfig, SyncOptions
+from drt.config.models import (
+    BackfillConfig,
+    DestinationConfig,
+    ProjectConfig,
+    SyncConfig,
+    SyncOptions,
+)
 from drt.config.parser import load_syncs_safe
 from drt.destinations.base import SyncResult
 from drt.engine.sync import run_sync
@@ -139,6 +145,26 @@ class _BrokenAiCache:
     def prune(self, sync_name: str, identities: set[str]) -> None:
         del sync_name, identities
         raise OSError("cache prune failed")
+
+    def reset(self, sync_name: str) -> bool:
+        del sync_name
+        return False
+
+
+class _PutManyFailingAiCache:
+    def get(self, sync_name: str, identity: str, *, ttl_seconds: float | None) -> None:
+        del sync_name, identity, ttl_seconds
+        return None
+
+    def put(self, sync_name: str, identity: str, entry: Any) -> None:
+        del sync_name, identity, entry
+
+    def put_many(self, sync_name: str, entries: dict[str, Any]) -> None:
+        del sync_name, entries
+        raise OSError("cache write failed")
+
+    def prune(self, sync_name: str, identities: set[str]) -> None:
+        del sync_name, identities
 
     def reset(self, sync_name: str) -> bool:
         del sync_name
@@ -286,6 +312,92 @@ def test_ai_deliver_if_rejects_non_json_equals() -> None:
                 },
             )
         )
+
+
+def test_ai_deliver_if_rejects_a_blank_path() -> None:
+    with pytest.raises(ValueError, match="deliver_if.path must not be blank"):
+        _sync(
+            **_ai(
+                deliver_if={"path": "   ", "equals": "keep"},
+                output_schema={
+                    "type": "object",
+                    "properties": {"label": {"type": "string"}},
+                    "required": ["label"],
+                },
+            )
+        )
+
+
+def test_ai_deliver_if_cannot_be_combined_with_narrative() -> None:
+    with pytest.raises(ValueError, match="cannot be combined with sync.ai.narrative"):
+        _sync(
+            **_ai(
+                deliver_if={"path": "label", "equals": "keep"},
+                output_schema={
+                    "type": "object",
+                    "properties": {"label": {"type": "string"}},
+                    "required": ["label"],
+                },
+                narrative={
+                    "prompt": "summarize {{ rows | tojson_safe }}",
+                    "output_schema": {
+                        "type": "object",
+                        "properties": {"summary": {"type": "string"}},
+                        "required": ["summary"],
+                    },
+                    "order_by": ["id"],
+                    "key": "summary",
+                },
+            )
+        )
+
+
+@pytest.mark.parametrize(
+    ("output", "equals", "should_deliver"),
+    [
+        (
+            {"kind": "keep", "flags": ["a", {"enabled": True}]},
+            {"kind": "keep", "flags": ["a", {"enabled": True}]},
+            True,
+        ),
+        ([1, 2], [1, 3], False),
+        (1, True, False),
+    ],
+)
+def test_ai_deliver_if_uses_strict_recursive_json_matching(
+    tmp_path: Path,
+    output: Any,
+    equals: Any,
+    should_deliver: bool,
+) -> None:
+    """Nested JSON matches, list mismatches, and bool/int mismatches stay exact."""
+    sync = _sync(
+        **_ai(
+            concurrency=1,
+            prompt="classify {{ row.id }}",
+            output_schema={
+                "type": "object",
+                "properties": {"decision": {}},
+                "required": ["decision"],
+            },
+            deliver_if={"path": "decision", "equals": equals},
+        )
+    )
+    destination = _Destination()
+    result = run_sync(
+        sync,
+        _Source([{"id": 1}]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"decision": output})),
+        allow_ai_execution=True,
+    )
+
+    assert result.skipped_ai_filter == (0 if should_deliver else 1)
+    assert result.success == (1 if should_deliver else 0)
+    expected_calls = [[{"id": 1, "ai": {"decision": output}}]] if should_deliver else []
+    assert destination.calls == expected_calls
 
 
 def test_ai_config_requires_exactly_one_prompt_source() -> None:
@@ -1059,6 +1171,38 @@ def test_ai_deliver_if_filters_cache_hits_and_condition_is_not_in_fingerprint(
     assert second_destination.calls == [[{"id": 1, "ai": {"label": "drop"}}]]
 
 
+def test_ai_deliver_if_ignores_a_cache_write_failure_for_filtered_rows(tmp_path: Path) -> None:
+    sync = _sync(
+        **_ai(
+            skip_unchanged=True,
+            key="id",
+            prompt="classify {{ row.id }}",
+            output_schema={
+                "type": "object",
+                "properties": {"label": {"type": "string"}},
+                "required": ["label"],
+            },
+            deliver_if={"path": "label", "equals": "keep"},
+        )
+    )
+    destination = _Destination()
+
+    result = run_sync(
+        sync,
+        _Source([{"id": 1}]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_cache=_PutManyFailingAiCache(),
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "drop"})),
+        allow_ai_execution=True,
+    )
+
+    assert result.skipped_ai_filter == 1
+    assert result.success == 0
+    assert destination.calls == []
+
+
 def test_ai_deliver_if_filtered_incremental_row_can_pass_cursor_but_limit_cannot(
     tmp_path: Path,
 ) -> None:
@@ -1116,7 +1260,10 @@ def test_ai_deliver_if_filtered_incremental_row_can_pass_cursor_but_limit_cannot
     assert limited_observer.on_sync_completed.call_args.args[3] is None
 
 
-@pytest.mark.parametrize("unsupported", ["dry_run", "mirror", "replace", "batch", "plan", "apply"])
+@pytest.mark.parametrize(
+    "unsupported",
+    ["dry_run", "mirror", "replace", "batch", "plan", "apply", "backfill", "staged"],
+)
 def test_ai_deliver_if_refuses_unsupported_paths_before_extraction(
     tmp_path: Path, unsupported: str
 ) -> None:
@@ -1136,18 +1283,33 @@ def test_ai_deliver_if_refuses_unsupported_paths_before_extraction(
     sync = _sync(**ai_values)
     if unsupported in {"mirror", "replace"}:
         sync = sync.model_copy(update={"sync": sync.sync.model_copy(update=kwargs.pop("sync"))})
+    if unsupported == "backfill":
+        sync = sync.model_copy(
+            update={
+                "sync": sync.sync.model_copy(
+                    update={
+                        "mode": "incremental",
+                        "cursor_field": "updated_at",
+                        "backfill": BackfillConfig(window=10, start=0),
+                    }
+                )
+            }
+        )
     if unsupported == "plan":
         sync.sync._planning = True
     if unsupported == "apply":
         kwargs["plan_id"] = "plan-1"
     source = _Source([{"id": 1}])
     client = FakeAiClient(outcome=AiOutcome("success", output={"label": "keep"}))
+    destination: _Destination | _StagedDestination = (
+        _StagedDestination() if unsupported == "staged" else _Destination()
+    )
 
     with pytest.raises(ValueError, match="deliver_if"):
         run_sync(
             sync,
             source,
-            _Destination(),
+            destination,
             BigQueryProfile(type="bigquery", project="p", dataset="d"),
             tmp_path,
             ai_client=client,
@@ -1156,6 +1318,8 @@ def test_ai_deliver_if_refuses_unsupported_paths_before_extraction(
         )
     assert source.extract_calls == 0
     assert client.generated == 0
+    if isinstance(destination, _StagedDestination):
+        assert destination.records == []
 
 
 def test_ai_prompt_file_change_invalidates_cache_and_stale_config_fails_closed(
