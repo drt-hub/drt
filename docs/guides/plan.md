@@ -357,11 +357,23 @@ override must be explicit (`drt run --force-guards`, or `--force-guards` on
 drt plan orders_to_pg --out plan.json      # review plan.json (or the markdown)
 drt apply plan.json                        # prompts; --auto-approve in CI
 drt apply plan.json --auto-approve --max-age 2h
+drt apply plan.json --allow-hooks          # explicitly permit configured SQL hooks
 ```
 
 `drt apply` **recomputes** the plan through the same code `drt plan` uses and
 only writes if the result matches (verify-by-replan). That keeps row values out
 of the plan file and reuses the exact comparison that produced it.
+
+SQL hooks are disabled for apply by default. If the plan contains configured
+hooks, pass `--allow-hooks`; without it, apply refuses before claiming the plan.
+Interactive confirmation names the hook phases that will run. `--allow-hooks`
+does not make planning or verification execute SQL: those phases remain
+hook-free.
+
+If the verified plan has no changes, apply exits successfully without claiming
+the plan or running any configured hooks. The CLI and `drt_apply` MCP response
+say this explicitly: `The plan has no changes; nothing to apply. Configured
+hooks were not run.` A no-op is therefore not a hook execution opportunity.
 
 Nothing is written, and the command exits 1, when:
 
@@ -455,11 +467,29 @@ a filtered write.
 - In the default verify-by-replan mode, the source can still change between the
   verification extraction and the write. Verification narrows that window;
   `--exact` closes it by using the captured payload.
+- With source hooks, apply claims the plan, runs the source-side hooks, and
+  performs a hook-free re-verification before writing. The sync and hook
+  definition passed to the write is the same in-memory definition returned by
+  that successful re-verification; apply does not reload the YAML between the
+  digest check and the write. There is still an ordinary gap between
+  re-verification and the write, including for hook-free apply, so this is not a
+  lock or transaction and no extra machinery closes that gap.
+- Hook templates use the owner-only context used by `drt run`: the `vars:` block
+  from `drt_project.yml` plus `DRT_VAR_*` environment variables. Invocation
+  `--vars` / MCP `vars` remain available for model resolution and plan
+  verification, but cannot alter any hook phase.
 - For incremental syncs the write is pinned to the cursor the plan was verified
   over, not to whatever the watermark says by then.
 - `--exact` closes the source re-extraction window by replaying its encrypted
   snapshot, but it is still not a destination transaction or lock. A concurrent
   destination writer after verification remains possible.
+
+If a destination `post_load` hook fails during apply, destination rows are
+already committed but state and the watermark are not advanced. This is true for
+full and incremental syncs. A new plan may be a no-op, and a no-op apply does
+not rerun the hook or advance state. Fix the hook and run
+`drt run --select <sync-name>` for that sync; drt deliberately has no
+post-load recovery/replay path.
 
 ### Plans that cannot be applied
 

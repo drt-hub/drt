@@ -340,6 +340,31 @@ async def test_a_plan_without_changes_applies_nothing(project_dir: Path, world: 
 
 
 @pytest.mark.asyncio
+async def test_a_hook_bearing_noop_apply_reports_that_hooks_were_not_run(
+    project_dir: Path, world: _World
+) -> None:
+    (project_dir / "drt_project.yml").write_text(
+        yaml.dump(
+            {
+                "name": "t",
+                "version": "0.1",
+                "profile": "default",
+                "on_run_start": [{"sql": "SELECT 1"}],
+            }
+        )
+    )
+    world.added = []
+    server = create_server(project_dir)
+    planned = await call(server, "drt_plan", sync_name="orders_to_pg")
+
+    result = await call(server, "drt_apply", plan_id=planned["plan_id"], approved_by="me")
+
+    assert result["applied"] is False
+    assert "Configured hooks were not run" in result["message"]
+    assert _writes(world) == []
+
+
+@pytest.mark.asyncio
 async def test_a_failed_plan_write_leaves_no_temp_file(
     project_dir: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
