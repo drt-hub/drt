@@ -24,6 +24,7 @@ from datetime import date, datetime
 from decimal import Decimal
 from typing import Any, Literal
 
+from drt.config.ai_schema import infer_ai_output_column_type
 from drt.config.models import ColumnConfig, MaskSpec
 
 PortableType = Literal["string", "number", "integer", "boolean", "timestamp", "date", "json"]
@@ -54,6 +55,22 @@ def destination_column_types(
         destination_name = mappings.get(source_name, source_name)
         destination_types[destination_name] = "string" if destination_name in masked else data_type
     return destination_types
+
+
+def ai_output_column_types(ai_config: Any) -> dict[str, str]:
+    """Return portable types for mapped AI columns used by managed tables."""
+    properties = ai_config.output_schema.get("properties", {})
+    types: dict[str, str] = {}
+    for property_name, column_name in ai_config.output_columns.items():
+        schema = properties.get(property_name, {})
+        data_type = infer_ai_output_column_type(schema)
+        if data_type is None:
+            raise ValueError(
+                "sync.ai.output_columns contains a property without a determinable JSON type: "
+                f"{property_name!r}."
+            )
+        types[column_name] = data_type
+    return types
 
 
 @dataclass(frozen=True)
