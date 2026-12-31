@@ -37,8 +37,11 @@ a cumulative budget. Each rerun may process up to that many eligible rows;
 
 Install DuckDB and the AI extra, then stage the example-local profile:
 
+This recipe needs DuckDB 1.3 or newer: the publish sync replaces a table that
+has a primary key, which older versions reject.
+
 ```bash
-pip install 'drt-core[duckdb,ai]'
+pip install 'drt-core[duckdb,ai]' 'duckdb>=1.3'
 mkdir -p .demo-home/.drt
 cp profiles.yml.example .demo-home/.drt/profiles.yml
 python seed.py
