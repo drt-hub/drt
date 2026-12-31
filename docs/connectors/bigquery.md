@@ -144,6 +144,32 @@ earlier completed runs cannot be rolled back and remain committed. This is
 coarser than the per-row staging used by the Snowflake / Databricks
 destinations.
 
+### Merge plan/diff read-back
+
+`drt plan` and `drt run --dry-run --diff` can read matching target rows for
+`destination.mode: merge` using one read-only `SELECT` job. Key values are named
+query parameters. To avoid turning a plan into repeated whole-table scans, the
+reader accepts at most 1,000 distinct source keys and 10,000 total key
+parameters; a larger key set is reported unavailable before the target query.
+The reader accepts only exact scalar key types. STRING key columns must use
+BigQuery's default collation at both the column and effective table-default
+level; a non-default collation or missing collation metadata makes the preview
+unavailable rather than guessing. NULL or duplicate target keys and values that
+would require type coercion likewise make the preview unavailable. Duplicate
+source `upsert_key` tuples are unavailable because BigQuery would reject the
+`MERGE` when multiple source rows match one target key.
+
+This capability is intentionally limited to merge/upsert previews. Mirror and
+replace previews remain unavailable because their delete/rebuild semantics need
+different target reads. A keyed preview still reads from BigQuery and can incur
+bytes-scanned charges, even though it does not write or create staging tables.
+It sets a fixed `maximum_bytes_billed` limit of 1 GiB (1,073,741,824 bytes); if
+BigQuery rejects the read for exceeding that limit, the plan is reported
+unavailable and the reason names the limit. There is no configuration knob for
+this limit.
+The implementation is covered by fake-client unit tests only and has not been
+verified against a live BigQuery project.
+
 ## Sync modes
 
 | `sync.mode` | Behaviour on BigQuery |

@@ -200,6 +200,7 @@ destinations:
       - tests/unit/test_bigquery_destination.py
       - tests/unit/test_runtime_guards_bigquery.py
       - tests/unit/test_state_warehouse_bigquery.py
+      - tests/unit/test_bigquery_target_readback.py
       - tests/unit/test_plan_coverage.py
       - tests/integration/dwh/test_bigquery_smoke.py
       - tests/integration/dwh/test_bigquery_backfill_smoke.py
@@ -215,6 +216,7 @@ destinations:
     notes:
       - No destination manage_table field; managed-table primitives are source-side only.
       - Replace swap is supported only for base tables; partition-decorated targets such as `table$20261005` must use truncate.
+      - Merge-mode plan/diff keyed target reads are covered by fake-client unit tests only; they have not been verified against live BigQuery. Reads are read-only but can incur BigQuery bytes-scanned charges.
 
 excluded_tests:
   tests/unit/test_airtable_destination.py: Non-warehouse destination is excluded from this matrix.

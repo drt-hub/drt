@@ -9,6 +9,7 @@ from unittest.mock import MagicMock, patch
 import pytest
 
 from drt.config.models import (
+    BigQueryDestinationConfig,
     ClickHouseDestinationConfig,
     DatabricksDestinationConfig,
     DuckDBDestinationConfig,
@@ -160,6 +161,18 @@ def test_rest_api_is_not_queryable() -> None:
         type="rest_api",
         url="http://example.com",
         method="POST",
+    )
+    assert is_queryable(config) is False
+
+
+def test_bigquery_keyed_readback_is_not_queryable() -> None:
+    config = BigQueryDestinationConfig(
+        type="bigquery",
+        project="project",
+        dataset="dataset",
+        table="users",
+        mode="merge",
+        upsert_key=["id"],
     )
     assert is_queryable(config) is False
 
