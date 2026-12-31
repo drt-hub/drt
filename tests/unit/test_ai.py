@@ -462,6 +462,7 @@ def test_ai_output_columns_reject_blank_property_and_destination_names(
         {"output_columns": {"label": "ai"}},
         {"output_columns": {"label": "ai.label"}},
         {"output_columns": {"label": "same", "other": "same"}},
+        {"output_columns": {"label": "Straße", "other": "STRASSE"}},
     ],
 )
 def test_ai_output_columns_reject_destination_collisions(overrides: dict[str, Any]) -> None:
@@ -622,6 +623,8 @@ def test_ai_output_columns_are_retained_in_destination_dlq(tmp_path: Path) -> No
         ({"type": "array", "items": {"type": "string"}}, ["safe"], "json"),
         ({"type": "object", "properties": {"nested": {"type": "integer"}}}, {"nested": 1}, "json"),
         ({"type": ["string", "null"]}, "safe", "string"),
+        ({"anyOf": [{"type": "string"}, {"type": "null"}]}, "safe", "string"),
+        ({"oneOf": [{"type": "integer"}, {"type": "null"}]}, 1, "integer"),
         ({}, "safe", "json"),
     ],
 )

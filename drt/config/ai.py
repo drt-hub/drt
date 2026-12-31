@@ -500,7 +500,7 @@ class AiConfig(BaseModel):
             if not column_name.strip():
                 raise ValueError("sync.ai.output_columns destination columns must not be blank.")
         columns = list(value.values())
-        if len(columns) != len(set(columns)):
+        if len(columns) != len({column.casefold() for column in columns}):
             raise ValueError("sync.ai.output_columns destination columns must be unique.")
         return value
 

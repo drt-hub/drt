@@ -68,6 +68,28 @@ def ai_output_column_types(ai_config: Any) -> dict[str, str]:
             declared = (
                 next(iter(nullable_scalar_types)) if len(nullable_scalar_types) == 1 else None
             )
+        if declared is None and isinstance(schema, dict):
+            for keyword in ("anyOf", "oneOf"):
+                alternatives = schema.get(keyword)
+                if not isinstance(alternatives, list) or len(alternatives) != 2:
+                    continue
+                alternative_types = [
+                    alternative.get("type")
+                    for alternative in alternatives
+                    if isinstance(alternative, dict)
+                ]
+                nullable_alternative_types = [
+                    type_name
+                    for type_name in alternative_types
+                    if isinstance(type_name, str) and type_name != "null"
+                ]
+                if (
+                    len(alternative_types) == 2
+                    and "null" in alternative_types
+                    and len(nullable_alternative_types) == 1
+                ):
+                    declared = nullable_alternative_types[0]
+                    break
         if declared == "string":
             data_type = "string"
         elif declared == "integer":
