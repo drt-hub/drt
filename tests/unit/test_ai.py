@@ -1262,7 +1262,17 @@ def test_ai_deliver_if_filtered_incremental_row_can_pass_cursor_but_limit_cannot
 
 @pytest.mark.parametrize(
     "unsupported",
-    ["dry_run", "mirror", "replace", "batch", "plan", "apply", "backfill", "staged"],
+    [
+        "dry_run",
+        "mirror",
+        "replace",
+        "diff",
+        "batch",
+        "plan",
+        "apply",
+        "backfill",
+        "staged",
+    ],
 )
 def test_ai_deliver_if_refuses_unsupported_paths_before_extraction(
     tmp_path: Path, unsupported: str
@@ -1283,6 +1293,14 @@ def test_ai_deliver_if_refuses_unsupported_paths_before_extraction(
     sync = _sync(**ai_values)
     if unsupported in {"mirror", "replace"}:
         sync = sync.model_copy(update={"sync": sync.sync.model_copy(update=kwargs.pop("sync"))})
+    if unsupported == "diff":
+        sync = sync.model_copy(
+            update={
+                "sync": sync.sync.model_copy(
+                    update={"mode": "upsert", "incremental_strategy": "diff"}
+                )
+            }
+        )
     if unsupported == "backfill":
         sync = sync.model_copy(
             update={
@@ -1892,6 +1910,50 @@ def test_ai_skip_unchanged_prunes_disappeared_rows_after_clean_run(tmp_path: Pat
     assert result.ai_rows_skipped_unchanged == 1
     assert client.generated == 0
     assert len(saved) == 1
+
+
+def test_ai_skip_unchanged_prunes_disappeared_rows_with_deliver_if_filter(
+    tmp_path: Path,
+) -> None:
+    sync = _sync(
+        **_ai(
+            skip_unchanged=True,
+            key="id",
+            prompt="classify {{ row.id }}",
+            output_schema={
+                "type": "object",
+                "properties": {"label": {"type": "string"}},
+                "required": ["label"],
+            },
+            deliver_if={"path": "label", "equals": "keep"},
+        )
+    )
+    profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
+    run_sync(
+        sync,
+        _Source([{"id": 1}, {"id": 2}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "keep"})),
+        allow_ai_execution=True,
+    )
+
+    result = run_sync(
+        sync,
+        _Source([{"id": 1}, {"id": 3}]),
+        _Destination(),
+        profile,
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "drop"})),
+        allow_ai_execution=True,
+    )
+
+    saved = json.loads((tmp_path / ".drt/state/ai/enrich.json").read_text())
+    assert result.success == 1
+    assert result.skipped == result.skipped_ai_filter == 1
+    assert len(saved) == 2
+    assert {entry["output"]["label"] for entry in saved.values()} == {"keep", "drop"}
 
 
 def test_ai_skip_unchanged_does_not_prune_unseen_rows_on_incremental_run(

@@ -1002,6 +1002,8 @@ def _ensure_ai_deliver_if_supported(
     reasons: list[str] = []
     if sync.sync.mode in {"mirror", "replace"}:
         reasons.append(f"sync.mode: {sync.sync.mode}")
+    if sync.sync.incremental_strategy == "diff":
+        reasons.append("sync.incremental_strategy: diff")
     if ai.mode == "batch":
         reasons.append("sync.ai.mode: batch")
     if dry_run:
@@ -5179,7 +5181,7 @@ def _run_sync_body(
         and not total_result.interrupted
         and total_result.failed == 0
         and extract_limit is None
-        and total_result.skipped == 0
+        and total_result.skipped == total_result.skipped_ai_filter
         and cursor_field is None
         and sync.sync.incremental_strategy == "cursor"
         and not exact
