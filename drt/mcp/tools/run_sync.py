@@ -330,7 +330,8 @@ def run_sync(
             if failure_counts is None:
                 raise
             rows_synced = int(failure_counts.get("rows_synced", 0))
-            if rows_synced <= 0:
+            # A dry run counts previewed rows as synced; nothing was delivered.
+            if dry_run or rows_synced <= 0:
                 raise
             partial_failure_response: dict[str, Any] = {
                 "sync_name": sync_name,
