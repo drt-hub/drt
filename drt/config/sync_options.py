@@ -1531,6 +1531,20 @@ class SyncConfig(BaseModel):
         return self
 
     @model_validator(mode="after")
+    def _check_hubspot_association_policies(self) -> SyncConfig:
+        dest = self.destination
+        if not isinstance(dest, HubSpotDestinationConfig) or dest.object_type != "associations":
+            return self
+        policies = {"match_policy", "write_policy", "write_policy_overrides"}
+        rejected = sorted(policies & self.sync.model_fields_set)
+        if rejected:
+            raise ValueError(
+                f"sync.{', sync.'.join(rejected)} cannot be used with HubSpot "
+                "object_type: associations."
+            )
+        return self
+
+    @model_validator(mode="after")
     def _check_duckdb_match_policy(self) -> SyncConfig:
         return self._validate_duckdb_shape()
 

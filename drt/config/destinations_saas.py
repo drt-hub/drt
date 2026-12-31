@@ -303,6 +303,7 @@ class GoogleSheetsDestinationConfig(DescribableConfig):
     def _describe_detail(self) -> str:
         return f"{self.sheet}"
 
+
 class HubSpotAssociationEnd(BaseModel):
     """One side of a HubSpot association: object type plus record ID template."""
 
@@ -311,6 +312,7 @@ class HubSpotAssociationEnd(BaseModel):
     object_type: str = Field(min_length=1)
     # Jinja2 template that renders to a HubSpot record ID.
     id: str = Field(min_length=1)
+
 
 class HubSpotDestinationConfig(DescribableConfig):
     _detail_is_public = True  # object identity only (#696) — safe for hosted docs
@@ -322,7 +324,7 @@ class HubSpotDestinationConfig(DescribableConfig):
     # Jinja2 template → JSON object of HubSpot properties
     # Example: '{"email": "{{ row.email }}", "firstname": "{{ row.name }}"}'
     properties_template: str | None = None
-        # The next four apply only to object_type: associations.
+    # The next four apply only to object_type: associations.
     # "from" is a Python keyword, hence the alias.
     from_: HubSpotAssociationEnd | None = Field(default=None, alias="from")
     to: HubSpotAssociationEnd | None = None
@@ -347,8 +349,7 @@ class HubSpotDestinationConfig(DescribableConfig):
             association_only = {"from_", "to", "association_type", "only_if_none"}
             if association_only & self.model_fields_set:
                 raise ValueError(
-                    "from, to, association_type and only_if_none require "
-                    "object_type: associations."
+                    "from, to, association_type and only_if_none require object_type: associations."
                 )
         return self
 
