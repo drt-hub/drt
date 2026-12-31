@@ -92,6 +92,8 @@ class Plan:
     # invalidate an artifact without publishing authored or rendered SQL.
     hook_digest: str | None = None
     hook_phases: tuple[str, ...] = ()
+    # Safe metadata only; narrative input rows never enter a plan artifact.
+    ai: dict[str, Any] | None = None
     plan_key: bytes = field(default=b"", repr=False)
 
     @property
@@ -113,6 +115,7 @@ class Plan:
             self.config_hash,
             self.environment_hash,
             [e.to_dict() for e in self.entries],
+            self.ai,
         )
 
     @property
@@ -164,6 +167,8 @@ class Plan:
         }
         if self.payload is not None:
             body["payload"] = self.payload
+        if self.ai is not None:
+            body["ai"] = self.ai
         if self.ddl:
             body["ddl"] = self.ddl
         if self.hook_digest is not None:
@@ -182,13 +187,16 @@ def digest_of(
     config_fingerprint: str,
     environment_fingerprint: str,
     entries: list[dict[str, Any]],
+    ai: dict[str, Any] | None = None,
 ) -> str:
-    body = {
+    body: dict[str, Any] = {
         "sync": sync_name,
         "config_hash": config_fingerprint,
         "environment_hash": environment_fingerprint,
         "entries": entries,
     }
+    if ai is not None:
+        body["ai"] = ai
     return "sha256:" + _sha256(_canonical(body))
 
 
@@ -314,6 +322,7 @@ def build_plan(
     ddl: list[str] | None = None,
     hook_digest: str | None = None,
     hook_phases: tuple[str, ...] = (),
+    ai_narrative: dict[str, Any] | None = None,
 ) -> Plan:
     """Build a :class:`Plan` from a *complete* (un-truncated) diff.
 
@@ -341,6 +350,7 @@ def build_plan(
         delete_baseline=diff.delete_baseline,
         kept_values=diff.kept_values,
         ddl=list(ddl or []),
+        ai={"narrative": dict(ai_narrative)} if ai_narrative is not None else None,
     )
 
     if not diff.supported:
@@ -454,6 +464,7 @@ def load_plan_document(text: str, plan_key: bytes) -> dict[str, Any]:
             fingerprints["config_hash"],
             fingerprints["environment_hash"],
             doc["entries"],
+            doc.get("ai"),
         )
         if digest != doc["digest"]:
             raise PlanDocumentError("plan digest does not match its entries (file was modified)")
@@ -548,6 +559,12 @@ def unsupported_reason(sync: Any) -> str | None:
     the answer is "unavailable, with a reason" rather than a best effort.
     """
     options = sync.sync
+    if getattr(getattr(sync, "destination", None), "type", None) == "redshift":
+        return (
+            "Redshift destination does not support writes through plan/dry-run in ADR 0029 "
+            "PR slice 2; append INSERT is write-only and planning must not inspect or mutate "
+            "the target."
+        )
     if getattr(options, "backfill", None) is not None:
         return (
             "sync.backfill is not supported by drt plan/apply yet "
@@ -674,6 +691,39 @@ PLAN_JSON_SCHEMA: dict[str, Any] = {
         },
         "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
         "seal": {"type": "string", "pattern": "^hmac-sha256:[0-9a-f]{64}$"},
+        "ai": {
+            "type": "object",
+            "required": ["narrative"],
+            "additionalProperties": False,
+            "properties": {
+                "narrative": {
+                    "type": "object",
+                    "required": [
+                        "status",
+                        "input",
+                        "row_count",
+                        "digest",
+                        "order_by",
+                        "snapshot_key",
+                        "materialized",
+                        "provider_calls",
+                        "generation",
+                    ],
+                    "additionalProperties": False,
+                    "properties": {
+                        "status": {"type": "string"},
+                        "input": {"type": "string"},
+                        "row_count": {"type": "integer", "minimum": 0},
+                        "digest": {"type": "string", "pattern": "^sha256:[0-9a-f]{64}$"},
+                        "order_by": {"type": "array", "items": {"type": "string"}},
+                        "snapshot_key": {"type": ["string", "null"]},
+                        "materialized": {"type": "boolean"},
+                        "provider_calls": {"type": "integer", "minimum": 0},
+                        "generation": {"type": "string"},
+                    },
+                }
+            },
+        },
         "payload": {
             "type": "object",
             "required": ["sha256", "rows", "bytes"],

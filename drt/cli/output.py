@@ -66,6 +66,7 @@ def print_dry_run_summary(
     ai_rows_skipped_unchanged: int = 0,
     ai_prompt_source: dict[str, object] | None = None,
     ai_prompt_previews: list[str] | None = None,
+    ai_narrative: dict[str, object] | None = None,
 ) -> None:
     """Print a summary of what would be synced during a dry run.
 
@@ -114,6 +115,10 @@ def print_dry_run_summary(
         )
         for preview in ai_prompt_previews or []:
             console.print(f"  AI prompt preview: {preview}", markup=False)
+        if ai_narrative is not None:
+            console.print(f"  AI narrative snapshot rows: {ai_narrative.get('row_count')}")
+            console.print(f"  AI narrative snapshot digest: {ai_narrative.get('digest')}")
+            console.print("  AI narrative generation: unavailable (snapshot/plan only)")
     if sync.sync.mode == "replace":
         console.print(
             "  [yellow]⚠ replace mode will TRUNCATE the destination table"
@@ -180,6 +185,8 @@ def print_sync_result(sync_name: str, result: SyncResult, elapsed: float) -> Non
 
     if result.rows_extracted == 0 and result.failed == 0:
         console.print(f"  {status} 0 rows [dim](no rows)[/dim]  [dim]({elapsed:.1f}s)[/dim]")
+        for warning in getattr(result, "warnings", []):
+            console.print(f"  [yellow]⚠ {escape(warning)}[/yellow]")
         return
 
     console.print(
@@ -200,6 +207,8 @@ def print_sync_result(sync_name: str, result: SyncResult, elapsed: float) -> Non
     )
     for err in result.errors[:5]:
         console.print(f"  [red]  • {escape(err)}[/red]")
+    for warning in getattr(result, "warnings", []):
+        console.print(f"  [yellow]  ⚠ {escape(warning)}[/yellow]")
     if len(result.errors) > 5:
         console.print(f"  [red]  … and {len(result.errors) - 5} more errors[/red]")
     for statement in getattr(result, "ddl", []):

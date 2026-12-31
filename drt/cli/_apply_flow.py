@@ -332,6 +332,12 @@ def preflight_document(
         _refuse_if_claimed(project_dir, doc["plan_id"])
     except PlanCliError as e:
         raise ApplyRefused(str(e)) from e
+    ai = doc.get("ai")
+    if isinstance(ai, dict) and isinstance(ai.get("narrative"), dict):
+        raise ApplyRefused(
+            "Plans for sync.ai.narrative are not applicable: narrative execution is not "
+            "implemented, so this plan cannot be applied."
+        )
     return doc
 
 
@@ -604,7 +610,6 @@ def apply_plan(
             "The destination schema changed since the plan was made, so the DDL preview no "
             "longer matches. Re-run `drt plan`."
         )
-
     drifted = 0
     if current.digest != doc["digest"]:
         report = drift_report(doc["entries"], [e.to_dict() for e in current.entries])

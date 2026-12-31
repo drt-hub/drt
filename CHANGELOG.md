@@ -79,6 +79,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **DLQ failures no longer advance incremental watermarks** ([#1452](https://github.com/drt-hub/drt/issues/1452)): buffered dead letters are durably flushed before sync completion/state persistence; a failed flush now fails the run while retaining the in-memory entries for a later retry.
+- **Tests run in parallel with `pytest-xdist`** (dev extra; `make test` and the CI test job use `-n auto`). Measured on a 10-core machine: the unit suite 100s to 41s and the integration suite 146s to 67s with identical test counts. Use `pytest -p no:xdist` or `-n 0` to run serially when debugging.
+- **ClickHouse managed-table `on_schema_change: ignore`** (follow-up in [#1404](https://github.com/drt-hub/drt/issues/1404)): ClickHouse now matches PostgreSQL and MySQL: new source columns are warned about, omitted from every write in the run, and excluded from type/value validation. Existing/shared columns remain checked, and ClickHouse configuration accepts all three managed-table policies.
+- **ClickHouse managed destination tables** ([#760](https://github.com/drt-hub/drt/issues/760), [ADR 0016](docs/adr/0016-managed-destination-tables.md)): `manage_table: true` can create a missing target as `ReplacingMergeTree` ordered by `upsert_key`, or as `MergeTree ORDER BY tuple()` without one. `on_schema_change` supports `fail` and nullable `ADD COLUMN IF NOT EXISTS` via `append_new_columns`; `ignore` is rejected for ClickHouse managed tables. Columns are never dropped or retyped. CREATE/ALTER DDL is previewed by `drt plan` and `--dry-run` for append/upsert-family syncs. Managed `mirror` and `replace` configurations are rejected at validation; existing versioned tables must use `ReplacingMergeTree` with the configured version column, and sparse-row protection also covers batches that add columns. ClickHouse's merge-time deduplication, retry tokens, and backfill exclusion are unchanged.
+- **MySQL source hooks: the server-side `MAX_EXECUTION_TIME` backstop now fires after the hook watchdog** (follow-up to ADR 0022 PR 2): both used the statement timeout, so when the server ended a `SELECT` (for example `SLEEP`) first it returned quietly and the hook was reported as succeeded. The server-side cap is now the timeout plus a 2 second grace.
 ### Hooks
 
 - **Apply and exact replay hook lifecycle** (ADR 0022 PR 5): plans and
@@ -94,6 +99,19 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **`drt clean --orphans` now supports ClickHouse and MySQL swap shadows**: ClickHouse cleanup matches only the legacy `<table>__drt_swap` and current `<table>__drt_swap_<16 hex>` names, while MySQL matches only `<table>__drt_swap`, protects an active named-lock swap, and never treats `<table>__drt_old` as disposable because it may hold the only surviving copy of the old data. The command remains dry-run by default.
 ### Destinations
 
+- **Redshift existing-table append INSERT (ADR 0029, PR slice 2)**: enables
+  `destination.mode: insert` for `sync.mode: full` and `incremental`
+  using quoted, parameterized batches with explicit transactions, rollback,
+  whole-batch failure handling with no row-level skip/replay, conservative
+  parameter/statement limits, and terminal delivery-unknown commit errors that
+  are never auto-retried. `on_error: skip` is accepted but ignored for a
+  Redshift INSERT failure, so missing-table and permission errors cannot be
+  skipped to advance the watermark. Cursor/connection close failures after the
+  load now log warnings without replacing success or delivery-unknown outcomes.
+  Merge, replace, mirror, plans/dry-run read-back, diff, backfill, managed
+  tables, and hooks remain fail-closed. Coverage uses driver doubles and a
+  PostgreSQL-compatible local smoke only; this is not verified against a live
+  Redshift service.
 - **Native query tagging for PostgreSQL and MySQL**: in addition to drt's
   universal SQL-comment tag, PostgreSQL connections built from individual
   parameters set a bounded `application_name` (a connection string, or
@@ -122,8 +140,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **OpenAI-compatible AI execution**: omitting `max_input_tokens` no longer invokes the unsupported compatible-endpoint token counter; explicit limits still fail closed, while `max_rows` remains enforced.
 - **Realtime AI metadata spans** ([#1475](https://github.com/drt-hub/drt/pull/1475)): uncached provider generations emit one child span under the sync span with bounded, safe metadata, usage and outcome fields. Prompts, outputs, row values, keys, full URLs and raw exception text are excluded, and tracing cannot change sync results.
 - **AI prompt files and static context** ([#1462](https://github.com/drt-hub/drt/pull/1462), [#1471](https://github.com/drt-hub/drt/pull/1471)): `prompt_file` provides a bounded, repository-relative Jinja template, while `sync.ai.context` provides ordered literal text or file blocks as provider system content. Both are fingerprinted and exposed only through safe metadata; traversal, symlinks, interpolation and remote paths are rejected.
-- **Anthropic batch configuration seam** ([#1464](https://github.com/drt-hub/drt/pull/1464)): `sync.ai.mode: batch` and its bounded settings are accepted and validated for Anthropic, but batch execution is not implemented and fails closed before extraction or provider calls. This is configuration only, not an executable batch mode.
+- **Anthropic batch configuration seam** ([#1464](https://github.com/drt-hub/drt/pull/1464)): `sync.ai.mode: batch` and its bounded settings are accepted and validated for Anthropic; the engine integration is described in the entry below.
+- **Anthropic Message Batches engine integration (ADR 0028 third amendment):** `drt run` can now read the complete source, guard and persist one masked manifest, submit one Anthropic Message Batch, poll it, and deliver mapped results through the normal destination path. Known batch IDs are saved before polling so interrupted runs resume without a second paid submission; ambiguous creation becomes blocking `submission_unknown`. Unsupported combinations fail before provider calls, including backfill, parallel runs, staged/manage-table destinations, idempotency/audit state, diff incremental strategy, and multi-batch input. Coverage uses fake clients and `httpx.MockTransport`; recovery CLI and live smoke remain out of scope.
+- **Anthropic batch replay safety and failure recovery:** `sync.ai.mode: batch` is now limited to an explicit keyed SQL allowlist (PostgreSQL, DuckDB, Snowflake, BigQuery, Databricks, and SQL Server); MySQL is excluded because `ON DUPLICATE KEY UPDATE` does not match the configured `upsert_key`, while the retained destinations use keyed write statements and the required constraint checks. Blind-create, insert/append, ClickHouse, and destructive replace/mirror configurations fail before extraction. Delivery is documented as at-least-once into keyed targets because a crash or lease expiry can replay a successful result. With `on_error: fail`, successful provider results are delivered before the `ended` sidecar remains pending; later runs resume that same paid batch rather than submitting another one, while failed rows remain in the DLQ with a visible operator warning. A crash while a record is still `prepared` is now recovered atomically by scrubbing and replacing the never-submitted manifest. `sync.hooks` is rejected with batch mode before extraction or provider calls. Ended batches now retain their recovery record for Anthropic's 29-day result window instead of expiring at the initial 24-hour deadline. No new discard command is added; operators may explicitly remove the reviewed local sidecar or remote state object when accepting failed-row loss.
+- **Anthropic batch safety rules:** new batches refuse NULL or duplicate `destination.upsert_key` tuples before provider submission. A paid batch is marked `applied` and cleaned only after every successful AI result is delivered; any destination failure leaves it pending, regardless of `on_error`, preserves the watermark, and replays the same provider batch on the next run.
 - **Run-level AI narrative configuration seam** (ADR 0032, PR 1): strict `sync.ai.narrative` configuration accepts prepared-row input, safe inline or project-relative prompt files, structured output schemas, deterministic ordering, bounded chunk/call/token budgets, and an explicit run-artifact delivery shape. Narrative execution is not implemented and fails closed before extraction or provider calls; no frozen source, destination, state, or AI Protocol changes were made.
+- **Anthropic batch configuration seam** ([#1464](https://github.com/drt-hub/drt/pull/1464)): `sync.ai.mode: batch` and its bounded settings are accepted and validated for Anthropic, but batch execution is not implemented and fails closed before extraction or provider calls. This is configuration only, not an executable batch mode.
+- **Run-level AI narrative configuration seam** (ADR 0032, PR 1): strict `sync.ai.narrative` configuration accepts prepared-row input, safe inline or project-relative prompt files, structured output schemas, deterministic ordering, bounded chunk/call/token budgets, and an explicit run-artifact delivery shape. Real narrative execution is not implemented and fails closed before source/provider work; no frozen source, destination, state, or AI Protocol changes were made.
+- **Run-level AI narrative snapshot and plan** (ADR 0032, PR 2): read-only dry-runs and `drt plan` materialize one bounded post-mask input in memory, sort it by explicit deterministic fields, and expose only its row count, ordering and SHA-256 digest as safe metadata. Duplicate or incomplete order keys fail closed; narrative generation and all real narrative runs still refuse before source/provider work, and raw rows are never persisted in plans or run results.
 - **ADR 0028 third-amendment PR 2 — durable Anthropic batch sidecar**: adds an
   atomic, sync-scoped recovery record beside the AI cache for local, GCS, and
   S3 state backends. Prepared/submitting/accepted/in-progress/ended/applied
@@ -136,8 +160,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   marks it never submitted/expired; accepted recovery restores the original
   polling window, while recycling an expired record with a known provider batch
   requires an explicit terminal-provider confirmation recorded in the audit
-  trail. It never submits anything and has no CLI surface in this PR. Batch
-  execution and provider calls remain fail-closed.
+  trail. It never submits anything and has no CLI surface in this PR; the
+  engine consumes this sidecar through the entry above.
 - **ADR 0028 third-amendment PR 3 — Anthropic Message Batches adapter:** adds
   isolated plain-HTTP create, status, streamed JSONL results, and cancel
   operations behind the existing batch capability seam. Request count and
@@ -147,8 +171,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   whose outcome may be ambiguous is reported as delivery-unknown and is never
   retried. API keys, prompts, outputs, and provider response bodies are not
   copied into errors. SDK retries remain disabled, and all contract tests use
-  `httpx.MockTransport`; `sync.ai.mode: batch` remains fail-closed with no
-  engine wiring.
+  `httpx.MockTransport`; engine wiring is covered by the entry above and has
+  no live-provider smoke test.
 - **Experimental `claude_code` provider** ([#1425](https://github.com/drt-hub/drt/pull/1425)): explicit `enabled` and `acknowledge_experimental` settings run the installed Claude Code binary once per row with the documented safety restrictions. It runs only through normal `drt run`; MCP and `drt serve` refuse it even when realtime AI execution is enabled.
 
 ### Destinations

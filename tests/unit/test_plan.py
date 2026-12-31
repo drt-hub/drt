@@ -231,6 +231,28 @@ def test_plan_conforms_to_its_published_json_schema() -> None:
         validator.validate(build_plan(diff, **_BASE).to_dict())
 
 
+def test_plan_carries_only_safe_narrative_snapshot_metadata() -> None:
+    metadata = {
+        "status": "snapshot_only",
+        "input": "prepared_rows",
+        "row_count": 1,
+        "digest": "sha256:" + "a" * 64,
+        "order_by": ["id"],
+        "snapshot_key": None,
+        "materialized": True,
+        "provider_calls": 0,
+        "generation": "unavailable",
+    }
+    plan = build_plan(_diff(), **_BASE, ai_narrative=metadata)
+
+    document = plan.to_dict()
+    assert document["ai"]["narrative"] == metadata
+    assert "c@example.com" not in json.dumps(document)
+
+    changed = {**metadata, "digest": "sha256:" + "b" * 64}
+    assert build_plan(_diff(), **_BASE, ai_narrative=changed).digest != plan.digest
+
+
 def test_markdown_lists_actions() -> None:
     diff = _diff(added=[{"id": 7}], updated=[], deleted=[])
     text = render_markdown(build_plan(diff, **_BASE))

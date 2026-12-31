@@ -675,6 +675,7 @@ async def test_redshift_plan_is_unavailable_over_mcp_and_stores_nothing(
             "table": "orders",
             "password_env": "REDSHIFT_PASSWORD",
         },
+        "sync": {"mode": "full"},
     }
     (project_dir / "syncs" / "orders_to_pg.yml").write_text(yaml.dump(config))
     monkeypatch.setattr(plan_runner, "get_destination", lambda _sync: RedshiftDestination())

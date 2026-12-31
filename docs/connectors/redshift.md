@@ -88,12 +88,23 @@ Redshift specifically, watch WLM queue timeouts and any idle-session limits on l
 destination now keeps the Redshift session open for the duration, where previously the extract
 finished and disconnected first.
 
-## Destination (ADR 0029, PR slice 1)
+## Destination (ADR 0029, PR slice 2)
 
-The destination config is available for schema validation and registry
-discovery. It intentionally fails before opening a connection: destination
-writes land in a later implementation slice, so this release makes no cloud
-calls and performs no Redshift writes.
+The destination supports append-only `destination.mode: insert` into an
+operator-created existing table. It uses the Redshift-specific
+`redshift_connector` driver, quoted identifiers, parameterized multi-row
+`INSERT` statements, conservative statement/parameter limits, and explicit
+transactions. The first destination slice has no row-level skip or replay: any
+`INSERT` failure rolls back the whole transaction and raises a batch-level
+error, regardless of `on_error`. Therefore `on_error: skip` is accepted for
+the sync but is not honoured for Redshift write failures; it cannot skip a
+missing table, permission error, or other failed batch and advance the
+watermark. A lost commit response is surfaced as delivery-unknown and is never
+automatically replayed.
+
+After a successful commit, cursor or connection close failures only log a
+warning and do not change the successful result. The same cleanup rule keeps a
+previously raised delivery-unknown error from being masked.
 
 ```yaml
 destination:
@@ -111,9 +122,15 @@ IAM authentication requires `region` and exactly one of
 `cluster_identifier` or `workgroup_name`; it must not set `password_env`.
 TLS is mandatory: omit `ssl` (or set it to `true`); `ssl: false` is rejected.
 The default `sslmode` is `verify-full`, with `verify-ca` also available.
-`sync.mode: replace` and `sync.mode: mirror` are rejected. `mode: merge`
-requires a non-empty `upsert_key`, but all destination loads remain disabled
-in this slice.
+Only `sync.mode: full` and `incremental` are supported (`upsert` is refused because rows are appended), with
+`destination.mode: insert`. `destination.mode: merge`, `sync.mode: replace` or
+`mirror`, incremental `diff`, backfill, managed-table settings, hooks, and
+plans/dry-run read-back are rejected before extraction or execution.
+
+This slice is covered by unit driver doubles and a PostgreSQL-compatible local
+container smoke. It is **not verified against a live Redshift service**; the
+PostgreSQL smoke does not establish Redshift connector, authentication, TLS,
+type, identifier-folding, or warehouse-limit compatibility.
 
 - [Amazon Redshift documentation](https://docs.aws.amazon.com/redshift/)
 - [ADR 0029 — Redshift destination](../adr/0029-redshift-destination.md)

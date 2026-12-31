@@ -306,11 +306,11 @@ class PostgresDestinationConfig(BaseSqlDestinationConfig):
 
 
 class RedshiftDestinationConfig(DescribableConfig):
-    """Redshift destination configuration (ADR 0029, PR slice 1).
+    """Redshift destination configuration (ADR 0029, PR slice 2).
 
     The destination uses ``redshift_connector`` rather than the PostgreSQL
-    source driver. The implementation is deliberately read-only in this
-    slice: its ``load`` method fails before opening a connection.
+    source driver. Slice 2 supports existing-table append INSERT; merge and
+    other advanced capabilities remain fail-closed in ``SyncConfig``.
     """
 
     _detail_is_public = True

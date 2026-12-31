@@ -1,6 +1,29 @@
 {
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "properties": {
+    "ai": {
+      "additionalProperties": false,
+      "properties": {
+        "narrative": {
+          "additionalProperties": false,
+          "properties": {
+            "digest": {"pattern": "^sha256:[0-9a-f]{64}$", "type": "string"},
+            "generation": {"type": "string"},
+            "input": {"type": "string"},
+            "materialized": {"type": "boolean"},
+            "order_by": {"items": {"type": "string"}, "type": "array"},
+            "provider_calls": {"minimum": 0, "type": "integer"},
+            "row_count": {"minimum": 0, "type": "integer"},
+            "snapshot_key": {"type": ["string", "null"]},
+            "status": {"type": "string"}
+          },
+          "required": ["status", "input", "row_count", "digest", "order_by", "snapshot_key", "materialized", "provider_calls", "generation"],
+          "type": "object"
+        }
+      },
+      "required": ["narrative"],
+      "type": "object"
+    },
     "created_at": {
       "type": "string"
     },
