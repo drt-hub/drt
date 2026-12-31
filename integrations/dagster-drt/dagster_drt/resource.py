@@ -280,7 +280,8 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
                 query_tags=run_query_tags(project.query_tagging, hook_run_id),
                 dry_run=effective_dry_run,
             )
-            hook_service.start()
+            with project_secrets_scope(project_path):
+                hook_service.start()
 
         try:
             for key, sync_config in selected_syncs:
@@ -348,14 +349,15 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
         except BaseException as exc:
             if hook_service is not None:
                 try:
-                    hook_service.end(
-                        hook_results,
-                        failed=sum(int(item["failed"]) for item in hook_results),
-                        skipped=sum(int(item["skipped"]) for item in hook_results),
-                        interrupted=any(bool(item["interrupted"]) for item in hook_results)
-                        or not isinstance(exc, Exception),
-                        invocation_completed=False,
-                    )
+                    with project_secrets_scope(project_path):
+                        hook_service.end(
+                            hook_results,
+                            failed=sum(int(item["failed"]) for item in hook_results),
+                            skipped=sum(int(item["skipped"]) for item in hook_results),
+                            interrupted=any(bool(item["interrupted"]) for item in hook_results)
+                            or not isinstance(exc, Exception),
+                            invocation_completed=False,
+                        )
                 except BaseException:
                     # Preserve the sync/cancellation exception that caused the
                     # invocation to fail; it is more actionable than a cleanup
@@ -365,12 +367,13 @@ class DagsterDrtResource(ConfigurableResource["DagsterDrtResource"]):
         else:
             if hook_service is not None:
                 try:
-                    hook_service.end(
-                        hook_results,
-                        failed=sum(int(item["failed"]) for item in hook_results),
-                        skipped=sum(int(item["skipped"]) for item in hook_results),
-                        interrupted=any(bool(item["interrupted"]) for item in hook_results),
-                    )
+                    with project_secrets_scope(project_path):
+                        hook_service.end(
+                            hook_results,
+                            failed=sum(int(item["failed"]) for item in hook_results),
+                            skipped=sum(int(item["skipped"]) for item in hook_results),
+                            interrupted=any(bool(item["interrupted"]) for item in hook_results),
+                        )
                 except BaseException as exc:
                     if last_result is not None:
                         record_run_hook_failure(last_result, exc)

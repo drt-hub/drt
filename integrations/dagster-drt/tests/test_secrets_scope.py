@@ -198,3 +198,45 @@ def test_scope_degrades_to_cwd_lookup_on_older_drt_core(
     project, _ = scoped_project
     with project_secrets_scope(project):
         assert resolve_env(None, KEY) == "cwd-decoy"
+
+
+def test_run_hooks_resolve_project_secrets(scoped_project: tuple[Path, Path]) -> None:
+    project, _ = scoped_project
+    from dagster_drt.assets import drt_assets
+    from dagster_drt.resource import DagsterDrtResource
+
+    @drt_assets(project_dir=project)
+    def my_syncs(context, drt: DagsterDrtResource):  # type: ignore[no-untyped-def]
+        yield from drt.run(context=context)
+
+    seen: list[tuple[str, str | None]] = []
+    hook_service = MagicMock()
+    hook_service.start.side_effect = lambda: seen.append(("start", resolve_env(None, KEY)))
+    hook_service.end.side_effect = lambda *a, **k: seen.append(("end", resolve_env(None, KEY)))
+
+    with (
+        patch(_P_LOAD_PROJECT) as mock_proj,
+        patch(_P_LOAD_PROFILE),
+        patch(_P_GET_SOURCE),
+        patch(_P_RUN_SYNC, return_value=_FakeSyncResult(success=1)),
+        patch(_P_BUILD_STATE_BUNDLE),
+        patch(_P_LOAD_SYNCS) as mock_load_syncs,
+        patch("drt.engine.invocation.InvocationHookService", return_value=hook_service),
+    ):
+        mock_proj.return_value = MagicMock(
+            profile="local",
+            on_run_start=["select 1"],
+            on_run_end=["select 1"],
+            query_tagging=MagicMock(enabled=False),
+            vars={},
+        )
+        sync = MagicMock()
+        sync.name = "test_sync"
+        sync.sync.dlq = None
+        mock_load_syncs.return_value = [sync]
+        ctx = _make_mock_context(my_syncs)
+        list(
+            DagsterDrtResource(project_dir=str(project), allow_hooks=True).run(context=ctx)
+        )
+
+    assert seen == [("start", "project-secret"), ("end", "project-secret")]
