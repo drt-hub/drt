@@ -12,7 +12,7 @@ from drt.config.models import HubSpotDestinationConfig, SyncOptions
 from drt.destinations.base import SyncResult
 from drt.destinations.hubspot import HubSpotDestination
 
-_URL = "https://api.hubapi.com/crm/v4/associations/contacts/companies/batch/associate/default"
+_URL = "https://api.hubapi.com/crm/associations/2026-09/contacts/companies/batch/associate/default"
 
 
 def _config(**extra: Any) -> HubSpotDestinationConfig:
@@ -204,3 +204,33 @@ def test_unconfirmed_2xx_is_not_counted_as_written(response: httpx.Response) -> 
 def test_association_type_needs_only_if_none() -> None:
     with pytest.raises(ValueError, match="existing labels"):
         _config(association_type=36, only_if_none=False)
+
+
+def _none_linked(source: str) -> httpx.Response:
+    results = [{"from": {"id": source}, "to": []}]
+    return _response(200, {"status": "COMPLETE", "results": results})
+
+
+def test_next_row_for_a_source_is_tried_when_the_first_fails() -> None:
+    rows = [{"contact_id": 2, "company_id": 900}, {"contact_id": 2, "company_id": 901}]
+    responses = [_none_linked("2"), _response(400), _none_linked("2"), _written("2", "901")]
+    with patch("httpx.Client.post", side_effect=responses) as post:
+        result = _load_only_if_none(rows)
+
+    assert (result.success, result.failed, result.skipped) == (1, 1, 0)
+    assert result.row_errors[0].batch_index == 0
+    assert post.call_args.kwargs["json"]["inputs"] == [{"from": {"id": "2"}, "to": {"id": "901"}}]
+
+
+def test_next_row_is_skipped_if_the_failed_write_did_create_a_link() -> None:
+    rows = [{"contact_id": 2, "company_id": 900}, {"contact_id": 2, "company_id": 901}]
+    now_linked = _response(
+        200,
+        {"status": "COMPLETE", "results": [{"from": {"id": "2"}, "to": [{"toObjectId": "900"}]}]},
+    )
+    responses = [_none_linked("2"), _response(200), now_linked]
+    with patch("httpx.Client.post", side_effect=responses) as post:
+        result = _load_only_if_none(rows)
+
+    assert (result.success, result.failed, result.skipped) == (0, 1, 1)
+    assert post.call_count == 3

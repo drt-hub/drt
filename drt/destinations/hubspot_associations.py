@@ -1,6 +1,7 @@
 """HubSpot association writes (``object_type: associations``).
 
-Links existing records by HubSpot record ID through the v4 batch endpoint.
+Links existing records by HubSpot record ID through HubSpot's date-based
+(2026-09) batch endpoints.
 Creates the default link, or the type named by ``association_type``. Never deletes.
 
 With ``only_if_none`` a source record that already has any link to the target
@@ -27,7 +28,7 @@ from drt.destinations.retry import OperationSafety, with_retry
 from drt.destinations.row_errors import record_row_error
 from drt.templates.renderer import render_template
 
-_ASSOCIATIONS_API = "https://api.hubapi.com/crm/v4/associations"
+_ASSOCIATIONS_API = "https://api.hubapi.com/crm/associations/2026-09"
 # Kept well under HubSpot's per-request limit for batch association writes.
 _BATCH_SIZE = 100
 
@@ -186,63 +187,69 @@ def load_associations(
             if stop:
                 break
 
-            if config.only_if_none and rows:
-                source_ids = list(dict.fromkeys(source for _, source, _ in rows))
+            # One pass, unless only_if_none holds back later rows for a source:
+            # those get a turn if the earlier row was not confirmed.
+            while rows and not stop:
+                later: list[tuple[int, str, str]] = []
+
+                if config.only_if_none:
+                    pending = [row for row in rows if row[1] not in written]
+                    result.skipped += len(rows) - len(pending)
+                    if not pending:
+                        break
+                    # Read again on every pass: a write that looked like a
+                    # failure may still have created the link.
+                    source_ids = list(dict.fromkeys(source for _, source, _ in pending))
+                    try:
+                        response = post("batch/read", [{"id": value} for value in source_ids])
+                        linked, unlinked = _linked_sources(response, source_ids)
+                    except Exception as e:
+                        fail_all([index for index, _, _ in pending], e)
+                        stop = sync_options.on_error == "fail"
+                        break
+
+                    rows = []
+                    chosen: set[str] = set()
+                    for index, source, target in pending:
+                        if source in linked:
+                            result.skipped += 1
+                        elif source not in unlinked:
+                            fail(index, ValueError(f"could not read existing links for {source}"))
+                            if sync_options.on_error == "fail":
+                                stop = True
+                                break
+                        elif source in chosen:
+                            later.append((index, source, target))
+                        else:
+                            chosen.add(source)
+                            rows.append((index, source, target))
+                    if stop or not rows:
+                        break
+
                 try:
-                    response = post("batch/read", [{"id": value} for value in source_ids])
-                    linked, unlinked = _linked_sources(response, source_ids)
+                    response = post(
+                        write_path,
+                        [
+                            {"from": {"id": source}, "to": {"id": target}, **extra}
+                            for _, source, target in rows
+                        ],
+                    )
+                    confirmed, errors = _written_pairs(response, write_status)
                 except Exception as e:
                     fail_all([index for index, _, _ in rows], e)
-                    if sync_options.on_error == "fail":
-                        break
-                    continue
-
-                allowed: list[tuple[int, str, str]] = []
-                claimed: set[str] = set()
-                for index, source, target in rows:
-                    if source in linked or source in written or source in claimed:
-                        result.skipped += 1
-                    elif source in unlinked:
-                        claimed.add(source)
-                        allowed.append((index, source, target))
-                    else:
-                        fail(index, ValueError(f"could not read existing links for {source}"))
-                        stop = sync_options.on_error == "fail"
-                        if stop:
-                            break
-                if stop:
-                    break
-                rows = allowed
-
-            if not rows:
-                continue
-
-            indexes = [index for index, _, _ in rows]
-            try:
-                response = post(
-                    write_path,
-                    [
-                        {"from": {"id": source}, "to": {"id": target}, **extra}
-                        for _, source, target in rows
-                    ],
-                )
-                confirmed, errors = _written_pairs(response, write_status)
-            except Exception as e:
-                fail_all(indexes, e)
-                if sync_options.on_error == "fail":
-                    break
-                continue
-
-            failed = False
-            for index, source, target in rows:
-                if (source, target) in confirmed:
-                    result.success += 1
-                    written.add(source)
+                    stop = sync_options.on_error == "fail"
                 else:
-                    message = _error_for(source, target, errors)
-                    fail(index, ValueError(message), response.status_code, message)
-                    failed = True
-            if failed and sync_options.on_error == "fail":
+                    for index, source, target in rows:
+                        if (source, target) in confirmed:
+                            result.success += 1
+                            written.add(source)
+                        else:
+                            message = _error_for(source, target, errors)
+                            fail(index, ValueError(message), response.status_code, message)
+                            stop = sync_options.on_error == "fail"
+                rows = later
+
+            if stop:
                 break
 
     return result

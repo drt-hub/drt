@@ -135,14 +135,19 @@ destination:
 `sync.match_policy`, `sync.write_policy`, `sync.write_policy_overrides` and
 `properties_template` are rejected.
 
+drt calls HubSpot's date-based (`2026-09`) association endpoints.
+
 **`only_if_none` is best effort, not a guarantee.** drt reads the existing links
 and then writes. Overlapping runs can both see an unlinked record and both write,
 and a link that a person adds between the two calls is not seen. With
 `association_type`, a write in that window can replace the pair's existing label.
 Do not run overlapping syncs on the same records.
-Only the first row for each source record is written in a `load()` call; later
-rows are counted as skipped. If the read does not clearly say whether a record
-has a link, the row fails and nothing is written for it.
+
+At most one link is written for each source record in a `load()` call. If the
+first row for a record is not confirmed, drt reads the links again and tries the
+next row. Once a link exists, the remaining rows are counted as skipped. If the
+read does not clearly say whether a record has a link, the row fails and nothing
+is written for it.
 
 **`association_type` with `only_if_none: false` is refused.** HubSpot replaces a
 pair's existing label when only a new one is sent, and drt does not yet read and
