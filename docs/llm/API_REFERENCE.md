@@ -507,8 +507,9 @@ transaction-control statements because MySQL may implicitly commit them. If the
 kill cannot be issued, the hook outcome is unknown because the statement may
 still be running. Rollback applies only to transactional tables such as InnoDB;
 drt does not inspect table engines.
-`on_run_start` and `on_run_end` remain validated but unexecuted until later ADR
-0022 slices. `drt run` opts into hooks and realtime AI by design. MCP and
+`on_run_start` and `on_run_end` execute for normal `drt run` and normal CLI
+apply when enabled by the applicable owner-controlled entry point. `drt run`
+opts into hooks and realtime AI by design. MCP and
 `drt serve` use the same runner only when the server owner starts them with
 `--allow-hooks` and/or `--allow-ai-execution`; those are server settings, not
 MCP request fields, and both default to off. Airflow, Prefect, and dagster-drt
@@ -516,6 +517,13 @@ remain fail-closed. Dry-run never executes hooks. With the server-owner
 `--allow-ai-execution` setting, an AI dry-run may call the provider's token-count
 endpoint for rendered prompts but never generates model output; without that
 setting, `sync.ai` is rejected before source extraction.
+
+`drt apply` has its own operator-controlled `--allow-hooks` flag, defaulting to
+off. A hook-bearing change is refused before the plan is claimed unless the
+flag is passed. Apply confirmation lists the configured hook phases that will
+execute; exact replay lists only destination `post_load`, because source and
+project phases have no source to run against. Planning and apply verification
+replans never execute hook SQL.
 
 ### Write policy (`sync.write_policy`, #1238)
 

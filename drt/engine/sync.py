@@ -223,7 +223,7 @@ def ensure_sync_hooks_allowed(
             "are configured; use `drt run` without `--full-refresh`; reset the "
             "watermark explicitly first if you need to."
         )
-    if project is not None and (not allow_project_run_hooks or entry_point != "drt run"):
+    if project is not None and not allow_project_run_hooks:
         for phase, statements in (
             ("on_run_start", project.on_run_start),
             ("on_run_end", project.on_run_end),
@@ -1749,6 +1749,9 @@ def run_sync(
     allow_ai_execution: bool = False,
     ai_entry_point: str = "library",
     diff_fields: list[str] | None = None,
+    sync_run_id: str | None = None,
+    pre_extract_hook_already_run: bool = False,
+    pre_extract_hook_outcomes: list[HookStatementOutcome] | None = None,
 ) -> SyncResult:
     """Run a single sync: extract from source, load to destination.
 
@@ -2064,7 +2067,7 @@ def run_sync(
                 "Refusing to reinterpret it with legacy cursor '>' semantics. Restore the "
                 "sync.backfill block, or run `drt state reset <sync>` and deliberately restart."
             )
-    sync_run_id = new_correlation_id()
+    sync_run_id = sync_run_id or new_correlation_id()
     if (
         run_id is None
         and sync.sync.hooks is not None
@@ -2104,6 +2107,8 @@ def run_sync(
     tracer = get_tracer()
 
     observer.on_sync_started(sync.name, started_at)
+    for hook_outcome in pre_extract_hook_outcomes or []:
+        _record_hook_outcome(total_result, observer, sync.name, hook_outcome)
     # Provider startup warnings belong to the run boundary, not the row loop.
     # Resolve the adapter once here so a windowed run also emits one warning.
     run_ai_client = ai_client
@@ -2213,6 +2218,8 @@ def run_sync(
                     allow_ai_execution=allow_ai_execution,
                     ai_parent_context=run_ai_parent_context,
                     diff_fields=diff_fields,
+                    pre_extract_hook_already_run=pre_extract_hook_already_run,
+                    pre_extract_hook_outcomes=pre_extract_hook_outcomes,
                 )
             except BaseException as exc:
                 raised = exc
@@ -2641,6 +2648,9 @@ def _run_backfill_body(
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
     ai_parent_context: Any = None,
+    sync_run_id: str | None = None,
+    pre_extract_hook_already_run: bool = False,
+    pre_extract_hook_outcomes: list[HookStatementOutcome] | None = None,
 ) -> SyncResult:
     """Plan and execute ADR 0021 windows sequentially around the existing body."""
     del cursor_value_override, compute_diff, extract_limit, exact
@@ -3051,6 +3061,69 @@ def _mark_post_load_replay_warning(
     _attach_hook_failure_metadata(exc, result)
 
 
+def execute_pre_extract_hook(
+    *,
+    sync: SyncConfig,
+    source: Source,
+    profile: ProfileConfigLike,
+    query_tags: dict[str, str] | None,
+    project_vars: dict[str, Any] | None,
+    run_id: str,
+    sync_run_id: str,
+) -> list[HookStatementOutcome]:
+    """Execute the source pre-hook once and return only safe outcomes.
+
+    Apply uses this after the plan claim and before its second, hook-free
+    verification. The normal engine path below uses the same executor and
+    records the returned outcomes on the sync result.
+    """
+    statements = sync.sync.hooks.pre_extract if sync.sync.hooks is not None else None
+    if not statements:
+        return []
+    phase: HookPhase = "pre_extract"
+    if not is_sql_hook_capable(source):
+        raise SqlHookExecutionError(
+            HookStatementOutcome(phase, 1, "failed", 0.0, "unsupported_source_capability")
+        ) from None
+
+    rendered: list[HookExecutionStatement] = []
+    for index, statement in enumerate(statements, start=1):
+        try:
+            sql = render_hook_sql(
+                statement,
+                phase,
+                run_id=run_id,
+                rows_synced=0,
+                status="running",
+                project_variables=project_vars,
+                sync_name=sync.name,
+                sync_run_id=sync_run_id,
+            )
+        except BaseException as exc:
+            raise SqlHookExecutionError(
+                HookStatementOutcome(phase, index, "failed", 0.0, f"render:{type(exc).__name__}")
+            ) from None
+        rendered.append(HookExecutionStatement(sql, statement.timeout_seconds))
+
+    try:
+        outcomes = source.execute_hook(rendered, profile, {"phase": phase}, query_tags)
+    except SqlHookExecutionError as exc:
+        raise SqlHookExecutionError(
+            _sanitize_hook_exception_outcome(exc, phase=phase, index=1)
+        ) from None
+    except Exception as exc:
+        raise SqlHookExecutionError(
+            HookStatementOutcome(phase, 1, "failed", 0.0, type(exc).__name__)
+        ) from None
+    except BaseException:
+        raise
+    if not _valid_pre_extract_outcomes(outcomes, len(rendered), phase):
+        raise SqlHookExecutionError(
+            HookStatementOutcome(phase, 1, "failed", 0.0, "hook_outcome_invalid")
+        ) from None
+    return outcomes
+
+
 def _run_pre_extract_hook(
     *,
     sync: SyncConfig,
@@ -3079,47 +3152,18 @@ def _run_pre_extract_hook(
             )
         return
 
-    if not is_sql_hook_capable(source):
-        outcome = HookStatementOutcome(phase, 1, "failed", 0.0, "unsupported_source_capability")
-        _record_hook_outcome(result, observer, sync.name, outcome)
-        raise SqlHookExecutionError(outcome) from None
-
-    rendered: list[HookExecutionStatement] = []
-    for index, statement in enumerate(statements, start=1):
-        try:
-            sql = render_hook_sql(
-                statement,
-                phase,
-                run_id=result.run_id or new_correlation_id(),
-                rows_synced=0,
-                status="running",
-                project_variables=project_vars,
-                sync_name=sync.name,
-                sync_run_id=result.sync_run_id or new_correlation_id(),
-            )
-        except BaseException as exc:
-            outcome = HookStatementOutcome(
-                phase, index, "failed", 0.0, f"render:{type(exc).__name__}"
-            )
-            _record_hook_outcome(result, observer, sync.name, outcome)
-            raise SqlHookExecutionError(outcome) from None
-        rendered.append(HookExecutionStatement(sql, statement.timeout_seconds))
-
     try:
-        outcomes = source.execute_hook(rendered, profile, {"phase": phase}, query_tags)
+        outcomes = execute_pre_extract_hook(
+            sync=sync,
+            source=source,
+            profile=profile,
+            query_tags=query_tags,
+            project_vars=project_vars,
+            run_id=result.run_id or new_correlation_id(),
+            sync_run_id=result.sync_run_id or new_correlation_id(),
+        )
     except SqlHookExecutionError as exc:
-        safe_outcome = _sanitize_hook_exception_outcome(exc, phase=phase, index=1)
-        _record_hook_outcome(result, observer, sync.name, safe_outcome)
-        raise SqlHookExecutionError(safe_outcome) from None
-    except Exception as exc:
-        outcome = HookStatementOutcome(phase, 1, "failed", 0.0, type(exc).__name__)
-        _record_hook_outcome(result, observer, sync.name, outcome)
-        raise SqlHookExecutionError(outcome) from None
-    except BaseException:
-        raise
-
-    if not _valid_pre_extract_outcomes(outcomes, len(rendered), phase):
-        outcome = HookStatementOutcome(phase, 1, "failed", 0.0, "hook_outcome_invalid")
+        outcome = _sanitize_hook_exception_outcome(exc, phase=phase, index=1)
         _record_hook_outcome(result, observer, sync.name, outcome)
         raise SqlHookExecutionError(outcome) from None
     for outcome in outcomes:
@@ -3281,6 +3325,8 @@ def _run_sync_body(
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
     ai_parent_context: Any = None,
+    pre_extract_hook_already_run: bool = False,
+    pre_extract_hook_outcomes: list[HookStatementOutcome] | None = None,
 ) -> SyncResult:
     """Inner body of run_sync. Mutates `total_result` in place so the outer
     finally-block can read partial results when an exception propagates.
@@ -3441,18 +3487,19 @@ def _run_sync_body(
         query = f"{render_comment_header(query_tags)}\n{query}"
     sync.sync._query_tags = query_tags
 
-    _run_pre_extract_hook(
-        sync=sync,
-        source=source,
-        profile=profile,
-        query_tags=query_tags,
-        project_vars=project_vars,
-        dry_run=dry_run,
-        exact=exact,
-        skipped=window_bounds is not None,
-        result=total_result,
-        observer=observer,
-    )
+    if not pre_extract_hook_already_run:
+        _run_pre_extract_hook(
+            sync=sync,
+            source=source,
+            profile=profile,
+            query_tags=query_tags,
+            project_vars=project_vars,
+            dry_run=dry_run,
+            exact=exact,
+            skipped=window_bounds is not None,
+            result=total_result,
+            observer=observer,
+        )
 
     # Source extraction wrapped via generator helper so exceptions raised
     # during iteration (not just the initial call) carry stage="source" (#544).

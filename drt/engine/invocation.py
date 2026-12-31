@@ -68,6 +68,7 @@ class SyncInvocationContext:
     project_vars: dict[str, Any] | None = None
     query_tagging: QueryTaggingConfig | None = None
     run_id: str = ""
+    sync_run_id: str | None = None
     idempotency_ledger: IdempotencyLedger | None = None
     ai_cache: AiCacheStore | None = None
     ai_batch: AiBatchStore | None = None
@@ -86,6 +87,10 @@ class SyncInvocationContext:
     allow_hooks: bool = False
     hook_entry_point: str = "library"
     allow_project_run_hooks: bool = False
+    # Apply may execute a source pre_extract hook after claiming a plan. Keep
+    # the result here so the real sync can report it without executing twice.
+    pre_extract_hook_already_run: bool = False
+    pre_extract_hook_outcomes: list[Any] | None = None
     project: Any | None = None
     # This is a server-side setting.  It is never populated from MCP or HTTP
     # request arguments.  CLI `drt run` sets it true; MCP/serve default false.
@@ -208,6 +213,7 @@ def run_sync_once(
         project=ctx.project,
         query_tagging=ctx.query_tagging,
         run_id=ctx.run_id,
+        sync_run_id=ctx.sync_run_id,
         idempotency_ledger=ctx.idempotency_ledger,
         ai_client=ctx.ai_client,
         ai_cache=ctx.ai_cache,
@@ -226,6 +232,8 @@ def run_sync_once(
         allow_hooks=ctx.allow_hooks,
         hook_entry_point=ctx.hook_entry_point,
         allow_project_run_hooks=ctx.allow_project_run_hooks,
+        pre_extract_hook_already_run=ctx.pre_extract_hook_already_run,
+        pre_extract_hook_outcomes=ctx.pre_extract_hook_outcomes,
         allow_backfill_execution=ctx.allow_backfill_execution,
         backfill_start=ctx.backfill_start if sync.sync.backfill is not None else None,
         backfill_end=ctx.backfill_end if sync.sync.backfill is not None else None,

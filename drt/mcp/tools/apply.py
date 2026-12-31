@@ -39,6 +39,8 @@ def apply(
     profile_name: str | None = None,
     manifest_path: str | None = None,
     vars: dict[str, Any] | None = None,
+    *,
+    allow_hooks: bool = False,
 ) -> dict[str, Any]:
     from drt.cli._apply_flow import PLAN_ID_PATTERN, ApplyRefused, apply_plan, parse_duration
     from drt.cli._plan_runner import load_plan_key
@@ -93,6 +95,7 @@ def apply(
                 json_output=True,
                 notify=notes.append,
                 expect_plan_id=plan_id,
+                allow_hooks=allow_hooks,
             )
         except ApplyRefused as e:
             plan_key = load_plan_key(ctx.project_dir)
