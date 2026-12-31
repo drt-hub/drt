@@ -79,6 +79,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **CLI-only labelled AI prompt comparison** ([#1573](https://github.com/drt-hub/drt/issues/1573)): added `drt ai-compare <sync>` with strict versioned YAML examples and repeatable `--version name=prompt_file` inputs. It reuses `ai-preview`'s realtime-only admission, no-retry behavior, row hard cap, `sync.ai.max_rows`, input-token preflight, and output-token ceiling per version; all versions are preflighted before generation, examples are never truncated, and results expose only aggregate exact-string match counts by version and expected value. It never reads the sync source or writes destination/state/cache/history/DLQ/run-result surfaces.
+
 - **CLI-only AI step preview** ([#1551](https://github.com/drt-hub/drt/issues/1551)):
   added explicit `drt ai-preview <sync> --rows N` generation for a small,
   hard-bounded realtime sample. It reuses the post-lookup,

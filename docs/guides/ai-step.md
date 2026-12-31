@@ -66,6 +66,44 @@ This is intentionally a CLI-only gap. It is not exposed through MCP because
 it performs explicit model generation and displays potentially sensitive
 output directly to the operator who opted in.
 
+### Compare prompt versions with `drt ai-compare`
+
+Use labelled examples to compare prompt files without reading the sync source:
+
+```bash
+drt ai-compare classify_users \
+  --examples eval/examples.yml \
+  --version baseline=prompts/classify-v1.j2 \
+  --version candidate=prompts/classify-v2.j2 \
+  --value-field label \
+  --output json
+```
+
+The examples file is versioned and strict; unknown fields are rejected:
+
+```yaml
+version: 1
+examples:
+  - id: first                  # optional and never printed
+    input: {name: Ada}
+    expected: "person"
+```
+
+`input` is rendered as `row` in each prompt, just like `sync.ai.prompt`, and
+`--value-field` names a top-level property in `sync.ai.output_schema`. Matching
+uses exact string equality. The command reports only total, correct, and
+incorrect counts per prompt version and expected value; it never prints inputs,
+prompts, predictions, example IDs, or provider error text.
+
+Every version receives the complete examples file. The row hard maximum (20),
+`sync.ai.max_rows`, `sync.ai.max_input_tokens`, and configured
+`sync.ai.max_output_tokens` guards are reused exactly as in `ai-preview`,
+independently per version. Examples are never truncated, all versions are
+preflighted before the first generation, and each row gets one provider attempt
+with no retries. Only realtime API providers are supported; batch mode and
+`claude_code` are refused. The command never reads the source, writes a
+destination, state, cache, history, DLQ, or run result.
+
 Before any AI provider call, drt checks each configured `sync.mask` field on
 the first non-empty batch after destination lookups, `computed_fields`, and
 `field_mappings`. If a field is absent from every row in that batch, the AI

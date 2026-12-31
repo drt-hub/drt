@@ -76,6 +76,60 @@ class AiPreviewResult:
     max_output_tokens: int
 
 
+@dataclass(frozen=True)
+class AiRequestPreflight:
+    """Rendered requests and their bounded input-token estimate."""
+
+    requests: tuple[AiRequest, ...]
+    input_tokens: int
+
+
+def preflight_ai_requests(
+    ai_config: Any,
+    adapter: AiClient,
+    records: list[dict[str, Any]],
+    prompt_template: str,
+    *,
+    retry_config: Any,
+    limiter: Any,
+) -> AiRequestPreflight:
+    """Render and estimate requests before any generation call.
+
+    This is shared by ``ai-preview`` and ``ai-compare`` so both commands use
+    the same input-token guard and provider request construction.  Callers
+    deliberately provide a retry configuration with one attempt, matching the
+    preview command's no-retry spend boundary.
+    """
+    with _preview_stage("config"):
+        input_limit_enabled = _ai_input_token_limit_enabled(ai_config)
+    requests: list[AiRequest] = []
+    input_tokens = 0
+    for record in records:
+        with _preview_stage("config"):
+            prompt = render_sandboxed_template(prompt_template, record)
+            request = adapter.render_request(ai_config, prompt)
+        request = replace(request, max_output_tokens=ai_config.max_output_tokens)
+        if input_limit_enabled:
+            with _preview_stage("provider"):
+                estimate = _estimate_ai_tokens_with_policy(adapter, request, retry_config, limiter)
+            if estimate < 0:
+                raise AiPreviewError(
+                    "provider",
+                    "AI preview could not establish a safe input-token estimate; "
+                    "no model call was made.",
+                )
+            input_tokens += estimate
+            if input_tokens > ai_config.max_input_tokens:
+                raise AiPreviewError(
+                    "config",
+                    "sync.ai.max_input_tokens guard tripped before model spend: "
+                    f"{input_tokens} estimated tokens exceeds "
+                    f"max_input_tokens={ai_config.max_input_tokens}.",
+                )
+        requests.append(request)
+    return AiRequestPreflight(tuple(requests), input_tokens)
+
+
 def _post_transform_rows(
     sync: SyncConfig,
     source: Any,
@@ -315,38 +369,19 @@ def preview_ai(
     with _preview_stage("config"):
         limiter = _ai_limiter(ai_config, sync.sync)
     preview_retry = sync.sync.retry.model_copy(update={"max_attempts": 1})
-    with _preview_stage("config"):
-        input_limit_enabled = _ai_input_token_limit_enabled(ai_config)
-    requests: list[AiRequest] = []
-    input_tokens = 0
     # This is a complete preflight: no generation happens until every selected
     # row has rendered and the aggregate input budget has passed.
-    for record in prepared:
-        with _preview_stage("config"):
-            prompt = render_sandboxed_template(prompt_template, record)
-            request = adapter.render_request(ai_config, prompt)
-        request = replace(request, max_output_tokens=ai_config.max_output_tokens)
-        if input_limit_enabled:
-            with _preview_stage("provider"):
-                estimate = _estimate_ai_tokens_with_policy(adapter, request, preview_retry, limiter)
-            if estimate < 0:
-                raise AiPreviewError(
-                    "provider",
-                    "AI preview could not establish a safe input-token estimate; "
-                    "no model call was made.",
-                )
-            input_tokens += estimate
-            if input_tokens > ai_config.max_input_tokens:
-                raise AiPreviewError(
-                    "config",
-                    "sync.ai.max_input_tokens guard tripped before model spend: "
-                    f"{input_tokens} estimated tokens exceeds "
-                    f"max_input_tokens={ai_config.max_input_tokens}.",
-                )
-        requests.append(request)
+    preflight = preflight_ai_requests(
+        ai_config,
+        adapter,
+        prepared,
+        prompt_template,
+        retry_config=preview_retry,
+        limiter=limiter,
+    )
 
     outputs: list[dict[str, Any]] = []
-    for index, request in enumerate(requests, start=1):
+    for index, request in enumerate(preflight.requests, start=1):
         with _preview_stage("provider"):
             outcome: AiOutcome = _generate_ai_with_policy(adapter, request, preview_retry, limiter)
         if outcome.kind != "success" or outcome.output is None:
@@ -367,6 +402,6 @@ def preview_ai(
     return AiPreviewResult(
         sync.name,
         tuple(outputs),
-        input_tokens,
+        preflight.input_tokens,
         ai_config.max_output_tokens,
     )
