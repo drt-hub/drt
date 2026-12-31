@@ -965,3 +965,10 @@ def test_output_limit_400_fails_the_row_not_the_run(message: str, row_failure: b
     else:
         with pytest.raises(AiProviderError):
             adapter.generate(request)
+
+
+def test_output_limit_check_ignores_unreadable_bodies() -> None:
+    from drt.ai.providers.openai import _hit_output_limit
+
+    for body in (b"not json", b"[]", b'{"error": {}}', b'{"error": {"message": 1}}'):
+        assert _hit_output_limit(httpx.Response(400, content=body)) is False
