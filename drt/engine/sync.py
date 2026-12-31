@@ -1048,7 +1048,7 @@ def _ai_template_destination(config: Any) -> bool:
     absent. This remains additive and avoids changing the frozen Destination
     Protocol.
     """
-    fields = _AI_ROW_TEMPLATE_FIELDS.get(getattr(config, "type", None), ())
+    fields = _AI_ROW_TEMPLATE_FIELDS.get(str(getattr(config, "type", "")), ())
     return any(isinstance(getattr(config, field, None), str) for field in fields)
 
 

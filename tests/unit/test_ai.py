@@ -4569,3 +4569,32 @@ def test_shutdown_during_an_in_flight_call_keeps_the_paid_result(
     assert received == delivered
     saved = state.get_last_sync(sync.name)
     assert saved is not None and saved.last_cursor_value == cursor
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "message"),
+    [
+        ("mode", "batch", "mode: realtime"),
+        ("narrative", object(), "narrative"),
+        ("provider", "claude_code", "claude_code"),
+    ],
+)
+def test_engine_refuses_unsupported_fail_open_even_if_config_was_changed(
+    tmp_path: Path, field: str, value: object, message: str
+) -> None:
+    sync = _sync(**_ai(on_failure="deliver_without_ai"))
+    setattr(sync.sync.ai, field, value)
+    client = FakeAiClient(estimated_tokens=1)
+
+    with pytest.raises(ValueError, match=message):
+        run_sync(
+            sync,
+            _Source([{"id": 1}]),
+            _Destination(),
+            BigQueryProfile(type="bigquery", project="p", dataset="d"),
+            tmp_path,
+            ai_client=client,
+            allow_ai_execution=True,
+        )
+
+    assert client.generated == 0
