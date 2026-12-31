@@ -569,6 +569,7 @@ def _validate_record(record: AiBatchRecord) -> AiBatchRecord:
             raise AiBatchCorruptError("batch audit trail entry is invalid")
         if audit_entry.event in {"terminal", "cleanup"} and audit_entry.state not in {
             "applied",
+            "ended",
             "expired",
         }:
             raise AiBatchCorruptError("batch audit trail entry is invalid")
@@ -997,13 +998,17 @@ def _cleanup_audit_entry(
     record: AiBatchRecord, timestamp: datetime, *, reason: str | None = None
 ) -> AiBatchAuditEntry:
     """Record scrubbing without changing the terminal generation snapshot."""
-    state: Literal["applied", "expired"]
+    state: Literal["applied", "expired", "ended"]
     if record.state == "applied":
         state = "applied"
     elif record.state == "expired":
         state = "expired"
+    elif record.state == "ended":
+        state = "ended"
     else:
-        raise AiBatchInvalidTransitionError("only an applied or expired batch can be cleaned up")
+        raise AiBatchInvalidTransitionError(
+            "only an applied, ended, or expired batch can be cleaned up"
+        )
     return AiBatchAuditEntry(
         generation=record.fencing_token,
         run_id=record.run_id,
@@ -1425,11 +1430,13 @@ class _BatchStoreMixin:
         config_fingerprint: str,
         provider_batch_terminal: bool = False,
     ) -> AiBatchRecord:
-        """Scrub the recovery manifest after terminal application.
+        """Scrub the recovery manifest after application or explicit discard.
 
         The object-store primitive intentionally has no unconditional delete;
         replacing an applied record with this minimal tombstone gives the same
-        privacy guarantee without weakening its conditional-write contract.
+        privacy guarantee without weakening its conditional-write contract. An
+        ``ended`` record additionally requires an explicit confirmation that
+        the provider batch is terminal before permanently abandoning rows.
         """
 
         timestamp = self._now()
@@ -1438,9 +1445,13 @@ class _BatchStoreMixin:
             if current is None:
                 raise AiBatchNotFoundError(f"no batch recovery record for '{sync_name}'")
             _assert_fingerprint(current, config_fingerprint)
-            if current.state not in {"applied", "expired"}:
+            if current.state not in {"applied", "ended", "expired"}:
                 raise AiBatchInvalidTransitionError(
-                    "only an applied or expired batch can be cleaned up"
+                    "only an applied, ended, or expired batch can be cleaned up"
+                )
+            if current.state == "ended" and not provider_batch_terminal:
+                raise AiBatchInvalidTransitionError(
+                    "ended batch cleanup requires confirmation that the provider batch is terminal"
                 )
             if (
                 current.state == "expired"
@@ -1453,6 +1464,7 @@ class _BatchStoreMixin:
                 )
             updated = _replace_record(
                 current,
+                state="expired" if current.state == "ended" else None,
                 now=timestamp,
                 manifest={},
                 lease=None,
@@ -1464,7 +1476,8 @@ class _BatchStoreMixin:
                             timestamp,
                             reason=(
                                 "provider_batch_terminal=True"
-                                if current.state == "expired" and current.batch_id is not None
+                                if current.state in {"ended", "expired"}
+                                and current.batch_id is not None
                                 else None
                             ),
                         ),

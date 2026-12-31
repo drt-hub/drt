@@ -69,8 +69,8 @@ recorded in the cleanup audit event.
 Both choices require bounded, non-empty actor and reason references, use a
 compare-and-swap fencing token, and write an audit event. Actor and reason
 references are limited to 256 characters. Reconciliation never submits a
-batch and is rejected from every other state. It is not exposed by a CLI in
-this PR.
+batch and is rejected from every other state. The `drt ai-batch` commands never
+call the provider.
 
 ### Anthropic batch execution
 
@@ -100,20 +100,31 @@ extraction or any AI provider call.
 
 Delivery is at-least-once into the keyed target. A crash after a destination
 write, or a lease expiring during a long load, may replay a result; the
-allowlisted keyed upsert/merge target makes that replay converge. Under
-The `ended` sidecar is marked `applied` and cleaned only after every successful
-AI result has been delivered by the destination. Any destination failure keeps
-the paid batch pending, regardless of `on_error: skip` or `on_error: fail`; the
-watermark does not advance. The next run resumes that same provider batch and
-does not submit a new paid batch. Failed rows are recorded in the DLQ and the
-run emits a pending-batch warning; fix the cause and rerun, or explicitly
-discard the sidecar only after accepting that those failed rows will not be
-delivered. There is no dedicated discard command yet: for local state, remove
-`.drt/state/ai-batch/<sync>.json`; for GCS/S3, remove the equivalent object
-through the state backend after operator review.
+allowlisted keyed upsert/merge target makes that replay converge. The `ended`
+sidecar is marked `applied` and cleaned only after every successful AI result
+has been delivered by the destination. Any destination failure keeps the paid
+batch pending, regardless of `on_error: skip` or `on_error: fail`; the watermark
+does not advance. The next run resumes that same provider batch and does not
+submit a new paid batch.
 
-`drt run --dry-run` does not submit or poll a batch. Recovery CLI commands and
-live Anthropic smoke tests are not part of this engine slice. All automated
+#### Batch recovery
+
+- **`submission_unknown`:** check the provider batch list, then use
+  `drt ai-batch resolve <sync> --accepted <batch-id> --reason <text>` or
+  `drt ai-batch resolve <sync> --never-submitted --reason <text>`. Both ask for
+  confirmation unless `--yes` is passed. A wrong `--never-submitted` can pay
+  twice, and a wrong batch ID cannot be corrected later. These commands never
+  call Anthropic or inspect it automatically; do not delete the record by hand.
+- **Permanently failing destination rows:** rerun to retry delivery of the same
+  paid results. If the provider batch is terminal and the rows are intentionally
+  being abandoned, use `drt ai-batch discard <sync> --yes`; it scrubs the
+  recovery manifest and permits a future run to start fresh. It refuses active
+  or ambiguous submissions. Expired results require the same confirmation.
+
+`drt ai-batch status` prints only bounded state, batch ID, timestamps, counts,
+and next-action guidance; it never prints keys, prompts, or row values.
+`drt run --dry-run` does not submit or poll a batch. Recovery CLI commands do
+not submit, poll, or cancel a provider batch. All automated
 coverage uses fake clients or `httpx.MockTransport`; no paid API call is made.
 
 ```yaml
