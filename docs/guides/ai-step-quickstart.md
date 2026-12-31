@@ -82,8 +82,25 @@ drt validate
 ```
 
 This validates the project and sync YAML. It does not extract rows, contact the
-AI provider, or call a model. For a fuller preview, set `ANTHROPIC_API_KEY` and
-run:
+AI provider, or call a model.
+
+To try the actual prompt on this example's three rows, set
+`ANTHROPIC_API_KEY` and use the CLI-only preview:
+
+```bash
+drt ai-preview enrich_customers --rows 3
+```
+
+This performs real model generation and can incur provider charges. It reads
+the source query and any destination lookup tables, but writes no destination
+rows or state. `--rows` defaults to 5 and has a hard maximum of 20; it caps
+model calls and rows returned, but does not add a SQL limit, so the source query
+can still scan and bill its full result. Use `--output json` (or `-o json`) for
+machine-readable output; `--profile`/`-p` overrides the project profile and
+`--vars` supplies project-variable overrides.
+
+For a no-generation preview that only estimates input tokens and checks the
+AI guards, set `ANTHROPIC_API_KEY` and run:
 
 ```bash
 drt run --select enrich_customers --dry-run --verbose

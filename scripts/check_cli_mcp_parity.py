@@ -133,6 +133,10 @@ UNMAPPED_COMMANDS: dict[str, str] = {
         "operator-confirmed cleanup of a terminal provider batch; deliberately "
         "not exposed through MCP"
     ),
+    "ai-preview": (
+        "explicit CLI-only model-generation sample; it displays outputs only on "
+        "the operator terminal and deliberately has no MCP surface (#1551)"
+    ),
 }
 
 # --- Structural exclusions -------------------------------------------------

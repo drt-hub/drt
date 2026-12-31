@@ -79,6 +79,55 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **CLI-only AI step preview** ([#1551](https://github.com/drt-hub/drt/issues/1551)):
+  added explicit `drt ai-preview <sync> --rows N` generation for a small,
+  hard-bounded realtime sample. It reuses the post-lookup,
+  computed-field, field-mapping, mask, prompt, and `row.ai` order; performs
+  input-token preflight and enforces the configured output-token ceiling; and
+  never writes destinations, state, sidecars, watermarks, DLQ, or history, and
+  runs no hooks. Batch mode and run-level narrative are rejected, output is terminal
+  only, and the intentional CLI-only/MCP gap is recorded in the parity audit.
+
+- **AI `deliver_without_ai` destination contract:** restricted the opt-in to
+  Slack, Discord, Teams, Twilio, and SMTP email, whose outgoing payloads are entirely
+  template-produced; all other destination types, including SendGrid, now fail
+  configuration validation and `run_sync` refuses them too. Slack, Discord, and
+  Teams require an explicit `message_template` instead of their raw-row
+  default. Removed template-reference detection and the destination field
+  allowlist: allowed destinations always receive `ai` plus `ai_failed: false` on
+  success, or null-valued `ai` properties plus `ai_failed: true` on degradation.
+  DLQ records strip both synthetic fields before replay.
+
+- **Opt-in AI failure delivery** ([#1555](https://github.com/drt-hub/drt/issues/1555)):
+  realtime `sync.ai.on_failure: deliver_without_ai` can deliver rows whose
+  model call refused, produced invalid/truncated output, became
+  delivery-unknown, or exhausted provider retries. The default `error`
+  behavior is unchanged; auth/configuration/spend-guard failures remain fatal.
+  Only template-produced message destinations can use the option; successful
+  rows carry `ai_failed: false`, degraded rows carry nullable declared AI
+  properties plus `ai_failed: true`, and DLQ persistence strips both synthetic
+  fields. The additive `ai_rows_delivered_without_ai` counter is included in
+  results and CLI output; failed rows never enter `skip_unchanged`. The
+  configuration rejects combining this option with `deliver_if` or
+  `output_columns`, because degraded rows do not provide a safe condition or
+  mapped template value.
+
+- **AI `sync.ai.deliver_if`** ([#1550](https://github.com/drt-hub/drt/issues/1550)): realtime AI syncs can deliver only rows whose schema-validated `row.ai` output has an exact value at a declared, required top-level path. Filtered rows are normal skips, never enter the DLQ or idempotency ledger, and fresh non-matching outputs remain reusable `skip_unchanged` cache entries. The first slice refuses mirror/replace, batch, dry-run, plan/apply/exact replay, backfill, and staged destinations before extraction; incremental cursors may pass filtered rows, and loosening the condition does not resend them.
+
+- **MCP failed-sync delivery counts** ([#1564](https://github.com/drt-hub/drt/issues/1564)): `drt_run_sync` now returns a content-safe `partial` response with `success=rows_synced` and `failed=rows_failed` only when the engine raises after delivering at least one row; failures before delivery continue to propagate as MCP errors. The partial response preserves `rows_synced`, `rows_failed`, `rows_skipped`, `rows_extracted`, and `sync_run_id` without adding row data or additional error text.
+
+- **AI cache failure warnings:** `sync.ai.skip_unchanged` now reports one
+  content-safe warning per cache read or write failure per run, including the
+  sync name and exception type without row values, prompts, paths, or raw
+  exception text. Cache failures remain non-fatal and do not change delivery.
+- **Opt-in AI output columns**: `sync.ai.output_columns` maps validated
+  `output_schema` properties to destination columns, while `include_ai` (default
+  `true`) controls whether the original nested `ai` object is also delivered.
+  Mapping targets are validated at config load against schema properties and
+  source/mapped/reserved columns, before any model spend. Realtime results,
+  `skip_unchanged` hits, Anthropic batch delivery, DLQ records, and managed
+  destination-table schema reconciliation use the same destination-shaped row.
+
 ## [1.5.0] - 2026-12-31
 
 - **AI, OpenAI provider:** `provider: openai` now sends `max_completion_tokens`, which current models require. An output limit too small to finish now fails that row (DLQ under `on_error: skip`) instead of stopping the whole run.

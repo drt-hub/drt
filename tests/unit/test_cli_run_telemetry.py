@@ -284,6 +284,22 @@ def test_run_one_entry_includes_hook_outcomes(
     assert entry["hook_outcomes"] == [{"phase": "post_load", "index": 1, "status": "success"}]
 
 
+def test_run_one_entry_includes_ai_deliver_if_skip_count(
+    monkeypatch: pytest.MonkeyPatch,
+    captured_calls: list[dict[str, Any]],
+) -> None:
+    _wire_run_sync(
+        monkeypatch,
+        lambda *_a, **_k: SyncResult(rows_extracted=1, skipped=1, skipped_ai_filter=1),
+    )
+
+    _name, entry, had_error = _run_one(_fake_sync(), _ctx(), _fake_profile())
+
+    assert had_error is False
+    assert entry["rows_skipped_ai_filter"] == 1
+    assert captured_calls[0]["rows_synced"] == 0
+
+
 def test_run_one_failed_hook_entry_preserves_partial_metadata(
     monkeypatch: pytest.MonkeyPatch,
     captured_calls: list[dict[str, Any]],

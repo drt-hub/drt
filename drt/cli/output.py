@@ -6,6 +6,7 @@ directly from engine, config, or source/destination code.
 
 from __future__ import annotations
 
+import json
 from typing import TYPE_CHECKING
 
 from rich.console import Console
@@ -55,6 +56,51 @@ def print_sync_start(sync_name: str, dry_run: bool) -> None:
     console.print(f"\n[bold]→ {sync_name}[/bold]{tag}")
 
 
+def print_ai_preview(result: object, output: str) -> None:
+    """Render AI preview values locally; prompts and source rows are omitted."""
+    from drt.engine.ai_preview import AiPreviewResult
+
+    if not isinstance(result, AiPreviewResult):
+        raise TypeError("invalid AI preview result")
+    payload = {
+        "sync": result.sync_name,
+        "rows": [
+            {"row": index, "ai": value} for index, value in enumerate(result.outputs, start=1)
+        ],
+        "input_tokens_estimate": result.input_tokens_estimate,
+        "max_output_tokens": result.max_output_tokens,
+        "note": (
+            "--rows caps model calls and rows read from the returned result. The source query "
+            "still runs as in drt run (a warehouse may scan and bill the full query), and "
+            "destination lookups are read as in drt run."
+        ),
+    }
+    if output == "json":
+        console.print(json.dumps(payload, ensure_ascii=False, sort_keys=True))
+        return
+
+    console.print(
+        f"AI preview for [bold]{result.sync_name}[/bold] "
+        "[dim](realtime; no destination/state/history/DLQ writes)[/dim]"
+    )
+    console.print(
+        f"  Rows: {len(result.outputs)}   "
+        f"Input token estimate: {result.input_tokens_estimate}   "
+        f"Max output tokens: {result.max_output_tokens}"
+    )
+    console.print(
+        "  [yellow]Note: --rows caps model calls and rows read from the returned result; "
+        "the source query still runs as in drt run (a warehouse may scan and bill the "
+        "full query), and destination lookups are read as in drt run.[/yellow]"
+    )
+    table = Table(show_header=True, header_style="bold", box=None, padding=(0, 2))
+    table.add_column("row")
+    table.add_column("row.ai")
+    for index, value in enumerate(result.outputs, start=1):
+        table.add_row(str(index), json.dumps(value, ensure_ascii=False, sort_keys=True))
+    console.print(table)
+
+
 def print_dry_run_summary(
     sync: SyncConfig,
     profile: ProfileConfigLike,
@@ -64,6 +110,7 @@ def print_dry_run_summary(
     ai_rows: int = 0,
     ai_input_tokens_estimate: int = 0,
     ai_rows_skipped_unchanged: int = 0,
+    ai_rows_delivered_without_ai: int = 0,
     ai_prompt_source: dict[str, object] | None = None,
     ai_prompt_previews: list[str] | None = None,
     ai_narrative: dict[str, object] | None = None,
@@ -94,6 +141,8 @@ def print_dry_run_summary(
         console.print(f"  AI input token estimate: {ai_input_tokens_estimate}")
         if sync.sync.ai.skip_unchanged:
             console.print(f"  AI cache: {ai_rows_skipped_unchanged} hits, {ai_rows} misses")
+        if ai_rows_delivered_without_ai:
+            console.print(f"  AI rows delivered without AI: {ai_rows_delivered_without_ai}")
         if ai_prompt_source is not None:
             kind = "file" if ai_prompt_source.get("kind") == "file" else "inline"
             console.print(f"  AI prompt_source: {kind}")
@@ -203,8 +252,15 @@ def print_sync_result(sync_name: str, result: SyncResult, elapsed: float) -> Non
             if getattr(result, "kept_values", 0)
             else ""
         )
+        + (
+            f", {result.ai_rows_delivered_without_ai} delivered without AI"
+            if getattr(result, "ai_rows_delivered_without_ai", 0)
+            else ""
+        )
         + f"  [dim]({elapsed:.1f}s)[/dim]"
     )
+    if getattr(result, "skipped_ai_filter", 0):
+        console.print(f"  AI deliver_if skipped: {result.skipped_ai_filter}")
     for err in result.errors[:5]:
         console.print(f"  [red]  • {escape(err)}[/red]")
     for warning in getattr(result, "warnings", []):

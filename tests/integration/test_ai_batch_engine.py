@@ -780,6 +780,41 @@ def test_cached_rows_deliver_before_new_batch_and_resume_watermark(tmp_path: Pat
     _assert_two_rows_and_watermark(database, LocalStateManager(tmp_path))
 
 
+def test_batch_cache_write_failure_is_nonfatal_and_redacted(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    database = tmp_path / "cache-write-failure.duckdb"
+    _prepare_database(database)
+    sync = _incremental_sync(database, skip_unchanged=True)
+    custom_ids: list[str] = []
+    handler, counts = _batch_handler(custom_ids)
+
+    def fail_put(self: LocalAiCacheStore, sync_name: str, identity: str, entry: Any) -> None:
+        del self, sync_name, identity, entry
+        raise OSError("cache backend unavailable for secret one")
+
+    monkeypatch.setattr(LocalAiCacheStore, "put", fail_put)
+    result = _run_recovery_case(
+        tmp_path,
+        sync,
+        _adapter(handler),
+        rows=[
+            {"id": 1, "secret": "one"},
+            {"id": 2, "secret": "two"},
+            {"id": 3, "secret": "three"},
+        ],
+    )
+
+    assert (result.success, result.failed) == (3, 0)
+    assert counts["post"] == 1
+    warnings = [warning for warning in result.warnings if "AI cache write failed" in warning]
+    assert warnings == [
+        "AI cache write failed for sync 'enrich' (OSError); continuing without cache support."
+    ]
+    assert "cache backend unavailable for secret one" not in warnings[0]
+    assert all(value not in warnings[0] for value in ("one", "two", "three"))
+
+
 def test_a_failed_row_keeps_the_watermark_below_it(tmp_path: Path) -> None:
     database = tmp_path / "ceiling.duckdb"
     _prepare_database(database)
