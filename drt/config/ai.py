@@ -14,6 +14,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    StrictBool,
     StrictInt,
     StrictStr,
     field_validator,
@@ -27,6 +28,7 @@ from drt.config.ai_prompt import (
     _normalise_relative_path,
     context_text_info,
 )
+from drt.config.ai_schema import infer_ai_output_column_type
 from drt.config.duration import DURATION_JSON_PATTERN, parse_duration
 from drt.templates.renderer import validate_sandboxed_template_syntax
 
@@ -385,6 +387,8 @@ class AiConfig(BaseModel):
     prompt_file: StrictStr | None = Field(default=None, min_length=1)
     context: list[AiContextBlock] = Field(default_factory=list, max_length=MAX_CONTEXT_BLOCKS)
     output_schema: dict[str, Any]
+    output_columns: dict[str, StrictStr] = Field(default_factory=dict)
+    include_ai: StrictBool = True
     narrative: AiNarrativeConfig | None = None
     max_rows: int = Field(default=1000, gt=0)
     max_input_tokens: int = Field(default=200_000, gt=0)
@@ -488,6 +492,19 @@ class AiConfig(BaseModel):
             )
         return value
 
+    @field_validator("output_columns")
+    @classmethod
+    def _validate_output_columns(cls, value: dict[str, str]) -> dict[str, str]:
+        for property_name, column_name in value.items():
+            if not property_name.strip():
+                raise ValueError("sync.ai.output_columns property names must not be blank.")
+            if not column_name.strip():
+                raise ValueError("sync.ai.output_columns destination columns must not be blank.")
+        columns = list(value.values())
+        if len(columns) != len({column.casefold() for column in columns}):
+            raise ValueError("sync.ai.output_columns destination columns must be unique.")
+        return value
+
     @field_validator("cache_ttl")
     @classmethod
     def _validate_cache_ttl(cls, value: str | None) -> str | None:
@@ -525,6 +542,21 @@ class AiConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_provider_config(self) -> AiConfig:
+        schema_properties = self.output_schema.get("properties", {})
+        unknown_properties = sorted(set(self.output_columns) - set(schema_properties))
+        if unknown_properties:
+            raise ValueError(
+                "sync.ai.output_columns may reference only output_schema.properties; "
+                f"unknown property(s): {unknown_properties}."
+            )
+        for property_name in self.output_columns:
+            if infer_ai_output_column_type(schema_properties[property_name]) is None:
+                raise ValueError(
+                    "sync.ai.output_columns property "
+                    f"{property_name!r} must have one determinable JSON type: "
+                    "a single scalar type, object, or array; mixed unions, $ref, "
+                    "and mixed-type enum/const schemas are not supported."
+                )
         if self.narrative is not None and self.mode != "realtime":
             raise ValueError(
                 "sync.ai.narrative cannot be combined with sync.ai.mode: batch; "

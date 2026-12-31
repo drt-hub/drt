@@ -156,6 +156,19 @@ def test_batch_persists_id_and_resumes_without_a_second_submission(tmp_path: Pat
     assert client.result_calls == 2
 
 
+def test_batch_maps_output_columns_and_can_omit_ai_object(tmp_path: Path) -> None:
+    client = _BatchClient()
+    config = _config(output_columns={"label": "ai_label"}, include_ai=False)
+    lifecycle = _lifecycle(tmp_path, client, config=config)
+
+    result = lifecycle.execute([_row()])
+
+    assert result.successes[0].row["id"] == 1
+    assert result.successes[0].row["secret"] == "masked-only"
+    assert isinstance(result.successes[0].row["ai_label"], str)
+    assert "ai" not in result.successes[0].row
+
+
 @pytest.mark.parametrize(
     ("rows", "message"),
     [
