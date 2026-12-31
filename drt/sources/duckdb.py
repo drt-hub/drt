@@ -118,6 +118,7 @@ class DuckDBSource:
             context,
             query_tags,
             connect=lambda: duckdb.connect(profile.database),
+            begin=lambda connection: connection.execute("BEGIN TRANSACTION"),
             execute=lambda connection, sql, _timeout: connection.execute(sql),
             close=lambda connection: connection.close(),
             commit=lambda connection: connection.commit(),

@@ -255,7 +255,7 @@ into managed-table schema reconciliation and are retained in DLQ records for
 replay. Cache sidecars continue to store the validated AI object rather than
 the destination-shaped row.
 
-### Run-level narrative snapshot (ADR 0032, slice 2)
+### Run-level narrative snapshot and chunk/reduce seam (ADR 0032, slices 2–3)
 
 `sync.ai.narrative` is currently a snapshot-and-plan capability only. A
 read-only `drt run --dry-run` or `drt plan` performs one source extraction,
@@ -267,9 +267,18 @@ digest. Source arrival order is never used. Missing order fields and duplicate
 order keys fail closed.
 
 The snapshot metadata is safe to include in dry-run output, plan JSON and run
-results; raw rows, prompts and model output are not included. No provider
-client is called, and a real `drt run` still refuses before source extraction:
-narrative generation, delivery and execution remain later ADR 0032 slices.
+results; raw rows, prompts and model output are not included. Slice 3 adds a
+pure, provider-neutral chunk/reduce request-plan seam for tests and future
+lifecycle wiring. It partitions the in-memory post-mask snapshot by bounded
+row count, serialized bytes and provider token estimates, reserves the complete
+call/input/output budget before generation, and validates both bounded chunk
+outputs and the configured final schema. It has no state, destination, artifact,
+retry, or lifecycle behavior. No provider client is called by dry-run, and a
+real `drt run` still refuses before source extraction; narrative generation and
+delivery remain later ADR 0032 slices. Data-dependent templates can render a
+larger final request after real chunk outputs are available; drt refuses that
+final call when it exceeds the size reserved during planning, even if chunk
+calls have already been spent.
 
 ### Repository prompt files
 

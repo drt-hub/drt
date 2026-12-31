@@ -93,6 +93,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **MySQL source hooks: the server-side `MAX_EXECUTION_TIME` backstop now fires after the hook watchdog** (follow-up to ADR 0022 PR 2): both used the statement timeout, so when the server ended a `SELECT` (for example `SLEEP`) first it returned quietly and the hook was reported as succeeded. The server-side cap is now the timeout plus a 2 second grace.
 ### Hooks
 
+- ADR 0022 PR 7 local connector smokes and operator documentation: added real
+  file-backed DuckDB transaction coverage and PostgreSQL/MySQL container
+  coverage for source transaction/tag/timeout paths plus PostgreSQL destination
+  timeout and fast-statement behavior; fixed DuckDB phase rollback and
+  PostgreSQL/Redshift source cancellation and timeout classification; documented
+  least-privilege grants, at-least-once hook idempotence, database query-history
+  attribution, and unsupported connector shapes.
 - **Safe hook observability and docs (ADR 0022, PR 6)**: hook results,
   history, `run_results.json`, alerts, and OTel child spans now expose only
   phase, statement index, status, duration, and bounded error codes. Project
@@ -153,6 +160,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Anthropic batch configuration seam** ([#1464](https://github.com/drt-hub/drt/pull/1464)): `sync.ai.mode: batch` and its bounded settings are accepted and validated for Anthropic, but batch execution is not implemented and fails closed before extraction or provider calls. This is configuration only, not an executable batch mode.
 - **Run-level AI narrative configuration seam** (ADR 0032, PR 1): strict `sync.ai.narrative` configuration accepts prepared-row input, safe inline or project-relative prompt files, structured output schemas, deterministic ordering, bounded chunk/call/token budgets, and an explicit run-artifact delivery shape. Real narrative execution is not implemented and fails closed before source/provider work; no frozen source, destination, state, or AI Protocol changes were made.
 - **Run-level AI narrative snapshot and plan** (ADR 0032, PR 2): read-only dry-runs and `drt plan` materialize one bounded post-mask input in memory, sort it by explicit deterministic fields, and expose only its row count, ordering and SHA-256 digest as safe metadata. Duplicate or incomplete order keys fail closed; narrative generation and all real narrative runs still refuse before source/provider work, and raw rows are never persisted in plans or run results.
+- **Run-level AI narrative chunk/reduce seam** (ADR 0032, PR 3): adds a pure, provider-neutral request planner and fake-client execution seam over the existing post-mask snapshot. Chunk and final requests are bounded, all call/input/output budgets are reserved before generation, and chunk/final responses are schema-validated. No sync lifecycle, state, delivery, retry, or real narrative execution wiring was added; configured narratives still refuse real runs before source/provider work.
 - **ADR 0028 third-amendment PR 2 — durable Anthropic batch sidecar**: adds an
   atomic, sync-scoped recovery record beside the AI cache for local, GCS, and
   S3 state backends. Prepared/submitting/accepted/in-progress/ended/applied
