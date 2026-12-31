@@ -46,6 +46,7 @@ from drt.config.models import DestinationConfig, ProjectConfig, SyncConfig, Sync
 from drt.config.parser import load_syncs_safe
 from drt.destinations.base import SyncResult
 from drt.engine.ai_output import apply_ai_output
+from drt.engine.observer import LoggingObserver
 from drt.engine.sync import run_sync
 from drt.state.ai import atomic_write_json
 
@@ -129,7 +130,26 @@ class _StagedDestination:
 class _BrokenAiCache:
     def get(self, sync_name: str, identity: str, *, ttl_seconds: float | None) -> None:
         del sync_name, identity, ttl_seconds
-        raise OSError("cache read failed")
+        raise OSError("do not expose this cache failure")
+
+    def put(self, sync_name: str, identity: str, entry: Any) -> None:
+        del sync_name, identity, entry
+
+    def put_many(self, sync_name: str, entries: dict[str, Any]) -> None:
+        del sync_name, entries
+
+    def prune(self, sync_name: str, identities: set[str]) -> None:
+        del sync_name, identities
+
+    def reset(self, sync_name: str) -> bool:
+        del sync_name
+        return False
+
+
+class _PruneFailingAiCache:
+    def get(self, sync_name: str, identity: str, *, ttl_seconds: float | None) -> None:
+        del sync_name, identity, ttl_seconds
+        return None
 
     def put(self, sync_name: str, identity: str, entry: Any) -> None:
         del sync_name, identity, entry
@@ -1680,16 +1700,24 @@ def test_ai_sidecar_is_written_only_for_skip_unchanged(
 def test_ai_skip_unchanged_cache_write_failure_is_nonfatal_and_uncached(
     tmp_path: Path, caplog: pytest.LogCaptureFixture
 ) -> None:
-    sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="secret {{ row.name }}"))
+    sync = _sync(
+        **_ai(
+            skip_unchanged=True,
+            key="id",
+            batch_size=1,
+            prompt="secret {{ row.name }}",
+        )
+    )
     client = FakeAiClient(outcome=AiOutcome("success", output={"secret": "model-output"}))
 
     with patch("drt.state.ai.atomic_write_json", side_effect=OSError("disk full")):
         result = run_sync(
             sync,
-            _Source([{"id": 1, "name": "Ada"}]),
+            _Source([{"id": 1, "name": "Ada"}, {"id": 2, "name": "Grace"}]),
             _Destination(),
             BigQueryProfile(type="bigquery", project="p", dataset="d"),
             tmp_path,
+            observer=LoggingObserver(),
             ai_client=client,
             allow_ai_execution=True,
         )
@@ -1697,17 +1725,54 @@ def test_ai_skip_unchanged_cache_write_failure_is_nonfatal_and_uncached(
     cache_path = tmp_path / ".drt/state/ai/enrich.json"
     from drt.state.ai import LocalAiCacheStore
 
-    assert result.success == 1
+    assert result.success == 2
     assert result.errors == []
     assert result.ai_prompt_previews == []
-    assert "model-output" not in caplog.text
+    assert client.generated == 2
+    assert result.warnings == [
+        "AI cache write failed for sync 'enrich' (OSError); continuing without cache support."
+    ]
+    assert caplog.text.count("AI cache write failed") == 1
+    assert "disk full" not in caplog.text
+    assert "disk full" not in result.warnings[0]
     assert not cache_path.exists()
     assert LocalAiCacheStore(tmp_path).get("enrich", "missing", ttl_seconds=None) is None
 
 
-def test_ai_skip_unchanged_cache_read_failure_is_a_miss(tmp_path: Path) -> None:
-    sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="classify {{ row.name }}"))
+def test_ai_skip_unchanged_cache_read_failure_is_a_miss(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    sync = _sync(
+        **_ai(skip_unchanged=True, key="id", batch_size=1, prompt="classify {{ row.name }}")
+    )
     client = FakeAiClient(outcome=AiOutcome("success", output={"label": "fresh"}))
+
+    result = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}, {"id": 2, "name": "Grace"}]),
+        _Destination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        observer=LoggingObserver(),
+        ai_client=client,
+        ai_cache=_BrokenAiCache(),
+        allow_ai_execution=True,
+    )
+
+    assert result.success == 2
+    assert client.generated == 2
+    assert result.warnings == [
+        "AI cache read failed for sync 'enrich' (OSError); continuing without cache support."
+    ]
+    assert caplog.text.count("AI cache read failed") == 1
+    assert "do not expose this cache failure" not in caplog.text
+    assert "do not expose this cache failure" not in result.warnings[0]
+
+
+def test_ai_skip_unchanged_cache_prune_failure_is_nonfatal_and_reported(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
+    sync = _sync(**_ai(skip_unchanged=True, key="id", prompt="classify {{ row.name }}"))
 
     result = run_sync(
         sync,
@@ -1715,13 +1780,17 @@ def test_ai_skip_unchanged_cache_read_failure_is_a_miss(tmp_path: Path) -> None:
         _Destination(),
         BigQueryProfile(type="bigquery", project="p", dataset="d"),
         tmp_path,
-        ai_client=client,
-        ai_cache=_BrokenAiCache(),
+        observer=LoggingObserver(),
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"})),
+        ai_cache=_PruneFailingAiCache(),
         allow_ai_execution=True,
     )
 
     assert result.success == 1
-    assert client.generated == 1
+    assert result.warnings == [
+        "AI cache write failed for sync 'enrich' (OSError); continuing without cache support."
+    ]
+    assert caplog.text.count("AI cache write failed") == 1
 
 
 def test_ai_skip_unchanged_expired_entry_generates_and_replaces_sidecar(tmp_path: Path) -> None:
