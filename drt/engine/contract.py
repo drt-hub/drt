@@ -56,6 +56,29 @@ def destination_column_types(
     return destination_types
 
 
+def ai_output_column_types(ai_config: Any) -> dict[str, str]:
+    """Return portable types for mapped AI columns used by managed tables."""
+    properties = ai_config.output_schema.get("properties", {})
+    types: dict[str, str] = {}
+    for property_name, column_name in ai_config.output_columns.items():
+        schema = properties.get(property_name, {})
+        declared = schema.get("type") if isinstance(schema, dict) else None
+        if declared == "string":
+            data_type = "string"
+        elif declared == "integer":
+            data_type = "integer"
+        elif declared == "number":
+            data_type = "number"
+        elif declared == "boolean":
+            data_type = "boolean"
+        else:
+            # Arrays, objects, nullable/unions and schemas without a simple
+            # scalar type are safest as a destination JSON value.
+            data_type = "json"
+        types[column_name] = data_type
+    return types
+
+
 @dataclass(frozen=True)
 class ContractViolation:
     column: str

@@ -1467,6 +1467,16 @@ class SyncConfig(BaseModel):
                 "sync.ai cannot be used when the row already declares the reserved 'ai' key "
                 "or namespace."
             )
+        collisions = sorted(
+            column
+            for column in ai.output_columns.values()
+            if column == "ai" or column.startswith("ai.") or column in declared_names
+        )
+        if collisions:
+            raise ValueError(
+                "sync.ai.output_columns destination columns collide with source, mapped, "
+                f"or reserved columns: {collisions}."
+            )
         return self
 
     @model_validator(mode="before")

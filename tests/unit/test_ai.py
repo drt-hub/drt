@@ -430,6 +430,191 @@ def test_ai_config_requires_identity_for_skip_unchanged() -> None:
         _sync(**_ai(skip_unchanged=True))
 
 
+def test_ai_output_columns_are_schema_bound_and_default_ai_is_preserved() -> None:
+    sync = _sync(**_ai(prompt="classify {{ row.name }}", output_columns={"label": "ai_label"}))
+    assert sync.sync.ai is not None
+    assert sync.sync.ai.include_ai is True
+
+    with pytest.raises(ValueError, match="only output_schema.properties"):
+        _sync(**_ai(output_columns={"missing": "ai_label"}))
+
+
+@pytest.mark.parametrize(
+    "overrides",
+    [
+        {"output_columns": {"label": "name"}},
+        {"output_columns": {"label": "mapped_name"}},
+        {"output_columns": {"label": "ai"}},
+        {"output_columns": {"label": "ai.label"}},
+        {"output_columns": {"label": "same", "other": "same"}},
+    ],
+)
+def test_ai_output_columns_reject_destination_collisions(overrides: dict[str, Any]) -> None:
+    output_schema = {
+        "type": "object",
+        "properties": {"label": {"type": "string"}, "other": {"type": "string"}},
+    }
+    with pytest.raises(ValueError, match="output_columns"):
+        SyncConfig.model_validate(
+            {
+                "name": "enrich",
+                "model": "SELECT 1",
+                "columns": [{"name": "name", "type": "string"}],
+                "destination": {"type": "rest_api", "url": "https://example.invalid"},
+                "sync": {
+                    "field_mappings": {"source_name": "mapped_name"},
+                    "ai": _ai(output_schema=output_schema, **overrides),
+                },
+            }
+        )
+
+
+def test_ai_output_columns_reach_destination_and_skip_unchanged_cache(tmp_path: Path) -> None:
+    sync = _sync(
+        **_ai(
+            skip_unchanged=True,
+            key="id",
+            prompt="classify {{ row.name }}",
+            output_columns={"label": "ai_label"},
+            include_ai=False,
+        )
+    )
+    profile = BigQueryProfile(type="bigquery", project="p", dataset="d")
+    first_destination = _Destination()
+    first = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        first_destination,
+        profile,
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"})),
+        allow_ai_execution=True,
+    )
+    second_destination = _Destination()
+    second_client = FakeAiClient(outcome=AiOutcome("refusal"))
+    second = run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        second_destination,
+        profile,
+        tmp_path,
+        ai_client=second_client,
+        allow_ai_execution=True,
+    )
+
+    expected = [{"id": 1, "name": "Ada", "ai_label": "safe"}]
+    assert first.success == second.success == 1
+    assert first_destination.calls == [expected]
+    assert second_destination.calls == [expected]
+    assert second.ai_rows_skipped_unchanged == 1
+    assert second_client.generated == 0
+
+
+def test_ai_output_columns_are_retained_in_destination_dlq(tmp_path: Path) -> None:
+    from unittest.mock import MagicMock
+
+    from drt.destinations.row_errors import RowError
+
+    class _RowErrorDestination(_Destination):
+        def load(
+            self,
+            records: list[dict[str, Any]],
+            config: DestinationConfig,
+            sync_options: SyncOptions,
+        ) -> SyncResult:
+            del config, sync_options
+            self.calls.append(records)
+            return SyncResult(
+                failed=1,
+                row_errors=[
+                    RowError(
+                        batch_index=0,
+                        record_preview="row",
+                        http_status=400,
+                        error_message="rejected",
+                    )
+                ],
+            )
+
+    sync = _sync(**_ai(prompt="classify {{ row.name }}", output_columns={"label": "ai_label"}))
+    observer = MagicMock()
+    run_sync(
+        sync,
+        _Source([{"name": "Ada"}]),
+        _RowErrorDestination(),
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        observer=observer,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"})),
+        allow_ai_execution=True,
+    )
+
+    dead_letter = observer.on_records_failed.call_args.args[1][0]
+    assert dead_letter.record == {"name": "Ada", "ai_label": "safe"}
+
+
+def test_ai_output_columns_reach_managed_table_preparation(tmp_path: Path) -> None:
+    from drt.destinations.base import TablePreparation
+
+    class _ManagedDestination(_Destination):
+        def __init__(self) -> None:
+            super().__init__()
+            self.prepared: list[dict[str, Any]] = []
+            self.source_types: dict[str, str] = {}
+
+        def prepare_table(
+            self,
+            records: list[dict[str, Any]],
+            config: DestinationConfig,
+            sync_options: SyncOptions,
+            *,
+            dry_run: bool,
+        ) -> TablePreparation:
+            del config, dry_run
+            self.prepared.extend(records)
+            self.source_types = dict(sync_options._source_column_types)
+            return TablePreparation(records)
+
+        def reset_write_state(self, config: DestinationConfig, sync_options: SyncOptions) -> None:
+            del config, sync_options
+
+    sync = SyncConfig.model_validate(
+        {
+            "name": "enrich",
+            "model": "SELECT 1",
+            "destination": {
+                "type": "postgres",
+                "host": "localhost",
+                "dbname": "db",
+                "table": "users",
+                "upsert_key": ["id"],
+                "manage_table": True,
+            },
+            "sync": {
+                "ai": _ai(
+                    prompt="classify {{ row.name }}",
+                    output_columns={"label": "ai_label"},
+                )
+            },
+        }
+    )
+    destination = _ManagedDestination()
+    run_sync(
+        sync,
+        _Source([{"id": 1, "name": "Ada"}]),
+        destination,
+        BigQueryProfile(type="bigquery", project="p", dataset="d"),
+        tmp_path,
+        ai_client=FakeAiClient(outcome=AiOutcome("success", output={"label": "safe"})),
+        allow_ai_execution=True,
+    )
+
+    assert destination.prepared == [
+        {"id": 1, "name": "Ada", "ai": {"label": "safe"}, "ai_label": "safe"}
+    ]
+    assert destination.source_types["ai_label"] == "string"
+
+
 @pytest.mark.parametrize(
     "sync_overrides",
     [

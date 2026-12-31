@@ -79,6 +79,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **Opt-in AI output columns**: `sync.ai.output_columns` maps validated
+  `output_schema` properties to destination columns, while `include_ai` (default
+  `true`) controls whether the original nested `ai` object is also delivered.
+  Mapping targets are validated at config load against schema properties and
+  source/mapped/reserved columns, before any model spend. Realtime results,
+  `skip_unchanged` hits, Anthropic batch delivery, DLQ records, and managed
+  destination-table schema reconciliation use the same destination-shaped row.
 - **DLQ failures no longer advance incremental watermarks** ([#1452](https://github.com/drt-hub/drt/issues/1452)): buffered dead letters are durably flushed before sync completion/state persistence; a failed flush now fails the run while retaining the in-memory entries for a later retry.
 - **Tests run in parallel with `pytest-xdist`** (dev extra; `make test` and the CI test job use `-n auto`). Measured on a 10-core machine: the unit suite 100s to 41s and the integration suite 146s to 67s with identical test counts. Use `pytest -p no:xdist` or `-n 0` to run serially when debugging.
 - **ClickHouse managed-table `on_schema_change: ignore`** (follow-up in [#1404](https://github.com/drt-hub/drt/issues/1404)): ClickHouse now matches PostgreSQL and MySQL: new source columns are warned about, omitted from every write in the run, and excluded from type/value validation. Existing/shared columns remain checked, and ClickHouse configuration accepts all three managed-table policies.
