@@ -54,6 +54,7 @@ import httpx
 from drt.config.credentials import resolve_env
 from drt.config.models import DestinationConfig, HubSpotDestinationConfig, RetryConfig, SyncOptions
 from drt.destinations.base import SyncResult
+from drt.destinations.hubspot_associations import load_associations
 from drt.destinations.rate_limiter import RateLimiterBackend, resolve_rate_limiter
 from drt.destinations.retry import (
     DeliveryUnknownError,
@@ -328,7 +329,10 @@ class HubSpotDestination:
         result = SyncResult()
         rate_limiter = resolve_rate_limiter(config, sync_options, max_requests_per_second=9)
         retry_config = resolve_retry(config.retry, sync_options)
-
+        if config.object_type == "associations":
+            return load_associations(
+                records, config, sync_options, headers, rate_limiter, retry_config
+            )
         with httpx.Client(timeout=30.0) as client:
             if not sync_options.uses_fill_empty:
                 # Preserve the original path exactly: acquire and render each
