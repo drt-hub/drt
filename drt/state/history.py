@@ -87,6 +87,9 @@ class HistoryEntry:
     # execution. Omitted for ordinary runs and tolerated as missing on legacy
     # rows by the dataclass default.
     backfill: dict[str, Any] | None = None
+    # ADR 0022 safe SQL-hook outcomes. SQL, parameter values and driver text
+    # never enter this field.
+    hook_outcomes: list[dict[str, Any]] = field(default_factory=list)
 
     # Optional additive fields are left out of the serialized line when absent
     # (ADR 0013), so ordinary runs and re-written retained history stay as small
@@ -98,6 +101,8 @@ class HistoryEntry:
         for key in self._OMIT_WHEN_NONE:
             if data.get(key) is None:
                 data.pop(key, None)
+        if not data.get("hook_outcomes"):
+            data.pop("hook_outcomes", None)
         return data
 
 

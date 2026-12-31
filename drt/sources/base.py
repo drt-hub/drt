@@ -33,6 +33,18 @@ class HookStatementOutcome:
     duration_seconds: float
     error_code: str | None = None
 
+    def to_safe_dict(self) -> dict[str, object]:
+        """Return the only representation allowed across artifact boundaries."""
+        result: dict[str, object] = {
+            "phase": self.phase,
+            "index": self.index,
+            "status": self.status,
+            "duration_seconds": self.duration_seconds,
+        }
+        if self.error_code is not None:
+            result["error_code"] = self.error_code
+        return result
+
 
 class SqlHookExecutionError(RuntimeError):
     """A hook failure whose text cannot contain SQL or driver diagnostics."""

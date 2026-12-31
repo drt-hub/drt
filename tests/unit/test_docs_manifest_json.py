@@ -34,6 +34,35 @@ def test_schema_version_is_8() -> None:
     assert SCHEMA_VERSION == 8
 
 
+def test_manifest_reports_hook_configuration_without_hook_sql(tmp_path: Path) -> None:
+    _write_project(tmp_path)
+    _write_sync(
+        tmp_path,
+        "hooks.yml",
+        {
+            "name": "hooks",
+            "model": "SELECT 1 AS id",
+            "destination": {
+                "type": "postgres",
+                "host": "localhost",
+                "dbname": "warehouse",
+                "table": "users",
+                "upsert_key": ["id"],
+            },
+            "sync": {
+                "mode": "upsert",
+                "hooks": {"pre_extract": [{"sql": "SELECT 'MANIFEST_TEMPLATE_SECRET'"}]},
+            },
+        },
+    )
+
+    payload = build_manifest(tmp_path, full_labels=True).to_dict()
+    hook_sync = next(sync for sync in payload["syncs"] if sync["name"] == "hooks")
+    assert hook_sync["pre_extract_configured"] is True
+    assert "MANIFEST_TEMPLATE_SECRET" not in json.dumps(payload)
+    assert "sql" not in hook_sync
+
+
 def _write_project(project_dir: Path, profile: str = "bq_prod", name: str = "demo") -> None:
     (project_dir / "drt_project.yml").write_text(
         yaml.safe_dump(

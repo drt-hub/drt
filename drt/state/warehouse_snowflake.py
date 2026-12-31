@@ -101,6 +101,7 @@ from drt.state._history_columns import (
     column_list_sql,
     decode_optional,
     encode_optional,
+    has_optional_value,
     resolve_optional_columns,
 )
 from drt.state.dlq import DeadLetter, prepare_strict_dlq_append
@@ -396,9 +397,7 @@ class SnowflakeWarehouseHistoryStore:
             try:
                 self._ensure_table(conn)
                 required = tuple(
-                    name
-                    for name in OPTIONAL_HISTORY_COLUMNS
-                    if getattr(entry, name, None) is not None
+                    name for name in OPTIONAL_HISTORY_COLUMNS if has_optional_value(entry, name)
                 )
                 present = self._optional_columns(conn, allow_alter=True, required=required)
                 cur = conn.cursor()

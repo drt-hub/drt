@@ -111,6 +111,13 @@ drt.sync.run                       attrs: sync.name, source.type,
 └── drt.sync.load   (batch N)
 ```
 
+Configured SQL hooks add one `drt.sync.hook` child span per statement. Its
+allowlisted attributes are `hook.phase`, `hook.statement_index`,
+`hook.status`, `hook.duration_seconds`, and (when present) `hook.error_code`.
+Hook SQL, rendered template values, parameters, results, and driver error text
+are never recorded. Project `on_run_start` / `on_run_end` hooks emit the same
+safe span shape.
+
 A windowed backfill inserts one child per half-open window:
 
 ```

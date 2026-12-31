@@ -34,6 +34,7 @@ from drt.state._history_columns import (
     OPTIONAL_HISTORY_COLUMNS,
     decode_optional,
     encode_optional,
+    has_optional_value,
     resolve_optional_columns,
 )
 from drt.state.dlq import DeadLetter, prepare_strict_dlq_append
@@ -366,7 +367,7 @@ class BigQueryWarehouseHistoryStore:
             client = _connect(self._profile)
             self._ensure_table(client)
             required = tuple(
-                name for name in OPTIONAL_HISTORY_COLUMNS if getattr(entry, name, None) is not None
+                name for name in OPTIONAL_HISTORY_COLUMNS if has_optional_value(entry, name)
             )
             present = self._optional_columns(client, allow_alter=True, required=required)
             _query(
