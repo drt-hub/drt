@@ -290,11 +290,16 @@ def run_sync(
         )
     except Exception as exc:
         from drt.engine.guards import GuardTripped, guards_outcome_of
-        from drt.engine.sync import backfill_failure_metadata, hook_failure_metadata
+        from drt.engine.sync import (
+            backfill_failure_metadata,
+            hook_failure_metadata,
+            sync_failure_metadata,
+        )
         from drt.sources.base import SqlHookExecutionError
 
         failure_metadata = backfill_failure_metadata(exc)
         hook_metadata = hook_failure_metadata(exc)
+        failure_counts = sync_failure_metadata(exc)
         if isinstance(exc, ValueError) and str(exc).startswith("Unknown --diff-fields"):
             return {
                 "sync_name": sync_name,
@@ -318,9 +323,34 @@ def run_sync(
                         "warnings": hook_metadata.get("warnings", []),
                     }
                 )
+            if failure_counts is not None:
+                hook_failure_response.update(failure_counts)
             return hook_failure_response
         if not isinstance(exc, GuardTripped) and failure_metadata is None:
-            raise
+            if failure_counts is None:
+                raise
+            rows_synced = int(failure_counts.get("rows_synced", 0))
+            # A dry run counts previewed rows as synced; nothing was delivered.
+            # Under replace, loaded rows may still sit in a shadow table that was
+            # never swapped in, so the count does not prove delivery.
+            if dry_run or sync.sync.mode == "replace" or rows_synced <= 0:
+                raise
+            partial_failure_response: dict[str, Any] = {
+                "sync_name": sync_name,
+                "dry_run": dry_run,
+                "success": rows_synced,
+                "failed": int(failure_counts.get("rows_failed", 0)),
+                "errors": [str(exc)],
+            }
+            partial_failure_response.update(failure_counts)
+            partial_failure_response.update(
+                {
+                    "success": rows_synced,
+                    "failed": int(failure_counts.get("rows_failed", 0)),
+                    "status": "partial",
+                }
+            )
+            return partial_failure_response
         failure_response: dict[str, Any] = {
             "sync_name": sync_name,
             "dry_run": dry_run,
@@ -330,6 +360,8 @@ def run_sync(
         }
         if isinstance(exc, GuardTripped):
             failure_response["guards"] = guards_outcome_of(exc)
+        if failure_counts is not None:
+            failure_response.update(failure_counts)
         if failure_metadata is not None:
             failure_response.update(failure_metadata)
         return failure_response
@@ -341,6 +373,8 @@ def run_sync(
         "failed": result.failed,
         "errors": result.errors[:10],  # cap at 10 to avoid huge payloads
     }
+    if getattr(result, "skipped_ai_filter", 0):
+        response["rows_skipped_ai_filter"] = result.skipped_ai_filter
     if result.ddl:
         response["ddl"] = result.ddl
     if result.hook_outcomes:

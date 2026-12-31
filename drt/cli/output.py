@@ -213,6 +213,8 @@ def print_sync_result(sync_name: str, result: SyncResult, elapsed: float) -> Non
         )
         + f"  [dim]({elapsed:.1f}s)[/dim]"
     )
+    if getattr(result, "skipped_ai_filter", 0):
+        console.print(f"  AI deliver_if skipped: {result.skipped_ai_filter}")
     for err in result.errors[:5]:
         console.print(f"  [red]  • {escape(err)}[/red]")
     for warning in getattr(result, "warnings", []):

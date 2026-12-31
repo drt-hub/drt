@@ -14,6 +14,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PrivateAttr,
+    StrictBool,
     StrictInt,
     StrictStr,
     field_validator,
@@ -27,6 +28,7 @@ from drt.config.ai_prompt import (
     _normalise_relative_path,
     context_text_info,
 )
+from drt.config.ai_schema import infer_ai_output_column_type
 from drt.config.duration import DURATION_JSON_PATTERN, parse_duration
 from drt.templates.renderer import validate_sandboxed_template_syntax
 
@@ -135,6 +137,31 @@ class AiBatchConfig(BaseModel):
     @classmethod
     def _validate_poll_interval(cls, value: str) -> str:
         parse_duration(value, field_name="sync.ai.batch.poll_interval")
+        return value
+
+
+class AiDeliverIfConfig(BaseModel):
+    """Exact match against one required top-level per-row AI output property."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    path: StrictStr = Field(min_length=1)
+    equals: Any
+
+    @field_validator("path")
+    @classmethod
+    def _validate_path(cls, value: str) -> str:
+        if not value.strip():
+            raise ValueError("sync.ai.deliver_if.path must not be blank.")
+        return value
+
+    @field_validator("equals")
+    @classmethod
+    def _validate_json_value(cls, value: Any) -> Any:
+        try:
+            json.dumps(value, allow_nan=False)
+        except (TypeError, ValueError):
+            raise ValueError("sync.ai.deliver_if.equals must be an exact JSON value.") from None
         return value
 
 
@@ -395,6 +422,9 @@ class AiConfig(BaseModel):
     prompt_file: StrictStr | None = Field(default=None, min_length=1)
     context: list[AiContextBlock] = Field(default_factory=list, max_length=MAX_CONTEXT_BLOCKS)
     output_schema: dict[str, Any]
+    deliver_if: AiDeliverIfConfig | None = None
+    output_columns: dict[str, StrictStr] = Field(default_factory=dict)
+    include_ai: StrictBool = True
     narrative: AiNarrativeConfig | None = None
     max_rows: int = Field(default=1000, gt=0)
     max_input_tokens: int = Field(default=200_000, gt=0)
@@ -498,6 +528,19 @@ class AiConfig(BaseModel):
             )
         return value
 
+    @field_validator("output_columns")
+    @classmethod
+    def _validate_output_columns(cls, value: dict[str, str]) -> dict[str, str]:
+        for property_name, column_name in value.items():
+            if not property_name.strip():
+                raise ValueError("sync.ai.output_columns property names must not be blank.")
+            if not column_name.strip():
+                raise ValueError("sync.ai.output_columns destination columns must not be blank.")
+        columns = list(value.values())
+        if len(columns) != len({column.casefold() for column in columns}):
+            raise ValueError("sync.ai.output_columns destination columns must be unique.")
+        return value
+
     @field_validator("cache_ttl")
     @classmethod
     def _validate_cache_ttl(cls, value: str | None) -> str | None:
@@ -535,6 +578,54 @@ class AiConfig(BaseModel):
 
     @model_validator(mode="after")
     def _validate_provider_config(self) -> AiConfig:
+        if self.on_failure == "deliver_without_ai" and self.deliver_if is not None:
+            raise ValueError(
+                "sync.ai.deliver_if cannot be combined with "
+                "sync.ai.on_failure: deliver_without_ai; a failed AI call has no "
+                "condition value to evaluate."
+            )
+        if self.on_failure == "deliver_without_ai" and self.output_columns:
+            raise ValueError(
+                "sync.ai.output_columns cannot be combined with "
+                "sync.ai.on_failure: deliver_without_ai; degraded rows do not have "
+                "safely renderable mapped output columns."
+            )
+        if self.deliver_if is not None:
+            properties = self.output_schema.get("properties")
+            required = self.output_schema.get("required")
+            if (
+                not isinstance(properties, dict)
+                or self.deliver_if.path not in properties
+                or not isinstance(required, list)
+                or self.deliver_if.path not in required
+            ):
+                raise ValueError(
+                    "sync.ai.deliver_if.path must name a top-level property declared and "
+                    "required in sync.ai.output_schema."
+                )
+            if self.narrative is not None:
+                raise ValueError("sync.ai.deliver_if cannot be combined with sync.ai.narrative.")
+            if not self.include_ai and self.deliver_if.path not in self.output_columns:
+                raise ValueError(
+                    "sync.ai.deliver_if requires include_ai: true or an output_columns mapping "
+                    f"for {self.deliver_if.path!r}."
+                )
+
+        schema_properties = self.output_schema.get("properties", {})
+        unknown_properties = sorted(set(self.output_columns) - set(schema_properties))
+        if unknown_properties:
+            raise ValueError(
+                "sync.ai.output_columns may reference only output_schema.properties; "
+                f"unknown property(s): {unknown_properties}."
+            )
+        for property_name in self.output_columns:
+            if infer_ai_output_column_type(schema_properties[property_name]) is None:
+                raise ValueError(
+                    "sync.ai.output_columns property "
+                    f"{property_name!r} must have one determinable JSON type: "
+                    "a single scalar type, object, or array; mixed unions, $ref, "
+                    "and mixed-type enum/const schemas are not supported."
+                )
         if self.narrative is not None and self.mode != "realtime":
             raise ValueError(
                 "sync.ai.narrative cannot be combined with sync.ai.mode: batch; "

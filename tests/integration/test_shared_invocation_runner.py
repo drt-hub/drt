@@ -40,6 +40,7 @@ def _write_project(
     with_ai: bool = True,
     with_hooks: bool = True,
     with_project_hooks: bool = False,
+    deliver_if: bool = False,
 ) -> tuple[Path, Path]:
     tmp_path.mkdir(parents=True, exist_ok=True)
     database = tmp_path / "source.sqlite"
@@ -93,6 +94,8 @@ def _write_project(
                 "required": ["label"],
             },
         }
+        if deliver_if:
+            sync["sync"]["ai"]["deliver_if"] = {"path": "label", "equals": "keep"}
     (tmp_path / "syncs").mkdir()
     (tmp_path / "syncs" / "users.yml").write_text(yaml.safe_dump(sync))
     return tmp_path, database
@@ -231,6 +234,33 @@ def test_cli_mcp_serve_share_hook_ai_order_and_state(
     assert logs == [["pre_extract"], ["pre_extract"], ["pre_extract"]]
     assert [result["ai_rows"] for result in results] == [1, 1, 1]
     assert states == ["success", "success", "success"]
+
+
+@pytest.mark.parametrize("entrypoint", ["cli", "mcp", "serve"])
+def test_shared_entrypoints_report_ai_deliver_if_skips(
+    tmp_path: Path, entrypoint: str, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    project_dir, _database = _write_project(
+        tmp_path / entrypoint,
+        with_hooks=False,
+        deliver_if=True,
+    )
+    monkeypatch.setattr(
+        "drt.config.credentials._config_dir",
+        lambda override=None, project_dir=project_dir: project_dir,
+    )
+    client = _fake_client()
+
+    if entrypoint == "cli":
+        result = _run_cli(project_dir, client)
+    elif entrypoint == "mcp":
+        result = _run_mcp(project_dir, client, monkeypatch)
+    else:
+        result = _run_serve(project_dir, client, monkeypatch)
+
+    assert client.generated == 1
+    assert result["rows_skipped_ai_filter"] == 1
+    assert result.get("rows_synced", result.get("success")) == 0
 
 
 @pytest.mark.parametrize("entrypoint", ["mcp", "serve", "airflow", "prefect"])
