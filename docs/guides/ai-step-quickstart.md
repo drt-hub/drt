@@ -121,9 +121,14 @@ the enriched rows to `main.enriched_customers`. Do not blindly rerun it: a
 rerun can call the model again and append duplicates in an append-only
 destination. This example uses `destination.mode: merge` with the
 `customer_id` primary key, so destination rows converge instead of duplicating;
-`sync.ai.skip_unchanged` also reuses successful cached output for unchanged
-`customer_id` values instead of generating it again. A changed prompt, model,
-output schema, or deleted local AI cache can still cause another model call.
+`sync.ai.skip_unchanged` also reuses successful cached output instead of
+generating it again. `customer_id` only selects the cache entry: a change to any
+value sent to the model (here `email` or `annual_value`), to the prompt, model or
+output schema, or a deleted local AI cache causes a new model call.
+
+Output is cached only after the destination write succeeds. If delivery fails,
+the run is interrupted, or the cache cannot be written, the next run can pay for
+the same rows again.
 
 ## Keep the spend bounded
 
@@ -132,5 +137,6 @@ output schema, or deleted local AI cache can still cause another model call.
 - `max_input_tokens` stops it before generation when the summed input-token
   estimate would exceed the limit.
 
-Keep both small while developing. A dry-run checks these guards before the
-real run checks them again.
+Both limits apply to one run. They are not a cumulative budget across retries or
+reruns; set a spend limit with your provider for that. Keep both small while
+developing. A dry-run checks these guards before the real run checks them again.
