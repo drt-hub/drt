@@ -79,6 +79,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+- **AI cache failure warnings:** `sync.ai.skip_unchanged` now reports one
+  content-safe warning per cache read or write failure per run, including the
+  sync name and exception type without row values, prompts, paths, or raw
+  exception text. Cache failures remain non-fatal and do not change delivery.
+
 ## [1.5.0] - 2026-12-31
 
 - **AI, OpenAI provider:** `provider: openai` now sends `max_completion_tokens`, which current models require. An output limit too small to finish now fails that row (DLQ under `on_error: skip`) instead of stopping the whole run.

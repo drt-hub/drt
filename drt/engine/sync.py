@@ -548,6 +548,7 @@ def _preflight_ai(
     prompt_template: str | None = None,
     prompt_source: dict[str, Any] | None = None,
     cache_skipped: list[int] | None = None,
+    cache_warning_reporter: _AiCacheWarningReporter | None = None,
 ) -> tuple[Iterator[dict[str, Any]], int, int, list[str], str | None, int]:
     """Render and estimate the complete AI input before any generation.
 
@@ -628,7 +629,15 @@ def _preflight_ai(
                 ai_config.skip_unchanged
                 and ai_cache is not None
                 and identity is not None
-                and _ai_cache_get(ai_cache, sync.name, identity, ai_config, fingerprint) is not None
+                and _ai_cache_get(
+                    ai_cache,
+                    sync.name,
+                    identity,
+                    ai_config,
+                    fingerprint,
+                    cache_warning_reporter,
+                )
+                is not None
             ):
                 if cache_skipped is not None:
                     cache_skipped.append(1)
@@ -925,12 +934,35 @@ def _ai_request_fingerprint(
     return hashlib.sha256(encoded).hexdigest()
 
 
+@dataclass
+class _AiCacheWarningReporter:
+    """Emit at most one warning for each AI cache failure kind per run."""
+
+    sync_name: str
+    observer: SyncObserver
+    result: SyncResult
+    _reported: set[str] = field(default_factory=set)
+
+    def report(self, operation: Literal["read", "write"], error: BaseException) -> None:
+        if operation in self._reported:
+            return
+        self._reported.add(operation)
+        message = (
+            f"AI cache {operation} failed for sync {self.sync_name!r} "
+            f"({type(error).__name__}); continuing without cache support."
+        )
+        self.result.warnings.append(message)
+        with contextlib.suppress(Exception):
+            self.observer.on_warning(self.sync_name, message)
+
+
 def _ai_cache_get(
     cache: AiCacheStore,
     sync_name: str,
     identity: str,
     config: Any,
     fingerprint: str,
+    cache_warning_reporter: _AiCacheWarningReporter | None = None,
 ) -> AiCacheEntry | None:
     try:
         ttl = (
@@ -939,7 +971,9 @@ def _ai_cache_get(
             else None
         )
         entry = cache.get(sync_name, identity, ttl_seconds=ttl)
-    except Exception:  # noqa: BLE001 - cache reads are always misses on error
+    except Exception as exc:  # noqa: BLE001 - cache reads are always misses on error
+        if cache_warning_reporter is not None:
+            cache_warning_reporter.report("read", exc)
         return None
     if entry is None or entry.fingerprint != fingerprint:
         return None
@@ -1102,6 +1136,7 @@ def _execute_ai_batch(
     ai_parent_context: Any = None,
     shutdown_event: threading.Event | None = None,
     cancel_in_flight: bool = True,
+    cache_warning_reporter: _AiCacheWarningReporter | None = None,
 ) -> tuple[list[dict[str, Any]], list[tuple[int, dict[str, Any], AiOutcome]], list[int]]:
     """Enrich a bounded batch concurrently, preserving input order.
 
@@ -1149,7 +1184,14 @@ def _execute_ai_batch(
                 cache_seen.add(identity)
             fingerprint = _ai_request_fingerprint(config, request, prompt_source)
             cached = (
-                _ai_cache_get(ai_cache, sync_name, identity, config, fingerprint)
+                _ai_cache_get(
+                    ai_cache,
+                    sync_name,
+                    identity,
+                    config,
+                    fingerprint,
+                    cache_warning_reporter,
+                )
                 if config.skip_unchanged and ai_cache is not None
                 else None
             )
@@ -1416,6 +1458,7 @@ def _deliver_ai_batch_execution(
     sync_run_id: str | None,
     window_bounds: BackfillWindow | None,
     window_upsert_key: list[str] | None,
+    cache_warning_reporter: _AiCacheWarningReporter | None = None,
     lifecycle: AiBatchLifecycle | None = None,
 ) -> _AiBatchDelivery:
     """Deliver completed batch rows through the ordinary destination surface."""
@@ -1552,8 +1595,9 @@ def _deliver_ai_batch_execution(
             ):
                 try:
                     ai_cache.put(sync.name, item.identity, item.cache_entry)
-                except Exception:  # noqa: BLE001 - cache is best effort like realtime
-                    pass
+                except Exception as exc:  # noqa: BLE001 - cache is best effort like realtime
+                    if cache_warning_reporter is not None:
+                        cache_warning_reporter.report("write", exc)
         if result.failed and sync.sync.on_error == "fail":
             # Stop this delivery pass, but use the same pending outcome as
             # on_error=skip below. The paid batch must remain replayable either way.
@@ -2083,6 +2127,7 @@ def run_sync(
     total_result.run_id = run_id
     total_result.sync_run_id = sync_run_id
     total_result.dry_run = dry_run
+    cache_warning_reporter = _AiCacheWarningReporter(sync.name, observer, total_result)
     sync.sync._force_guards = force_guards
     sync.sync._forced_guard_trips = []
     sync.sync._reviewed_forced_guards = reviewed_forced_guards
@@ -2174,6 +2219,7 @@ def run_sync(
                         ai_batch_sleep=ai_batch_sleep,
                         ai_preview=ai_preview,
                         allow_ai_execution=allow_ai_execution,
+                        cache_warning_reporter=cache_warning_reporter,
                     )
                     if backfill is not None
                     else _run_sync_body
@@ -2213,6 +2259,7 @@ def run_sync(
                     ai_preview=ai_preview,
                     allow_ai_execution=allow_ai_execution,
                     ai_parent_context=run_ai_parent_context,
+                    cache_warning_reporter=cache_warning_reporter,
                     diff_fields=diff_fields,
                     pre_extract_hook_already_run=pre_extract_hook_already_run,
                     pre_extract_hook_outcomes=pre_extract_hook_outcomes,
@@ -2644,6 +2691,7 @@ def _run_backfill_body(
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
     ai_parent_context: Any = None,
+    cache_warning_reporter: _AiCacheWarningReporter | None = None,
     sync_run_id: str | None = None,
     pre_extract_hook_already_run: bool = False,
     pre_extract_hook_outcomes: list[HookStatementOutcome] | None = None,
@@ -2875,6 +2923,7 @@ def _run_backfill_body(
                     ai_parent_context=ai_parent_context,
                     ai_batch_clock=ai_batch_clock,
                     ai_batch_sleep=ai_batch_sleep,
+                    cache_warning_reporter=cache_warning_reporter,
                 )
             except BaseException as exc:
                 _accumulate_result(total_result, window_result)
@@ -3321,6 +3370,7 @@ def _run_sync_body(
     ai_preview: bool = False,
     allow_ai_execution: bool = False,
     ai_parent_context: Any = None,
+    cache_warning_reporter: _AiCacheWarningReporter | None = None,
     pre_extract_hook_already_run: bool = False,
     pre_extract_hook_outcomes: list[HookStatementOutcome] | None = None,
 ) -> SyncResult:
@@ -3869,6 +3919,7 @@ def _run_sync_body(
                         prompt_template=ai_prompt_template,
                         prompt_source=ai_prompt_source,
                         cache_skipped=ai_preflight_cache_skipped if dry_run else None,
+                        cache_warning_reporter=cache_warning_reporter,
                     )
                 )
                 total_result.ai_rows = ai_rows
@@ -4217,6 +4268,7 @@ def _run_sync_body(
                     prompt_source=ai_prompt_source,
                     shutdown_event=stop_event,
                     ai_parent_context=ai_parent_context,
+                    cache_warning_reporter=cache_warning_reporter,
                 )
                 total_result.ai_rows_skipped_unchanged += len(ai_cache_skipped)
                 cache_entries_by_record = {
@@ -4581,8 +4633,9 @@ def _run_sync_body(
                     if cache_entries:
                         try:
                             ai_cache.put_many(sync.name, cache_entries)
-                        except Exception:
-                            pass
+                        except Exception as exc:  # noqa: BLE001 - cache is best effort
+                            if cache_warning_reporter is not None:
+                                cache_warning_reporter.report("write", exc)
 
                 # Idempotency ledger mark (#1099) + compliance audit log
                 # (#1100) — both only for records this load() call actually
@@ -4752,6 +4805,7 @@ def _run_sync_body(
                 sync_run_id=total_result.sync_run_id,
                 window_bounds=window_bounds,
                 window_upsert_key=window_upsert_key,
+                cache_warning_reporter=cache_warning_reporter,
                 lifecycle=lifecycle,
             )
 
@@ -4865,8 +4919,9 @@ def _run_sync_body(
             if cache_entries:
                 try:
                     ai_cache.put_many(sync.name, cache_entries)
-                except Exception:
-                    pass
+                except Exception as exc:  # noqa: BLE001 - cache is best effort
+                    if cache_warning_reporter is not None:
+                        cache_warning_reporter.report("write", exc)
 
         if finalize_result.row_errors:
             if (
