@@ -752,7 +752,11 @@ def apply_plan(
     from drt.engine.run_hooks import run_project_hook
     from drt.engine.sync import execute_pre_extract_hook
 
+    # Once on_run_start has completed, on_run_end is a lifecycle obligation even
+    # when a later source hook, re-verification, or sync fails. Keep the
+    # invocation's original failure authoritative if the end hook also fails.
     project_hooks_started = False
+    project_end_hook_ran = False
     source_hooks_ran = False
     if not exact and project.on_run_start:
         try:
@@ -773,6 +777,32 @@ def apply_plan(
         except BaseException as exc:
             _finish_claim(project_dir, plan_id, "failed", claim_store)
             raise ApplyRefused(f"Apply source hook failed: {exc}") from None
+    if not exact:
+        project_hooks_started = True
+
+    def run_end_after_failure() -> None:
+        """Run the end barrier once without replacing an earlier failure."""
+        nonlocal project_end_hook_ran
+        if exact or not project_hooks_started or project_end_hook_ran:
+            return
+        project_end_hook_ran = True
+        try:
+            run_project_hook(
+                apply_source,
+                ctx_plan.profile,
+                verified_project.on_run_end,
+                phase="on_run_end",
+                run_id=run_id,
+                rows_synced=0,
+                status="failed",
+                project_variables=verified_project.vars,
+                query_tags=source_hook_tags,
+                dry_run=False,
+            )
+        except BaseException:
+            # The error that caused apply to fail is more actionable and must
+            # remain the one reported to the operator.
+            return
 
     if not exact and ctx_plan.sync.sync.hooks is not None and ctx_plan.sync.sync.hooks.pre_extract:
         sync_run_id = new_run_id()
@@ -791,6 +821,7 @@ def apply_plan(
             source_hooks_ran = True
         except BaseException as exc:
             _finish_claim(project_dir, plan_id, "failed", claim_store)
+            run_end_after_failure()
             raise ApplyRefused(f"Apply source hook failed: {exc}") from None
 
     if not exact and source_hooks_ran:
@@ -807,7 +838,11 @@ def apply_plan(
             )
         except PlanCliError as exc:
             _finish_claim(project_dir, plan_id, "failed", claim_store)
-            raise ApplyRefused(f"Could not reverify the plan after source hooks: {exc}") from None
+            run_end_after_failure()
+            raise ApplyRefused(
+                "Could not reverify the plan after source hooks: "
+                f"{exc} Those hooks already ran and will run again on a new apply."
+            ) from None
         after_hooks = after_hooks_context.plan
         after_hooks_doc = after_hooks.to_dict()
         if (
@@ -820,8 +855,11 @@ def apply_plan(
             or after_hooks_doc.get("hooks") != doc.get("hooks")
         ):
             _finish_claim(project_dir, plan_id, "failed", claim_store)
+            run_end_after_failure()
             raise ApplyRefused(
-                "The plan changed after source hooks ran; refusing to write. Run `drt plan` again."
+                "The plan changed after source hooks ran; refusing to write. "
+                "Those hooks already ran and will run again on a new apply. "
+                "Run `drt plan` again."
             )
         # Keep the exact in-memory definitions returned by the successful
         # re-verification. Do not reload sync YAMLs between this digest check
@@ -881,8 +919,10 @@ def apply_plan(
         _finish_claim(
             project_dir, plan_id, "failed", claim_store
         )  # never raises: cannot mask this error
+        run_end_after_failure()
         raise
-    if project_hooks_started or (not exact and verified_project.on_run_end):
+    if project_hooks_started:
+        project_end_hook_ran = True
         raw_rows_synced = entry.get("rows_synced", 0)
         rows_synced = raw_rows_synced if isinstance(raw_rows_synced, int) else 0
         run_status: Literal["success", "partial", "failed"] = (

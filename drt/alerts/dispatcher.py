@@ -14,6 +14,7 @@ from drt.config.models import (
     WebhookAlertConfig,
 )
 from drt.destinations.base import SyncResult
+from drt.sources.base import SqlHookExecutionError
 
 logger = logging.getLogger(__name__)
 
@@ -53,14 +54,20 @@ def build_context(
     started_at: str,
     exception: BaseException | None = None,
 ) -> dict[str, Any]:
-    if exception is not None:
+    if isinstance(exception, SqlHookExecutionError):
+        outcome = exception.outcome
+        error = (
+            f"hook {outcome.phase} statement {outcome.index} {outcome.status}"
+            f" ({outcome.error_code or outcome.status}); details omitted"
+        )
+    elif exception is not None:
         error = f"{type(exception).__name__}: {exception}"
     elif result.errors:
         error = result.errors[0]
     else:
         error = "<no error message>"
     backfill_fields = _backfill_alert_fields(result)
-    return {
+    context = {
         "sync_name": sync_name,
         "error": error + _backfill_alert_suffix(backfill_fields),
         "rows_processed": result.success + result.failed,
@@ -70,6 +77,9 @@ def build_context(
         "sync_run_id": result.sync_run_id,
         **backfill_fields,
     }
+    if result.hook_outcomes:
+        context["hook_outcomes"] = [dict(outcome) for outcome in result.hook_outcomes]
+    return context
 
 
 def build_degraded_context(

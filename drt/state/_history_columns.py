@@ -38,11 +38,12 @@ OPTIONAL_HISTORY_COLUMNS: tuple[str, ...] = (
     "exact",
     "ddl",
     "backfill",
+    "hook_outcomes",
 )
 
 # Structured and typed fields are JSON text; scalar fields are stored as plain
 # text so they stay queryable (``WHERE approved_by = 'alice'``).
-_JSON_COLUMNS = frozenset({"guards", "exact", "ddl", "backfill"})
+_JSON_COLUMNS = frozenset({"guards", "exact", "ddl", "backfill", "hook_outcomes"})
 
 
 def encode_optional(entry: HistoryEntry, present: Sequence[str]) -> list[str | None]:
@@ -57,6 +58,12 @@ def encode_optional(entry: HistoryEntry, present: Sequence[str]) -> list[str | N
         else:
             cells.append(str(value))
     return cells
+
+
+def has_optional_value(entry: HistoryEntry, name: str) -> bool:
+    """Whether an optional field carries data worth persisting."""
+    value = getattr(entry, name, None)
+    return value is not None and value != []
 
 
 def decode_optional(present: Sequence[str], cells: Sequence[Any]) -> dict[str, Any]:

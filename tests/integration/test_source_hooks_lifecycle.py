@@ -79,10 +79,10 @@ def test_pre_extract_mutation_is_visible_to_following_extract(tmp_path: Path, ki
     )
     assert result.success == 1
     assert destination.rows == [{"id": 7}]
-    assert result.hook_outcomes == [
-        {"phase": "pre_extract", "index": 1, "status": "success"},
-        {"phase": "pre_extract", "index": 2, "status": "success"},
-    ]
+    assert [
+        (outcome["phase"], outcome["index"], outcome["status"]) for outcome in result.hook_outcomes
+    ] == [("pre_extract", 1, "success"), ("pre_extract", 2, "success")]
+    assert all("duration_seconds" in outcome for outcome in result.hook_outcomes)
 
 
 def test_failed_pre_extract_does_not_extract_or_persist(tmp_path: Path) -> None:
@@ -168,7 +168,14 @@ def test_source_hook_is_skipped_for_preview_and_exact_replay(
     )
     assert source.hooks == 0
     assert source.extracted == 1
-    assert result.hook_outcomes == [{"phase": "pre_extract", "index": 1, "status": "skipped"}]
+    assert result.hook_outcomes == [
+        {
+            "phase": "pre_extract",
+            "index": 1,
+            "status": "skipped",
+            "duration_seconds": 0.0,
+        }
+    ]
 
 
 def test_execute_pre_extract_hook_is_a_noop_without_configured_statements() -> None:

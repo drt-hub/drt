@@ -184,7 +184,7 @@ def apply(
                 print_error(f"{label}{e}")
             raise typer.Exit(1)
 
-        if exact and not outcome.had_error and not keep_payload:
+        if exact and outcome.applied and not outcome.had_error and not keep_payload:
             sidecar = payload_path_for(source_file)
             try:
                 current = sidecar.stat(follow_symlinks=False)

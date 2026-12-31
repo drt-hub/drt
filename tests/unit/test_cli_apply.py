@@ -549,6 +549,18 @@ def test_apply_marks_claim_failed_when_source_hook_reverification_cannot_run(
     from drt.engine import sync as sync_module
     from drt.sources.base import HookStatementOutcome
 
+    (project / "drt_project.yml").write_text(
+        yaml.dump(
+            {
+                "name": "t",
+                "version": "0.1",
+                "profile": "default",
+                "on_run_start": [{"sql": "SELECT 1"}],
+                "on_run_end": [{"sql": "SELECT 2"}],
+            }
+        )
+    )
+
     (project / "syncs" / "orders_to_pg.yml").write_text(
         yaml.dump(
             {
@@ -574,10 +586,23 @@ def test_apply_marks_claim_failed_when_source_hook_reverification_cannot_run(
         return real_compute_plan(*args, **kwargs)
 
     monkeypatch.setattr(_plan_runner, "compute_plan", compute_plan_then_fail)
+    phases: list[str] = []
+
+    def record_project_hook(*_args: Any, **kwargs: Any) -> list[Any]:
+        phase = kwargs["phase"]
+        phases.append(phase)
+        if phase == "on_run_end":
+            raise RuntimeError("end hook failed")
+        return []
+
+    monkeypatch.setattr("drt.engine.run_hooks.run_project_hook", record_project_hook)
 
     from drt.cli._apply_flow import ApplyRefused, apply_plan
 
-    with pytest.raises(ApplyRefused, match="Could not reverify"):
+    with pytest.raises(
+        ApplyRefused,
+        match="reverification backend unavailable.*hooks already ran and will run again",
+    ):
         apply_plan(
             (project / "plan.json").read_text(),
             project_dir=project,
@@ -587,6 +612,45 @@ def test_apply_marks_claim_failed_when_source_hook_reverification_cannot_run(
     claim = json.loads((project / ".drt" / "applied_plans" / f"{plan['plan_id']}.json").read_text())
     assert claim["state"] == "failed"
     assert _writes(world) == []
+    assert phases == ["on_run_start", "on_run_end"]
+
+
+def test_apply_runs_on_run_end_once_after_failed_sync(
+    project: Path, world: _World, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (project / "drt_project.yml").write_text(
+        yaml.dump(
+            {
+                "name": "t",
+                "version": "0.1",
+                "profile": "default",
+                "on_run_start": [{"sql": "SELECT 1"}],
+                "on_run_end": [{"sql": "SELECT 2"}],
+            }
+        )
+    )
+    _plan(project)
+    world.fail_writes = True
+    phases: list[str] = []
+
+    def record_project_hook(*_args: Any, **kwargs: Any) -> list[Any]:
+        phases.append(kwargs["phase"])
+        return []
+
+    monkeypatch.setattr("drt.engine.run_hooks.run_project_hook", record_project_hook)
+
+    from drt.cli._apply_flow import apply_plan
+
+    outcome = apply_plan(
+        (project / "plan.json").read_text(),
+        project_dir=project,
+        approved=True,
+        allow_hooks=True,
+    )
+
+    assert outcome.applied is True
+    assert outcome.had_error is True
+    assert phases == ["on_run_start", "on_run_end"]
 
 
 def test_non_exact_apply_still_installs_configured_dlq_observer(
@@ -741,7 +805,7 @@ def test_exact_apply_preserves_post_transform_payload_with_column_contract(
     assert loaded_rows == planned_rows
 
 
-def test_noop_exact_apply_deletes_payload_after_success(
+def test_noop_exact_apply_preserves_payload(
     project: Path,
     world: _World,
     monkeypatch: pytest.MonkeyPatch,
@@ -756,7 +820,7 @@ def test_noop_exact_apply_deletes_payload_after_success(
 
     assert result.exit_code == 0, result.output
     assert "nothing to apply" in result.output
-    assert not (project / "plan.json.payload").exists()
+    assert (project / "plan.json.payload").exists()
 
 
 def test_exact_apply_does_not_pass_configured_ledger_to_delivery(
